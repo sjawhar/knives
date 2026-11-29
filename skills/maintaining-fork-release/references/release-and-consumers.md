@@ -7,12 +7,12 @@ Read this whenever you do step 5. Do the five stages in order.
    - Prove carriage with `knives release members <target> --carries <revision>`. A merged upstream PR or a source-text match is not proof. Investigate a `conflicted` or `merged-then-edited` probe; do not drop it automatically.
 2. **Compose the intended release** with `include`, `advance`, `drop --why`, `rebase` and `cut`, behind the barrier in [release-wide-writes.md](release-wide-writes.md).
    - Advance repaired members to verified heads. Include an unreleased PR only when it is intended and ready to ship.
-   - Read the real consumer pins before you choose an in-place edit or a new cut. When an edit is refused (frozen pins, a published release), follow the remedy the refusal names. Make no parallel lineage and no forced ref move, and keep required old refs reachable.
+   - Read the real consumer pins before you choose an in-place edit or a new cut. When an edit is refused, follow the remedy the refusal names. Make no parallel lineage and no forced ref move, and keep required old refs reachable.
    - Classify each member (SKILL.md step 5), and apply the `fork-work` ownership test again. A policy-shaped member is a missing capability (UPSTREAM, with its PR in the same work) or consumer work, which is `neither`.
    - Before any parent leaves the candidate, read [drop-sweep.md](drop-sweep.md) and finish its sweep for every leaving parent, not only those a reviewer named. Without a finished sweep, keep the parent or its rebuild.
    - A heading, `--why`, `--allow-drop`, the drop note or a quiet orphan gate says nothing about the content behind a parent. A member's own content can be superseded while a line that reaches the release only through it is not.
 3. **Verify the composed candidate.** Run all applicable gates, exercise the changed public surface, and verify every member and integration resolution.
-   - Before you publish, run the resolution-delta guard. A cut and a rebase carry a recorded resolution forward. An edit (`include`, `drop`, `advance`) carries it only where the same conflict comes back. It also keeps what the duplicate writes in a release log whose conflict the release-log union joins, and in a file whose every conflict hunk the release still leaves open. Elsewhere it writes the plain merge of the new parents and names the file where that changed it. So a whole-file restore from one parent silently reverts the other parents' content in that file wherever it is carried.
+   - Before you publish, run the resolution-delta guard. A whole-file restore from one parent silently reverts the other parents' content in that file wherever it is carried. How each write carries a recorded resolution: `knives release <verb> --help` and [README.md, "Release workflow"](../../../README.md#release-workflow).
 
      ```sh
      t=$(mktemp -d)                                                 # scratch outside the checkout, so jj does not snapshot it
@@ -37,7 +37,7 @@ Read this whenever you do step 5. Do the five stages in order.
    - A direct pin does not control a runner's separately installed version.
    - Use the project's deployment and verification guidance. Local gates, a changed lockfile, a published branch and deployed behavior are separate evidence.
 5. **Publish and consume deliberately.** A local cut is not published. A published ref is not consumed until the authoritative consumer resolves it.
-   - Publish to the registry's publish remote and check the remote ref with `knives pushed <release>`. A fixed release branch takes the fast-forward rebase, `adopt` and a plain `git push`, in the order of `using-knives`, releases reference, "Publishing".
+   - Publish to the registry's publish remote and check the remote ref with `knives pushed <release>`. A fixed release branch: `using-knives`, releases reference, "Publishing".
    - Do the consumer pin, build and deployment the goal requires. Never deploy when excluded, and never go around credentials or approvals.
    - Verify the final resolved revision, and the running revision where required, and exercise the behavior there. Verify again after a relevant change.
    - Record `record:` and `verify:` on the release with the candidate, published and consumed commits, and gate and runtime evidence.

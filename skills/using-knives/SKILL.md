@@ -9,25 +9,25 @@ knives reports fork state and records who owns what. A finding is a fact to inve
 
 ## After an upgrade
 
-Run `knives ledger migrate` once on each machine. Until then, commands that read the state file or a fork's ledger exit `3` and name it, and the hook shows that refusal in place of the claims notice. Read [references/ledger.md](references/ledger.md#upgrading-from-an-older-knives) when the migration reports a problem.
+Run `knives ledger migrate` once on each machine. Read [references/ledger.md](references/ledger.md#upgrading-from-an-older-knives) when the migration reports a problem.
 
 ## Rules
 
-1. Bind the right repository. Commands use the checkout you stand in. A named repository is found by a scan of `$HOME`, not by your current directory, and `repos` always scans.
+1. Bind the right repository: each command's `--help` says which repository it reads when you name none.
 2. Keep remote roles apart. `upstream` takes our work only through a PR. `origin` is our fork: branches and PR heads. `release` is an optional publish remote; when it is absent or equal to `origin`, publish to `origin`. A matching name on the wrong remote proves nothing.
 3. Registration is not trust. `[trust]` injects repository guidance as data and never authorizes fork commands; its repo and owner rules match self-declared remote URLs.
-4. A claim means "working here now". Another holder's claim is not yours, and a sighting does not prove liveness. Never remove `state.lock` or a file in `fork-locks/`.
-5. Release a claim with `knives finish` when active work stops, also while a PR waits for review. First record in the ledger why the branch exists and any supersession: `finish` drops the claim's reason. The branch, bookmark and PR stay.
+4. A claim means "working here now". Another holder's claim is not yours, and a sighting does not prove liveness. Never remove a lock file ([references/coordination.md](references/coordination.md#locks)).
+5. Release a claim with `knives finish` when active work stops, also while a PR waits for review. First record in the ledger why the branch exists and any supersession: `finish` drops the claim's reason.
 6. A missing observation is not clearance. Absent, `null`, `0` and `UNKNOWN` differ. Read `problems`.
 7. Keep dependencies. Never keep a dependent in a release and drop its requirement.
-8. One branch is the release member, and the upstream PR head unless the two need different bases. Never make a "release-lineage" or sibling copy so that it composes: move the release.
+8. One branch per release member: `fork-work` §6.
 9. Make release names only with `release cut`, never by hand. `--allow-drop` states an intended drop; it is not a way past a refusal.
 10. After any hand change on a release commit, run `knives release adopt <name>` before the next release write.
 11. Before a raw `jj rebase` of a branch, run fork-work's bidirectional gate (§7).
 
 ## Which reference to read
 
-- Read [references/reports.md](references/reports.md) when you run or read `repos`, `consumers`, `pushed`, `audit` or `pr`.
+- Read [references/reports.md](references/reports.md) when you read `repos` or `audit` output.
 - Read [references/status.md](references/status.md) when you read `knives status` rows, states or columns.
 - Read [references/coordination.md](references/coordination.md) before `sync`, `preflight`, `start`, `finish`, `track` or `depends`, and when a command waits on a lock.
 - Read [references/ledger.md](references/ledger.md) before you read or write `knives notch`, set up ledger sharing, or run `knives ledger sweep` or `migrate`.
@@ -37,8 +37,7 @@ Run `knives ledger migrate` once on each machine. Until then, commands that read
 
 ## What changes state
 
-- Local writes: `sync`, `start`, `finish`, `track`, `depends`, `notch -m`, release edits. A ledger write sends its entries to a shared ledger before it exits; when they do not arrive, it exits `3`, and `knives ledger sweep` sends them later.
-- `repos`, `consumers`, `pushed`, `audit`, `status` and `pr` never repair, remove, push or open PRs.
+- Which commands write: each command's `--help`.
 - Release commands never push. Publish as [references/releases.md](references/releases.md#publishing) says.
 - `knives hook claude-code|opencode` is harness plumbing. Do not run it.
 
@@ -46,28 +45,13 @@ Run `knives ledger migrate` once on each machine. Until then, commands that read
 
 Use the carriage probe (`--carries`), never a source-text search: a symbol's presence does not show that its change is carried.
 
-- `knives release members <target> --carries <revision>` checks that one target. Exit `0` carried, `1` `NOT carried` or `conflicted`, `3` `merged-then-edited`, unresolved or uncheckable. A superseded target is a valid target.
-- With no target, it checks live releases and upstream trunk, then superseded cuts. Carriage only by a superseded cut does not make deletion safe.
-- `--census` asks this for every maintained branch; a `merged-then-edited` row there changes no exit. The `landed` column of `status` is the upstream-trunk probe.
+Its forms: `knives release members --help`. Its verdicts: [README.md, "Release workflow"](../../README.md#release-workflow); its exits follow [README.md, "Commands"](../../README.md#commands).
 
-| Verdict | Evidence |
-|---|---|
-| `carried-exact` | The revision tip is an ancestor of the target. Against a release, the release also holds every line of its change, as `members --verify` reads a member's own lines, and holds none of them only by its words, and no path of the change holds an unresolved conflict, in the release or at the tip: `--verify` reports those two and still passes, so it can read carried a member that `--carries` leaves to you. Other members' lines beside the tip's, at the same place or next to it, change none of its lines. |
-| `merged-then-edited` | An ancestor of the release that lacks a line of its change, puts back a line it removed, holds one only by its words, holds another version of a file it adds, or holds a conflict in a path of it, in the release or at the tip: later work or a resolution changed what it brought. No record makes it carried; judge it. |
-| `carried-rewritten` | Replaying its net change leaves the target unchanged: equivalent content arrived another way, or it has no net change. |
-| `carried-rebased` | Replay differs, but a commit with its change id is an ancestor. Against a release, that rewrite's own change is also held line by line, as for `carried-exact`, and the tip holds no conflict. Weaker: divergent changes can name different trees. |
-| `NOT carried` (JSON `not-carried`) | Replay leaves a clean non-empty diff, and no rewrite is in the target. |
-| `conflicted` | Replay conflicts, or the tip holds a conflict against a release, and no rewrite counts. Some content can be present: judge it. |
+- Carriage only by a superseded cut does not make deletion safe.
+- A `merged-then-edited` or `conflicted` verdict is yours to judge: some content can be present.
 
 ## Output and exit codes
 
-Reports are TOON when an agent is detected or stdout is not a terminal. `--json` forces JSON and `--text` forces prose; TOON and JSON carry the same structure. Read the fields, not the prose.
+Formats: `knives --help`. Exit codes: [README.md, "Commands"](../../README.md#commands). Read the fields, not the prose.
 
-| Exit | Meaning |
-|---|---|
-| `0` | No findings. Not a readiness verdict. |
-| `1` | Findings. |
-| `2` | Usage error, or a `start` or `finish` refusal. A `finish` refused because another owner took your claim exits `1`. |
-| `3` | Incomplete: something could not be answered. Release writes also refuse with `3`. |
-
-An incomplete report can still hold useful observations.
+Exit `0` means no findings; it is not a readiness verdict. An incomplete report can still hold useful observations.

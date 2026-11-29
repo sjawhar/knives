@@ -1,38 +1,14 @@
 # Fetching, claiming and stating work
 
-Read this before `sync`, `preflight`, `start`, `finish`, `track` or `depends`, and when a command waits on a lock. These change local state. `start` puts an existing branch on its tip, with `@` an empty child, and a new branch on the release's shared base (the upstream trunk when no release exists). A release name is the exception: `start <release name>` takes the release claim, and its workspace's `@` is a new empty commit whose parent is the root commit, not a child of the release.
+Read this before `sync`, `preflight`, `start`, `finish`, `track` or `depends`, and when a command waits on a lock. What each does: its `--help`.
 
-## `knives sync [REPO|--all]`
+## `knives preflight`
 
-Fetches every remote and tracked PR head, then classifies each tracked PR by what changed since the last sync:
-
-| Transition | Meaning |
-|---|---|
-| `new` | First sighting, in any forge state: a `new` PR can be merged. Recorded silently. |
-| `unchanged` | Nothing changed, also for a PR settled last time. |
-| `advanced` | An open PR's head moved. |
-| `merged`, `closed` | Settled since the last sync. |
-| `reopened` | Recorded as settled, open now. |
-
-- `forge_state` (`open`, `merged`, `closed`) is the current state; the transition is not. It is absent under `--no-github`, which still fetches and checks heads and does not overwrite forge-backed state.
-- Only transitions write ledger events.
-- `#<n> has comment activity newer than the last sync` is information (exit `0`). It does not see edits to old comments. A failed comment query exits `3`.
-
-## `knives preflight [REPO]`
-
-Reports upstream contribution facts: convention files and their changes since last seen, any stated open-PR cap, branch state. It does not judge; pr-preflight owns the contribution gate.
+It does not judge; pr-preflight owns the contribution gate.
 
 ## Claims: `start` and `finish`
 
-- The claim holder is `KNIVES_OWNER` (the OpenCode plugin sets it), else `CLAUDE_CODE_SESSION_ID`, else `OMP_SESSION_ID`, else `PI_SESSION_ID`. Two agents under one OS user are separate claimants. With none set, it is the owner knives has recorded for the fork (`workspace-derived`), else the claim is anonymous (`<user>/os-user`) and resumes only inside its own workspace.
-- `start` refuses (exit `2`) a branch another identity holds. It names the holder, the claim's workspace, the processes this machine sees in it, and what those facts prove; where this machine cannot read the claim's activity (it was taken on another machine, or in a config home that did not record it), it says so and names the claim's machine in their place. `start --force --why "<reason>"` takes the claim over.
-- Standing in the claimed workspace resumes a claim under any owner name (on a fork that shares its ledger, only on the machine that took it), but `finish` releases only a claim whose owner name equals yours.
-- `start --why "…"` by the holder replaces the claim's reason and keeps its time and place.
-- `finish` snapshots the working copy into jj and prints `its working copy is kept as change <id> (commit <id>)`, then forgets the workspace and removes the directory. Files jj never tracks (build output, an ignored `.env`) are lost; `--no-cleanup` keeps the directory.
-- When jj cannot snapshot all of it, `finish` releases the claim anyway, keeps the directory and its jj registration as they are, and exits `3`. The next `start` of that branch adopts the directory.
-- `finish` refuses (exit `2`) while another process on this machine has its working directory or an open file in the workspace (your own shell, harness and session processes do not count), while another identity holds the claim (except in the case below), and when the claim was taken on another host or agent box. After you check that nothing uses the workspace: `finish --force --why "<reason>"`. A forced release of another owner's claim leaves that workspace as it is.
-- When this fork's ledger says another owner took or released your own claim, `finish` says who, when and why, and exits `1`. If someone holds the branch now, it changes nothing on disk and offers `knives start <branch> --force --why "<reason>"`. If nobody does, it offers `knives start <branch>` and disposes of your workspace as any finish does (a refusal or failure there raises the exit to `2` or `3`). Neither offers `finish --force`, which would release the new holder's claim. On a fork that shares its ledger, `finish` reads the ledger's claim instead and removes this machine's record of yours in both cases; where nobody holds the branch, it says to run `knives ledger sweep` then `knives notch <branch>` to read by whom.
-- `--superseded-by <branch>` records where the work went.
+What `start` and `finish` do, refuse and print: `knives start --help`, `knives finish --help`. After you check that nothing uses the workspace: `finish --force --why "<reason>"`.
 
 ### Locks
 
@@ -48,23 +24,9 @@ Reports upstream contribution facts: convention files and their changes since la
 - If the claim changed while a command ran (an older knives, or a hand edit), the save writes nothing to `state.json` and exits `3`; the workspace and the ledger event stay. Run `knives status` before you retry.
 - A knives older than the fork locks takes only `state.lock`. Do not run it beside this one.
 
-### The immutability rule
-
-`start` writes the fork's `immutable_heads()` into the repository's jj config only when that config states none: trunk on every knives remote, tags, the published release branch, and tags fetched from upstream. It refreshes a rule it wrote and never overwrites a human one. jj's default would pin superseded releases and other forks' PR heads. A published release and its members are immutable to hand commands. Where the checkout states the rule `start` wrote, `knives release rebase` still moves them; under a rule a person stated, it runs under that rule.
-
 ## State a PR link or dependency
 
-Inference matches branches to PR heads from our copies and reads a `pr-<n>` bookmark as that PR's head. It can miss older or closed PRs and a superseding PR by someone else. State them:
+Inference of a branch's PR can miss older or closed PRs and a superseding PR by someone else. State them with `knives track` and `knives depends` (their `--help`).
 
-```text
-knives track <branch> --pr 4545                 # an upstream PR, any state or author
-knives track <branch> --forget                  # back to inference
-knives depends <branch> --on <repo>#<number>    # an upstream PR
-knives depends <branch> --on <member-branch>    # a member branch of this fork
-knives depends <branch> --forget <requirement>  # take it back; with --on, correct it
-```
-
-- `depends` is never inferred and can cross forks. `status` reports requirements that have not merged.
 - A knives older than v6.1.0 cannot read a member-branch requirement: record one only when every machine that shares the fork's ledger runs v6.1.0 or later.
-- `depends` and `track --forget` pull the shared ledger first and refuse (exit `3`) when the pull fails.
 - `track --fork-only` is a legacy statement; placement never records fork-only (fork-work §3).

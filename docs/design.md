@@ -917,7 +917,7 @@ An OpenCode installation from the release archive loads this plugin:
 ```jsonc
 "plugin": [
   ["file:///<prefix>/share/knives/opencode/plugins/knives.ts",
-   { "notice": true, "guidance": true, "owner": true }]
+   { "notice": true, "guidance": true, "owner": true, "skills": true }]
 ]
 ```
 
@@ -926,14 +926,15 @@ For development from a checkout, use its plugin path instead:
 ```jsonc
 "plugin": [
   ["file://{env:HOME}/knives/default/plugin/knives.ts",
-   { "notice": true, "guidance": true, "owner": true }]
+   { "notice": true, "guidance": true, "owner": true, "skills": true }]
 ]
 ```
 
 All default to on, and a plain string entry keeps them that way. They are separable
 because they cost very different amounts: the notice is a line per claim the first time
 and a few lines after that, the guidance can be 35KB of somebody else's contribution
-rules, and `owner` only exports `KNIVES_OWNER` into shell environments.
+rules, `owner` only exports `KNIVES_OWNER` into shell environments, and `skills` only adds
+the release's bundled `skills` directory to OpenCode's skill paths.
 
 ### OpenCode binary discovery
 

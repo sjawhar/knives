@@ -98,7 +98,8 @@ jobs:
           staging="knives-v${{ needs.version.outputs.version }}-linux-x86_64"
           mkdir -p "$staging/bin" \
                    "$staging/share/knives/opencode/plugins/lib" \
-                   "$staging/share/knives/opencode/skills"
+                   "$staging/share/knives/opencode/skills" \
+                   "$staging/share/knives/opencode/docs"
           install -m 0755 target/release/knives "$staging/bin/knives"
           # knives.ts imports ./lib/internals.ts, so both ship, and internals stays
           # in a subdirectory: OpenCode's plugin auto-discovery globs `*.ts` at the
@@ -107,6 +108,11 @@ jobs:
           install -m 0644 plugin/lib/internals.ts "$staging/share/knives/opencode/plugins/lib/internals.ts"
           # Every skill, each in its own directory, which is how they are discovered.
           cp -r skills/. "$staging/share/knives/opencode/skills/"
+          # The skills point at the manual by relative path, so it sits where a
+          # skill's `../../README.md` and `../../docs/` reach it, as in a checkout.
+          install -m 0644 README.md "$staging/share/knives/opencode/README.md"
+          install -m 0644 docs/design.md "$staging/share/knives/opencode/docs/design.md"
+          install -m 0644 docs/shared-claims.md "$staging/share/knives/opencode/docs/shared-claims.md"
           tar czf "${staging}.tar.gz" "$staging"
 
       - name: Verify release archive
@@ -122,7 +128,10 @@ jobs:
             "$staging/share/knives/opencode/skills/using-knives/SKILL.md" \
             "$staging/share/knives/opencode/skills/pr-preflight/SKILL.md" \
             "$staging/share/knives/opencode/skills/maintaining-fork-release/SKILL.md" \
-            "$staging/share/knives/opencode/skills/maintaining-fork-pr/SKILL.md"; do
+            "$staging/share/knives/opencode/skills/maintaining-fork-pr/SKILL.md" \
+            "$staging/share/knives/opencode/README.md" \
+            "$staging/share/knives/opencode/docs/design.md" \
+            "$staging/share/knives/opencode/docs/shared-claims.md"; do
             if ! tar --list --gzip --file="$archive" | grep --fixed-strings --line-regexp -- "$artifact" >/dev/null; then
               printf 'release archive is missing required artifact: %s\n' "$artifact" >&2
               exit 1

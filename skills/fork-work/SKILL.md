@@ -16,7 +16,7 @@ Do this before you read code too.
 
 ## 2. Read the status and the notches
 
-1. Run `knives status` in the checkout. Read the other agents' claims before you touch anything: another agent on your branch is a collision. On a fork that shares its ledger, it lists only this machine's claims, and `knives start` refuses a branch another owner holds on any machine.
+1. Run `knives status` in the checkout. Read the other agents' claims before you touch anything: another agent on your branch is a collision. On a fork that shares its ledger, which claims `status` lists: [docs/design.md, "`knives start`"](../../docs/design.md#knives-start); which claims refuse a start: `knives start --help`.
 2. Run `knives notch` for recent decisions, and `knives notch <branch>` before you touch a branch you do not understand. An entry at a commit the branch has since moved past is a reason to check again, not a conclusion.
 3. Record a decision worth keeping (superseded, stopped by its owner until an event, a promise to a reviewer, a PR moved), with a commit or `file:line`:
    `knives notch <branch> -m "what you decided and why" --evidence <commit-or-ref>`
@@ -60,7 +60,7 @@ Read-only investigation is exempt. Placement is your judgment, not a question fo
 ## 5. Get your workspace with `knives start`
 
 1. `knives start <branch> --why "what you are doing"` claims the branch and opens a jj workspace on it. Work only there. A `start` that pauses is waiting for another agent's claim lock: let it finish.
-2. When your active work stops, also to wait for review, run `knives finish <branch>`. It returns the claim and removes the workspace; jj keeps the work by change id, and the branch, bookmark and any upstream PR stay.
+2. When your active work stops, also to wait for review, run `knives finish <branch>`. What it keeps: `knives finish --help`.
 3. A subagent that runs as a session of its own runs knives with `KNIVES_OWNER` set to its parent's owner name (the parent reads it from its claim in `knives status` and passes it on), so its `knives start <branch>` resumes the parent's claim. The parent never releases its claim for the subagent.
 4. For a release name, `knives start <release name>` takes the release claim. A hand resolution on the release commit follows step 2 of `maintaining-fork-release`'s `references/release-wide-writes.md`.
 

@@ -94,7 +94,10 @@ pub struct Cli {
     ///
     /// The default is decided rather than fixed: an agent reading this output should
     /// not have to parse prose, and a human should not have to read a machine
-    /// format. See `output_format`.
+    /// format. A report is TOON when the environment says an agent runs the command
+    /// (`KNIVES_OWNER`, `CLAUDECODE`, `CLAUDE_CODE`, `OPENCODE`, `AGENT` or `CI` is
+    /// set) or when stdout is not a terminal, and prose otherwise. TOON and JSON
+    /// carry the same structure.
     #[arg(long, global = true)]
     pub json: bool,
     /// Force text even where a machine format would be chosen automatically.
@@ -205,6 +208,11 @@ pub enum Command {
     },
     /// Print a registry snippet for this repo. Writes nothing: registration is a trust grant, so a human pastes it.
     /// Output is TOML regardless of `--json`.
+    ///
+    /// The checkout must be a colocated jj repository (`.jj` beside `.git`) with
+    /// remotes named `upstream` and `origin`: a plain git clone, a `.jj` with no
+    /// `.git`, and a checkout missing either remote are refused. A checkout whose
+    /// `upstream` an entry already names prints `already registered as <name>`.
     Register {
         /// Repo directory. Defaults to the current directory.
         repo: Option<PathBuf>,
@@ -240,6 +248,27 @@ pub enum Command {
         no_github: bool,
     },
     /// Fetch every remote and tracked pull ref, and classify each pull request.
+    ///
+    /// Each tracked pull request gets one transition since the last sync: `new`
+    /// (nothing recorded about it yet, in any forge state, so a `new` pull request
+    /// can be merged), `unchanged` (nothing moved, also for one the last sync
+    /// recorded merged, or closed, and still so), `advanced` (its head moved while
+    /// the forge says it is open, or with no forge asked), `merged` or `closed`
+    /// (the forge says so, and the last sync did not record it so), or `reopened`
+    /// (recorded merged or closed, open now). Only `advanced`, `merged`, `closed`
+    /// and `reopened` write a ledger event, and not when the fork's ledger already
+    /// holds it as that pull request's newest. A row's `forge_state` (`open`,
+    /// `merged` or `closed`) is where the pull request stands now; the transition
+    /// is not. Under `--no-github` a row has no `forge_state`, and the transition
+    /// reads head movement alone.
+    ///
+    /// For an open pull request whose newest comment or review is newer than the
+    /// one the last sync recorded, a note says
+    /// `#<n> has comment activity newer than the last sync`. It is information and
+    /// leaves the exit at 0. It reads when a comment was made or a review was
+    /// submitted, so an edit to an older comment does not show. When the forge
+    /// cannot answer for the tracked pull requests, their comments included,
+    /// nothing is classified and the exit is 3.
     Sync {
         /// Registry name. Defaults to the repo you are standing in.
         repo: Option<String>,
@@ -251,11 +280,51 @@ pub enum Command {
         no_github: bool,
     },
     /// Pre-contribution facts for a repo. Reports; does not judge.
+    ///
+    /// It reads each convention file in the checkout (`AGENTS.md`,
+    /// `CONTRIBUTING.md`, and the pull request template under `.github/`) and
+    /// records its digest in the state file, so a later run says whether the file
+    /// changed since it was last seen.
     Preflight {
         /// Registry name. Defaults to the repo you are standing in.
         repo: Option<String>,
     },
     /// Per-branch state and the detectors.
+    ///
+    /// A branch's state is the first of these that holds: `fork-only` (stated to
+    /// have no upstream pull request), `divergent` (its bookmark has no single tip),
+    /// `landed` (its landed cell reads `in-trunk`), `conflicted` (the forge says its
+    /// open pull request conflicts), `checks-failing` (its checks failed or wait for
+    /// a maintainer's approval), `changes-requested`, `draft`, `approved`,
+    /// `awaiting-review` (an open pull request with none of these), `merged`,
+    /// `closed`, `no-pr` (the forge answered, and no pull request is associated)
+    /// and `unknown`. An open pull request whose forge answer lacks its merge
+    /// fields reads `unknown` before any of them. So approval never hides held
+    /// checks, and the state does not show every observation.
+    ///
+    /// In the text table a `-` is a missing value, never zero. `push`: `pushed`
+    /// (absent in JSON), `unpushed` (origin has no such branch), `unpushed-commits`
+    /// (the local tip is ahead of origin's), or `origin=<id>` with `behind`,
+    /// `diverged` or `unresolved`. `pr`: `#<n>`, then a state other than open,
+    /// `draft`, `(stated)`, `(activity <age>)` (the newest review or comment of an
+    /// open pull request) and each `prior #<n> <state>`. `review`: the forge's
+    /// decision, or `no-review` for an open pull request with none, a comment-only
+    /// review included. `checks`: `failing`, `action-required` (held for a
+    /// maintainer's approval, so nothing ran, even beside a green check),
+    /// `none-ran`, `pending` or `ok`. `landed`: `in-trunk`, `conflicts-with-trunk`,
+    /// `not-in-trunk`, or `landed?` where the local tip differs from origin's and
+    /// nothing was judged. `claim`: the owner, cut to 12 characters, and its kind
+    /// (`harness-session`, `workspace-derived` or `os-user`). `notch`: the newest
+    /// human note, else the newest event, as its text cut to 32 characters, its
+    /// age, the tip it was written against, and `+<n>` for the entries it hides.
+    ///
+    /// `seen`: the age of the claim's newest sighting, which is a move of its
+    /// workspace's working copy in the jj operation log, or a knives command run
+    /// under its owner name or inside its workspace (`seen.json`).
+    /// `none-since-claim`: what was read covers the whole claim and holds no
+    /// sighting. `none-within-window`: what was read does not reach back to when
+    /// the claim was taken, so it means neither "never" nor "stopped". A sighting
+    /// does not prove that work is live.
     Status {
         /// Registry name. Defaults to the repo you are standing in.
         repo: Option<String>,
@@ -303,6 +372,27 @@ pub enum Command {
     /// from inside the workspace or outside it. The claim keeps the time and the
     /// place it was taken, and a `start` with no `--why` keeps the reason it
     /// already carries.
+    ///
+    /// The claim's owner is the first of `KNIVES_OWNER`, `CLAUDE_CODE_SESSION_ID`,
+    /// `OMP_SESSION_ID` and `PI_SESSION_ID` that is set and not blank, of kind
+    /// `harness-session`. With none, inside a managed fork, it is the agent the
+    /// state file records as current, else the one owner that is no OS user among
+    /// that fork's claims, of kind `workspace-derived`. Else it is the OS user
+    /// (`$USER`), of kind `os-user`: an anonymous name, which resumes a claim only
+    /// from inside its workspace.
+    ///
+    /// A claim held under the caller's owner name and kind is resumed. So is any
+    /// claim whose workspace the caller stands in, but on a fork that shares its
+    /// ledger only on the machine that took it. `finish` hands a claim back only
+    /// for a caller whose owner name is the claim's, unless `--force`.
+    ///
+    /// Any other claim refuses the start (exit 2). The refusal names the holder,
+    /// how it was named, when and why it took the claim and its last sighting, the
+    /// claim's workspace, each process this machine sees in it, where the claim
+    /// was taken, and what those facts prove. For a claim on a shared ledger whose
+    /// activity this machine cannot read, it names the machine that took it in
+    /// place of the workspace and process lines. `--force --why` takes the claim
+    /// over.
     ///
     /// On a fork whose `repos.toml` entry names a `ledger`, the claim is a ref on
     /// that ledger's remote, so it holds on every machine that shares the ledger.
@@ -805,8 +895,10 @@ pub enum ReleaseAction {
     /// recorded, and `cut`, `include`, `drop`, `advance` and `rebase` refuse
     /// to write over a hand change it carries. The commit must have the
     /// parents of the write it replaces, plus any earlier write of the same
-    /// name a fast-forward push added. A commit finished by hand must also
-    /// have no conflicts. It is measured against that write rebuilt on the
+    /// name a fast-forward push added. It must be no workspace's working copy:
+    /// run `jj new` in that workspace first, so an edit there cannot change the
+    /// recorded commit. A commit finished by hand must also have no conflicts.
+    /// It is measured against that write rebuilt on the
     /// commit's member parents (the write itself when the commit is an older
     /// recorded write), or, where this repository lacks that write or the
     /// write's own record is marked unchecked, against a fresh merge of its

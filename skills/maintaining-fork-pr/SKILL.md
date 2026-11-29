@@ -16,7 +16,7 @@ You own one PR until merge or close; the orchestrator (`maintaining-fork-release
 ## 1. Read the notches, then claim
 
 ```sh
-knives notch <branch> --repo <repo>      # bare `knives notch` shows only 20 notes
+knives notch <branch> --repo <repo>
 knives notch --pr <number> --repo <repo>
 knives start <branch> --repo <repo> --why '<PR number>: <work>'
 ```
