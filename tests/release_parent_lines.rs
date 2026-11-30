@@ -683,6 +683,82 @@ fn adopt_writes_the_line_of_a_member_rewritten_in_place() {
 }
 
 #[test]
+fn adopt_keeps_a_first_line_that_names_another_release() {
+    // Given: the cut described again by hand under a first line that names
+    // another release, with its block and a paragraph; then alpha rewritten
+    // in place, so the release jj wrote again names alpha's old commit.
+    let (lab, home) = two_branch_cut();
+    let (alpha, beta) = (commit_at(&lab, "feat/alpha"), commit_at(&lab, "feat/beta"));
+    let message = format!(
+        "release: release/2026-07-01\n\nparent {} from feat/alpha\nparent {} from \
+         feat/beta\n\nWhy: a message reused by hand.\n",
+        alpha.as_str(),
+        beta.as_str()
+    );
+    lab.jj_work(["describe", "-r", RELEASE, "-m", &message]);
+    let old_alpha = rewrite_alpha_in_place(&lab);
+    assert_eq!(old_alpha, alpha, "the block named alpha before its rewrite");
+    let new_alpha = commit_at(&lab, "feat/alpha");
+
+    // When/Then: adopt writes alpha's line with its new commit, and every
+    // other line stays as it was, the first line included: knives checks no
+    // release name there (spec R3; plan v5, T1 row 16 and T2 row 2).
+    assert_adopt_writes_the_line_again(
+        &lab,
+        &home,
+        (
+            &format!("parent {} from feat/alpha", old_alpha.as_str()),
+            &format!("parent {} from feat/alpha", new_alpha.as_str()),
+        ),
+    );
+}
+
+#[test]
+fn adopt_keeps_a_release_first_line_with_no_block_under_it_once() {
+    // Given: the cut described again by hand with a first line that starts
+    // `release: ` and a second line that is not empty, so the message has no
+    // block (T1 row 12); then alpha rewritten in place.
+    let (lab, home) = two_branch_cut();
+    let beta = commit_at(&lab, "feat/beta");
+    lab.jj_work([
+        "describe",
+        "-r",
+        RELEASE,
+        "-m",
+        "release: release/2026-07-01\nReviewed by hand, no empty line below the first.\n",
+    ]);
+    rewrite_alpha_in_place(&lab);
+    let (held, alpha) = (commit_at(&lab, RELEASE), commit_at(&lab, "feat/alpha"));
+
+    // When
+    let adopted = knives_release(&lab, &home, &["adopt", RELEASE]);
+    show(&lab, &[RELEASE], &adopted);
+
+    // Then: the copy keeps the old first line word for word, then the block,
+    // then the rest of the old message after that first line, so the first
+    // line is written once (plan v5, T2 row 2).
+    assert_eq!(adopted.status.code(), Some(0), "{}", text(&adopted));
+    let written = commit_at(&lab, RELEASE);
+    assert_ne!(written, held, "{}", text(&adopted));
+    let repo = knives::jj::Repo::open(&lab.work).expect("open the work checkout");
+    assert_eq!(
+        repo.description_of(written.as_str())
+            .expect("read the message"),
+        format!(
+            "release: release/2026-07-01\n\nparent {} from feat/alpha\nparent {} from \
+             feat/beta\n\nReviewed by hand, no empty line below the first.\n",
+            alpha.as_str(),
+            beta.as_str()
+        )
+    );
+    assert!(
+        repo.is_metadata_rewrite(held.as_str(), written.as_str())
+            .expect("compare the commits"),
+        "the copy must hold the release's change, parents and tree"
+    );
+}
+
+#[test]
 fn adopt_records_a_published_release_as_it_is_and_names_its_false_line_once() {
     // Given: gamma, included, then squashed into, pushed to the publish
     // remote by hand.
