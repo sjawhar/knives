@@ -950,10 +950,11 @@ pub enum ReleaseAction {
     /// on a descendant of the commit, `adopt` refuses the rewrite, writes
     /// nothing and exits 3: run `jj new 'trunk()'` there first. A published
     /// commit (the publish remote holds it, a tag is on it, or a `record:
-    /// published` note names it) keeps its message: `adopt` names each false
-    /// line on stderr, and records the commit as it is or, for the newest
-    /// recorded write itself, finds nothing to adopt. The exit does not
-    /// change.
+    /// published` note names it), and one jj holds immutable (a tag on a
+    /// commit above it, say), keeps its message: `adopt` names each false
+    /// line on stderr with the reason, and records the commit as it is or,
+    /// for the newest recorded write itself, finds nothing to adopt. The exit
+    /// does not change.
     Adopt {
         /// The release name. Defaults to the release in hand.
         reference: Option<String>,

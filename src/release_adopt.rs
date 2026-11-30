@@ -21,14 +21,15 @@
 //! The commit's message holds a parent block ([`release::read_parent_block`])
 //! that jj keeps when it writes the commit again, as it does when a member
 //! is rewritten in place under it. Where the block is not true of the
-//! commit's parents and the commit is unpublished ([`is_published`]), adopt
-//! writes the message again with a true block
-//! ([`release::rewritten_parent_block`]), on a copy of the commit with its
-//! tree, parents and change ([`knives::jj::describe_commit`]), and records
-//! that copy; the newest recorded write itself is adopted that way too
-//! ([`Newest::Itself`]). Where the commit is published, adopt records it as
-//! it is, or finds nothing to adopt, as without the block, and names each
-//! false line on stderr.
+//! commit's parents and adopt may write the commit ([`kept_as_it_is`]: it
+//! is unpublished, and jj does not hold it immutable), adopt writes the
+//! message again with a true block ([`release::rewritten_parent_block`]),
+//! on a copy of the commit with its tree, parents and change
+//! ([`knives::jj::describe_commit`]), and records that copy; the newest
+//! recorded write itself is adopted that way too ([`Newest::Itself`]).
+//! Where the commit is published or jj holds it immutable, adopt records it
+//! as it is, or finds nothing to adopt, as without the block, and names
+//! each false line on stderr with the reason.
 
 use std::collections::BTreeMap;
 
@@ -301,8 +302,9 @@ struct Replaced {
     /// another machine and never pushed is not here.
     here: bool,
     /// Whether the adopted commit is this write, or it re-signed or
-    /// metaedited: an older recorded write adopted as the newest, or the
-    /// newest one re-signed or metaedited ([`Newest::Rewritten`]).
+    /// metaedited: an older recorded write adopted as the newest, the newest
+    /// one re-signed or metaedited ([`Newest::Rewritten`]), or the newest one
+    /// itself, whose parent lines adopt writes again ([`Newest::Itself`]).
     equal: bool,
     /// What the write composes, where it is the baseline a resolution is
     /// measured against ([`release::baseline_write`]): this repository holds
@@ -430,11 +432,11 @@ impl Replaced {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Newest {
     /// The write's event bears no `; unchecked:` mark, and the commit is
-    /// that write itself, its parent block true or the write published, or
-    /// that write re-signed or metaedited while the write is published
-    /// ([`is_published`]): there is nothing to adopt. Recording a copy of a
-    /// published write would make every other machine wait for a push that
-    /// moves a published name, which knives never does.
+    /// that write itself, its parent block true or the write kept as it is
+    /// ([`kept_as_it_is`]), or that write re-signed or metaedited while the
+    /// write is published ([`is_published`]): there is nothing to adopt.
+    /// Recording a copy of a published write would make every other machine
+    /// wait for a push that moves a published name, which knives never does.
     NothingToAdopt,
     /// The write's event bears no `; unchecked:` mark, the write is
     /// unpublished, and the commit is that write re-signed or metaedited:
@@ -443,9 +445,10 @@ enum Newest {
     /// and changes no content.
     Rewritten,
     /// The write's event bears no `; unchecked:` mark, the write is
-    /// unpublished, and the commit is that write itself, whose parent block
-    /// is not true of its parents ([`release::read_parent_block`]): an
-    /// older knives wrote it, or recorded a commit it did not write. Adopting
+    /// unpublished and jj does not hold it immutable ([`kept_as_it_is`]), and
+    /// the commit is that write itself, whose parent block is not true of
+    /// its parents ([`release::read_parent_block`]): an older knives wrote
+    /// it, or recorded a commit it did not write. Adopting
     /// it writes the block again on a copy of the write, with its change,
     /// parents and tree, and records that copy as it records a
     /// [`Self::Rewritten`] commit.
@@ -471,9 +474,10 @@ enum Newest {
 /// How `held` stands to the newest recorded write of its name, saying so
 /// where there is nothing to adopt ([`Newest::NothingToAdopt`]). A write
 /// whose event is marked `; unchecked:` answers [`Newest::Neither`] before
-/// the commit is read at all. Where the commit is the write itself, its
-/// parent block is read against its parents: where it is not true and the
-/// write is published, each false line is named on stderr.
+/// the commit is read at all. Where the commit is the write itself, or that
+/// write re-signed or metaedited, its parent block is read against its
+/// parents: where it is not true and the write is published, each false
+/// line is named on stderr.
 fn is_newest(repo: &RepoName, held: &Held, ledger: &[Entry]) -> anyhow::Result<Newest> {
     let Some((event, newest)) = recorded_write_events(ledger, &held.name).next() else {
         return Ok(Newest::Neither);
@@ -485,11 +489,18 @@ fn is_newest(repo: &RepoName, held: &Held, ledger: &[Entry]) -> anyhow::Result<N
     let described = release::described_write(&newest);
     if held.commit == newest.commit {
         let block = release::read_parent_block(&held.message, &held.parents);
-        if !block.is_true() && !is_published(held, ledger, &held.commit)? {
-            return Ok(Newest::Itself);
-        }
+        let kept = if block.is_true() {
+            None
+        } else {
+            match kept_as_it_is(held, ledger)? {
+                None => return Ok(Newest::Itself),
+                kept => kept,
+            }
+        };
         println!("{repo}: {shown} is at {at}, {described}; nothing to adopt");
-        name_published_false_lines(repo, held, &block.false_lines);
+        if let Some(why) = kept {
+            name_kept_false_lines(repo, held, &why, &block.false_lines);
+        }
         return Ok(Newest::NothingToAdopt);
     }
     if !held
@@ -505,7 +516,33 @@ fn is_newest(repo: &RepoName, held: &Held, ledger: &[Entry]) -> anyhow::Result<N
         "{repo}: {shown} is at {at}, {described} re-signed or metaedited (same change, parents \
          and tree); nothing to adopt"
     );
+    let block = release::read_parent_block(&held.message, &held.parents);
+    name_kept_false_lines(
+        repo,
+        held,
+        &format!("{shown} is published"),
+        &block.false_lines,
+    );
     Ok(Newest::NothingToAdopt)
+}
+
+/// Why adopt must not write `held`'s parent lines again, as a reader is
+/// told it, or `None` where it may: the commit is published
+/// ([`is_published`]), or jj holds it immutable
+/// ([`knives::jj::Repo::immutable_pin`]), read before any write.
+fn kept_as_it_is(held: &Held, ledger: &[Entry]) -> anyhow::Result<Option<String>> {
+    let shown = held.shown_name();
+    if is_published(held, ledger, &held.commit)? {
+        return Ok(Some(format!("{shown} is published")));
+    }
+    // The pin names a ref read from the repository.
+    Ok(held.opened.immutable_pin(&held.commit)?.map(|pin| {
+        format!(
+            "jj holds {shown} at {} immutable, pinned by {}",
+            held.commit.short(),
+            inline_human_text(&pin)
+        )
+    }))
 }
 
 /// Whether the recorded write `write` of `held`'s name is published, read
@@ -523,13 +560,12 @@ fn is_published(held: &Held, ledger: &[Entry], write: &CommitId) -> anyhow::Resu
 
 /// Name on stderr each of `false_lines`, the false lines of `held`'s parent
 /// block ([`release::false_parent_line_text`]), which adopt does not write
-/// again because the commit is published ([`is_published`]).
-fn name_published_false_lines(repo: &RepoName, held: &Held, false_lines: &[String]) {
+/// again for the reason `why` gives ([`kept_as_it_is`]).
+fn name_kept_false_lines(repo: &RepoName, held: &Held, why: &str, false_lines: &[String]) {
     for line in false_lines {
         eprintln!(
-            "{repo}: {}; {} is published, so its parent lines are not written again",
-            release::false_parent_line_text(&held.commit, line),
-            held.shown_name()
+            "{repo}: {}; {why}, so its parent lines are not written again",
+            release::false_parent_line_text(&held.commit, line)
         );
     }
 }
@@ -598,9 +634,10 @@ impl Adopting<'_, '_> {
 
     /// The commit's message with its parent block written again from its
     /// parents ([`release::rewritten_parent_block`]), where the block is not
-    /// true of them and the commit is unpublished ([`is_published`]). `None`
-    /// where it is true, or where the commit is published: each false line
-    /// is then named on stderr, and the commit is recorded as it is.
+    /// true of them and adopt may write it ([`kept_as_it_is`]). `None` where
+    /// it is true, or where the commit is published or jj holds it immutable:
+    /// each false line is then named on stderr, and the commit is recorded as
+    /// it is.
     fn parent_block_rewrite(
         &self,
         adoption: &Adoption<'_>,
@@ -611,10 +648,10 @@ impl Adopting<'_, '_> {
         else {
             return Ok(None);
         };
-        if !is_published(held, self.ledger, &held.commit)? {
+        let Some(why) = kept_as_it_is(held, self.ledger)? else {
             return Ok(Some(rewrite));
-        }
-        name_published_false_lines(&self.fork.name, held, &rewrite.dropped);
+        };
+        name_kept_false_lines(&self.fork.name, held, &why, &rewrite.dropped);
         Ok(None)
     }
 }
@@ -688,63 +725,51 @@ fn refuse_checked_out(
     Ok(false)
 }
 
-/// Refuse, saying why, to write `commit`'s parent lines again while a
-/// workspace's working copy rests on a descendant of it: the rewrite moves
-/// every descendant, and that working copy with it. `name` is the release
-/// it would be recorded under. `true` after refusing.
-fn refuse_working_copy_on_a_descendant(
-    repo: &RepoName,
-    opened: &Repo,
-    (name, commit): (&str, &CommitId),
-) -> anyhow::Result<bool> {
-    // The release is a name read from the repository.
-    let (shown, at) = (inline_human_text(name), commit.short());
-    let mut resting = Vec::new();
-    for (workspace, working) in opened.working_copy_commits() {
-        if working != *commit && opened.is_ancestor(commit, &working)? {
-            resting.push(inline_human_text(workspace.as_str()));
-        }
-    }
-    if resting.is_empty() {
-        return Ok(false);
-    }
-    println!(
-        "{repo}: the parent lines of {shown} at {at} are to be written again, which moves every \
-         commit on it, and the working copy of workspace {} rests on it; run `jj new 'trunk()'` \
-         there first, so the rewrite moves no working copy",
-        resting.join(", ")
-    );
-    Ok(true)
-}
-
-/// The held commit's message written again with a true parent block
-/// ([`write_parent_lines`]).
-struct ParentLinesWritten {
-    /// The new commit: the held one's tree, parents and change under the
-    /// new message.
-    commit: CommitId,
-    /// What changed in the message.
-    lines: release::RewrittenParentBlock,
-}
-
-/// Write `lines` as the message of `held`'s commit, which leaves its tree,
-/// parents and change as they are ([`knives::jj::describe_commit`]).
+/// Write `lines`, the held commit's message with a true parent block, as
+/// the message of a copy of it with its tree, parents and change
+/// ([`knives::jj::describe_commit`]); the copy, or `None` after refusing,
+/// writing nothing, where a workspace's working copy rests on a descendant
+/// of the held commit, which the rewrite would move
+/// ([`knives::jj::JjError::WorkingCopyAbove`]). The refusal is read in the
+/// view the rewrite starts from, so no working copy that moved there since
+/// adopt opened the repository escapes it.
 fn write_parent_lines(
     fork: &Fork<'_>,
     held: &Held,
-    lines: release::RewrittenParentBlock,
-) -> anyhow::Result<ParentLinesWritten> {
-    let commit = knives::jj::describe_commit(
+    lines: &release::RewrittenParentBlock,
+) -> anyhow::Result<Option<CommitId>> {
+    let operation = format!(
+        "knives: {}: write the parent lines of {} again",
+        held.name,
+        held.commit.short()
+    );
+    match knives::jj::describe_commit(
         &fork.checkout.path,
         &held.commit,
         &lines.message,
-        &format!(
-            "knives: {}: write the parent lines of {} again",
-            held.name,
-            held.commit.short()
-        ),
-    )?;
-    Ok(ParentLinesWritten { commit, lines })
+        &operation,
+    ) {
+        Ok(commit) => Ok(Some(commit)),
+        Err(knives::jj::JjError::WorkingCopyAbove { workspaces, .. }) => {
+            // The release and the workspaces are names read from the
+            // repository.
+            let resting: Vec<String> = workspaces
+                .iter()
+                .map(|workspace| inline_human_text(workspace))
+                .collect();
+            println!(
+                "{}: the parent lines of {} at {} are to be written again, which moves every \
+                 commit on it, and the working copy of workspace {} rests on it; run `jj new \
+                 'trunk()'` there first, so the rewrite moves no working copy",
+                fork.name,
+                held.shown_name(),
+                held.commit.short(),
+                resting.join(", ")
+            );
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// What adopting measured: everything the event and the report say.
@@ -1140,31 +1165,27 @@ fn adopt(
         return Ok(Exit::Incomplete);
     };
     let rewrite = adopting.parent_block_rewrite(&adoption)?;
-    if rewrite.is_some()
-        && refuse_working_copy_on_a_descendant(repo, &held.opened, (&held.name, &held.commit))?
-    {
-        return Ok(Exit::Incomplete);
-    }
-    let written = rewrite
-        .map(|lines| write_parent_lines(fork, held, lines))
-        .transpose()?;
-    let recorded = written
-        .as_ref()
-        .map_or(&held.commit, |written| &written.commit);
+    let recorded = match &rewrite {
+        None => held.commit.clone(),
+        Some(lines) => match write_parent_lines(fork, held, lines)? {
+            Some(written) => written,
+            None => return Ok(Exit::Incomplete),
+        },
+    };
     // Each earlier write that is now a visible head nothing rests on goes, as
     // after a cut: a resolution with its own change id leaves the write it
     // replaces as exactly such a head, which audit names as anonymous.
     let abandoned = knives::jj::abandon_unheld_writes(
         &fork.checkout.path,
         writes.commits(),
-        Some(recorded),
+        Some(&recorded),
         &format!(
             "knives: {}: abandon earlier writes nothing rests on",
             held.name
         ),
     )?;
-    record(&adopting, &adoption, recorded, bound)?;
-    report(&adopting, &adoption, written.as_ref());
+    record(&adopting, &adoption, &recorded, bound)?;
+    report(&adopting, &adoption, (&recorded, rewrite.as_ref()));
     report_abandoned_earlier(repo, &held.name, &abandoned.abandoned);
     report_hidden(repo, &held.name, &abandoned.hidden);
     Ok(if adoption.loses_a_member() {
@@ -1175,7 +1196,7 @@ fn adopt(
 }
 
 /// Record `recorded`, the held commit or the copy whose parent lines adopt
-/// wrote again ([`ParentLinesWritten`]), as the name's newest write: an
+/// wrote again ([`write_parent_lines`]), as the name's newest write: an
 /// edit event, which `recorded_writes`, audit and every knives that reads
 /// edit events take with no change. Its evidence is that commit, then each
 /// parent it lists ([`Adoption::provenance`]). Its `parents` are the
@@ -1289,10 +1310,9 @@ fn adopted_text(replaced: &Replaced, adoption: &Adoption<'_>) -> String {
 fn report(
     adopting: &Adopting<'_, '_>,
     adoption: &Adoption<'_>,
-    written: Option<&ParentLinesWritten>,
+    (recorded, rewrite): (&CommitId, Option<&release::RewrittenParentBlock>),
 ) {
     let (repo, held, replaced) = (&adopting.fork.name, adopting.held, adopting.replaced);
-    let recorded = written.map_or(&held.commit, |written| &written.commit);
     // Names, paths and labels are read from the repository, and the reason is
     // the caller's; each is escaped.
     println!(
@@ -1309,8 +1329,8 @@ fn report(
             replaced.write.commit.short()
         );
     }
-    if let Some(written) = written {
-        report_parent_lines(&held.commit, written);
+    if let Some(rewrite) = rewrite {
+        report_parent_lines((&held.commit, recorded), rewrite);
     }
     println!("  baseline: {}", adoption.baseline);
     let changes = &adoption.changes;
@@ -1369,17 +1389,19 @@ fn report(
 }
 
 /// Say that the parent lines of `held`, the commit adopt found, were written
-/// again from its parents as `written`'s commit, with the same change,
-/// parents and tree, then each line dropped, each line added and each line
-/// that is no parent line, kept. Each line is the repository's, escaped.
-fn report_parent_lines(held: &CommitId, written: &ParentLinesWritten) {
+/// again from its parents as `written`, with the same change, parents and
+/// tree, then each line dropped, each line added and each line that is no
+/// parent line, kept. Each line is the repository's, escaped.
+fn report_parent_lines(
+    (held, written): (&CommitId, &CommitId),
+    lines: &release::RewrittenParentBlock,
+) {
     println!(
         "  parent lines of {} written again from its parents as {} (same change, parents and \
          tree):",
         held.short(),
-        written.commit.short()
+        written.short()
     );
-    let lines = &written.lines;
     for (verb, lines) in [
         ("dropped", &lines.dropped),
         ("added", &lines.added),

@@ -1045,7 +1045,7 @@ fn every_writer_leaves_a_true_parent_block() {
         assert_eq!(output.status.code(), Some(exit), "{writer}");
         let read = knives::commands::release::read_parent_block(&message, &parents);
         assert!(
-            read.present && read.is_true(),
+            read.is_true() && !parents.is_empty(),
             "{writer}: {read:?}\n{message}"
         );
     }

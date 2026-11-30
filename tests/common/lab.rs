@@ -1763,3 +1763,28 @@ pub fn adopted_release(resolution: Resolution) -> (Lab, TempDir) {
     );
     (lab, home)
 }
+
+/// Rewrite `feat/alpha` in place, as a person does (`jj edit`, a file,
+/// `jj new`): jj writes `release/2026-08-04` again on alpha's new commit
+/// and keeps its message, whose parent block then names alpha's old commit.
+/// Returns alpha's commit before the rewrite.
+pub fn rewrite_alpha_in_place(lab: &Lab) -> knives::ids::CommitId {
+    let release = "release/2026-08-04";
+    let (alpha, before) = (commit_at(lab, "feat/alpha"), commit_at(lab, release));
+    lab.jj_work(["edit", "feat/alpha"]);
+    std::fs::write(lab.work.join("alpha.txt"), "alpha, rewritten\n").expect("rewrite alpha");
+    lab.jj_work(["new"]);
+    assert_ne!(commit_at(lab, "feat/alpha"), alpha, "jj rewrote alpha");
+    assert_ne!(commit_at(lab, release), before, "jj rewrote the release");
+    alpha
+}
+
+/// Each stderr line of `output` that names a false parent line of a
+/// release message's parent block.
+pub fn false_lines_named(output: &Output) -> Vec<String> {
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter(|line| line.contains(" holds `parent "))
+        .map(ToOwned::to_owned)
+        .collect()
+}

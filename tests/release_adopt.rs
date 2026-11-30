@@ -46,9 +46,9 @@ mod lab;
 use knives::ids::CommitId;
 use knives::ledger::{Entry, Kind, RecordedParent};
 use lab::{
-    Lab, ReleaseOutput, commit_at, conflicts_of, extend_branch, file_at_revision,
-    home_after_first_cut, knives_release, operation_ids, release_command, release_parents,
-    release_test_home,
+    Lab, ReleaseOutput, commit_at, conflicts_of, extend_branch, false_lines_named,
+    file_at_revision, home_after_first_cut, knives_release, operation_ids, release_command,
+    release_parents, release_test_home, rewrite_alpha_in_place,
 };
 
 const RELEASE: &str = "release/2026-08-04";
@@ -179,15 +179,6 @@ fn written_again_rows(
     rows
 }
 
-/// Each line of `output`'s stderr that names a false parent line.
-fn false_lines_named(output: &std::process::Output) -> Vec<String> {
-    String::from_utf8_lossy(&output.stderr)
-        .lines()
-        .filter(|line| line.contains(" holds `parent "))
-        .map(ToOwned::to_owned)
-        .collect()
-}
-
 /// The stderr line adopt writes for `line`, a false line of `commit`'s
 /// parent block, where the release `name` is published.
 fn published_false_line(name: &str, commit: &CommitId, line: &str) -> String {
@@ -197,17 +188,6 @@ fn published_false_line(name: &str, commit: &CommitId, line: &str) -> String {
          written again",
         commit.short()
     )
-}
-
-/// Rewrite alpha in place, as a person does: jj writes the release again on
-/// alpha's new commit and keeps its message. Returns alpha's commit before.
-fn rewrite_alpha_in_place(lab: &Lab) -> CommitId {
-    let (alpha, release) = (commit_at(lab, "feat/alpha"), commit_at(lab, RELEASE));
-    lab.jj_work(["edit", "feat/alpha"]);
-    std::fs::write(lab.work.join("alpha.txt"), "alpha, rewritten\n").expect("rewrite alpha");
-    lab.jj_work(["new"]);
-    assert_ne!(commit_at(lab, RELEASE), release, "jj rewrote the release");
-    alpha
 }
 
 /// `knives --json audit demo --no-github`, parsed. The release homes name an
@@ -2258,34 +2238,50 @@ fn adopt_of_the_newest_write_itself_published_names_its_false_line_and_has_nothi
 }
 
 #[test]
-fn adopt_exits_incomplete_and_records_nothing_where_jj_pins_the_release() {
+fn adopt_records_a_release_jj_pins_as_it_is_and_names_its_false_line() {
     // Given: the cut, alpha rewritten in place, then a child of the release
-    // with a tag on it, which pins the release for jj; the working copy off
-    // both.
+    // with a tag on it, which makes jj hold the release immutable; the
+    // working copy off both.
     let (lab, home, _consumer) = two_branch_cut();
-    rewrite_alpha_in_place(&lab);
+    let old_alpha = rewrite_alpha_in_place(&lab);
     let held = commit_at(&lab, RELEASE);
     lab.jj_work(["new", RELEASE, "-m", "pinned"]);
     lab.jj_work(["tag", "set", "keep/pinned", "-r", "@"]);
     lab.jj_work(["new", "main@origin"]);
-    let entries = ledger_entries(&home);
+    let entries = ledger_entries(&home).len();
 
     // When
     let output = adopt(&lab, &home, &[]);
 
-    // Then: the message cannot be written, so the adopt exits 3 with jj's
-    // refusal and records nothing.
-    assert_eq!(output.status.code(), Some(3), "{}", text(&output));
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains(&format!(
-            "knives: commit {} is immutable: pinned by tag keep/pinned\n",
+    // Then: knives must not change it, so it is recorded as it is, as before
+    // the parent block was read: exit 0, the release where it was, the event
+    // naming it; the false line is named on stderr once, with why its lines
+    // are not written again.
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    assert_eq!(commit_at(&lab, RELEASE), held, "{}", text(&output));
+    assert_eq!(ledger_entries(&home).len(), entries + 1);
+    assert_eq!(
+        newest_event(&home, RELEASE).evidence.first(),
+        Some(&held.as_str().to_owned())
+    );
+    assert_eq!(
+        false_lines_named(&output),
+        [format!(
+            "demo: the message of {} holds `parent {} from feat/alpha`, which names none of its \
+             parents as `parent <full commit id> from <source>`; jj holds {RELEASE} at {} \
+             immutable, pinned by tag keep/pinned, so its parent lines are not written again",
+            held.short(),
+            old_alpha.as_str(),
             held.short()
-        )),
+        )],
         "{}",
         text(&output)
     );
-    assert_eq!(commit_at(&lab, RELEASE), held);
-    assert_eq!(ledger_entries(&home), entries);
+    assert!(
+        !stdout(&output).contains("parent lines of"),
+        "{}",
+        text(&output)
+    );
 }
 
 #[test]
@@ -2443,4 +2439,39 @@ fn adopt_names_a_parent_no_branch_holds_by_its_id_and_one_the_trunk_holds_by_the
             beta.short()
         )
     );
+}
+
+#[test]
+fn adopt_of_a_published_writes_described_copy_names_its_false_line_and_has_nothing_to_adopt() {
+    // Given: the cut, pushed, then described again by hand with a block whose
+    // one line names no parent: a copy of a published write.
+    let (lab, home, _consumer) = two_branch_cut();
+    lab.push_branch(RELEASE);
+    lab.fetch_work();
+    let false_line = "parent 1111111111111111111111111111111111111111 from feat/gone";
+    let message = format!("release: {RELEASE}\n\n{false_line}");
+    lab.jj_work(["describe", "-r", RELEASE, "-m", message.as_str()]);
+    let held = commit_at(&lab, RELEASE);
+    let before = ledger_entries(&home);
+
+    // When
+    let output = adopt(&lab, &home, &[]);
+
+    // Then: nothing to adopt, as before, with the copy's false line named on
+    // stderr once; nothing is written.
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    assert!(
+        stdout(&output)
+            .contains("re-signed or metaedited (same change, parents and tree); nothing to adopt"),
+        "{}",
+        text(&output)
+    );
+    assert_eq!(
+        false_lines_named(&output),
+        [published_false_line(RELEASE, &held, false_line)],
+        "{}",
+        text(&output)
+    );
+    assert_eq!(ledger_entries(&home), before);
+    assert_eq!(commit_at(&lab, RELEASE), held);
 }

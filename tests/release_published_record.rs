@@ -22,7 +22,7 @@
 mod lab;
 
 use knives::ids::CommitId;
-use lab::{Lab, commit_at, knives_release, release_parents, release_test_home};
+use lab::{Lab, commit_at, false_lines_named, knives_release, release_parents, release_test_home};
 
 /// A home whose registry names `integration` the fixed release branch.
 fn fixed_home(lab: &Lab) -> tempfile::TempDir {
@@ -1716,15 +1716,6 @@ fn published_with_a_false_line(false_line: bool) -> (Lab, tempfile::TempDir, Com
     }
     let published = publish(&lab);
     (lab, home, published)
-}
-
-/// Each stderr line of `output` that names a false parent line.
-fn false_lines_named(output: &std::process::Output) -> Vec<String> {
-    String::from_utf8_lossy(&output.stderr)
-        .lines()
-        .filter(|line| line.contains(" holds `parent "))
-        .map(ToOwned::to_owned)
-        .collect()
 }
 
 /// The stderr line a cut that records `commit` writes for its false line

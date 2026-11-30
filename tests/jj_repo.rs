@@ -891,8 +891,8 @@ fn a_release_write_with_no_parents_is_refused_rather_than_done_in_place() {
 fn describing_a_commit_rewrites_its_message_and_nothing_else() {
     // Given: a merge of alpha and beta, each inserting a section above the
     // trunk's `CHANGELOG.md`, which jj leaves conflicted in the shape a
-    // release-log union resolves; a bookmark on it, and the working copy a
-    // child of it.
+    // release-log union resolves; a bookmark on it, a child of it, and the
+    // working copy off it, on the trunk.
     let lab = Lab::new();
     let base = "## [1.0.0]\n- base\n";
     lab.upstream_trunk_file("CHANGELOG.md", base);
@@ -909,7 +909,9 @@ fn describing_a_commit_rewrites_its_message_and_nothing_else() {
     );
     lab.jj_work(["new", "feat/alpha", "feat/beta", "-m", "release: merge\n"]);
     lab.jj_work(["bookmark", "create", "merge", "-r", "@"]);
-    lab.jj_work(["new"]);
+    lab.jj_work(["new", "merge", "-m", "a child"]);
+    lab.jj_work(["bookmark", "create", "child", "-r", "@"]);
+    lab.jj_work(["new", "main@origin"]);
     let opened = Repo::open(&lab.work).expect("open");
     let old = opened.resolve_commit("merge").expect("the merge");
     let conflicted = opened.conflicted_files(old.as_str()).expect("conflicts");
@@ -940,22 +942,35 @@ fn describing_a_commit_rewrites_its_message_and_nothing_else() {
         opened.change_id_of(new.as_str()).expect("change"),
         opened.change_id_of(old.as_str()).expect("old change")
     );
-    // And: the bookmark moved to it, the old commit is hidden, and the
-    // working copy, its child, now rests on it.
+    // And: the bookmark moved to it, the old commit is hidden, and its child
+    // now rests on it.
     assert_eq!(opened.resolve_commit("merge").expect("the merge"), new);
     assert!(!opened.is_visible(&old).expect("visibility"));
-    let working: Vec<CommitId> = opened
-        .working_copy_commits()
-        .into_iter()
-        .map(|(_, commit)| commit)
-        .collect();
-    let [working] = working.as_slice() else {
-        panic!("one working copy: {working:?}");
-    };
     assert_eq!(
-        opened.parent_commits(working.as_str()).expect("its parent"),
+        opened.parent_commits("child").expect("its parent"),
         std::slice::from_ref(&new)
     );
+
+    // And when: the working copy rests on its child, the rewrite refuses,
+    // names the workspace, and moves nothing.
+    lab.jj_work(["new", "child"]);
+    let refused = knives::jj::describe_commit(&lab.work, &new, "release: other", "test");
+    assert!(
+        matches!(
+            &refused,
+            Err(knives::jj::JjError::WorkingCopyAbove { workspaces, .. })
+                if workspaces == &["default".to_owned()]
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        Repo::open(&lab.work)
+            .expect("open")
+            .resolve_commit("merge")
+            .expect("the merge"),
+        new
+    );
+    lab.jj_work(["new", "main@origin"]);
 
     // And when: a tag pins it, the rewrite refuses and moves nothing.
     lab.jj_work(["tag", "set", "pinned", "-r", "merge"]);

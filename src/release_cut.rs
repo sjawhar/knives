@@ -661,10 +661,6 @@ pub(crate) fn run_release(
                     Ok(checked) => checked,
                     Err(exit) => return Ok(exit),
                 };
-                if let Some(exit) = allow_drop.settle(repo) {
-                    return Ok(exit);
-                }
-                name_false_parent_lines(repo, published, &checked.false_parent_lines);
                 let (audit, check) = (&checked.audit, &checked.check);
                 // Every recorded member the gate found the commit carries
                 // stays one, however it carries it, and so does each one whose
@@ -2953,24 +2949,23 @@ struct CheckedCut {
     /// Each member the audit read missing that `--allow-drop` named, by its
     /// label and commit: the event records the commit without those lines.
     waived: Vec<(String, CommitId)>,
-    /// Each false line of the commit's parent block, read against all of its
-    /// parents once every gate above let the commit through
-    /// ([`release::read_parent_block`]). The cut writes no commit, so it
-    /// records the commit as it is and names each line
-    /// ([`name_false_parent_lines`]); a false line changes neither the record
-    /// nor the exit.
-    false_parent_lines: Vec<String>,
 }
 
 /// Audit `cut`'s commit ([`report_cut_audit`]), then hold it against the
-/// gate's baseline ([`recorded_composition_check`]). `Err` is the exit of a
-/// refusal, already reported: nothing is recorded. A file of a fix by hand
-/// that the gate holds is the gate's to judge, not the drift check's
+/// gate's baseline ([`recorded_composition_check`]), then settle
+/// `--allow-drop` ([`AllowDrop::settle`]). `Err` is the exit of a refusal,
+/// already reported: nothing is recorded. A file of a fix by hand that the
+/// gate holds is the gate's to judge, not the drift check's
 /// ([`release::CutAudit::leave_fixes_to_gate`]). Where the commit is
 /// `waivable`, a member the audit reads missing is a drop that
 /// `--allow-drop` names by its commit ([`waived_members`]), and a refusal
-/// over such members ends with the flag of each. Only a commit both let
-/// through has its parent block read ([`CheckedCut::false_parent_lines`]).
+/// over such members ends with the flag of each.
+///
+/// The cut writes no commit, so a commit every gate let through is recorded
+/// as it is: each false line of its parent block, read against all of its
+/// parents ([`release::read_parent_block`]), is named on stderr, and it
+/// changes neither the record nor the exit. A refused commit's block is
+/// never read.
 fn checked_committed_cut(
     repo: &RepoName,
     cut: &CommittedCut<'_>,
@@ -3001,27 +2996,22 @@ fn checked_committed_cut(
         Ok(check) => check,
         Err(exit) => return Ok(Err(exit)),
     };
+    if let Some(exit) = allow_drop.settle(repo) {
+        return Ok(Err(exit));
+    }
     let message = gate.opened.description_of(cut.commit.as_str())?;
     let parents = gate.opened.parent_commits(cut.commit.as_str())?;
+    for line in release::read_parent_block(&message, &parents).false_lines {
+        eprintln!(
+            "{repo}: {}; the cut records the commit as it is and writes none",
+            release::false_parent_line_text(cut.commit, &line)
+        );
+    }
     Ok(Ok(CheckedCut {
         audit,
         check,
         waived,
-        false_parent_lines: release::read_parent_block(&message, &parents).false_lines,
     }))
-}
-
-/// Name on stderr each of `false_lines`, the false lines of the parent block
-/// of `commit`, which a cut records without writing a commit of its own
-/// ([`CheckedCut::false_parent_lines`]). Called once every gate let the
-/// commit through, `--allow-drop`'s included, so a refused cut names none.
-fn name_false_parent_lines(repo: &RepoName, commit: &CommitId, false_lines: &[String]) {
-    for line in false_lines {
-        eprintln!(
-            "{repo}: {}; the cut records the commit as it is and writes none",
-            release::false_parent_line_text(commit, line)
-        );
-    }
 }
 
 /// The members of `audit` read missing that `--allow-drop` names, each
@@ -3184,10 +3174,6 @@ fn record_hand_cut(
         Ok(checked) => checked,
         Err(exit) => return Ok(Err(exit)),
     };
-    if let Some(exit) = allow_drop.settle(repo) {
-        return Ok(Err(exit));
-    }
-    name_false_parent_lines(repo, commit, &checked.false_parent_lines);
     // The event records the members, never a parent the trunk holds.
     let cut = CompletedCut {
         name,

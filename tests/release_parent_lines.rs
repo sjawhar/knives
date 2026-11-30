@@ -35,8 +35,8 @@ mod lab;
 
 use knives::ids::CommitId;
 use lab::{
-    Lab, ReleaseOutput, adopt, commit_at, home_after_first_cut, is_visible, knives_release,
-    release_command, release_test_home, stdout, text,
+    Lab, ReleaseOutput, adopt, commit_at, false_lines_named, home_after_first_cut, is_visible,
+    knives_release, release_command, release_test_home, rewrite_alpha_in_place, stdout, text,
 };
 
 const RELEASE: &str = "release/2026-08-04";
@@ -48,19 +48,6 @@ fn two_branch_cut() -> (Lab, tempfile::TempDir) {
     lab.branch("feat/beta", "beta.txt", "beta\n");
     let (home, _consumer) = home_after_first_cut(&lab);
     (lab, home)
-}
-
-/// Rewrite alpha in place, as `hand_edit_over_a_rewritten_member` in
-/// `tests/release_adopt.rs` does: jj rewrites the release on alpha's new
-/// commit and keeps its message. Returns alpha's commit before the rewrite.
-fn rewrite_alpha_in_place(lab: &Lab) -> CommitId {
-    let (alpha, cut) = (commit_at(lab, "feat/alpha"), commit_at(lab, RELEASE));
-    lab.jj_work(["edit", "feat/alpha"]);
-    std::fs::write(lab.work.join("alpha.txt"), "alpha, rewritten\n").expect("rewrite alpha");
-    lab.jj_work(["new"]);
-    assert_ne!(commit_at(lab, "feat/alpha"), alpha, "jj rewrote alpha");
-    assert_ne!(commit_at(lab, RELEASE), cut, "jj rewrote the release");
-    alpha
 }
 
 /// A one-parent commit on the release, writing a file, described `message`,
@@ -137,6 +124,17 @@ fn adopt_row(release: &CommitId) -> String {
         "  `knives release adopt` writes the parent lines of {} again where the release is \
          not published",
         release.short()
+    )
+}
+
+/// The `members --verify` line after the false rows where the merge `merge`
+/// below the one-parent release `release` holds one.
+fn merge_row(release: &CommitId, merge: &CommitId) -> String {
+    format!(
+        "  `knives release adopt` writes only the parent lines of {}, never those of {} below \
+         it",
+        release.short(),
+        merge.short()
     )
 }
 
@@ -350,11 +348,14 @@ fn verify_names_a_false_line_of_the_merge_below_a_one_parent_release_with_the_me
 
     // Then: the merge's block, read against the merge's parents, holds the
     // false line, and the row names the merge; `adopt` writes no line of
-    // the merge, so no row says it does.
+    // the merge, and the row after it says so.
     let out = stdout(&output);
     assert_eq!(
         false_line_rows(&out),
-        [false_line_row(&merge, &line)],
+        [
+            false_line_row(&merge, &line),
+            merge_row(&commit_at(&lab, RELEASE), &merge)
+        ],
         "{out}"
     );
     assert_eq!(output.status.code(), Some(1), "{}", text(&output));
@@ -595,8 +596,13 @@ fn assert_adopt_writes_the_line_again(
         .description_of(written.as_str())
         .expect("read the message");
     assert_eq!(rewritten, message.replacen(old, new, 1));
+    // The block only: the lines after `release: <name>` and an empty line, up
+    // to the next empty line. This file runs on a checkout from before the
+    // reader, so it reads them itself.
     let named: Vec<&str> = rewritten
         .lines()
+        .skip(2)
+        .take_while(|line| !line.is_empty())
         .filter_map(|line| line.strip_prefix("parent "))
         .filter_map(|line| line.split(' ').next())
         .collect();
@@ -839,15 +845,6 @@ fn without_ids(lab: &Lab, merge: &CommitId, text: &str) -> String {
     ids.push((merge.short().to_owned(), "<merge>"));
     ids.into_iter()
         .fold(text.to_owned(), |text, (id, name)| text.replace(&id, name))
-}
-
-/// Each stderr line of `output` that names a false parent line.
-fn false_lines_named(output: &std::process::Output) -> Vec<String> {
-    String::from_utf8_lossy(&output.stderr)
-        .lines()
-        .filter(|line| line.contains(" holds `parent "))
-        .map(ToOwned::to_owned)
-        .collect()
 }
 
 #[test]
