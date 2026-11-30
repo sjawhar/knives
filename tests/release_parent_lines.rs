@@ -778,3 +778,201 @@ fn adopt_records_a_published_release_as_it_is_and_names_its_false_line_once() {
         )
     );
 }
+
+/// An id no commit of a lab has, in full and lower case.
+const NO_COMMIT: &str = "1111111111111111111111111111111111111111";
+
+/// Alpha and beta, writing `alpha` and `beta` (a file and its content)
+/// each, with no release cut, and [`RELEASE`] composed by hand as a merge
+/// of the trunk, alpha and beta, its message what `message` gives for the
+/// lab, as a person or a script composes one; the working copy is moved off
+/// it. Returns the lab, its home and the merge.
+fn composed_by_hand(
+    (alpha, beta): ((&str, &str), (&str, &str)),
+    message: impl FnOnce(&Lab) -> String,
+) -> (Lab, tempfile::TempDir, CommitId) {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", alpha.0, alpha.1);
+    lab.branch("feat/beta", beta.0, beta.1);
+    let (home, _consumer) = release_test_home(&lab);
+    let message = message(&lab);
+    lab.jj_work([
+        "new",
+        "-r",
+        "main@origin",
+        "-r",
+        "feat/alpha",
+        "-r",
+        "feat/beta",
+        "-m",
+        message.as_str(),
+    ]);
+    // The working copy is a workspace's symbol, which only jj's command line
+    // resolves.
+    let merge = CommitId::new(lab.revision(&lab.work, "@", "commit_id").trim());
+    lab.jj_work(["new", "-r", "main@origin"]);
+    assert!(is_visible(&lab, &merge), "fixture: the merge stays");
+    (lab, home, merge)
+}
+
+/// `text` with each id of `lab`'s trunk, members and `merge` (the merge
+/// recorded, and its change) replaced by a name, so two labs' event texts
+/// compare.
+fn without_ids(lab: &Lab, merge: &CommitId, text: &str) -> String {
+    let repo = knives::jj::Repo::open(&lab.work).expect("open the work checkout");
+    let change = repo
+        .change_id_of(merge.as_str())
+        .expect("read the change")
+        .short()
+        .to_owned();
+    let mut ids: Vec<(String, &str)> = vec![(change, "<change>")];
+    for (revision, name) in [
+        ("main@origin", "<trunk>"),
+        ("feat/alpha", "<alpha>"),
+        ("feat/beta", "<beta>"),
+    ] {
+        let commit = commit_at(lab, revision);
+        ids.push((commit.as_str().to_owned(), name));
+        ids.push((commit.short().to_owned(), name));
+    }
+    ids.push((merge.as_str().to_owned(), "<merge>"));
+    ids.push((merge.short().to_owned(), "<merge>"));
+    ids.into_iter()
+        .fold(text.to_owned(), |text, (id, name)| text.replace(&id, name))
+}
+
+/// Each stderr line of `output` that names a false parent line.
+fn false_lines_named(output: &std::process::Output) -> Vec<String> {
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter(|line| line.contains(" holds `parent "))
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+#[test]
+fn cut_at_records_a_hand_composed_release_as_it_is_and_names_its_false_line_on_stderr() {
+    // Given: in a series with no earlier release, a release composed by hand
+    // whose message's one parent line names no parent (k3, case 3); and
+    // (control) one whose block names alpha and beta but not the trunk.
+    let files = (("alpha.txt", "alpha\n"), ("beta.txt", "beta\n"));
+    let false_line = format!("parent {NO_COMMIT} from feat/gone");
+    let (lab, home, merge) =
+        composed_by_hand(files, |_| format!("release: {RELEASE}\n\n{false_line}"));
+    let (control_lab, control_home, control_merge) = composed_by_hand(files, |lab| {
+        format!(
+            "release: {RELEASE}\n\nparent {} from feat/alpha\nparent {} from feat/beta",
+            commit_at(lab, "feat/alpha").as_str(),
+            commit_at(lab, "feat/beta").as_str()
+        )
+    });
+
+    // When: each is recorded with `cut NAME --at`.
+    let recorded = knives_release(&lab, &home, &["cut", RELEASE, "--at", merge.as_str()]);
+    let control = knives_release(
+        &control_lab,
+        &control_home,
+        &["cut", RELEASE, "--at", control_merge.as_str()],
+    );
+    show(&lab, &[merge.as_str()], &recorded);
+
+    // Then: the false line is named on stderr once; the release is recorded
+    // as it is, exit 0, no commit made, the bookmark on the merge, the event
+    // the control's but for the ids; the control names no line.
+    assert_eq!(recorded.status.code(), Some(0), "{}", text(&recorded));
+    assert_eq!(
+        false_lines_named(&recorded),
+        [format!(
+            "demo: the message of {} holds `{false_line}`, which names none of its parents as \
+             `parent <full commit id> from <source>`; the cut records the commit as it is and \
+             writes none",
+            merge.short()
+        )],
+        "{}",
+        text(&recorded)
+    );
+    assert_eq!(control.status.code(), Some(0), "{}", text(&control));
+    assert_eq!(
+        false_lines_named(&control),
+        Vec::<String>::new(),
+        "{}",
+        text(&control)
+    );
+    assert_eq!(commit_at(&lab, RELEASE), merge, "{}", text(&recorded));
+    let (event, control_event) = (newest_event(&home), newest_event(&control_home));
+    assert_eq!(
+        event.evidence.first(),
+        Some(&merge.as_str().to_owned()),
+        "{event:?}"
+    );
+    assert_eq!(
+        without_ids(&lab, &merge, &event.text),
+        without_ids(&control_lab, &control_merge, &control_event.text)
+    );
+    assert_eq!(event.parents.len(), control_event.parents.len());
+}
+
+#[test]
+fn cut_at_of_a_commit_a_gate_refuses_names_no_false_line() {
+    // Given: a release composed by hand whose members write one file each
+    // their own way, left conflicted, and whose one parent line names no
+    // parent.
+    let false_line = format!("parent {NO_COMMIT} from feat/gone");
+    let (lab, home, merge) = composed_by_hand(
+        (("shared.txt", "alpha\n"), ("shared.txt", "beta\n")),
+        |_| format!("release: {RELEASE}\n\n{false_line}"),
+    );
+
+    // When: it is recorded.
+    let refused = knives_release(&lab, &home, &["cut", RELEASE, "--at", merge.as_str()]);
+
+    // Then: it is refused for its conflict, as before, and its block is
+    // never read.
+    assert_eq!(refused.status.code(), Some(3), "{}", text(&refused));
+    assert!(
+        stdout(&refused).contains(&format!(
+            "demo: {RELEASE} at {} still has 1 conflicted file(s)",
+            merge.short()
+        )),
+        "{}",
+        text(&refused)
+    );
+    assert_eq!(
+        false_lines_named(&refused),
+        Vec::<String>::new(),
+        "{}",
+        text(&refused)
+    );
+}
+
+#[test]
+fn cut_at_of_a_commit_the_audit_refuses_names_no_false_line() {
+    // Given: a release composed by hand whose one parent line names no
+    // parent, then edited to drop alpha's file, so it lacks alpha's line.
+    let false_line = format!("parent {NO_COMMIT} from feat/gone");
+    let (lab, home, merge) =
+        composed_by_hand((("alpha.txt", "alpha\n"), ("beta.txt", "beta\n")), |_| {
+            format!("release: {RELEASE}\n\n{false_line}")
+        });
+    lab.jj_work(["edit", merge.as_str()]);
+    std::fs::remove_file(lab.work.join("alpha.txt")).expect("drop alpha's file");
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let merge = CommitId::new(lab.revision(&lab.work, "merges()", "commit_id").trim());
+
+    // When: it is recorded.
+    let refused = knives_release(&lab, &home, &["cut", RELEASE, "--at", merge.as_str()]);
+
+    // Then: the audit refuses it, as before, and its block is never read.
+    assert_eq!(refused.status.code(), Some(3), "{}", text(&refused));
+    assert!(
+        stdout(&refused).contains("feat/alpha"),
+        "the refusal names alpha: {}",
+        text(&refused)
+    );
+    assert_eq!(
+        false_lines_named(&refused),
+        Vec::<String>::new(),
+        "{}",
+        text(&refused)
+    );
+}

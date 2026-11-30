@@ -1690,3 +1690,99 @@ fn at_records_only_a_commit_the_publish_remote_holds_newer_than_the_newest_write
     }
     assert_eq!(entries(&home).len(), before);
 }
+
+/// An id no commit of a lab has, in full and lower case.
+const NO_COMMIT: &str = "1111111111111111111111111111111111111111";
+
+/// [`published_over_the_first_cut`] keeping every line, with the published
+/// merge's message given a parent block whose one line names no parent when
+/// `false_line` holds; else its message is the one `compose` writes, with
+/// no block. Returns the lab, its home and the published merge.
+fn published_with_a_false_line(false_line: bool) -> (Lab, tempfile::TempDir, CommitId) {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "{}", both(&first));
+    publish(&lab);
+    lab.branch("feat/gamma", "gamma.txt", "gamma one\ngamma two\n");
+    compose(&lab, &["integration", "feat/gamma"], |_| {});
+    if false_line {
+        let message = format!(
+            "release: integration\n\nparent {NO_COMMIT} from feat/gone\n\nintegration, composed \
+             by hand"
+        );
+        lab.jj_work(["describe", "-r", "integration", "-m", message.as_str()]);
+    }
+    let published = publish(&lab);
+    (lab, home, published)
+}
+
+/// Each stderr line of `output` that names a false parent line.
+fn false_lines_named(output: &std::process::Output) -> Vec<String> {
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter(|line| line.contains(" holds `parent "))
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+/// The stderr line a cut that records `commit` writes for its false line
+/// `parent <NO_COMMIT> from feat/gone`.
+fn recorded_false_line(commit: &CommitId) -> String {
+    format!(
+        "demo: the message of {} holds `parent {NO_COMMIT} from feat/gone`, which names none of \
+         its parents as `parent <full commit id> from <source>`; the cut records the commit as it \
+         is and writes none",
+        commit.short()
+    )
+}
+
+#[test]
+fn a_fixed_branchs_cut_records_its_published_commit_as_it_is_and_names_its_false_line() {
+    for args in [&["cut"][..], &["cut", "--at", "integration@origin"][..]] {
+        // Given: a published merge whose message's one parent line names no
+        // parent, and (control) the same merge with no block.
+        let (lab, home, published) = published_with_a_false_line(true);
+        let (control_lab, control_home, control_published) = published_with_a_false_line(false);
+
+        // When: the fixed branch's cut records it, plain or with `--at`.
+        let recorded = knives_release(&lab, &home, args);
+        let control = knives_release(&control_lab, &control_home, args);
+
+        // Then: the false line is named on stderr once, and the commit is
+        // recorded as it is: the exit is the control's, no commit is made,
+        // and the event names the published commit and not the line.
+        let out = both(&recorded);
+        assert_eq!(
+            false_lines_named(&recorded),
+            [recorded_false_line(&published)],
+            "{args:?}: {out}"
+        );
+        assert_eq!(
+            false_lines_named(&control),
+            Vec::<String>::new(),
+            "{args:?}: {}",
+            both(&control)
+        );
+        assert_ne!(recorded.status.code(), Some(3), "{args:?}: {out}");
+        assert_eq!(
+            recorded.status.code(),
+            control.status.code(),
+            "{args:?}: {out}\n{}",
+            both(&control)
+        );
+        assert_eq!(commit_at(&lab, "integration"), published, "{args:?}: {out}");
+        let event = newest_event(&home);
+        assert_eq!(
+            event.evidence.first(),
+            Some(&published.as_str().to_owned()),
+            "{args:?}: {event:?}"
+        );
+        assert!(!event.text.contains(NO_COMMIT), "{args:?}: {event:?}");
+        assert_eq!(
+            newest_event(&control_home).evidence.first(),
+            Some(&control_published.as_str().to_owned())
+        );
+    }
+}
