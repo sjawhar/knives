@@ -1779,12 +1779,49 @@ pub fn rewrite_alpha_in_place(lab: &Lab) -> knives::ids::CommitId {
     alpha
 }
 
+/// What every line that names a false parent line says of it, after the
+/// line itself.
+pub const NAMES_NO_PARENT: &str =
+    "which names none of its parents as `parent <full commit id> from <source>`";
+
 /// Each stderr line of `output` that names a false parent line of a
 /// release message's parent block.
 pub fn false_lines_named(output: &Output) -> Vec<String> {
     String::from_utf8_lossy(&output.stderr)
         .lines()
-        .filter(|line| line.contains(" holds `parent "))
+        .filter(|line| line.contains(NAMES_NO_PARENT))
         .map(ToOwned::to_owned)
         .collect()
+}
+
+/// The stderr line that names `line`, a false line of `commit`'s parent
+/// block, then `tail`: why its parent lines are not written again, or what
+/// the cut does instead.
+pub fn false_line_named(commit: &knives::ids::CommitId, line: &str, tail: &str) -> String {
+    format!(
+        "demo: the message of {} holds `{line}`, {NAMES_NO_PARENT}; {tail}",
+        commit.short()
+    )
+}
+
+/// Print `revision`'s commit, its parents and each line of its message that
+/// starts `parent`, for a failing assertion to show. Returns its message and
+/// its parents.
+pub fn print_parent_lines(lab: &Lab, revision: &str) -> (String, Vec<knives::ids::CommitId>) {
+    let repo = knives::jj::Repo::open(&lab.work).expect("open the work checkout");
+    let message = repo.description_of(revision).expect("read the message");
+    let parents = repo.parent_commits(revision).expect("read the parents");
+    println!(
+        "{revision} at {}: parents {}",
+        repo.resolve_commit(revision).expect("resolve the revision"),
+        parents
+            .iter()
+            .map(knives::ids::CommitId::as_str)
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    for line in message.lines().filter(|line| line.starts_with("parent")) {
+        println!("  {line}");
+    }
+    (message, parents)
 }

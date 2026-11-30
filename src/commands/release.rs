@@ -2700,9 +2700,9 @@ pub fn gather_members(
 ///
 /// One row for each ([`false_parent_line_text`]), then what `knives release
 /// adopt` does with them: where the release commit itself holds one, adopt
-/// writes its lines again where the release is not published; where the
-/// merge below it does, adopt leaves that merge's lines as they are, since
-/// it writes only the release commit's.
+/// writes its lines again where the release is unpublished and jj does not
+/// hold it immutable; where the merge below it does, adopt leaves that
+/// merge's lines as they are, since it writes only the release commit's.
 fn false_parent_rows(report: &MembersReport) -> Vec<String> {
     let mut rows: Vec<String> = report
         .false_parent_lines
@@ -2721,7 +2721,7 @@ fn false_parent_rows(report: &MembersReport) -> Vec<String> {
     {
         rows.push(format!(
             "  `knives release adopt` writes the parent lines of {} again where the release \
-             is not published",
+             is unpublished and jj does not hold it immutable",
             report.commit.short()
         ));
     }
@@ -3828,10 +3828,10 @@ mod tests {
     fn parent_block_reads_spaces_or_tabs_between_a_lines_words() {
         // Given: alpha's line with two spaces after `parent` and a tab and a
         // space between its id and `from`; beta's line `parentx`, which is
-        // no parent line, and its own line.
+        // no parent line, and its own line with a tab after each word.
         let message = format!(
             "release: release/2026-08-04\n\nparent  {ALPHA}\t from feat/alpha\nparentx {BETA} \
-             from feat/beta\nparent {BETA} from feat/beta"
+             from feat/beta\nparent\t{BETA}\tfrom\tfeat/beta"
         );
 
         // When/Then: alpha's line names alpha, and `parentx` is no line.

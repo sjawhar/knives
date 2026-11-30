@@ -2,7 +2,8 @@
 //! the lines after `release: <name>` and an empty line, each
 //! `parent <full commit id> from <source>`. A line whose id is no parent of
 //! the commit is false, and `--verify` names it, says that `knives release
-//! adopt` writes the lines again where the release is not published, and
+//! adopt` writes the lines again where the release is unpublished and jj does
+//! not hold it immutable, and
 //! exits 1, as it does where a member was rewritten in place after a knives
 //! write and jj rewrote the release on the member's new commit with the old
 //! message, pushed and adopted or not. A parent with no line is no finding.
@@ -22,7 +23,7 @@
 //!
 //! It runs on a checkout from before the fix too, with this change's
 //! `tests/common/lab.rs`: it uses only what the library had before the
-//! reader, and the helpers it takes from `lab.rs` use only that too.
+//! reader, and so does all of `lab.rs`, which the file builds whole.
 
 #![allow(
     clippy::expect_used,
@@ -36,9 +37,9 @@ mod lab;
 
 use knives::ids::CommitId;
 use lab::{
-    Lab, ReleaseOutput, adopt, commit_at, false_lines_named, home_after_first_cut, is_visible,
-    knives_release, release_command, release_test_home, rewrite_alpha_in_place, stdout, text,
-    verify,
+    Lab, NAMES_NO_PARENT, ReleaseOutput, adopt, commit_at, false_line_named, false_lines_named,
+    home_after_first_cut, is_visible, knives_release, print_parent_lines, release_command,
+    release_test_home, rewrite_alpha_in_place, stdout, text, verify,
 };
 
 const RELEASE: &str = "release/2026-08-04";
@@ -80,24 +81,8 @@ fn members_json(
 /// Print what a failing assertion needs: each of `revisions`' parent lines
 /// beside its parents as jj reads them, then the command's output.
 fn show(lab: &Lab, revisions: &[&str], output: &std::process::Output) {
-    let repo = knives::jj::Repo::open(&lab.work).expect("open the work checkout");
     for revision in revisions {
-        let message = repo.description_of(revision).expect("read the message");
-        let parents = repo.parent_commits(revision).expect("read the parents");
-        println!(
-            "{revision} at {}: parents {}",
-            repo.resolve_commit(revision)
-                .expect("resolve the revision")
-                .as_str(),
-            parents
-                .iter()
-                .map(CommitId::as_str)
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
-        for line in message.lines().filter(|line| line.starts_with("parent")) {
-            println!("  {line}");
-        }
+        print_parent_lines(lab, revision);
     }
     println!("{}", text(output));
 }
@@ -105,8 +90,7 @@ fn show(lab: &Lab, revisions: &[&str], output: &std::process::Output) {
 /// The `members --verify` row of the false line `line` in `commit`'s message.
 fn false_line_row(commit: &CommitId, line: &str) -> String {
     format!(
-        "!! the message of {} holds `{line}`, which names none of its parents as \
-         `parent <full commit id> from <source>`",
+        "!! the message of {} holds `{line}`, {NAMES_NO_PARENT}",
         commit.short()
     )
 }
@@ -116,7 +100,7 @@ fn false_line_row(commit: &CommitId, line: &str) -> String {
 fn adopt_row(release: &CommitId) -> String {
     format!(
         "  `knives release adopt` writes the parent lines of {} again where the release is \
-         not published",
+         unpublished and jj does not hold it immutable",
         release.short()
     )
 }
@@ -726,11 +710,10 @@ fn adopt_records_a_published_release_as_it_is_and_names_its_false_line_once() {
     assert_eq!(commit_at(&lab, RELEASE), held, "{}", text(&adopted));
     assert_eq!(
         false_lines_named(&adopted),
-        [format!(
-            "demo: the message of {} holds `{old}`, which names none of its parents as `parent \
-             <full commit id> from <source>`; {RELEASE} is published, so its parent lines are not \
-             written again",
-            held.short()
+        [false_line_named(
+            &held,
+            &old,
+            &format!("{RELEASE} is published, so its parent lines are not written again")
         )],
         "{}",
         text(&adopted)
@@ -842,7 +825,7 @@ fn without_ids(lab: &Lab, merge: &CommitId, text: &str) -> String {
 #[test]
 fn cut_at_records_a_hand_composed_release_as_it_is_and_names_its_false_line_on_stderr() {
     // Given: in a series with no earlier release, a release composed by hand
-    // whose message's one parent line names no parent (k3, case 3); and
+    // whose message's one parent line names no parent; and
     // (control) one whose block names alpha and beta but not the trunk.
     let files = (("alpha.txt", "alpha\n"), ("beta.txt", "beta\n"));
     let false_line = format!("parent {NO_COMMIT} from feat/gone");
@@ -871,11 +854,10 @@ fn cut_at_records_a_hand_composed_release_as_it_is_and_names_its_false_line_on_s
     assert_eq!(recorded.status.code(), Some(0), "{}", text(&recorded));
     assert_eq!(
         false_lines_named(&recorded),
-        [format!(
-            "demo: the message of {} holds `{false_line}`, which names none of its parents as \
-             `parent <full commit id> from <source>`; the cut records the commit as it is and \
-             writes none",
-            merge.short()
+        [false_line_named(
+            &merge,
+            &false_line,
+            "the cut records the commit as it is and writes none"
         )],
         "{}",
         text(&recorded)

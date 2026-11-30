@@ -46,9 +46,9 @@ mod lab;
 use knives::ids::CommitId;
 use knives::ledger::{Entry, Kind, RecordedParent};
 use lab::{
-    Lab, ReleaseOutput, commit_at, conflicts_of, extend_branch, false_lines_named,
-    file_at_revision, home_after_first_cut, knives_release, operation_ids, release_command,
-    release_parents, release_test_home, rewrite_alpha_in_place,
+    Lab, ReleaseOutput, commit_at, conflicts_of, extend_branch, false_line_named,
+    false_lines_named, file_at_revision, home_after_first_cut, knives_release, operation_ids,
+    release_command, release_parents, release_test_home, rewrite_alpha_in_place,
 };
 
 const RELEASE: &str = "release/2026-08-04";
@@ -182,12 +182,34 @@ fn written_again_rows(
 /// The stderr line adopt writes for `line`, a false line of `commit`'s
 /// parent block, where the release `name` is published.
 fn published_false_line(name: &str, commit: &CommitId, line: &str) -> String {
-    format!(
-        "demo: the message of {} holds `{line}`, which names none of its parents as `parent \
-         <full commit id> from <source>`; {name} is published, so its parent lines are not \
-         written again",
-        commit.short()
+    false_line_named(
+        commit,
+        line,
+        &format!("{name} is published, so its parent lines are not written again"),
     )
+}
+
+/// The stderr line adopt writes for `line`, a false line of `commit`'s
+/// parent block, where [`pin_by_a_tagged_child`] makes jj hold the release
+/// immutable.
+fn pinned_false_line(commit: &CommitId, line: &str) -> String {
+    false_line_named(
+        commit,
+        line,
+        &format!(
+            "jj holds {RELEASE} at {} immutable, pinned by tag keep/pinned, so its parent \
+             lines are not written again",
+            commit.short()
+        ),
+    )
+}
+
+/// Make jj hold the release immutable: a child of it with the tag
+/// `keep/pinned` on it, then the working copy moved off both.
+fn pin_by_a_tagged_child(lab: &Lab) {
+    lab.jj_work(["new", RELEASE, "-m", "pinned"]);
+    lab.jj_work(["tag", "set", "keep/pinned", "-r", "@"]);
+    lab.jj_work(["new", "main@origin"]);
 }
 
 /// `knives --json audit demo --no-github`, parsed. The release homes name an
@@ -2240,9 +2262,7 @@ fn adopt_of_the_newest_write_itself_jj_pins_names_its_false_line_and_has_nothing
     // of it with a tag on it, which makes jj hold the release immutable; the
     // working copy off both.
     let (lab, home, held, false_line) = recorded_with_a_false_line(false);
-    lab.jj_work(["new", RELEASE, "-m", "pinned"]);
-    lab.jj_work(["tag", "set", "keep/pinned", "-r", "@"]);
-    lab.jj_work(["new", "main@origin"]);
+    pin_by_a_tagged_child(&lab);
     let entries = ledger_entries(&home);
 
     // When
@@ -2262,12 +2282,7 @@ fn adopt_of_the_newest_write_itself_jj_pins_names_its_false_line_and_has_nothing
     );
     assert_eq!(
         false_lines_named(&output),
-        [format!(
-            "demo: the message of {0} holds `{false_line}`, which names none of its parents as \
-             `parent <full commit id> from <source>`; jj holds {RELEASE} at {0} immutable, \
-             pinned by tag keep/pinned, so its parent lines are not written again",
-            held.short()
-        )],
+        [pinned_false_line(&held, &false_line)],
         "{}",
         text(&output)
     );
@@ -2283,9 +2298,7 @@ fn adopt_records_a_release_jj_pins_as_it_is_and_names_its_false_line() {
     let (lab, home, _consumer) = two_branch_cut();
     let old_alpha = rewrite_alpha_in_place(&lab);
     let held = commit_at(&lab, RELEASE);
-    lab.jj_work(["new", RELEASE, "-m", "pinned"]);
-    lab.jj_work(["tag", "set", "keep/pinned", "-r", "@"]);
-    lab.jj_work(["new", "main@origin"]);
+    pin_by_a_tagged_child(&lab);
     let entries = ledger_entries(&home).len();
 
     // When
@@ -2304,13 +2317,9 @@ fn adopt_records_a_release_jj_pins_as_it_is_and_names_its_false_line() {
     );
     assert_eq!(
         false_lines_named(&output),
-        [format!(
-            "demo: the message of {} holds `parent {} from feat/alpha`, which names none of its \
-             parents as `parent <full commit id> from <source>`; jj holds {RELEASE} at {} \
-             immutable, pinned by tag keep/pinned, so its parent lines are not written again",
-            held.short(),
-            old_alpha.as_str(),
-            held.short()
+        [pinned_false_line(
+            &held,
+            &format!("parent {} from feat/alpha", old_alpha.as_str())
         )],
         "{}",
         text(&output)

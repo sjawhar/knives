@@ -22,7 +22,10 @@
 mod lab;
 
 use knives::ids::CommitId;
-use lab::{Lab, commit_at, false_lines_named, knives_release, release_parents, release_test_home};
+use lab::{
+    Lab, commit_at, false_line_named, false_lines_named, knives_release, release_parents,
+    release_test_home,
+};
 
 /// A home whose registry names `integration` the fixed release branch.
 fn fixed_home(lab: &Lab) -> tempfile::TempDir {
@@ -1721,11 +1724,10 @@ fn published_with_a_false_line(false_line: bool) -> (Lab, tempfile::TempDir, Com
 /// The stderr line a cut that records `commit` writes for its false line
 /// `parent <NO_COMMIT> from feat/gone`.
 fn recorded_false_line(commit: &CommitId) -> String {
-    format!(
-        "demo: the message of {} holds `parent {NO_COMMIT} from feat/gone`, which names none of \
-         its parents as `parent <full commit id> from <source>`; the cut records the commit as it \
-         is and writes none",
-        commit.short()
+    false_line_named(
+        commit,
+        &format!("parent {NO_COMMIT} from feat/gone"),
+        "the cut records the commit as it is and writes none",
     )
 }
 

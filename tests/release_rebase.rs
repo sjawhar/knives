@@ -29,7 +29,8 @@ use forge_shim::{install_snapshot_gh, path_with_gh_shim, pull_record};
 use knives::jj::Repo;
 use lab::{
     Lab, ReleaseOutput, commit_at, extend_branch, file_at_revision, knives_release, knives_start,
-    release_command, release_parents, release_test_home, release_test_home_pinned,
+    print_parent_lines, release_command, release_parents, release_test_home,
+    release_test_home_pinned,
 };
 use release_forge::{
     ReleaseWithSnapshotForgeInput, knives_release_with_forge, release_with_snapshot_forge,
@@ -968,25 +969,7 @@ fn message_and_parents(
     release: &str,
     output: &std::process::Output,
 ) -> (String, Vec<knives::ids::CommitId>) {
-    let repo = Repo::open(&lab.work).expect("open the work checkout");
-    let message = repo
-        .description_of(release)
-        .expect("read the release's message");
-    let parents = repo
-        .parent_commits(release)
-        .expect("read the release's parents");
-    println!(
-        "{release} at {}: parents {}",
-        repo.resolve_commit(release).expect("resolve the release"),
-        parents
-            .iter()
-            .map(knives::ids::CommitId::as_str)
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
-    for line in message.lines().filter(|line| line.starts_with("parent")) {
-        println!("  {line}");
-    }
+    let (message, parents) = print_parent_lines(lab, release);
     println!(
         "stdout: {}\nstderr: {}",
         String::from_utf8_lossy(&output.stdout),
