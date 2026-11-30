@@ -2387,8 +2387,21 @@ pub struct MembersReport {
     /// phrasing, and each member's lines ([`CutAudit::members`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audit: Option<CutAudit>,
+    /// Each false line of the release commit's parent block read against
+    /// its parents, then of the merge below it where `--verify` read the
+    /// members there, each with the commit whose message holds it
+    /// ([`read_parent_block`]). Read under `--verify` only: empty without it.
+    pub false_parent_lines: Vec<FalseParentLine>,
     pub notes: Vec<String>,
     pub problems: Vec<String>,
+}
+
+/// A false line of a parent block ([`ParentBlock::false_lines`]) and the
+/// commit whose message holds it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct FalseParentLine {
+    pub commit: CommitId,
+    pub line: String,
 }
 
 /// Gather one parent's current holders, descendants, and trunk relation. A
@@ -2513,29 +2526,57 @@ fn release_replaced(
     })
 }
 
-/// The commits that name a release's members for `--verify`: its own
-/// `parents`, or, for a release whose commit has one parent (a hand edit on
-/// top of its cut), the parents of the nearest merge on its first-parent
-/// line that `trunk` does not reach. With no such merge, its own parents.
-fn composing_parents(
+/// The merge that names a release's members for `--verify`, with its
+/// parents: for a release whose commit has one parent (a hand edit on top of
+/// its cut), the nearest merge on its first-parent line that `trunk` does not
+/// reach. `None` for a release with other than one parent, or with no such
+/// merge: its own parents name its members.
+fn composing_merge(
     opened: &Repo,
     parents: &[CommitId],
     trunk: &CommitId,
-) -> anyhow::Result<Vec<CommitId>> {
-    let mut below = parents.to_vec();
+) -> anyhow::Result<Option<(CommitId, Vec<CommitId>)>> {
+    let [only] = parents else {
+        return Ok(None);
+    };
+    let mut only = only.clone();
     loop {
-        let [only] = below.as_slice() else {
-            return Ok(if below.len() > 1 {
-                below
-            } else {
-                parents.to_vec()
-            });
-        };
-        if opened.is_ancestor(only, trunk)? {
-            return Ok(parents.to_vec());
+        if opened.is_ancestor(&only, trunk)? {
+            return Ok(None);
         }
-        below = opened.parent_commits(only.as_str())?;
+        let below = opened.parent_commits(only.as_str())?;
+        match below.as_slice() {
+            [] => return Ok(None),
+            [next] => only = next.clone(),
+            _ => return Ok(Some((only, below))),
+        }
     }
+}
+
+/// The false lines `--verify` reads ([`read_parent_block`]): the release
+/// `commit`'s parent block against its own `parents`, then, where it read
+/// the members from the merge below it ([`composing_merge`]), that merge's
+/// block against the merge's parents.
+fn false_parent_lines(
+    opened: &Repo,
+    (commit, parents): (&CommitId, &[CommitId]),
+    merge: Option<&(CommitId, Vec<CommitId>)>,
+) -> anyhow::Result<Vec<FalseParentLine>> {
+    let mut lines = Vec::new();
+    let merge = merge.map(|(merge, below)| (merge, below.as_slice()));
+    for (commit, parents) in std::iter::once((commit, parents)).chain(merge) {
+        let message = opened.description_of(commit.as_str())?;
+        lines.extend(
+            read_parent_block(&message, parents)
+                .false_lines
+                .into_iter()
+                .map(|line| FalseParentLine {
+                    commit: commit.clone(),
+                    line,
+                }),
+        );
+    }
+    Ok(lines)
 }
 
 /// Gather the parents, holders, and optional content audit for a named release.
@@ -2549,8 +2590,10 @@ fn composing_parents(
 /// and the report says so per member; a member whose lines the tree does
 /// not hold otherwise reads as missing, however the release came to drop
 /// them. A release whose commit is a hand edit on top of its cut is
-/// verified through that cut's parents ([`composing_parents`]): its rows
-/// are those, and a note says so.
+/// verified through that cut's parents ([`composing_merge`]): its rows
+/// are those, and a note says so. `verify` also reads the false lines of the
+/// release commit's parent block, and of that cut's
+/// ([`false_parent_lines`]).
 pub fn gather_members(
     opened: &Repo,
     fork: &Fork<'_>,
@@ -2584,19 +2627,25 @@ pub fn gather_members(
     });
     let writes = EarlierWrites::read(opened, release.as_str(), ledger, published)?;
     let mut notes = Vec::new();
-    let read = match (&trunk, verify) {
-        (Some(trunk), true) => composing_parents(opened, &parents, trunk)?,
-        _ => parents.clone(),
+    let composing = match (&trunk, verify) {
+        (Some(trunk), true) => composing_merge(opened, &parents, trunk)?,
+        _ => None,
     };
-    if read != parents {
+    let read = composing.as_ref().map_or(&parents, |(_, below)| below);
+    if composing.is_some() {
         notes.push(format!(
             "{} has one parent; --verify reads the members of the merge below it",
             commit.short()
         ));
     }
+    let false_parent_lines = if verify {
+        false_parent_lines(opened, (&commit, &parents), composing.as_ref())?
+    } else {
+        Vec::new()
+    };
     let members = parent_rows(
         opened,
-        (release_parents(&tips, &read), &writes),
+        (release_parents(&tips, read), &writes),
         (trunk.as_ref(), &successions),
     )?;
     let audit = if verify {
@@ -2641,9 +2690,41 @@ pub fn gather_members(
         parent_count,
         members,
         audit,
+        false_parent_lines,
         notes,
         problems,
     })
+}
+
+/// The rows of a members report's false parent lines.
+///
+/// One row for each ([`false_parent_line_text`]), then, where the release
+/// commit itself holds one, what `knives release adopt` does with its lines:
+/// it writes the lines of the release commit, never those of the merge below
+/// it.
+fn false_parent_rows(report: &MembersReport) -> Vec<String> {
+    let mut rows: Vec<String> = report
+        .false_parent_lines
+        .iter()
+        .map(|false_line| {
+            format!(
+                "!! {}",
+                false_parent_line_text(&false_line.commit, &false_line.line)
+            )
+        })
+        .collect();
+    if report
+        .false_parent_lines
+        .iter()
+        .any(|false_line| false_line.commit == report.commit)
+    {
+        rows.push(format!(
+            "  `knives release adopt` writes the parent lines of {} again where the release \
+             is not published",
+            report.commit.short()
+        ));
+    }
+    rows
 }
 
 /// Render the gathered parent state and optional audit in the cut command's words.
@@ -2731,6 +2812,7 @@ pub fn render_members(report: &MembersReport) -> String {
         );
         lines.extend(audit.words_lines());
     }
+    lines.extend(false_parent_rows(report));
     // A note quotes jj, the forge or a consumer's pin files; the report keeps
     // the raw text for `--json`, and this line is the one a terminal reads.
     lines.extend(
@@ -3334,6 +3416,10 @@ mod tests {
                 unexplained: vec![raw.to_owned()],
                 ..CutAudit::default()
             }),
+            false_parent_lines: vec![FalseParentLine {
+                commit: CommitId::new(PUBLISHED),
+                line: format!("parent {raw} from feat/alpha"),
+            }],
             notes: vec![raw.to_owned()],
             problems: Vec::new(),
         };
@@ -3341,8 +3427,8 @@ mod tests {
         assert!(!rendered.contains('\u{7}'), "{rendered}");
         assert_eq!(
             rendered.matches("src/a\u{fffd}b.rs").count(),
-            2,
-            "the unexplained diff path and the note: {rendered}"
+            3,
+            "the unexplained diff path, the false parent line and the note: {rendered}"
         );
     }
 
@@ -3351,6 +3437,382 @@ mod tests {
         let rendered = conflict_guidance("release/2026-08-30", &["src/a\u{7}b.rs".to_owned()], &[]);
         assert!(!rendered.contains('\u{7}'), "{rendered}");
         assert!(rendered.contains("src/a\u{fffd}b.rs"), "{rendered}");
+    }
+
+    /// Two parents of a release, and a commit that is neither.
+    const ALPHA: &str = "1f0c3d9b2a8e47c6b5d4e3f2a1b0c9d8e7f6a5b4";
+    const BETA: &str = "7e6d5c4b3a291807f6e5d4c3b2a1908f7e6d5c4b";
+    const NOT_A_PARENT: &str = "b854636e0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+
+    fn alpha_and_beta() -> Vec<CommitId> {
+        vec![CommitId::new(ALPHA), CommitId::new(BETA)]
+    }
+
+    /// The [`ParentBlock`] of a message with a block.
+    fn block(false_lines: &[&str], missing: &[&str]) -> ParentBlock {
+        ParentBlock {
+            present: true,
+            false_lines: false_lines.iter().map(ToString::to_string).collect(),
+            missing: missing.iter().copied().map(CommitId::new).collect(),
+        }
+    }
+
+    /// The [`ParentBlock`] of a message with no block.
+    fn no_block() -> ParentBlock {
+        ParentBlock {
+            present: false,
+            false_lines: Vec::new(),
+            missing: alpha_and_beta(),
+        }
+    }
+
+    #[test]
+    fn parent_block_with_a_line_per_parent_is_true() {
+        // Given: a cut's message, as `Cut::message` writes it.
+        let message = format!(
+            "release: release/2026-08-04\n\nparent {ALPHA} from feat/alpha\nparent {BETA} from \
+             feat/beta"
+        );
+        let cut = Cut::from_carried(
+            "release/2026-08-04".to_owned(),
+            &[
+                ("feat/alpha".to_owned(), CommitId::new(ALPHA)),
+                ("feat/beta".to_owned(), CommitId::new(BETA)),
+            ],
+        );
+
+        // When/Then: it is true, and it is what a cut writes.
+        let read = read_parent_block(&message, &alpha_and_beta());
+        assert_eq!(read, block(&[], &[]));
+        assert!(read.is_true());
+        assert_eq!(cut.message(), message);
+    }
+
+    #[test]
+    fn parent_block_a_full_id_that_is_no_parent_is_false() {
+        // Given: alpha's line names the commit alpha was before it was
+        // rewritten in place.
+        let message = format!(
+            "release: release/2026-08-04\n\nparent {NOT_A_PARENT} from feat/alpha\nparent {BETA} \
+             from feat/beta\n"
+        );
+
+        // When/Then: that line is false, and alpha has no line.
+        let read = read_parent_block(&message, &alpha_and_beta());
+        assert_eq!(
+            read,
+            block(
+                &[&format!("parent {NOT_A_PARENT} from feat/alpha")],
+                &[ALPHA]
+            )
+        );
+        assert!(!read.is_true());
+    }
+
+    #[test]
+    fn parent_block_a_twelve_character_prefix_of_a_parent_is_false() {
+        let prefix = CommitId::new(ALPHA).short().to_owned();
+        let message = format!(
+            "release: release/2026-08-04\n\nparent {prefix} from feat/alpha\nparent {BETA} from \
+             feat/beta\n"
+        );
+
+        assert_eq!(
+            read_parent_block(&message, &alpha_and_beta()),
+            block(&[&format!("parent {prefix} from feat/alpha")], &[ALPHA])
+        );
+    }
+
+    #[test]
+    fn parent_block_a_parent_id_in_upper_case_is_false() {
+        let upper = ALPHA.to_uppercase();
+        let message = format!(
+            "release: release/2026-08-04\n\nparent {upper} from feat/alpha\nparent {BETA} from \
+             feat/beta\n"
+        );
+
+        assert_eq!(
+            read_parent_block(&message, &alpha_and_beta()),
+            block(&[&format!("parent {upper} from feat/alpha")], &[ALPHA])
+        );
+    }
+
+    #[test]
+    fn parent_block_a_line_with_no_from_or_no_id_is_false() {
+        // Given: as a cut, plus a line with an id and no `from`, and a line
+        // `parent ` with no id, which reads as `parent` once its trailing
+        // space is dropped.
+        let message = format!(
+            "release: release/2026-08-04\n\nparent {ALPHA} from feat/alpha\nparent {BETA} from \
+             feat/beta\nparent {ALPHA}\nparent \n"
+        );
+
+        assert_eq!(
+            read_parent_block(&message, &alpha_and_beta()),
+            block(&[&format!("parent {ALPHA}"), "parent"], &[])
+        );
+    }
+
+    #[test]
+    fn parent_block_two_lines_naming_one_parent_are_true() {
+        // Given: two branches hold alpha, so the cut names it twice.
+        let message = format!(
+            "release: release/2026-08-04\n\nparent {ALPHA} from feat/alpha\nparent {ALPHA} from \
+             keep/alpha\nparent {BETA} from feat/beta\n"
+        );
+
+        assert_eq!(
+            read_parent_block(&message, &alpha_and_beta()),
+            block(&[], &[])
+        );
+    }
+
+    #[test]
+    fn parent_block_a_parent_with_no_line_is_missing() {
+        let message = format!("release: release/2026-08-04\n\nparent {BETA} from feat/beta\n");
+
+        assert_eq!(
+            read_parent_block(&message, &alpha_and_beta()),
+            block(&[], &[ALPHA])
+        );
+    }
+
+    #[test]
+    fn parent_block_lines_in_another_order_than_the_parents_are_true() {
+        let message = format!(
+            "release: release/2026-08-04\n\nparent {BETA} from feat/beta\nparent {ALPHA} from \
+             feat/alpha\n"
+        );
+
+        assert_eq!(
+            read_parent_block(&message, &alpha_and_beta()),
+            block(&[], &[])
+        );
+    }
+
+    #[test]
+    fn parent_block_is_absent_from_a_message_a_person_wrote() {
+        let message = format!(
+            "Merge alpha and beta\n\nparent {ALPHA} from feat/alpha\nparent {BETA} from \
+             feat/beta\n"
+        );
+
+        assert_eq!(read_parent_block(&message, &alpha_and_beta()), no_block());
+    }
+
+    #[test]
+    fn parent_block_is_absent_from_a_message_of_only_the_first_line() {
+        assert_eq!(
+            read_parent_block("release: release/2026-08-04\n", &alpha_and_beta()),
+            no_block()
+        );
+        assert_eq!(
+            read_parent_block("release: release/2026-08-04", &alpha_and_beta()),
+            no_block()
+        );
+    }
+
+    #[test]
+    fn parent_block_is_absent_from_an_empty_message() {
+        assert_eq!(read_parent_block("", &alpha_and_beta()), no_block());
+    }
+
+    #[test]
+    fn parent_block_is_absent_where_the_second_line_is_not_empty() {
+        let message = format!(
+            "release: release/2026-08-04\nparent {ALPHA} from feat/alpha\nparent {BETA} from \
+             feat/beta\n"
+        );
+
+        assert_eq!(read_parent_block(&message, &alpha_and_beta()), no_block());
+    }
+
+    #[test]
+    fn parent_block_a_later_paragraph_is_not_read() {
+        let message = format!(
+            "release: release/2026-08-04\n\nparent {ALPHA} from feat/alpha\nparent {BETA} from \
+             feat/beta\n\nparent {NOT_A_PARENT} from feat/old\n"
+        );
+
+        assert_eq!(
+            read_parent_block(&message, &alpha_and_beta()),
+            block(&[], &[])
+        );
+    }
+
+    #[test]
+    fn parent_block_a_line_that_does_not_start_parent_is_no_parent_line() {
+        // Given: between the parents' lines, a line that names a commit that
+        // is no parent, and does not start `parent `.
+        let message = format!(
+            "release: release/2026-08-04\n\nparent {ALPHA} from feat/alpha\n  parent \
+             {NOT_A_PARENT} from feat/old\nparent {BETA} from feat/beta\n"
+        );
+
+        // When/Then: it is neither false nor a line of a parent, and the
+        // line after it is read.
+        assert_eq!(
+            read_parent_block(&message, &alpha_and_beta()),
+            block(&[], &[])
+        );
+    }
+
+    #[test]
+    fn parent_block_with_crlf_line_ends_reads_as_with_lf() {
+        let message = format!(
+            "release: release/2026-08-04\r\n\r\nparent {ALPHA} from feat/alpha\r\nparent {BETA} \
+             from feat/beta\r\n"
+        );
+        assert_eq!(
+            read_parent_block(&message, &alpha_and_beta()),
+            block(&[], &[])
+        );
+
+        // And: a false line is held without its `\r`.
+        let message = format!(
+            "release: release/2026-08-04\r\n\r\nparent {NOT_A_PARENT} from feat/alpha\r\nparent \
+             {BETA} from feat/beta\r\n"
+        );
+        assert_eq!(
+            read_parent_block(&message, &alpha_and_beta()),
+            block(
+                &[&format!("parent {NOT_A_PARENT} from feat/alpha")],
+                &[ALPHA]
+            )
+        );
+    }
+
+    #[test]
+    fn parent_block_under_another_release_name_reads_as_usual() {
+        let message = format!(
+            "release: release/2026-09-01\n\nparent {ALPHA} from feat/alpha\nparent {BETA} from \
+             feat/beta\n"
+        );
+
+        assert_eq!(
+            read_parent_block(&message, &alpha_and_beta()),
+            block(&[], &[])
+        );
+    }
+
+    #[test]
+    fn parent_block_with_a_trailing_newline_is_true() {
+        // Given: the cut's message as the jj command line stores it.
+        let message = format!(
+            "release: release/2026-08-04\n\nparent {ALPHA} from feat/alpha\nparent {BETA} from \
+             feat/beta\n"
+        );
+
+        assert_eq!(
+            read_parent_block(&message, &alpha_and_beta()),
+            block(&[], &[])
+        );
+    }
+
+    #[test]
+    fn parent_block_ends_at_a_line_of_spaces() {
+        // Given: a line of spaces between the two parents' lines.
+        let message = format!(
+            "release: release/2026-08-04\n\nparent {ALPHA} from feat/alpha\n \t \nparent {BETA} \
+             from feat/beta\n"
+        );
+
+        // When/Then: the block ends there; beta's line is a later paragraph.
+        assert_eq!(
+            read_parent_block(&message, &alpha_and_beta()),
+            block(&[], &[BETA])
+        );
+    }
+
+    #[test]
+    fn parent_block_with_trailing_spaces_after_an_id_or_a_source_is_true() {
+        // Given: spaces and a tab after alpha's source, and a tab and a
+        // space after the `from` that follows beta's id, with no source.
+        let message = format!(
+            "release: release/2026-08-04\n\nparent {ALPHA} from feat/alpha \t \nparent {BETA} \
+             from\t \n"
+        );
+
+        assert_eq!(
+            read_parent_block(&message, &alpha_and_beta()),
+            block(&[], &[])
+        );
+    }
+
+    #[test]
+    fn parent_block_that_is_empty_names_no_parent() {
+        // Given: `composition_message` of no parents: the first line, two
+        // empty lines, then the delta.
+        let message = composition_message("release/2026-08-04", &[], "dropped feat/alpha");
+        assert_eq!(
+            message,
+            "release: release/2026-08-04\n\n\ndropped feat/alpha"
+        );
+
+        // When/Then: no parent line: every parent missing, no false line.
+        assert_eq!(
+            read_parent_block(&message, &alpha_and_beta()),
+            block(&[], &[ALPHA, BETA])
+        );
+    }
+
+    #[test]
+    fn parent_block_with_an_empty_source_is_true() {
+        let message = format!(
+            "release: release/2026-08-04\n\nparent {ALPHA} from \nparent {BETA} from feat/beta\n"
+        );
+
+        assert_eq!(
+            read_parent_block(&message, &alpha_and_beta()),
+            block(&[], &[])
+        );
+    }
+
+    #[test]
+    fn parent_block_does_not_check_the_source() {
+        // Given: each id true, each source a branch at the other commit.
+        let message = format!(
+            "release: release/2026-08-04\n\nparent {ALPHA} from feat/beta\nparent {BETA} from \
+             feat/alpha\n"
+        );
+
+        assert_eq!(
+            read_parent_block(&message, &alpha_and_beta()),
+            block(&[], &[])
+        );
+    }
+
+    #[test]
+    fn a_release_message_splits_into_its_first_line_block_and_what_follows() {
+        // Given: a block, the paragraph a write added, and one a person added.
+        let message = format!(
+            "release: release/2026-08-04\r\n\r\nparent {ALPHA} from feat/alpha\r\nnoted by \
+             hand \t\r\n\r\nrebased onto main\n\nby hand\n"
+        );
+        let alpha_line = format!("parent {ALPHA} from feat/alpha");
+
+        // When/Then: each line without its `\r` and its trailing spaces and
+        // tabs, and the paragraphs after the block from the line after the
+        // empty line that ends it.
+        let read = release_message(&message).expect("the message has a block");
+        assert_eq!(
+            read,
+            ReleaseMessage {
+                first: "release: release/2026-08-04",
+                block: vec![alpha_line.as_str(), "noted by hand"],
+                rest: message.len() - "rebased onto main\n\nby hand\n".len(),
+            }
+        );
+        assert_eq!(
+            message.get(read.rest..),
+            Some("rebased onto main\n\nby hand\n")
+        );
+        // And: a block that runs to the message's end leaves nothing after it.
+        let to_the_end = format!("release: release/2026-08-04\n\nparent {ALPHA} from feat/alpha");
+        assert_eq!(
+            release_message(&to_the_end).map(|read| read.rest),
+            Some(to_the_end.len())
+        );
     }
 }
 
@@ -3387,14 +3849,172 @@ impl Cut {
         }
     }
 
-    /// The message a cut carries, provenance included.
+    /// The message a cut carries, provenance included: its first line, an
+    /// empty line, then one [`parent_line`] for each entry of `provenance`.
     pub fn message(&self) -> String {
-        let mut lines = vec![format!("release: {}", self.name), String::new()];
-        for (commit, source) in &self.provenance {
-            lines.push(format!("parent {} from {source}", commit.as_str()));
-        }
+        let mut lines = vec![format!("{RELEASE_LINE}{}", self.name), String::new()];
+        lines.extend(
+            self.provenance
+                .iter()
+                .map(|(commit, source)| parent_line(commit, source)),
+        );
         lines.join("\n")
     }
+}
+
+/// How a release message's first line starts.
+const RELEASE_LINE: &str = "release: ";
+/// The word a parent line of a release message's parent block starts with.
+const PARENT_WORD: &str = "parent";
+/// The word between a parent line's id and its source.
+const SOURCE_WORD: &str = "from";
+
+/// The line of a release message's parent block that names `commit`.
+///
+/// `parent <full commit id> from <source>`: [`Cut::message`] writes each
+/// line through it, and [`read_parent_block`] reads a line as true only in
+/// this shape.
+pub fn parent_line(commit: &CommitId, source: &str) -> String {
+    format!("{PARENT_WORD} {} {SOURCE_WORD} {source}", commit.as_str())
+}
+
+/// A release message split as [`read_parent_block`] reads it
+/// ([`release_message`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseMessage<'a> {
+    /// The first line as read, which starts `release: `; the name after it
+    /// is not read.
+    pub first: &'a str,
+    /// The parent block: each line as read after the first line and the one
+    /// empty line after it, up to the next empty line or the message's end.
+    pub block: Vec<&'a str>,
+    /// The byte offset in the message where the paragraphs after the block
+    /// start: past the empty line that ends the block, else the message's
+    /// length.
+    pub rest: usize,
+}
+
+/// Split `message` into its first line, its parent block and the offset of
+/// what follows the block.
+///
+/// `None` for a message with no block: one whose first line does not start
+/// `release: `, or whose second line is absent or not empty.
+///
+/// Lines end at `\n`, the last one's optional. Each line is read with its
+/// one trailing `\r` dropped, then its trailing spaces and tabs, so a line
+/// of only spaces is empty.
+pub fn release_message(message: &str) -> Option<ReleaseMessage<'_>> {
+    let mut lines = message.split_inclusive('\n').scan(0, |end, line| {
+        *end += line.len();
+        let text = line.strip_suffix('\n').unwrap_or(line);
+        let text = text.strip_suffix('\r').unwrap_or(text);
+        Some((*end, text.trim_end_matches([' ', '\t'])))
+    });
+    let (_, first) = lines.next()?;
+    if !first.starts_with(RELEASE_LINE) {
+        return None;
+    }
+    if !lines.next()?.1.is_empty() {
+        return None;
+    }
+    let mut block = Vec::new();
+    let mut rest = message.len();
+    for (end, line) in lines {
+        if line.is_empty() {
+            rest = end;
+            break;
+        }
+        block.push(line);
+    }
+    Some(ReleaseMessage { first, block, rest })
+}
+
+/// A release message's parent block read against a commit's parents
+/// ([`read_parent_block`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParentBlock {
+    /// Whether the message has a block ([`release_message`]).
+    pub present: bool,
+    /// Each parent line of the block that is not
+    /// `parent <id> from <source>` with `<id>` one of the parents' full ids,
+    /// as [`release_message`] reads it, in message order.
+    pub false_lines: Vec<String>,
+    /// Each parent that no true line of the block names, in parent order:
+    /// every parent, for a message with no block.
+    pub missing: Vec<CommitId>,
+}
+
+impl ParentBlock {
+    /// No false line, and a true line for each parent.
+    pub const fn is_true(&self) -> bool {
+        self.false_lines.is_empty() && self.missing.is_empty()
+    }
+}
+
+/// Read `message`'s parent block ([`release_message`]) against `parents`.
+///
+/// A line of the block that starts with the word `parent` is a parent line,
+/// read as [`parent_line`] writes it: its id, up to the next space, is
+/// compared whole with each parent's full id, so a prefix or another case
+/// names none, and the word `from` follows it, then the source, which is not
+/// read. It is true where it names a parent that way, else false, as is
+/// `parent ` with no id, read as `parent` once its trailing space is
+/// dropped. A block line that does not start with the word `parent` is no
+/// parent line, and the paragraphs after the block are not read.
+pub fn read_parent_block(message: &str, parents: &[CommitId]) -> ParentBlock {
+    let Some(read) = release_message(message) else {
+        return ParentBlock {
+            present: false,
+            false_lines: Vec::new(),
+            missing: parents.to_vec(),
+        };
+    };
+    let mut named: Vec<&CommitId> = Vec::new();
+    let mut false_lines = Vec::new();
+    for line in read.block {
+        let Some(text) = after_word(line, PARENT_WORD) else {
+            continue;
+        };
+        let parent = text
+            .split_once(' ')
+            .filter(|(_, after)| after_word(after, SOURCE_WORD).is_some())
+            .and_then(|(id, _)| parents.iter().find(|parent| parent.as_str() == id));
+        match parent {
+            Some(parent) => named.push(parent),
+            None => false_lines.push(line.to_owned()),
+        }
+    }
+    ParentBlock {
+        present: true,
+        false_lines,
+        missing: parents
+            .iter()
+            .filter(|parent| !named.contains(parent))
+            .cloned()
+            .collect(),
+    }
+}
+
+/// What follows `word` at the start of `text`: the rest after the space that
+/// ends the word, or nothing where `text` is the word alone; `None` where
+/// `text` does not start with the word.
+fn after_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    match text.strip_prefix(word)? {
+        "" => Some(""),
+        rest => rest.strip_prefix(' '),
+    }
+}
+
+/// A false line of `commit`'s parent block ([`read_parent_block`]) as a
+/// person reads it. The line is text from the repository, so it is escaped
+/// ([`crate::ledger::inline_human_text`]).
+pub fn false_parent_line_text(commit: &CommitId, line: &str) -> String {
+    format!(
+        "the message of {} holds `{}`, which names none of its parents as \
+         `parent <full commit id> from <source>`",
+        commit.short(),
+        crate::ledger::inline_human_text(line)
+    )
 }
 
 /// Name each parent for the release description: the branch holding it, the
@@ -5972,6 +6592,7 @@ mod members_tests {
                 row("eeeeeeeeeeeeeeee", &["main@upstream"], &[], true),
             ],
             audit,
+            false_parent_lines: Vec::new(),
             notes: Vec::new(),
             problems: Vec::new(),
         }
@@ -6050,6 +6671,7 @@ mod members_tests {
 
         assert_eq!(serialized["parent_count"], serde_json::json!(4));
         assert!(serialized.get("audit").is_none());
+        assert_eq!(serialized["false_parent_lines"], serde_json::json!([]));
     }
 
     #[test]
@@ -6081,6 +6703,7 @@ mod members_tests {
                 members: Vec::new(),
                 unresolved: Vec::new(),
             }),
+            false_parent_lines: Vec::new(),
             notes: Vec::new(),
             problems: Vec::new(),
         };
@@ -6106,6 +6729,7 @@ mod members_tests {
                 false,
             )],
             audit: None,
+            false_parent_lines: Vec::new(),
             notes: Vec::new(),
             problems: Vec::new(),
         };

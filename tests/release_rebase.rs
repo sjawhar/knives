@@ -908,6 +908,203 @@ fn a_rebase_whose_move_fails_after_its_shed_write_names_a_heading_held_twice_onc
     );
 }
 
+/// A release of alpha and beta whose first parent is the trunk, a stale base
+/// the rebase sheds in a write of its own before it moves, its message a
+/// block naming all three parents; an advanced upstream; and a rule a person
+/// stated that pins alpha, so jj refuses the move, which comes after the
+/// shed write. Then `knives release rebase main@upstream`. Returns the lab,
+/// the release before the rebase, the trunk parent's line and the rebase's
+/// output.
+fn shed_then_a_refused_move(
+    release: &str,
+) -> (Lab, knives::ids::CommitId, String, std::process::Output) {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    lab.octopus(release, "feat/alpha", "feat/beta");
+    let (trunk, alpha, beta) = (
+        commit_at(&lab, "main@origin"),
+        commit_at(&lab, "feat/alpha"),
+        commit_at(&lab, "feat/beta"),
+    );
+    assert_eq!(
+        release_parents(&lab, release),
+        [trunk.clone(), alpha.clone(), beta.clone()]
+    );
+    let trunk_line = format!("parent {trunk} from main@origin");
+    lab.jj_work([
+        "describe",
+        "-r",
+        release,
+        "-m",
+        &format!(
+            "release: {release}\n\n{trunk_line}\nparent {alpha} from feat/alpha\nparent {beta} \
+             from feat/beta"
+        ),
+    ]);
+    let (home, _consumer) = release_test_home(&lab);
+    lab.advance_upstream("upstream advance\n");
+    lab.jj_work([
+        "config",
+        "set",
+        "--repo",
+        "revset-aliases.\"immutable_heads()\"",
+        &format!(
+            "{{ definition = {}, doc = \"alpha must not move\" }}",
+            toml::Value::String(
+                "builtin_immutable_heads() | bookmarks(exact:\"feat/alpha\")".to_owned()
+            )
+        ),
+    ]);
+    let before = commit_at(&lab, release);
+    let output = knives_release(&lab, &home, &["rebase", "main@upstream"]);
+    (lab, before, trunk_line, output)
+}
+
+/// The message and the parents of the commit `release` names, printed with
+/// `output`, the command that wrote it, for an assertion's message.
+fn message_and_parents(
+    lab: &Lab,
+    release: &str,
+    output: &std::process::Output,
+) -> (String, Vec<knives::ids::CommitId>) {
+    let repo = Repo::open(&lab.work).expect("open the work checkout");
+    let message = repo
+        .description_of(release)
+        .expect("read the release's message");
+    let parents = repo
+        .parent_commits(release)
+        .expect("read the release's parents");
+    println!(
+        "{release} at {}: parents {}",
+        commit_at(lab, release),
+        parents
+            .iter()
+            .map(knives::ids::CommitId::as_str)
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    for line in message.lines().filter(|line| line.starts_with("parent")) {
+        println!("  {line}");
+    }
+    println!(
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (message, parents)
+}
+
+#[test]
+fn a_rebase_whose_move_fails_after_its_shed_write_leaves_a_true_parent_block() {
+    // Given/When: the rebase sheds the trunk parent, writing the release,
+    // and jj refuses its move.
+    let release = "release/2026-08-04";
+    let (lab, before, trunk_line, output) = shed_then_a_refused_move(release);
+    let (message, parents) = message_and_parents(&lab, release, &output);
+    let (alpha, beta) = (commit_at(&lab, "feat/alpha"), commit_at(&lab, "feat/beta"));
+
+    // Then: the command fails, and the release is the shed write, whose
+    // parents are its members alone.
+    assert_eq!(output.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains(&format!("Commit {} is immutable", alpha.short())),
+        "jj refused the move"
+    );
+    assert_ne!(commit_at(&lab, release), before);
+    assert_eq!(parents, [alpha.clone(), beta.clone()]);
+    // And: its parent block is true of those parents: the trunk's line is
+    // gone, and the write's paragraph follows the block.
+    assert!(
+        knives::commands::release::read_parent_block(&message, &parents).is_true(),
+        "{message}"
+    );
+    assert!(!message.contains(&trunk_line), "{message}");
+    assert_eq!(
+        message,
+        format!(
+            "release: {release}\n\nparent {alpha} from feat/alpha\nparent {beta} from \
+             feat/beta\n\nshed 1 stale base parent(s)"
+        )
+    );
+}
+
+#[test]
+fn every_writer_leaves_a_true_parent_block() {
+    // The release `writer` left, read against its parents
+    // ([`knives::commands::release::read_parent_block`]), after `output`
+    // exited `exit`.
+    fn assert_true_block(
+        lab: &Lab,
+        (release, writer): (&str, &str),
+        output: &std::process::Output,
+        exit: i32,
+    ) {
+        let (message, parents) = message_and_parents(lab, release, output);
+        assert_eq!(output.status.code(), Some(exit), "{writer}");
+        let read = knives::commands::release::read_parent_block(&message, &parents);
+        assert!(
+            read.present && read.is_true(),
+            "{writer}: {read:?}\n{message}"
+        );
+    }
+    let release = "release/2026-08-04";
+
+    // Given: alpha and beta.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = release_test_home(&lab);
+
+    // When/Then: a cut (T5 row 1).
+    let output = knives_release(&lab, &home, &["cut", release]);
+    assert_true_block(&lab, (release, "cut"), &output, 0);
+
+    // When/Then: an include, a drop and an advance (row 2).
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    let output = knives_release(&lab, &home, &["include", "feat/gamma"]);
+    assert_true_block(&lab, (release, "include"), &output, 0);
+    let output = knives_release(
+        &lab,
+        &home,
+        &["drop", "feat/beta", "--why", "not this time"],
+    );
+    assert_true_block(&lab, (release, "drop"), &output, 0);
+    extend_branch(&lab, "feat/alpha", "alpha.txt", "alpha\nmore\n");
+    let output = knives_release(&lab, &home, &["advance", "feat/alpha"]);
+    assert_true_block(&lab, (release, "advance"), &output, 0);
+
+    // When/Then: a rebase onto an advanced upstream, whose last step
+    // describes the release it moved (row 4).
+    lab.advance_upstream("upstream advance\n");
+    let output = knives_release(&lab, &home, &["rebase", "main@upstream"]);
+    assert_true_block(&lab, (release, "rebase's last step"), &output, 0);
+
+    // When/Then: a bare rebase onto gamma's merged pull request, which drops
+    // gamma in its write of the kept members (row 3).
+    lab.publish_pull("feat/gamma", 7);
+    lab.merge_pull_with_merge_commit(7);
+    let merged_at = commit_at(&lab, "main@upstream");
+    let pulls = format!(
+        "[{},{}]",
+        pull_record(7, "MERGED", "feat/gamma", Some(merged_at.as_str())),
+        pull_record(8, "OPEN", "feat/alpha", None)
+    );
+    let output = knives_release_with_forge(&lab, &home, &pulls, &["rebase"]);
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .contains("dropped feat/gamma: landed upstream as #7"),
+        "the landed drop wrote the release"
+    );
+    assert_true_block(&lab, (release, "rebase's landed drop"), &output, 0);
+
+    // When/Then: the shed write, left as the release by a move jj refused
+    // (row 5).
+    let (lab, _before, _trunk_line, output) = shed_then_a_refused_move(release);
+    assert_true_block(&lab, (release, "the shed write"), &output, 3);
+}
+
 /// Put a `jj` in `shim`, ahead of the real one on `PATH`, that moves the
 /// release on `jj rebase -b` as asked, then tags the release it moved in
 /// `work`. jj's default rule pins a tagged commit, so the re-describe that

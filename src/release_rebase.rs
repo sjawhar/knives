@@ -205,7 +205,7 @@ pub(crate) fn run_rebase(
     // re-describe reports the shed write's unions.
     release::with_last_write_headings(|last| {
         let shed_write = shed_stale_bases(
-            (fork, &mut *last),
+            (fork, &opened, &mut *last),
             (&release_name, &release_commit),
             (&members, shed),
             (&carriers, writes.commits()),
@@ -466,13 +466,21 @@ fn stale_rule_exit(fork: &Fork<'_>) -> anyhow::Result<Option<Exit>> {
 /// every descendant of the members it moves, and a carrier is a merge of
 /// them. Written out first, the release's resolutions over it become its own
 /// change and move with it, and the carrier is hidden in the same write when
-/// nothing holds it. The release it writes is read through one opening as
-/// soon as the write is done ([`release::ReportedWrite`]) and left in
-/// `last`, the command's last write, so a step after the write that fails
-/// still leaves it there. It prints no conflict report: the re-describe
+/// nothing holds it. Its message is a cut's of the member parents, each
+/// named from `opened`, the repository before the write, with what the write
+/// left out as its own paragraph ([`release::composition_message`]), so a
+/// move after it that fails leaves a release whose parent block is true
+/// ([`release::read_parent_block`]). The release it writes is read through
+/// one opening as soon as the write is done ([`release::ReportedWrite`]) and
+/// left in `last`, the command's last write, so a step after the write that
+/// fails still leaves it there. It prints no conflict report: the re-describe
 /// after the move reports its unions.
 fn shed_stale_bases(
-    (fork, last): (&Fork<'_>, &mut Option<release::ReportedWrite>),
+    (fork, opened, last): (
+        &Fork<'_>,
+        &knives::jj::Repo,
+        &mut Option<release::ReportedWrite>,
+    ),
     (release_name, release_commit): (&str, &knives::ids::CommitId),
     (members, shed): (&[knives::ids::CommitId], usize),
     (carriers, earlier): (&[knives::ids::CommitId], &[knives::ids::CommitId]),
@@ -490,17 +498,21 @@ fn shed_stale_bases(
     if done.is_empty() {
         return Ok(None);
     }
+    let delta = done.join("; ");
+    let provenance =
+        release::parent_sources(opened, fork.entry, &fork.entry.release_scheme(), members)?;
+    let message = release::composition_message(release_name, &provenance, &delta);
     let written = knives::jj::write_release(
         &fork.checkout.path,
         &knives::jj::ReleaseWrite {
             source: Some(release_commit),
             parents: members,
             measured: knives::jj::Measured::WithoutCarriers(carriers),
-            message: None,
+            message: Some(&message),
             bookmark: Some(release_name),
             publish_remote: Some(fork.entry.publish_remote()),
             earlier,
-            operation: &format!("knives: {release_name}: {}", done.join("; ")),
+            operation: &format!("knives: {release_name}: {delta}"),
         },
     )?;
     *last = Some(release::ReportedWrite::read(
