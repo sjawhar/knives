@@ -831,6 +831,12 @@ impl Repo {
     /// it: the label of the first pin of jj's default `immutable_heads()` it
     /// is an ancestor of, as [`assert_mutable`] reads them (a tag on a commit
     /// above it, say), or `None` where knives may rewrite it.
+    ///
+    /// `tests/release_adopt.rs`'s two `..._jj_pins_...` tests run it on a
+    /// release whose child carries the tag `keep/pinned`: it answers
+    /// `tag keep/pinned`. `describe_commit` refuses a commit a tag pins
+    /// (`tests/jj_repo.rs`'s
+    /// `describing_a_commit_rewrites_its_message_and_nothing_else`).
     pub fn immutable_pin(&self, commit: &CommitId) -> Result<Option<String>, JjError> {
         let target = self.commit(commit.as_str())?;
         match assert_mutable(self.repo.as_ref(), std::slice::from_ref(&target)) {
