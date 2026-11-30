@@ -11,6 +11,15 @@
 //! them is read; one with no merge below it is read alone. Bare `members`
 //! reads no block, and its JSON report's list of false lines is empty.
 //!
+//! `knives release adopt` writes the block again where it is not true and
+//! the release is unpublished: in that same shape, jj having written the
+//! release again over a member rewritten in place or squashed into, it
+//! records a copy of the release with the same tree, parents and change,
+//! whose block names each parent, the member by its new commit, and
+//! `--verify` passes it. Where the release is published it records the
+//! release as it is, with the event it writes without a false line, and
+//! names the false line on stderr once.
+//!
 //! This file uses only what `tests/common/lab.rs` and the library have before
 //! the reader: it runs on a checkout from before the fix too.
 
@@ -26,8 +35,8 @@ mod lab;
 
 use knives::ids::CommitId;
 use lab::{
-    Lab, ReleaseOutput, adopt, commit_at, home_after_first_cut, knives_release, release_command,
-    release_test_home, stdout, text,
+    Lab, ReleaseOutput, adopt, commit_at, home_after_first_cut, is_visible, knives_release,
+    release_command, release_test_home, stdout, text,
 };
 
 const RELEASE: &str = "release/2026-08-04";
@@ -508,4 +517,264 @@ fn bare_members_reads_no_parent_block() {
     assert_eq!(false_line_rows(&out), Vec::<&str>::new(), "{out}");
     assert!(!out.contains(old_alpha.as_str()), "{out}");
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+}
+
+/// The newest event the ledger records about the release.
+fn newest_event(home: &tempfile::TempDir) -> knives::ledger::Entry {
+    let entries = knives::ledger::Ledger::at(home.path().join("ledger").join("demo"))
+        .read()
+        .expect("read the ledger")
+        .entries;
+    entries
+        .iter()
+        .rev()
+        .find(|entry| {
+            entry.kind == knives::ledger::Kind::Event && entry.subject.as_deref() == Some(RELEASE)
+        })
+        .cloned()
+        .unwrap_or_else(|| panic!("no event about {RELEASE}: {entries:?}"))
+}
+
+/// The cut, then `feat/gamma` included, then a fix squashed into gamma's
+/// commit, as a635833c's member was: jj writes gamma and the release again,
+/// and keeps the release's message, which names gamma's old commit. Returns
+/// the lab, its home, the include's commit and gamma's commit before the
+/// squash.
+fn squash_into_an_included_member() -> (Lab, tempfile::TempDir, CommitId, CommitId) {
+    let (lab, home) = two_branch_cut();
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    let included = knives_release(&lab, &home, &["include", "feat/gamma"]);
+    assert_eq!(included.status.code(), Some(0), "{}", text(&included));
+    let (write, gamma) = (commit_at(&lab, RELEASE), commit_at(&lab, "feat/gamma"));
+    lab.jj_work(["new", "feat/gamma"]);
+    std::fs::write(lab.work.join("gamma-fix.txt"), "fix\n").expect("write the fix");
+    lab.jj_work(["squash", "--use-destination-message"]);
+    assert_ne!(commit_at(&lab, "feat/gamma"), gamma, "jj rewrote gamma");
+    assert_ne!(commit_at(&lab, RELEASE), write, "jj rewrote the release");
+    (lab, home, write, gamma)
+}
+
+/// Assert that `--verify` names `old`, the false line of the release in
+/// hand, and exits 1; that `adopt` then exits 0, recording a copy of the
+/// release, with its tree, parents and change, whose message is the old one
+/// with `new`, the line of the parent `old` stood for, in its place, so that
+/// it names each parent once, and reports both lines; that the bookmark is
+/// on the copy, the newest event's evidence starts with it, and the release
+/// adopt found is hidden; that `--verify` then passes; and that a second
+/// adopt has nothing to adopt.
+fn assert_adopt_writes_the_line_again(
+    lab: &Lab,
+    home: &tempfile::TempDir,
+    (old, new): (&str, &str),
+) {
+    let held = commit_at(lab, RELEASE);
+    let verified = members(lab, home, ReleaseOutput::Text, &["--verify"]);
+    show(lab, &[RELEASE], &verified);
+    assert_eq!(
+        false_line_rows(&stdout(&verified)),
+        [false_line_row(&held, old), adopt_row(&held)],
+        "{}",
+        text(&verified)
+    );
+    assert_eq!(verified.status.code(), Some(1), "{}", text(&verified));
+    let repo = knives::jj::Repo::open(&lab.work).expect("open the work checkout");
+    let message = repo
+        .description_of(held.as_str())
+        .expect("read the message");
+
+    // When
+    let adopted = knives_release(lab, home, &["adopt", RELEASE]);
+    show(lab, &[RELEASE], &adopted);
+
+    // Then
+    assert_eq!(adopted.status.code(), Some(0), "{}", text(&adopted));
+    let written = commit_at(lab, RELEASE);
+    assert_ne!(written, held, "{}", text(&adopted));
+    let repo = knives::jj::Repo::open(&lab.work).expect("open the work checkout");
+    let rewritten = repo
+        .description_of(written.as_str())
+        .expect("read the message");
+    assert_eq!(rewritten, message.replacen(old, new, 1));
+    let named: Vec<&str> = rewritten
+        .lines()
+        .filter_map(|line| line.strip_prefix("parent "))
+        .filter_map(|line| line.split(' ').next())
+        .collect();
+    let parents = repo.parent_commits(written.as_str()).expect("read parents");
+    assert_eq!(
+        named,
+        parents.iter().map(CommitId::as_str).collect::<Vec<_>>()
+    );
+    assert!(
+        repo.is_metadata_rewrite(held.as_str(), written.as_str())
+            .expect("compare the commits"),
+        "the copy must hold the release's change, parents and tree"
+    );
+    assert!(
+        !is_visible(lab, &held),
+        "the release adopt found is visible"
+    );
+    let out = stdout(&adopted);
+    assert!(
+        out.contains(&format!(
+            "demo: adopted {} as the newest write of {RELEASE}, replacing ",
+            written.short()
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "  parent lines of {} written again from its parents as {} (same change, parents \
+             and tree):\n    dropped `{old}`\n    added `{new}`\n  baseline: ",
+            held.short(),
+            written.short()
+        )),
+        "{out}"
+    );
+    assert_eq!(
+        newest_event(home).evidence.first().map(String::as_str),
+        Some(written.as_str())
+    );
+
+    // And: `--verify` passes the copy.
+    let verified = members(lab, home, ReleaseOutput::Text, &["--verify"]);
+    show(lab, &[RELEASE], &verified);
+    assert_eq!(
+        false_line_rows(&stdout(&verified)),
+        Vec::<&str>::new(),
+        "{}",
+        text(&verified)
+    );
+    assert_eq!(verified.status.code(), Some(0), "{}", text(&verified));
+
+    // And: a second adopt has nothing to adopt.
+    let again = knives_release(lab, home, &["adopt", RELEASE]);
+    show(lab, &[RELEASE], &again);
+    assert_eq!(again.status.code(), Some(0), "{}", text(&again));
+    assert!(
+        stdout(&again).contains(&format!(
+            "demo: {RELEASE} is at {0}, the recorded edit {0}; nothing to adopt\n",
+            written.short()
+        )),
+        "{}",
+        text(&again)
+    );
+}
+
+#[test]
+fn adopt_writes_the_line_of_a_member_squashed_into_after_an_include() {
+    // Given: a635833c's shape: gamma, included, then squashed into, so the
+    // release jj wrote again names gamma's old commit.
+    let (lab, home, _write, old_gamma) = squash_into_an_included_member();
+    let new_gamma = commit_at(&lab, "feat/gamma");
+
+    // When/Then: adopt writes gamma's line with its new commit.
+    assert_adopt_writes_the_line_again(
+        &lab,
+        &home,
+        (
+            &format!("parent {} from feat/gamma", old_gamma.as_str()),
+            &format!("parent {} from feat/gamma", new_gamma.as_str()),
+        ),
+    );
+}
+
+#[test]
+fn adopt_writes_the_line_of_a_member_rewritten_in_place() {
+    // Given: the cut, then alpha rewritten in place, so the release jj wrote
+    // again names alpha's old commit.
+    let (lab, home) = two_branch_cut();
+    let old_alpha = rewrite_alpha_in_place(&lab);
+    let new_alpha = commit_at(&lab, "feat/alpha");
+
+    // When/Then: adopt writes alpha's line with its new commit.
+    assert_adopt_writes_the_line_again(
+        &lab,
+        &home,
+        (
+            &format!("parent {} from feat/alpha", old_alpha.as_str()),
+            &format!("parent {} from feat/alpha", new_alpha.as_str()),
+        ),
+    );
+}
+
+#[test]
+fn adopt_records_a_published_release_as_it_is_and_names_its_false_line_once() {
+    // Given: a635833c's shape, pushed to the publish remote by hand.
+    let (lab, home, write, old_gamma) = squash_into_an_included_member();
+    lab.push_branch(RELEASE);
+    lab.fetch_work();
+    let held = commit_at(&lab, RELEASE);
+    assert_eq!(
+        commit_at(&lab, &format!("{RELEASE}@origin")),
+        held,
+        "fixture: publish"
+    );
+    let old = format!("parent {} from feat/gamma", old_gamma.as_str());
+    let include = newest_event(&home);
+
+    // When
+    let adopted = knives_release(&lab, &home, &["adopt", RELEASE]);
+    show(&lab, &[RELEASE], &adopted);
+
+    // Then: it exits 0, the release where it was, its false line named on
+    // stderr once, and no line written.
+    assert_eq!(adopted.status.code(), Some(0), "{}", text(&adopted));
+    assert_eq!(commit_at(&lab, RELEASE), held, "{}", text(&adopted));
+    let stderr = String::from_utf8_lossy(&adopted.stderr);
+    let named: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains(" holds `parent "))
+        .collect();
+    assert_eq!(
+        named,
+        [format!(
+            "demo: the message of {} holds `{old}`, which names none of its parents as `parent \
+             <full commit id> from <source>`; {RELEASE} is published, so its parent lines are not \
+             written again",
+            held.short()
+        )],
+        "{}",
+        text(&adopted)
+    );
+    assert!(
+        !stdout(&adopted).contains("parent lines of"),
+        "{}",
+        text(&adopted)
+    );
+
+    // And: the event records the release, its text, evidence, parents and
+    // fix files those an adopt of it writes with no false line:
+    // `edit_event_text`'s text, the release then each parent, the include's
+    // recorded parents, and no file fixed by hand.
+    let change = knives::jj::Repo::open(&lab.work)
+        .expect("open the work checkout")
+        .change_id_of(held.as_str())
+        .expect("read the change");
+    let members = ["feat/alpha", "feat/beta", "feat/gamma"].map(|branch| commit_at(&lab, branch));
+    let event = newest_event(&home);
+    assert_eq!(
+        event.evidence,
+        std::iter::once(&held)
+            .chain(&members)
+            .map(|commit| commit.as_str().to_owned())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(event.parents, include.parents);
+    assert!(event.fix_files.is_empty(), "{event:?}");
+    let parents: Vec<String> = ["feat/alpha", "feat/beta", "feat/gamma"]
+        .iter()
+        .zip(&members)
+        .map(|(branch, commit)| format!("{branch}@{}", commit.short()))
+        .collect();
+    let (at, change, write) = (held.short(), change.short(), write.short());
+    let parents = parents.join(", ");
+    assert_eq!(
+        event.text,
+        format!(
+            "edited {RELEASE} as {at} (change {change}) with 3 parent(s): adopted: replaces the \
+             recorded edit {write}; measured against the recorded edit {write} rebuilt on its 3 \
+             member parent(s); parents: {parents}"
+        )
+    );
 }

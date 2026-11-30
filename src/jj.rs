@@ -316,6 +316,16 @@ impl Repo {
             .collect()
     }
 
+    /// Each workspace with its working-copy commit.
+    pub fn working_copy_commits(&self) -> Vec<(WorkspaceName, CommitId)> {
+        self.repo
+            .view()
+            .wc_commit_ids()
+            .iter()
+            .map(|(name, commit)| (WorkspaceName::new(name.as_str()), commit_id(commit)))
+            .collect()
+    }
+
     /// Re-registers a workspace that `jj workspace forget` left on disk.
     ///
     /// The forgotten workspace's state points at the operation that last owned
@@ -5192,6 +5202,43 @@ pub fn describe_release(
     .map_err(|error| store_error(&error))?;
     commit_mutation(&repo, tx, operation)?;
     Ok((commit_id(rewritten.id()), unions))
+}
+
+/// Rewrite `commit`'s message as ONE described operation, and nothing else.
+///
+/// The new commit holds `commit`'s tree byte for byte, conflicts included:
+/// unlike [`describe_release`], it unions no release log. It keeps
+/// `commit`'s parents and change id. Descendants, working copies and
+/// bookmarks follow the rewrite, and `commit` is hidden, as under `jj
+/// describe`; an immutable commit refuses ([`assert_mutable`]). Returns the
+/// new commit's id.
+///
+/// `tests/jj_repo.rs`'s
+/// `describing_a_commit_rewrites_its_message_and_nothing_else` ran each of
+/// these with jj-lib 0.45.1 on a merge whose `CHANGELOG.md` is conflicted in
+/// a shape a union resolves, with a child: the new commit's tree ids and
+/// conflicted files, parents and change id are the old one's; its local
+/// bookmark is on the new commit; `all()` no longer holds the old commit;
+/// the child's parent is the new commit; and a commit a tag pins refuses.
+pub fn describe_commit(
+    repo: &Path,
+    commit: &CommitId,
+    message: &str,
+    operation: &str,
+) -> Result<CommitId, JjError> {
+    let repo = Repo::open_to_write(repo)?;
+    let target = repo.commit(commit.as_str())?;
+    assert_mutable(repo.repo.as_ref(), std::slice::from_ref(&target))?;
+    let mut tx = repo.repo.start_transaction();
+    let rewritten = block_on(
+        tx.repo_mut()
+            .rewrite_commit(&target)
+            .set_description(message)
+            .write(),
+    )
+    .map_err(|error| store_error(&error))?;
+    commit_mutation(&repo, tx, operation)?;
+    Ok(commit_id(rewritten.id()))
 }
 
 /// Point `name` at `revision` as ONE described operation, refusing backwards
