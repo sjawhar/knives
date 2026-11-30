@@ -1794,13 +1794,39 @@ pub fn false_lines_named(output: &Output) -> Vec<String> {
         .collect()
 }
 
+/// What knives says of `line`, a false line of `commit`'s parent block, as
+/// `members --verify`, `adopt` and a cut that records a commit all say it.
+pub fn false_line_text(commit: &knives::ids::CommitId, line: &str) -> String {
+    format!(
+        "the message of {} holds `{line}`, {NAMES_NO_PARENT}",
+        commit.short()
+    )
+}
+
 /// The stderr line that names `line`, a false line of `commit`'s parent
 /// block, then `tail`: why its parent lines are not written again, or what
 /// the cut does instead.
-pub fn false_line_named(commit: &knives::ids::CommitId, line: &str, tail: &str) -> String {
-    format!(
-        "demo: the message of {} holds `{line}`, {NAMES_NO_PARENT}; {tail}",
-        commit.short()
+fn false_line_named(commit: &knives::ids::CommitId, line: &str, tail: &str) -> String {
+    format!("demo: {}; {tail}", false_line_text(commit, line))
+}
+
+/// The stderr line adopt writes for `line`, a false line of `commit`'s
+/// parent block, where `why` keeps the commit as it is.
+pub fn kept_false_line(commit: &knives::ids::CommitId, line: &str, why: &str) -> String {
+    false_line_named(
+        commit,
+        line,
+        &format!("{why}, so its parent lines are not written again"),
+    )
+}
+
+/// The stderr line a cut that records `commit` without a commit of its own
+/// writes for `line`, a false line of its parent block.
+pub fn cut_false_line(commit: &knives::ids::CommitId, line: &str) -> String {
+    false_line_named(
+        commit,
+        line,
+        "the cut records the commit as it is and writes none",
     )
 }
 

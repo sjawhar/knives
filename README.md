@@ -500,12 +500,10 @@ the merge's parents too; no commit between the two is read. Each false line is a
 `!! the message of <commit> holds` and quotes the line. Where the release commit holds one, a line
 below says that `knives release adopt` writes its parent lines again where the release is
 unpublished and jj does not hold it immutable; where the merge below holds one, a line says that
-`adopt` writes only the release
-commit's lines, never the merge's. A false line is a finding (exit `1`); a problem still exits
-`3`. A parent with no line is no finding here. With `--json`, `false_parent_lines` lists each
-false line as `{commit, line}`,
-with the full id of the commit whose message holds it. The field is always present, and empty
-without `--verify`.
+`adopt` writes only the release commit's lines, never the merge's. A false line is a finding (exit
+`1`); a problem still exits `3`. A parent with no line is no finding here. With `--json`,
+`false_parent_lines` lists each false line as `{commit, line}`, with the full id of the commit
+whose message holds it. The field is always present, and empty without `--verify`.
 `knives release members --carries REVISION` compares the revision with every live release and the
 upstream trunk. `knives release members TARGET --carries REVISION` asks exactly one target.
 `knives release members --census` asks that of every maintained branch.

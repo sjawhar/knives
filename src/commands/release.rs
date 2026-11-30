@@ -3834,7 +3834,8 @@ mod tests {
              from feat/beta\nparent\t{BETA}\tfrom\tfeat/beta"
         );
 
-        // When/Then: alpha's line names alpha, and `parentx` is no line.
+        // When/Then: alpha's line names alpha, beta's line with tabs names
+        // beta, and `parentx` is no line.
         assert_eq!(
             read_parent_block(&message, &alpha_and_beta()),
             block(&[], &[])

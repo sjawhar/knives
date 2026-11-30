@@ -23,7 +23,7 @@ mod lab;
 
 use knives::ids::CommitId;
 use lab::{
-    Lab, commit_at, false_line_named, false_lines_named, knives_release, release_parents,
+    Lab, commit_at, cut_false_line, false_lines_named, knives_release, release_parents,
     release_test_home,
 };
 
@@ -1724,11 +1724,7 @@ fn published_with_a_false_line(false_line: bool) -> (Lab, tempfile::TempDir, Com
 /// The stderr line a cut that records `commit` writes for its false line
 /// `parent <NO_COMMIT> from feat/gone`.
 fn recorded_false_line(commit: &CommitId) -> String {
-    false_line_named(
-        commit,
-        &format!("parent {NO_COMMIT} from feat/gone"),
-        "the cut records the commit as it is and writes none",
-    )
+    cut_false_line(commit, &format!("parent {NO_COMMIT} from feat/gone"))
 }
 
 #[test]

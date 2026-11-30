@@ -46,8 +46,8 @@ mod lab;
 use knives::ids::CommitId;
 use knives::ledger::{Entry, Kind, RecordedParent};
 use lab::{
-    Lab, ReleaseOutput, commit_at, conflicts_of, extend_branch, false_line_named,
-    false_lines_named, file_at_revision, home_after_first_cut, knives_release, operation_ids,
+    Lab, ReleaseOutput, commit_at, conflicts_of, extend_branch, false_lines_named,
+    file_at_revision, home_after_first_cut, kept_false_line, knives_release, operation_ids,
     release_command, release_parents, release_test_home, rewrite_alpha_in_place,
 };
 
@@ -182,23 +182,18 @@ fn written_again_rows(
 /// The stderr line adopt writes for `line`, a false line of `commit`'s
 /// parent block, where the release `name` is published.
 fn published_false_line(name: &str, commit: &CommitId, line: &str) -> String {
-    false_line_named(
-        commit,
-        line,
-        &format!("{name} is published, so its parent lines are not written again"),
-    )
+    kept_false_line(commit, line, &format!("{name} is published"))
 }
 
 /// The stderr line adopt writes for `line`, a false line of `commit`'s
 /// parent block, where [`pin_by_a_tagged_child`] makes jj hold the release
 /// immutable.
 fn pinned_false_line(commit: &CommitId, line: &str) -> String {
-    false_line_named(
+    kept_false_line(
         commit,
         line,
         &format!(
-            "jj holds {RELEASE} at {} immutable, pinned by tag keep/pinned, so its parent \
-             lines are not written again",
+            "jj holds {RELEASE} at {} immutable, pinned by tag keep/pinned",
             commit.short()
         ),
     )

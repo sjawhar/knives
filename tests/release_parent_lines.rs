@@ -12,9 +12,10 @@
 //! them is read; one with no merge below it is read alone. Bare `members`
 //! reads no block, and its JSON report's list of false lines is empty.
 //!
-//! `knives release adopt` writes the block again where it is not true and
-//! the release is unpublished: in that same shape, jj having written the
-//! release again over a member rewritten in place or squashed into, it
+//! `knives release adopt` writes the block again where it is not true, the
+//! release is unpublished and jj does not hold it immutable: in that same
+//! shape, jj having written the release again over a member rewritten in
+//! place or squashed into, it
 //! records a copy of the release with the same tree, parents and change,
 //! whose block names each parent, the member by its new commit, and
 //! `--verify` passes it. Where the release is published it records the
@@ -37,9 +38,9 @@ mod lab;
 
 use knives::ids::CommitId;
 use lab::{
-    Lab, NAMES_NO_PARENT, ReleaseOutput, adopt, commit_at, false_line_named, false_lines_named,
-    home_after_first_cut, is_visible, knives_release, print_parent_lines, release_command,
-    release_test_home, rewrite_alpha_in_place, stdout, text, verify,
+    Lab, ReleaseOutput, adopt, commit_at, cut_false_line, false_line_text, false_lines_named,
+    home_after_first_cut, is_visible, kept_false_line, knives_release, print_parent_lines,
+    release_command, release_test_home, rewrite_alpha_in_place, stdout, text, verify,
 };
 
 const RELEASE: &str = "release/2026-08-04";
@@ -89,10 +90,7 @@ fn show(lab: &Lab, revisions: &[&str], output: &std::process::Output) {
 
 /// The `members --verify` row of the false line `line` in `commit`'s message.
 fn false_line_row(commit: &CommitId, line: &str) -> String {
-    format!(
-        "!! the message of {} holds `{line}`, {NAMES_NO_PARENT}",
-        commit.short()
-    )
+    format!("!! {}", false_line_text(commit, line))
 }
 
 /// The `members --verify` line after the false rows where the release
@@ -710,10 +708,10 @@ fn adopt_records_a_published_release_as_it_is_and_names_its_false_line_once() {
     assert_eq!(commit_at(&lab, RELEASE), held, "{}", text(&adopted));
     assert_eq!(
         false_lines_named(&adopted),
-        [false_line_named(
+        [kept_false_line(
             &held,
             &old,
-            &format!("{RELEASE} is published, so its parent lines are not written again")
+            &format!("{RELEASE} is published")
         )],
         "{}",
         text(&adopted)
@@ -854,11 +852,7 @@ fn cut_at_records_a_hand_composed_release_as_it_is_and_names_its_false_line_on_s
     assert_eq!(recorded.status.code(), Some(0), "{}", text(&recorded));
     assert_eq!(
         false_lines_named(&recorded),
-        [false_line_named(
-            &merge,
-            &false_line,
-            "the cut records the commit as it is and writes none"
-        )],
+        [cut_false_line(&merge, &false_line)],
         "{}",
         text(&recorded)
     );
