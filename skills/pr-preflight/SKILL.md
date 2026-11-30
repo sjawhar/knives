@@ -7,7 +7,7 @@ description: Use when opening or preparing a PR against an upstream repository, 
 
 If this skill disagrees with the code, a command's output or its `--help`, follow those and say which line of this skill is wrong.
 
-- Before implementation, complete `fork-work`'s challenge (§3). Its ownership test decides where the change lives, and it records the `placement:` notch that check 7 verifies. A fork member ships in the release without waiting for its upstream PR (`fork-work` §4).
+- Before implementation, complete `fork-work`'s challenge (§3). Its ownership test decides where the change lives, and it records the `placement:` notch that check 7 verifies.
 - Not opening a PR (an issue, a comment, a review reply): do Step 1, check 3, Step 3 and Step 4. An issue you open for check 4 takes Step 4 before it opens.
 - A repository that `knives repos` does not list has no knives facts or ledger: do checks 3 to 6, Step 4 and Step 5.
 
@@ -17,7 +17,7 @@ Run `knives preflight` in your `knives start` workspace, or `knives preflight <r
 
 - It reads a PR cap from `CONTRIBUTING.md` only. A cap that another policy file states counts too.
 - It never probes whether a branch landed (`landed: not probed`). The `landed` column of `knives status` answers that.
-- Exit `3` means it could not read a fact (a `!` line names it). The check that needs that fact has no evidence until you get it another way.
+- Exit `3` means it could not read a fact. The check that needs that fact has no evidence until you get it another way.
 
 ## Step 2: Verification Checklist
 
@@ -26,7 +26,7 @@ Do the checks in order. Each needs evidence.
 | # | Check | Evidence | If it fails |
 |---|---|---|---|
 | 1 | Branch state | `knives preflight` shows your branch is not `divergent` and prints no `!!` line for it. Its `landed` cell in `knives status` is not `in-trunk`. | Landed: no PR. Divergent: settle it on one tip first (`maintaining-fork-pr` has the procedure). A `!!` line naming a release in its history: rehome the branch with `fork-work` §7; otherwise do what the line says. |
-| 2 | PR cap and claim | Our open PR count is below the cap. `knives preflight` shows your branch claimed by you. | Cap reached: no new PR. Fold the fix into an open PR only where it belongs; otherwise open it when the cap frees. The member ships in the release meanwhile. Not your claim: claim it with `knives start <branch>` before you commit; a refusal names the holder. |
+| 2 | PR cap and claim | Our open PR count is below the cap. `knives preflight` shows your branch claimed by you. | Cap reached: no new PR. Fold the fix into an open PR only where it belongs; otherwise open it when the cap frees. What ships meanwhile: `fork-work` §4. Not your claim: claim it with `knives start <branch>` before you commit; a refusal names the holder. |
 | 3 | Policy files | You read every convention file in full: `AGENTS.md`, `CONTRIBUTING.md`, the PR template and any other contribution file the repository has. | Read them. Assume no default standard. |
 | 4 | Issue reference | Where policy requires an issue, the body links it ("Fixes #123"). | Search upstream issues. If none fits, open one. |
 | 5 | AI disclosure | Where policy requires it, the body or commit discloses AI assistance in the project's own wording. | Add the notice the policy asks for. Claim no human review that did not happen. |

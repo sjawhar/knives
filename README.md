@@ -56,7 +56,7 @@ workspaces holding the same change, two branches changing the same file, commits
 somebody else's branch, and cross-fork dependencies that have not merged yet.
 
 `knives sync` fetches every remote, discovers tracked pull requests from the forge snapshot,
-then classifies each as new, unchanged, advanced, merged, or closed and reports comment activity
+then classifies each as new, unchanged, advanced, merged, closed, or reopened and reports comment activity
 since the last run. When another fetch of the same clone wins a ref update, the remote fetch and
 each carried foreign pull-request fetch are retried up to four more times after short jittered waits
 (under 1.5 s in all). git reports every ref-lock failure the same way, so one that is no race (a lock
@@ -128,8 +128,11 @@ holds it. A sweep passes over every git directory until a pass finds nothing new
 rebases.
 `ledger-sweep.log`, beside `ledger.lock`, holds the problems of the last sweep or send, and exists
 only while it failed. A command that decides from the ledger (`status`, `sync`, `audit`, `pushed`,
-the release plan, cut and edits, `release members` without a `REF`) pulls it first, and says so in
-its problems when it cannot pull it, or cannot join it.
+`depends`, `track --forget`, the release plan, `cut`, `rebase`, `adopt` and the edits,
+`release members` without a `REF`) pulls it first, and says so in its problems when it cannot pull
+it, or cannot join it. A release write, `depends` and `track --forget` then write nothing and exit `3`:
+each is built from what the ledger states, and another machine's newer statement may be among
+what could not be pulled.
 When two machines both sync after one merge, the second does not record it again; only two that
 each commit it before either pulls keep both.
 
@@ -285,12 +288,16 @@ roots = ["~/projects/company"]        # every repository under these directories
 A fork entry does not grant guidance; `[trust]` does, and it follows the
 repository wherever it is cloned. From anywhere inside a checkout,
 `knives register` prints the entry for it; nothing writes the file for you.
+Trust is decided for the repository of the nearest `.git` above a file: a repository nested in
+another never borrows the outer one's identity, and one with no remotes matches only by `roots`.
 
 A fork entry must carry `upstream` and `origin`. That is enforced when the file parses, so a
 malformed entry fails there rather than at the first query. `release` is a third optional
 remote for when releases are consumed somewhere other than your own fork; it falls back to
 `origin`. Two entries cannot share an `upstream`: the entry is the repository's identity, so the
-file is refused on load with both names.
+file is refused on load with both names. Nor can two entries whose upstreams name one
+`<owner>/<name>` on different forges: a fork's ledger, claims and branch statements are kept under
+its upstream's `<owner>/<name>`, which names no host, so those would merge.
 
 A checkout is the entry whose `upstream` its own `upstream` remote matches; `.git`, a trailing
 `/`, and letter case do not matter, and a value that is not a URL (a filesystem path) compares as
@@ -346,10 +353,19 @@ line on stderr:
 (a series table is named `[repos.<name>.series.<series>]`). Every other table refuses an unknown
 key. Upgrade knives on every machine that reads the file before adding a new key.
 
+A series name is one segment with no `/` that git can hold in a ref name and that is not shaped
+like a dated cut. Each series' `base` is a branch outside `release/`, and no other series and not
+the default trunk use it. Series do not combine with `release_branch`. A series base that does not
+resolve stops every release verb (exit `3`) until it is fetched, or its `base_remote` names the
+remote that holds it.
+
 Every command takes its repo from the directory you are standing in, wherever that checkout
 lives. Name one only when you are somewhere else; knives then scans `~` three directories deep
-for jj checkouts, as `knives repos` and `status --all` always do. An entry with no checkout found
-reads `not on this machine`, and an entry with two is refused with both paths named.
+for colocated jj checkouts (`.git` beside a real `.jj`), as `knives repos` and `status --all` always
+do. The scan skips directories whose name starts with `.`, follows no symlink and does not look
+inside a jj checkout below `~`; a `knives start` workspace is not a candidate, and binds only when
+you stand in it. An entry with no checkout found reads `not on this machine`, and an entry with two
+is refused with both paths named.
 
 ## Commands
 

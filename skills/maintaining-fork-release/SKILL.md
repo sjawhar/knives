@@ -16,7 +16,7 @@ You own the requested outcome, not only the dispatched PRs.
 ## 1. Read `knives notch` first
 
 - The notches are the record of this work. There is no separate inventory document; do not make one.
-- Map the requested repositories with `knives repos` and `~/.config/knives/repos.toml`. The upstream slug is the entry's `upstream` URL without `.git`, not the registry name.
+- Map the requested repositories with `knives repos` and the registry file it reads. The upstream slug is the entry's `upstream` URL without `.git`, not the registry name.
 - Read in this order, with names from the output before:
 
   ```sh
