@@ -767,9 +767,10 @@ pub enum ReleaseAction {
         /// its history, and is recorded as a plain `cut` records that commit.
         /// REV's message is read, never written. Each false line of its
         /// parent block is named on stderr: a line after `release: <name>`
-        /// and an empty line, before the next empty line, that starts
-        /// `parent ` and names none of REV's parents as `parent <full commit
-        /// id> from <source>`. That changes neither the record nor the exit.
+        /// and an empty line, before the next empty line, whose first word
+        /// is `parent` and that names none of REV's parents as `parent
+        /// <full commit id> from <source>`. That changes neither the record
+        /// nor the exit.
         #[arg(long, value_name = "REV")]
         at: Option<String>,
         /// On a fixed release branch, withdraw WRITE, the branch's newest
@@ -932,17 +933,18 @@ pub enum ReleaseAction {
     ///
     /// The commit's parent block is the lines of its message after the first
     /// line `release: <name>` and one empty line, up to the next empty line.
-    /// A line of it that starts `parent ` is true where it reads `parent
-    /// <full commit id> from <source>` and the id is one of the commit's
-    /// parents, compared whole; the source is not read. jj keeps a message
-    /// when it writes a commit again, so a member rewritten in place under a
-    /// release leaves a line that names no parent. Where the block has a
-    /// false line, or a parent has no true line, and the commit is
-    /// unpublished, `adopt` writes the message again: `release: <name>`, an
-    /// empty line, the block in parent order (each parent's true lines, else
-    /// one line from its source), each block line that is no parent line,
-    /// then every later paragraph byte for byte. Only a false line is
-    /// dropped. The new commit has the old one's tree, conflicts included,
+    /// A line of it whose first word is `parent` is true where it reads
+    /// `parent <full commit id> from <source>` and the id is one of the
+    /// commit's parents, compared whole; the source is not read. jj keeps a
+    /// message when it writes a commit again, so a member rewritten in
+    /// place under a release leaves a line that names no parent. Where the
+    /// block has a false line, or a parent has no true line, and nothing
+    /// keeps the commit as it is (below), `adopt` writes the message again:
+    /// `release: <name>`, an empty line, the block in parent order (each
+    /// parent's true lines, else one line from its source), each block line
+    /// that is no parent line, then every later paragraph byte for byte.
+    /// Only a false line is dropped. The new commit has the old one's tree,
+    /// conflicts included,
     /// its parents and its change. The bookmark moves to it, and `adopt`
     /// records it and names each line dropped, added and kept. The newest
     /// recorded write itself is adopted this way too, where it would
@@ -981,10 +983,11 @@ pub enum ReleaseAction {
     /// release lacks nothing else of it. `--verify` also reads the release
     /// commit's parent block: the lines of its message after `release:
     /// <name>` and an empty line, up to the next empty line. It names each
-    /// line there that starts `parent ` and names none of the commit's
-    /// parents as `parent <full commit id> from <source>`. Where it reads a
-    /// one-parent release's members from the merge below it, it reads that
-    /// merge's block too. A false line exits 1, and a problem still exits 3.
+    /// line there whose first word is `parent` and that names none of the
+    /// commit's parents as `parent <full commit id> from <source>`. Where it
+    /// reads a one-parent release's members from the merge below it, it
+    /// reads that merge's block too. A false line exits 1, and a problem
+    /// still exits 3.
     /// The JSON field `false_parent_lines` is always present, and empty
     /// without `--verify`. `--carries REV` asks the other
     /// direction: is REV's content carried — by REF when one is given,

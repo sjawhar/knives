@@ -20,8 +20,9 @@
 //! release as it is, with the event it writes without a false line, and
 //! names the false line on stderr once.
 //!
-//! This file uses only what `tests/common/lab.rs` and the library have before
-//! the reader: it runs on a checkout from before the fix too.
+//! It runs on a checkout from before the fix too, with this change's
+//! `tests/common/lab.rs`: it uses only what the library had before the
+//! reader, and the helpers it takes from `lab.rs` use only that too.
 
 #![allow(
     clippy::expect_used,
@@ -37,6 +38,7 @@ use knives::ids::CommitId;
 use lab::{
     Lab, ReleaseOutput, adopt, commit_at, false_lines_named, home_after_first_cut, is_visible,
     knives_release, release_command, release_test_home, rewrite_alpha_in_place, stdout, text,
+    verify,
 };
 
 const RELEASE: &str = "release/2026-08-04";
@@ -59,27 +61,17 @@ fn edit_on_top_of_the_release(lab: &Lab, message: &str) {
     lab.jj_work(["new"]);
 }
 
-/// `knives release members <args>` with `output`, whatever its exit.
-fn members(
-    lab: &Lab,
-    home: &tempfile::TempDir,
-    output: ReleaseOutput,
-    args: &[&str],
-) -> std::process::Output {
-    let mut command = vec!["members", RELEASE];
-    command.extend_from_slice(args);
-    release_command(lab, home, output, &command)
-        .output()
-        .expect("run knives release members")
-}
-
 /// `knives --json release members <args>`'s report, parsed.
 fn members_json(
     lab: &Lab,
     home: &tempfile::TempDir,
     args: &[&str],
 ) -> (std::process::Output, serde_json::Value) {
-    let output = members(lab, home, ReleaseOutput::Json, args);
+    let mut command = vec!["members", RELEASE];
+    command.extend_from_slice(args);
+    let output = release_command(lab, home, ReleaseOutput::Json, &command)
+        .output()
+        .expect("run knives release members");
     let report = serde_json::from_slice(&output.stdout)
         .unwrap_or_else(|error| panic!("members emits JSON ({error}): {}", text(&output)));
     (output, report)
@@ -94,7 +86,9 @@ fn show(lab: &Lab, revisions: &[&str], output: &std::process::Output) {
         let parents = repo.parent_commits(revision).expect("read the parents");
         println!(
             "{revision} at {}: parents {}",
-            commit_at(lab, revision).as_str(),
+            repo.resolve_commit(revision)
+                .expect("resolve the revision")
+                .as_str(),
             parents
                 .iter()
                 .map(CommitId::as_str)
@@ -158,7 +152,7 @@ fn verify_names_the_line_of_a_member_rewritten_in_place_and_exits_with_findings(
     let line = format!("parent {} from feat/alpha", old_alpha.as_str());
 
     // When
-    let output = members(&lab, &home, ReleaseOutput::Text, &["--verify"]);
+    let output = verify(&lab, &home, RELEASE);
     show(&lab, &[RELEASE], &output);
 
     // Then: one row names that line and the release commit, the next says
@@ -195,7 +189,7 @@ fn verify_names_the_line_of_a_rewritten_release_pushed_and_adopted() {
     assert_eq!(commit_at(&lab, RELEASE), release, "adopt kept the commit");
 
     // When
-    let output = members(&lab, &home, ReleaseOutput::Text, &["--verify"]);
+    let output = verify(&lab, &home, RELEASE);
     show(&lab, &[RELEASE], &output);
 
     // Then: the line is named, and the command exits with findings.
@@ -214,7 +208,7 @@ fn verify_passes_a_cut_whose_block_is_true() {
     let (lab, home) = two_branch_cut();
 
     // When
-    let output = members(&lab, &home, ReleaseOutput::Text, &["--verify"]);
+    let output = verify(&lab, &home, RELEASE);
     show(&lab, &[RELEASE], &output);
 
     // Then: no row names a false line, and the command exits 0.
@@ -268,7 +262,7 @@ fn verify_passes_a_release_whose_block_lacks_a_line_for_a_parent() {
     lab.jj_work(["describe", "-r", RELEASE, "-m", &message]);
 
     // When
-    let output = members(&lab, &home, ReleaseOutput::Text, &["--verify"]);
+    let output = verify(&lab, &home, RELEASE);
     show(&lab, &[RELEASE], &output);
 
     // Then: a parent with no line is no finding.
@@ -295,7 +289,7 @@ fn verify_names_a_false_line_of_a_one_parent_release_on_its_cut_with_that_commit
     let release = commit_at(&lab, RELEASE);
 
     // When
-    let output = members(&lab, &home, ReleaseOutput::Text, &["--verify"]);
+    let output = verify(&lab, &home, RELEASE);
     show(&lab, &[RELEASE, cut.as_str()], &output);
 
     // Then: read against its one parent, alpha's line is false; the cut's
@@ -322,7 +316,7 @@ fn verify_names_a_false_line_of_a_one_parent_release_on_its_cut_with_that_commit
             cut.as_str()
         ),
     );
-    let output = members(&lab, &home, ReleaseOutput::Text, &["--verify"]);
+    let output = verify(&lab, &home, RELEASE);
     show(&lab, &[RELEASE, cut.as_str()], &output);
 
     // Then: it passes.
@@ -343,7 +337,7 @@ fn verify_names_a_false_line_of_the_merge_below_a_one_parent_release_with_the_me
     edit_on_top_of_the_release(&lab, "a later edit");
 
     // When
-    let output = members(&lab, &home, ReleaseOutput::Text, &["--verify"]);
+    let output = verify(&lab, &home, RELEASE);
     show(&lab, &[RELEASE, merge.as_str()], &output);
 
     // Then: the merge's block, read against the merge's parents, holds the
@@ -385,7 +379,7 @@ fn verify_reads_no_commit_between_a_one_parent_release_and_the_merge_below_it() 
     );
 
     // When
-    let output = members(&lab, &home, ReleaseOutput::Text, &["--verify"]);
+    let output = verify(&lab, &home, RELEASE);
     show(&lab, &[RELEASE, between.as_str(), cut.as_str()], &output);
 
     // Then: the release's block and the cut's are true, and the commit
@@ -436,7 +430,7 @@ fn verify_reads_only_the_block_of_a_one_parent_release_with_no_merge_below_it() 
     let release = commit_at(&lab, RELEASE);
 
     // When
-    let output = members(&lab, &home, ReleaseOutput::Text, &["--verify"]);
+    let output = verify(&lab, &home, RELEASE);
     show(&lab, &[RELEASE, "feat/alpha"], &output);
 
     // Then: the release's own block is read against its one parent, and
@@ -465,7 +459,7 @@ fn verify_names_a_false_line_beside_a_problem_and_exits_incomplete() {
     lab.jj_work(["bookmark", "forget", "--include-remotes", "main"]);
 
     // When
-    let output = members(&lab, &home, ReleaseOutput::Text, &["--verify"]);
+    let output = verify(&lab, &home, RELEASE);
     show(&lab, &[RELEASE], &output);
 
     // Then: the row still names the line, and the problem makes the exit
@@ -485,11 +479,13 @@ fn verify_names_a_false_line_beside_a_problem_and_exits_incomplete() {
 
 #[test]
 fn verify_of_a_reference_that_does_not_resolve_exits_incomplete() {
-    // Given: the cut; a dated name no bookmark holds.
+    // Given: the cut, alpha rewritten in place so the release in hand holds a
+    // false line; a dated name no bookmark holds.
     let (lab, home) = two_branch_cut();
+    rewrite_alpha_in_place(&lab);
 
     // When
-    let output = knives_release(&lab, &home, &["members", "release/2026-08-05", "--verify"]);
+    let output = verify(&lab, &home, "release/2026-08-05");
     show(&lab, &[RELEASE], &output);
 
     // Then
@@ -537,8 +533,8 @@ fn newest_event(home: &tempfile::TempDir) -> knives::ledger::Entry {
 }
 
 /// The cut, then `feat/gamma` included, then a fix squashed into gamma's
-/// commit, as a635833c's member was: jj writes gamma and the release again,
-/// and keeps the release's message, which names gamma's old commit. Returns
+/// commit: jj writes gamma and the release again, and keeps the release's
+/// message, which names gamma's old commit. Returns
 /// the lab, its home, the include's commit and gamma's commit before the
 /// squash.
 fn squash_into_an_included_member() -> (Lab, tempfile::TempDir, CommitId, CommitId) {
@@ -569,7 +565,7 @@ fn assert_adopt_writes_the_line_again(
     (old, new): (&str, &str),
 ) {
     let held = commit_at(lab, RELEASE);
-    let verified = members(lab, home, ReleaseOutput::Text, &["--verify"]);
+    let verified = verify(lab, home, RELEASE);
     show(lab, &[RELEASE], &verified);
     assert_eq!(
         false_line_rows(&stdout(&verified)),
@@ -643,7 +639,7 @@ fn assert_adopt_writes_the_line_again(
     );
 
     // And: `--verify` passes the copy.
-    let verified = members(lab, home, ReleaseOutput::Text, &["--verify"]);
+    let verified = verify(lab, home, RELEASE);
     show(lab, &[RELEASE], &verified);
     assert_eq!(
         false_line_rows(&stdout(&verified)),
@@ -669,8 +665,8 @@ fn assert_adopt_writes_the_line_again(
 
 #[test]
 fn adopt_writes_the_line_of_a_member_squashed_into_after_an_include() {
-    // Given: a635833c's shape: gamma, included, then squashed into, so the
-    // release jj wrote again names gamma's old commit.
+    // Given: gamma, included, then squashed into, so the release jj wrote
+    // again names gamma's old commit.
     let (lab, home, _write, old_gamma) = squash_into_an_included_member();
     let new_gamma = commit_at(&lab, "feat/gamma");
 
@@ -706,7 +702,8 @@ fn adopt_writes_the_line_of_a_member_rewritten_in_place() {
 
 #[test]
 fn adopt_records_a_published_release_as_it_is_and_names_its_false_line_once() {
-    // Given: a635833c's shape, pushed to the publish remote by hand.
+    // Given: gamma, included, then squashed into, pushed to the publish
+    // remote by hand.
     let (lab, home, write, old_gamma) = squash_into_an_included_member();
     lab.push_branch(RELEASE);
     lab.fetch_work();
@@ -727,13 +724,8 @@ fn adopt_records_a_published_release_as_it_is_and_names_its_false_line_once() {
     // stderr once, and no line written.
     assert_eq!(adopted.status.code(), Some(0), "{}", text(&adopted));
     assert_eq!(commit_at(&lab, RELEASE), held, "{}", text(&adopted));
-    let stderr = String::from_utf8_lossy(&adopted.stderr);
-    let named: Vec<&str> = stderr
-        .lines()
-        .filter(|line| line.contains(" holds `parent "))
-        .collect();
     assert_eq!(
-        named,
+        false_lines_named(&adopted),
         [format!(
             "demo: the message of {} holds `{old}`, which names none of its parents as `parent \
              <full commit id> from <source>`; {RELEASE} is published, so its parent lines are not \
@@ -837,7 +829,7 @@ fn without_ids(lab: &Lab, merge: &CommitId, text: &str) -> String {
         ("feat/alpha", "<alpha>"),
         ("feat/beta", "<beta>"),
     ] {
-        let commit = commit_at(lab, revision);
+        let commit = repo.resolve_commit(revision).expect("resolve the revision");
         ids.push((commit.as_str().to_owned(), name));
         ids.push((commit.short().to_owned(), name));
     }

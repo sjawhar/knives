@@ -977,7 +977,7 @@ fn message_and_parents(
         .expect("read the release's parents");
     println!(
         "{release} at {}: parents {}",
-        commit_at(lab, release),
+        repo.resolve_commit(release).expect("resolve the release"),
         parents
             .iter()
             .map(knives::ids::CommitId::as_str)
@@ -1057,11 +1057,11 @@ fn every_writer_leaves_a_true_parent_block() {
     lab.branch("feat/beta", "beta.txt", "beta\n");
     let (home, _consumer) = release_test_home(&lab);
 
-    // When/Then: a cut (T5 row 1).
+    // When/Then: a cut.
     let output = knives_release(&lab, &home, &["cut", release]);
     assert_true_block(&lab, (release, "cut"), &output, 0);
 
-    // When/Then: an include, a drop and an advance (row 2).
+    // When/Then: an include, a drop and an advance.
     lab.branch("feat/gamma", "gamma.txt", "gamma\n");
     let output = knives_release(&lab, &home, &["include", "feat/gamma"]);
     assert_true_block(&lab, (release, "include"), &output, 0);
@@ -1076,13 +1076,13 @@ fn every_writer_leaves_a_true_parent_block() {
     assert_true_block(&lab, (release, "advance"), &output, 0);
 
     // When/Then: a rebase onto an advanced upstream, whose last step
-    // describes the release it moved (row 4).
+    // describes the release it moved.
     lab.advance_upstream("upstream advance\n");
     let output = knives_release(&lab, &home, &["rebase", "main@upstream"]);
     assert_true_block(&lab, (release, "rebase's last step"), &output, 0);
 
     // When/Then: a bare rebase onto gamma's merged pull request, which drops
-    // gamma in its write of the kept members (row 3).
+    // gamma in its write of the kept members.
     lab.publish_pull("feat/gamma", 7);
     lab.merge_pull_with_merge_commit(7);
     let merged_at = commit_at(&lab, "main@upstream");
@@ -1099,8 +1099,7 @@ fn every_writer_leaves_a_true_parent_block() {
     );
     assert_true_block(&lab, (release, "rebase's landed drop"), &output, 0);
 
-    // When/Then: the shed write, left as the release by a move jj refused
-    // (row 5).
+    // When/Then: the shed write, left as the release by a move jj refused.
     let (lab, _before, _trunk_line, output) = shed_then_a_refused_move(release);
     assert_true_block(&lab, (release, "the shed write"), &output, 3);
 }

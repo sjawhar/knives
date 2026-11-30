@@ -476,8 +476,9 @@ enum Newest {
 /// whose event is marked `; unchecked:` answers [`Newest::Neither`] before
 /// the commit is read at all. Where the commit is the write itself, or that
 /// write re-signed or metaedited, its parent block is read against its
-/// parents: where it is not true and the write is published, each false
-/// line is named on stderr.
+/// parents: where it is not true and the commit is kept as it is
+/// ([`kept_as_it_is`]: published, or held immutable by jj), or the copy's
+/// write is published, each false line is named on stderr.
 fn is_newest(repo: &RepoName, held: &Held, ledger: &[Entry]) -> anyhow::Result<Newest> {
     let Some((event, newest)) = recorded_write_events(ledger, &held.name).next() else {
         return Ok(Newest::Neither);
@@ -517,32 +518,33 @@ fn is_newest(repo: &RepoName, held: &Held, ledger: &[Entry]) -> anyhow::Result<N
          and tree); nothing to adopt"
     );
     let block = release::read_parent_block(&held.message, &held.parents);
-    name_kept_false_lines(
-        repo,
-        held,
-        &format!("{shown} is published"),
-        &block.false_lines,
-    );
+    name_kept_false_lines(repo, held, &published_reason(held), &block.false_lines);
     Ok(Newest::NothingToAdopt)
 }
 
 /// Why adopt must not write `held`'s parent lines again, as a reader is
 /// told it, or `None` where it may: the commit is published
-/// ([`is_published`]), or jj holds it immutable
+/// ([`is_published`], [`published_reason`]), or jj holds it immutable
 /// ([`knives::jj::Repo::immutable_pin`]), read before any write.
 fn kept_as_it_is(held: &Held, ledger: &[Entry]) -> anyhow::Result<Option<String>> {
-    let shown = held.shown_name();
     if is_published(held, ledger, &held.commit)? {
-        return Ok(Some(format!("{shown} is published")));
+        return Ok(Some(published_reason(held)));
     }
     // The pin names a ref read from the repository.
     Ok(held.opened.immutable_pin(&held.commit)?.map(|pin| {
         format!(
-            "jj holds {shown} at {} immutable, pinned by {}",
+            "jj holds {} at {} immutable, pinned by {}",
+            held.shown_name(),
             held.commit.short(),
             inline_human_text(&pin)
         )
     }))
+}
+
+/// The reason a published release keeps its parent lines, as a reader is
+/// told it ([`name_kept_false_lines`]).
+fn published_reason(held: &Held) -> String {
+    format!("{} is published", held.shown_name())
 }
 
 /// Whether the recorded write `write` of `held`'s name is published, read
@@ -648,6 +650,11 @@ impl Adopting<'_, '_> {
         else {
             return Ok(None);
         };
+        // `is_newest` answers `Itself` only where nothing keeps the commit as
+        // it is.
+        if self.newest == Newest::Itself {
+            return Ok(Some(rewrite));
+        }
         let Some(why) = kept_as_it_is(held, self.ledger)? else {
             return Ok(Some(rewrite));
         };
@@ -1105,9 +1112,10 @@ fn blocks_dropped(
 }
 
 /// Adopt the commit `held` holds: write its parent lines again where its
-/// parent block is not true and it is unpublished, abandon the earlier
-/// writes nothing rests on, record the event, report. Every refusal comes
-/// first, so a refused adopt writes nothing at all.
+/// parent block is not true and nothing keeps it as it is
+/// ([`kept_as_it_is`]: published, or held immutable by jj), abandon the
+/// earlier writes nothing rests on, record the event, report. Every refusal
+/// comes first, so a refused adopt writes nothing at all.
 fn adopt(
     fork: &Fork<'_>,
     held: &Held,

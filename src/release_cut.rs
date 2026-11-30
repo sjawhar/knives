@@ -639,6 +639,7 @@ pub(crate) fn run_release(
                 // nothing forward, as `cut --at` carries nothing.
                 let committed = CommittedCut {
                     commit: published,
+                    parents: &parents,
                     members: &carried,
                     context: release::AuditContext {
                         previous: followed.map(|write| &write.commit),
@@ -2927,6 +2928,9 @@ fn restated_delta(held: Option<HeldRecords<'_>>, check: &release::CompositionChe
 /// a release cut outside knives ([`record_hand_cut`]).
 struct CommittedCut<'a> {
     commit: &'a CommitId,
+    /// Every parent of `commit`, carriers and parents the trunk holds
+    /// included: what its parent block is read against.
+    parents: &'a [CommitId],
     /// Each member with where it came from, as the audit reads them.
     members: &'a [(String, CommitId)],
     /// What the audit measures each member and the drift from
@@ -3000,8 +3004,7 @@ fn checked_committed_cut(
         return Ok(Err(exit));
     }
     let message = gate.opened.description_of(cut.commit.as_str())?;
-    let parents = gate.opened.parent_commits(cut.commit.as_str())?;
-    for line in release::read_parent_block(&message, &parents).false_lines {
+    for line in release::read_parent_block(&message, cut.parents).false_lines {
         eprintln!(
             "{repo}: {}; the cut records the commit as it is and writes none",
             release::false_parent_line_text(cut.commit, &line)
@@ -3151,6 +3154,7 @@ fn record_hand_cut(
     };
     let committed = CommittedCut {
         commit,
+        parents: &parents,
         members: &composed.members,
         // Nothing is carried from an earlier release: a member this commit
         // lacks is missing, however the commit came to drop it. A parent the

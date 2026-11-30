@@ -2714,18 +2714,21 @@ fn false_parent_rows(report: &MembersReport) -> Vec<String> {
             )
         })
         .collect();
-    let (release, below): (Vec<&FalseParentLine>, Vec<&FalseParentLine>) = report
-        .false_parent_lines
+    let lines = &report.false_parent_lines;
+    if lines
         .iter()
-        .partition(|false_line| false_line.commit == report.commit);
-    if !release.is_empty() {
+        .any(|false_line| false_line.commit == report.commit)
+    {
         rows.push(format!(
             "  `knives release adopt` writes the parent lines of {} again where the release \
              is not published",
             report.commit.short()
         ));
     }
-    if let Some(merge) = below.first() {
+    if let Some(merge) = lines
+        .iter()
+        .find(|false_line| false_line.commit != report.commit)
+    {
         rows.push(format!(
             "  `knives release adopt` writes only the parent lines of {}, never those of {} \
              below it",
@@ -4070,10 +4073,9 @@ mod tests {
         // Given: the cut's message, a write's with a paragraph, one whose
         // block holds a line that is no parent line, and one under another
         // release's name.
-        let cut = composition_message("release/2026-08-04", &alpha_and_beta_sources(), "x");
         for message in [
             Cut::from_carried("release/2026-08-04".to_owned(), &alpha_and_beta_sources()).message(),
-            cut,
+            composition_message("release/2026-08-04", &alpha_and_beta_sources(), "x"),
             format!(
                 "release: release/2026-08-04\n\nparent {BETA} from feat/beta\nnoted\nparent \
                  {ALPHA} from feat/alpha\n"
@@ -4142,6 +4144,9 @@ const RELEASE_LINE: &str = "release: ";
 const PARENT_WORD: &str = "parent";
 /// The word between a parent line's id and its source.
 const SOURCE_WORD: &str = "from";
+/// What parts a parent line's words, and what a line's end may carry that
+/// the reader drops: spaces and tabs.
+const BLANKS: [char; 2] = [' ', '\t'];
 
 /// The line of a release message's parent block that names `commit`.
 ///
@@ -4177,7 +4182,7 @@ fn release_message(message: &str) -> Option<(Vec<BlockText<'_>>, usize)> {
         *end += line.len();
         let written = line.strip_suffix('\n').unwrap_or(line);
         let written = written.strip_suffix('\r').unwrap_or(written);
-        let read = written.trim_end_matches([' ', '\t']);
+        let read = written.trim_end_matches(BLANKS);
         Some((*end, BlockText { read, written }))
     });
     if !lines.next()?.1.read.starts_with(RELEASE_LINE) || !lines.next()?.1.read.is_empty() {
@@ -4303,9 +4308,9 @@ fn line_kind<'p>(line: &str, parents: &'p [CommitId]) -> LineKind<'p> {
     let Some(text) = after_word(line, PARENT_WORD) else {
         return LineKind::Other;
     };
-    let text = text.trim_start_matches([' ', '\t']);
-    let (id, rest) = text.split_once([' ', '\t']).unwrap_or((text, ""));
-    if after_word(rest.trim_start_matches([' ', '\t']), SOURCE_WORD).is_none() {
+    let text = text.trim_start_matches(BLANKS);
+    let (id, rest) = text.split_once(BLANKS).unwrap_or((text, ""));
+    if after_word(rest.trim_start_matches(BLANKS), SOURCE_WORD).is_none() {
         return LineKind::False;
     }
     parents
@@ -4395,7 +4400,7 @@ pub fn rewritten_parent_block(
 fn after_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
     match text.strip_prefix(word)? {
         "" => Some(""),
-        rest => rest.strip_prefix([' ', '\t']),
+        rest => rest.strip_prefix(BLANKS),
     }
 }
 

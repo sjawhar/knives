@@ -27,11 +27,11 @@
 //! carrier's label, the trunk, its own id), every other line and paragraph
 //! kept; the newest write itself is adopted that way too, and then a second
 //! adopt has nothing to adopt. Refused, writing nothing: a working copy on a
-//! descendant of the commit; an error, exit 3: a commit jj pins. Where the
-//! commit is published (the publish remote holds it, alone too, or a tag is
-//! on it, a fixed release's too), it is recorded as it is, or is nothing to
-//! adopt, and each false line is named on stderr.
-//! `tests/release_parent_lines.rs` has a635833c's shapes.
+//! descendant of the commit. Where the commit is published (the publish
+//! remote holds it, alone too, or a tag is on it, a fixed release's too) or
+//! jj holds it immutable, it is recorded as it is, or is nothing to adopt,
+//! and each false line is named on stderr. `tests/release_parent_lines.rs`
+//! has the shapes of a member squashed into or rewritten in place.
 
 #![allow(
     clippy::expect_used,
@@ -942,10 +942,7 @@ fn hand_edit_over_a_rewritten_member(
 ) -> (Lab, tempfile::TempDir, knives::ids::CommitId) {
     let (lab, home, _consumer) = two_branch_cut();
     let cut = commit_at(&lab, RELEASE);
-    lab.jj_work(["edit", "feat/alpha"]);
-    std::fs::write(lab.work.join("alpha.txt"), "alpha, rewritten\n").expect("rewrite alpha");
-    lab.jj_work(["new"]);
-    assert_ne!(commit_at(&lab, RELEASE), cut, "jj rebased the release");
+    rewrite_alpha_in_place(&lab);
     lab::edit_by_hand(&lab, RELEASE, files);
     (lab, home, cut)
 }
@@ -2232,6 +2229,47 @@ fn adopt_of_the_newest_write_itself_published_names_its_false_line_and_has_nothi
     assert_eq!(
         false_lines_named(&output),
         [published_false_line(RELEASE, &held, &false_line)]
+    );
+    assert_eq!(commit_at(&lab, RELEASE), held);
+    assert_eq!(ledger_entries(&home), entries);
+}
+
+#[test]
+fn adopt_of_the_newest_write_itself_jj_pins_names_its_false_line_and_has_nothing_to_adopt() {
+    // Given: a release recorded with a false line, unpublished, then a child
+    // of it with a tag on it, which makes jj hold the release immutable; the
+    // working copy off both.
+    let (lab, home, held, false_line) = recorded_with_a_false_line(false);
+    lab.jj_work(["new", RELEASE, "-m", "pinned"]);
+    lab.jj_work(["tag", "set", "keep/pinned", "-r", "@"]);
+    lab.jj_work(["new", "main@origin"]);
+    let entries = ledger_entries(&home);
+
+    // When
+    let output = adopt(&lab, &home, &[]);
+
+    // Then: knives must not change it, so it is nothing to adopt, as without
+    // the line, which stderr names once with why its lines are not written
+    // again.
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    assert!(
+        stdout(&output).contains(&format!(
+            "demo: {RELEASE} is at {0}, the recorded cut {0}; nothing to adopt\n",
+            held.short()
+        )),
+        "{}",
+        text(&output)
+    );
+    assert_eq!(
+        false_lines_named(&output),
+        [format!(
+            "demo: the message of {0} holds `{false_line}`, which names none of its parents as \
+             `parent <full commit id> from <source>`; jj holds {RELEASE} at {0} immutable, \
+             pinned by tag keep/pinned, so its parent lines are not written again",
+            held.short()
+        )],
+        "{}",
+        text(&output)
     );
     assert_eq!(commit_at(&lab, RELEASE), held);
     assert_eq!(ledger_entries(&home), entries);
