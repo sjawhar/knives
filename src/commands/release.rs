@@ -6118,8 +6118,9 @@ mod cut_tests {
 
     #[test]
     fn the_message_records_where_every_parent_came_from() {
-        // So a later sync knows what to check, including for a parent that was
-        // never our branch.
+        // The block records where each parent came from, a parent that was
+        // never our branch included; `adopt`, `members --verify` and a cut
+        // that records a commit read it against the commit's parents.
         let message = sample().message();
         assert!(message.contains("release/2026-07-30"));
         assert!(message.contains("parent aaaa from pull/10/head"));
