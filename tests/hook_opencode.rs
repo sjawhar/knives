@@ -557,7 +557,7 @@ impl<'a> OmpSession<'a> {
     /// omp's shake: the result of turn `turn`, counted from 1, leaves the
     /// context.
     fn shake(&mut self, turn: usize) {
-        self.results[turn - 1] = "[shaken]".to_owned();
+        "[shaken]".clone_into(&mut self.results[turn - 1]);
     }
 }
 
