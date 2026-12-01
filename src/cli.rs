@@ -950,11 +950,11 @@ pub enum ReleaseAction {
     /// first line, else the whole old message, where that is not empty. A
     /// false line is dropped, and every other line is kept as written; the
     /// empty line after the first line is written as a plain empty line.
-    /// Where the old block ran to the end of the message, or nothing else of
-    /// the old message is kept, the new message ends in `\n` where the old
-    /// one did. The new commit has the old one's tree, conflicts included,
-    /// its parents and its change. The bookmark moves to it, and `adopt`
-    /// records it and names each line dropped, added and kept, the
+    /// Where the old block ran to the end of the message, or the old message
+    /// had no block and nothing after it to keep, the new message ends in `\n`
+    /// where the old one did. The new commit has the old one's tree, conflicts
+    /// included, its parents and its change. The bookmark moves to it, and
+    /// `adopt` records it and names each line dropped, added and kept, the
     /// `release: <name>` line it writes first among those added. The newest
     /// recorded write itself is adopted this way too, where it would
     /// otherwise be nothing to adopt. While a workspace's working copy rests

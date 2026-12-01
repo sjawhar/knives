@@ -3817,10 +3817,7 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(
-            rest.and_then(|rest| message.get(rest..)),
-            Some("rebased onto main\n\nby hand\n")
-        );
+        assert_eq!(rest, Some("rebased onto main\n\nby hand\n"));
         // And: a block that runs to the message's end has no empty line that
         // ends it.
         let to_the_end = format!("release: release/2026-08-04\n\nparent {ALPHA} from feat/alpha");
@@ -4384,17 +4381,17 @@ fn release_first_line(message: &str) -> Option<(&str, usize)> {
         .then_some((text.written, line.len()))
 }
 
-/// Split `message` into its parent block and where the block ends: `Some`
-/// of the byte offset past the empty line that ends it, where the
-/// paragraphs after the block start, also where nothing follows that line;
-/// `None` where the block runs to the end of the message. The caller has
-/// found a `release: ` first line ending at `start` ([`release_first_line`]).
+/// Split `message` into its parent block and what follows the block: `Some`
+/// of the bytes after the empty line that ends it, where the paragraphs
+/// after the block start, empty where nothing follows that line; `None`
+/// where the block runs to the end of the message. The caller has found a
+/// `release: ` first line ending at `start` ([`release_first_line`]).
 ///
 /// `None` for a message with no block: one whose second line is absent or
 /// not empty. Lines end at `\n`, the last one's optional. Each is taken as
 /// read ([`BlockText`]), so a line of only spaces is empty and ends the
 /// block.
-fn release_message(message: &str, start: usize) -> Option<(Vec<BlockText<'_>>, Option<usize>)> {
+fn release_message(message: &str, start: usize) -> Option<(Vec<BlockText<'_>>, Option<&str>)> {
     let mut lines = message
         .get(start..)?
         .split_inclusive('\n')
@@ -4408,7 +4405,7 @@ fn release_message(message: &str, start: usize) -> Option<(Vec<BlockText<'_>>, O
     let mut block = Vec::new();
     for (end, line) in lines {
         if line.read.is_empty() {
-            return Some((block, Some(end)));
+            return Some((block, message.get(end..)));
         }
         block.push(line);
     }
@@ -4470,36 +4467,31 @@ struct SortedBlock<'m, 'p> {
     other: Vec<&'m str>,
     /// Each parent no true line names, in parent order.
     missing: Vec<&'p CommitId>,
-    /// What follows the block, byte for byte: past the empty line that ends
-    /// it, else nothing. Where the message has no block, what follows its
-    /// first line where that starts `release: `, else the whole message.
-    after: &'m str,
-    /// Whether an empty line ends the block, also where nothing follows
-    /// that line: `false` where the block runs to the end of the message,
-    /// and where the message has no block.
-    closed: bool,
+    /// What follows the block, byte for byte: `Some` of the bytes after the
+    /// empty line that ends it, empty where nothing follows that line;
+    /// `None` where the block runs to the end of the message. Where the
+    /// message has no block, `Some` of what follows its first line where
+    /// that starts `release: `, else of the whole message, where that is not
+    /// empty, else `None`.
+    after: Option<&'m str>,
 }
 
 /// Sort `message`'s parent block ([`release_message`]) against `parents`,
 /// each line as [`read_parent_block`] says.
 fn sort_block<'m, 'p>(message: &'m str, parents: &'p [CommitId]) -> SortedBlock<'m, 'p> {
     let first = release_first_line(message);
-    let (block, rest, closed) = match first {
-        Some((_, start)) => match release_message(message, start) {
-            Some((block, Some(end))) => (block, end, true),
-            Some((block, None)) => (block, message.len(), false),
-            None => (Vec::new(), start, false),
-        },
-        None => (Vec::new(), 0, false),
-    };
+    let split = first.and_then(|(_, start)| release_message(message, start));
+    let (block, after) = split.unwrap_or_else(|| {
+        let rest = first.map_or(Some(message), |(_, start)| message.get(start..));
+        (Vec::new(), rest.filter(|rest| !rest.is_empty()))
+    });
     let mut sorted = SortedBlock {
         first: first.map(|(line, _)| line),
         true_lines: Vec::new(),
         false_lines: Vec::new(),
         other: Vec::new(),
         missing: Vec::new(),
-        after: message.get(rest..).unwrap_or_default(),
-        closed,
+        after,
     };
     for line in block {
         match line_kind(line.read, parents) {
@@ -4594,8 +4586,8 @@ pub struct RewrittenParentBlock {
 /// the rewrite adds has none. The empty line after the first line is
 /// written as a plain empty line, and the lines are joined with `\n`.
 /// Where the old block ran to the end of the message, or the old message
-/// had no block and nothing after it to keep, the new message ends in `\n`
-/// where the old one did.
+/// had no block and nothing after it to keep ([`SortedBlock::after`] is
+/// `None`), the new message ends in `\n` where the old one did.
 pub fn rewritten_parent_block(
     name: &str,
     message: &str,
@@ -4637,9 +4629,9 @@ pub fn rewritten_parent_block(
     lines.extend(sorted.other.iter().map(|line| (*line).to_owned()));
     written.push_str("\n\n");
     written.push_str(&lines.join("\n"));
-    if sorted.closed || !sorted.after.is_empty() {
+    if let Some(after) = sorted.after {
         written.push_str("\n\n");
-        written.push_str(sorted.after);
+        written.push_str(after);
     } else if message.ends_with('\n') {
         written.push('\n');
     }
