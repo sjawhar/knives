@@ -3859,32 +3859,21 @@ mod tests {
         rewritten_parent_block("release/2026-08-04", message, &alpha_and_beta_sources())
     }
 
-    /// The [`RewrittenParentBlock`] of `message`, with each line dropped,
-    /// added and kept.
-    fn rewritten(
-        message: &str,
-        (dropped, added, kept): (&[&str], &[&str], &[&str]),
-    ) -> RewrittenParentBlock {
+    /// Assert that [`rewrite`] of `old` is `new`, with each line dropped,
+    /// added and kept, and that `new` reads back true of alpha and beta, so
+    /// that a second adopt finds nothing to write.
+    fn assert_rewritten(old: &str, new: &str, (dropped, added, kept): (&[&str], &[&str], &[&str])) {
         let owned = |lines: &[&str]| lines.iter().map(ToString::to_string).collect();
-        RewrittenParentBlock {
-            message: message.to_owned(),
+        let expected = RewrittenParentBlock {
+            message: new.to_owned(),
             dropped: owned(dropped),
             added: owned(added),
             kept: owned(kept),
-        }
-    }
-
-    /// Assert that [`rewrite`] of `message` is `expected`, and that the new
-    /// message reads back true of alpha and beta, so that a second adopt
-    /// finds nothing to write.
-    fn assert_rewritten(message: &str, expected: &RewrittenParentBlock) {
-        let written = rewrite(message);
-        assert_eq!(written.as_ref(), Some(expected), "{message:?}");
-        let written = written.expect("a false block is written again");
+        };
+        assert_eq!(rewrite(old), Some(expected), "{old:?}");
         assert!(
-            read_parent_block(&written.message, &alpha_and_beta()).is_true(),
-            "{:?}",
-            written.message
+            read_parent_block(new, &alpha_and_beta()).is_true(),
+            "{new:?}"
         );
     }
 
@@ -3902,12 +3891,8 @@ mod tests {
         let alpha_line = format!("parent {ALPHA} from feat/alpha");
         assert_rewritten(
             &message,
-            &rewritten(
-                &format!(
-                    "release: release/2026-09-01\n\n{alpha_line}\nparent {BETA} from feat/beta"
-                ),
-                (&[&false_line], &[&alpha_line], &[]),
-            ),
+            &format!("release: release/2026-09-01\n\n{alpha_line}\nparent {BETA} from feat/beta"),
+            (&[&false_line], &[&alpha_line], &[]),
         );
     }
 
@@ -3918,12 +3903,8 @@ mod tests {
         let alpha_line = format!("parent {ALPHA} from feat/alpha");
         assert_rewritten(
             &message,
-            &rewritten(
-                &format!(
-                    "release: release/2026-08-04\n\n{alpha_line}\nparent {BETA} from feat/beta"
-                ),
-                (&[], &[&alpha_line], &[]),
-            ),
+            &format!("release: release/2026-08-04\n\n{alpha_line}\nparent {BETA} from feat/beta"),
+            (&[], &[&alpha_line], &[]),
         );
     }
 
@@ -3942,13 +3923,11 @@ mod tests {
         let beta_line = format!("parent {BETA} from feat/beta");
         assert_rewritten(
             &message,
-            &rewritten(
-                &format!(
-                    "release: release/2026-08-04\n\nparent {ALPHA} from feat/alpha\nparent \
-                     {ALPHA} from keep/alpha\n{beta_line}"
-                ),
-                (&[&false_line], &[&beta_line], &[]),
+            &format!(
+                "release: release/2026-08-04\n\nparent {ALPHA} from feat/alpha\nparent \
+                 {ALPHA} from keep/alpha\n{beta_line}"
             ),
+            (&[&false_line], &[&beta_line], &[]),
         );
     }
 
@@ -3971,10 +3950,8 @@ mod tests {
             // When/Then: they follow the block, byte for byte.
             assert_rewritten(
                 &message,
-                &rewritten(
-                    &format!("release: release/2026-08-04\n\n{block}\n\n{after}"),
-                    (&[&false_line], &[&alpha_line], &[]),
-                ),
+                &format!("release: release/2026-08-04\n\n{block}\n\n{after}"),
+                (&[&false_line], &[&alpha_line], &[]),
             );
         }
     }
@@ -4022,7 +3999,7 @@ mod tests {
             // which is added.
             (String::new(), named, with_release_line),
         ] {
-            assert_rewritten(&old, &rewritten(&new, (&[], added, &[])));
+            assert_rewritten(&old, &new, (&[], added, &[]));
         }
     }
 
@@ -4040,13 +4017,11 @@ mod tests {
         let alpha_line = format!("parent {ALPHA} from feat/alpha");
         assert_rewritten(
             &message,
-            &rewritten(
-                &format!(
-                    "release: release/2026-09-01  \n\n{alpha_line}\nparent {BETA} from \
-                     feat/beta\n\nby hand\n"
-                ),
-                (&[&false_line], &[&alpha_line], &[]),
+            &format!(
+                "release: release/2026-09-01  \n\n{alpha_line}\nparent {BETA} from \
+                 feat/beta\n\nby hand\n"
             ),
+            (&[&false_line], &[&alpha_line], &[]),
         );
     }
 
@@ -4067,13 +4042,11 @@ mod tests {
         let alpha_line = format!("parent {ALPHA} from feat/alpha");
         assert_rewritten(
             &message,
-            &rewritten(
-                &format!(
-                    "release: release/2026-09-01\r\n\n{alpha_line}\nparent {BETA} from \
-                     feat/beta\r\n\nby hand\r\n"
-                ),
-                (&[&false_line], &[&alpha_line], &[]),
+            &format!(
+                "release: release/2026-09-01\r\n\n{alpha_line}\nparent {BETA} from \
+                 feat/beta\r\n\nby hand\r\n"
             ),
+            (&[&false_line], &[&alpha_line], &[]),
         );
     }
 
@@ -4094,10 +4067,8 @@ mod tests {
             // true.
             assert_rewritten(
                 &message,
-                &rewritten(
-                    &format!("{first}\n\n{alpha_line}\n{beta_line}"),
-                    (&[&false_line], &[&alpha_line], &[]),
-                ),
+                &format!("{first}\n\n{alpha_line}\n{beta_line}"),
+                (&[&false_line], &[&alpha_line], &[]),
             );
         }
     }
@@ -4119,13 +4090,11 @@ mod tests {
         let alpha_line = format!("parent {ALPHA} from feat/alpha");
         assert_rewritten(
             &message,
-            &rewritten(
-                &format!(
-                    "release: release/2026-08-04\n\n{alpha_line}\n{beta_line}\n  noted by hand  \
-                     \n\nby hand"
-                ),
-                (&[&false_line], &[&alpha_line], &["  noted by hand  "]),
+            &format!(
+                "release: release/2026-08-04\n\n{alpha_line}\n{beta_line}\n  noted by hand  \
+                 \n\nby hand"
             ),
+            (&[&false_line], &[&alpha_line], &["  noted by hand  "]),
         );
     }
 
@@ -4144,17 +4113,16 @@ mod tests {
         // When/Then: the line stays with both its `\r`, its `\n` alone
         // dropped, so that the new message reads it as the old one was read,
         // no parent line, and its block as true; kept as `parent\r`, it would
-        // read back as `parent`, a false line.
+        // read back as `parent`, a false line. `kept` holds it as the report
+        // shows it, one trailing `\r` dropped.
         let alpha_line = format!("parent {ALPHA} from feat/alpha");
         assert_rewritten(
             &message,
-            &rewritten(
-                &format!(
-                    "release: release/2026-08-04\n\n{alpha_line}\n{beta_line}\nparent\r\r\n\nby \
-                     hand\n"
-                ),
-                (&[&false_line], &[&alpha_line], &["parent\r\r"]),
+            &format!(
+                "release: release/2026-08-04\n\n{alpha_line}\n{beta_line}\nparent\r\r\n\nby \
+                 hand\n"
             ),
+            (&[&false_line], &[&alpha_line], &["parent\r"]),
         );
     }
 
@@ -4171,19 +4139,17 @@ mod tests {
         // When/Then: the block is read as with `\n`; each kept line stays as
         // written, its `\r` kept and only its `\n` dropped: the first line,
         // beta's true line and the line that is no parent line, which `kept`
-        // holds with its `\r`; the block is joined with `\n`, alpha's added
-        // line has no `\r`, and the paragraph after the block keeps its own
-        // line ends.
+        // holds as the report shows it, without its `\r`; the block is joined
+        // with `\n`, alpha's added line has no `\r`, and the paragraph after
+        // the block keeps its own line ends.
         let alpha_line = format!("parent {ALPHA} from feat/alpha");
         assert_rewritten(
             &message,
-            &rewritten(
-                &format!(
-                    "release: release/2026-08-04\r\n\n{alpha_line}\nparent {BETA} from \
-                     feat/beta\r\nnoted by hand\r\n\nby hand\r\n"
-                ),
-                (&[&false_line], &[&alpha_line], &["noted by hand\r"]),
+            &format!(
+                "release: release/2026-08-04\r\n\n{alpha_line}\nparent {BETA} from \
+                 feat/beta\r\nnoted by hand\r\n\nby hand\r\n"
             ),
+            (&[&false_line], &[&alpha_line], &["noted by hand"]),
         );
     }
 
@@ -4197,13 +4163,11 @@ mod tests {
         let beta_line = format!("parent {BETA} from feat/beta");
         assert_rewritten(
             &message,
-            &rewritten(
-                &format!(
-                    "release: release/2026-08-04\n\n{alpha_line}\n{beta_line}\n\ndropped \
-                     feat/gamma"
-                ),
-                (&[], &[&alpha_line, &beta_line], &[]),
+            &format!(
+                "release: release/2026-08-04\n\n{alpha_line}\n{beta_line}\n\ndropped \
+                 feat/gamma"
             ),
+            (&[], &[&alpha_line, &beta_line], &[]),
         );
     }
 
@@ -4324,9 +4288,9 @@ impl<'a> BlockText<'a> {
     }
 }
 
-/// `message`'s first line as written ([`BlockText`]), its `\n` dropped and
-/// nothing else, and the byte offset past its line end, where the line, as
-/// read, starts `release: `.
+/// `message`'s first line as written ([`BlockText`]), and the byte offset
+/// past its line end, where the line as read ([`BlockText`]) starts
+/// `release: `.
 ///
 /// `None` for an empty message, or one whose first line does not start
 /// `release: `. The name after `release: ` is not read.
@@ -4344,9 +4308,9 @@ fn release_first_line(message: &str) -> Option<(&str, usize)> {
 /// first line ending at `start` ([`release_first_line`]).
 ///
 /// `None` for a message with no block: one whose second line is absent or
-/// not empty. Lines end at `\n`, the last one's optional. Each is read with
-/// its one trailing `\r` dropped, then its trailing spaces and tabs, so a
-/// line of only spaces is empty and ends the block.
+/// not empty. Lines end at `\n`, the last one's optional. Each is taken as
+/// read ([`BlockText`]), so a line of only spaces is empty and ends the
+/// block.
 fn release_message(message: &str, start: usize) -> Option<(Vec<BlockText<'_>>, usize)> {
     let mut lines = message
         .get(start..)?
@@ -4408,9 +4372,8 @@ pub fn read_parent_block(message: &str, parents: &[CommitId]) -> ParentBlock {
 
 /// A release message's first line, and the lines of its parent block, each
 /// read against a commit's parents once ([`sort_block`]), for
-/// [`read_parent_block`] and [`rewritten_parent_block`] alike. A line as
-/// written has its `\n` dropped and nothing else; as read, one `\r` and its
-/// trailing spaces and tabs too ([`BlockText`]).
+/// [`read_parent_block`] and [`rewritten_parent_block`] alike. Each line is
+/// as written or as read ([`BlockText`]), as its field says.
 struct SortedBlock<'m, 'p> {
     /// The first line, as written, where it starts `release: `
     /// ([`release_first_line`]).
@@ -4509,9 +4472,9 @@ pub struct RewrittenParentBlock {
     /// first line does not start `release: `, then the line written for each
     /// parent the old block named in no true line, in parent order.
     pub added: Vec<String>,
-    /// Each line of the old block that is no parent line, kept, as written
-    /// ([`BlockText`]), in message order: in a message with `\r\n` line ends,
-    /// it ends in `\r`.
+    /// Each line of the old block that is no parent line, kept, in message
+    /// order, as the report shows it: as written ([`BlockText`]), one
+    /// trailing `\r` dropped. The new message holds it as written.
     pub kept: Vec<String>,
 }
 
@@ -4533,10 +4496,9 @@ pub struct RewrittenParentBlock {
 /// block is dropped, and nothing else is.
 ///
 /// Each line kept from the old message, the first line and each block line,
-/// is as written, with only its `\n` dropped and its `\r` kept
-/// ([`BlockText`]), so that it reads back as it was read: in a message with
-/// `\r\n` line ends, each kept line ends in `\r`, and each line the rewrite
-/// adds has none. The lines are joined with `\n`.
+/// is as written ([`BlockText`]), so that it reads back as it was read: in a
+/// message with `\r\n` line ends, each kept line ends in `\r`, and each line
+/// the rewrite adds has none. The lines are joined with `\n`.
 pub fn rewritten_parent_block(
     name: &str,
     message: &str,
@@ -4550,13 +4512,15 @@ pub fn rewritten_parent_block(
     if sorted.is_true() {
         return None;
     }
-    let mut written = sorted
-        .first
-        .map_or_else(|| format!("{RELEASE_LINE}{name}"), str::to_owned);
     let mut added = Vec::new();
-    if sorted.first.is_none() {
-        added.push(written.clone());
-    }
+    let mut written = sorted.first.map_or_else(
+        || {
+            let line = format!("{RELEASE_LINE}{name}");
+            added.push(line.clone());
+            line
+        },
+        str::to_owned,
+    );
     let mut lines = Vec::new();
     for (source, parent) in provenance {
         if sorted.missing.contains(&parent) {
@@ -4588,7 +4552,11 @@ pub fn rewritten_parent_block(
             .map(|line| (*line).to_owned())
             .collect(),
         added,
-        kept: sorted.other.iter().map(|line| (*line).to_owned()).collect(),
+        kept: sorted
+            .other
+            .iter()
+            .map(|line| line.strip_suffix('\r').unwrap_or(line).to_owned())
+            .collect(),
     })
 }
 
