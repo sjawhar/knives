@@ -3801,7 +3801,8 @@ mod tests {
         // When/Then: each line read without its `\r` and its trailing spaces
         // and tabs, and written without its line end alone; the paragraphs
         // after the block from the line after the empty line that ends it.
-        let (block, rest) = release_message(&message).expect("the message has a block");
+        let (_, start) = release_first_line(&message).expect("the message starts `release: `");
+        let (block, rest) = release_message(&message, start).expect("the message has a block");
         assert_eq!(
             block,
             [
@@ -3818,8 +3819,9 @@ mod tests {
         assert_eq!(message.get(rest..), Some("rebased onto main\n\nby hand\n"));
         // And: a block that runs to the message's end leaves nothing after it.
         let to_the_end = format!("release: release/2026-08-04\n\nparent {ALPHA} from feat/alpha");
+        let (_, start) = release_first_line(&to_the_end).expect("the message starts `release: `");
         assert_eq!(
-            release_message(&to_the_end).map(|(_, rest)| rest),
+            release_message(&to_the_end, start).map(|(_, rest)| rest),
             Some(to_the_end.len())
         );
     }
@@ -4251,15 +4253,14 @@ fn release_first_line(message: &str) -> Option<(&str, usize)> {
 
 /// Split `message` into its parent block and the byte offset where the
 /// paragraphs after the block start: past the empty line that ends the
-/// block, else the message's length.
+/// block, else the message's length. The caller has found a `release: `
+/// first line ending at `start` ([`release_first_line`]).
 ///
-/// `None` for a message with no block: one whose first line does not start
-/// `release: ` ([`release_first_line`]), or whose second line is absent or
+/// `None` for a message with no block: one whose second line is absent or
 /// not empty. Lines end at `\n`, the last one's optional. Each is read with
 /// its one trailing `\r` dropped, then its trailing spaces and tabs, so a
 /// line of only spaces is empty and ends the block.
-fn release_message(message: &str) -> Option<(Vec<BlockText<'_>>, usize)> {
-    let (_, start) = release_first_line(message)?;
+fn release_message(message: &str, start: usize) -> Option<(Vec<BlockText<'_>>, usize)> {
     let mut lines = message
         .get(start..)?
         .split_inclusive('\n')
@@ -4344,8 +4345,10 @@ struct SortedBlock<'m, 'p> {
 /// each line as [`read_parent_block`] says.
 fn sort_block<'m, 'p>(message: &'m str, parents: &'p [CommitId]) -> SortedBlock<'m, 'p> {
     let first = release_first_line(message);
-    let (block, rest) =
-        release_message(message).unwrap_or_else(|| (Vec::new(), first.map_or(0, |(_, end)| end)));
+    let (block, rest) = match first {
+        Some((_, start)) => release_message(message, start).unwrap_or((Vec::new(), start)),
+        None => (Vec::new(), 0),
+    };
     let mut sorted = SortedBlock {
         first: first.map(|(line, _)| line),
         true_lines: Vec::new(),
