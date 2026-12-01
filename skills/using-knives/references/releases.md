@@ -49,7 +49,16 @@ What it keeps and why: `knives release reap --help`.
 
 ## Publishing
 
-Release commands never push. Publish a new release name with `jj git push --remote <publish-remote> --bookmark <name>`. A push that signs (`git.sign-on-push`) pushes a new commit id: run `knives release adopt <name>` after it, on the same machine.
+Release commands never push, and knives cannot tell at `cut` whether a later push signs. A push that signs (`git.sign-on-push`) writes each unsigned commit it pushes again, and jj writes each descendant again with its old message. A release pushed before its members are signed is published with parent lines that name the unsigned member commits, which no remote holds.
+
+- Where the repository signs on push, push in this order:
+  1. Push each member branch to its own remote.
+  2. Run `knives release members <name> --verify`.
+  3. Where it names a false line, the member pushes wrote the release again. Run `knives release adopt <name>`: the release is not published yet, so it writes the lines again. Run `--verify` again.
+  4. Push the release only when `--verify` exits `0`: `jj git push --remote <publish-remote> --bookmark <name>`.
+  5. After that push, run `knives release adopt <name>` on the same machine. It records the signed copy.
+- Where the repository does not sign on push, publish a new release name with `jj git push --remote <publish-remote> --bookmark <name>`. Nothing is written again.
+- A release pushed in the old order, before its members were signed: its parents are right and only its lines are false, as for sjawhar/rocq's `a635833c`. `adopt` records the published commit as it is and names its false lines, and `members --verify` exits `1` on it. There is no repair of a published message, because knives never moves a published name. The next knives write of the series writes a true block.
 
 A release the publish remote moves only forward (a fixed release branch) needs a fast-forward: a knives write does not descend from the published head.
 
