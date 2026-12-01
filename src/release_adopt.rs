@@ -1399,7 +1399,8 @@ fn report(
 /// Say that the parent lines of `held`, the commit adopt found, were written
 /// again from its parents as `written`, with the same change, parents and
 /// tree, then each line dropped, each line added and each line that is no
-/// parent line, kept. Each line is the repository's, escaped.
+/// parent line, kept. Each line is the repository's, escaped, a kept line
+/// shown without one trailing `\r`.
 fn report_parent_lines(
     (held, written): (&CommitId, &CommitId),
     lines: &release::RewrittenParentBlock,
@@ -1410,14 +1411,18 @@ fn report_parent_lines(
         held.short(),
         written.short()
     );
-    for (verb, lines) in [
-        ("dropped", &lines.dropped),
-        ("added", &lines.added),
-        ("kept", &lines.kept),
-    ] {
+    for (verb, lines) in [("dropped", &lines.dropped), ("added", &lines.added)] {
         for line in lines {
             println!("    {verb} `{}`", inline_human_text(line));
         }
+    }
+    // A kept line is as the message holds it, so in a message with `\r\n`
+    // line ends it ends in `\r`, which `inline_human_text` would show as
+    // U+FFFD: it is shown with that one `\r` dropped, for display only. A
+    // dropped line is already as read, and an added line has no `\r`.
+    for line in &lines.kept {
+        let shown = line.strip_suffix('\r').unwrap_or(line);
+        println!("    kept `{}`", inline_human_text(shown));
     }
 }
 

@@ -3799,20 +3799,21 @@ mod tests {
         let alpha_line = format!("parent {ALPHA} from feat/alpha");
 
         // When/Then: each line read without its `\r` and its trailing spaces
-        // and tabs, and written without its line end alone; the paragraphs
+        // and tabs, and written with its `\n` alone dropped; the paragraphs
         // after the block from the line after the empty line that ends it.
         let (_, start) = release_first_line(&message).expect("the message starts `release: `");
         let (block, rest) = release_message(&message, start).expect("the message has a block");
+        let alpha_written = format!("{alpha_line}\r");
         assert_eq!(
             block,
             [
                 BlockText {
                     read: &alpha_line,
-                    written: &alpha_line
+                    written: &alpha_written
                 },
                 BlockText {
                     read: "noted by hand",
-                    written: "noted by hand \t"
+                    written: "noted by hand \t\r"
                 },
             ]
         );
@@ -4059,16 +4060,17 @@ mod tests {
              feat/beta\r\n\r\nby hand\r\n"
         );
 
-        // When/Then: the first line stays as written, its `\r` kept and only
-        // its `\n` dropped, and is ended with `\n`; the block is written with
-        // `\n`, and the paragraph after it keeps its own line ends.
+        // When/Then: each kept line stays as written, its `\r` kept and only
+        // its `\n` dropped: the first line and beta's true line; the block is
+        // joined with `\n`, alpha's added line has no `\r`, and the paragraph
+        // after the block keeps its own line ends.
         let alpha_line = format!("parent {ALPHA} from feat/alpha");
         assert_rewritten(
             &message,
             &rewritten(
                 &format!(
                     "release: release/2026-09-01\r\n\n{alpha_line}\nparent {BETA} from \
-                     feat/beta\n\nby hand\r\n"
+                     feat/beta\r\n\nby hand\r\n"
                 ),
                 (&[&false_line], &[&alpha_line], &[]),
             ),
@@ -4128,26 +4130,59 @@ mod tests {
     }
 
     #[test]
-    fn parent_block_rewrite_with_crlf_line_ends() {
-        // Given: `\r\n` line ends throughout.
+    fn parent_block_rewrite_keeps_a_block_line_that_ends_in_two_crs_whole() {
+        // Given: beta's true line, alpha's false line, and a line `parent`
+        // that ends in two `\r`. Read, its `\n` and one `\r` dropped, it is
+        // `parent\r`, whose word `parent` is followed by a `\r`, which is no
+        // blank, so it is no parent line.
         let false_line = format!("parent {NOT_A_PARENT} from feat/alpha");
+        let beta_line = format!("parent {BETA} from feat/beta");
         let message = format!(
-            "release: release/2026-08-04\r\n\r\n{false_line}\r\nparent {BETA} from \
-             feat/beta\r\n\r\nby hand\r\n"
+            "release: release/2026-08-04\n\n{beta_line}\n{false_line}\nparent\r\r\n\nby hand\n"
         );
 
-        // When/Then: the block is read as with `\n`, and written with `\n`;
-        // the first line keeps its `\r`, and the paragraph after the block
-        // keeps its own line ends.
+        // When/Then: the line stays with both its `\r`, its `\n` alone
+        // dropped, so that the new message reads it as the old one was read,
+        // no parent line, and its block as true; kept as `parent\r`, it would
+        // read back as `parent`, a false line.
+        let alpha_line = format!("parent {ALPHA} from feat/alpha");
+        assert_rewritten(
+            &message,
+            &rewritten(
+                &format!(
+                    "release: release/2026-08-04\n\n{alpha_line}\n{beta_line}\nparent\r\r\n\nby \
+                     hand\n"
+                ),
+                (&[&false_line], &[&alpha_line], &["parent\r\r"]),
+            ),
+        );
+    }
+
+    #[test]
+    fn parent_block_rewrite_with_crlf_line_ends() {
+        // Given: `\r\n` line ends throughout, and a block line that is no
+        // parent line.
+        let false_line = format!("parent {NOT_A_PARENT} from feat/alpha");
+        let message = format!(
+            "release: release/2026-08-04\r\n\r\n{false_line}\r\nnoted by hand\r\nparent {BETA} \
+             from feat/beta\r\n\r\nby hand\r\n"
+        );
+
+        // When/Then: the block is read as with `\n`; each kept line stays as
+        // written, its `\r` kept and only its `\n` dropped: the first line,
+        // beta's true line and the line that is no parent line, which `kept`
+        // holds with its `\r`; the block is joined with `\n`, alpha's added
+        // line has no `\r`, and the paragraph after the block keeps its own
+        // line ends.
         let alpha_line = format!("parent {ALPHA} from feat/alpha");
         assert_rewritten(
             &message,
             &rewritten(
                 &format!(
                     "release: release/2026-08-04\r\n\n{alpha_line}\nparent {BETA} from \
-                     feat/beta\n\nby hand\r\n"
+                     feat/beta\r\nnoted by hand\r\n\nby hand\r\n"
                 ),
-                (&[&false_line], &[&alpha_line], &[]),
+                (&[&false_line], &[&alpha_line], &["noted by hand\r"]),
             ),
         );
     }
@@ -4265,12 +4300,15 @@ pub fn parent_line(commit: &CommitId, source: &str) -> String {
 /// a line of its parent block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BlockText<'a> {
-    /// The line as [`read_parent_block`] reads it: its one trailing `\r`
-    /// dropped, then its trailing spaces and tabs.
+    /// The line as [`read_parent_block`] reads it: its `\n` dropped, then one
+    /// trailing `\r`, then its trailing spaces and tabs.
     read: &'a str,
-    /// The line as the message holds it, its line end (`\n`, and one `\r`
-    /// before it) dropped: what [`rewritten_parent_block`] keeps of a block
-    /// line.
+    /// The line as the message holds it, its `\n` dropped and nothing else:
+    /// what [`rewritten_parent_block`] keeps of a line, the first line and
+    /// each block line alike, so that the kept line, ended with `\n`, reads
+    /// back as it was read. A line `parent\r\r`, read as `parent\r`, is no
+    /// parent line; kept as `parent\r`, one `\r` dropped, it would read back
+    /// as `parent`, a false line.
     written: &'a str,
 }
 
@@ -4278,30 +4316,26 @@ impl<'a> BlockText<'a> {
     /// `line`, one line of a message with its `\n` where it has one.
     fn of(line: &'a str) -> Self {
         let written = line.strip_suffix('\n').unwrap_or(line);
-        let written = written.strip_suffix('\r').unwrap_or(written);
+        let read = written.strip_suffix('\r').unwrap_or(written);
         Self {
-            read: written.trim_end_matches(BLANKS),
+            read: read.trim_end_matches(BLANKS),
             written,
         }
     }
 }
 
-/// `message`'s first line, its `\n` dropped and nothing else, and the byte
-/// offset past its line end, where the line, as read ([`BlockText`]),
-/// starts `release: `.
-///
-/// The line keeps its `\r`, so that a rewrite that keeps it and ends it with
-/// `\n` reads it back as it was read: `release: \r\r\n` kept as
-/// `release: \r`, one `\r` dropped, would read back as `release:`.
+/// `message`'s first line as written ([`BlockText`]), its `\n` dropped and
+/// nothing else, and the byte offset past its line end, where the line, as
+/// read, starts `release: `.
 ///
 /// `None` for an empty message, or one whose first line does not start
 /// `release: `. The name after `release: ` is not read.
 fn release_first_line(message: &str) -> Option<(&str, usize)> {
     let line = message.split_inclusive('\n').next()?;
-    BlockText::of(line)
-        .read
+    let text = BlockText::of(line);
+    text.read
         .starts_with(RELEASE_LINE)
-        .then(|| (line.strip_suffix('\n').unwrap_or(line), line.len()))
+        .then_some((text.written, line.len()))
 }
 
 /// Split `message` into its parent block and the byte offset where the
@@ -4374,10 +4408,12 @@ pub fn read_parent_block(message: &str, parents: &[CommitId]) -> ParentBlock {
 
 /// A release message's first line, and the lines of its parent block, each
 /// read against a commit's parents once ([`sort_block`]), for
-/// [`read_parent_block`] and [`rewritten_parent_block`] alike.
+/// [`read_parent_block`] and [`rewritten_parent_block`] alike. A line as
+/// written has its `\n` dropped and nothing else; as read, one `\r` and its
+/// trailing spaces and tabs too ([`BlockText`]).
 struct SortedBlock<'m, 'p> {
-    /// The first line, its `\n` dropped and nothing else, where it starts
-    /// `release: ` ([`release_first_line`]).
+    /// The first line, as written, where it starts `release: `
+    /// ([`release_first_line`]).
     first: Option<&'m str>,
     /// Each true line, as written, with the parent it names, in message
     /// order.
@@ -4473,8 +4509,9 @@ pub struct RewrittenParentBlock {
     /// first line does not start `release: `, then the line written for each
     /// parent the old block named in no true line, in parent order.
     pub added: Vec<String>,
-    /// Each line of the old block that is no parent line, kept as written,
-    /// in message order.
+    /// Each line of the old block that is no parent line, kept, as written
+    /// ([`BlockText`]), in message order: in a message with `\r\n` line ends,
+    /// it ends in `\r`.
     pub kept: Vec<String>,
 }
 
@@ -4485,7 +4522,6 @@ pub struct RewrittenParentBlock {
 /// `provenance` holds each parent of the commit whose message it is, with
 /// its source, in parent order. The new message starts with the old first
 /// line where it starts `release: `, whatever release it names, as written
-/// with only its `\n` dropped, so that it reads back as it was read
 /// ([`release_first_line`]); else with `release: <name>`, the first line
 /// added. Then come an empty line and the block in parent order: for each
 /// parent its true lines of the old block as written, else one
@@ -4495,6 +4531,12 @@ pub struct RewrittenParentBlock {
 /// the old block; where it had no block, what follows a first line that
 /// starts `release: `, else the whole old message. A false line of the old
 /// block is dropped, and nothing else is.
+///
+/// Each line kept from the old message, the first line and each block line,
+/// is as written, with only its `\n` dropped and its `\r` kept
+/// ([`BlockText`]), so that it reads back as it was read: in a message with
+/// `\r\n` line ends, each kept line ends in `\r`, and each line the rewrite
+/// adds has none. The lines are joined with `\n`.
 pub fn rewritten_parent_block(
     name: &str,
     message: &str,
