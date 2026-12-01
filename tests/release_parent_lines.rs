@@ -22,9 +22,9 @@
 //! release as it is, with the event it writes without a false line, and
 //! names the false line on stderr once.
 //!
-//! It runs on a checkout from before the fix too, with this change's
-//! `tests/common/lab.rs`: it uses only what the library had before the
-//! reader, and so does all of `lab.rs`, which the file builds whole.
+//! Neither this file nor `tests/common/lab.rs`, which it builds whole,
+//! calls `release::read_parent_block`, so the file also builds against a
+//! library without it.
 
 #![allow(
     clippy::expect_used,
@@ -576,8 +576,8 @@ fn assert_adopt_writes_the_line_again(
         .expect("read the message");
     assert_eq!(rewritten, message.replacen(old, new, 1));
     // The block only: the lines after `release: <name>` and an empty line, up
-    // to the next empty line. This file runs on a checkout from before the
-    // reader, so it reads them itself.
+    // to the next empty line. This file does not call the reader (see the
+    // module doc), so it reads them itself.
     let named: Vec<&str> = rewritten
         .lines()
         .skip(2)
