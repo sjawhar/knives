@@ -25,7 +25,7 @@ use crate::lock::FileLock;
 use crate::statement::{Statement, StatementKind, Statements};
 use crate::store::migration::{LegacyStatement, Renamed, renamed};
 use crate::store::{Store, lock_forks};
-/// Backfill one checkout's adopt roots; this neither fetches nor rewrites entries.
+/// Backfill a checkout's release roots; this neither fetches nor rewrites entries.
 pub fn run_retain(fork: &crate::bind::Fork<'_>, output: Output) -> anyhow::Result<Exit> {
     let ledger = Ledger::for_fork(fork);
     let report = crate::ledger_retention::backfill(&fork.checkout.path, &ledger)?;
@@ -33,7 +33,7 @@ pub fn run_retain(fork: &crate::bind::Fork<'_>, output: Output) -> anyhow::Resul
         println!("{payload}");
     } else {
         println!(
-            "{}: retained {} adopt anchor(s)",
+            "{}: retained {} release anchor(s)",
             fork.name, report.retained
         );
         for anchor in &report.absent {

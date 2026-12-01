@@ -117,6 +117,20 @@ fn an_adopt_does_not_accept_a_symbolic_retention_ref() {
     );
 }
 
+#[test]
+fn an_adopt_does_not_overwrite_a_dangling_symbolic_retention_ref() {
+    let (lab, home, anchor) = resolved_release();
+    let reference = format!("refs/knives/adopts/{anchor}");
+    let target = "refs/heads/missing";
+    git_output(&lab.work, ["symbolic-ref", &reference, target]);
+    let ledger = Ledger::at(home.path().join("ledger/demo"));
+    let before = ledger.read().expect("read before").entries.len();
+    let adopted = knives_release(&lab, &home, &["adopt", RELEASE]);
+    assert_eq!(adopted.status.code(), Some(3), "{}", text(&adopted));
+    assert_eq!(ledger.read().expect("read after").entries.len(), before);
+    assert_eq!(git_output(&lab.work, ["symbolic-ref", &reference]), target);
+}
+
 fn older_adopt(anchor: &str, timestamp: &str) -> Entry {
     serde_json::from_value(serde_json::json!({
         "ts": timestamp, "owner": "older-session", "subject": RELEASE, "kind": "event",
@@ -196,4 +210,127 @@ fn retain_does_not_treat_a_human_note_as_an_adopt_event() {
     assert_eq!(report.retained, 0);
     assert!(report.absent.is_empty(), "{report:?}");
     assert!(report.problems.is_empty(), "{report:?}");
+}
+
+#[test]
+fn backfill_does_not_overwrite_a_dangling_symbolic_retention_ref() {
+    let lab = Lab::new();
+    let anchor = commit_at(&lab, "main@origin");
+    let (home, _consumer) = release_test_home(&lab);
+    let ledger = Ledger::at(home.path().join("ledger/demo"));
+    ledger
+        .append(&older_adopt(anchor.as_str(), "2026-08-01T00:00:00Z"))
+        .expect("old adopt");
+    let reference = format!("refs/knives/adopts/{}", anchor.as_str());
+    let target = "refs/heads/missing";
+    git_output(&lab.work, ["symbolic-ref", &reference, target]);
+    let report = knives::ledger_retention::backfill(&lab.work, &ledger).expect("read ledger");
+    assert_eq!(report.retained, 0);
+    assert!(report.absent.is_empty(), "{report:?}");
+    assert_eq!(report.problems.len(), 1, "{report:?}");
+    assert_eq!(git_output(&lab.work, ["symbolic-ref", &reference]), target);
+}
+
+#[test]
+fn a_cut_retains_its_recorded_anchor() {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let (home, _consumer) = release_test_home(&lab);
+    let cut = knives_release(&lab, &home, &["cut", RELEASE]);
+    assert!(cut.status.success(), "{}", text(&cut));
+    let anchor = commit_at(&lab, RELEASE);
+    let entries = Ledger::at(home.path().join("ledger/demo"))
+        .read()
+        .expect("recorded cut")
+        .entries;
+    let recorded = entries
+        .iter()
+        .find(|entry| entry.text.starts_with("cut "))
+        .expect("cut entry");
+    assert_eq!(
+        recorded.evidence.first().map(String::as_str),
+        Some(anchor.as_str())
+    );
+    assert_eq!(
+        git_output(
+            &lab.work,
+            [
+                "rev-parse",
+                "--verify",
+                &format!("refs/knives/cuts/{}", anchor.as_str())
+            ]
+        ),
+        anchor.as_str()
+    );
+}
+
+#[test]
+fn a_cut_record_fails_before_append_if_its_retention_ref_is_blocked() {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let anchor = commit_at(&lab, "feat/alpha");
+    let other = commit_at(&lab, "main@origin");
+    let (home, _consumer) = release_test_home(&lab);
+    let ledger = Ledger::at(home.path().join("ledger/demo"));
+    let reference = format!("refs/knives/cuts/{}", anchor.as_str());
+    git_output(&lab.work, ["update-ref", &reference, other.as_str()]);
+    let writer = knives::ledger::Scribe::new(
+        ledger.clone(),
+        knives::ids::UpstreamName::new("demo"),
+        lab.work.clone(),
+        "test".to_owned(),
+    );
+    let cut = knives::ledger::Draft {
+        evidence: vec![anchor.as_str().to_owned()],
+        ..knives::ledger::Draft::event(
+            Some(RELEASE),
+            format!(
+                "cut {RELEASE} as {} with 1 parent(s): feat/alpha",
+                anchor.short()
+            ),
+            None,
+        )
+    };
+    let result = writer.record(&cut);
+    assert!(
+        matches!(result, Err(knives::ledger::LedgerError::Retain(_))),
+        "{result:?}"
+    );
+    assert_eq!(ledger.read().expect("ledger").entries.len(), 0);
+    assert_eq!(
+        git_output(&lab.work, ["rev-parse", "--verify", &reference]),
+        other.as_str()
+    );
+}
+
+#[test]
+fn backfill_retains_an_older_cut_even_without_a_release_bookmark() {
+    let lab = Lab::new();
+    let anchor = commit_at(&lab, "main@origin");
+    let (home, _consumer) = release_test_home(&lab);
+    let ledger = Ledger::at(home.path().join("ledger/demo"));
+    let mut cut = older_adopt(anchor.as_str(), "2026-08-01T00:00:00Z");
+    cut.text = format!(
+        "cut {RELEASE} as {} with 1 parent(s): feat/alpha",
+        anchor.short()
+    );
+    ledger.append(&cut).expect("old cut");
+    for _ in 0..2 {
+        let report = knives::ledger_retention::backfill(&lab.work, &ledger).expect("read ledger");
+        assert_eq!(report.retained, 1, "{report:?}");
+        assert!(report.absent.is_empty(), "{report:?}");
+        assert!(report.problems.is_empty(), "{report:?}");
+        assert_eq!(
+            git_output(
+                &lab.work,
+                [
+                    "rev-parse",
+                    "--verify",
+                    &format!("refs/knives/cuts/{}", anchor.as_str())
+                ]
+            ),
+            anchor.as_str()
+        );
+        assert_eq!(ledger.read().expect("ledger").entries.len(), 1);
+    }
 }

@@ -356,7 +356,7 @@ knives ledger migrate          move what an older knives left onto what this one
                                directory, state keys and workspace sightings from its registry key
                                to its upstream name; a second run changes nothing
 knives ledger retain [--repo NAME]
-                               backfill locally available adopt retention refs;
+                               backfill local cut and adopt retention refs;
                                README's "What it remembers" states the storage
                                and failure contract
 knives release [NAME]          plan, cut, edit, adopt or reap a release under the configured scheme

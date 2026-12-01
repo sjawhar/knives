@@ -1,4 +1,4 @@
-//! Git reachability roots for the commits recorded by release adopts.
+//! Git reachability roots for commits recorded by release cuts and adopts.
 
 use std::collections::BTreeSet;
 use std::io::Write as _;
@@ -18,42 +18,54 @@ pub struct Report {
     pub problems: Vec<String>,
 }
 
-/// An adopt's recorded commit, including older events without structured files.
-fn adopt_anchor(entry: &Entry) -> Option<&str> {
+/// The retention namespace and recorded commit, including older text-only events.
+fn release_anchor(entry: &Entry) -> Option<(&'static str, &str)> {
     if entry.kind != Kind::Event {
         return None;
     }
-    let delta = entry
+    let subject = entry.subject.as_deref()?;
+    let namespace = if entry
         .text
-        .strip_prefix("edited ")?
-        .strip_prefix(entry.subject.as_deref()?)?
-        .strip_prefix(" as ")?
-        .split_once(" parent(s): ")?
-        .1;
-    if !delta.starts_with("adopted:") {
-        return None;
-    }
-    entry
+        .strip_prefix("cut ")
+        .and_then(|text| text.strip_prefix(subject))
+        .is_some_and(|text| text.starts_with(" as "))
+    {
+        "cuts"
+    } else {
+        let delta = entry
+            .text
+            .strip_prefix("edited ")?
+            .strip_prefix(subject)?
+            .strip_prefix(" as ")?
+            .split_once(" parent(s): ")?
+            .1;
+        if !delta.starts_with("adopted:") {
+            return None;
+        }
+        "adopts"
+    };
+    let anchor = entry
         .evidence
         .first()
         .map(String::as_str)
-        .or(entry.anchor.as_deref())
+        .or(entry.anchor.as_deref())?;
+    Some((namespace, anchor))
 }
 
 /// Retain before appending the event: a failed ref write must not leave a durable
 /// record claiming that its commit was recorded successfully.
 pub(crate) fn before_record(checkout: &Path, entry: &Entry) -> Result<(), String> {
-    if let Some(anchor) = adopt_anchor(entry)
-        && !retain(checkout, anchor)?
+    if let Some((namespace, anchor)) = release_anchor(entry)
+        && !retain(checkout, namespace, anchor)?
     {
         return Err(format!(
-            "cannot retain adopt {anchor}: its commit is absent"
+            "cannot retain release anchor {anchor}: its commit is absent"
         ));
     }
     Ok(())
 }
 
-/// Backfill every distinct adopt this ledger records, without changing entries,
+/// Backfill every distinct cut and adopt anchor, without changing entries,
 /// release refs, Jujutsu visibility, or the cut's preservation decisions.
 pub fn backfill(checkout: &Path, ledger: &Ledger) -> Result<Report, crate::ledger::LedgerError> {
     let read = ledger.read()?;
@@ -62,9 +74,9 @@ pub fn backfill(checkout: &Path, ledger: &Ledger) -> Result<Report, crate::ledge
         absent: Vec::new(),
         problems: read.problems.iter().map(ToString::to_string).collect(),
     };
-    let anchors: BTreeSet<&str> = read.entries.iter().filter_map(adopt_anchor).collect();
-    for anchor in anchors {
-        match retain(checkout, anchor) {
+    let anchors: BTreeSet<(&str, &str)> = read.entries.iter().filter_map(release_anchor).collect();
+    for (namespace, anchor) in anchors {
+        match retain(checkout, namespace, anchor) {
             Ok(true) => report.retained += 1,
             Ok(false) => report.absent.push(anchor.to_owned()),
             Err(cause) => report.problems.push(cause),
@@ -75,10 +87,10 @@ pub fn backfill(checkout: &Path, ledger: &Ledger) -> Result<Report, crate::ledge
 
 /// Create only: another value in this namespace is an error, never overwritten.
 /// Concurrent creators of the same root are harmless; no GC setting is changed.
-fn retain(checkout: &Path, anchor: &str) -> Result<bool, String> {
+fn retain(checkout: &Path, namespace: &str, anchor: &str) -> Result<bool, String> {
     if !matches!(anchor.len(), 40 | 64) || !anchor.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(format!(
-            "cannot retain adopt: {anchor:?} is not a full commit id"
+            "cannot retain release anchor: {anchor:?} is not a full commit id"
         ));
     }
     let mut reader = bind::git(checkout)
@@ -88,7 +100,7 @@ fn retain(checkout: &Path, anchor: &str) -> Result<bool, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| format!("cannot read adopt {anchor}: {error}"))?;
+        .map_err(|error| format!("cannot read release anchor {anchor}: {error}"))?;
     let written = reader
         .stdin
         .take()
@@ -97,15 +109,15 @@ fn retain(checkout: &Path, anchor: &str) -> Result<bool, String> {
             input
                 .write_all(anchor.as_bytes())
                 .and_then(|()| input.write_all(b"\n"))
-                .map_err(|error| format!("cannot read adopt {anchor}: {error}"))
+                .map_err(|error| format!("cannot read release anchor {anchor}: {error}"))
         });
     let object = reader
         .wait_with_output()
-        .map_err(|error| format!("cannot read adopt {anchor}: {error}"))?;
+        .map_err(|error| format!("cannot read release anchor {anchor}: {error}"))?;
     written?;
     if !object.status.success() {
         return Err(format!(
-            "cannot read adopt {anchor}: {}",
+            "cannot read release anchor {anchor}: {}",
             String::from_utf8_lossy(&object.stderr).trim()
         ));
     }
@@ -114,14 +126,25 @@ fn retain(checkout: &Path, anchor: &str) -> Result<bool, String> {
     }
     if object.stdout != b"commit\n" {
         return Err(format!(
-            "cannot retain adopt {anchor}: object is not a commit"
+            "cannot retain release anchor {anchor}: object is not a commit"
         ));
     }
-    let reference = format!("refs/knives/adopts/{anchor}");
+    let reference = format!("refs/knives/{namespace}/{anchor}");
+    // Git's must-not-exist old value follows a dangling symref, even with
+    // --no-deref. Reject that existing ref before attempting create-only CAS.
+    let symbolic = bind::git(checkout)
+        .args(["symbolic-ref", "--quiet", &reference])
+        .output()
+        .map_err(|error| format!("cannot read {reference}: {error}"))?;
+    if symbolic.status.code() != Some(1) {
+        return Err(format!(
+            "cannot retain release anchor {anchor}: {reference} is symbolic or unreadable"
+        ));
+    }
     let created = bind::git(checkout)
         .args(["update-ref", "--no-deref", &reference, anchor, ""])
         .output()
-        .map_err(|error| format!("cannot retain adopt {anchor}: {error}"))?;
+        .map_err(|error| format!("cannot retain release anchor {anchor}: {error}"))?;
     if created.status.success() {
         return Ok(true);
     }
@@ -144,7 +167,7 @@ fn retain(checkout: &Path, anchor: &str) -> Result<bool, String> {
         return Ok(true);
     }
     Err(format!(
-        "cannot retain adopt {anchor}: {}",
+        "cannot retain release anchor {anchor}: {}",
         String::from_utf8_lossy(&created.stderr).trim()
     ))
 }

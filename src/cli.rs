@@ -657,7 +657,7 @@ pub enum HookHarness {
 
 #[derive(Debug, Subcommand)]
 pub enum LedgerAction {
-    /// Keep every locally available recorded adopt reachable through a Git ref.
+    /// Keep locally available cut and adopt anchors reachable through Git refs.
     Retain {
         /// A registered repository; defaults to the current checkout.
         #[arg(long)]
