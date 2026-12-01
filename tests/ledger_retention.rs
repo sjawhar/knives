@@ -44,22 +44,12 @@ fn resolved_release() -> (Lab, tempfile::TempDir, String) {
 #[test]
 fn an_adopt_retains_its_anchor_after_the_release_moves() {
     // Without a retention ref, moving the release leaves only incidental jj refs.
-    // The move is a metadata rewrite that keeps the message's parent block, so
-    // the second adopt records the rewritten commit as it is.
+    // The move is a metaedit, which keeps the message and so its parent block,
+    // so the second adopt records the rewritten commit as it is.
     let (lab, home, anchor) = resolved_release();
     let adopted = knives_release(&lab, &home, &["adopt", RELEASE]);
     assert!(adopted.status.success(), "{}", text(&adopted));
-    lab.jj_work(["edit", RELEASE]);
-    let message = knives::jj::Repo::open(&lab.work)
-        .expect("open the work checkout")
-        .description_of(RELEASE)
-        .expect("read the message");
-    lab.jj_work([
-        "describe",
-        "-m",
-        &format!("{message}\n\na later metadata rewrite\n"),
-    ]);
-    lab.jj_work(["new"]);
+    lab.jj_work(["metaedit", "--force-rewrite", "-r", RELEASE]);
     assert_ne!(commit_at(&lab, RELEASE).as_str(), anchor);
     let rewritten = commit_at(&lab, RELEASE).as_str().to_owned();
     let adopted_again = knives_release(&lab, &home, &["adopt", RELEASE]);
@@ -90,22 +80,18 @@ fn an_adopt_retains_its_anchor_after_the_release_moves() {
 #[test]
 fn an_adopt_that_writes_the_parent_lines_again_retains_the_commit_it_writes() {
     // Given: the hand resolution adopted; then the release's message given a
-    // first line in its parent block that names no parent, so the block is
-    // false; then the working copy moved off the release.
+    // parent block whose one line names no parent, so the block is false; then
+    // the working copy moved off the release.
     let (lab, home, _anchor) = resolved_release();
     let adopted = knives_release(&lab, &home, &["adopt", RELEASE]);
     assert!(adopted.status.success(), "{}", text(&adopted));
-    let message = knives::jj::Repo::open(&lab.work)
-        .expect("open the work checkout")
-        .description_of(RELEASE)
-        .expect("read the message");
     let false_line = "parent 1111111111111111111111111111111111111111 from feat/alpha";
     lab.jj_work([
         "describe",
         "-r",
         RELEASE,
         "-m",
-        &message.replacen("\n\n", &format!("\n\n{false_line}\n"), 1),
+        &format!("release: {RELEASE}\n\n{false_line}\n"),
     ]);
     lab.jj_work(["new", "trunk()"]);
     let held = commit_at(&lab, RELEASE);
