@@ -949,7 +949,8 @@ pub enum ReleaseAction {
     /// Only a false line is dropped. The new commit has the old one's tree,
     /// conflicts included,
     /// its parents and its change. The bookmark moves to it, and `adopt`
-    /// records it and names each line dropped, added and kept. The newest
+    /// records it and names each line dropped, added and kept, the
+    /// `release: <name>` line it writes first among those added. The newest
     /// recorded write itself is adopted this way too, where it would
     /// otherwise be nothing to adopt. While a workspace's working copy rests
     /// on a descendant of the commit, `adopt` refuses the rewrite, writes

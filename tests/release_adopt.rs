@@ -2009,7 +2009,8 @@ fn adopt_writes_a_block_above_a_message_that_has_none() {
     let output = adopt(&lab, &home, &[]);
 
     // Then: `release: <name>`, an empty line, a line for each parent from
-    // its branch, an empty line, then the whole old message.
+    // its branch, an empty line, then the whole old message; the report
+    // names `release: <name>` as added, then each parent's line.
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
     let written = commit_at(&lab, RELEASE);
     assert_written_again(&lab.work, (&held, &written));
@@ -2024,7 +2025,11 @@ fn adopt_writes_a_block_above_a_message_that_has_none() {
     assert!(
         stdout(&output).contains(&written_again_rows(
             (&held, &written),
-            (&[], &[&lines[0], &lines[1]], &[])
+            (
+                &[],
+                &[&format!("release: {RELEASE}"), &lines[0], &lines[1]],
+                &[]
+            )
         )),
         "{}",
         text(&output)
@@ -2092,7 +2097,8 @@ fn adopt_writes_the_parent_lines_of_a_re_described_write_again_keeping_its_confl
     let output = adopt(&lab, &home, &[]);
 
     // Then: the copy keeps the tree, its conflict unresolved, under a block
-    // from the parents' branches and the message it had.
+    // from the parents' branches and the message it had; the report names
+    // `release: <name>` as added, then each parent's line.
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
     let written = commit_at(&lab, RELEASE);
     assert_written_again(&lab.work, (&held, &written));
@@ -2122,7 +2128,14 @@ fn adopt_writes_the_parent_lines_of_a_re_described_write_again_keeping_its_confl
             written.short(),
             written_by_the_cut.short(),
             held.short(),
-            written_again_rows((&held, &written), (&[], &[&lines[0], &lines[1]], &[]))
+            written_again_rows(
+                (&held, &written),
+                (
+                    &[],
+                    &[&format!("release: {RELEASE}"), &lines[0], &lines[1]],
+                    &[]
+                )
+            )
         )),
         "{}",
         text(&output)
