@@ -578,6 +578,8 @@ pub enum LedgerError {
         inline_human_text(&path.display().to_string())
     )]
     Misnamed { path: PathBuf },
+    #[error("{0}")]
+    Retain(String),
     #[error("{path} already exists: two writers drew the same nanosecond and suffix")]
     Collision { path: PathBuf },
     #[error(
@@ -1468,6 +1470,9 @@ impl Scribe {
     /// Write `entry` as one file and list it among what this process
     /// appended ([`appended`]).
     fn write(&self, entry: &Entry) -> Result<PathBuf, LedgerError> {
+        if let Some(checkout) = &self.checkout {
+            crate::ledger_retention::before_record(checkout, entry).map_err(LedgerError::Retain)?;
+        }
         let path = self.ledger.append(entry)?;
         appended_list().push(Appended {
             fork: self.repo.clone(),

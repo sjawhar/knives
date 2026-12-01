@@ -347,6 +347,13 @@ fn dispatch() -> anyhow::Result<Exit> {
         Command::Ledger { action } => match action {
             LedgerAction::Sweep => ledger::run_sweep(output, loaded),
             LedgerAction::Migrate { dry_run } => ledger::run_migrate(output, dry_run, loaded),
+            LedgerAction::Retain { repo } => {
+                let ground = grounded(&loaded)?;
+                let Some(fork) = ground.one_fork(repo.as_deref())? else {
+                    return Ok(Exit::Usage);
+                };
+                ledger::run_retain(&fork, output)
+            }
         },
         Command::Preflight { repo } => {
             let ground = grounded(&loaded)?;

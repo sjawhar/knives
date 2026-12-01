@@ -2269,7 +2269,7 @@ fn drawn_words(count: usize) -> Vec<String> {
 /// `words` with the word at `at` changed.
 fn word_changed(words: &[String], at: usize) -> Vec<String> {
     let mut changed = words.to_vec();
-    changed[at] = "changed".to_owned();
+    "changed".clone_into(&mut changed[at]);
     changed
 }
 
