@@ -943,15 +943,18 @@ pub enum ReleaseAction {
     /// the old first line as it was where it starts `release: `, whatever
     /// release it names, else `release: <name>`; an empty line; the block in
     /// parent order (each parent's true lines, else one line from its
-    /// source), each block line that is no parent line; then the rest of the
-    /// old message byte for byte: every later paragraph, or, with no block,
-    /// what follows a `release: ` first line, else the whole old message.
-    /// A false line is dropped, and every other line is kept as written; the
-    /// empty line after the first line and the one after the block are
-    /// written as plain empty lines, and the new message ends in `\n` where
-    /// the old one did. The new commit has the old one's tree, conflicts
-    /// included, its parents and its change. The bookmark moves to it, and
-    /// `adopt` records it and names each line dropped, added and kept, the
+    /// source), each block line that is no parent line; then, where an empty
+    /// line ended the old block, a plain empty line, also where nothing
+    /// follows it, and every later paragraph of the old message byte for
+    /// byte; or, with no block, an empty line and what follows a `release: `
+    /// first line, else the whole old message, where that is not empty. A
+    /// false line is dropped, and every other line is kept as written; the
+    /// empty line after the first line is written as a plain empty line.
+    /// Where the old block ran to the end of the message, or nothing else of
+    /// the old message is kept, the new message ends in `\n` where the old
+    /// one did. The new commit has the old one's tree, conflicts included,
+    /// its parents and its change. The bookmark moves to it, and `adopt`
+    /// records it and names each line dropped, added and kept, the
     /// `release: <name>` line it writes first among those added. The newest
     /// recorded write itself is adopted this way too, where it would
     /// otherwise be nothing to adopt. While a workspace's working copy rests
