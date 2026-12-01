@@ -99,7 +99,8 @@ fn an_adopt_that_writes_the_parent_lines_again_retains_the_commit_it_writes() {
     // When
     let adopted_again = knives_release(&lab, &home, &["adopt", RELEASE]);
 
-    // Then: adopt writes a new commit, retains it, and its event names it.
+    // Then: adopt writes a new commit, retains it and not the commit it
+    // replaced, and its event names it.
     assert_eq!(
         adopted_again.status.code(),
         Some(0),
@@ -118,6 +119,16 @@ fn an_adopt_that_writes_the_parent_lines_again_retains_the_commit_it_writes() {
             ]
         ),
         written.as_str()
+    );
+    assert_eq!(
+        git_output(
+            &lab.work,
+            [
+                "for-each-ref",
+                &format!("refs/knives/adopts/{}", held.as_str())
+            ]
+        ),
+        ""
     );
     let entries = Ledger::at(home.path().join("ledger/demo"))
         .read()
