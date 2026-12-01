@@ -959,18 +959,19 @@ pub enum ReleaseAction {
     /// had no block and nothing after it to keep, the new message ends in `\n`
     /// where the old one did. The new commit has the old one's tree, conflicts
     /// included, its parents and its change. The bookmark moves to it, and
-    /// `adopt` records it and names each line dropped, added and kept, the
-    /// `release: <name>` line it writes first among those added. The newest
-    /// recorded write itself is adopted this way too, where it would
-    /// otherwise be nothing to adopt. While a workspace's working copy rests
-    /// on a descendant of the commit, `adopt` refuses the rewrite, writes
-    /// nothing and exits 3: run `jj new 'trunk()'` there first. A published
-    /// commit (the publish remote holds it, a tag is on it, or a `record:
-    /// published` note names it), and one that jj's default rule holds
-    /// immutable (a tag on a commit above it, say), keeps its message:
-    /// `adopt` names each false line on stderr with the reason, and records
-    /// the commit as it is or, for the newest recorded write itself, finds
-    /// nothing to adopt. The exit does not change.
+    /// each descendant of the old commit is written again on it, under a new
+    /// commit id, as under `jj describe`. `adopt` records the new commit and
+    /// names each line dropped, added and kept, the `release: <name>` line it
+    /// writes first among those added. The newest recorded write itself is
+    /// adopted this way too, where it would otherwise be nothing to adopt.
+    /// While a workspace's working copy rests on a descendant of the commit,
+    /// `adopt` refuses the rewrite, writes nothing and exits 3: run `jj new
+    /// 'trunk()'` there first. A published commit (the publish remote holds
+    /// it, a tag is on it, or a `record: published` note names it), and one
+    /// that jj's default rule holds immutable (a tag on a commit above it,
+    /// say), keeps its message: `adopt` names each false line on stderr with
+    /// the reason, and records the commit as it is or, for the newest recorded
+    /// write itself, finds nothing to adopt. The exit does not change.
     Adopt {
         /// The release name. Defaults to the release in hand.
         reference: Option<String>,
