@@ -942,14 +942,16 @@ pub enum ReleaseAction {
     /// keeps the commit as it is (below), `adopt` writes the message again:
     /// the old first line as it was where it starts `release: `, whatever
     /// release it names, else `release: <name>`; an empty line; the block in
-    /// parent order (each parent's true lines, else one line from its
-    /// source), each block line that is no parent line; then, where an empty
-    /// line ended the old block, a plain empty line, also where nothing
-    /// follows it, and every later paragraph of the old message byte for
-    /// byte; or, with no block, an empty line and what follows a `release: `
-    /// first line, else the whole old message, where that is not empty. A
-    /// false line is dropped, and every other line is kept as written; the
-    /// empty line after the first line is written as a plain empty line.
+    /// parent order (each parent's true lines, else one line `parent <full
+    /// commit id> from <source>`), each block line that is no parent line;
+    /// then, where an empty line ended the old block, a plain empty line, also
+    /// where nothing follows it, and every later paragraph of the old message
+    /// byte for byte; or, with no block, an empty line and what follows a
+    /// `release: ` first line, else the whole old message, where that is not
+    /// empty. A false line is dropped, and every other line is kept as
+    /// written; the empty line after the first line is written as a plain
+    /// empty line; lines are joined with `\n`, so in a message with `\r\n`
+    /// line ends each kept line keeps its `\r` and each added line has none.
     /// Where the old block ran to the end of the message, or the old message
     /// had no block and nothing after it to keep, the new message ends in `\n`
     /// where the old one did. The new commit has the old one's tree, conflicts

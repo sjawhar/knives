@@ -4279,8 +4279,8 @@ mod tests {
 pub struct Cut {
     pub name: String,
     pub parents: Vec<CommitId>,
-    /// Where each parent came from: the branch holding it, the trunk it
-    /// descends from, or its own id when nothing else names it. Records
+    /// Where each parent came from: the branch holding it, the trunk that
+    /// reaches it, or its own id when nothing else names it. Records
     /// provenance and pins nothing: a jj octopus's parents are already
     /// specific commits.
     pub provenance: Vec<(CommitId, String)>,
@@ -4675,7 +4675,7 @@ pub fn false_parent_line_text(commit: &CommitId, line: &str) -> String {
 }
 
 /// Name each parent for the release description: the branch holding it, the
-/// trunk it descends from, or its own id when nothing else does.
+/// trunk that reaches it, or its own id when nothing else does.
 pub fn parent_sources(
     repo: &Repo,
     entry: &RepoEntry,

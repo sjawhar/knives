@@ -49,9 +49,9 @@ What it keeps and why: `knives release reap --help`.
 
 ## Publishing
 
-Release commands never push, and knives cannot tell at `cut` whether a later push signs. Where the repository signs on push (`git.sign-on-push`; jj's docs say what it signs: <https://docs.jj-vcs.dev/latest/config/#commit-signing>), follow the order below, so the published release's parent lines name its signed members.
+Release commands never push, and knives cannot tell at `cut` whether a later push signs (`git.sign-on-push`; jj's docs say what it signs: <https://docs.jj-vcs.dev/v0.45.1/config/#commit-signing>).
 
-- Where the repository signs on push, take `R` as `(remote_bookmarks(remote=<publish-remote>)..<name>) & mutable() & author_email(exact:"<user.email>") & ~signed() & ~<name>`, where `<user.email>` is what `jj config get user.email` prints, written exactly.
+- Where the repository signs on push, publish in this order, so that the published release's parent lines name its signed members. Take `R` as `(remote_bookmarks(remote=<publish-remote>)..<name>) & mutable() & author_email(exact:"<user.email>") & ~signed() & ~<name>`, where `<user.email>` is what `jj config get user.email` prints, written exactly.
   1. Where `jj log -r '<R>'` lists a commit, `jj sign -r '<R>'`.
   2. `knives release adopt <name>`.
   3. Go on only when `jj log -r '<R>'` lists nothing and `knives release members <name> --verify` names no false parent line (its JSON `false_parent_lines` is empty) and does not exit `3`; its exit `1` for other findings does not hold the push.
