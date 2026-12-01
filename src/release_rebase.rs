@@ -127,7 +127,11 @@ pub(crate) fn run_rebase(
     ) {
         return Ok(exit);
     }
-    let ledger = knives::ledger::Ledger::for_fork(fork).read()?.entries;
+    let mut ledger = knives::ledger::Ledger::for_fork(fork).read()?.entries;
+    // A fixed branch's writes are read in the order of their history, so the
+    // record of a release that a newer write descends from is never the
+    // newest write.
+    knives::release_model::order_writes_by_history(&opened, &scheme, &mut ledger)?;
     // An earlier write of the release a fast-forward push gave it is no
     // member: nothing classifies it, and the write before the rebase leaves
     // it out, so the rebase moves the members and the release only.

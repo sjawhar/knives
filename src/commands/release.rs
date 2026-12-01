@@ -2041,8 +2041,16 @@ fn plan_scanned(
     let repo = Repo::open(path)?;
     let tips = repo.bookmark_tips()?;
 
-    // The newest release we cut. Historical ones are frozen and not our concern.
     let scheme = entry.release_scheme();
+    // A fixed branch's writes are read in the order of their history, so the
+    // record of a release that a newer write descends from is never the
+    // parent set a member is matched by
+    // ([`crate::release_model::order_writes_by_history`]).
+    let mut ledger = std::borrow::Cow::Borrowed(ledger);
+    crate::release_model::in_history_order(&repo, &scheme, &mut ledger)?;
+    let ledger: &[Entry] = &ledger;
+
+    // The newest release we cut. Historical ones are frozen and not our concern.
     let (findings, notes) = double_cut_findings(path, &tips, &scheme, entry.publish_remote())?;
     plan.base_findings.extend(findings);
     plan.notes.extend(notes);

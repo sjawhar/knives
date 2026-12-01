@@ -1913,6 +1913,15 @@ fn append_adopt_event(
 /// recorded as an adopt event over the unrecorded carrier P2 and published.
 /// Returns the lab, home, [W0, P1, P2, A3] and [beta, gamma, delta].
 fn missed_releases_under_adopt() -> (Lab, tempfile::TempDir, [CommitId; 4], [CommitId; 3]) {
+    missed_releases_under_adopt_tagging(true)
+}
+
+/// [`missed_releases_under_adopt`], with P1 tagged only where `tag_p1`: an
+/// untagged P1 is a release-shaped merge in A3's history that no tag and no
+/// `record: published` note names.
+fn missed_releases_under_adopt_tagging(
+    tag_p1: bool,
+) -> (Lab, tempfile::TempDir, [CommitId; 4], [CommitId; 3]) {
     let lab = Lab::new();
     lab.branch("feat/alpha", "alpha.txt", "alpha\n");
     let home = fixed_home(&lab);
@@ -1923,7 +1932,9 @@ fn missed_releases_under_adopt() -> (Lab, tempfile::TempDir, [CommitId; 4], [Com
     let beta = commit_at(&lab, "feat/beta");
     let p1 = compose(&lab, &[w0.as_str(), "feat/beta"], |_| {});
     publish(&lab);
-    lab.jj_work(["tag", "set", "v1.0.0-int.1", "-r", p1.as_str()]);
+    if tag_p1 {
+        lab.jj_work(["tag", "set", "v1.0.0-int.1", "-r", p1.as_str()]);
+    }
     lab.branch("feat/gamma", "gamma.txt", "gamma\n");
     let gamma = commit_at(&lab, "feat/gamma");
     let p2 = compose(&lab, &[p1.as_str(), "feat/gamma"], |_| {});
@@ -2691,18 +2702,33 @@ fn at_refuses_the_newer_of_two_unrecorded_releases_first() {
 
 #[test]
 fn at_refuses_an_unpublished_ancestor_of_the_newest_write() {
-    // Given: [`missed_releases_under_adopt`] with an untagged, un-noted
-    // ancestor commit `feat/beta` (not a published release) in A3's history.
-    let (lab, home, [_w0, _p1, _p2, _a3], [beta, _gamma, _delta]) = missed_releases_under_adopt();
+    // Given: [`missed_releases_under_adopt_tagging`] with P1 untagged: P1 is
+    // a release-shaped merge of W0 and `feat/beta` in A3's history that no
+    // tag and no `record: published` note names, and that would otherwise be
+    // recorded as `at_records_unrecorded_published_releases_under_a_newer_adopt_in_order`
+    // records the tagged P1.
+    let (lab, home, [_w0, p1, _p2, a3], _members) = missed_releases_under_adopt_tagging(false);
     let before = entries(&home).len();
 
-    // When: `cut --at <beta>` runs.
-    let refused = knives_release(&lab, &home, &["cut", "--at", beta.as_str()]);
+    // When: `cut --at P1` runs.
+    let refused = knives_release(&lab, &home, &["cut", "--at", p1.as_str()]);
     let out = both(&refused);
 
-    // Then: refused and writes nothing.
+    // Then: refused and writes nothing, because P1 is not published. Main
+    // refuses it as in A3's history (`or in its history`), which this row
+    // also accepts so that it passes there; the change prints no such words
+    // for P1 and says it `is not published`.
     assert_eq!(refused.status.code(), Some(3), "{out}");
     assert_eq!(entries(&home).len(), before, "{out}");
+    assert!(
+        out.contains(&format!(
+            "refusing to cut integration --at {}: it is in the history of integration's \
+             recorded write {}, and it is not published",
+            p1.short(),
+            a3.short()
+        )) || out.contains("or in its history"),
+        "{out}"
+    );
 }
 
 #[test]

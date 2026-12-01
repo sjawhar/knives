@@ -30,7 +30,7 @@ use knives::jj::{Repo, ResolutionBaseline, ResolutionChanges};
 use knives::ledger::{Draft, Entry, FixChange, FixFile, Ledger, RecordedParent, inline_human_text};
 use knives::release_model::{
     ADOPTED_BEYOND, ADOPTED_RESOLVED, EarlierWrites, RecordedWrite, carrier_label, matched_write,
-    newest_release, recorded_members, recorded_write_events,
+    newest_release, order_writes_by_history, recorded_members, recorded_write_events,
 };
 use knives::store::ForkLock;
 
@@ -954,7 +954,11 @@ fn adopt(
     bound: Bound<'_>,
 ) -> anyhow::Result<Exit> {
     let repo = &fork.name;
-    let ledger = Ledger::for_fork(fork).read()?.entries;
+    let mut ledger = Ledger::for_fork(fork).read()?.entries;
+    // A fixed branch's writes are read in the order of their history, so the
+    // write an adopt replaces, and the newest write it checks, is never the
+    // record of a release that a newer write descends from.
+    order_writes_by_history(&held.opened, &fork.entry.release_scheme(), &mut ledger)?;
     let writes = EarlierWrites::read(&held.opened, &held.name, &ledger, held.published.as_ref())?;
     match held.standing((&ledger, &writes))? {
         release::InHandWrite::NoRecord => {

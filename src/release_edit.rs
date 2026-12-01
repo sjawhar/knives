@@ -716,7 +716,11 @@ fn edit_release(
         return Ok(Exit::Incomplete);
     }
     // The pulled plan refused on any problem this read finds.
-    let ledger = Ledger::for_fork(fork).read()?.entries;
+    let mut ledger = Ledger::for_fork(fork).read()?.entries;
+    // A fixed branch's writes are read in the order of their history, so the
+    // record of a release that a newer write descends from is never the
+    // newest write, or the parent set a member is matched by.
+    knives::release_model::order_writes_by_history(&opened, &entry.release_scheme(), &mut ledger)?;
     let tips = opened.bookmark_tips()?;
     let release = ReleaseInHand::read(
         &opened,
@@ -1273,7 +1277,12 @@ pub(crate) fn release_writes(
     opened: &knives::jj::Repo,
     release: &str,
 ) -> anyhow::Result<EarlierWrites> {
-    let entries = Ledger::for_fork(fork).read()?.entries;
+    let mut entries = Ledger::for_fork(fork).read()?.entries;
+    knives::release_model::order_writes_by_history(
+        opened,
+        &fork.entry.release_scheme(),
+        &mut entries,
+    )?;
     let published = opened
         .bookmark_tips()?
         .remove(&knives::ids::BookmarkRef::Remote {

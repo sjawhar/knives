@@ -715,7 +715,12 @@ pub enum ReleaseAction {
     /// knives write measured: one that is neither that commit nor a write the
     /// ledger records is refused: push it, then cut. `--at REV`
     /// records REV, a commit the publish remote's commit is or holds, so that
-    /// releases published one on the other are recorded in order. A parent
+    /// releases published one on the other are recorded in order. A REV that
+    /// a newer recorded write descends from is a release the ledger missed:
+    /// it is recorded where a tag or a `record: published` note names it and
+    /// no cut records it, read against the newest recorded write in its
+    /// history, never a later one, and every reader then takes it as older
+    /// than the writes that descend from it. A parent
     /// that is an earlier write of the branch (the ledger records it, or it is
     /// the publish remote's commit) is a carrier, and every other parent a
     /// member. Where no parent is such a write and a parent holds one, the cut
@@ -769,6 +774,12 @@ pub enum ReleaseAction {
         /// recorded cut; no commit is made. On a fixed release branch, omit
         /// NAME: REV must be the publish remote's commit of the branch or in
         /// its history, and is recorded as a plain `cut` records that commit.
+        /// A REV in the history of a newer recorded write, a release the
+        /// ledger missed, must be published (a tag or a `record: published`
+        /// note names it) and recorded by no cut; it is read against the
+        /// newest recorded write in its own history, and a newer write this
+        /// repository lacks does not stop it. Record such releases in the
+        /// order of their history, the oldest first.
         #[arg(long, value_name = "REV")]
         at: Option<String>,
         /// On a fixed release branch, withdraw WRITE, the branch's newest
