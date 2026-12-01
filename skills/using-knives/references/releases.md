@@ -51,12 +51,12 @@ What it keeps and why: `knives release reap --help`.
 
 Release commands never push, and knives cannot tell at `cut` whether a later push signs. A push that signs (`git.sign-on-push`) writes each unsigned commit it pushes again, and jj writes each descendant again with its old message. A release pushed before its members are signed is published with parent lines that name the unsigned member commits, not the signed copies that are its parents.
 
-- Where the repository signs on push, push in this order:
-  1. Push each member branch to its own remote.
-  2. Run `knives release members <name> --verify`.
-  3. Where it names a false line, the member pushes wrote the release again. Run `knives release adopt <name>`: the release is not published yet, so it writes the lines again. Run `--verify` again.
-  4. Push a new release name only when `--verify` exits `0`: `jj git push --remote <publish-remote> --bookmark <name>`.
-  5. After that push, run `knives release adopt <name>` on the same machine. It records the signed copy.
+- Where the repository signs on push, the release's push signs each mutable, unsigned commit of yours that the publish remote lacks, so sign those first. This holds where the members' remote is the publish remote and where it is another one, and needs no member push first. Take `R` as `(remote_bookmarks(remote=<publish-remote>)..<name>) & mutable() & mine() & ~signed() & ~<name>`, each commit that push would sign, the release left out.
+  1. Where `jj log -r '<R>'` lists a commit, sign them: `jj sign -r '<R>'`. jj then writes the release again with its old lines.
+  2. Run `knives release adopt <name>`: the release is not published yet, so it writes the lines again.
+  3. Go on only when `jj log -r '<R>'` lists nothing and `knives release members <name> --verify` names no false parent line (its JSON `false_parent_lines` is empty). Its other findings keep their own rules and do not hold the push.
+  4. Push a new release name: `jj git push --remote <publish-remote> --bookmark <name>`. The push signs only the release.
+  5. After that push, run `knives release adopt <name>` on the same machine. It records the signed copy, whose block is true. A member pushed later to its own remote is signed already, so that push writes nothing again.
 
   A fixed release branch takes steps 1 to 3, then the fast-forward below in place of steps 4 and 5: its plain `git push` signs nothing, and its `adopt` comes before the push.
 - Where the repository does not sign on push, publish a new release name with `jj git push --remote <publish-remote> --bookmark <name>`. Nothing is written again.
