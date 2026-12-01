@@ -758,6 +758,35 @@ fn adopt_keeps_a_release_first_line_with_no_block_under_it_once() {
 }
 
 #[test]
+fn adopt_keeps_the_empty_line_that_ends_the_message_after_the_block() {
+    // Given: the cut described again by hand with its block and then one
+    // empty line that ends the message, as `jj describe -m` keeps it; then
+    // alpha rewritten in place, so the release jj wrote again names alpha's
+    // old commit.
+    let (lab, home) = two_branch_cut();
+    let (alpha, beta) = (commit_at(&lab, "feat/alpha"), commit_at(&lab, "feat/beta"));
+    let message = format!(
+        "release: {RELEASE}\n\nparent {} from feat/alpha\nparent {} from feat/beta\n\n",
+        alpha.as_str(),
+        beta.as_str()
+    );
+    lab.jj_work(["describe", "-r", RELEASE, "-m", &message]);
+    let old_alpha = rewrite_alpha_in_place(&lab);
+    let new_alpha = commit_at(&lab, "feat/alpha");
+
+    // When/Then: adopt writes alpha's line with its new commit, and every
+    // other line stays as it was, the empty line after the block included.
+    assert_adopt_writes_the_line_again(
+        &lab,
+        &home,
+        (
+            &format!("parent {} from feat/alpha", old_alpha.as_str()),
+            &format!("parent {} from feat/alpha", new_alpha.as_str()),
+        ),
+    );
+}
+
+#[test]
 fn adopt_records_a_published_release_as_it_is_and_names_its_false_line_once() {
     // Given: gamma, included, then squashed into, pushed to the publish
     // remote by hand.
