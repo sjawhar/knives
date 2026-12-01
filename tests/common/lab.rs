@@ -1763,3 +1763,122 @@ pub fn adopted_release(resolution: Resolution) -> (Lab, TempDir) {
     );
     (lab, home)
 }
+
+/// Rewrite `feat/alpha` in place, as a person does (`jj edit`, a file,
+/// `jj new`): jj writes `release/2026-08-04` again on alpha's new commit
+/// and keeps its message, whose parent block then names alpha's old commit.
+/// Returns alpha's commit before the rewrite.
+pub fn rewrite_alpha_in_place(lab: &Lab) -> knives::ids::CommitId {
+    let release = "release/2026-08-04";
+    let (alpha, before) = (commit_at(lab, "feat/alpha"), commit_at(lab, release));
+    lab.jj_work(["edit", "feat/alpha"]);
+    std::fs::write(lab.work.join("alpha.txt"), "alpha, rewritten\n").expect("rewrite alpha");
+    lab.jj_work(["new"]);
+    assert_ne!(commit_at(lab, "feat/alpha"), alpha, "jj rewrote alpha");
+    assert_ne!(commit_at(lab, release), before, "jj rewrote the release");
+    alpha
+}
+
+/// What every line that names a false parent line says of it, after the
+/// line itself.
+pub const NAMES_NO_PARENT: &str =
+    "which names none of its parents as `parent <full commit id> from <source>`";
+
+/// Each stderr line of `output` that names a false parent line of a
+/// release message's parent block.
+pub fn false_lines_named(output: &Output) -> Vec<String> {
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter(|line| line.contains(NAMES_NO_PARENT))
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+/// What knives says of `line`, a false line of `commit`'s parent block, as
+/// `members --verify`, `adopt` and a cut that records a commit all say it.
+pub fn false_line_text(commit: &knives::ids::CommitId, line: &str) -> String {
+    format!(
+        "the message of {} holds `{line}`, {NAMES_NO_PARENT}",
+        commit.short()
+    )
+}
+
+/// The stderr line that names `line`, a false line of `commit`'s parent
+/// block, then `tail`: why its parent lines are not written again, or what
+/// the cut does instead.
+fn false_line_named(commit: &knives::ids::CommitId, line: &str, tail: &str) -> String {
+    format!("demo: {}; {tail}", false_line_text(commit, line))
+}
+
+/// The stderr line adopt writes for `line`, a false line of `commit`'s
+/// parent block, where `why` keeps the commit as it is.
+pub fn kept_false_line(commit: &knives::ids::CommitId, line: &str, why: &str) -> String {
+    false_line_named(
+        commit,
+        line,
+        &format!("{why}, so its parent lines are not written again"),
+    )
+}
+
+/// The stderr line a cut that records `commit` without a commit of its own
+/// writes for `line`, a false line of its parent block.
+pub fn cut_false_line(commit: &knives::ids::CommitId, line: &str) -> String {
+    false_line_named(
+        commit,
+        line,
+        "the cut records the commit as it is and writes none",
+    )
+}
+
+/// The line adopt's report opens with where it wrote `held`'s parent lines
+/// again as `written`.
+pub fn written_again_header(
+    held: &knives::ids::CommitId,
+    written: &knives::ids::CommitId,
+) -> String {
+    format!(
+        "  parent lines of {} written again from its parents as {} (same change, parents and \
+         tree):\n",
+        held.short(),
+        written.short()
+    )
+}
+
+/// What adopt reports where it wrote `held`'s parent lines again as
+/// `written` ([`written_again_header`]), with each line `dropped`, `added`
+/// and `kept`.
+pub fn written_again_rows(
+    (held, written): (&knives::ids::CommitId, &knives::ids::CommitId),
+    (dropped, added, kept): (&[&str], &[&str], &[&str]),
+) -> String {
+    use std::fmt::Write as _;
+    let mut rows = written_again_header(held, written);
+    for (verb, lines) in [("dropped", dropped), ("added", added), ("kept", kept)] {
+        for line in lines {
+            writeln!(rows, "    {verb} `{line}`").expect("write to a String");
+        }
+    }
+    rows
+}
+
+/// Print `revision`'s commit, its parents and each line of its message that
+/// starts `parent`, for a failing assertion to show. Returns its message and
+/// its parents.
+pub fn print_parent_lines(lab: &Lab, revision: &str) -> (String, Vec<knives::ids::CommitId>) {
+    let repo = knives::jj::Repo::open(&lab.work).expect("open the work checkout");
+    let message = repo.description_of(revision).expect("read the message");
+    let parents = repo.parent_commits(revision).expect("read the parents");
+    println!(
+        "{revision} at {}: parents {}",
+        repo.resolve_commit(revision).expect("resolve the revision"),
+        parents
+            .iter()
+            .map(knives::ids::CommitId::as_str)
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    for line in message.lines().filter(|line| line.starts_with("parent")) {
+        println!("  {line}");
+    }
+    (message, parents)
+}

@@ -44,12 +44,12 @@ fn resolved_release() -> (Lab, tempfile::TempDir, String) {
 #[test]
 fn an_adopt_retains_its_anchor_after_the_release_moves() {
     // Without a retention ref, moving the release leaves only incidental jj refs.
+    // The move is a metaedit, which keeps the message and so its parent block,
+    // so the second adopt records the rewritten commit as it is.
     let (lab, home, anchor) = resolved_release();
     let adopted = knives_release(&lab, &home, &["adopt", RELEASE]);
     assert!(adopted.status.success(), "{}", text(&adopted));
-    lab.jj_work(["edit", RELEASE]);
-    lab.jj_work(["describe", "-m", "a later metadata rewrite"]);
-    lab.jj_work(["new"]);
+    lab.jj_work(["metaedit", "--force-rewrite", "-r", RELEASE]);
     assert_ne!(commit_at(&lab, RELEASE).as_str(), anchor);
     let rewritten = commit_at(&lab, RELEASE).as_str().to_owned();
     let adopted_again = knives_release(&lab, &home, &["adopt", RELEASE]);
@@ -74,6 +74,74 @@ fn an_adopt_retains_its_anchor_after_the_release_moves() {
         git_output(&lab.work, ["rev-list", &reference])
             .lines()
             .any(|id| id == anchor)
+    );
+}
+
+#[test]
+fn an_adopt_that_writes_the_parent_lines_again_retains_the_commit_it_writes() {
+    // Given: the hand resolution adopted; then the release's message given a
+    // parent block whose one line names no parent, so the block is false; then
+    // the working copy moved off the release.
+    let (lab, home, _anchor) = resolved_release();
+    let adopted = knives_release(&lab, &home, &["adopt", RELEASE]);
+    assert!(adopted.status.success(), "{}", text(&adopted));
+    let false_line = "parent 1111111111111111111111111111111111111111 from feat/alpha";
+    lab.jj_work([
+        "describe",
+        "-r",
+        RELEASE,
+        "-m",
+        &format!("release: {RELEASE}\n\n{false_line}\n"),
+    ]);
+    lab.jj_work(["new", "trunk()"]);
+    let held = commit_at(&lab, RELEASE);
+
+    // When
+    let adopted_again = knives_release(&lab, &home, &["adopt", RELEASE]);
+
+    // Then: adopt writes a new commit, retains it and not the commit it
+    // replaced, and its event names it.
+    assert_eq!(
+        adopted_again.status.code(),
+        Some(0),
+        "{}",
+        text(&adopted_again)
+    );
+    let written = commit_at(&lab, RELEASE);
+    assert_ne!(written, held, "{}", text(&adopted_again));
+    assert_eq!(
+        git_output(
+            &lab.work,
+            [
+                "rev-parse",
+                "--verify",
+                &format!("refs/knives/adopts/{}", written.as_str())
+            ]
+        ),
+        written.as_str()
+    );
+    assert_eq!(
+        git_output(
+            &lab.work,
+            [
+                "for-each-ref",
+                &format!("refs/knives/adopts/{}", held.as_str())
+            ]
+        ),
+        ""
+    );
+    let entries = Ledger::at(home.path().join("ledger/demo"))
+        .read()
+        .expect("read the ledger")
+        .entries;
+    let newest = entries
+        .iter()
+        .rev()
+        .find(|entry| entry.text.contains(" parent(s): adopted: "))
+        .expect("an adopt event");
+    assert_eq!(
+        newest.evidence.first().map(String::as_str),
+        Some(written.as_str())
     );
 }
 
