@@ -1995,6 +1995,60 @@ fn adopt_writes_the_parent_lines_again_keeping_every_line_and_paragraph_but_a_fa
 }
 
 #[test]
+fn adopt_reports_a_kept_line_of_a_message_with_crlf_line_ends_without_its_cr() {
+    // Given: the cut, alpha rewritten in place, then the release described
+    // by hand with `\r\n` line ends throughout: its block names alpha's old
+    // commit and holds a line that is no parent line, and a paragraph
+    // follows it.
+    let (lab, home, _consumer) = two_branch_cut();
+    let old_alpha = rewrite_alpha_in_place(&lab);
+    let (alpha, beta) = (commit_at(&lab, "feat/alpha"), commit_at(&lab, "feat/beta"));
+    let old = format!("parent {} from feat/alpha", old_alpha.as_str());
+    let (new, beta_line) = (
+        format!("parent {} from feat/alpha", alpha.as_str()),
+        format!("parent {} from feat/beta", beta.as_str()),
+    );
+    let message = format!(
+        "release: {RELEASE}\r\n\r\n{old}\r\nreviewed by hand\r\n{beta_line}\r\n\r\nA paragraph by \
+         hand.\r\n"
+    );
+    lab.jj_work(["describe", "-r", RELEASE, "-m", &message]);
+    assert_eq!(
+        message_of(&lab, RELEASE),
+        message,
+        "jj did not keep the message as described, `\\r` and all"
+    );
+    let held = commit_at(&lab, RELEASE);
+
+    // When
+    let output = adopt(&lab, &home, &[]);
+
+    // Then: a copy keeps each kept line's `\r`, the first line, beta's line
+    // and the line that is no parent line, joined with `\n`, alpha's added
+    // line has none, and the paragraph is byte for byte; the report shows
+    // the kept line without its `\r`, and nothing as U+FFFD.
+    let out = stdout(&output);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    let written = commit_at(&lab, RELEASE);
+    assert_written_again(&lab.work, (&held, &written));
+    assert_eq!(
+        message_of(&lab, RELEASE),
+        format!(
+            "release: {RELEASE}\r\n\n{new}\n{beta_line}\r\nreviewed by hand\r\n\nA paragraph by \
+             hand.\r\n"
+        )
+    );
+    assert!(
+        out.contains(&written_again_rows(
+            (&held, &written),
+            (&[&old], &[&new], &["reviewed by hand"])
+        )),
+        "{out:?}"
+    );
+    assert!(!out.contains('\u{FFFD}'), "{out:?}");
+}
+
+#[test]
 fn adopt_writes_a_block_above_a_message_that_has_none() {
     // Given: the cut, alpha rewritten in place, then the release described
     // by hand with a message of a person's, which has no block.
