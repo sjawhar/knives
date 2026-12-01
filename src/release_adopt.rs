@@ -22,14 +22,15 @@
 //! that jj keeps when it writes the commit again, as it does when a member
 //! is rewritten in place under it. Where the block is not true of the
 //! commit's parents and adopt may write the commit ([`kept_as_it_is`]: it
-//! is unpublished, and jj does not hold it immutable), adopt writes the
-//! message again with a true block ([`release::rewritten_parent_block`]),
-//! on a copy of the commit with its tree, parents and change
-//! ([`knives::jj::describe_commit`]), and records that copy; the newest
-//! recorded write itself is adopted that way too ([`Newest::Itself`]).
-//! Where the commit is published or jj holds it immutable, adopt records it
-//! as it is, or finds nothing to adopt, as without the block, and names
-//! each false line on stderr with the reason.
+//! is unpublished, and jj's default rule does not hold it immutable), adopt
+//! writes the message again with a true block
+//! ([`release::rewritten_parent_block`]), on a copy of the commit with its
+//! tree, parents and change ([`knives::jj::describe_commit`]), and records
+//! that copy; the newest recorded write itself is adopted that way too
+//! ([`Newest::Itself`]). Where the commit is published or jj's default rule
+//! holds it immutable, adopt records it as it is, or finds nothing to
+//! adopt, as without the block, and names each false line on stderr with
+//! the reason.
 
 use std::collections::BTreeMap;
 
@@ -445,7 +446,8 @@ enum Newest {
     /// and changes no content.
     Rewritten,
     /// The write's event bears no `; unchecked:` mark, the write is
-    /// unpublished and jj does not hold it immutable ([`kept_as_it_is`]), and
+    /// unpublished and jj's default rule does not hold it immutable
+    /// ([`kept_as_it_is`]), and
     /// the commit is that write itself, whose parent block is not true of
     /// its parents ([`release::read_parent_block`]): an older knives wrote
     /// it, or recorded a commit it did not write. Adopting
@@ -477,8 +479,8 @@ enum Newest {
 /// the commit is read at all. Where the commit is the write itself, or that
 /// write re-signed or metaedited, its parent block is read against its
 /// parents: where it is not true and the commit is kept as it is
-/// ([`kept_as_it_is`]: published, or held immutable by jj), or the copy's
-/// write is published, each false line is named on stderr.
+/// ([`kept_as_it_is`]: published, or held immutable by jj's default rule),
+/// or the copy's write is published, each false line is named on stderr.
 fn is_newest(repo: &RepoName, held: &Held, ledger: &[Entry]) -> anyhow::Result<Newest> {
     let Some((event, newest)) = recorded_write_events(ledger, &held.name).next() else {
         return Ok(Newest::Neither);
@@ -524,8 +526,8 @@ fn is_newest(repo: &RepoName, held: &Held, ledger: &[Entry]) -> anyhow::Result<N
 
 /// Why adopt must not write `held`'s parent lines again, as a reader is
 /// told it, or `None` where it may: the commit is published
-/// ([`is_published`], [`published_reason`]), or jj holds it immutable
-/// ([`knives::jj::Repo::immutable_pin`]), read before any write.
+/// ([`is_published`], [`published_reason`]), or jj's default rule holds it
+/// immutable ([`knives::jj::Repo::immutable_pin`]), read before any write.
 fn kept_as_it_is(held: &Held, ledger: &[Entry]) -> anyhow::Result<Option<String>> {
     if is_published(held, ledger, &held.commit)? {
         return Ok(Some(published_reason(held)));
@@ -533,7 +535,7 @@ fn kept_as_it_is(held: &Held, ledger: &[Entry]) -> anyhow::Result<Option<String>
     // The pin names a ref read from the repository.
     Ok(held.opened.immutable_pin(&held.commit)?.map(|pin| {
         format!(
-            "jj holds {} at {} immutable, pinned by {}",
+            "jj's default rule holds {} at {} immutable, pinned by {}",
             held.shown_name(),
             held.commit.short(),
             inline_human_text(&pin)
@@ -637,9 +639,9 @@ impl Adopting<'_, '_> {
     /// The commit's message with its parent block written again from its
     /// parents ([`release::rewritten_parent_block`]), where the block is not
     /// true of them and adopt may write it ([`kept_as_it_is`]). `None` where
-    /// it is true, or where the commit is published or jj holds it immutable:
-    /// each false line is then named on stderr, and the commit is recorded as
-    /// it is.
+    /// it is true, or where the commit is published or jj's default rule
+    /// holds it immutable: each false line is then named on stderr, and the
+    /// commit is recorded as it is.
     fn parent_block_rewrite(
         &self,
         adoption: &Adoption<'_>,
@@ -1113,9 +1115,9 @@ fn blocks_dropped(
 
 /// Adopt the commit `held` holds: write its parent lines again where its
 /// parent block is not true and nothing keeps it as it is
-/// ([`kept_as_it_is`]: published, or held immutable by jj), abandon the
-/// earlier writes nothing rests on, record the event, report. Every refusal
-/// comes first, so a refused adopt writes nothing at all.
+/// ([`kept_as_it_is`]: published, or held immutable by jj's default rule),
+/// abandon the earlier writes nothing rests on, record the event, report.
+/// Every refusal comes first, so a refused adopt writes nothing at all.
 fn adopt(
     fork: &Fork<'_>,
     held: &Held,

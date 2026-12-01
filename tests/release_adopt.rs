@@ -29,9 +29,10 @@
 //! adopt has nothing to adopt. Refused, writing nothing: a working copy on a
 //! descendant of the commit. Where the commit is published (the publish
 //! remote holds it, alone too, or a tag is on it, a fixed release's too) or
-//! jj holds it immutable, it is recorded as it is, or is nothing to adopt,
-//! and each false line is named on stderr. `tests/release_parent_lines.rs`
-//! has the shapes of a member squashed into or rewritten in place.
+//! jj's default rule holds it immutable, it is recorded as it is, or is
+//! nothing to adopt, and each false line is named on stderr.
+//! `tests/release_parent_lines.rs` has the shapes of a member squashed into
+//! or rewritten in place.
 
 #![allow(
     clippy::expect_used,
@@ -173,7 +174,7 @@ fn pinned_false_line(commit: &CommitId, line: &str) -> String {
         commit,
         line,
         &format!(
-            "jj holds {RELEASE} at {} immutable, pinned by tag keep/pinned",
+            "jj's default rule holds {RELEASE} at {} immutable, pinned by tag keep/pinned",
             commit.short()
         ),
     )

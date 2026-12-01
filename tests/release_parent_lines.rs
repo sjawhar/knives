@@ -2,8 +2,8 @@
 //! the lines after `release: <name>` and an empty line, each
 //! `parent <full commit id> from <source>`. A line whose id is no parent of
 //! the commit is false, and `--verify` names it, says that `knives release
-//! adopt` writes the lines again where the release is unpublished and jj does
-//! not hold it immutable, and
+//! adopt` writes the lines again where the release is unpublished and jj's
+//! default rule does not hold it immutable, and
 //! exits 1, as it does where a member was rewritten in place after a knives
 //! write and jj rewrote the release on the member's new commit with the old
 //! message, pushed and adopted or not. A parent with no line is no finding.
@@ -13,10 +13,10 @@
 //! reads no block, and its JSON report's list of false lines is empty.
 //!
 //! `knives release adopt` writes the block again where it is not true, the
-//! release is unpublished and jj does not hold it immutable: in that same
-//! shape, jj having written the release again over a member rewritten in
-//! place or squashed into, it
-//! records a copy of the release with the same tree, parents and change,
+//! release is unpublished and jj's default rule does not hold it immutable:
+//! in that same shape, jj having written the release again over a member
+//! rewritten in place or squashed into, it records a copy of the release
+//! with the same tree, parents and change,
 //! whose block names each parent, the member by its new commit, and
 //! `--verify` passes it. Where the release is published it records the
 //! release as it is, with the event it writes without a false line, and
@@ -99,7 +99,7 @@ fn false_line_row(commit: &CommitId, line: &str) -> String {
 fn adopt_row(release: &CommitId) -> String {
     format!(
         "  `knives release adopt` writes the parent lines of {} again where the release is \
-         unpublished and jj does not hold it immutable",
+         unpublished and jj's default rule does not hold it immutable",
         release.short()
     )
 }

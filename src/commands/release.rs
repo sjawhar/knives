@@ -2700,9 +2700,10 @@ pub fn gather_members(
 ///
 /// One row for each ([`false_parent_line_text`]), then what `knives release
 /// adopt` does with them: where the release commit itself holds one, adopt
-/// writes its lines again where the release is unpublished and jj does not
-/// hold it immutable; where the merge below it does, adopt leaves that
-/// merge's lines as they are, since it writes only the release commit's.
+/// writes its lines again where the release is unpublished and jj's default
+/// rule does not hold it immutable; where the merge below it does, adopt
+/// leaves that merge's lines as they are, since it writes only the release
+/// commit's.
 fn false_parent_rows(report: &MembersReport) -> Vec<String> {
     let mut rows: Vec<String> = report
         .false_parent_lines
@@ -2721,7 +2722,7 @@ fn false_parent_rows(report: &MembersReport) -> Vec<String> {
     {
         rows.push(format!(
             "  `knives release adopt` writes the parent lines of {} again where the release \
-             is unpublished and jj does not hold it immutable",
+             is unpublished and jj's default rule does not hold it immutable",
             report.commit.short()
         ));
     }
