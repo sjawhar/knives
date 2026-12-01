@@ -33,6 +33,7 @@ use knives::ledger::{Entry, Kind};
 use lab::{
     Lab, ReleaseOutput, commit_at, extend_branch, file_at_revision, home_after_first_cut,
     knives_release, operation_ids, release_command, release_parents, release_test_home,
+    written_again_header,
 };
 
 const DATED: &str = "release/2026-08-04";
@@ -1313,12 +1314,7 @@ fn a_member_reworded_after_the_write_is_recorded_by_the_recipes_adopt() {
         "{out}"
     );
     assert!(
-        out.contains(&format!(
-            "  parent lines of {} written again from its parents as {} (same change, parents \
-             and tree):\n",
-            release.short(),
-            written.short()
-        )),
+        out.contains(&written_again_header(&release, &written)),
         "{out}"
     );
     assert_eq!(

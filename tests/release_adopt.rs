@@ -49,6 +49,7 @@ use lab::{
     Lab, ReleaseOutput, commit_at, conflicts_of, extend_branch, false_lines_named,
     file_at_revision, home_after_first_cut, kept_false_line, knives_release, operation_ids,
     release_command, release_parents, release_test_home, rewrite_alpha_in_place,
+    written_again_rows,
 };
 
 const RELEASE: &str = "release/2026-08-04";
@@ -156,27 +157,6 @@ fn message_of(lab: &Lab, revision: &str) -> String {
         .expect("open the work checkout")
         .description_of(revision)
         .expect("read the message")
-}
-
-/// What adopt reports where it wrote `held`'s parent lines again as
-/// `written`, with each line `dropped`, `added` and `kept`.
-fn written_again_rows(
-    (held, written): (&CommitId, &CommitId),
-    (dropped, added, kept): (&[&str], &[&str], &[&str]),
-) -> String {
-    use std::fmt::Write as _;
-    let mut rows = format!(
-        "  parent lines of {} written again from its parents as {} (same change, parents and \
-         tree):\n",
-        held.short(),
-        written.short()
-    );
-    for (verb, lines) in [("dropped", dropped), ("added", added), ("kept", kept)] {
-        for line in lines {
-            writeln!(rows, "    {verb} `{line}`").expect("write to a String");
-        }
-    }
-    rows
 }
 
 /// The stderr line adopt writes for `line`, a false line of `commit`'s
@@ -739,18 +719,83 @@ fn adopt_refuses_a_release_a_working_copy_has_checked_out() {
     // When: it is adopted.
     let output = adopt(&lab, &home, &[]);
 
-    // Then: refused, saying to run `jj new` there first.
+    // Then: refused, saying to run `jj new 'trunk()'` there first.
     assert_eq!(output.status.code(), Some(3), "{}", text(&output));
     assert!(
         stdout(&output).contains(&format!(
-            "demo: {RELEASE} at {} is the working copy of workspace default; run `jj new` there \
-             first",
+            "demo: {RELEASE} at {} is the working copy of workspace default; run `jj new \
+             'trunk()'` there first",
             commit_at(&lab, RELEASE).short()
         )),
         "{}",
         text(&output)
     );
     assert_eq!(ledger_entries(&home), before);
+}
+
+#[test]
+fn adopt_after_the_checked_out_refusals_jj_new_writes_the_parent_lines_again() {
+    // Given: the cut, alpha rewritten in place, so the release's block is
+    // false; then the release checked out in the work checkout.
+    let (lab, home, _consumer) = two_branch_cut();
+    let old_alpha = rewrite_alpha_in_place(&lab);
+    let held = commit_at(&lab, RELEASE);
+    lab.jj_work(["edit", RELEASE]);
+    let before = ledger_entries(&home);
+
+    // When: it is adopted.
+    let refused = adopt(&lab, &home, &[]);
+
+    // Then: refused, saying to run `jj new 'trunk()'` there first, and
+    // nothing is written.
+    assert_eq!(refused.status.code(), Some(3), "{}", text(&refused));
+    assert!(
+        stdout(&refused).contains(&format!(
+            "demo: {RELEASE} at {} is the working copy of workspace default; run `jj new \
+             'trunk()'` there first",
+            held.short()
+        )),
+        "{}",
+        text(&refused)
+    );
+    assert_eq!(commit_at(&lab, RELEASE), held);
+    assert_eq!(ledger_entries(&home), before);
+
+    // When: that command is run in the work checkout, and the release
+    // adopted again.
+    lab.jj_work(["new", "trunk()"]);
+    let output = adopt(&lab, &home, &[]);
+
+    // Then: a copy of it is recorded with its parent lines written again,
+    // its block read true of its parents (`assert_written_again`), alpha's
+    // new commit with its line, and the newest event names the copy.
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    let written = commit_at(&lab, RELEASE);
+    assert_written_again(&lab.work, (&held, &written));
+    let (old, new) = (
+        format!("parent {} from feat/alpha", old_alpha.as_str()),
+        format!(
+            "parent {} from feat/alpha",
+            commit_at(&lab, "feat/alpha").as_str()
+        ),
+    );
+    let message = message_of(&lab, RELEASE);
+    assert!(message.lines().any(|line| line == new), "{message:?}");
+    assert!(
+        stdout(&output).contains(&written_again_rows(
+            (&held, &written),
+            (&[&old], &[&new], &[])
+        )),
+        "{}",
+        text(&output)
+    );
+    assert_eq!(
+        newest_event(&home, RELEASE)
+            .evidence
+            .first()
+            .map(String::as_str),
+        Some(written.as_str())
+    );
 }
 
 #[test]
@@ -2366,10 +2411,9 @@ fn adopt_records_a_release_jj_pins_as_it_is_and_names_its_false_line() {
     // When
     let output = adopt(&lab, &home, &[]);
 
-    // Then: knives must not change it, so it is recorded as it is, as before
-    // the parent block was read: exit 0, the release where it was, the event
-    // naming it; the false line is named on stderr once, with why its lines
-    // are not written again.
+    // Then: knives must not change it, so it is recorded as it is: exit 0,
+    // the release where it was, the event naming it; the false line is named
+    // on stderr once, with why its lines are not written again.
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
     assert_eq!(commit_at(&lab, RELEASE), held, "{}", text(&output));
     assert_eq!(ledger_entries(&home).len(), entries + 1);
@@ -2566,8 +2610,8 @@ fn adopt_of_a_published_writes_described_copy_names_its_false_line_and_has_nothi
     // When
     let output = adopt(&lab, &home, &[]);
 
-    // Then: nothing to adopt, as before, with the copy's false line named on
-    // stderr once; nothing is written.
+    // Then: nothing to adopt, with the copy's false line named on stderr
+    // once; nothing is written.
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
     assert!(
         stdout(&output)

@@ -1830,6 +1830,37 @@ pub fn cut_false_line(commit: &knives::ids::CommitId, line: &str) -> String {
     )
 }
 
+/// The line adopt's report opens with where it wrote `held`'s parent lines
+/// again as `written`.
+pub fn written_again_header(
+    held: &knives::ids::CommitId,
+    written: &knives::ids::CommitId,
+) -> String {
+    format!(
+        "  parent lines of {} written again from its parents as {} (same change, parents and \
+         tree):\n",
+        held.short(),
+        written.short()
+    )
+}
+
+/// What adopt reports where it wrote `held`'s parent lines again as
+/// `written` ([`written_again_header`]), with each line `dropped`, `added`
+/// and `kept`.
+pub fn written_again_rows(
+    (held, written): (&knives::ids::CommitId, &knives::ids::CommitId),
+    (dropped, added, kept): (&[&str], &[&str], &[&str]),
+) -> String {
+    use std::fmt::Write as _;
+    let mut rows = written_again_header(held, written);
+    for (verb, lines) in [("dropped", dropped), ("added", added), ("kept", kept)] {
+        for line in lines {
+            writeln!(rows, "    {verb} `{line}`").expect("write to a String");
+        }
+    }
+    rows
+}
+
 /// Print `revision`'s commit, its parents and each line of its message that
 /// starts `parent`, for a failing assertion to show. Returns its message and
 /// its parents.

@@ -41,6 +41,7 @@ use lab::{
     Lab, ReleaseOutput, adopt, commit_at, cut_false_line, false_line_text, false_lines_named,
     home_after_first_cut, is_visible, kept_false_line, knives_release, print_parent_lines,
     release_command, release_test_home, rewrite_alpha_in_place, stdout, text, verify,
+    written_again_rows,
 };
 
 const RELEASE: &str = "release/2026-08-04";
@@ -491,7 +492,7 @@ fn bare_members_reads_no_parent_block() {
     let output = knives_release(&lab, &home, &["members", RELEASE]);
     show(&lab, &[RELEASE], &output);
 
-    // Then: as before the reader: no row names the line, and it exits 0.
+    // Then: no row names the line, and it exits 0.
     let out = stdout(&output);
     assert_eq!(false_line_rows(&out), Vec::<&str>::new(), "{out}");
     assert!(!out.contains(old_alpha.as_str()), "{out}");
@@ -608,10 +609,8 @@ fn assert_adopt_writes_the_line_again(
     );
     assert!(
         out.contains(&format!(
-            "  parent lines of {} written again from its parents as {} (same change, parents \
-             and tree):\n    dropped `{old}`\n    added `{new}`\n  baseline: ",
-            held.short(),
-            written.short()
+            "{}  baseline: ",
+            written_again_rows((&held, &written), (&[old], &[new], &[]))
         )),
         "{out}"
     );
@@ -702,7 +701,7 @@ fn adopt_keeps_a_first_line_that_names_another_release() {
 
     // When/Then: adopt writes alpha's line with its new commit, and every
     // other line stays as it was, the first line included: knives checks no
-    // release name there (spec R3; plan v5, T1 row 16 and T2 row 2).
+    // release name there.
     assert_adopt_writes_the_line_again(
         &lab,
         &home,
@@ -717,7 +716,7 @@ fn adopt_keeps_a_first_line_that_names_another_release() {
 fn adopt_keeps_a_release_first_line_with_no_block_under_it_once() {
     // Given: the cut described again by hand with a first line that starts
     // `release: ` and a second line that is not empty, so the message has no
-    // block (T1 row 12); then alpha rewritten in place.
+    // block; then alpha rewritten in place.
     let (lab, home) = two_branch_cut();
     let beta = commit_at(&lab, "feat/beta");
     lab.jj_work([
@@ -736,7 +735,7 @@ fn adopt_keeps_a_release_first_line_with_no_block_under_it_once() {
 
     // Then: the copy keeps the old first line word for word, then the block,
     // then the rest of the old message after that first line, so the first
-    // line is written once (plan v5, T2 row 2).
+    // line is written once.
     assert_eq!(adopted.status.code(), Some(0), "{}", text(&adopted));
     let written = commit_at(&lab, RELEASE);
     assert_ne!(written, held, "{}", text(&adopted));
@@ -967,8 +966,7 @@ fn cut_at_of_a_commit_a_gate_refuses_names_no_false_line() {
     // When: it is recorded.
     let refused = knives_release(&lab, &home, &["cut", RELEASE, "--at", merge.as_str()]);
 
-    // Then: it is refused for its conflict, as before, and its block is
-    // never read.
+    // Then: it is refused for its conflict, and its block is never read.
     assert_eq!(refused.status.code(), Some(3), "{}", text(&refused));
     assert!(
         stdout(&refused).contains(&format!(
@@ -1003,7 +1001,7 @@ fn cut_at_of_a_commit_the_audit_refuses_names_no_false_line() {
     // When: it is recorded.
     let refused = knives_release(&lab, &home, &["cut", RELEASE, "--at", merge.as_str()]);
 
-    // Then: the audit refuses it, as before, and its block is never read.
+    // Then: the audit refuses it, and its block is never read.
     assert_eq!(refused.status.code(), Some(3), "{}", text(&refused));
     assert!(
         stdout(&refused).contains("feat/alpha"),

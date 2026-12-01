@@ -723,8 +723,8 @@ fn refuse_checked_out(
         .collect();
     if !checked_out.is_empty() {
         println!(
-            "{repo}: {shown} at {at} is the working copy of workspace {}; run `jj new` there \
-             first, so editing in that workspace cannot change the {done} commit",
+            "{repo}: {shown} at {at} is the working copy of workspace {}; run `jj new 'trunk()'` \
+             there first, so editing in that workspace cannot change the {done} commit",
             checked_out.join(", ")
         );
         return Ok(true);

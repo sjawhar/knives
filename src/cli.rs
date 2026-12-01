@@ -904,9 +904,9 @@ pub enum ReleaseAction {
     /// to write over a hand change it carries. The commit must have the
     /// parents of the write it replaces, plus any earlier write of the same
     /// name a fast-forward push added. It must be no workspace's working copy:
-    /// run `jj new` in that workspace first, so an edit there cannot change the
-    /// recorded commit. A commit finished by hand must also have no conflicts.
-    /// It is measured against that write rebuilt on the
+    /// run `jj new 'trunk()'` in that workspace first, so an edit there cannot
+    /// change the recorded commit. A commit finished by hand must also have no
+    /// conflicts. It is measured against that write rebuilt on the
     /// commit's member parents (the write itself when the commit is an older
     /// recorded write), or, where this repository lacks that write or the
     /// write's own record is marked unchecked, against a fresh merge of its
@@ -946,10 +946,12 @@ pub enum ReleaseAction {
     /// source), each block line that is no parent line; then the rest of the
     /// old message byte for byte: every later paragraph, or, with no block,
     /// what follows a `release: ` first line, else the whole old message.
-    /// Only a false line is dropped. The new commit has the old one's tree,
-    /// conflicts included,
-    /// its parents and its change. The bookmark moves to it, and `adopt`
-    /// records it and names each line dropped, added and kept, the
+    /// A false line is dropped, and every other line is kept as written; the
+    /// empty line after the first line and the one after the block are
+    /// written as plain empty lines, and the new message ends in `\n` where
+    /// the old one did. The new commit has the old one's tree, conflicts
+    /// included, its parents and its change. The bookmark moves to it, and
+    /// `adopt` records it and names each line dropped, added and kept, the
     /// `release: <name>` line it writes first among those added. The newest
     /// recorded write itself is adopted this way too, where it would
     /// otherwise be nothing to adopt. While a workspace's working copy rests
