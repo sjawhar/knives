@@ -25,6 +25,30 @@ use crate::lock::FileLock;
 use crate::statement::{Statement, StatementKind, Statements};
 use crate::store::migration::{LegacyStatement, Renamed, renamed};
 use crate::store::{Store, lock_forks};
+/// Backfill one checkout's adopt roots; this neither fetches nor rewrites entries.
+pub fn run_retain(fork: &crate::bind::Fork<'_>, output: Output) -> anyhow::Result<Exit> {
+    let ledger = Ledger::for_fork(fork);
+    let report = crate::ledger_retention::backfill(&fork.checkout.path, &ledger)?;
+    if let Some(payload) = crate::cli::machine_payload(output, &report)? {
+        println!("{payload}");
+    } else {
+        println!(
+            "{}: retained {} adopt anchor(s)",
+            fork.name, report.retained
+        );
+        for anchor in &report.absent {
+            println!("  absent: {anchor}");
+        }
+        for problem in &report.problems {
+            println!("  problem: {problem}");
+        }
+    }
+    Ok(if report.problems.is_empty() {
+        Exit::Ok
+    } else {
+        Exit::Incomplete
+    })
+}
 
 /// What became of a sweep run by hand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]

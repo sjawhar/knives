@@ -657,6 +657,12 @@ pub enum HookHarness {
 
 #[derive(Debug, Subcommand)]
 pub enum LedgerAction {
+    /// Keep every locally available recorded adopt reachable through a Git ref.
+    Retain {
+        /// A registered repository; defaults to the current checkout.
+        #[arg(long)]
+        repo: Option<String>,
+    },
     /// Commit new entries, pull every peer's, and push this machine's.
     ///
     /// Every command that writes an entry sends it before it exits, and exits

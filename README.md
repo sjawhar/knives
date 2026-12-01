@@ -108,6 +108,19 @@ the subject's tips, and that local bookmark is missing or a remote holds the sub
 write says so on stderr. `--verify` flags an anchor as moved when the ref it was read from is at
 another commit now.
 
+Before recording an adopt, knives keeps its commit under the immutable Git ref
+`refs/knives/adopts/<full-commit-id>` in that checkout. A failed ref write refuses
+the record; an existing ref at another commit is never moved. Release edits and
+reaping keep these refs, so Git garbage collection cannot prune a recorded adopt.
+They are local retention roots, not published branches or ledger contents.
+
+After upgrading, run `knives ledger retain --repo <name>` in each checkout to
+backfill its older recorded adopts, including entries received through a shared
+ledger. It neither fetches objects nor changes ledger entries. The report counts
+retained anchors and lists absent commits separately; unreadable entries, object
+reads, or ref writes are problems (exit `3`). Run it again after recovering an
+absent object. It does not reconstruct an absent adopt or change cut preservation.
+
 A fork's ledger travels between machines when its `repos.toml` entry names the repository its
 ledger belongs to (`ledger = "<owner>/<name>"`), and a git directory over the ledger root has that
 repository as its `origin` and names this machine (`knives.machine`): the root's own `.git`, or
@@ -386,6 +399,7 @@ is refused with both paths named.
 | `knives notch [SUBJECT] [-m TEXT] [--disposition TOKEN]` | read the ledger or write a human note; `-m` must hold text, and an empty or whitespace-only one is a usage error (exit `2`) that writes nothing; dispositions require evidence, `--dispositions` reads terminal rulings, and `--verify` re-checks selected entries |
 | `knives ledger sweep` | commit, pull and push the shared ledger; every write sends its own entries before it exits, so a sweep sends what a write could not, or pulls |
 | `knives ledger migrate` | move what an older knives left onto what this one reads: the branch statements `state.json` kept, one statement entry each, and every fork's ledger directory, state keys and workspace sightings from its registry key to its upstream name; a second run changes nothing |
+| `knives ledger retain [--repo NAME]` | keep each locally available recorded adopt reachable through an immutable Git ref; list absent commits without reconstructing them; default to the current checkout |
 | `knives release` | plan a release, edit its membership, cut one, record one cut or finished by hand, or reap superseded cuts |
 | `knives release cut NAME --at REV` | record a release cut outside knives as NAME's recorded cut; no commit is made. REV must name one commit with no conflict that shares history with the trunk, NAME must sort after every other release of the series (record the older name first), and every ref of NAME must name REV; a NAME no ref holds gets a local bookmark at REV; a published NAME the publish remote does not hold is refused with the commands that push it and record it again. A parent the trunk holds is never a member, REV must merge a member, and a REV that merges the series' previous release is refused. The commit is audited as a cut is, its drift measured from the release it follows, and it must carry each member of the previous cut's event and of the newest write (cut, edit or `adopt`) of the newest release the ledger records in the series, and the fix by hand of each `adopt` of any release of the series, file by file, at each file where the file's reference, the newest recorded write that holds the file with no conflict, still holds the adopt's content: REV's own tree must carry the adopt's change there, by a replay; a write that leaves a fixed file conflicted neither ends its hold nor is its reference, and a deletion is content, so a REV that holds a file the fix deleted lacks the fix; an older adopt event that names its files in its text alone holds each path of up to 16 pieces that its text may name and the adopt's own tree holds; an adopt whose commit this clone does not hold holds nothing, and the command names it; a clone that does not hold the newest write is refused and told to fetch it, and a REV that lacks a file whose reference walk stops at a write this clone does not hold is told to fetch that write where origin or the publish remote has a branch or tag at it, and else to keep the new content with `adopt`; `--allow-drop DROP` lets REV go without the one drop it names (below). On a fixed release branch, `knives release cut --at REV` takes no NAME and records REV, a commit the publish remote holds, as the branch's cut (below) |
 | `knives release adopt [NAME] [--why TEXT]` | record the commit a release name holds now, finished by hand or re-signed, as that name's newest knives write; it reports what the commit changed against the write it replaces and how many of each member's added lines it no longer holds, and asks for `--why` for a change outside that write's conflicts; a `--why` must hold a reason, and one that is empty or only whitespace is a usage error (exit `2`) |

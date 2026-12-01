@@ -204,9 +204,9 @@ fn make(root: &Path, git_dir: &Path, url: &str, name: &Name) -> Result<Option<St
     let made = scratch.path().join("ledger.git");
     let os = OsStr::new;
     let configure = |args: &[&OsStr]| {
-        git(&[[os("--git-dir"), made.as_os_str()].as_slice(), args].concat()).map_err(&failed)
+        git(&[[os("--git-dir"), made.as_os_str()].as_slice(), args].concat()).map_err(failed)
     };
-    git(&[os("init"), os("--quiet"), os("--bare"), made.as_os_str()]).map_err(&failed)?;
+    git(&[os("init"), os("--quiet"), os("--bare"), made.as_os_str()]).map_err(failed)?;
     for args in [
         [os("config"), os("core.bare"), os("false")].as_slice(),
         &[os("config"), os("core.worktree"), root.as_os_str()],

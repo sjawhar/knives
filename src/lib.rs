@@ -41,6 +41,7 @@ pub mod ids;
 pub mod jj;
 pub mod ledger;
 pub mod ledger_git;
+pub mod ledger_retention;
 pub mod ledger_sweep;
 pub mod liveness;
 pub mod lock;
