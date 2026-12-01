@@ -4583,8 +4583,8 @@ pub struct RewrittenParentBlock {
 ///
 /// A false line of the old block is dropped, and every other line is kept
 /// as written ([`BlockText`]), so that it reads back as it was read: in a
-/// message with `\r\n` line ends, each kept line ends in `\r`, and each line
-/// the rewrite adds has none. The empty line after the first line is
+/// message with `\r\n` line ends, each kept line keeps its `\r`, and each
+/// line the rewrite adds has none. The empty line after the first line is
 /// written as a plain empty line, and the lines are joined with `\n`.
 /// Where the old block ran to the end of the message, or the old message
 /// had no block and nothing after it to keep ([`SortedBlock::after`] is

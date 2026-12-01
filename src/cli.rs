@@ -943,7 +943,10 @@ pub enum ReleaseAction {
     /// the old first line as it was where it starts `release: `, whatever
     /// release it names, else `release: <name>`; an empty line; the block in
     /// parent order (each parent's true lines, else one line `parent <full
-    /// commit id> from <source>`), each block line that is no parent line;
+    /// commit id> from <source>`, its source a branch that holds it, else the
+    /// trunk ref that reaches it, else its own 12-character id, or, for a
+    /// parent that is an earlier write of the name, `<name> earlier write
+    /// (carrier, not a member)`), each block line that is no parent line;
     /// then, where an empty line ended the old block, a plain empty line, also
     /// where nothing follows it, and every later paragraph of the old message
     /// byte for byte; or, with no block, an empty line and what follows a
@@ -963,11 +966,11 @@ pub enum ReleaseAction {
     /// on a descendant of the commit, `adopt` refuses the rewrite, writes
     /// nothing and exits 3: run `jj new 'trunk()'` there first. A published
     /// commit (the publish remote holds it, a tag is on it, or a `record:
-    /// published` note names it), and one jj's default rule holds immutable
-    /// (a tag on a commit above it, say), keeps its message: `adopt` names
-    /// each false line on stderr with the reason, and records the commit as
-    /// it is or, for the newest recorded write itself, finds nothing to
-    /// adopt. The exit does not change.
+    /// published` note names it), and one that jj's default rule holds
+    /// immutable (a tag on a commit above it, say), keeps its message:
+    /// `adopt` names each false line on stderr with the reason, and records
+    /// the commit as it is or, for the newest recorded write itself, finds
+    /// nothing to adopt. The exit does not change.
     Adopt {
         /// The release name. Defaults to the release in hand.
         reference: Option<String>,
