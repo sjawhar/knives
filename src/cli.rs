@@ -940,9 +940,12 @@ pub enum ReleaseAction {
     /// place under a release leaves a line that names no parent. Where the
     /// block has a false line, or a parent has no true line, and nothing
     /// keeps the commit as it is (below), `adopt` writes the message again:
-    /// `release: <name>`, an empty line, the block in parent order (each
-    /// parent's true lines, else one line from its source), each block line
-    /// that is no parent line, then every later paragraph byte for byte.
+    /// the old first line as it was where it starts `release: `, whatever
+    /// release it names, else `release: <name>`; an empty line; the block in
+    /// parent order (each parent's true lines, else one line from its
+    /// source), each block line that is no parent line; then the rest of the
+    /// old message byte for byte: every later paragraph, or, with no block,
+    /// what follows a `release: ` first line, else the whole old message.
     /// Only a false line is dropped. The new commit has the old one's tree,
     /// conflicts included,
     /// its parents and its change. The bookmark moves to it, and `adopt`
