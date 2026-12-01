@@ -37,7 +37,7 @@ Read this whenever you do step 5. Do the five stages in order.
    - A direct pin does not control a runner's separately installed version.
    - Use the project's deployment and verification guidance. Local gates, a changed lockfile, a published branch and deployed behavior are separate evidence.
 5. **Publish and consume deliberately.** A local cut is not published. A published ref is not consumed until the authoritative consumer resolves it.
-   - Publish to the registry's publish remote and check the remote ref with `knives pushed <release>`. Where pushes sign (`git.sign-on-push`), sign what the release's push would sign and adopt before that push: `using-knives`, releases reference, "Publishing". A fixed release branch: the same section.
+   - Publish to the registry's publish remote and check the remote ref with `knives pushed <release>`. Where pushes sign (`git.sign-on-push`), publish in the order `using-knives`, releases reference, "Publishing" gives. A fixed release branch: the same section.
    - Do the consumer pin, build and deployment the goal requires. Never deploy when excluded, and never go around credentials or approvals.
    - Verify the final resolved revision, and the running revision where required, and exercise the behavior there. Verify again after a relevant change.
    - Record `record:` and `verify:` on the release with the candidate, published and consumed commits, and gate and runtime evidence.
