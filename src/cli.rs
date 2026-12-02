@@ -738,7 +738,9 @@ pub enum ReleaseAction {
     /// member the commit's history does not hold is a drop, which
     /// `--allow-drop` names. The event keeps each recorded member the commit
     /// does not merge as a parent, a waived or lost one too. Drift is
-    /// measured from the commit's carrier.
+    /// measured from the commit's carrier. Where the cut records the publish
+    /// remote's commit, a false parent line of its message is named on
+    /// stderr, as under `--at`, and changes neither the record nor the exit.
     ///
     /// With `--at`, record a release cut outside knives instead: the commit
     /// REV becomes NAME's recorded cut, and no commit is made. NAME must sort
@@ -802,6 +804,12 @@ pub enum ReleaseAction {
         /// newest recorded write in its own history, and a newer write this
         /// repository lacks does not stop it. Record such releases in the
         /// order of their history, the oldest first.
+        /// REV's message is read, never written. Each false line of its
+        /// parent block is named on stderr: a line after `release: <name>`
+        /// and an empty line, before the next empty line, that starts with
+        /// the word `parent` and names none of REV's parents as `parent
+        /// <full commit id> from <source>`. That changes neither the record
+        /// nor the exit.
         #[arg(long, value_name = "REV")]
         at: Option<String>,
         /// On a fixed release branch, withdraw WRITE, the branch's newest
@@ -939,22 +947,23 @@ pub enum ReleaseAction {
     /// to write over a hand change it carries. The commit must have the
     /// parents of the write it replaces, plus any earlier write of the same
     /// name a fast-forward push added. It must be no workspace's working copy:
-    /// run `jj new` in that workspace first, so an edit there cannot change the
-    /// recorded commit. A commit finished by hand must also have no conflicts.
-    /// It is measured against that write rebuilt on the
+    /// run `jj new 'trunk()'` in that workspace first, so an edit there cannot
+    /// change the recorded commit. A commit finished by hand must also have no
+    /// conflicts. It is measured against that write rebuilt on the
     /// commit's member parents (the write itself when the commit is an older
     /// recorded write), or, where this repository lacks that write or the
     /// write's own record is marked unchecked, against a fresh merge of its
     /// member parents with the release-log union: the files it resolved are
     /// reported, with the lines each member added that it no longer holds,
-    /// and a file changed outside the conflicts needs `--why`. Writes no
-    /// commit and moves no bookmark: the record is a ledger event, and
-    /// earlier writes of the name that nothing rests on are abandoned. A name
-    /// the ledger records no cut of, a release cut outside knives, is
-    /// recorded first with `knives release cut NAME --at <commit>`. On a fixed
-    /// release branch, so is a publish remote's commit that no event records:
-    /// until `knives release cut --at <commit>` records it, `adopt` and every
-    /// edit refuse.
+    /// and a file changed outside the conflicts needs `--why`. The record is
+    /// a ledger event, and earlier writes of the name that nothing rests on
+    /// are abandoned. It writes no commit and moves no bookmark, unless the
+    /// commit's parent lines are to be written again (below). A name the
+    /// ledger records no cut of, a release cut outside knives, is recorded
+    /// first with `knives release cut NAME --at <commit>`. On a fixed release
+    /// branch, so is a publish remote's commit that no event records: until
+    /// `knives release cut --at <commit>` records it, `adopt` and every edit
+    /// refuse.
     ///
     /// A knives write that `jj describe`, `jj sign`, `jj metaedit` or a push
     /// that signs rewrote has a new commit id, with the same change, parents
@@ -967,6 +976,48 @@ pub enum ReleaseAction {
     /// of a published write is nothing to adopt. Where the write's record is
     /// marked unchecked, `adopt` measures the new commit as it measures any
     /// release that knives could not check.
+    ///
+    /// The commit's parent block is the lines of its message after the first
+    /// line `release: <name>` and one empty line, up to the next empty line.
+    /// A line of it that starts with the word `parent` is true where it reads
+    /// `parent <full commit id> from <source>` and the id is one of the
+    /// commit's parents, compared whole; the source is not read. jj keeps a
+    /// message when it writes a commit again, so a member rewritten in
+    /// place under a release leaves a line that names no parent. Where the
+    /// block has a false line, or a parent has no true line, and nothing
+    /// keeps the commit as it is (below), `adopt` writes the message again:
+    /// the old first line as it was where it starts `release: `, whatever
+    /// release it names, else `release: <name>`; an empty line; the block in
+    /// parent order (each parent's true lines, else one line `parent <full
+    /// commit id> from <source>`, its source a branch that holds it, else the
+    /// trunk ref that reaches it, else its own 12-character id, or, for a
+    /// parent that is an earlier write of the name, `<name> earlier write
+    /// (carrier, not a member)`), each block line that is no parent line;
+    /// then, where an empty line ended the old block, a plain empty line, also
+    /// where nothing follows it, and every later paragraph of the old message
+    /// byte for byte; or, with no block, an empty line and what follows a
+    /// `release: ` first line, else the whole old message, where that is not
+    /// empty. A false line is dropped, and every other line is kept as
+    /// written; the empty line after the first line is written as a plain
+    /// empty line; lines are joined with `\n`, so in a message with `\r\n`
+    /// line ends each kept line keeps its `\r` and each added line has none.
+    /// Where the old block ran to the end of the message, or the old message
+    /// had no block and nothing after it to keep, the new message ends in `\n`
+    /// where the old one did. The new commit has the old one's tree, conflicts
+    /// included, its parents and its change. The bookmark moves to it, and
+    /// each descendant of the old commit is written again on it, under a new
+    /// commit id, as under `jj describe`. `adopt` records the new commit and
+    /// names each line dropped, added and kept, the `release: <name>` line it
+    /// writes first among those added. The newest recorded write itself is
+    /// adopted this way too, where it would otherwise be nothing to adopt.
+    /// While a workspace's working copy rests on a descendant of the commit,
+    /// `adopt` refuses the rewrite, writes nothing and exits 3: run `jj new
+    /// 'trunk()'` there first. A published commit (the publish remote holds
+    /// it, a tag is on it, or a `record: published` note names it), and one
+    /// that jj's default rule holds immutable (a tag on a commit above it,
+    /// say), keeps its message: `adopt` names each false line on stderr with
+    /// the reason, and records the commit as it is or, for the newest recorded
+    /// write itself, finds nothing to adopt. The exit does not change.
     Adopt {
         /// The release name. Defaults to the release in hand.
         reference: Option<String>,
@@ -990,7 +1041,16 @@ pub enum ReleaseAction {
     /// below it that the release holds. A release that reaches the revision
     /// carries it. A member reads inconclusive only where the release, or the
     /// member's tip, holds an unresolved conflict in one of its paths and the
-    /// release lacks nothing else of it. `--carries REV` asks the other
+    /// release lacks nothing else of it. `--verify` also reads the release
+    /// commit's parent block: the lines of its message after `release:
+    /// <name>` and an empty line, up to the next empty line. It names each
+    /// line there that starts with the word `parent` and names none of the
+    /// commit's parents as `parent <full commit id> from <source>`. Where it
+    /// reads a one-parent release's members from the merge below it, it
+    /// reads that merge's block too. A false line exits 1, and a problem
+    /// still exits 3.
+    /// The JSON field `false_parent_lines` is always present, and empty
+    /// without `--verify`. `--carries REV` asks the other
     /// direction: is REV's content carried — by REF when one is given,
     /// otherwise by every live release and the upstream trunk before any
     /// superseded cut (the rigorous "is this safe to delete"; grep answers a
@@ -1007,7 +1067,9 @@ pub enum ReleaseAction {
         reference: Option<String>,
         /// Read each member's own lines in the release, from the member's fork
         /// point with the upstream trunk. Name each line the release lacks and
-        /// each line it holds only by its words.
+        /// each line it holds only by its words. Name each false parent line
+        /// in the message of the release commit, and of the merge below a
+        /// one-parent release; a false parent line exits 1.
         #[arg(long, conflicts_with = "carries")]
         verify: bool,
         /// A branch name, or any revision when no bookmark fits.

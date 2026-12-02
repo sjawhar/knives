@@ -740,6 +740,7 @@ pub(crate) fn run_release(
                 // stands in for it: the member is unread.
                 let committed = CommittedCut {
                     commit: published,
+                    parents: &parents,
                     members: &carried,
                     context: release::AuditContext {
                         previous: followed.map(|write| &write.commit),
@@ -759,9 +760,6 @@ pub(crate) fn run_release(
                     Ok(checked) => checked,
                     Err(exit) => return Ok(exit),
                 };
-                if let Some(exit) = allow_drop.settle(repo) {
-                    return Ok(exit);
-                }
                 let (audit, check) = (&checked.audit, &checked.check);
                 // Every recorded member the gate found the commit carries
                 // stays one, however it carries it, and so does each one whose
@@ -3789,6 +3787,9 @@ fn restated_delta(held: Option<HeldRecords<'_>>, check: &release::CompositionChe
 /// a release cut outside knives ([`record_hand_cut`]).
 struct CommittedCut<'a> {
     commit: &'a CommitId,
+    /// Every parent of `commit`, carriers and parents the trunk holds
+    /// included: what its parent block is read against.
+    parents: &'a [CommitId],
     /// Each member with where it came from, as the audit reads them.
     members: &'a [(String, CommitId)],
     /// What the audit measures each member and the drift from
@@ -3808,9 +3809,10 @@ struct CheckedCut {
 }
 
 /// Audit `cut`'s commit ([`report_cut_audit`]), then hold it against the
-/// gate's baseline ([`recorded_composition_check`]). `Err` is the exit of a
-/// refusal, already reported: nothing is recorded. A file of a fix by hand
-/// that the gate holds is the gate's to judge, not the drift check's
+/// gate's baseline ([`recorded_composition_check`]), then settle
+/// `--allow-drop` ([`AllowDrop::settle`]). `Err` is the exit of a refusal,
+/// already reported: nothing is recorded. A file of a fix by hand that the
+/// gate holds is the gate's to judge, not the drift check's
 /// ([`release::CutAudit::leave_fixes_to_gate`]). Where the commit is a fixed
 /// release branch's published commit ([`CompositionGate::in_hand`]), which
 /// is published already and has no other name to be made again under, a
@@ -3824,6 +3826,12 @@ struct CheckedCut {
 /// the reason, never one line under a reason that then records more. Only
 /// where the gate holds no record does the audit refuse them itself. A
 /// release cut outside knives is refused instead, to be made again.
+///
+/// The cut writes no commit, so a commit every gate let through is recorded
+/// as it is: each false line of its parent block, read against all of its
+/// parents ([`release::read_parent_block`]), is named on stderr, and it
+/// changes neither the record nor the exit. A refused commit's block is
+/// never read.
 fn checked_committed_cut(
     repo: &RepoName,
     cut: &CommittedCut<'_>,
@@ -3857,8 +3865,21 @@ fn checked_committed_cut(
         return Ok(Err(exit));
     }
     let mut subject = release::CutSubject::Committed(cut.commit);
-    let checked = recorded_composition_check(repo, &mut subject, (gate, allow_drop), merged)?;
-    Ok(checked.map(|check| CheckedCut { audit, check, lost }))
+    let check = match recorded_composition_check(repo, &mut subject, (gate, allow_drop), merged)? {
+        Ok(check) => check,
+        Err(exit) => return Ok(Err(exit)),
+    };
+    if let Some(exit) = allow_drop.settle(repo) {
+        return Ok(Err(exit));
+    }
+    let message = gate.opened.description_of(cut.commit.as_str())?;
+    for line in release::read_parent_block(&message, cut.parents).false_lines {
+        eprintln!(
+            "{repo}: {}; the cut records the commit as it is and writes none",
+            release::false_parent_line_text(cut.commit, &line)
+        );
+    }
+    Ok(Ok(CheckedCut { audit, check, lost }))
 }
 
 /// The parents of `commit`, a fixed release branch `name`'s published
@@ -4004,6 +4025,7 @@ fn record_hand_cut(
     };
     let committed = CommittedCut {
         commit,
+        parents: &parents,
         members: &composed.members,
         // Nothing is carried from an earlier release: a member this commit
         // lacks is missing, however the commit came to drop it. A parent the
@@ -4026,9 +4048,6 @@ fn record_hand_cut(
         Ok(checked) => checked,
         Err(exit) => return Ok(Err(exit)),
     };
-    if let Some(exit) = allow_drop.settle(repo) {
-        return Ok(Err(exit));
-    }
     // The event records the members, never a parent the trunk holds.
     let cut = CompletedCut {
         name,

@@ -90,6 +90,15 @@ pub enum JjError {
     Immutable { commit: String, pin: String },
     #[error("commit {commit} is still named by bookmark {bookmark}")]
     Bookmarked { commit: String, bookmark: String },
+    #[error(
+        "commit {commit} is not rewritten: the working copy of workspace {} rests on a \
+         commit above it, which the rewrite would move",
+        .workspaces.join(", ")
+    )]
+    WorkingCopyAbove {
+        commit: String,
+        workspaces: Vec<String>,
+    },
 }
 
 /// Bound the passive operation walk so status stays proportional to current work.
@@ -870,6 +879,25 @@ impl Repo {
             .iter()
             .map(|id| id.as_ref().is_some_and(|id| ancestors.contains(id)))
             .collect())
+    }
+
+    /// What holds `commit` immutable for jj, so that knives does not rewrite
+    /// it: the label of the first pin of jj's default `immutable_heads()` it
+    /// is an ancestor of, as [`assert_mutable`] reads them (a tag on a commit
+    /// above it, say), or `None` where knives may rewrite it.
+    ///
+    /// `tests/release_adopt.rs`'s two `..._jj_pins_...` tests run it on a
+    /// release whose child carries the tag `keep/pinned`: it answers
+    /// `tag keep/pinned`. `describe_commit` refuses a commit a tag pins
+    /// (`tests/jj_repo.rs`'s
+    /// `describing_a_commit_rewrites_its_message_and_nothing_else`).
+    pub fn immutable_pin(&self, commit: &CommitId) -> Result<Option<String>, JjError> {
+        let target = self.commit(commit.as_str())?;
+        match assert_mutable(self.repo.as_ref(), std::slice::from_ref(&target)) {
+            Ok(()) => Ok(None),
+            Err(JjError::Immutable { pin, .. }) => Ok(Some(pin)),
+            Err(error) => Err(error),
+        }
     }
 
     /// Compares a revision's net tree change with a target in one three-way
@@ -5235,17 +5263,75 @@ pub fn describe_release(
     let before = repo.commit(before.as_str())?;
     assert_mutable(repo.repo.as_ref(), std::slice::from_ref(&target))?;
     let (tree, unions) = union_release_logs(target.tree(), Some(&before.tree()))?;
+    let rewritten = rewrite_description(&repo, &target, (message, Some(tree)), operation)?;
+    Ok((rewritten, unions))
+}
+
+/// Rewrite `commit`'s message as ONE described operation, and nothing else.
+///
+/// The new commit holds `commit`'s tree byte for byte, conflicts included:
+/// unlike [`describe_release`], it unions no release log. It keeps
+/// `commit`'s parents and change id. Descendants and bookmarks follow the
+/// rewrite, and `commit` is hidden, as under `jj describe`. It refuses,
+/// writing nothing, an immutable commit ([`assert_mutable`]), and a commit a
+/// workspace's working copy rests on a descendant of
+/// ([`JjError::WorkingCopyAbove`]): the rewrite would move that working copy.
+/// The guard reads the same view the rewrite starts from. Returns the new
+/// commit's id.
+///
+/// `tests/jj_repo.rs`'s
+/// `describing_a_commit_rewrites_its_message_and_nothing_else` runs each of
+/// these on a merge whose `CHANGELOG.md` is conflicted in a shape a union
+/// resolves: the new commit's tree ids and conflicted files, parents and
+/// change id are the old one's; its local bookmark is on the new commit;
+/// `all()` no longer holds the old commit; a child's parent is the new
+/// commit; a working copy on a child refuses; and a commit a tag pins
+/// refuses.
+pub fn describe_commit(
+    repo: &Path,
+    commit: &CommitId,
+    message: &str,
+    operation: &str,
+) -> Result<CommitId, JjError> {
+    let repo = Repo::open_to_write(repo)?;
+    let target = repo.commit(commit.as_str())?;
+    assert_mutable(repo.repo.as_ref(), std::slice::from_ref(&target))?;
+    let mut workspaces = Vec::new();
+    for (workspace, working) in repo.repo.view().wc_commit_ids() {
+        if working != target.id() && repo.backend_is_ancestor(target.id(), working)? {
+            workspaces.push(workspace.as_str().to_owned());
+        }
+    }
+    if !workspaces.is_empty() {
+        return Err(JjError::WorkingCopyAbove {
+            commit: commit.as_str().to_owned(),
+            workspaces,
+        });
+    }
+    rewrite_description(&repo, &target, (message, None), operation)
+}
+
+/// Rewrite `target`'s message, and its tree where `tree` names one, as ONE
+/// described operation in `repo`; the caller checked that `target` is
+/// mutable. Descendants and bookmarks follow, as under `jj describe`.
+/// Returns the new commit's id.
+fn rewrite_description(
+    repo: &Repo,
+    target: &jj_lib::commit::Commit,
+    (message, tree): (&str, Option<MergedTree>),
+    operation: &str,
+) -> Result<CommitId, JjError> {
     let mut tx = repo.repo.start_transaction();
-    let rewritten = block_on(
-        tx.repo_mut()
-            .rewrite_commit(&target)
-            .set_tree(tree)
-            .set_description(message)
-            .write(),
-    )
-    .map_err(|error| store_error(&error))?;
-    commit_mutation(&repo, tx, operation)?;
-    Ok((commit_id(rewritten.id()), unions))
+    let mut rewrite = tx
+        .repo_mut()
+        .rewrite_commit(target)
+        .set_description(message);
+    if let Some(tree) = tree {
+        rewrite = rewrite.set_tree(tree);
+    }
+    let rewritten = block_on(rewrite.write()).map_err(|error| store_error(&error))?;
+    commit_mutation(repo, tx, operation)?;
+    Ok(commit_id(rewritten.id()))
 }
 
 /// Point `name` at `revision` as ONE described operation, refusing backwards

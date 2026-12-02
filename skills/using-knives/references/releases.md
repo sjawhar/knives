@@ -49,7 +49,18 @@ What it keeps and why: `knives release reap --help`.
 
 ## Publishing
 
-Release commands never push. Publish a new release name with `jj git push --remote <publish-remote> --bookmark <name>`. A push that signs (`git.sign-on-push`) pushes a new commit id: run `knives release adopt <name>` after it, on the same machine.
+Release commands never push, and knives cannot tell at `cut` whether a later push signs (`git.sign-on-push`; jj's docs say what it signs: <https://docs.jj-vcs.dev/v0.45.1/config/#automatically-signing-commits>).
+
+- Where the repository signs on push, publish in this order, so that the published release's parent lines name its signed members. Take `R` as `(remote_bookmarks(remote=<publish-remote>)..<name>) & mutable() & author_email(exact:"<user.email>") & ~signed() & ~<name>`, where `<user.email>` is what `jj config get user.email` prints, written exactly.
+  1. Where `jj log -r '<R>'` lists a commit, `jj sign -r '<R>'`.
+  2. `knives release adopt <name>`.
+  3. Go on only when `jj log -r '<R>'` lists nothing and `knives release members <name> --verify` names no false parent line (its JSON `false_parent_lines` is empty) and does not exit `3`; its exit `1` for other findings does not hold the push. Where `jj log -r '<R>'` still lists a commit, repeat from step 1.
+  4. Push a new release name: `jj git push --remote <publish-remote> --bookmark <name>`.
+  5. After that push, `knives release adopt <name>` on the same machine; it records the signed copy.
+
+  A fixed release branch takes steps 1 to 3, then the fast-forward below in place of steps 4 and 5.
+- Where the repository does not sign on push, publish a new release name with `jj git push --remote <publish-remote> --bookmark <name>`.
+- A release pushed in the old order, before its members were signed, as sjawhar/rocq's `a635833c` was: `adopt` records the published commit as it is and names its false lines, and `members --verify` exits `1` on it. There is no repair of a published message, because knives never moves a published name. The next knives write of the series writes a true block.
 
 A release the publish remote moves only forward (a fixed release branch) needs a fast-forward: a knives write does not descend from the published head.
 

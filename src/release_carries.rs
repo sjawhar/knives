@@ -88,14 +88,19 @@ pub(crate) fn run_release_members(
     Ok(exit)
 }
 
+/// [`Exit::Incomplete`] for any problem; else, under `--verify`,
+/// [`Exit::Findings`] for an audit that did not pass or left a member
+/// unresolved, or for any false line of a parent block
+/// ([`release::MembersReport::false_parent_lines`]); else [`Exit::Ok`].
 fn members_exit(report: &release::MembersReport, verify: bool) -> Exit {
     if !report.problems.is_empty() {
         Exit::Incomplete
     } else if verify
-        && report
+        && (report
             .audit
             .as_ref()
             .is_some_and(|audit| !audit.passed() || !audit.unresolved.is_empty())
+            || !report.false_parent_lines.is_empty())
     {
         Exit::Findings
     } else {

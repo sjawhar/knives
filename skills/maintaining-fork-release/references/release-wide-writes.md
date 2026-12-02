@@ -7,7 +7,7 @@ Read this before a release-wide write: a release rebase, a member rehome an owne
 1. Stop admitting owners for that repository.
 2. Wait until every affected member claim is released. Hold the release claim while you integrate: it is the write lease for release refs, not leave to push an owner's PR head.
    - `knives start <release name> --why <reason>` takes the release claim. `knives finish <release name>` releases the claim.
-   - Make each hand resolution on the release commit in the claim's workspace. The claim's working copy rests on the root commit, and a release write moves no working copy. So before each hand resolution, run `jj new <release name>` there. Resolve, run `jj squash`, and record it with `knives release adopt`.
+   - Make each hand resolution on the release commit in the claim's workspace. The claim's working copy rests on the root commit, and a release write moves no working copy. So before each hand resolution, run `jj new <release name>` there. Resolve, run `jj squash`, move the working copy back off the release (`jj new 'root()'`), and record it with `knives release adopt`: adopt refuses to write a release's parent lines again while a working copy rests on a commit above it.
    - A working copy of another workspace (the main checkout's, say) that rests on a release commit keeps it after `finish`, so move that working copy off (`jj new 'root()'`) before `finish`. What `finish` abandons and what keeps a superseded release: `knives finish --help`, `knives release reap --help`.
 3. Check again just before the write that no member claim exists. A new external claim means back off. Other repositories continue.
 

@@ -7,7 +7,9 @@
 //! keep local and remote distinct; divergence is reported once per rewrite and
 //! only where a live head vouches for it; refs and changed files read without
 //! snapshotting; a release write moves no other agent's working copy and is
-//! refused with no parents.
+//! refused with no parents; a commit's message is rewritten with its tree,
+//! conflicts included, its parents and its change kept, and refused where a
+//! tag pins it.
 
 #![allow(
     clippy::expect_used,
@@ -882,5 +884,106 @@ fn a_release_write_with_no_parents_is_refused_rather_than_done_in_place() {
     assert!(
         error.to_string().contains("destination parent"),
         "the error must say what was missing: {error}"
+    );
+}
+
+#[test]
+fn describing_a_commit_rewrites_its_message_and_nothing_else() {
+    // Given: a merge of alpha and beta, each inserting a section above the
+    // trunk's `CHANGELOG.md`, which jj leaves conflicted in the shape a
+    // release-log union resolves; a bookmark on it, a child of it, and the
+    // working copy off it, on the trunk.
+    let lab = Lab::new();
+    let base = "## [1.0.0]\n- base\n";
+    lab.upstream_trunk_file("CHANGELOG.md", base);
+    lab.mirror_upstream_trunk_to_origin();
+    lab.branch(
+        "feat/alpha",
+        "CHANGELOG.md",
+        &format!("## [1.1.0]\n- alpha\n{base}"),
+    );
+    lab.branch(
+        "feat/beta",
+        "CHANGELOG.md",
+        &format!("## [1.2.0]\n- beta\n{base}"),
+    );
+    lab.jj_work(["new", "feat/alpha", "feat/beta", "-m", "release: merge\n"]);
+    lab.jj_work(["bookmark", "create", "merge", "-r", "@"]);
+    lab.jj_work(["new", "merge", "-m", "a child"]);
+    lab.jj_work(["bookmark", "create", "child", "-r", "@"]);
+    lab.jj_work(["new", "main@origin"]);
+    let opened = Repo::open(&lab.work).expect("open");
+    let old = opened.resolve_commit("merge").expect("the merge");
+    let conflicted = opened.conflicted_files(old.as_str()).expect("conflicts");
+    assert_eq!(conflicted, ["CHANGELOG.md"], "the fixture must conflict");
+
+    // When: its message is rewritten.
+    let new = knives::jj::describe_commit(&lab.work, &old, "release: merge\n\nby hand", "test")
+        .expect("describe");
+
+    // Then: a new commit with the message, and the old one's tree byte for
+    // byte, its conflict unresolved, its parents and its change id.
+    let opened = Repo::open(&lab.work).expect("open again");
+    assert_ne!(new, old);
+    assert_eq!(
+        opened.description_of(new.as_str()).expect("message"),
+        "release: merge\n\nby hand"
+    );
+    assert!(opened.same_tree(&old, &new).expect("trees"));
+    assert_eq!(
+        opened.conflicted_files(new.as_str()).expect("conflicts"),
+        conflicted
+    );
+    assert_eq!(
+        opened.parent_commits(new.as_str()).expect("parents"),
+        opened.parent_commits(old.as_str()).expect("old parents")
+    );
+    assert_eq!(
+        opened.change_id_of(new.as_str()).expect("change"),
+        opened.change_id_of(old.as_str()).expect("old change")
+    );
+    // And: the bookmark moved to it, the old commit is hidden, and its child
+    // now rests on it.
+    assert_eq!(opened.resolve_commit("merge").expect("the merge"), new);
+    assert!(!opened.is_visible(&old).expect("visibility"));
+    assert_eq!(
+        opened.parent_commits("child").expect("its parent"),
+        std::slice::from_ref(&new)
+    );
+
+    // And when: the working copy rests on its child, the rewrite refuses,
+    // names the workspace, and moves nothing.
+    lab.jj_work(["new", "child"]);
+    let refused = knives::jj::describe_commit(&lab.work, &new, "release: other", "test");
+    assert!(
+        matches!(
+            &refused,
+            Err(knives::jj::JjError::WorkingCopyAbove { workspaces, .. })
+                if workspaces == &["default".to_owned()]
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        Repo::open(&lab.work)
+            .expect("open")
+            .resolve_commit("merge")
+            .expect("the merge"),
+        new
+    );
+    lab.jj_work(["new", "main@origin"]);
+
+    // And when: a tag pins it, the rewrite refuses and moves nothing.
+    lab.jj_work(["tag", "set", "pinned", "-r", "merge"]);
+    let refused = knives::jj::describe_commit(&lab.work, &new, "release: other", "test");
+    assert!(
+        matches!(refused, Err(knives::jj::JjError::Immutable { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(
+        Repo::open(&lab.work)
+            .expect("open")
+            .resolve_commit("merge")
+            .expect("the merge"),
+        new
     );
 }

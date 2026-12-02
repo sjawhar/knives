@@ -33,6 +33,7 @@ use knives::ledger::{Entry, Kind};
 use lab::{
     Lab, ReleaseOutput, commit_at, extend_branch, file_at_revision, home_after_first_cut,
     knives_release, operation_ids, release_command, release_parents, release_test_home,
+    written_again_header,
 };
 
 const DATED: &str = "release/2026-08-04";
@@ -1343,9 +1344,27 @@ fn a_member_reworded_after_the_write_is_recorded_by_the_recipes_adopt() {
     let why = format!("fast-forward of {} onto the published head", pre.short());
     let out = release_ran(&lab, &home, &["adopt", "--why", why.as_str()]);
 
-    // Then: the release is recorded as the newest write.
+    // Then: the release names gamma's old commit and no carrier, so it is
+    // recorded as the newest write as a copy of it with its parent lines
+    // written again, with its change, parents and tree.
+    let written = commit_at(&lab, FIXED);
+    assert_ne!(written, release, "{out}");
     assert!(
-        out.contains(&format!("adopted {} as the newest write", release.short())),
+        knives::jj::Repo::open(&lab.work)
+            .expect("open the work checkout")
+            .is_metadata_rewrite(release.as_str(), written.as_str())
+            .expect("compare the commits"),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "demo: adopted {} as the newest write of {FIXED}, replacing ",
+            written.short()
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains(&written_again_header(&release, &written)),
         "{out}"
     );
     assert_eq!(
@@ -1353,7 +1372,7 @@ fn a_member_reworded_after_the_write_is_recorded_by_the_recipes_adopt() {
             .evidence
             .first()
             .map(String::as_str),
-        Some(release.as_str())
+        Some(written.as_str())
     );
 }
 
