@@ -33,10 +33,10 @@ use crate::own_lines::{Lost, LostKind, MemberLines, Reading, SkippedRange};
 use crate::pins::{Pin, PinKind};
 use crate::release_model::{
     BranchSuccessions, CompositionBaseline, ConsumerScan, EarlierWrites, MemberEvidence,
-    MemberHistory, MemberSuccession, RecordedWrite, SeriesWrite, StackedHistoryContext,
-    carried_from_tips, double_cut_findings, last_recorded_parents, matched_write, member_history,
-    member_parents, newest_release, read_release, recorded_release_changes, release_refs_by_commit,
-    repo_slug, trunk_positions,
+    MemberHistory, MemberSuccession, RecordedCut, RecordedWrite, SeriesWrite,
+    StackedHistoryContext, carried_from_tips, double_cut_findings, last_recorded_parents,
+    matched_write, member_history, member_parents, newest_release, read_release,
+    recorded_release_changes, release_refs_by_commit, repo_slug, trunk_positions,
 };
 
 /// Registered forge consumers and explicitly requested local checkout scans.
@@ -3466,6 +3466,14 @@ pub struct CutAudit {
     /// Not carried: each is listed with its lines for its review, and makes
     /// `--verify` and a cut exit with findings; it refuses nothing.
     pub unresolved: Vec<(String, String)>,
+    /// Members the subject lacks a line of whose newest listing write
+    /// ([`AuditContext::forward_members`]) this repository does not hold,
+    /// each with that write: nothing here can tell whether that write
+    /// already lacked the line, and no older write stands in for it, so
+    /// each refuses the cut until that write is fetched, and no
+    /// `--allow-drop` lets it through.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unread: Vec<(String, CommitId)>,
     /// Each member's own lines against the cut, carried or not, each from its
     /// fork point with the upstream trunk ([`audit_cut`]): what the cut
     /// lacks of them, and the lines it holds only by their words.
@@ -3474,7 +3482,7 @@ pub struct CutAudit {
 
 impl CutAudit {
     pub const fn passed(&self) -> bool {
-        self.missing.is_empty() && self.unexplained.is_empty()
+        self.missing.is_empty() && self.unexplained.is_empty() && self.unread.is_empty()
     }
 
     /// The lines that name what the member labelled `name` lacks, to print
@@ -3540,18 +3548,23 @@ impl CutAudit {
 #[derive(Debug, Clone, Copy)]
 pub struct AuditContext<'a> {
     /// The release a member's lost lines may be carried forward from: a
-    /// cut's previous release. `None` carries nothing forward, so a member
-    /// the subject lacks a line of is missing, however the subject came to
-    /// drop it.
+    /// cut's previous release, unless `forward_members` gives each member
+    /// its own. `None` carries nothing forward, so a member the subject
+    /// lacks a line of is missing, however the subject came to drop it.
     pub previous: Option<&'a CommitId>,
-    /// The members whose lost lines may be carried forward from
-    /// `previous`, where only some may: the members of the recorded write a
-    /// fixed branch's published commit follows, which that record reads its
-    /// members against. A member that write does not record carries nothing
-    /// forward, as for a record of a release cut outside knives. `None`:
-    /// every member may, as for a cut, whose members all come from the
+    /// Where each member's lost lines are carried forward from its own
+    /// recorded write, not from `previous`: the baseline whose writes give
+    /// each member the newest recorded write that lists it
+    /// ([`CompositionBaseline::listing_write`], [`member_reference`]), which
+    /// a fixed branch's record of its published commit, and a cut of a
+    /// release in hand that no knives write measured, read their members
+    /// against. A member that no write lists carries nothing forward, as for
+    /// a record of a release cut outside knives; one whose write this
+    /// repository does not hold is unread where it lacks a line
+    /// ([`CutAudit::unread`]). `None`: every member's are carried forward
+    /// from `previous`, as for a cut, whose members all come from the
     /// release it duplicates.
-    pub forward_members: Option<&'a [CommitId]>,
+    pub forward_members: Option<&'a CompositionBaseline>,
     /// The upstream trunk's tip. Each member's own change is the diff from
     /// its base against it ([`Repo::change_base`], [`Repo::release_base`])
     /// to its tip (spec R6), so the trunk's commits after the member's fork
@@ -3801,11 +3814,14 @@ impl CutSubject<'_> {
 /// nothing else. A member that lacks a line fails the audit, unless
 /// `context.previous`, which holds the member, lacks that line too, read
 /// from the same base, or another member changed it too ([`read_overlaps`]).
-/// `context.forward_members` restricts carry-forward to the recorded members
-/// of a fixed branch's followed write. A member whose every lost line is
-/// otherwise carried forward reads unresolved. Each parent the trunk holds
-/// (`context.trunk_parents`) is read beside the members, from
-/// `context.trunk_parent_base`.
+/// With `context.forward_members`, each member is read against its own
+/// write instead, the newest recorded write that lists it
+/// ([`member_reference`]); a member that no write lists carries nothing
+/// forward, and one that lacks a line where this repository does not hold
+/// that write is unread ([`CutAudit::unread`]), never read against an older
+/// write. A member whose every lost line is otherwise carried forward reads
+/// unresolved. Each parent the trunk holds (`context.trunk_parents`) is read
+/// beside the members, from `context.trunk_parent_base`.
 ///
 /// The drift is what changed since `context.drift_from`, the release the
 /// audited one follows, that no member, trunk parent or trunk explains:
@@ -3855,28 +3871,48 @@ pub fn audit_cut(
         // forward: a member new to the subject was never in it, so that
         // release lacks all of the member's lines, and none of that is a
         // resolution.
-        if matches!(lines.reading, Reading::Missing | Reading::Inconclusive)
-            && let Some(previous) = context.previous
-            && opened.is_ancestor(tip, previous)?
-            && context
+        //
+        // A fixed branch's record and a cut of a release in hand that no
+        // knives write measured read each member against its own write
+        // instead (`context.forward_members`): the newest recorded write
+        // that lists it, so a line that write already lacked is carried
+        // forward whichever write the subject follows. Where this repository
+        // does not hold that write, nothing older stands in for it: a member
+        // that lacks a line is unread.
+        let mut unread = None;
+        if matches!(lines.reading, Reading::Missing | Reading::Inconclusive) {
+            let reference = context
                 .forward_members
-                .is_none_or(|members| members.contains(tip))
-        {
-            lines.carry_forward(&opened.member_lines(name, (&base, tip), previous)?);
+                .map(|baseline| member_reference(&opened, baseline, tip));
+            let from = match reference {
+                None => context.previous,
+                Some(MemberReference::Held(write)) => Some(&write.commit),
+                Some(MemberReference::Absent(write)) => {
+                    unread = Some(write.commit.clone());
+                    None
+                }
+                Some(MemberReference::CarriesNothing) => None,
+            };
+            if let Some(from) = from
+                && opened.is_ancestor(tip, from)?
+            {
+                lines.carry_forward(&opened.member_lines(name, (&base, tip), from)?);
+            }
         }
         let overlaps = if lines.reading == Reading::Missing {
             read_overlaps(&opened, (tip, &base), members, &mut lines)?
         } else {
             Vec::new()
         };
-        match lines.reading {
-            Reading::Carried => {}
-            Reading::Inconclusive => audit.inconclusive.push(name.clone()),
-            Reading::CarriedForward if !overlaps.is_empty() => {
+        match (lines.reading, unread) {
+            (Reading::Carried, _) => {}
+            (Reading::Inconclusive, _) => audit.inconclusive.push(name.clone()),
+            (Reading::CarriedForward, _) if !overlaps.is_empty() => {
                 audit.unresolved.push((name.clone(), overlaps.join(", ")));
             }
-            Reading::CarriedForward => audit.carried.push(name.clone()),
-            Reading::Missing => audit.missing.push(name.clone()),
+            (Reading::CarriedForward, _) => audit.carried.push(name.clone()),
+            (Reading::Missing, Some(write)) => audit.unread.push((name.clone(), write)),
+            (Reading::Missing, None) => audit.missing.push(name.clone()),
         }
         audit.members.push(lines);
     }
@@ -4209,6 +4245,19 @@ pub struct RecordedMember {
     pub name: String,
 }
 
+/// A recorded member that the subject lacks a line of, read against the
+/// newest recorded write that lists it, which this repository does not
+/// hold and which is not the newest write ([`member_reference`]).
+#[derive(Debug, PartialEq, Eq)]
+pub struct UnreadMember {
+    pub member: RecordedMember,
+    /// The release of the write that lists the member, a ledger entry's
+    /// subject.
+    pub release: String,
+    /// That write: the newest recorded write that lists the member.
+    pub write: RecordedWrite,
+}
+
 /// How a candidate cut relates to the recorded composition it is held
 /// against.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -4227,6 +4276,14 @@ pub struct CompositionCheck {
     /// that write carries, so the subject is refused as one that lacks it,
     /// as a recorded member this repository cannot resolve is.
     pub absent_write: bool,
+    /// The recorded members that the subject lacks a line of and that are
+    /// read against a recorded write this repository does not hold, the
+    /// newest that lists each, where that write is not the newest write
+    /// ([`member_reference`]): nothing here can tell whether that write
+    /// already lacked the line, and no older write stands in for it, so the
+    /// subject is refused, naming each such write and its fetch. No
+    /// `--allow-drop` names one: none is a drop.
+    pub unread: Vec<UnreadMember>,
     /// The fixes by hand that the series holds and the subject lacks at one
     /// of their files or more ([`CompositionDelta::fixes`]), each with the
     /// files it lacks. A file that the subject leaves conflicted is here too,
@@ -4259,12 +4316,16 @@ pub struct CompositionCheck {
 }
 
 impl CompositionCheck {
-    /// Whether the check finds what refuses the subject unless
-    /// `--allow-drop` names each drop: a recorded member it lacks, a fix by
-    /// hand it lacks at a file, or a newest write that this repository does
-    /// not hold.
+    /// Whether the check finds what refuses the subject: a recorded member
+    /// it lacks, a fix by hand it lacks at a file, or a newest write that
+    /// this repository does not hold, unless `--allow-drop` names each
+    /// drop; or a member read against a write that this repository does not
+    /// hold, which nothing waives.
     pub const fn refuses(&self) -> bool {
-        !self.dropped.is_empty() || self.absent_write || !self.dropped_fixes.is_empty()
+        !self.dropped.is_empty()
+            || self.absent_write
+            || !self.dropped_fixes.is_empty()
+            || !self.unread.is_empty()
     }
 
     /// Whether the check could not answer for a member or a fix by hand,
@@ -4776,11 +4837,19 @@ pub struct CompositionDelta<'a> {
 /// inconclusive. A member the trunk reaches but the cut subject does not is
 /// dropped without a reading, as at knives 5.1.0 (spec R6): the trunk
 /// carries it, and this subject does not. Every other member is read from
-/// its fork point with the trunk ([`Repo::change_base`]). A recorded
-/// commit this repository cannot resolve counts as dropped: unverifiable
-/// must not read as carried. So does the newest write itself: a subject
-/// held against a write this repository does not hold is refused
-/// ([`CompositionCheck::absent_write`]), never held to less.
+/// its fork point with the trunk ([`Repo::change_base`]), against the newest
+/// recorded write that lists it ([`member_reference`]), whichever write the
+/// subject follows and whether that write is the newest: a line that write
+/// already lacked is carried forward, and a line it held that the subject
+/// lacks still drops the member. Ancestry through another parent never
+/// stands in for that reading ([`reaches_any`]). A member that lacks a line
+/// where this repository does not hold that write, and that write is not
+/// the newest one, is unread ([`CompositionCheck::unread`]): nothing older
+/// stands in for it. A recorded commit this repository cannot resolve
+/// counts as dropped: unverifiable must not read as carried. So does the
+/// newest write itself: a subject held against a write this repository
+/// does not hold is refused ([`CompositionCheck::absent_write`]), never
+/// held to less.
 ///
 /// Each fix by hand that the series holds ([`CompositionDelta::fixes`]) is
 /// held file by file, each file against its reference ([`fix_lacks`]),
@@ -4869,20 +4938,32 @@ pub fn uncarried_recorded_members(
         })?;
         let recorded = recorded_member(member, delta.tips);
         let mut lines = subject.member_lines(repo, &recorded.name, (&base, member))?;
-        // A line of a member of the newest recorded write that the write
-        // itself already lacked is that write's, carried forward, as the
-        // audit carries it ([`audit_cut`]): a subject is held to the members
-        // that write recorded, never to more than it held of them.
-        if lines.reading == Reading::Missing
-            && newest.contains(member)
-            && let Some(write) = &delta.baseline.newest_write
-            && !check.absent_write
-        {
-            lines.carry_forward(&repo.member_lines(
-                &recorded.name,
-                (&base, member),
-                &write.commit,
-            )?);
+        // A line of a member that the newest recorded write that lists it
+        // already lacked is that write's, carried forward, as the audit
+        // carries it ([`audit_cut`]): a subject is held to the members the
+        // writes recorded, never to more than the write that last listed
+        // each held of it. Where this repository does not hold that write,
+        // nothing older stands in for it: the member is unread.
+        if lines.reading == Reading::Missing {
+            match member_reference(repo, delta.baseline, member) {
+                MemberReference::Held(write) => {
+                    let held = repo.member_lines(&recorded.name, (&base, member), &write.commit)?;
+                    lines.carry_forward(&held);
+                }
+                MemberReference::Absent(write) => {
+                    check.unread.push(UnreadMember {
+                        member: recorded,
+                        release: write.name.clone(),
+                        write: RecordedWrite {
+                            kind: write.kind,
+                            commit: write.commit.clone(),
+                        },
+                    });
+                    check.members.push(lines);
+                    continue;
+                }
+                MemberReference::CarriesNothing => {}
+            }
         }
         if let Some(twin) = excusing_twin(repo, (member, &lines), delta)? {
             check.twins.push((recorded.name, twin));
@@ -4898,6 +4979,51 @@ pub fn uncarried_recorded_members(
         check.members.push(lines);
     }
     Ok(check)
+}
+
+/// What a recorded member's lost lines are read against
+/// ([`member_reference`]).
+enum MemberReference<'b> {
+    /// The newest recorded write that lists the member, which this
+    /// repository holds: a line of the member that it already lacked is
+    /// carried forward.
+    Held(&'b RecordedCut),
+    /// That write, which this repository does not hold, and which is not the
+    /// newest write: nothing here can tell which of the member's lines it
+    /// lacked, and no older write stands in for it.
+    Absent(&'b RecordedCut),
+    /// No recorded write lists the member, or the one that does is the
+    /// newest write and this repository does not hold it, which the gate
+    /// refuses on its own ([`CompositionCheck::absent_write`]): nothing is
+    /// carried forward.
+    CarriesNothing,
+}
+
+/// What the recorded member at `member` is read against: the newest
+/// recorded write of `baseline` that lists it
+/// ([`CompositionBaseline::listing_write`]), chosen among every recorded
+/// write of the series whether or not this repository holds its commit, so
+/// a member is never read against an older write where the clone lacks
+/// that one ([`MemberReference`]).
+fn member_reference<'b>(
+    repo: &Repo,
+    baseline: &'b CompositionBaseline,
+    member: &CommitId,
+) -> MemberReference<'b> {
+    let Some(write) = baseline.listing_write(member) else {
+        return MemberReference::CarriesNothing;
+    };
+    if repo.resolve_commit(write.commit.as_str()).is_ok() {
+        MemberReference::Held(write)
+    } else if baseline
+        .newest_write
+        .as_ref()
+        .is_some_and(|newest| newest.commit == write.commit)
+    {
+        MemberReference::CarriesNothing
+    } else {
+        MemberReference::Absent(write)
+    }
 }
 
 /// What carries a recorded member that is neither a parent nor reached by
@@ -5994,6 +6120,7 @@ mod members_tests {
             inconclusive: Vec::new(),
             members: Vec::new(),
             unresolved: Vec::new(),
+            unread: Vec::new(),
         };
 
         let rendered = render_members(&report(Some(audit)));
@@ -6088,6 +6215,7 @@ mod members_tests {
                 carried: Vec::new(),
                 members: Vec::new(),
                 unresolved: Vec::new(),
+                unread: Vec::new(),
             }),
             notes: Vec::new(),
             problems: Vec::new(),

@@ -1012,7 +1012,7 @@ pub fn double_cut_findings(
 /// The composition a recorded write's ledger event recorded: the previous
 /// cut's ([`last_recorded_cut`]), or the newest write of the series' newest
 /// recorded release ([`newest_release_write`]).
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedCut {
     /// Whether the event records a cut or an edit.
     pub kind: RecordedWriteKind,
@@ -2360,11 +2360,21 @@ pub fn last_series_cut(entries: &[Entry], entry: &RepoEntry) -> Option<RecordedC
 /// the newest recorded write of the newest release the ledger records in the
 /// series ([`newest_release_write`]). The cut's event restates a member that
 /// a `drop` removed after that cut; the newest write holds a member that an
-/// `include` added after it.
+/// `include` added after it. Each member of either record is read against
+/// the newest recorded write of the series that lists it
+/// ([`Self::listing_write`]), from every write of the series
+/// ([`Self::writes`]).
 #[derive(Debug)]
 pub struct CompositionBaseline {
     pub previous_cut: Option<RecordedCut>,
     pub newest_write: Option<RecordedCut>,
+    /// Every recorded write of the series, `except` aside, newest first in
+    /// the series' one order of writes ([`series_write_events`]), which for a
+    /// fixed branch is the order of their history
+    /// ([`order_writes_by_history`]); each with the members its event
+    /// records ([`recorded_write_members`]), whether or not this repository
+    /// holds its commit. The first is [`Self::newest_write`].
+    pub writes: Vec<RecordedCut>,
 }
 
 impl CompositionBaseline {
@@ -2372,9 +2382,18 @@ impl CompositionBaseline {
     /// name that `cut NAME --at` records: no write of it is its own
     /// baseline.
     pub fn read(entries: &[Entry], entry: &RepoEntry, except: Option<&str>) -> Self {
+        let scheme = entry.release_scheme();
         Self {
             previous_cut: last_series_cut(entries, entry),
-            newest_write: newest_release_write(entries, &entry.release_scheme(), except),
+            newest_write: newest_release_write(entries, &scheme, except),
+            writes: series_write_events(entries, &scheme, except)
+                .map(|(name, event, write)| RecordedCut {
+                    kind: write.kind,
+                    name: name.to_owned(),
+                    commit: write.commit,
+                    members: recorded_write_members(event, name),
+                })
+                .collect(),
         }
     }
 
@@ -2391,6 +2410,43 @@ impl CompositionBaseline {
                 .flat_map(|write| &write.members)
                 .filter(move |member| !cut.contains(member)),
         )
+    }
+
+    /// The newest recorded write that lists `member`: the first of
+    /// [`Self::writes`] whose event records it as a member, whether or not
+    /// this repository holds its commit. It is what the member is read
+    /// against: a line of it that this write already lacked is that write's,
+    /// carried forward, and never charged to a later release again, and a
+    /// line it held is still the member's. So an edit that stopped listing
+    /// the member, as an edit event lists only its parents, does not make
+    /// the member's older losses new ones. `None` where no write lists it.
+    pub fn listing_write(&self, member: &CommitId) -> Option<&RecordedCut> {
+        self.writes
+            .iter()
+            .find(|write| write.members.contains(member))
+    }
+
+    /// Leave in [`Self::writes`] only the writes in `commit`'s history, so
+    /// that the record of `commit`, a release the ledger missed that a newer
+    /// recorded write descends from, reads each member against a write that
+    /// release descends from, never against a later one
+    /// ([`Self::listing_write`]). A write this repository does not hold is
+    /// in no history it can read, so it leaves too.
+    pub fn keep_writes_in_history_of(
+        &mut self,
+        repo: &Repo,
+        commit: &CommitId,
+    ) -> Result<(), jj::JjError> {
+        let mut kept = Vec::with_capacity(self.writes.len());
+        for write in std::mem::take(&mut self.writes) {
+            if let Ok(held) = repo.resolve_commit(write.commit.as_str())
+                && repo.is_ancestor(&held, commit)?
+            {
+                kept.push(write);
+            }
+        }
+        self.writes = kept;
+        Ok(())
     }
 }
 
