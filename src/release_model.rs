@@ -1779,6 +1779,21 @@ pub fn adopted_fix_replaces<'a>(entry: &'a Entry, release: &str) -> Option<&'a s
     adopted_fix_parts(entry, release).map(|(commit, _)| commit)
 }
 
+/// The write that an `adopt` event of `release` replaced, whether or not the
+/// adopt recorded a fix by hand ([`adopted_fix_replaces`]).
+///
+/// The write is its commit's 12-character prefix ([`crate::ids::short_id`]):
+/// what the event's delta says after `adopted: replaces the recorded <kind> `,
+/// up to the `; ` that ends it. `cut --corrects` follows it from the adopt
+/// it withdraws to the write that adopt replaced, and so on down the chain.
+/// `None` for every other event: a cut, and an edit by `include`, `drop`,
+/// `advance` or `rebase`, name no write they replace.
+pub fn adopt_replaces<'a>(entry: &'a Entry, release: &str) -> Option<&'a str> {
+    let replaced = adopt_replaced_text(entry, release)?;
+    let (commit, _) = replaced.split_once("; ").unwrap_or((replaced, ""));
+    Some(commit)
+}
+
 /// The files that an `adopt` event names as its fix by hand
 /// ([`AdoptedFixText::files`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2006,10 +2021,10 @@ fn text_lists(parts: &str) -> (&str, Option<&str>) {
     (resolved, beyond)
 }
 
-/// The replaced write's commit prefix and the parts after the baseline of
-/// an `adopt` event of `release` that recorded a fix by hand
-/// ([`adopted_fix_replaces`]).
-fn adopted_fix_parts<'a>(entry: &'a Entry, release: &str) -> Option<(&'a str, &'a str)> {
+/// What the text of an `adopt` event of `release` says after `adopted:
+/// replaces the recorded <kind> `: the replaced write's commit prefix, then
+/// the rest of the event. `None` for every other event.
+fn adopt_replaced_text<'a>(entry: &'a Entry, release: &str) -> Option<&'a str> {
     let rest = entry
         .text
         .strip_prefix("edited ")?
@@ -2017,9 +2032,16 @@ fn adopted_fix_parts<'a>(entry: &'a Entry, release: &str) -> Option<(&'a str, &'
         .strip_prefix(" as ")?;
     let (_, delta) = rest.split_once(" parent(s): ")?;
     let replaced = delta.strip_prefix("adopted: replaces the recorded ")?;
-    let replaced = replaced
+    replaced
         .strip_prefix("cut ")
-        .or_else(|| replaced.strip_prefix("edit "))?;
+        .or_else(|| replaced.strip_prefix("edit "))
+}
+
+/// The replaced write's commit prefix and the parts after the baseline of
+/// an `adopt` event of `release` that recorded a fix by hand
+/// ([`adopted_fix_replaces`]).
+fn adopted_fix_parts<'a>(entry: &'a Entry, release: &str) -> Option<(&'a str, &'a str)> {
+    let replaced = adopt_replaced_text(entry, release)?;
     let (commit, measured) = replaced.split_once("; measured against ")?;
     let (_, parts) = measured.split_once("; ")?;
     (parts.starts_with(ADOPTED_RESOLVED) || parts.starts_with(ADOPTED_BEYOND))
@@ -3035,8 +3057,8 @@ mod adopted_fix_tests {
     use std::collections::HashSet;
 
     use super::{
-        AdoptedFixFiles, CommitId, TEXT_PATH_PIECES, adopted_fix_replaces, adopted_fix_text,
-        carrier_tests::event,
+        AdoptedFixFiles, CommitId, TEXT_PATH_PIECES, adopt_replaces, adopted_fix_replaces,
+        adopted_fix_text, carrier_tests::event,
     };
     use crate::ledger::{Entry, FixChange, FixFile};
 
@@ -3113,6 +3135,49 @@ mod adopted_fix_tests {
                 named_files(&entry, "release/2026-08-04"),
                 AdoptedFixFiles::default()
             );
+        }
+    }
+
+    #[test]
+    fn an_adopt_event_names_the_write_it_replaced_whether_or_not_it_recorded_a_fix() {
+        // Given: an adopt that resolved a file by hand; one that changed no
+        // file, as a fast-forward onto a published commit is adopted; one an
+        // older knives wrote with no baseline; and an `include`.
+        let commit = CommitId::new("a".repeat(40));
+        let edited = |delta: &str| {
+            event(
+                "integration",
+                format!(
+                    "edited integration as {} (change kkkkkkkkkkkk) with 1 parent(s): {delta}; \
+                     parents: feat/x@bbbbbbbbbbbb",
+                    commit.short()
+                ),
+                &commit,
+            )
+        };
+        let cases = [
+            (adopted("resolved by hand: a.txt"), Some("0123456789ab")),
+            (
+                adopted("why: onto the published head; carriers: cccccccccccc"),
+                Some("0123456789ab"),
+            ),
+            (
+                edited("adopted: replaces the recorded edit 1123456789ab; why: renumber"),
+                Some("1123456789ab"),
+            ),
+            (edited("included feat/x (replaces the cut)"), None),
+        ];
+
+        for (entry, replaced) in cases {
+            // Then: each adopt names the write it replaced, and the include
+            // names none; another release's name reads none in any.
+            assert_eq!(
+                adopt_replaces(&entry, "integration"),
+                replaced,
+                "{}",
+                entry.text
+            );
+            assert_eq!(adopt_replaces(&entry, "release/2026-08-04"), None);
         }
     }
 

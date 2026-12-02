@@ -808,8 +808,12 @@ pub enum ReleaseAction {
         /// recorded write, which the publish remote never held, and record
         /// the published commit (or `--at`'s) in its place. The composition
         /// in hand must be that commit, and the publish remote must not hold
-        /// WRITE. The ledger keeps both events: no reader takes WRITE for a
-        /// write of the branch again.
+        /// WRITE. With WRITE it withdraws each earlier write that WRITE
+        /// replaces, directly or through another adopt, and that the publish
+        /// remote never held, also where this repository does not hold that
+        /// write's commit; a write the publish remote holds ends the chain
+        /// and stays recorded. The ledger keeps every event: no reader takes
+        /// a withdrawn write for a write of the branch again.
         #[arg(long, value_name = "WRITE")]
         corrects: Option<String>,
     },

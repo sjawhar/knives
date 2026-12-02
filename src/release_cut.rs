@@ -367,21 +367,23 @@ pub(crate) fn run_release(
         // never read as the newest write or the previous cut.
         knives::release_model::order_writes_by_history(&opened, &scheme, &mut ledger)?;
         // `--corrects` withdraws a recorded write the publish remote never
-        // held. Every read below reads the ledger with the withdrawal in it;
-        // the withdrawal is written only with the record that follows it.
-        let withdrawal = match corrects {
+        // held, with each earlier write it replaces that the publish remote
+        // never held either ([`correction`]). Every read below reads the
+        // ledger with the withdrawals in it; they are written only with the
+        // record that follows them.
+        let withdrawals = match corrects {
             Some(corrects) => match correction(
                 (repo, &opened, entry, &tips),
                 (&name, corrects, at.is_some()),
                 (&ledger, previous.as_ref()),
             )? {
-                Ok(withdrawal) => {
-                    ledger.push(withdrawal.entry());
-                    Some(withdrawal)
+                Ok(withdrawals) => {
+                    ledger.extend(withdrawals.iter().map(Withdrawal::entry));
+                    withdrawals
                 }
                 Err(exit) => return Ok(exit),
             },
-            None => None,
+            None => Vec::new(),
         };
         // A fixed branch's `--at` of a published release that a newer
         // recorded write descends from records a release the ledger missed,
@@ -781,11 +783,15 @@ pub(crate) fn run_release(
                     unchecked: &unchecked,
                     composition: None,
                 };
-                // The withdrawal's line names each member of the withdrawn
-                // write that the published commit does not carry.
-                if let Some(withdrawal) = &withdrawal {
-                    let drops = withdrawal.drops(&gate)?;
-                    withdrawal.record((fork, bound), &drops)?;
+                // Each withdrawal's line names each member of the write it
+                // withdraws that the published commit does not carry. Every
+                // one is read before the first is written.
+                let mut withdrawn = Vec::with_capacity(withdrawals.len());
+                for withdrawal in &withdrawals {
+                    withdrawn.push(withdrawal.drops(&gate)?);
+                }
+                for (withdrawal, drops) in withdrawals.iter().zip(&withdrawn) {
+                    withdrawal.record((fork, bound), drops)?;
                 }
                 record_cut_event(fork, &completed, bound)?;
                 println!(
@@ -859,7 +865,7 @@ pub(crate) fn run_release(
         // hand that the publish remote holds ([`correction`],
         // [`fixed_record_at`]), which the block above records or refuses.
         anyhow::ensure!(
-            withdrawal.is_none() && at.is_none(),
+            withdrawals.is_empty() && at.is_none(),
             "{repo}: --corrects or --at reached the composition of a new cut of {name}; this is a \
              bug"
         );
@@ -1016,7 +1022,8 @@ fn requested_cut<'a>(
 /// The withdrawal of a recorded write of a fixed release branch that the
 /// publish remote never held, which `cut --corrects` writes just before the
 /// event that records the branch's published commit in its place
-/// ([`knives::release_model::Withdrawn`]).
+/// ([`knives::release_model::Withdrawn`]): one for the write it names, and
+/// one for each earlier write that write replaces ([`correction`]).
 struct Withdrawal {
     /// The fixed branch.
     name: String,
@@ -1152,8 +1159,8 @@ impl Withdrawal {
     }
 }
 
-/// The withdrawal `cut --corrects WRITE` asks for, or the refusal's exit
-/// after saying why, writing nothing.
+/// The withdrawals `cut --corrects WRITE` asks for, the one of WRITE first,
+/// or the refusal's exit after saying why, writing nothing.
 ///
 /// WRITE must name the newest recorded write of `name`, the fixed branch,
 /// in `ledger`; the composition in hand, `previous`, must be the publish
@@ -1163,6 +1170,13 @@ impl Withdrawal {
 /// it, nor a descendant of either, as a write it holds was published
 /// ([`unpushed_newest_write`]); and the write must be abandoned: a visible
 /// one is still to be pushed, and nothing here says its members may go.
+///
+/// With WRITE it withdraws each earlier write that WRITE replaces, directly
+/// or through another adopt, and that the publish remote never held
+/// ([`replaced_writes`]). Withdrawn alone, WRITE would leave the write it
+/// replaced as the newest recorded write; no clone of the fork holds a
+/// commit that an adopt replaced and nobody pushed, so no cut there could
+/// be held against it, and the record would be refused.
 ///
 /// Its refusal of a visible write says to keep it by the move of the branch
 /// to it only where that move leaves nothing the publish remote holds
@@ -1178,10 +1192,10 @@ fn correction(
     ),
     (name, corrects, at): (&str, &str, bool),
     (ledger, previous): (&[knives::ledger::Entry], Option<&(BookmarkRef, CommitId)>),
-) -> anyhow::Result<Result<Withdrawal, Exit>> {
+) -> anyhow::Result<Result<Vec<Withdrawal>, Exit>> {
     let remote = entry.publish_remote();
     let shown = inline_human_text(name);
-    let refuse = |why: String| -> anyhow::Result<Result<Withdrawal, Exit>> {
+    let refuse = |why: String| -> anyhow::Result<Result<Vec<Withdrawal>, Exit>> {
         println!(
             "{repo}: refusing to cut {shown} --corrects {}: {why}; nothing was written",
             shell_word(corrects)
@@ -1251,26 +1265,107 @@ fn correction(
             shell_word(name)
         ));
     }
-    Ok(Ok(Withdrawal {
-        name: name.to_owned(),
-        kind: newest.kind,
-        members: knives::release_model::recorded_write_members(event, name),
-        write: newest.commit,
-        remote: remote.to_owned(),
-        published: recorded.clone(),
-    }))
+    let replaced = replaced_writes(opened, (ledger, name), published)?;
+    let withdrawals = std::iter::once((event, newest))
+        .chain(replaced)
+        .map(|(event, write)| Withdrawal {
+            name: name.to_owned(),
+            kind: write.kind,
+            members: knives::release_model::recorded_write_members(event, name),
+            write: write.commit,
+            remote: remote.to_owned(),
+            published: recorded.clone(),
+        })
+        .collect();
+    Ok(Ok(withdrawals))
+}
+
+/// The recorded writes of `name`, a fixed branch, that its newest recorded
+/// write in `ledger` replaces, directly or through another adopt, and that
+/// `published`, the publish remote's commit of the branch, never held: what
+/// `cut --corrects` withdraws with the newest write, the newest first, each
+/// beside its event.
+///
+/// An `adopt` event names the write it replaces
+/// ([`knives::release_model::adopt_replaces`]): the newest recorded write
+/// older than the adopt, in the order of `ledger`
+/// ([`knives::release_model::order_writes_by_history`]), whose commit begins
+/// as the event says. The chain goes on from that write's own event. It ends
+/// after a write whose event names none, a cut or an edit by `include`,
+/// `drop`, `advance` or `rebase`; where no older recorded write is the one
+/// an event names; and before a write this repository holds that
+/// `published` holds ([`published_holds`]), which stays recorded. A write
+/// this repository does not hold is in no history it holds, `published`'s
+/// among them, so it is withdrawn. A commit recorded twice, as an adopt of
+/// an older recorded write is, is withdrawn once, by its commit
+/// ([`knives::release_model::Withdrawn`]).
+fn replaced_writes<'a>(
+    opened: &knives::jj::Repo,
+    (ledger, name): (&'a [knives::ledger::Entry], &'a str),
+    published: &CommitId,
+) -> anyhow::Result<
+    Vec<(
+        &'a knives::ledger::Entry,
+        knives::release_model::RecordedWrite,
+    )>,
+> {
+    let mut writes = knives::release_model::recorded_write_events(ledger, name);
+    let Some((mut link, newest)) = writes.next() else {
+        return Ok(Vec::new());
+    };
+    let mut chain = Vec::<(&knives::ledger::Entry, knives::release_model::RecordedWrite)>::new();
+    // Each search goes on from the adopt, so only an older write answers.
+    while let Some(replaced) = knives::release_model::adopt_replaces(link, name)
+        && let Some((event, write)) = writes.find(|(_, older)| older.commit.short() == replaced)
+    {
+        if opened.resolve_commit(write.commit.as_str()).is_ok()
+            && published_holds(opened, &write.commit, published)?
+        {
+            break;
+        }
+        link = event;
+        if write.commit != newest.commit
+            && chain
+                .iter()
+                .all(|(_, earlier)| earlier.commit != write.commit)
+        {
+            chain.push((event, write));
+        }
+    }
+    Ok(chain)
+}
+
+/// Whether `published`, the publish remote's commit of a fixed branch,
+/// holds `write`, a recorded write of the branch that this repository
+/// holds: `published` is the write, a descendant of it or of a rewrite that
+/// stands for it ([`knives::jj::Repo::standing_rewrites_of`]), or a rewrite
+/// of it (the same change). A write reworded or re-signed, then published
+/// and built on, was published: its recorded id is hidden, and only its
+/// rewrite is in `published`'s history.
+fn published_holds(
+    opened: &knives::jj::Repo,
+    write: &CommitId,
+    published: &CommitId,
+) -> anyhow::Result<bool> {
+    if opened.is_ancestor(write, published)?
+        || opened.change_id_of(write.as_str())? == opened.change_id_of(published.as_str())?
+    {
+        return Ok(true);
+    }
+    for rewrite in opened.standing_rewrites_of(write)? {
+        if opened.is_ancestor(&rewrite, published)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The newest recorded write of `name`, a fixed branch, in `ledger`, which
 /// orders its writes by their history
 /// ([`knives::release_model::order_writes_by_history`]), where
 /// `published`, the publish remote's commit of the branch, never held it:
-/// this repository holds the write, and `published` is neither it, nor a
-/// descendant of it or of a rewrite that stands for it
-/// ([`knives::jj::Repo::standing_rewrites_of`]), nor a rewrite of it (the
-/// same change). A write reworded or re-signed, then published and built on,
-/// was published: its recorded id is hidden, and only its rewrite is in
-/// `published`'s history. `None` otherwise, and where this repository does
+/// this repository holds the write, and `published` does not
+/// ([`published_holds`]). `None` otherwise, and where this repository does
 /// not hold the write: nothing here can tell that write from one a fetch
 /// would bring, and the composition gate refuses to be held against it
 /// ([`release::CompositionCheck::absent_write`]).
@@ -1284,16 +1379,9 @@ fn unpushed_newest_write(
         return Ok(None);
     };
     if opened.resolve_commit(newest.commit.as_str()).is_err()
-        || opened.is_ancestor(&newest.commit, published)?
-        || opened.change_id_of(newest.commit.as_str())?
-            == opened.change_id_of(published.as_str())?
+        || published_holds(opened, &newest.commit, published)?
     {
         return Ok(None);
-    }
-    for rewrite in opened.standing_rewrites_of(&newest.commit)? {
-        if opened.is_ancestor(&rewrite, published)? {
-            return Ok(None);
-        }
     }
     Ok(Some(newest))
 }
