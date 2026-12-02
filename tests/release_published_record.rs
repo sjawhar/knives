@@ -4556,3 +4556,254 @@ fn an_edit_over_a_recorded_release_of_plain_commits_that_changes_no_file_reads_i
     assert!(!has_file(&lab, "integration", "fix-one.txt"), "{out}");
     assert!(has_file(&lab, "integration", "alpha.txt"), "{out}");
 }
+
+// ---------------------------------------------------------------------------
+// A drop at the record of a missed release, and a member brought back
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_drop_before_the_recipe_stays_a_drop_at_the_record_of_a_missed_release_on_the_adopt() {
+    // Given: W0, a cut of `feat/alpha` and `feat/beta`, pushed; E, `drop
+    // feat/beta`, an edit; then releases.md's fast-forward recipe, which
+    // gives A1 the parents `feat/alpha` and W0, the carrier, whose history
+    // holds `feat/beta`, adopted and pushed; P, published by hand as a merge
+    // of A1 and `feat/gamma`, tagged and not recorded, whose history does
+    // not hold E; then A2, P's fast-forward with `feat/delta`, published and
+    // recorded as an adopt event over P, where knives refuses to write over
+    // a release that no event records.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (alpha, beta) = (commit_at(&lab, "feat/alpha"), commit_at(&lab, "feat/beta"));
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "fixture: {}", both(&first));
+    let w0 = publish(&lab);
+    let dropped = knives_release(&lab, &home, &["drop", "feat/beta", "--why", "withdrawn"]);
+    assert!(dropped.status.success(), "fixture: {}", both(&dropped));
+    let e = commit_at(&lab, "integration");
+    let a1 = recipe_publish(&lab, &home);
+    assert_eq!(
+        release_parents(&lab, "integration"),
+        [alpha.clone(), w0],
+        "fixture: A1's parents are `feat/alpha` and W0"
+    );
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    let p = compose(&lab, &[a1.as_str(), "feat/gamma"], |_| {});
+    assert_eq!(publish(&lab), p, "fixture: P is published");
+    lab.jj_work(["tag", "set", "v1.0.0-int.1", "-r", p.as_str()]);
+    let in_history = knives::jj::Repo::open(lab.work_path())
+        .expect("open work checkout")
+        .is_ancestor(&e, &p);
+    assert!(
+        matches!(in_history, Ok(false)),
+        "fixture: P's history does not hold E, the edit that dropped `feat/beta`: {in_history:?}"
+    );
+    lab.branch("feat/delta", "delta.txt", "delta\n");
+    let a2 = compose(
+        &lab,
+        &["feat/alpha", "feat/gamma", "feat/delta", p.as_str()],
+        |_| {},
+    );
+    let members = [
+        ("feat/alpha", alpha),
+        ("feat/gamma", commit_at(&lab, "feat/gamma")),
+        ("feat/delta", commit_at(&lab, "feat/delta")),
+    ];
+    append_adopt_event(&lab, &home, (&a2, ("edit", &a1)), (&members, &p));
+    assert_eq!(publish(&lab), a2, "fixture: A2 is published");
+
+    // When: `cut --at P` with `--allow-drop <feat/beta>`.
+    let recorded = knives_release(
+        &lab,
+        &home,
+        &["cut", "--at", p.as_str(), "--allow-drop", beta.short()],
+    );
+    let out = both(&recorded);
+
+    // Then: P is recorded, naming `feat/beta` dropped, as E, a write
+    // recorded before P, removed it, and no line of it lost, though the
+    // history of W0, a carrier, holds it.
+    assert!(went_ahead(&recorded), "{out}");
+    let event = newest_event(&home);
+    assert!(event.text.starts_with("cut integration as"), "{event:?}");
+    assert_eq!(
+        event.evidence.first(),
+        Some(&p.as_str().to_owned()),
+        "{out}"
+    );
+    assert!(records_dropped(&event, &beta), "{event:?}");
+    assert!(!records_lost(&event, &beta), "{event:?}");
+}
+
+/// `alpha.txt` on the trunk of
+/// [`member_brought_back_by_a_branch_built_on_it`].
+const ALPHA_TRUNK: &str = "top\nmiddle\nbottom\n";
+/// `alpha.txt` of `feat/alpha` there: its own lines are `alpha one`, line
+/// 2, and `alpha two`, line 4. A line of the trunk stands between them, so
+/// a write that takes one of them out merges with a write that takes out
+/// both.
+const ALPHA_BOTH: &str = "top\nalpha one\nmiddle\nalpha two\nbottom\n";
+/// `alpha.txt` there without `alpha two`.
+const ALPHA_ONE: &str = "top\nalpha one\nmiddle\nbottom\n";
+
+/// A trunk whose `alpha.txt` is [`ALPHA_TRUNK`]; W1, a cut of `feat/alpha`,
+/// whose `alpha.txt` is [`ALPHA_BOTH`], and `feat/beta`, pushed; A, W1 with
+/// `alpha two` taken out by hand ([`ALPHA_ONE`]), adopted and pushed, which
+/// still lists `feat/alpha` as a member parent; E1, `drop feat/alpha`, whose
+/// one parent is `feat/beta`; then E2, `include feat/alpha-next`, a commit
+/// on `feat/alpha` that adds `next.txt` and leaves `alpha.txt` without
+/// `alpha two`, and, where `without_alpha_one`, without `alpha one` too,
+/// pushed: a member parent of E2 whose history holds `feat/alpha`. Returns
+/// the lab, its home, E2 and `feat/alpha`.
+fn member_brought_back_by_a_branch_built_on_it(
+    without_alpha_one: bool,
+) -> (Lab, tempfile::TempDir, CommitId, CommitId) {
+    let lab = lab::trunk_with(&[("alpha.txt", ALPHA_TRUNK)]);
+    lab.branch("feat/alpha", "alpha.txt", ALPHA_BOTH);
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (alpha, beta) = (commit_at(&lab, "feat/alpha"), commit_at(&lab, "feat/beta"));
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "fixture: {}", both(&first));
+    publish(&lab);
+    lab::edit_by_hand(&lab, "integration", &[("alpha.txt", ALPHA_ONE)]);
+    let adopted = knives_release(
+        &lab,
+        &home,
+        &["adopt", "integration", "--why", "retired by hand"],
+    );
+    assert!(
+        matches!(adopted.status.code(), Some(0 | 1)),
+        "fixture: adopt: {}",
+        both(&adopted)
+    );
+    publish(&lab);
+    let adopt = newest_event(&home);
+    assert!(
+        adopt.text.contains("adopted: ") && records_member(&adopt, &alpha),
+        "fixture: A, an adopt, lists `feat/alpha` as a member parent: {adopt:?}"
+    );
+    assert_eq!(
+        lab::file_at_revision(&lab, "integration", "alpha.txt"),
+        ALPHA_ONE,
+        "fixture: A lacks `alpha two`"
+    );
+    let dropped = knives_release(&lab, &home, &["drop", "feat/alpha", "--why", "withdrawn"]);
+    assert!(
+        matches!(dropped.status.code(), Some(0 | 1)),
+        "fixture: drop feat/alpha: {}",
+        both(&dropped)
+    );
+    assert_eq!(
+        release_parents(&lab, "integration"),
+        std::slice::from_ref(&beta),
+        "fixture: E1's one parent is `feat/beta`"
+    );
+    let alpha_txt = if without_alpha_one {
+        ALPHA_TRUNK
+    } else {
+        ALPHA_ONE
+    };
+    let next = commit_files(
+        &lab,
+        "feat/alpha-next",
+        "feat/alpha",
+        &[("alpha.txt", alpha_txt), ("next.txt", "next\n")],
+    );
+    let included = knives_release(&lab, &home, &["include", "feat/alpha-next"]);
+    assert!(
+        matches!(included.status.code(), Some(0 | 1)),
+        "fixture: include feat/alpha-next: {}",
+        both(&included)
+    );
+    assert_eq!(
+        release_parents(&lab, "integration"),
+        [beta, next],
+        "fixture: E2's parents are `feat/beta` and `feat/alpha-next`"
+    );
+    assert_eq!(
+        lab::file_at_revision(&lab, "integration", "alpha.txt"),
+        alpha_txt,
+        "fixture: E2's `alpha.txt` is `feat/alpha-next`'s"
+    );
+    let e2 = publish(&lab);
+    (lab, home, e2, alpha)
+}
+
+#[test]
+fn a_member_brought_back_by_a_branch_built_on_it_is_read_again_line_by_line() {
+    // Given: [`member_brought_back_by_a_branch_built_on_it`] where
+    // `feat/alpha-next` lacks only `alpha two`, a line that A, the newest
+    // recorded write that lists `feat/alpha`, already lacked.
+    let (lab, home, e2, alpha) = member_brought_back_by_a_branch_built_on_it(false);
+
+    // When: a plain cut runs.
+    let cut = knives_release(&lab, &home, &["cut"]);
+    let out = both(&cut);
+
+    // Then: E2 is recorded. It includes `feat/alpha` again, in the history
+    // of `feat/alpha-next`, so E1's removal is no drop, and it lost no line
+    // that A held: `feat/alpha` stays a member, named neither dropped nor
+    // lost.
+    assert!(went_ahead(&cut), "{out}");
+    let event = newest_event(&home);
+    assert!(event.text.starts_with("cut integration as"), "{event:?}");
+    assert_eq!(
+        event.evidence.first(),
+        Some(&e2.as_str().to_owned()),
+        "{out}"
+    );
+    assert!(records_member(&event, &alpha), "{event:?}");
+    assert!(!records_dropped(&event, &alpha), "{event:?}");
+    assert!(!records_lost(&event, &alpha), "{event:?}");
+
+    // Given: the same fixture where `feat/alpha-next` also lacks `alpha
+    // one`, a line that A held.
+    let (lab, home, e2, alpha) = member_brought_back_by_a_branch_built_on_it(true);
+    let before = entries(&home).len();
+
+    // When: the cut with `--allow-drop <feat/alpha>`, then the cut with
+    // `--allow-loss <reason>`.
+    let stated = knives_release(&lab, &home, &["cut", "--allow-drop", alpha.short()]);
+    let after_stated = entries(&home).len();
+    let reason = "review: the first line is withdrawn";
+    let recorded = knives_release(&lab, &home, &["cut", "--allow-loss", reason]);
+    let (stated_out, out) = (both(&stated), both(&recorded));
+
+    // Then: `--allow-loss` records E2, with `alpha one`, `alpha.txt:2`, lost
+    // for `feat/alpha` and its reason, and no line of `alpha two`,
+    // `alpha.txt:4`, which A already lacked; `feat/alpha` stays a member,
+    // and nothing names it dropped.
+    assert!(
+        went_ahead(&recorded),
+        "{out}\nthe cut with --allow-drop: {stated_out}"
+    );
+    let event = newest_event(&home);
+    assert!(event.text.starts_with("cut integration as"), "{event:?}");
+    assert_eq!(
+        event.evidence.first(),
+        Some(&e2.as_str().to_owned()),
+        "{out}"
+    );
+    assert!(records_lost(&event, &alpha), "{event:?}");
+    assert!(event.text.contains("alpha.txt:2"), "{event:?}");
+    assert!(!event.text.contains("alpha.txt:4"), "{event:?}");
+    assert!(
+        event.text.contains(&format!("; why lost: {reason}")),
+        "{event:?}"
+    );
+    assert!(!records_dropped(&event, &alpha), "{event:?}");
+    assert!(records_member(&event, &alpha), "{event:?}");
+
+    // And: `feat/alpha` is no drop: the cut with `--allow-drop <feat/alpha>`
+    // was refused for `alpha one`, naming `--allow-loss` and no drop to
+    // state, and wrote nothing.
+    assert_eq!(stated.status.code(), Some(3), "{stated_out}");
+    assert!(
+        stated_out.contains("alpha one") && stated_out.contains("--allow-loss"),
+        "{stated_out}"
+    );
+    assert!(!stated_out.contains("name each drop:"), "{stated_out}");
+    assert_eq!(after_stated, before, "{stated_out}");
+}
