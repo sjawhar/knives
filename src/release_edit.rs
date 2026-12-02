@@ -14,9 +14,9 @@ use knives::ids::{BranchName, CommitId, ReleaseScheme, RepoName};
 use knives::ledger::{Draft, Ledger, inline_human_text, shell_word};
 use knives::release_model::{
     EarlierWrites, MemberEvidence, MemberHistory, MemberLookup, MemberSuccession, SeriesFit,
-    StackedHistoryContext, carried_from_tips, carries_member_line, last_recorded_parents,
-    member_history, member_parents, members_event_text, read_release, series_fit,
-    trunk_positions_in,
+    StackedHistoryContext, carried_from_tips, carrier_label, carries_member_line,
+    last_recorded_parents, member_history, member_parents, members_event_text,
+    read_release_in_hand, series_fit, trunk_positions_in,
 };
 use knives::store::ForkLock;
 
@@ -78,15 +78,24 @@ type BroughtParent = (CommitId, Option<CommitId>);
 /// fast-forward push gave it, a carrier, which no new composition keeps. The
 /// upstream base is never a direct parent — it is reachable through every
 /// member, because members fork from it — so there is no role to classify
-/// and nothing for a landed member to be mistaken for.
+/// and nothing for a landed member to be mistaken for. A recorded release of
+/// plain commits merges no member: none of its parents is one, and every
+/// new composition keeps the release itself, first, as the earlier write it
+/// carries ([`Self::kept`], [`read_release_in_hand`]).
 struct ReleaseInHand {
     name: String,
     commit: knives::ids::CommitId,
-    /// The members: the release's parents, its carriers left out.
+    /// The members: the release's parents, its carriers left out; none for a
+    /// recorded release of plain commits.
     parents: Vec<knives::ids::CommitId>,
     /// The parents that are earlier writes of the release
     /// ([`knives::release_model::EarlierWrites::carriers`]).
     carriers: Vec<knives::ids::CommitId>,
+    /// The release itself, where it is a recorded release of plain commits
+    /// ([`knives::release_model::ReleaseReading::kept`]): the first parent
+    /// of every parent set an edit writes, labelled as a carrier
+    /// ([`apply_edit`]). `None` for every other release.
+    kept: Option<knives::ids::CommitId>,
     /// Every earlier write of the name, which the write hides once it leaves
     /// one a head nothing holds.
     writes: EarlierWrites,
@@ -98,8 +107,10 @@ struct ReleaseInHand {
 impl ReleaseInHand {
     /// Read the release's members and carriers, the carriers from the
     /// ledger's writes of the name, with `published`, the publish remote's
-    /// commit of it in jj's view, only where it is one ([`EarlierWrites`]);
-    /// and its trunk positions from `tips`, every bookmark the caller read.
+    /// commit of it in jj's view, only where it is one ([`EarlierWrites`]),
+    /// and a recorded release of plain commits as the earlier write its next
+    /// composition keeps ([`read_release_in_hand`]); and its trunk positions
+    /// from `tips`, every bookmark the caller read.
     fn read(
         opened: &knives::jj::Repo,
         entry: &knives::config::RepoEntry,
@@ -112,12 +123,13 @@ impl ReleaseInHand {
     ) -> anyhow::Result<Self> {
         let commit = opened.resolve_commit(&name)?;
         let writes = EarlierWrites::read(opened, &name, ledger, published)?;
-        let reading = read_release(opened, (&writes, &commit))?;
+        let reading = read_release_in_hand(opened, (&writes, &commit))?;
         Ok(Self {
             name,
             commit,
             parents: reading.members,
             carriers: reading.carriers,
+            kept: reading.kept,
             writes,
             trunk_tips: trunk_positions_in(tips, entry),
         })
@@ -789,6 +801,9 @@ fn edit_release(
 /// record the parent set in the ledger, and report. Each file the rule
 /// wrote as the plain merge of the new parents is named after the lines on
 /// the replaced commit ([`plain_merged_lines`]), before the conflict report.
+/// A recorded release of plain commits is the first of the new parents,
+/// named as the earlier write the composition carries
+/// ([`ReleaseInHand::kept`]), so the write descends from it.
 ///
 /// The write is built first as a scratch candidate and checked
 /// ([`edit_losses`]). Where the check counts a line of a remaining member
@@ -818,14 +833,23 @@ fn apply_edit(
     last: &mut Option<release::ReportedWrite>,
 ) -> anyhow::Result<Exit> {
     let (repo, opened, release) = (context.repo, context.opened, context.release);
-    let (entry, new_parents, delta) = (fork.entry, done.parents.as_slice(), done.delta.as_str());
-    let provenance = release::parent_sources(opened, entry, &entry.release_scheme(), new_parents)?;
+    let (entry, delta) = (fork.entry, done.delta.as_str());
+    let new_parents: Vec<CommitId> = release.kept.iter().chain(&done.parents).cloned().collect();
+    let mut provenance =
+        release::parent_sources(opened, entry, &entry.release_scheme(), &new_parents)?;
+    for (source, commit) in &mut provenance {
+        if release.kept.as_ref() == Some(&*commit) {
+            *source = carrier_label(&release.name);
+        }
+    }
     let message = release::composition_message(&release.name, &provenance, delta);
     let operation = format!("knives: {}: {delta}", release.name);
     let write = knives::jj::ReleaseWrite {
         source: Some(&release.commit),
-        parents: new_parents,
-        // What the release composes leaves its carriers out.
+        parents: &new_parents,
+        // What the release composes leaves its carriers out. A kept release
+        // of plain commits is measured against its own parent: the change of
+        // its last plain commit, which the new parents hold through it.
         measured: knives::jj::Measured::WithoutCarriers(&release.carriers),
         message: Some(&message),
         bookmark: Some(&release.name),
@@ -996,11 +1020,11 @@ impl HeldBase {
 /// `provenance`, named as the release's description names it, and read
 /// from its base by spec R6 to its tip ([`HeldBase`]); on the trunk's
 /// first-parent line the release in hand's parents other than the member,
-/// at its old tip and at its new one, give that base. A member that no
-/// other parent gives a base is not read. `brought` gives each parent the
-/// edit brings in, with the one it replaces for an advance. An advanced
-/// member whose old tip no other parent gives a base brings in all of its
-/// change.
+/// a kept release of plain commits among them, at its old tip and at its
+/// new one, give that base. A member that no other parent gives a base is
+/// not read. `brought` gives each parent the edit brings in, with the one
+/// it replaces for an advance. An advanced member whose old tip no other
+/// parent gives a base brings in all of its change.
 fn edit_losses(
     context: &EditContext<'_>,
     candidate: &knives::jj::EditCandidate<'_>,
@@ -1021,6 +1045,7 @@ fn edit_losses(
                 .parents
                 .iter()
                 .chain(&release.carriers)
+                .chain(&release.kept)
                 .filter(move |parent| Some(*parent) != old)
         };
         let change_base = opened.change_base(tip, &trunk)?;
@@ -1324,7 +1349,11 @@ pub(crate) struct EditRecord<'a> {
 /// the written commit, its change id and its parents, and the commit leads the
 /// evidence: it is the position `audit` holds the release against. The release
 /// logs the edit unioned close the text ([`union_event_text`]). The loss an
-/// `--allow-loss` write recorded ends the delta, before the parents.
+/// `--allow-loss` write recorded ends the delta, before the parents. A parent
+/// the provenance names as an earlier write of the release, a kept release
+/// of plain commits ([`apply_edit`]), is recorded under that carrier label
+/// alone, as a cut and an `adopt` record a carrier, so no reader takes it
+/// for a member of a branch whose bookmark shares its commit.
 pub(crate) fn record_edit_event(
     fork: &Fork<'_>,
     opened: &knives::jj::Repo,
@@ -1336,11 +1365,18 @@ pub(crate) fn record_edit_event(
         .iter()
         .map(|(_, commit)| commit.clone())
         .collect();
+    let label = carrier_label(record.release);
+    let mut recorded = recorded_parents(opened, fork.entry, &parents)?;
+    for (parent, (source, _)) in recorded.iter_mut().zip(record.provenance) {
+        if *source == label {
+            parent.branches = vec![label.clone()];
+        }
+    }
     scribe_for(fork, bound)?.record(&Draft {
         evidence: std::iter::once(record.created.as_str().to_owned())
             .chain(parents.iter().map(|commit| commit.as_str().to_owned()))
             .collect(),
-        parents: recorded_parents(opened, fork.entry, &parents)?,
+        parents: recorded,
         ..Draft::event(
             Some(record.release),
             format!(

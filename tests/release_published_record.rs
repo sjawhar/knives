@@ -3423,6 +3423,164 @@ fn an_edit_over_an_unrecorded_release_of_plain_commits_names_its_record() {
     assert_eq!(entries(&home).len(), before, "{out}");
 }
 
+/// [`plain_commit_release_on_the_first_cut`], P recorded with `cut --at P`.
+/// Returns the lab, its home, P and `c1`, P's first plain commit, the commit
+/// `fix/one` named.
+fn recorded_plain_commit_release() -> (Lab, tempfile::TempDir, CommitId, CommitId) {
+    let (lab, home, _, p) = plain_commit_release_on_the_first_cut();
+    let at_p = knives_release(&lab, &home, &["cut", "--at", p.as_str()]);
+    assert_ne!(at_p.status.code(), Some(3), "fixture: {}", both(&at_p));
+    let c1 = release_parents(&lab, p.as_str())[0].clone();
+    (lab, home, p, c1)
+}
+
+#[test]
+fn an_include_over_a_recorded_release_of_plain_commits_composes_on_it() {
+    // Given: [`recorded_plain_commit_release`]; then `feat/beta`.
+    let (lab, home, p, c1) = recorded_plain_commit_release();
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (alpha, beta) = (commit_at(&lab, "feat/alpha"), commit_at(&lab, "feat/beta"));
+
+    // When: `include feat/beta` runs over P.
+    let include = knives_release(&lab, &home, &["include", "feat/beta"]);
+    let out = both(&include);
+
+    // Then: it is written on P, read as the carrier, and `feat/beta`; no
+    // line names `c1`; the new commit holds every plain commit's change and
+    // W0's member.
+    assert!(include.status.success(), "{out}");
+    assert_eq!(
+        release_parents(&lab, "integration"),
+        [p.clone(), beta.clone()],
+        "{out}"
+    );
+    assert!(!out.contains(c1.short()), "{out}");
+    for file in ["fix-one.txt", "fix-two.txt", "alpha.txt", "beta.txt"] {
+        assert!(has_file(&lab, "integration", file), "{file}: {out}");
+    }
+    let edit = newest_event(&home);
+    assert!(records_carrier(&edit, &p), "{edit:?}");
+    let written = commit_at(&lab, "integration");
+
+    // When: it is published, and a plain cut runs.
+    assert_eq!(publish(&lab), written, "fixture: the include is published");
+    let cut = knives_release(&lab, &home, &["cut"]);
+    let out = both(&cut);
+
+    // Then: it is recorded as one cut event at the new commit, with P as its
+    // carrier and `feat/beta` and `feat/alpha` among its members.
+    assert_ne!(cut.status.code(), Some(3), "{out}");
+    let cuts: Vec<knives::ledger::Entry> = entries(&home)
+        .into_iter()
+        .filter(|entry| {
+            entry.text.starts_with("cut integration as ")
+                && entry.evidence.first() == Some(&written.as_str().to_owned())
+        })
+        .collect();
+    assert_eq!(cuts.len(), 1, "{out}");
+    let event = &cuts[0];
+    assert!(records_carrier(event, &p), "{event:?}");
+    assert!(records_member(event, &beta), "{event:?}");
+    assert!(records_member(event, &alpha), "{event:?}");
+}
+
+#[test]
+fn a_drop_over_a_recorded_release_of_plain_commits_names_no_plain_commit() {
+    // Given: [`recorded_plain_commit_release`], whose `fix/two` bookmark is
+    // at P, the last of its plain commits.
+    let (lab, home, p, c1) = recorded_plain_commit_release();
+    let before = entries(&home).len();
+
+    // When: `drop fix/two` runs over P.
+    let dropped = knives_release(&lab, &home, &["drop", "fix/two", "--why", "a wrong fix"]);
+    let out = both(&dropped);
+
+    // Then: it is refused, since P merges no member for `fix/two` to be:
+    // it names no plain commit as the parent it drops, writes nothing, and
+    // leaves `integration` at P.
+    assert_eq!(dropped.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains("integration carries no parent of fix/two"),
+        "{out}"
+    );
+    assert!(!out.contains(c1.short()), "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+    assert_eq!(commit_at(&lab, "integration"), p, "{out}");
+}
+
+#[test]
+fn an_advance_over_a_recorded_release_of_plain_commits_names_no_plain_commit() {
+    // Given: [`recorded_plain_commit_release`]; then `fix/one` set again at
+    // a commit on `c1`, P's first plain commit, that grows `fix-one.txt`.
+    let (lab, home, p, c1) = recorded_plain_commit_release();
+    commit_files(
+        &lab,
+        "fix/one",
+        c1.as_str(),
+        &[("fix-one.txt", "one\nmore\n")],
+    );
+    let before = entries(&home).len();
+
+    // When: a bare `advance`, then `advance fix/one`, runs over P.
+    let bare = knives_release(&lab, &home, &["advance"]);
+    let named = knives_release(&lab, &home, &["advance", "fix/one"]);
+
+    // Then: neither moves `c1` as a stale member: each names no plain
+    // commit, writes nothing, and leaves `integration` at P; the named one
+    // is refused.
+    for (run, output) in [("advance", &bare), ("advance fix/one", &named)] {
+        let out = both(output);
+        assert!(!out.contains(c1.short()), "{run}: {out}");
+        assert_eq!(entries(&home).len(), before, "{run}: {out}");
+        assert_eq!(commit_at(&lab, "integration"), p, "{run}: {out}");
+    }
+    assert_eq!(named.status.code(), Some(3), "{}", both(&named));
+}
+
+#[test]
+fn a_rebase_over_a_recorded_release_of_plain_commits_names_no_plain_commit() {
+    // Given: [`recorded_plain_commit_release`]; then the upstream trunk
+    // moved.
+    let (lab, home, p, c1) = recorded_plain_commit_release();
+    lab.advance_upstream("upstream moved\n");
+    let trunk = commit_at(&lab, "main@upstream");
+    let before = entries(&home).len();
+
+    // When: `rebase` onto the moved trunk runs over P.
+    let rebase = knives_release(&lab, &home, &["rebase", trunk.as_str()]);
+    let out = both(&rebase);
+
+    // Then: it is refused, as P merges no member parent to move: it names no
+    // plain commit as a stale parent, writes nothing, and leaves
+    // `integration` at P.
+    assert_eq!(rebase.status.code(), Some(3), "{out}");
+    assert!(out.contains("has no member parents to move"), "{out}");
+    assert!(!out.contains(c1.short()), "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+    assert_eq!(commit_at(&lab, "integration"), p, "{out}");
+}
+
+#[test]
+fn the_plan_of_a_recorded_release_of_plain_commits_reads_it_as_the_carrier() {
+    // Given: [`recorded_plain_commit_release`].
+    let (lab, home, p, c1) = recorded_plain_commit_release();
+
+    // When: the plan is read.
+    let plan = knives_release(&lab, &home, &[]);
+    let out = both(&plan);
+
+    // Then: it lists P, labelled as the carrier, as the one parent of the
+    // composition, and names no plain commit.
+    assert!(
+        out.contains(&format!(
+            "{}  integration earlier write (carrier, not a member)",
+            p.short()
+        )),
+        "{out}"
+    );
+    assert!(!out.contains(c1.short()), "{out}");
+}
+
 /// W0, a cut of `feat/alpha` (`alpha one`, `alpha two`), pushed; then P,
 /// published by hand as two commits of one parent each on W0 and tagged:
 /// `c1` adds `fix-one.txt`, and `p` adds `fix-two.txt` and removes

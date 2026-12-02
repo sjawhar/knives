@@ -36,7 +36,8 @@ use crate::release_model::{
     MemberHistory, MemberSuccession, RecordedCut, RecordedWrite, SeriesWrite,
     StackedHistoryContext, carried_from_tips, double_cut_findings, last_recorded_parents,
     matched_write, member_history, member_parents, newest_release, read_release,
-    recorded_release_changes, release_refs_by_commit, repo_slug, trunk_positions,
+    read_release_in_hand, recorded_release_changes, release_refs_by_commit, repo_slug,
+    trunk_positions,
 };
 
 /// Registered forge consumers and explicitly requested local checkout scans.
@@ -543,11 +544,15 @@ impl Plan {
     /// The release's parent list as the plan shows it, and its members, the
     /// parents every member check reads.
     ///
-    /// The release reads as [`read_release`] reads it, its carriers read into
-    /// [`Plan::carriers`] from `ledger` and [`Plan::published`]. A carrier is
-    /// an earlier write of the release a fast-forward push gave it, never a
-    /// member: no member check reads it, and the parent list labels it. The
-    /// list is the release's parents, its carriers among them.
+    /// The release reads as [`read_release_in_hand`] reads it, its carriers
+    /// read into [`Plan::carriers`] from `ledger` and [`Plan::published`]. A
+    /// carrier is an earlier write of the release a fast-forward push gave
+    /// it, never a member: no member check reads it, and the parent list
+    /// labels it. The list is the release's parents, its carriers among
+    /// them. A recorded release of plain commits lists itself alone,
+    /// labelled as a carrier: the earlier write its next composition keeps
+    /// ([`crate::release_model::ReleaseReading::kept`]), so no plain commit
+    /// under it is listed, read as a member or named stale.
     fn read_parents(
         &mut self,
         (repo, ledger): (&Repo, &[Entry]),
@@ -555,14 +560,19 @@ impl Plan {
     ) -> anyhow::Result<(Vec<ReleaseParent>, Vec<ReleaseParent>)> {
         let release = reference.branch().as_str();
         let writes = EarlierWrites::read(repo, release, ledger, self.published.as_ref())?;
-        let reading = read_release(repo, (&writes, commit))?;
-        let parents = repo.parents_of(commit.as_str())?;
+        let reading = read_release_in_hand(repo, (&writes, commit))?;
+        let parents = match &reading.kept {
+            Some(kept) => {
+                crate::detect::release_parents(&repo.bookmark_tips()?, std::slice::from_ref(kept))
+            }
+            None => repo.parents_of(commit.as_str())?,
+        };
         let members = parents
             .iter()
             .filter(|parent| reading.members.contains(&parent.commit))
             .cloned()
             .collect();
-        self.carriers = reading.carriers;
+        self.carriers = reading.carriers.into_iter().chain(reading.kept).collect();
         Ok((parents, members))
     }
 

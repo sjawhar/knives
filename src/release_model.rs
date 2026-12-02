@@ -1481,10 +1481,12 @@ fn write_positions(entries: &[Entry], release: &str) -> Vec<(usize, RecordedWrit
 /// recorded first. The ledger's own order, the order the events were written
 /// in, decides only where history cannot: where this repository does not
 /// hold one of the two commits, or neither is in the other's history (an
-/// edit composes its members afresh, so it holds no earlier write). So the
-/// record of a release published under a newer write and recorded after it,
-/// a release the ledger missed (`knives release cut --at`), reads as older
-/// than that write to every reader of the branch's writes: it is never the
+/// edit composes its members afresh, so it holds no earlier write but a
+/// recorded release of plain commits it composes on,
+/// [`read_release_in_hand`]). So the record of a release published under a
+/// newer write and recorded after it, a release the ledger missed (`knives
+/// release cut --at`), reads as older than that write to every reader of the
+/// branch's writes: it is never the
 /// newest write ([`recorded_writes`], [`CompositionBaseline::newest_write`]),
 /// never the previous cut ([`last_series_cut`]), never the write an `adopt` replaces
 /// ([`matched_write`]), never the parent set an edit matches a member by
@@ -2123,6 +2125,11 @@ pub struct EarlierWrites {
     /// The publish remote's commit where it is held only as a commit made on
     /// top of the release, no event recording it ([`Self::push_published`]).
     on_top: Option<CommitId>,
+    /// Every commit a recorded cut event records as a release of plain
+    /// commits on a recorded write ([`plain_commits_carrier`]): the release
+    /// in hand at one of them is the earlier write its next composition
+    /// carries ([`read_release_in_hand`]).
+    plain: Vec<CommitId>,
 }
 
 impl EarlierWrites {
@@ -2141,6 +2148,11 @@ impl EarlierWrites {
                 && !writes.changes.iter().any(|known| known == change)
             {
                 writes.changes.push(change.to_owned());
+            }
+            if plain_commits_carrier(entry, release).is_some()
+                && !writes.plain.contains(&write.commit)
+            {
+                writes.plain.push(write.commit.clone());
             }
             if !writes.recorded.contains(&write.commit) {
                 writes.recorded.push(write.commit);
@@ -2552,7 +2564,9 @@ impl CompositionBaseline {
     }
 }
 
-/// How one release reads: its members and its carriers ([`read_release`]).
+/// How one release reads: its members and its carriers ([`read_release`]),
+/// and, read in hand, the earlier write its next composition keeps
+/// ([`read_release_in_hand`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseReading {
     /// Each member, in the order a flat cut of them lists its parents.
@@ -2560,6 +2574,11 @@ pub struct ReleaseReading {
     /// The parents that are earlier writes of the release's own name
     /// ([`EarlierWrites::carriers`]): never a member.
     pub carriers: Vec<CommitId>,
+    /// The release itself, where [`read_release_in_hand`] reads it as a
+    /// recorded release of plain commits: the earlier write every new
+    /// composition of it keeps as its first parent. `None` for every other
+    /// reading.
+    pub kept: Option<CommitId>,
 }
 
 /// What `commit` reads as: its parents, the carriers among them left out
@@ -2570,7 +2589,44 @@ pub fn read_release(
     (writes, commit): (&EarlierWrites, &CommitId),
 ) -> Result<ReleaseReading, jj::JjError> {
     let (carriers, members) = writes.partition(&repo.parent_commits(commit.as_str())?);
-    Ok(ReleaseReading { members, carriers })
+    Ok(ReleaseReading {
+        members,
+        carriers,
+        kept: None,
+    })
+}
+
+/// How the release in hand at `commit` reads for a write over it and for
+/// the plan.
+///
+/// It reads as [`read_release`] reads it, except where `commit` is a
+/// recorded release of plain commits on a recorded write
+/// ([`plain_commits_carrier`]). `writes` are the earlier writes of the
+/// commit's own name.
+///
+/// Such a release merges no member. Its parents are plain commits, which no
+/// knives write composed and its record lists as no member; its members are
+/// those of the recorded write below them, which it holds through its own
+/// history. So it reads as no member and no carrier, and as the earlier
+/// write its next composition carries ([`ReleaseReading::kept`]): an edit
+/// composes on it, first, labelled as a carrier, as a cut and an `adopt`
+/// label an earlier write, and so descends from the commit the publish
+/// remote holds and keeps every plain commit's change. Read as a member,
+/// the first plain commit would be moved, dropped or named stale, and a
+/// composition on it would leave out each plain commit between it and the
+/// release.
+pub fn read_release_in_hand(
+    repo: &Repo,
+    (writes, commit): (&EarlierWrites, &CommitId),
+) -> Result<ReleaseReading, jj::JjError> {
+    if writes.plain.contains(commit) {
+        return Ok(ReleaseReading {
+            members: Vec::new(),
+            carriers: Vec::new(),
+            kept: Some(commit.clone()),
+        });
+    }
+    read_release(repo, (writes, commit))
 }
 
 #[cfg(test)]
@@ -3421,6 +3477,7 @@ mod reading_tests {
             ReleaseReading {
                 members: commits(&path, &["inner2", "m5"]),
                 carriers: Vec::new(),
+                kept: None,
             }
         );
     }

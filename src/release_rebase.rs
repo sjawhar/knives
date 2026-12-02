@@ -17,7 +17,8 @@ use knives::forge::github::CliForge;
 use knives::ids::{ReleaseScheme, RepoName};
 use knives::ledger::inline_human_text;
 use knives::release_model::{
-    BranchSuccessions, EarlierWrites, carried_from_tips, carrier_label, trunk_positions,
+    BranchSuccessions, EarlierWrites, carried_from_tips, carrier_label, read_release_in_hand,
+    trunk_positions,
 };
 use knives::store::ForkLock;
 
@@ -162,14 +163,23 @@ pub(crate) fn run_rebase(
     })? {
         return Ok(exit);
     }
-    let carriers = writes.carriers(&opened.parent_commits(release_commit.as_str())?);
+    // A recorded release of plain commits merges no member: its parents are
+    // plain commits, none a member or a stale parent, so nothing moves
+    // ([`read_release_in_hand`]); the refusal below says so.
+    let reading = read_release_in_hand(&opened, (&writes, &release_commit))?;
+    let carriers = reading.carriers;
     let context = RebaseContext {
         repo,
         entry,
         opened: &opened,
         carriers: &carriers,
     };
-    let Some((members, shed)) = classify_rebase_parents(&context, &release_name, &onto)? else {
+    let classified = if reading.kept.is_some() {
+        Some((Vec::new(), 0))
+    } else {
+        classify_rebase_parents(&context, &release_name, &onto)?
+    };
+    let Some((members, shed)) = classified else {
         return Ok(Exit::Incomplete);
     };
     // The release is a name read from the repository.
@@ -1015,7 +1025,11 @@ fn drop_landed_members_in(
     let repo = &fork.name;
     let entry = fork.entry;
     let path = &fork.checkout.path;
-    let (carriers, parents) = writes.partition(&opened.parent_commits(release_name)?);
+    let release = opened.resolve_commit(release_name)?;
+    // A recorded release of plain commits has no member parent for a
+    // landing to be ([`read_release_in_hand`]).
+    let reading = read_release_in_hand(opened, (writes, &release))?;
+    let (carriers, parents) = (reading.carriers, reading.members);
     // Each landed member the drop would take out, with its pull request, in
     // the forge's order.
     let mut dropped: Vec<(knives::ids::CommitId, &PullRequest)> = Vec::new();
@@ -1053,7 +1067,6 @@ fn drop_landed_members_in(
     if delta.is_empty() {
         return Ok(members_exit(conflicted));
     }
-    let release = opened.resolve_commit(release_name)?;
     let provenance = release::parent_sources(opened, entry, &entry.release_scheme(), &kept)?;
     let message = release::composition_message(release_name, &provenance, &delta);
     let written = knives::jj::write_release(
