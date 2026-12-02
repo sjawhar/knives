@@ -1855,11 +1855,14 @@ pub fn in_hand_refusal(
 /// publish remote's commit being an earlier write, so a fork whose ledger
 /// predates knives is not blocked ([`InHandWrite::NoRecord`]); and a dated or
 /// series release, whose every cut takes a new name, is not either. A commit
-/// made on top of the release, every parent of it an earlier write
+/// of one parent made on top of the release, that parent an earlier write
 /// ([`EarlierWrites::published_on_top`]), is refused too where a tag or a
 /// `record: published` note names it: it is a release of plain commits,
 /// which `knives release cut --at <commit>` records; with neither it stays
-/// `adopt`'s to record.
+/// `adopt`'s to record. A released merge whose every parent is an earlier
+/// write is not refused: it is an earlier write, as `adopt` reads it, which
+/// gives it the refusal of a release whose members match no recorded write
+/// ([`no_match_refusal`]).
 pub fn unrecorded_published_refusal(
     release: &InHand<'_>,
     entry: &RepoEntry,
@@ -5637,6 +5640,25 @@ pub struct UnreadMember {
     pub write: RecordedWrite,
 }
 
+/// A recorded member whose drop nothing in this repository proves.
+///
+/// The subject lacks a line of it, and a recorded write removed it
+/// ([`CompositionBaseline::removal`]), where this repository does not hold a
+/// remaining parent of that write ([`ledger_drop`]): nothing here can tell
+/// whether that parent's history holds the member.
+#[derive(Debug, PartialEq, Eq)]
+pub struct UnprovenDrop {
+    pub member: RecordedMember,
+    /// The release of the write that removed the member, a ledger entry's
+    /// subject.
+    pub release: String,
+    /// That write.
+    pub write: RecordedWrite,
+    /// The first remaining parent of that write that this repository does
+    /// not hold, a ledger entry's evidence: what to fetch.
+    pub parent: CommitId,
+}
+
 /// A member whose lines the subject lacks and whose commit it merges.
 ///
 /// It merges the member as a parent, or through a carrier or another member
@@ -5675,8 +5697,15 @@ pub struct LostLine {
 pub struct CompositionCheck {
     /// Recorded members whose own lines the candidate does not carry. A
     /// fixed release branch's cut moves each one that it merges to
-    /// [`Self::lost`].
+    /// [`Self::lost`], except a drop that a recorded write made
+    /// ([`Self::removed`]).
     pub dropped: Vec<RecordedMember>,
+    /// The members of [`Self::dropped`] that a recorded write removed, and
+    /// that no remaining parent of that write holds in its history
+    /// ([`ledger_drop`]): each is a drop for every subject, which
+    /// `--allow-drop` states, though a carrier's history holds it, and none
+    /// is read against a write that lists it.
+    pub removed: Vec<CommitId>,
     /// Recorded members whose lines the subject lacks and that it merges
     /// ([`LostMember`]), each with its lost lines and the release that lost
     /// each: no drop, so no `--allow-drop` names one. They refuse the
@@ -5704,6 +5733,12 @@ pub struct CompositionCheck {
     /// subject is refused, naming each such write and its fetch. No
     /// `--allow-drop` names one: none is a drop.
     pub unread: Vec<UnreadMember>,
+    /// The recorded members that the subject lacks a line of, that a
+    /// recorded write removed, and whose drop nothing here proves, as this
+    /// repository does not hold a remaining parent of that write
+    /// ([`UnprovenDrop`]): the subject is refused, naming the fetch of that
+    /// parent, and no `--allow-drop` names one.
+    pub unproven: Vec<UnprovenDrop>,
     /// The fixes by hand that the series holds and the subject lacks at one
     /// of their files or more ([`CompositionDelta::fixes`]), each with the
     /// files it lacks. A file that the subject leaves conflicted is here too,
@@ -5741,13 +5776,15 @@ impl CompositionCheck {
     /// this repository does not hold, unless `--allow-drop` names each
     /// drop; a line of a member it merges, unless `--allow-loss` gives the
     /// reason ([`Self::lost`]); or a member read against a write that this
-    /// repository does not hold, which nothing waives.
+    /// repository does not hold, or whose drop nothing here proves, which
+    /// nothing waives.
     pub const fn refuses(&self) -> bool {
         !self.dropped.is_empty()
             || !self.lost.is_empty()
             || self.absent_write
             || !self.dropped_fixes.is_empty()
             || !self.unread.is_empty()
+            || !self.unproven.is_empty()
     }
 
     /// Whether the check could not answer for a member or a fix by hand,
@@ -5945,8 +5982,10 @@ pub const fn resolution_baseline<'a>(
 /// There is one for each `adopt` that the ledger records of a release of
 /// `entry`'s series, before or after that release's cut, whose hold has not
 /// ended at one file or more, and one for each record of a release of plain
-/// commits on a recorded write, whose fix is the change of those commits
-/// over that write's tree ([`crate::release_model::plain_commits_carrier`]).
+/// commits on a recorded write that lists the files of a fix
+/// ([`crate::release_model::plain_commits_carrier`], [`Entry::fix_files`]),
+/// whose fix is the change of those commits over that write's tree: a
+/// record of commits that change no file of it holds no fix.
 /// `writes` are the series' recorded writes, newest first
 /// ([`crate::release_model::series_writes`]): the first is the baseline's
 /// [`CompositionBaseline::newest_write`], the newest release's newest
@@ -5990,8 +6029,14 @@ pub fn adopted_fixes(
     for name in names.into_iter().rev() {
         let events: Vec<(&Entry, RecordedWrite)> =
             crate::release_model::recorded_write_events(ledger, name).collect();
+        // The carrier of a record of a release of plain commits that holds a
+        // fix: one whose commits change a file of that carrier.
+        let fix_carrier = |event: &Entry| {
+            crate::release_model::plain_commits_carrier(event, name)
+                .filter(|_| !event.fix_files.is_empty())
+        };
         let holds_fix = |event: &Entry| {
-            crate::release_model::plain_commits_carrier(event, name).is_some()
+            fix_carrier(event).is_some()
                 || crate::release_model::adopted_fix_replaces(event, name).is_some()
         };
         if !events.iter().any(|(event, _)| holds_fix(event)) {
@@ -6003,7 +6048,7 @@ pub fn adopted_fixes(
         });
         let earlier = EarlierWrites::read(repo, name, ledger, published)?;
         for (at, (event, adopt)) in events.iter().enumerate() {
-            let carrier = crate::release_model::plain_commits_carrier(event, name);
+            let carrier = fix_carrier(event);
             let replaced = crate::release_model::adopted_fix_replaces(event, name);
             if carrier.is_none() && replaced.is_none() {
                 continue;
@@ -6288,19 +6333,25 @@ pub struct CompositionDelta<'a> {
 /// inconclusive. A member the trunk reaches but the cut subject does not is
 /// dropped without a reading, as at knives 5.1.0 (spec R6): the trunk
 /// carries it, and this subject does not. Every other member is read from
-/// its fork point with the trunk ([`Repo::change_base`]), against the newest
-/// recorded write that lists it ([`member_reference`]), whichever write the
-/// subject follows and whether that write is the newest: a line that write
-/// already lacked is carried forward, and a line it held that the subject
-/// lacks still drops the member. Ancestry through another parent never
-/// stands in for that reading ([`reaches_any`]). A member that lacks a line
-/// where this repository does not hold that write, and that write is not
-/// the newest one, is unread ([`CompositionCheck::unread`]): nothing older
-/// stands in for it. A recorded commit this repository cannot resolve
-/// counts as dropped: unverifiable must not read as carried. So does the
-/// newest write itself: a subject held against a write this repository
-/// does not hold is refused ([`CompositionCheck::absent_write`]), never
-/// held to less.
+/// its fork point with the trunk ([`Repo::change_base`]). One that lacks a
+/// line and that a recorded write removed, which no remaining parent of
+/// that write holds in its history, is a drop ([`ledger_drop`],
+/// [`CompositionCheck::removed`]): it is not read against a write that lists
+/// it, and `--allow-drop` states it. Where this repository does not hold
+/// such a remaining parent, nothing proves the drop
+/// ([`CompositionCheck::unproven`]). Every other member that lacks a line
+/// is read against the newest recorded write that lists it
+/// ([`member_reference`]), whichever write the subject follows and whether
+/// that write is the newest: a line that write already lacked is carried
+/// forward, and a line it held that the subject lacks still drops the
+/// member. Ancestry through another parent never stands in for that reading
+/// ([`reaches_any`]). A member that lacks a line where this repository does
+/// not hold that write, and that write is not the newest one, is unread
+/// ([`CompositionCheck::unread`]): nothing older stands in for it. A
+/// recorded commit this repository cannot resolve counts as dropped:
+/// unverifiable must not read as carried. So does the newest write itself:
+/// a subject held against a write this repository does not hold is refused
+/// ([`CompositionCheck::absent_write`]), never held to less.
 ///
 /// Each fix by hand that the series holds ([`CompositionDelta::fixes`]) is
 /// held file by file, each file against its reference ([`fix_lacks`]),
@@ -6388,34 +6439,17 @@ pub fn uncarried_recorded_members(
             repo.taken_in(member, delta.trunk)
         })?;
         let recorded = recorded_member(member, delta.tips);
-        let mut lines = subject.member_lines(repo, &recorded.name, (&base, member))?;
-        // A line of a member that the newest recorded write that lists it
-        // already lacked is that write's, carried forward, as the audit
-        // carries it ([`audit_cut`]): a subject is held to the members the
-        // writes recorded, never to more than the write that last listed
-        // each held of it. Where this repository does not hold that write,
-        // nothing older stands in for it: the member is unread.
-        if lines.reading == Reading::Missing {
-            match member_reference(repo, delta.baseline, member) {
-                MemberReference::Held(write) => {
-                    let held = repo.member_lines(&recorded.name, (&base, member), &write.commit)?;
-                    lines.carry_forward(&held);
-                }
-                MemberReference::Absent(write) => {
-                    check.unread.push(UnreadMember {
-                        member: recorded,
-                        release: write.name.clone(),
-                        write: RecordedWrite {
-                            kind: write.kind,
-                            commit: write.commit.clone(),
-                        },
-                    });
-                    check.members.push(lines);
-                    continue;
-                }
-                MemberReference::CarriesNothing => {}
+        let lines = subject.member_lines(repo, &recorded.name, (&base, member))?;
+        let (recorded, lines) = if lines.reading == Reading::Missing {
+            let read = (recorded, lines);
+            let at = (member, &base);
+            match read_lacking_member((repo, delta.baseline), at, read, &mut check)? {
+                Some(read) => read,
+                None => continue,
             }
-        }
+        } else {
+            (recorded, lines)
+        };
         if let Some(twin) = excusing_twin(repo, (member, &lines), delta)? {
             check.twins.push((recorded.name, twin));
             check.held.push(member.clone());
@@ -6430,6 +6464,126 @@ pub fn uncarried_recorded_members(
         check.members.push(lines);
     }
     Ok(check)
+}
+
+/// Read `recorded`, the recorded member at `member` whose reading `lines`
+/// against the subject, from `base`, lacks a line, beyond that reading.
+///
+/// A member that a recorded write removed, which no remaining parent of that
+/// write holds in its history, is a drop, read against no write that lists
+/// it ([`ledger_drop`], [`CompositionCheck::removed`]); where this
+/// repository does not hold such a parent, nothing proves the drop
+/// ([`CompositionCheck::unproven`]). A line of any other member that the
+/// newest recorded write that lists it already lacked is that write's,
+/// carried forward, as the audit carries it ([`audit_cut`]): a subject is
+/// held to the members the writes recorded, never to more than the write
+/// that last listed each held of it. Where this repository does not hold
+/// that write, nothing older stands in for it: the member is unread
+/// ([`member_reference`]). `None` where `check` holds the member now;
+/// otherwise the member and its reading, to be judged by that reading.
+fn read_lacking_member(
+    (repo, baseline): (&Repo, &CompositionBaseline),
+    (member, base): (&CommitId, &CommitId),
+    (recorded, mut lines): (RecordedMember, MemberLines),
+    check: &mut CompositionCheck,
+) -> anyhow::Result<Option<(RecordedMember, MemberLines)>> {
+    match ledger_drop(repo, baseline, member)? {
+        LedgerDrop::NoDrop => {}
+        LedgerDrop::Drop => {
+            check.removed.push(member.clone());
+            check.dropped.push(recorded);
+            check.members.push(lines);
+            return Ok(None);
+        }
+        LedgerDrop::Unproven { write, parent } => {
+            check.unproven.push(UnprovenDrop {
+                member: recorded,
+                release: write.name.clone(),
+                write: RecordedWrite {
+                    kind: write.kind,
+                    commit: write.commit.clone(),
+                },
+                parent,
+            });
+            check.members.push(lines);
+            return Ok(None);
+        }
+    }
+    match member_reference(repo, baseline, member) {
+        MemberReference::Held(write) => {
+            let held = repo.member_lines(&recorded.name, (base, member), &write.commit)?;
+            lines.carry_forward(&held);
+        }
+        MemberReference::Absent(write) => {
+            check.unread.push(UnreadMember {
+                member: recorded,
+                release: write.name.clone(),
+                write: RecordedWrite {
+                    kind: write.kind,
+                    commit: write.commit.clone(),
+                },
+            });
+            check.members.push(lines);
+            return Ok(None);
+        }
+        MemberReference::CarriesNothing => {}
+    }
+    Ok(Some((recorded, lines)))
+}
+
+/// Whether a recorded member that the subject lacks a line of is a drop
+/// that a recorded write made ([`ledger_drop`]).
+enum LedgerDrop<'b> {
+    /// No recorded write removed it, or a remaining parent of the write that
+    /// did holds it in its history: no drop, and it is read against the
+    /// newest recorded write that lists it ([`member_reference`]).
+    NoDrop,
+    /// A recorded write removed it, and no remaining parent of that write
+    /// holds it in its history.
+    Drop,
+    /// A recorded write, `write`, removed it, and no remaining parent of it
+    /// that this repository holds holds the member; `parent`, a remaining
+    /// parent this repository does not hold, may: nothing proves the drop.
+    Unproven {
+        write: &'b RecordedCut,
+        parent: CommitId,
+    },
+}
+
+/// Whether the recorded member at `member` is a drop for the release being
+/// checked, read from the commits that `baseline`'s writes record, never
+/// from a bookmark ([`LedgerDrop`]).
+///
+/// It is one where a recorded write removed it from the parent list of the
+/// write before it and no later write lists it again
+/// ([`CompositionBaseline::removal`]), and the Git history of no remaining
+/// parent of that write, read in this repository, holds it. A remaining
+/// parent that holds it still carries it, so its lost line is a loss. A
+/// drop is stated with `--allow-drop` in every clone, whether or not the
+/// clone holds the writes that listed and removed the member: their parent
+/// lists are the ledger's. Where this repository does not hold a remaining
+/// parent, and none it holds holds the member, nothing proves the drop.
+fn ledger_drop<'b>(
+    repo: &Repo,
+    baseline: &'b CompositionBaseline,
+    member: &CommitId,
+) -> Result<LedgerDrop<'b>, jj::JjError> {
+    let Some(write) = baseline.removal(member) else {
+        return Ok(LedgerDrop::NoDrop);
+    };
+    let mut absent = None;
+    for parent in &write.parents {
+        if repo.resolve_commit(parent.as_str()).is_err() {
+            absent.get_or_insert(parent);
+        } else if repo.is_ancestor(member, parent)? {
+            return Ok(LedgerDrop::NoDrop);
+        }
+    }
+    let found = absent.map_or(LedgerDrop::Drop, |parent| LedgerDrop::Unproven {
+        write,
+        parent: parent.clone(),
+    });
+    Ok(found)
 }
 
 /// What a recorded member's lost lines are read against

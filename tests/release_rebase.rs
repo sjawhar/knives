@@ -1677,8 +1677,8 @@ fn commit_files(
 /// W0, a cut of `feat/alpha`, pushed and recorded; then P, published by hand
 /// as two commits of one parent each on W0 (`fix-one.txt`, then
 /// `fix-two.txt`) and tagged, and recorded with `cut --at P`: a recorded
-/// release of plain commits, which merges no member, as oh-my-pi's
-/// `7d9fff6d326b` is on `75472ffb259d`. Returns the lab, its home, P and
+/// release of plain commits, which merges no member. Returns the lab, its
+/// home, P and
 /// `c1`, P's first plain commit.
 fn recorded_plain_commit_release() -> (
     Lab,

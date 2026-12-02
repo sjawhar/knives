@@ -1267,7 +1267,7 @@ impl UnpushedCut {
 /// A fixed release branch cut by knives and pushed; then the branch composed
 /// by hand of the previous cut, `feat/alpha`, `feat/beta` and `feat/gamma`;
 /// then a cut of the three members alone that the publish remote's history
-/// does not hold, as Cut8's dc16713e. A fixed branch's cut now records only
+/// does not hold. A fixed branch's cut now records only
 /// the publish remote's commit, so that cut is made by pushing a composition
 /// afresh of the three members and recording it, then pushing the
 /// composition by hand over it: the remote's history no longer holds it.
@@ -1669,8 +1669,7 @@ fn fast_forward_elsewhere(
 /// made a fast-forward of P and adopted, which replaces A1, pushed as
 /// `release-candidate`. The work checkout fetches A2, forgets
 /// `release-candidate` and abandons A2, so nothing keeps it visible; it
-/// never holds E or A1. It is `sami`'s shape, where 33cb99b8a74a replaces
-/// 1ea048f47de5, which replaces dbeb0862b91c.
+/// never holds E or A1.
 fn adopt_chain_lab(edit: bool) -> AdoptChain {
     let (lab, home, cut) = first_fixed_cut();
     lab.branch("feat/gamma", "gamma.txt", "gamma\n");
@@ -1808,7 +1807,7 @@ fn assert_chain_corrected(corrected: &std::process::Output, state: &AdoptChain, 
 #[test]
 fn a_fixed_cut_with_corrects_withdraws_an_adopt_chain_whose_earlier_commits_this_clone_does_not_hold()
  {
-    // Given: [`adopt_chain_lab`] with its edit, `sami`'s shape: the newest
+    // Given: [`adopt_chain_lab`] with its edit: the newest
     // recorded write is an adopt that replaces an adopt, which replaces an
     // edit, which names no write it replaces. The publish remote held none
     // of the three, and this clone holds only the newest, which nothing
@@ -2490,7 +2489,7 @@ fn a_fixed_cut_records_a_member_merged_into_the_previous_cut_as_a_member() {
 #[test]
 fn a_fixed_cut_records_members_built_on_releases_beside_the_unrecorded_release_they_follow() {
     // Given: [`first_fixed_cut`] W1; P8 composed by hand of W1 and
-    // `feat/gamma`, pushed and not recorded; then P9, oh-my-pi's Cut9 shape:
+    // `feat/gamma`, pushed and not recorded; then P9:
     // a merge of P8, `feat/d1`, a merge of `feat/y` into P8, and `fix/d2`, a
     // commit on W1; pushed. Every parent of P9 descends from W1.
     let (lab, home, w1) = first_fixed_cut();
@@ -2693,8 +2692,8 @@ fn cut_dropping(lab: &Lab, home: &tempfile::TempDir, drops: &[String]) -> std::p
 fn a_fixed_cut_lacking_a_fix_past_its_newest_write_records_it_then_names_a_fix_forward() {
     // Given: a fixed release branch cut of `feat/alpha` and `feat/beta`,
     // fixed by hand in place and adopted, the newest recorded write, and
-    // pushed; then the branch published outside knives on that adopt, as
-    // oh-my-pi's Cut9 is on its Cut7: a merge of the adopt and `feat/gamma`
+    // pushed; then the branch published outside knives on that adopt: a
+    // merge of the adopt and `feat/gamma`
     // whose own tree changes the fixed file, pushed.
     let lab = Lab::new();
     lab.branch("feat/alpha", "alpha.txt", "alpha\n");

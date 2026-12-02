@@ -191,8 +191,8 @@ fn recipe_publish(lab: &Lab, home: &tempfile::TempDir) -> CommitId {
 #[test]
 fn a_landing_placed_first_by_the_fast_forward_recipe_stays_a_member_through_two_edits() {
     // Given: W0, a cut of `feat/alpha`, pushed; a release composed by hand
-    // of W0, then `feat/land` (a commit on W0, as 26 of oh-my-pi Cut10's 27
-    // members are built on a recorded write), then `feat/beta`, pushed and
+    // of W0, then `feat/land` (a commit on W0, a member built on a recorded
+    // write), then `feat/beta`, pushed and
     // recorded by the cut; `feat/gamma` included and published by
     // releases.md's fast-forward recipe, so `feat/land` is the published
     // commit's first parent; then `feat/delta` included (edit 1).
@@ -584,8 +584,8 @@ fn a_fix_forward_that_drops_a_line_of_the_newest_writes_member_is_refused() {
 fn the_remedy_on_a_fresh_published_composition_records_it_then_the_fix_forward_as_its_carrier() {
     // Given: W0, a cut of `feat/alpha`, pushed; `feat/beta` included, the
     // newest write, never pushed; then `integration` composed afresh by hand
-    // of `feat/alpha` and `feat/gamma`, which holds no recorded write, as
-    // oh-my-pi's Cut7 was, and pushed.
+    // of `feat/alpha` and `feat/gamma`, which holds no recorded write, and
+    // pushed.
     let lab = Lab::new();
     lab.branch("feat/alpha", "alpha.txt", "alpha\n");
     let home = fixed_home(&lab);
@@ -678,8 +678,8 @@ fn commit_files(lab: &Lab, name: &str, base: &str, files: &[(&str, &str)]) -> Co
 }
 
 /// W0, a cut of `feat/alpha`, pushed; then P1, published by hand as a merge
-/// of W0 and `feat/beta`, a release the ledger never records, as oh-my-pi's
-/// Cut10 is. Returns the lab, its home and P1.
+/// of W0 and `feat/beta`, a release the ledger never records. Returns the
+/// lab, its home and P1.
 fn unrecorded_release_over_the_first_cut() -> (Lab, tempfile::TempDir, CommitId) {
     let lab = Lab::new();
     lab.branch("feat/alpha", "alpha.txt", "alpha\n");
@@ -700,7 +700,7 @@ fn an_unrecorded_release_under_the_published_commit_is_refused_until_it_is_recor
         // branch at P1, and `feat/land`, a landing on W0 whose bookmark is
         // gone; then P2 published by hand as a merge of P1 and the landing,
         // P1 first (a compose script's order) or last (knives' fast-forward
-        // recipe's), as oh-my-pi's Cut11 is over Cut10.
+        // recipe's).
         let (lab, home, p1) = unrecorded_release_over_the_first_cut();
         lab.jj_work(["bookmark", "create", "lane/base", "-r", p1.as_str()]);
         let w0 = release_parents(&lab, p1.as_str())[0].clone();
@@ -761,8 +761,8 @@ fn an_unrecorded_release_under_the_published_commit_is_refused_until_it_is_recor
 
 #[test]
 fn a_merge_landing_with_no_ref_placed_first_is_refused_never_read_as_a_carrier() {
-    // Given: W1, a cut of `feat/alpha`, pushed; a landing made as oh-my-pi's
-    // are, a merge of W1 (first) and `feat/x`'s line, with no ref of its
+    // Given: W1, a cut of `feat/alpha`, pushed; a landing, a merge of W1
+    // (first) and `feat/x`'s line, with no ref of its
     // own; the release published by hand as a merge of that landing (placed
     // first) and `feat/beta`. A parent count cannot tell it from a release
     // made as a merge on W1.
@@ -1322,7 +1322,7 @@ fn a_record_on_the_newest_write_is_not_held_to_a_line_that_write_already_lacked(
     // hand as a merge of W1 and `feat/gamma` without `alpha two`, recorded
     // with `--allow-loss`; then P2, published by hand as a merge of P1 and
     // `feat/zeta`, a branch on the trunk, that keeps P1's tree: the shape of
-    // the next release on oh-my-pi's Cut13 with a member off the trunk.
+    // the next release with a member off the trunk.
     let lab = Lab::new();
     lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
     let home = fixed_home(&lab);
@@ -2043,7 +2043,7 @@ fn a_cut_reads_a_previous_cut_member_against_the_newest_write_that_lists_it() {
 
 #[test]
 fn a_cut_reads_a_member_held_through_a_stacked_release_against_the_write_that_lists_it() {
-    // Given: the shape of `sami` — W1 cut of `feat/alpha` (`alpha one`,
+    // Given: W1 cut of `feat/alpha` (`alpha one`,
     // `alpha two`) and `feat/beta`, pushed; an edit after W1 (an adopted
     // hand edit that drops `alpha two` while still listing `feat/alpha`),
     // pushed; then a stacked release `feat/stack` descending from `feat/alpha`
@@ -2295,8 +2295,8 @@ fn a_member_the_commit_merges_records_its_lost_lines_with_their_release_and_reas
     assert!(out.contains(p.short()), "{out}");
     assert_eq!(entries(&home).len(), before, "{out}");
 
-    // When: cut with `--allow-loss 'review: dispatch://INFRA-4056'`.
-    let reason = "review: dispatch://INFRA-4056";
+    // When: cut with `--allow-loss 'review: the loss is intended'`.
+    let reason = "review: the loss is intended";
     let recorded = knives_release(&lab, &home, &["cut", "--allow-loss", reason]);
     let out = both(&recorded);
 
@@ -3323,13 +3323,13 @@ fn a_fixed_branchs_cut_records_its_published_commit_as_it_is_and_names_its_false
 }
 
 // ---------------------------------------------------------------------------
-// A missed release made of plain commits (INFRA-7272, the sixth part)
+// A missed release made of plain commits
 // ---------------------------------------------------------------------------
 
 /// W0, a cut of `feat/alpha`, pushed and recorded; then P, published by hand
 /// as two commits of one parent each on W0 (`fix-one.txt`, then
 /// `fix-two.txt`), the head of the branch `fix/two`, and tagged: no merge,
-/// so it merges no member, as oh-my-pi's `7d9fff6d326b` is on `75472ffb259d`.
+/// so it merges no member.
 /// Returns the lab, its home, W0 and P.
 fn plain_commit_release_on_the_first_cut() -> (Lab, tempfile::TempDir, CommitId, CommitId) {
     let lab = Lab::new();
