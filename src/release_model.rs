@@ -2029,8 +2029,7 @@ fn adopted_fix_parts<'a>(entry: &'a Entry, release: &str) -> Option<(&'a str, &'
 /// Every earlier write of one release name.
 ///
 /// That is each commit the ledger records as a cut or an edit of the name
-/// ([`recorded_writes`]), the publish remote's commit of the name as the
-/// caller reads that ref, every visible rewrite of either
+/// ([`recorded_writes`]), every visible rewrite of one
 /// ([`Repo::rewrites_of`]), every visible commit whose change id a
 /// recorded cut or edit event names, and every parent a recorded event lists
 /// with the carrier label ([`carrier_label`]).
@@ -2044,12 +2043,26 @@ fn adopted_fix_parts<'a>(entry: &'a Entry, release: &str) -> Option<(&'a str, &'
 /// never share a change id, and neither test can take a member for a write.
 /// A recorded write this repository does not hold is no commit here; its id
 /// still marks it a write where a recorded parent set names it.
+///
+/// The publish remote's commit of the name is an earlier write only where an
+/// event records it, as one of the above; where the ledger records no write
+/// of the name at all, as for a fork whose ledger predates knives, so there
+/// is no order of writes to break; or where it is a commit made on top of the
+/// release: its every parent is one of the above, so it holds no member of
+/// its own, no cut can record it, and the `adopt` of the release made again
+/// on it records it under the carrier label. A release published by hand
+/// that no event records, over a name the ledger records writes of, is none:
+/// read as a carrier, an `adopt` or an edit over it left it out of the
+/// parent set it recorded, so the ledger never held that release, and the
+/// order of its writes broke. Every edit and `adopt` of a fixed branch
+/// refuses such a commit until a cut records it
+/// ([`crate::commands::release::unrecorded_published_refusal`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EarlierWrites {
     /// The writes this repository holds, each once: recorded writes newest
-    /// first ([`recorded_write_events`]), then the published commit, each
-    /// followed by its rewrites, then the copies found by a recorded change
-    /// id.
+    /// first ([`recorded_write_events`]), each followed by its rewrites, then
+    /// the copies found by a recorded change id, then the publish remote's
+    /// commit where it is one, with its rewrites.
     held: Vec<CommitId>,
     /// Every recorded write's commit, held here or not.
     recorded: Vec<CommitId>,
@@ -2064,7 +2077,8 @@ pub struct EarlierWrites {
 }
 
 impl EarlierWrites {
-    /// The earlier writes of `release`.
+    /// The earlier writes of `release`, `published` its publish remote's
+    /// commit as the caller reads that ref.
     pub fn read(
         repo: &Repo,
         release: &str,
@@ -2089,12 +2103,7 @@ impl EarlierWrites {
                 }
             }
         }
-        for commit in writes
-            .recorded
-            .clone()
-            .into_iter()
-            .chain(published.cloned())
-        {
+        for commit in writes.recorded.clone() {
             if writes.held.contains(&commit) || repo.resolve_commit(commit.as_str()).is_err() {
                 continue;
             }
@@ -2105,7 +2114,30 @@ impl EarlierWrites {
         for change in writes.changes.clone() {
             writes.push_held(repo.visible_commits_of_change(&change)?);
         }
+        if let Some(published) = published {
+            writes.push_published(repo, published)?;
+        }
         Ok(writes)
+    }
+
+    /// Hold `published`, the publish remote's commit of the name, where no
+    /// event records it, only where the ledger records no write of the name,
+    /// or as a commit made on top of the release: every parent of it is
+    /// already an earlier write.
+    fn push_published(&mut self, repo: &Repo, published: &CommitId) -> Result<(), jj::JjError> {
+        if self.contains(published) || repo.resolve_commit(published.as_str()).is_err() {
+            return Ok(());
+        }
+        if !self.recorded.is_empty() {
+            let parents = repo.parent_commits(published.as_str())?;
+            if parents.is_empty() || !parents.iter().all(|parent| self.contains(parent)) {
+                return Ok(());
+            }
+        }
+        let rewrites = repo.rewrites_of(published.as_str())?;
+        self.held.push(published.clone());
+        self.push_held(rewrites);
+        Ok(())
     }
 
     fn push_held(&mut self, commits: Vec<CommitId>) {
@@ -2536,7 +2568,7 @@ mod carrier_tests {
     }
 
     #[test]
-    fn earlier_writes_of_the_name_its_published_commit_and_a_rewrite_are_carriers() {
+    fn earlier_writes_and_a_rewrite_are_carriers_and_an_unrecorded_published_commit_is_not() {
         // Given: a recorded cut and two recorded edits of the release, the
         // second edit since reworded (its recorded id hidden, its rewrite
         // visible), and the publish remote at a fourth commit no event names.
@@ -2594,10 +2626,53 @@ mod carrier_tests {
             .expect("read earlier writes")
             .carriers(&parents);
 
-        // Then: the cut, the edit, the published commit and the rewrite of
-        // the reworded edit are each one, in the release's parent order; the
-        // member is not.
-        assert_eq!(found, [cut, edit, published, rewrite]);
+        // Then: the cut, the edit and the rewrite of the reworded edit are
+        // each one, in the release's parent order; the member is not, and
+        // nor is the published commit, a release on its own parents that no
+        // event records.
+        assert_eq!(found, [cut, edit, rewrite]);
+    }
+
+    #[test]
+    fn a_published_commit_no_event_records_is_a_carrier_only_over_earlier_writes_or_no_record() {
+        // Given: a recorded cut; a release published by hand on its own
+        // parents, which no event records; and a resolution made on top of
+        // the cut, which no event records either.
+        let _environment = crate::config::test_support::environment_lock();
+        let directory = tempfile::tempdir().expect("create test directory");
+        let path = repository(directory.path(), &["member", "cut", "published"]);
+        run_jj(&path, &["new", "-r", "cut", "-m", "a resolution on top"]);
+        run_jj(&path, &["bookmark", "create", "resolution", "-r", "@"]);
+        run_jj(&path, &["new", "-r", "root()"]);
+        let (cut, published) = (at(&path, "cut"), at(&path, "published"));
+        let resolution = at(&path, "resolution");
+        let entries = [event(
+            RELEASE,
+            format!(
+                "cut {RELEASE} as {} with 1 parent(s): feat/member",
+                cut.short()
+            ),
+            &cut,
+        )];
+        let parents = [at(&path, "member"), published.clone(), resolution.clone()];
+        let opened = Repo::open(&path).expect("open test repository");
+
+        // When: the release's parents are read for carriers with the publish
+        // remote at the release published by hand, then at the resolution;
+        // then at the release published by hand with no event of the name.
+        let carriers = |entries: &[Entry], remote: &CommitId| {
+            EarlierWrites::read(&opened, RELEASE, entries, Some(remote))
+                .expect("read earlier writes")
+                .carriers(&parents)
+        };
+
+        // Then: the release published by hand is no carrier; the resolution,
+        // whose every parent is the recorded cut, is one; and where the
+        // ledger records no write of the name, the publish remote's commit
+        // is one.
+        assert_eq!(carriers(&entries, &published), Vec::<CommitId>::new());
+        assert_eq!(carriers(&entries, &resolution), [resolution]);
+        assert_eq!(carriers(&[], &published), [published]);
     }
 
     #[test]

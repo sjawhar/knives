@@ -722,7 +722,8 @@ pub enum ReleaseAction {
     /// history, never a later one, and every reader then takes it as older
     /// than the writes that descend from it. A parent
     /// that is an earlier write of the branch (the ledger records it, or it is
-    /// the publish remote's commit) is a carrier, and every other parent a
+    /// the publish remote's commit made on top of such writes, or of a branch
+    /// the ledger records no write of) is a carrier, and every other parent a
     /// member. Where no parent is such a write and a parent holds one, the cut
     /// refuses and names that parent: it may be a release published on that
     /// write and never recorded (record it first with `--at`), or a member.
@@ -944,7 +945,10 @@ pub enum ReleaseAction {
     /// commit and moves no bookmark: the record is a ledger event, and
     /// earlier writes of the name that nothing rests on are abandoned. A name
     /// the ledger records no cut of, a release cut outside knives, is
-    /// recorded first with `knives release cut NAME --at <commit>`.
+    /// recorded first with `knives release cut NAME --at <commit>`. On a fixed
+    /// release branch, so is a publish remote's commit that no event records:
+    /// until `knives release cut --at <commit>` records it, `adopt` and every
+    /// edit refuse.
     ///
     /// A knives write that `jj describe`, `jj sign`, `jj metaedit` or a push
     /// that signs rewrote has a new commit id, with the same change, parents

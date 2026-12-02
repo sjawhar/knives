@@ -97,9 +97,9 @@ struct ReleaseInHand {
 
 impl ReleaseInHand {
     /// Read the release's members and carriers, the carriers from the
-    /// ledger's writes of the name and `published`, the publish remote's
-    /// commit of it in jj's view; and its trunk positions from `tips`, every
-    /// bookmark the caller read.
+    /// ledger's writes of the name, with `published`, the publish remote's
+    /// commit of it in jj's view, only where it is one ([`EarlierWrites`]);
+    /// and its trunk positions from `tips`, every bookmark the caller read.
     fn read(
         opened: &knives::jj::Repo,
         entry: &knives::config::RepoEntry,
@@ -564,18 +564,24 @@ pub(crate) fn announce_unchecked(
     release::unchecked_suffix(standing)
 }
 
-/// Refuse, saying why, an edit or a rebase of the release in hand that
+/// Refuse, saying why, an edit or a rebase of a fixed release branch whose
+/// publish remote's commit no event records
+/// ([`release::unrecorded_published_refusal`]), of the release in hand that
 /// carries a change knives did not write or adopt ([`refuse_unrecorded`]),
-/// or one that is published ([`published_refusal`]): `Err` after refusing,
-/// otherwise the mark the write's event ends with ([`announce_unchecked`]).
-/// `verb` names the write refused, and `moving` is the gerund and the
-/// imperative of the move a published release refuses.
+/// or of one that is published ([`published_refusal`]): `Err` after
+/// refusing, otherwise the mark the write's event ends with
+/// ([`announce_unchecked`]). `verb` names the write refused, and `moving` is
+/// the gerund and the imperative of the move a published release refuses.
 pub(crate) fn refuse_edit_in_hand(
     (repo, verb): (&RepoName, &str),
     entry: &knives::config::RepoEntry,
     in_hand: &release::InHand<'_>,
     moving: (&str, &str),
 ) -> anyhow::Result<Result<String, Exit>> {
+    if let Some(refusal) = release::unrecorded_published_refusal(in_hand, entry) {
+        println!("{repo}: {verb} refused, nothing written: {refusal}");
+        return Ok(Err(Exit::Incomplete));
+    }
     let standing = match refuse_unrecorded((repo, verb), entry, in_hand)? {
         Ok(standing) => standing,
         Err(exit) => return Ok(Err(exit)),
@@ -1270,8 +1276,8 @@ fn hidden_lines(repo: &RepoName, release: &str, hidden: &[knives::jj::HiddenHead
 }
 
 /// Every earlier write of `release` ([`EarlierWrites`]): the fork's ledger's
-/// writes of the name, and the publish remote's commit of it in `opened`'s
-/// view.
+/// writes of the name, with the publish remote's commit of it in `opened`'s
+/// view only where it is one.
 pub(crate) fn release_writes(
     fork: &Fork<'_>,
     opened: &knives::jj::Repo,

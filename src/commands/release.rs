@@ -1789,6 +1789,41 @@ pub fn in_hand_refusal(
     )))
 }
 
+/// Why an edit or an `adopt` of a fixed release branch refuses over the
+/// publish remote's commit of it, as one line after the repository's name, or
+/// `None` when it does not.
+///
+/// It refuses where that commit is no earlier write of the name
+/// ([`EarlierWrites`], read with it): no event records it, while the ledger
+/// records writes of the name, so it is a release published without knives.
+/// A write over it records a parent set that leaves that release out, so the
+/// ledger would never hold the release, and its writes would no longer read
+/// in the order of their history. `knives release cut --at <commit>` records
+/// it first. A name the ledger records no write of is not refused, its
+/// publish remote's commit being an earlier write, so a fork whose ledger
+/// predates knives is not blocked ([`InHandWrite::NoRecord`]); and a dated or
+/// series release, whose every cut takes a new name, is not either.
+pub fn unrecorded_published_refusal(release: &InHand<'_>, entry: &RepoEntry) -> Option<String> {
+    let InHand {
+        name,
+        writes,
+        published,
+        ..
+    } = *release;
+    let published = published?;
+    if !matches!(entry.release_scheme(), ReleaseScheme::Fixed(_)) || writes.contains(published) {
+        return None;
+    }
+    // The release is a name read from the repository.
+    let shown = crate::ledger::inline_human_text(name);
+    Some(format!(
+        "{shown}@{} is {p}, a published release that no ledger event records, and a write over \
+         it would leave it out of the ledger: record it first with `knives release cut --at {p}`",
+        entry.publish_remote(),
+        p = published.short()
+    ))
+}
+
 /// How the release a cut is held against stands, for its carried rows
 /// ([`carried_row`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2549,16 +2584,16 @@ fn composing_parents(
 /// Gather the parents, holders, and optional content audit for a named release.
 ///
 /// `ledger` is the fork's ledger: the writes it records under the name, with
-/// the publish remote's commit of it, are the carriers a row labels
-/// ([`EarlierWrites`]). `verify` reads each member's own lines (`--verify`),
-/// each from its base ([`member_base`]), against the release it replaced,
-/// never a later one ([`release_replaced`]). A member that release holds
-/// and that lacks only lines that release also lacks is carried from it,
-/// and the report says so per member; a member whose lines the tree does
-/// not hold otherwise reads as missing, however the release came to drop
-/// them. A release whose commit is a hand edit on top of its cut is
-/// verified through that cut's parents ([`composing_parents`]): its rows
-/// are those, and a note says so.
+/// the publish remote's commit of it where it is one, are the carriers a row
+/// labels ([`EarlierWrites`]). `verify` reads each member's own lines
+/// (`--verify`), each from its base ([`member_base`]), against the release
+/// it replaced, never a later one ([`release_replaced`]). A member that
+/// release holds and that lacks only lines that release also lacks is
+/// carried from it, and the report says so per member; a member whose lines
+/// the tree does not hold otherwise reads as missing, however the release
+/// came to drop them. A release whose commit is a hand edit on top of its
+/// cut is verified through that cut's parents ([`composing_parents`]): its
+/// rows are those, and a note says so.
 pub fn gather_members(
     opened: &Repo,
     fork: &Fork<'_>,

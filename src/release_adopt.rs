@@ -960,6 +960,15 @@ fn adopt(
     // record of a release that a newer write descends from.
     order_writes_by_history(&held.opened, &fork.entry.release_scheme(), &mut ledger)?;
     let writes = EarlierWrites::read(&held.opened, &held.name, &ledger, held.published.as_ref())?;
+    // The fast-forward over a published release that no event records gives
+    // the commit that release as a parent, and the adopt would record it as
+    // a carrier, never as a release: so it waits for that release's record.
+    if let Some(refusal) =
+        release::unrecorded_published_refusal(&held.in_hand(&ledger, &writes), fork.entry)
+    {
+        println!("{repo}: adopt refused, nothing written: {refusal}");
+        return Ok(Exit::Incomplete);
+    }
     match held.standing((&ledger, &writes))? {
         release::InHandWrite::NoRecord => {
             println!(
