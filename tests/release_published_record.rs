@@ -1719,9 +1719,10 @@ fn at_records_only_a_commit_the_publish_remote_holds_newer_than_the_newest_write
 }
 
 /// Record a published commit whose lost line a refusal names, using whichever
-/// waiver flag the refusal offers (`--allow-loss` on the branch, or the named
-/// `--allow-drop` on main) so fixtures that precede the test's subject work on
-/// both.
+/// waiver flag the refusal offers: `--allow-loss`, or else the named
+/// `--allow-drop` that a `src/` with no `--allow-loss` offers. The fallback
+/// lets these tests run over `main`'s `src/` as a negative control: the
+/// fixtures that precede each test's subject still build there.
 fn cut_allowing_loss_fixture(lab: &Lab, home: &tempfile::TempDir, reason: &str) -> CommitId {
     let refused = knives_release(lab, home, &["cut"]);
     let out = both(&refused);
@@ -1747,14 +1748,11 @@ fn cut_allowing_loss_fixture(lab: &Lab, home: &tempfile::TempDir, reason: &str) 
     )
 }
 
-/// A cut of `feat/alpha` (`alpha one`, `alpha two`), pushed; P1 published by
-/// hand as a merge of W1 and `feat/gamma` without `alpha two`, and recorded;
-/// `include feat/zeta` (an edit listing only its parents), pushed; and P2
-/// published by hand as a merge of that edit and `feat/eta` with `edit` run on
-/// it. Returns the lab, home, P1, P2 and `feat/alpha`.
-fn member_absent_in_previous_cut_then_edit(
-    edit: impl FnOnce(&std::path::Path),
-) -> (Lab, tempfile::TempDir, CommitId, CommitId, CommitId) {
+/// A cut of `feat/alpha` (`alpha one`, `alpha two`), W1, pushed; P1 published
+/// by hand as a merge of W1 and `feat/gamma` without `alpha two`, and
+/// recorded; and `include feat/zeta` (an edit listing only its parents),
+/// pushed. Returns the lab, home, P1, the edit's commit and `feat/alpha`.
+fn p1_recorded_then_included() -> (Lab, tempfile::TempDir, CommitId, CommitId, CommitId) {
     let lab = Lab::new();
     lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
     let alpha = commit_at(&lab, "feat/alpha");
@@ -1778,6 +1776,16 @@ fn member_absent_in_previous_cut_then_edit(
         both(&included)
     );
     let edit_commit = publish(&lab);
+    (lab, home, p1, edit_commit, alpha)
+}
+
+/// [`p1_recorded_then_included`], then P2 published by hand as a merge of
+/// that edit and `feat/eta` with `edit` run on it. Returns the lab, home,
+/// P1, P2 and `feat/alpha`.
+fn member_absent_in_previous_cut_then_edit(
+    edit: impl FnOnce(&std::path::Path),
+) -> (Lab, tempfile::TempDir, CommitId, CommitId, CommitId) {
+    let (lab, home, p1, edit_commit, alpha) = p1_recorded_then_included();
     lab.branch("feat/eta", "eta.txt", "eta\n");
     let p2 = compose(&lab, &[edit_commit.as_str(), "feat/eta"], edit);
     publish(&lab);
@@ -1816,11 +1824,8 @@ fn release_in(
     dir: &std::path::Path,
     args: &[&str],
 ) -> std::process::Output {
-    let all: Vec<&str> = ["--text", "release", "--repo", "demo"]
-        .into_iter()
-        .chain(args.iter().copied())
-        .collect();
-    lab::knives_command(dir, home.path(), lab.temp_path(), &all)
+    lab::release_command(lab, home, lab::ReleaseOutput::Text, args)
+        .current_dir(dir)
         .output()
         .expect("run knives release in clone")
 }
@@ -1866,8 +1871,7 @@ fn fresh_clone(lab: &Lab, name: &str) -> std::path::PathBuf {
 /// write it replaces, `members` its member parents (an empty branch names a
 /// parent with no bookmark) and `carrier` its fast-forward parent. A fixture
 /// writes it where knives refuses to adopt over an unrecorded published
-/// carrier, as the adopt of `sami`'s 75472ffb259d was written before that
-/// refusal existed.
+/// carrier.
 fn append_adopt_event(
     lab: &Lab,
     home: &tempfile::TempDir,
@@ -1992,8 +1996,7 @@ fn missed_releases_under_adopt_tagging(
 }
 
 /// Assert a refusal for lost lines of a merged member offers `--allow-loss`,
-/// never `--allow-drop`, and names no `dropped` member (part 3 negative-control
-/// assertion first).
+/// never `--allow-drop`, and names no `dropped` member.
 fn assert_refuses_offering_allow_loss(output: &std::process::Output, context: &str) -> String {
     let out = both(output);
     assert!(
@@ -2005,7 +2008,7 @@ fn assert_refuses_offering_allow_loss(output: &std::process::Output, context: &s
 }
 
 // ---------------------------------------------------------------------------
-// INFRA-7272 part 2: The reference of a member
+// The reference of a member
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -2200,28 +2203,7 @@ fn a_published_parent_read_against_a_listing_write_this_clone_lacks_is_refused_n
     // hand as a merge of that edit and `feat/alpha` itself without `alpha
     // two`, so a member parent of P2 lacks a line; and a second clone that
     // holds P2, the edit and `feat/alpha`, but not P1.
-    let lab = Lab::new();
-    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
-    let home = fixed_home(&lab);
-    let first = knives_release(&lab, &home, &["cut"]);
-    assert!(first.status.success(), "fixture: {}", both(&first));
-    let w1 = publish(&lab);
-    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
-    let p1 = compose(&lab, &[w1.as_str(), "feat/gamma"], |work| {
-        std::fs::write(work.join("alpha.txt"), "alpha one\n").expect("write alpha.txt");
-    });
-    publish(&lab);
-    let recorded_p1 = cut_allowing_loss_fixture(&lab, &home, "fixture: P1 dropped alpha two");
-    assert_eq!(recorded_p1, p1, "fixture: P1 recorded");
-    lab.branch("feat/zeta", "zeta.txt", "zeta\n");
-    let included = knives_release(&lab, &home, &["include", "feat/zeta"]);
-    assert_ne!(
-        included.status.code(),
-        Some(3),
-        "fixture: {}",
-        both(&included)
-    );
-    let edit_commit = publish(&lab);
+    let (lab, home, p1, edit_commit, alpha) = p1_recorded_then_included();
     compose(&lab, &[edit_commit.as_str(), "feat/alpha"], |work| {
         std::fs::write(work.join("alpha.txt"), "alpha one\n").expect("write alpha.txt");
     });
@@ -2246,7 +2228,6 @@ fn a_published_parent_read_against_a_listing_write_this_clone_lacks_is_refused_n
 
     // When: a plain cut runs in the second clone, then the same cut with
     // `--allow-loss`, then with `--allow-drop` naming `feat/alpha`.
-    let alpha = commit_at(&lab, "feat/alpha");
     for args in [
         vec!["cut"],
         vec!["cut", "--allow-loss", "review: alpha two left out"],
@@ -2264,7 +2245,7 @@ fn a_published_parent_read_against_a_listing_write_this_clone_lacks_is_refused_n
 }
 
 // ---------------------------------------------------------------------------
-// INFRA-7272 part 3: Lost lines
+// Lost lines
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -2900,7 +2881,7 @@ fn a_member_only_an_unpushed_edit_holds_is_still_recorded_as_dropped() {
 }
 
 // ---------------------------------------------------------------------------
-// INFRA-7272 part 1: Missed releases
+// Missed releases
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -3118,7 +3099,7 @@ fn at_records_a_missed_release_while_a_newer_unpublished_write_stands() {
 }
 
 // ---------------------------------------------------------------------------
-// INFRA-7272 part 4: No write over an unrecorded release
+// No write over an unrecorded release
 // ---------------------------------------------------------------------------
 
 /// W0 cut of `feat/alpha` and pushed; P1 published by hand as a merge of

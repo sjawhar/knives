@@ -1011,7 +1011,7 @@ pub fn double_cut_findings(
 
 /// The composition a recorded write's ledger event recorded: the previous
 /// cut's ([`last_recorded_cut`]), or the newest write of the series' newest
-/// recorded release ([`newest_release_write`]).
+/// recorded release ([`CompositionBaseline::newest_write`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedCut {
     /// Whether the event records a cut or an edit.
@@ -1367,7 +1367,7 @@ pub struct RecordedWrite {
 /// its last edit is knives' own work, not drift, and a publish remote at an
 /// earlier write is knives' own work an edit has not been pushed over. A
 /// cut's composition gate reads the newest write of the series' newest
-/// release ([`newest_release_write`]) beside the previous cut
+/// release ([`CompositionBaseline::newest_write`]) beside the previous cut
 /// ([`last_recorded_cut`]), so a member an edit dropped is still restated at
 /// the next cut, and a member an edit added is held ([`CompositionBaseline`]).
 pub fn recorded_writes<'a>(
@@ -1444,8 +1444,8 @@ fn write_positions(entries: &[Entry], release: &str) -> Vec<(usize, RecordedWrit
 /// record of a release published under a newer write and recorded after it,
 /// a release the ledger missed (`knives release cut --at`), reads as older
 /// than that write to every reader of the branch's writes: it is never the
-/// newest write ([`recorded_writes`], [`newest_release_write`]), never the
-/// previous cut ([`last_series_cut`]), never the write an `adopt` replaces
+/// newest write ([`recorded_writes`], [`CompositionBaseline::newest_write`]),
+/// never the previous cut ([`last_series_cut`]), never the write an `adopt` replaces
 /// ([`matched_write`]), never the parent set an edit matches a member by
 /// ([`last_recorded_parents`]), and never the write `audit` holds the
 /// branch's refs to.
@@ -1495,7 +1495,8 @@ fn history_moves(
     release: &str,
 ) -> Result<Vec<(usize, usize)>, jj::JjError> {
     // Each write's event index, with its commit where this repository holds
-    // it, in the order of their history so far.
+    // it, by the full id it resolves to, in the order of their history so
+    // far. Held commits are compared by those ids, pair by pair.
     let mut order: Vec<(usize, Option<CommitId>)> = Vec::new();
     for (index, write) in write_positions(entries, release) {
         let held = repo.resolve_commit(write.commit.as_str()).ok();
@@ -1504,7 +1505,7 @@ fn history_moves(
             for (place, (_, earlier)) in order.iter().enumerate() {
                 if let Some(earlier) = earlier
                     && earlier != commit
-                    && repo.is_ancestor(commit, earlier)?
+                    && repo.is_resolved_ancestor(commit, earlier)?
                 {
                     at = place;
                     break;
@@ -1604,32 +1605,6 @@ pub fn ledger_as_of(
     Ok(Some(write))
 }
 
-/// The newest recorded write of the newest release that `entries` record in
-/// the series `scheme`, `except` aside: what a cut is held against beside
-/// the series' previous cut ([`CompositionBaseline`]).
-///
-/// It is the first of the series' writes ([`series_write_events`]): the
-/// newest release's cut, its newest edit or an `adopt`, whichever comes last
-/// in the order of `entries`, which for a fixed branch is the order of the
-/// writes' history ([`order_writes_by_history`]). Under a fixed scheme the
-/// release is the fixed branch, the one name that the scheme owns. The
-/// members are that event's ([`event_members`]), less each parent that its
-/// parent set labels as a carrier ([`carrier_label`]). So a member that
-/// `include` added after the cut is held.
-pub fn newest_release_write(
-    entries: &[Entry],
-    scheme: &ReleaseScheme,
-    except: Option<&str>,
-) -> Option<RecordedCut> {
-    let (name, event, write) = series_write_events(entries, scheme, except).next()?;
-    Some(RecordedCut {
-        kind: write.kind,
-        name: name.to_owned(),
-        commit: write.commit,
-        members: recorded_write_members(event, name),
-    })
-}
-
 /// The members that `event`, a cut or edit event of `release`, records:
 /// its evidence after the write ([`event_members`]), less each parent that
 /// its parent set labels as a carrier ([`carrier_label`]).
@@ -1653,7 +1628,7 @@ pub struct SeriesWrite<'a> {
 /// against, file by file ([`crate::commands::release::adopted_fixes`]).
 ///
 /// They are [`series_write_events`], so the first is the newest recorded
-/// write ([`newest_release_write`]), and each later one is older.
+/// write ([`CompositionBaseline::newest_write`]), and each later one is older.
 pub fn series_writes<'a>(
     entries: &'a [Entry],
     scheme: &ReleaseScheme,
@@ -2412,7 +2387,7 @@ pub fn last_series_cut(entries: &[Entry], entry: &RepoEntry) -> Option<RecordedC
 ///
 /// It is two records: the series' previous cut ([`last_series_cut`]), and
 /// the newest recorded write of the newest release the ledger records in the
-/// series ([`newest_release_write`]). The cut's event restates a member that
+/// series ([`Self::newest_write`]). The cut's event restates a member that
 /// a `drop` removed after that cut; the newest write holds a member that an
 /// `include` added after it. Each member of either record is read against
 /// the newest recorded write of the series that lists it
@@ -2421,6 +2396,16 @@ pub fn last_series_cut(entries: &[Entry], entry: &RepoEntry) -> Option<RecordedC
 #[derive(Debug)]
 pub struct CompositionBaseline {
     pub previous_cut: Option<RecordedCut>,
+    /// The newest recorded write of the newest release that the ledger
+    /// records in the series, `except` aside: the first of [`Self::writes`].
+    /// It is the newest release's cut, its newest edit or an `adopt`,
+    /// whichever comes last in the order of the entries, which for a fixed
+    /// branch is the order of the writes' history
+    /// ([`order_writes_by_history`]). Under a fixed scheme the release is the
+    /// fixed branch, the one name that the scheme owns. The members are that
+    /// event's ([`event_members`]), less each parent that its parent set
+    /// labels as a carrier ([`carrier_label`]). So a member that `include`
+    /// added after the cut is held.
     pub newest_write: Option<RecordedCut>,
     /// Every recorded write of the series, `except` aside, newest first in
     /// the series' one order of writes ([`series_write_events`]), which for a
@@ -2437,17 +2422,18 @@ impl CompositionBaseline {
     /// baseline.
     pub fn read(entries: &[Entry], entry: &RepoEntry, except: Option<&str>) -> Self {
         let scheme = entry.release_scheme();
+        let writes: Vec<RecordedCut> = series_write_events(entries, &scheme, except)
+            .map(|(name, event, write)| RecordedCut {
+                kind: write.kind,
+                name: name.to_owned(),
+                commit: write.commit,
+                members: recorded_write_members(event, name),
+            })
+            .collect();
         Self {
             previous_cut: last_series_cut(entries, entry),
-            newest_write: newest_release_write(entries, &scheme, except),
-            writes: series_write_events(entries, &scheme, except)
-                .map(|(name, event, write)| RecordedCut {
-                    kind: write.kind,
-                    name: name.to_owned(),
-                    commit: write.commit,
-                    members: recorded_write_members(event, name),
-                })
-                .collect(),
+            newest_write: writes.first().cloned(),
+            writes,
         }
     }
 
@@ -2485,21 +2471,20 @@ impl CompositionBaseline {
     /// recorded write descends from, reads each member against a write that
     /// release descends from, never against a later one
     /// ([`Self::listing_write`]). A write this repository does not hold is
-    /// in no history it can read, so it leaves too.
+    /// in no history it can read, so it leaves too. One read of `commit`'s
+    /// history answers for every write ([`Repo::in_history_of`]).
     pub fn keep_writes_in_history_of(
         &mut self,
         repo: &Repo,
         commit: &CommitId,
     ) -> Result<(), jj::JjError> {
-        let mut kept = Vec::with_capacity(self.writes.len());
-        for write in std::mem::take(&mut self.writes) {
-            if let Ok(held) = repo.resolve_commit(write.commit.as_str())
-                && repo.is_ancestor(&held, commit)?
-            {
-                kept.push(write);
-            }
-        }
-        self.writes = kept;
+        let commits: Vec<&CommitId> = self.writes.iter().map(|write| &write.commit).collect();
+        let kept = repo.in_history_of(&commits, commit)?;
+        self.writes = std::mem::take(&mut self.writes)
+            .into_iter()
+            .zip(kept)
+            .filter_map(|(write, kept)| kept.then_some(write))
+            .collect();
         Ok(())
     }
 }

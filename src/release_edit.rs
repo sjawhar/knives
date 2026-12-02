@@ -702,7 +702,11 @@ fn edit_release(
     // ([`release::Fetched::plan`]).
     let _fork = ForkLock::acquire(&fork.upstream)?;
     let opened = knives::jj::Repo::open(&fork.checkout.path)?;
-    let plan = fetched.plan(fork, &consumers)?;
+    // The ledger the plan read, a fixed branch's writes in the order of
+    // their history, so the record of a release that a newer write descends
+    // from is never the newest write, or the parent set a member is matched
+    // by ([`release::Fetched::plan`]).
+    let (plan, ledger) = fetched.plan(fork, &consumers)?;
     if refuse_plan_problems(repo, &plan, change.verb()) {
         return Ok(Exit::Incomplete);
     }
@@ -721,12 +725,6 @@ fn edit_release(
     if !release_is_locally_movable(&opened, repo, &release_name) {
         return Ok(Exit::Incomplete);
     }
-    // The pulled plan refused on any problem this read finds.
-    let mut ledger = Ledger::for_fork(fork).read()?.entries;
-    // A fixed branch's writes are read in the order of their history, so the
-    // record of a release that a newer write descends from is never the
-    // newest write, or the parent set a member is matched by.
-    knives::release_model::order_writes_by_history(&opened, &entry.release_scheme(), &mut ledger)?;
     let tips = opened.bookmark_tips()?;
     let release = ReleaseInHand::read(
         &opened,

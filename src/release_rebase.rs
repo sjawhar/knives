@@ -91,7 +91,10 @@ pub(crate) fn run_rebase(
     // read under it ([`release::Fetched::plan`]).
     let _fork = ForkLock::acquire(&fork.upstream)?;
     let opened = knives::jj::Repo::open(path)?;
-    let plan = fetched.plan(fork, &consumers)?;
+    // The ledger the plan read, a fixed branch's writes in the order of
+    // their history, so the record of a release that a newer write descends
+    // from is never the newest write ([`release::Fetched::plan`]).
+    let (plan, ledger) = fetched.plan(fork, &consumers)?;
     if !plan.problems.is_empty() {
         println!("{}", release::render(&plan));
         return Ok(Exit::Incomplete);
@@ -127,11 +130,6 @@ pub(crate) fn run_rebase(
     ) {
         return Ok(exit);
     }
-    let mut ledger = knives::ledger::Ledger::for_fork(fork).read()?.entries;
-    // A fixed branch's writes are read in the order of their history, so the
-    // record of a release that a newer write descends from is never the
-    // newest write.
-    knives::release_model::order_writes_by_history(&opened, &scheme, &mut ledger)?;
     // An earlier write of the release a fast-forward push gave it is no
     // member: nothing classifies it, and the write before the rebase leaves
     // it out, so the rebase moves the members and the release only.

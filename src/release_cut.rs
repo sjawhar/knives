@@ -62,10 +62,8 @@ pub(crate) enum ReleaseInvocation {
 /// refusal is never told after a line that reads as if the write went ahead.
 pub(crate) struct AllowDrop {
     named: Vec<String>,
-    used: std::cell::RefCell<Vec<bool>>,
-    /// Whether each value names a member whose lines the write lost
-    /// ([`Self::merged`]), which the refusal of an unused value says.
-    merged: std::cell::RefCell<Vec<bool>>,
+    /// What each value of `named` was found to name, in its order.
+    marks: std::cell::RefCell<Vec<Mark>>,
     /// The reason `--allow-loss` gave ([`Self::loss`]).
     loss: Option<String>,
     /// The lines that state what the write goes ahead without
@@ -73,14 +71,23 @@ pub(crate) struct AllowDrop {
     stated: std::cell::RefCell<Vec<String>>,
 }
 
+/// What one value of `--allow-drop` was found to name ([`AllowDrop`]).
+#[derive(Clone, Copy, Default)]
+struct Mark {
+    /// The value names a drop of the write: it is used.
+    used: bool,
+    /// The value names a member whose lines the write lost
+    /// ([`AllowDrop::mark_merged`]), which the refusal of an unused value
+    /// says.
+    merged: bool,
+}
+
 impl AllowDrop {
     pub(crate) fn new(named: Vec<String>, loss: Option<String>) -> Self {
-        let used = std::cell::RefCell::new(vec![false; named.len()]);
-        let merged = std::cell::RefCell::new(vec![false; named.len()]);
+        let marks = std::cell::RefCell::new(vec![Mark::default(); named.len()]);
         Self {
             named,
-            used,
-            merged,
+            marks,
             loss,
             stated: std::cell::RefCell::default(),
         }
@@ -97,9 +104,9 @@ impl AllowDrop {
     /// as used.
     fn names(&self, names: impl Fn(&str) -> bool) -> bool {
         let mut found = false;
-        for (value, used) in self.named.iter().zip(self.used.borrow_mut().iter_mut()) {
+        for (value, mark) in self.named.iter().zip(self.marks.borrow_mut().iter_mut()) {
             if names(value) {
-                *used = true;
+                mark.used = true;
                 found = true;
             }
         }
@@ -114,9 +121,9 @@ impl AllowDrop {
     /// Mark each value that names `commit`, a member whose lines the write
     /// lost, which no value names as a drop: such a value stays unused,
     /// and its refusal names `--allow-loss` ([`Self::settle`]).
-    fn merged(&self, commit: &CommitId) {
-        for (value, merged) in self.named.iter().zip(self.merged.borrow_mut().iter_mut()) {
-            *merged |= names_commit(value, commit);
+    fn mark_merged(&self, commit: &CommitId) {
+        for (value, mark) in self.named.iter().zip(self.marks.borrow_mut().iter_mut()) {
+            mark.merged |= names_commit(value, commit);
         }
     }
 
@@ -138,7 +145,7 @@ impl AllowDrop {
     /// ([`release::CompositionCheck::unread`]): no value names it, and the
     /// fetch of that write is the way on. Nor is a member whose lines the
     /// subject lost ([`release::CompositionCheck::lost`]): each value that
-    /// names one is marked ([`Self::merged`]), and the write goes ahead
+    /// names one is marked ([`Self::mark_merged`]), and the write goes ahead
     /// over it only where `--allow-loss` gives the reason.
     fn names_every(&self, held: HeldRecords<'_>, check: &release::CompositionCheck) -> bool {
         let mut every = check.unread.is_empty();
@@ -146,7 +153,7 @@ impl AllowDrop {
             every &= self.commit(&member.commit);
         }
         for lost in &check.lost {
-            self.merged(&lost.member.commit);
+            self.mark_merged(&lost.member.commit);
         }
         every &= check.lost.is_empty() || self.loss.is_some();
         for fix in &check.dropped_fixes {
@@ -172,13 +179,12 @@ impl AllowDrop {
     /// a member whose lines the write lost; otherwise each stated line
     /// ([`Self::state`]), printed now, and `None`.
     fn settle(&self, repo: &RepoName) -> Option<Exit> {
-        let (used, merged) = (self.used.borrow(), self.merged.borrow());
         let unused: Vec<(String, bool)> = self
             .named
             .iter()
-            .zip(used.iter().zip(merged.iter()))
-            .filter(|(_, (used, _))| !**used)
-            .map(|(value, (_, merged))| (shell_word(value), *merged))
+            .zip(self.marks.borrow().iter())
+            .filter(|(_, mark)| !mark.used)
+            .map(|(value, mark)| (shell_word(value), mark.merged))
             .collect();
         if unused.is_empty() {
             for line in self.stated.borrow_mut().drain(..) {
@@ -302,7 +308,11 @@ pub(crate) fn run_release(
             .transpose()?,
     );
     let opened = knives::jj::Repo::open(path)?;
-    let (mut worst, pins) = release_plan_exit(fork, fetched, &consumers, &opened)?;
+    // The ledger the plan read, a fixed branch's writes in the order of
+    // their history, so a release recorded after a newer write that
+    // descends from it is never read as the newest write or the previous
+    // cut ([`release::Fetched::plan`]).
+    let (mut worst, pins, mut ledger) = release_plan_exit(fork, fetched, &consumers, &opened)?;
     if worst == Exit::Incomplete {
         return Ok(worst);
     }
@@ -360,12 +370,6 @@ pub(crate) fn run_release(
             );
             return Ok(Exit::Incomplete);
         }
-        // The pulled plan refused on any problem this read finds.
-        let mut ledger = Ledger::for_fork(fork).read()?.entries;
-        // A fixed branch's writes are read in the order of their history, so
-        // a release recorded after a newer write that descends from it is
-        // never read as the newest write or the previous cut.
-        knives::release_model::order_writes_by_history(&opened, &scheme, &mut ledger)?;
         // `--corrects` withdraws a recorded write the publish remote never
         // held, with each earlier write it replaces that the publish remote
         // never held either ([`correction`]). Every read below reads the
@@ -1554,8 +1558,7 @@ fn missed_release(
             newer.commit.short()
         ));
     }
-    if opened.tags_on(commit)?.is_empty() && !release::published_note_names(recorded, name, commit)
-    {
+    if !release::PublishedNotes::read(recorded, name).tag_or_note_publishes(opened, commit)? {
         return refuse(format!(
             "it is in the history of {shown}'s recorded write {}, and it is not published: no \
              tag names it, and no `record: published` note of {shown} names it, so it is no \
@@ -1646,18 +1649,19 @@ fn fix_forward(name: &str, published: &CommitId, (what, fetch): (&str, &str)) ->
     )
 }
 
-/// The plan's exit, and the consumer pins it scanned. The cut judges the pins
-/// itself, against the release it compares the candidate with: when every pin
-/// of that release is frozen, a new dated name is the only editable
-/// composition, so the identical-composition refusal must stand down for it.
+/// The plan's exit, the consumer pins it scanned, and the ledger it read
+/// ([`release::Fetched::plan`]). The cut judges the pins itself, against the
+/// release it compares the candidate with: when every pin of that release is
+/// frozen, a new dated name is the only editable composition, so the
+/// identical-composition refusal must stand down for it.
 fn release_plan_exit(
     fork: &Fork<'_>,
     fetched: release::Fetched,
     consumers: &release::ConsumerInputs<'_>,
     opened: &knives::jj::Repo,
-) -> anyhow::Result<(Exit, Vec<knives::pins::Pin>)> {
+) -> anyhow::Result<(Exit, Vec<knives::pins::Pin>, Vec<knives::ledger::Entry>)> {
     let entry = fork.entry;
-    let plan = fetched.plan(fork, consumers)?;
+    let (plan, ledger) = fetched.plan(fork, consumers)?;
     println!("{}", release::render(&plan));
     let mut exit = release::exit_for(&plan);
     if let Some(lag) = release::trunk_lag(opened, plan.release.as_deref(), &entry.trunk_ref()) {
@@ -1665,7 +1669,7 @@ fn release_plan_exit(
         println!("  !! {}", inline_human_text(&lag));
         exit = exit.worst(Exit::Findings);
     }
-    Ok((exit, plan.pins))
+    Ok((exit, plan.pins, ledger))
 }
 
 /// Why a cut under a new dated name may start identical to `previous`, at
@@ -2237,12 +2241,7 @@ fn recorded_composition_check(
             (name, committed.unwrap_or(in_hand), committed),
         )?;
     }
-    if !merged.is_empty() {
-        check.lost = merged
-            .into_iter()
-            .chain(std::mem::take(&mut check.lost))
-            .collect();
-    }
+    check.lost.splice(0..0, merged);
     let allowed = check.refuses() && allow_drop.names_every(held, &check);
     let on_drop = match (allowed, &*subject) {
         (true, _) => DropDisposition::Allowed,
@@ -2279,7 +2278,7 @@ fn recorded_composition_check(
 /// the fixed release branch `name` whose history the subject's is, merges,
 /// as a parent or through a carrier or another member, and whose lines the
 /// check read: it is lost, not dropped ([`release::CompositionCheck::lost`]),
-/// each line with the release that lost it ([`lost_member`]), where that is
+/// each line with the release that lost it ([`LossPass::lost_member`]), where that is
 /// the subject itself `subject`, the published commit a record records, or
 /// `None` for a candidate. A member the subject's history does not hold,
 /// one this repository cannot resolve and one that the trunk holds stay
@@ -2289,6 +2288,7 @@ fn sort_out_losses(
     check: &mut release::CompositionCheck,
     (name, merged_by, subject): (&str, &CommitId, Option<&CommitId>),
 ) -> anyhow::Result<()> {
+    let mut pass = LossPass::new(gate, (name, merged_by, subject));
     for member in std::mem::take(&mut check.dropped) {
         let read = check.members.iter().find(|lines| {
             lines.commit == member.commit && lines.lost.iter().any(|lost| !lost.carried_forward)
@@ -2301,116 +2301,169 @@ fn sort_out_losses(
             check.dropped.push(member);
             continue;
         }
-        let after = gate
-            .baseline
-            .listing_write(&member.commit)
-            .map(|write| &write.commit);
-        check.lost.push(lost_member(
-            (gate.opened, gate.ledger, name),
-            (merged_by, after, gate.trunk),
-            (member, lines),
-            subject,
-        )?);
+        check.lost.push(pass.lost_member((member, lines))?);
     }
     Ok(())
 }
 
-/// `member`, whose reading against the subject is `lines`, as a member
-/// whose lines the subject lost ([`release::LostMember`]): each line that
-/// the reading did not carry forward, with the release that lost it
-/// ([`losing_releases`]), else `subject`, the subject itself.
-fn lost_member(
-    held: (&knives::jj::Repo, &[knives::ledger::Entry], &str),
-    history: (&CommitId, Option<&CommitId>, &CommitId),
-    (member, lines): (release::RecordedMember, &MemberLines),
-    subject: Option<&CommitId>,
-) -> anyhow::Result<release::LostMember> {
-    let releases = losing_releases(held, history, lines)?;
-    let open = lines.lost.iter().filter(|lost| !lost.carried_forward);
-    Ok(release::LostMember {
-        member,
-        lines: open
-            .zip(releases)
-            .map(|(lost, found)| release::LostLine {
-                lost: lost.clone(),
-                release: found.or_else(|| subject.cloned()),
-            })
-            .collect(),
-        word_step_skipped: lines.word_step_skipped.clone(),
-    })
+/// One pass of [`sort_out_losses`] or [`lost_parents`] over the members
+/// whose lines `merged_by`, a commit of the fixed release branch `name`,
+/// lost ([`Self::lost_member`]), with what every member's reading shares,
+/// each read once in the pass: the branch's `record: published` notes, and
+/// the merges in the history of `merged_by` past the trunk and each write a
+/// member is read after ([`Self::losing_releases`]).
+struct LossPass<'a> {
+    gate: &'a CompositionGate<'a>,
+    name: &'a str,
+    merged_by: &'a CommitId,
+    /// What a line that no published release lost is lost in: the subject
+    /// itself, the published commit a record records, or `None` for a
+    /// candidate.
+    subject: Option<&'a CommitId>,
+    /// The `record: published` notes of `name`, read where a merge is first
+    /// asked whether it is published.
+    notes: std::cell::OnceCell<release::PublishedNotes<'a>>,
+    /// For each write a member was read after, or `None`: that write where
+    /// this repository holds it, and the merges past the trunk and it, oldest
+    /// first.
+    merges: std::collections::BTreeMap<Option<&'a CommitId>, (Option<&'a CommitId>, Vec<CommitId>)>,
 }
 
-/// The release that lost each line of `lines`, one member's reading
-/// against the subject, that the reading did not carry forward, in its
-/// order: the oldest published release in the history of `merged_by`, the
-/// subject's commit or the composition in hand, after `after`, the newest
-/// recorded write that lists the member, whose tree lacks the line; `None`
-/// where none does, as the subject itself lost it.
-///
-/// Such a release is a merge in that history and not in the trunk's or
-/// `after`'s, other than `merged_by`, that descends from `after` and holds
-/// the member, read oldest first. It is published only where a tag names
-/// its commit or a `record: published` note of `name`, the fixed release
-/// branch, names it ([`release::published_note_names`]): a write the
-/// ledger records that nothing publishes is none. Its tree lacks a line
-/// where the member's reading against it, from the same base and at the
-/// paths of those lines, lacks the line of the same kind at the same path
-/// and line. Where this repository does not hold `after`, the releases are
-/// read past the trunk alone.
-fn losing_releases(
-    (opened, ledger, name): (&knives::jj::Repo, &[knives::ledger::Entry], &str),
-    (merged_by, after, trunk): (&CommitId, Option<&CommitId>, &CommitId),
-    lines: &MemberLines,
-) -> anyhow::Result<Vec<Option<CommitId>>> {
-    let open: Vec<&Lost> = lines
-        .lost
-        .iter()
-        .filter(|lost| !lost.carried_forward)
-        .collect();
-    let mut releases: Vec<Option<CommitId>> = vec![None; open.len()];
-    let paths: Vec<String> = open
-        .iter()
-        .map(|lost| lost.path.clone())
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let after = after.filter(|after| opened.resolve_commit(after.as_str()).is_ok());
-    let bases: Vec<CommitId> = std::iter::once(trunk).chain(after).cloned().collect();
-    let mut merges = opened.merge_commits_between(&bases, merged_by)?;
-    merges.reverse();
-    for (candidate, _) in merges {
-        if releases.iter().all(Option::is_some) {
-            break;
-        }
-        if candidate == *merged_by
-            || !opened.is_ancestor(&lines.commit, &candidate)?
-            || (opened.tags_on(&candidate)?.is_empty()
-                && !release::published_note_names(ledger, name, &candidate))
-        {
-            continue;
-        }
-        if let Some(after) = after
-            && !opened.is_ancestor(after, &candidate)?
-        {
-            continue;
-        }
-        let reading = opened.member_lines_at(
-            &lines.label,
-            (&lines.fork_point, &lines.commit),
-            (&candidate, &paths),
-        )?;
-        for (lost, found) in open.iter().zip(releases.iter_mut()) {
-            if found.is_none()
-                && reading
-                    .lost
-                    .iter()
-                    .any(|at| at.kind == lost.kind && at.path == lost.path && at.line == lost.line)
-            {
-                *found = Some(candidate.clone());
-            }
+impl<'a> LossPass<'a> {
+    const fn new(
+        gate: &'a CompositionGate<'a>,
+        (name, merged_by, subject): (&'a str, &'a CommitId, Option<&'a CommitId>),
+    ) -> Self {
+        Self {
+            gate,
+            name,
+            merged_by,
+            subject,
+            notes: std::cell::OnceCell::new(),
+            merges: std::collections::BTreeMap::new(),
         }
     }
-    Ok(releases)
+
+    /// `member`, whose reading against the subject is `lines`, as a member
+    /// whose lines the subject lost ([`release::LostMember`]): each line
+    /// that the reading did not carry forward, with the release that lost
+    /// it, read after the newest recorded write that lists the member
+    /// ([`CompositionBaseline::listing_write`], [`Self::losing_releases`]),
+    /// else [`Self::subject`].
+    fn lost_member(
+        &mut self,
+        (member, lines): (release::RecordedMember, &MemberLines),
+    ) -> anyhow::Result<release::LostMember> {
+        let gate = self.gate;
+        let after = gate
+            .baseline
+            .listing_write(&member.commit)
+            .map(|write| &write.commit);
+        let open: Vec<&Lost> = lines
+            .lost
+            .iter()
+            .filter(|lost| !lost.carried_forward)
+            .collect();
+        let releases = self.losing_releases(after, (lines, &open))?;
+        Ok(release::LostMember {
+            member,
+            lines: open
+                .into_iter()
+                .zip(releases)
+                .map(|(lost, found)| release::LostLine {
+                    lost: lost.clone(),
+                    release: found.or_else(|| self.subject.cloned()),
+                })
+                .collect(),
+            word_step_skipped: lines.word_step_skipped.clone(),
+        })
+    }
+
+    /// The release that lost each line of `open`, the lines of `lines`, one
+    /// member's reading against the subject, that the reading did not carry
+    /// forward, in its order: the oldest published release in the history
+    /// of `merged_by`, the subject's commit or the composition in hand,
+    /// after `after`, the newest recorded write that lists the member, whose
+    /// tree lacks the line; `None` where none does, as the subject itself
+    /// lost it.
+    ///
+    /// Such a release is a merge in that history and not in the trunk's or
+    /// `after`'s, other than `merged_by`, that descends from `after` and
+    /// holds the member, read oldest first. It is published only where a tag
+    /// names its commit or a `record: published` note of `name`, the fixed
+    /// release branch, names it
+    /// ([`release::PublishedNotes::tag_or_note_publishes`]): a write the
+    /// ledger records that nothing publishes is none. Its tree lacks a line
+    /// where the member's reading against it, from the same base and at the
+    /// paths of those lines, lacks the line of the same kind at the same path
+    /// and line. Where this repository does not hold `after`, the releases
+    /// are read past the trunk alone.
+    fn losing_releases(
+        &mut self,
+        after: Option<&'a CommitId>,
+        (lines, open): (&MemberLines, &[&Lost]),
+    ) -> anyhow::Result<Vec<Option<CommitId>>> {
+        let (gate, name, merged_by) = (self.gate, self.name, self.merged_by);
+        let opened = gate.opened;
+        let mut releases: Vec<Option<CommitId>> = vec![None; open.len()];
+        let paths: Vec<String> = open
+            .iter()
+            .map(|lost| lost.path.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let publishes = |candidate: &CommitId| {
+            self.notes
+                .get_or_init(|| release::PublishedNotes::read(gate.ledger, name))
+                .tag_or_note_publishes(opened, candidate)
+        };
+        let (after, merges) = &*match self.merges.entry(after) {
+            std::collections::btree_map::Entry::Occupied(found) => found.into_mut(),
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                let held = after.filter(|after| opened.resolve_commit(after.as_str()).is_ok());
+                let bases: Vec<CommitId> =
+                    std::iter::once(gate.trunk).chain(held).cloned().collect();
+                let mut merges: Vec<CommitId> = opened
+                    .merge_commits_between(&bases, merged_by)?
+                    .into_iter()
+                    .map(|(merge, _)| merge)
+                    .collect();
+                merges.reverse();
+                slot.insert((held, merges))
+            }
+        };
+        for candidate in merges {
+            if releases.iter().all(Option::is_some) {
+                break;
+            }
+            if candidate == merged_by
+                || !opened.is_ancestor(&lines.commit, candidate)?
+                || !publishes(candidate)?
+            {
+                continue;
+            }
+            if let Some(after) = *after
+                && !opened.is_ancestor(after, candidate)?
+            {
+                continue;
+            }
+            let reading = opened.member_lines_at(
+                &lines.label,
+                (&lines.fork_point, &lines.commit),
+                (candidate, &paths),
+            )?;
+            for (lost, found) in open.iter().zip(releases.iter_mut()) {
+                if found.is_none()
+                    && reading.lost.iter().any(|at| {
+                        at.kind == lost.kind && at.path == lost.path && at.line == lost.line
+                    })
+                {
+                    *found = Some(candidate.clone());
+                }
+            }
+        }
+        Ok(releases)
+    }
 }
 
 /// What a cut does about recorded members that it lacks.
@@ -2648,11 +2701,10 @@ fn unread_lines(
 }
 
 /// What a refusal asks for about `unread` ([`unread_lines`]): the fetch of
-/// each write that it names, once, from the remote and the branch or tag
-/// that has it now where one of `remotes` has one at it (`fetch REMOTE's
-/// REF, which holds COMMIT`), else by its commit, then the cut again.
-/// `None` where there is no such write. The ref is the remote's and the
-/// commit a ledger entry's evidence, so both are escaped.
+/// each write that it names, once and each on its own, from the remote and
+/// the branch or tag that has it now where one of `remotes` has one at it
+/// (`fetch REMOTE's REF, which holds COMMIT`), else by its commit (`fetch
+/// COMMIT`), then the cut again. `None` where there is no such write.
 fn unread_fetch_remedy(unread: &[release::UnreadMember], remotes: &Remotes<'_>) -> Option<String> {
     let writes = unread_writes(unread);
     if writes.is_empty() {
@@ -2662,20 +2714,14 @@ fn unread_fetch_remedy(unread: &[release::UnreadMember], remotes: &Remotes<'_>) 
         .iter()
         .map(|(first, _)| {
             let commit = &first.write.commit;
-            remotes.at(commit).map_or_else(
+            let fetch = remotes.at(commit).map_or_else(
                 || inline_human_text(commit.short()),
-                |(remote, reference)| {
-                    format!(
-                        "{}'s {}, which holds {}",
-                        inline_human_text(remote),
-                        inline_human_text(reference),
-                        inline_human_text(commit.short())
-                    )
-                },
-            )
+                |(remote, reference)| fetch_at(remote, reference, commit),
+            );
+            format!("fetch {fetch}")
         })
         .collect();
-    Some(format!("fetch {}, then cut again", fetches.join(" and ")))
+    Some(format!("{}, then cut again", fetches.join(", and ")))
 }
 
 /// What the members that a refusal, `--allow-drop` or `--allow-loss` names
@@ -2966,6 +3012,18 @@ struct Fetch<'r> {
     commit: &'r CommitId,
 }
 
+/// The fetch of `commit` from `remote`, which has `reference` at it now, as
+/// a refusal names it: `REMOTE's REF, which holds COMMIT`. The ref is the
+/// remote's and the commit a ledger entry's evidence, so both are escaped.
+fn fetch_at(remote: &str, reference: &str, commit: &CommitId) -> String {
+    format!(
+        "{}'s {}, which holds {}",
+        inline_human_text(remote),
+        inline_human_text(reference),
+        inline_human_text(commit.short())
+    )
+}
+
 /// What a refusal asks for about `fix`, a fix by hand that the subject
 /// lacks: the one place that reads the shape of a lacked fix for its
 /// remedy ([`refusal_remedy`]).
@@ -3091,14 +3149,7 @@ fn unread_fetch(asks: &[FixRemedy<'_>]) -> String {
     }
     let named: Vec<String> = fetches
         .iter()
-        .map(|fetch| {
-            format!(
-                "{}'s {}, which holds {}",
-                inline_human_text(fetch.remote),
-                inline_human_text(fetch.reference),
-                inline_human_text(fetch.commit.short())
-            )
-        })
+        .map(|fetch| fetch_at(fetch.remote, fetch.reference, fetch.commit))
         .collect();
     format!("fetch {}, then ", named.join(" and "))
 }
@@ -3562,9 +3613,10 @@ fn lost_event_text<'l>(
     };
     // Each path and release, with the lines lost there and the members that
     // lost exactly those lines.
-    let mut groups: Vec<(&str, &CommitId, Vec<String>, Vec<&str>)> = Vec::new();
+    let mut groups: Vec<LostGroup<'_>> = Vec::new();
     for member in lost {
-        let mut parts: Vec<(&str, &CommitId, Vec<String>)> = Vec::new();
+        // The member's own lines, by path and release.
+        let mut parts: Vec<LostGroup<'_>> = Vec::new();
         for line in &member.lines {
             let path = line.lost.path.as_str();
             let by = line.release.as_ref().unwrap_or(created);
@@ -3572,38 +3624,65 @@ fn lost_event_text<'l>(
                 .lost
                 .line
                 .map_or_else(|| path.to_owned(), |number| format!("{path}:{number}"));
-            match parts.iter_mut().find(|part| part.0 == path && part.1 == by) {
-                Some(part) => part.2.push(at),
-                None => parts.push((path, by, vec![at])),
+            match parts
+                .iter_mut()
+                .find(|part| part.path == path && part.by == by)
+            {
+                Some(part) => part.lines.push(at),
+                None => parts.push(LostGroup {
+                    path,
+                    by,
+                    lines: vec![at],
+                    members: Vec::new(),
+                }),
             }
         }
         let name = member.member.name.as_str();
-        for (path, by, lines) in parts {
-            match groups
-                .iter_mut()
-                .find(|group| group.0 == path && group.1 == by && group.2 == lines)
-            {
-                Some(group) => group.3.push(name),
-                None => groups.push((path, by, lines, vec![name])),
+        for part in parts {
+            match groups.iter_mut().find(|group| group.same_lines(&part)) {
+                Some(group) => group.members.push(name),
+                None => groups.push(LostGroup {
+                    members: vec![name],
+                    ..part
+                }),
             }
         }
     }
     let mut text = String::new();
-    for (_, by, lines, members) in groups {
+    for group in groups {
         // Writing to a String does not fail.
         let _ = write!(
             text,
             "; lost: {} ({}: {} line(s), lost in {})",
-            lines.join(", "),
-            members.join(", "),
-            lines.len(),
-            by.short()
+            group.lines.join(", "),
+            group.members.join(", "),
+            group.lines.len(),
+            group.by.short()
         );
     }
     if !text.is_empty() {
         let _ = write!(text, "; why lost: {reason}");
     }
     text
+}
+
+/// The lines of one path that one release lost, and the members that lost
+/// exactly those lines there ([`lost_event_text`]).
+struct LostGroup<'l> {
+    path: &'l str,
+    /// The release that lost them.
+    by: &'l CommitId,
+    /// Each line, `<path>:<line>`, or the path alone where it was read whole.
+    lines: Vec<String>,
+    members: Vec<&'l str>,
+}
+
+impl LostGroup<'_> {
+    /// Whether `other` names the same lines of the same path, lost in the
+    /// same release.
+    fn same_lines(&self, other: &Self) -> bool {
+        self.path == other.path && self.by == other.by && self.lines == other.lines
+    }
 }
 
 /// What a cut event says after its members about the records the cut was
@@ -3784,10 +3863,10 @@ fn checked_committed_cut(
 
 /// The parents of `commit`, a fixed release branch `name`'s published
 /// commit, that `audit` read missing, as members whose lines it lost
-/// ([`lost_member`]): it merges each. Each line is named with the release
+/// ([`LossPass::lost_member`]): it merges each. Each line is named with the release
 /// that lost it, read in the history of `commit` after the newest recorded
 /// write that lists the member, where one does. Each value of `--allow-drop`
-/// that names one is marked, as it names no drop ([`AllowDrop::merged`]).
+/// that names one is marked, as it names no drop ([`AllowDrop::mark_merged`]).
 /// Where `--allow-loss` gives the reason, each is taken out of the audit's
 /// missing members, and the lines that state each loss are held for
 /// [`AllowDrop::settle`]. None, so that the audit refuses with no flag,
@@ -3804,6 +3883,7 @@ fn lost_parents(
     if !audit.unexplained.is_empty() || !audit.unread.is_empty() {
         return Ok(Vec::new());
     }
+    let mut pass = LossPass::new(gate, (name, commit, Some(commit)));
     let mut lost = Vec::new();
     for label in &audit.missing {
         let Some(lines) = audit.members.iter().find(|lines| &lines.label == label) else {
@@ -3813,19 +3893,10 @@ fn lost_parents(
             commit: lines.commit.clone(),
             name: format!("{label}@{}", lines.commit.short()),
         };
-        let after = gate
-            .baseline
-            .listing_write(&lines.commit)
-            .map(|write| &write.commit);
-        lost.push(lost_member(
-            (gate.opened, gate.ledger, name),
-            (commit, after, gate.trunk),
-            (member, lines),
-            Some(commit),
-        )?);
+        lost.push(pass.lost_member((member, lines))?);
     }
     for member in &lost {
-        allow_drop.merged(&member.member.commit);
+        allow_drop.mark_merged(&member.member.commit);
     }
     if !lost.is_empty() && allow_drop.loss().is_some() {
         let mut lines = Vec::new();
@@ -6109,12 +6180,13 @@ mod tests {
         // When: the refusal asks for the fetch of each write.
         let remedy = unread_fetch_remedy(&members, &origin);
 
-        // Then: each write is named once, in the order the check met it: by
-        // the remote's ref that holds it, else by its commit.
+        // Then: each write is named once, in the order the check met it, each
+        // in its own fetch: by the remote's ref that holds it, else by its
+        // commit.
         assert_eq!(
             remedy.as_deref(),
             Some(
-                "fetch origin's refs/heads/integration, which holds bbbbbbbbbbbb and \
+                "fetch origin's refs/heads/integration, which holds bbbbbbbbbbbb, and fetch \
                  dddddddddddd, then cut again"
             )
         );

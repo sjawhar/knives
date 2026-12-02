@@ -818,6 +818,60 @@ impl Repo {
         self.backend_is_ancestor(ancestor.id(), descendant.id())
     }
 
+    /// [`Self::is_ancestor`] of two commits this repository holds, each named
+    /// by the full id [`Self::resolve_commit`] gave: the index answers by id,
+    /// with no symbol lookup and no store read. A caller that compares many
+    /// held commits pair by pair asks this, where each lookup and read of
+    /// [`Self::is_ancestor`] would miss the store's cache of commits.
+    pub fn is_resolved_ancestor(
+        &self,
+        ancestor: &CommitId,
+        descendant: &CommitId,
+    ) -> Result<bool, JjError> {
+        let id = |commit: &CommitId| {
+            JjCommitId::try_from_hex(commit.as_str()).ok_or_else(|| JjError::Revision {
+                revision: commit.as_str().to_owned(),
+                detail: "not a hex commit id".to_owned(),
+            })
+        };
+        self.backend_is_ancestor(&id(ancestor)?, &id(descendant)?)
+    }
+
+    /// Whether each of `commits` is in `tip`'s history, `tip` itself
+    /// included, in their order: `false` for one this repository does not
+    /// hold, which is in no history it can read. One revset evaluation
+    /// answers for all of them, where [`Self::is_ancestor`] of each would walk
+    /// back from `tip` once per commit ([`Self::revset_ids`]). `tip` is read
+    /// only where one of `commits` is held.
+    pub fn in_history_of(
+        &self,
+        commits: &[&CommitId],
+        tip: &CommitId,
+    ) -> Result<Vec<bool>, JjError> {
+        let held: Vec<Option<JjCommitId>> = commits
+            .iter()
+            .map(|commit| {
+                self.commit(commit.as_str())
+                    .ok()
+                    .map(|held| held.id().clone())
+            })
+            .collect();
+        let ids: Vec<JjCommitId> = held.iter().flatten().cloned().collect();
+        if ids.is_empty() {
+            return Ok(vec![false; commits.len()]);
+        }
+        let tip_id = self.commit(tip.as_str())?.id().clone();
+        let ancestors = self.revset_ids(
+            ResolvedRevsetExpression::commits(ids)
+                .intersection(&ResolvedRevsetExpression::commit(tip_id).ancestors()),
+            tip.as_str(),
+        )?;
+        Ok(held
+            .iter()
+            .map(|id| id.as_ref().is_some_and(|id| ancestors.contains(id)))
+            .collect())
+    }
+
     /// Compares a revision's net tree change with a target in one three-way
     /// merge. Unlike a per-commit rebase, this correctly recognizes a squashed
     /// series and a branch whose additions are later reverted.

@@ -27,10 +27,10 @@ use knives::commands::release;
 use knives::forge::github::CliForge;
 use knives::ids::{BookmarkRef, BranchName, ChangeId, CommitId, RemoteName, RepoName};
 use knives::jj::{Repo, ResolutionBaseline, ResolutionChanges};
-use knives::ledger::{Draft, Entry, FixChange, FixFile, Ledger, RecordedParent, inline_human_text};
+use knives::ledger::{Draft, Entry, FixChange, FixFile, RecordedParent, inline_human_text};
 use knives::release_model::{
     ADOPTED_BEYOND, ADOPTED_RESOLVED, EarlierWrites, RecordedWrite, carrier_label, matched_write,
-    newest_release, order_writes_by_history, recorded_members, recorded_write_events,
+    newest_release, recorded_members, recorded_write_events,
 };
 use knives::store::ForkLock;
 
@@ -72,7 +72,7 @@ pub(crate) fn run_release_adopt(
     // now, and the plan, the repository and the ledger it decides from are
     // read under it ([`release::Fetched::plan`]).
     let _fork = ForkLock::acquire(&fork.upstream)?;
-    let plan = fetched.plan(fork, &consumers)?;
+    let (plan, ledger) = fetched.plan(fork, &consumers)?;
     if refuse_plan_problems(repo, &plan, "adopt") {
         return Ok(Exit::Incomplete);
     }
@@ -96,7 +96,7 @@ pub(crate) fn run_release_adopt(
     let Some(held) = Held::read(fork, opened, name, fetched_first)? else {
         return Ok(Exit::Incomplete);
     };
-    adopt(fork, &held, why, bound)
+    adopt(fork, (&held, &ledger), why, bound)
 }
 
 /// Fetch every remote, before the fork's lock, when the release to adopt has
@@ -479,12 +479,12 @@ fn is_newest(repo: &RepoName, held: &Held, ledger: &[Entry]) -> anyhow::Result<N
 /// on that commit itself and under every release scheme, a fixed release
 /// included: the publish remote holds it ([`release::publish_remote_holds`]),
 /// a tag is on it, or a `record: published` note of the name names it
-/// ([`release::published_note_names`]).
+/// ([`release::PublishedNotes::tag_or_note_publishes`]).
 fn is_published(held: &Held, ledger: &[Entry], write: &CommitId) -> anyhow::Result<bool> {
     Ok(
         release::publish_remote_holds(&held.opened, write, held.published.as_ref())?
-            || !held.opened.tags_on(write)?.is_empty()
-            || release::published_note_names(ledger, &held.name, write),
+            || release::PublishedNotes::read(ledger, &held.name)
+                .tag_or_note_publishes(&held.opened, write)?,
     )
 }
 
@@ -946,30 +946,29 @@ fn blocks_dropped(
 
 /// Adopt the commit `held` holds: abandon the earlier writes nothing rests on,
 /// record the event, report. Every refusal comes first, so a refused adopt
-/// writes nothing at all.
+/// writes nothing at all. `ledger` is the ledger the plan read, a fixed
+/// branch's writes in the order of their history
+/// ([`release::Fetched::plan`]), so the write an adopt replaces, and the
+/// newest write it checks, is never the record of a release that a newer
+/// write descends from.
 fn adopt(
     fork: &Fork<'_>,
-    held: &Held,
+    (held, ledger): (&Held, &[Entry]),
     why: Option<&str>,
     bound: Bound<'_>,
 ) -> anyhow::Result<Exit> {
     let repo = &fork.name;
-    let mut ledger = Ledger::for_fork(fork).read()?.entries;
-    // A fixed branch's writes are read in the order of their history, so the
-    // write an adopt replaces, and the newest write it checks, is never the
-    // record of a release that a newer write descends from.
-    order_writes_by_history(&held.opened, &fork.entry.release_scheme(), &mut ledger)?;
-    let writes = EarlierWrites::read(&held.opened, &held.name, &ledger, held.published.as_ref())?;
+    let writes = EarlierWrites::read(&held.opened, &held.name, ledger, held.published.as_ref())?;
     // The fast-forward over a published release that no event records gives
     // the commit that release as a parent, and the adopt would record it as
     // a carrier, never as a release: so it waits for that release's record.
     if let Some(refusal) =
-        release::unrecorded_published_refusal(&held.in_hand(&ledger, &writes), fork.entry)
+        release::unrecorded_published_refusal(&held.in_hand(ledger, &writes), fork.entry)
     {
         println!("{repo}: adopt refused, nothing written: {refusal}");
         return Ok(Exit::Incomplete);
     }
-    match held.standing((&ledger, &writes))? {
+    match held.standing((ledger, &writes))? {
         release::InHandWrite::NoRecord => {
             println!(
                 "{repo}: the ledger records no cut or edit of {}, so there is no write for {} \
@@ -983,7 +982,7 @@ fn adopt(
         release::InHandWrite::Unchecked(release::Unchecked::NoMatch(no_match)) => {
             let entry = fork.entry;
             let refusal =
-                release::no_match_refusal(&held.in_hand(&ledger, &writes), &no_match, entry)?;
+                release::no_match_refusal(&held.in_hand(ledger, &writes), &no_match, entry)?;
             println!("{repo}: {refusal}");
             return Ok(Exit::Incomplete);
         }
@@ -993,20 +992,20 @@ fn adopt(
             release::Unchecked::WriteAbsent(_) | release::Unchecked::Inherited { .. },
         ) => {}
     }
-    let newest = is_newest(repo, held, &ledger)?;
+    let newest = is_newest(repo, held, ledger)?;
     if newest == Newest::NothingToAdopt {
         return Ok(Exit::Ok);
     }
     let (carriers, members) = writes.partition(&held.parents);
     // The standing found the write that equals the commit or matches its
     // members, so there is one to replace.
-    let Some(replaced) = Replaced::read(held, fork.entry, (&ledger, &writes), &members)? else {
+    let Some(replaced) = Replaced::read(held, fork.entry, (ledger, &writes), &members)? else {
         return Ok(Exit::Incomplete);
     };
     let adopting = Adopting {
         fork,
         held,
-        ledger: &ledger,
+        ledger,
         replaced: &replaced,
         rewritten: newest == Newest::Rewritten,
     };

@@ -110,10 +110,13 @@ pub fn fetch(fork: &Fork<'_>, registry: &Registry, consumers: &ConsumerInputs<'_
 
 impl Fetched {
     /// The release plan for `fork`, from its ledger and repository as they
-    /// are now, with the consumer pins [`fetch`] read.
+    /// are now, with the consumer pins [`fetch`] read, and the ledger it was
+    /// read from, with the writes of each fixed release branch in the order
+    /// of their history ([`crate::release_model::order_writes_by_history`]).
     ///
     /// It is what a release command decides from; a writer reads it under its
-    /// fork's lock, after the network.
+    /// fork's lock, after the network, and decides from that ledger too:
+    /// nothing writes the ledger before the writer's own event.
     ///
     /// A pull that failed is one of the plan's problems, and so is each entry
     /// or statement the ledger read could not fully read. The plan still
@@ -121,12 +124,27 @@ impl Fetched {
     /// write from it refuses, exactly as it does when a consumer could not be
     /// consulted: the drop guard checks a member against the newest recorded
     /// cut, and a stale ledger would check it against the wrong one.
-    pub fn plan(self, fork: &Fork<'_>, consumers: &ConsumerInputs<'_>) -> anyhow::Result<Plan> {
+    pub fn plan(
+        self,
+        fork: &Fork<'_>,
+        consumers: &ConsumerInputs<'_>,
+    ) -> anyhow::Result<(Plan, Vec<Entry>)> {
         let read = Ledger::for_fork(fork).read()?;
-        let mut plan = plan_scanned(fork, consumers, &read.entries, Some(self.scans))?;
+        let repo = Repo::open(&fork.checkout.path)?;
+        let mut ledger = read.entries;
+        // A fixed branch's writes are read in the order of their history, so
+        // the record of a release that a newer write descends from is never
+        // the parent set a member is matched by, nor a writer's newest write
+        // or previous cut.
+        crate::release_model::order_writes_by_history(
+            &repo,
+            &fork.entry.release_scheme(),
+            &mut ledger,
+        )?;
+        let mut plan = plan_scanned(fork, consumers, (&repo, &ledger), Some(self.scans))?;
         plan.problems.extend(self.pulled);
         plan.problems.extend(read.problems);
-        Ok(plan)
+        Ok((plan, ledger))
     }
 }
 
@@ -270,47 +288,71 @@ pub fn published_release(
             return Ok(Some(format!("tag {tag} names {}", commit.short())));
         }
     }
-    Ok(published_note(ledger, release, &seen))
+    Ok(PublishedNotes::read(ledger, release)
+        .naming(&seen)
+        .map(|commit| format!("a record: published note names {}", commit.short())))
 }
 
-/// The `record: published …` note half of [`published_release`]: the newest
-/// such note on `release` that names one of `commits` in its evidence,
-/// rendered for a human, or `None`. A note names a commit by its id as a
-/// string, so this reads only the ledger.
-fn published_note(ledger: &[Entry], release: &str, commits: &[&CommitId]) -> Option<String> {
-    let recorded = ledger.iter().rev().find_map(|entry| {
-        let is_record = entry.kind == Kind::Note
-            && entry.subject.as_deref() == Some(release)
-            && entry
-                .text
-                .trim_start()
-                .strip_prefix("record:")
-                .is_some_and(|rest| rest.trim_start().starts_with("published"));
-        if !is_record {
-            return None;
-        }
-        commits.iter().copied().find(|commit| {
-            entry.evidence.iter().any(|evidence| {
-                let evidence = evidence.trim();
-                evidence.len() >= 7
-                    && evidence
-                        .chars()
-                        .all(|character| character.is_ascii_hexdigit())
-                    && commit
-                        .as_str()
-                        .get(..evidence.len())
-                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(evidence))
+/// The `record: published …` notes on one release, newest first: the note
+/// half of [`published_release`].
+///
+/// They are read from the ledger once for every commit a caller asks about.
+/// Other `record:` rows do not count. A note names a commit by its id as a
+/// string, at least 7 hex digits of it in its evidence, so this reads only
+/// the ledger.
+#[derive(Debug)]
+pub struct PublishedNotes<'l>(Vec<&'l Entry>);
+
+impl<'l> PublishedNotes<'l> {
+    /// Every `record: published …` note on `release` that `ledger` holds.
+    pub fn read(ledger: &'l [Entry], release: &str) -> Self {
+        Self(
+            ledger
+                .iter()
+                .rev()
+                .filter(|entry| {
+                    entry.kind == Kind::Note
+                        && entry.subject.as_deref() == Some(release)
+                        && entry
+                            .text
+                            .trim_start()
+                            .strip_prefix("record:")
+                            .is_some_and(|rest| rest.trim_start().starts_with("published"))
+                })
+                .collect(),
+        )
+    }
+
+    /// The newest note that names one of `commits` in its evidence, as the
+    /// first of `commits` it names, or `None`.
+    fn naming<'c>(&self, commits: &[&'c CommitId]) -> Option<&'c CommitId> {
+        self.0.iter().find_map(|note| {
+            commits.iter().copied().find(|commit| {
+                note.evidence.iter().any(|evidence| {
+                    let evidence = evidence.trim();
+                    evidence.len() >= 7
+                        && evidence
+                            .chars()
+                            .all(|character| character.is_ascii_hexdigit())
+                        && commit
+                            .as_str()
+                            .get(..evidence.len())
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(evidence))
+                })
             })
         })
-    });
-    recorded.map(|commit| format!("a record: published note names {}", commit.short()))
-}
+    }
 
-/// Whether a `record: published …` note on `release` names `commit`: the
-/// note half of [`published_release`], read on that one commit and under
-/// every release scheme.
-pub fn published_note_names(ledger: &[Entry], release: &str, commit: &CommitId) -> bool {
-    published_note(ledger, release, &[commit]).is_some()
+    /// Whether `commit` is published, read on that commit itself and under
+    /// every release scheme, a fixed release branch included: a tag is on it
+    /// ([`Repo::tags_on`], read first), or one of these notes names it.
+    pub fn tag_or_note_publishes(
+        &self,
+        repo: &Repo,
+        commit: &CommitId,
+    ) -> Result<bool, crate::jj::JjError> {
+        Ok(!repo.tags_on(commit)?.is_empty() || self.naming(&[commit]).is_some())
+    }
 }
 
 /// Refuse `name` when it is a series' own prefix, such as `release/9.2` on an
@@ -2046,25 +2088,30 @@ fn unlanded_members(
 
 /// The release in hand and what it does not carry.
 ///
-/// `ledger` is this repository's ledger, read by the caller: the last recorded
-/// parent set is what names a member whose branch was rebased outside jj or
-/// landed upstream, where the repository no longer can. Each consumer the
-/// registry names is scanned on the forge here; a writer scans them first,
-/// before its fork's lock, and plans from those ([`Fetched::plan`]).
+/// `ledger` is this repository's ledger, read by the caller, with the writes
+/// of each fixed release branch in the order of their history
+/// ([`crate::release_model::order_writes_by_history`]), so the record of a
+/// release that a newer write descends from is never the parent set a member
+/// is matched by: the last recorded parent set is what names a member whose
+/// branch was rebased outside jj or landed upstream, where the repository no
+/// longer can. Each consumer the registry names is scanned on the forge here;
+/// a writer scans them first, before its fork's lock, and plans from those
+/// ([`Fetched::plan`]).
 pub fn plan(
     fork: &Fork<'_>,
     consumers: &ConsumerInputs<'_>,
     ledger: &[Entry],
 ) -> anyhow::Result<Plan> {
-    plan_scanned(fork, consumers, ledger, None)
+    let repo = Repo::open(&fork.checkout.path)?;
+    plan_scanned(fork, consumers, (&repo, ledger), None)
 }
 
-/// [`plan`], with each registered consumer's scan already made where `scans`
-/// holds them, in the registry's order.
+/// [`plan`], read in `repo`, with each registered consumer's scan already
+/// made where `scans` holds them, in the registry's order.
 fn plan_scanned(
     fork: &Fork<'_>,
     consumers: &ConsumerInputs<'_>,
-    ledger: &[Entry],
+    (repo, ledger): (&Repo, &[Entry]),
     scans: Option<Vec<ConsumerScan>>,
 ) -> anyhow::Result<Plan> {
     let entry = fork.entry;
@@ -2073,17 +2120,9 @@ fn plan_scanned(
         repo: fork.name.to_string(),
         ..Plan::default()
     };
-    let repo = Repo::open(path)?;
     let tips = repo.bookmark_tips()?;
 
     let scheme = entry.release_scheme();
-    // A fixed branch's writes are read in the order of their history, so the
-    // record of a release that a newer write descends from is never the
-    // parent set a member is matched by
-    // ([`crate::release_model::order_writes_by_history`]).
-    let mut ledger = std::borrow::Cow::Borrowed(ledger);
-    crate::release_model::in_history_order(&repo, &scheme, &mut ledger)?;
-    let ledger: &[Entry] = &ledger;
 
     // The newest release we cut. Historical ones are frozen and not our concern.
     let (findings, notes) = double_cut_findings(path, &tips, &scheme, entry.publish_remote())?;
@@ -2104,20 +2143,20 @@ fn plan_scanned(
         })
         .cloned();
 
-    let (parents, members) = plan.read_parents((&repo, ledger), (&reference, &commit))?;
-    let trunks = trunk_positions(&repo, entry)?;
+    let (parents, members) = plan.read_parents((repo, ledger), (&reference, &commit))?;
+    let trunks = trunk_positions(repo, entry)?;
     let trunk_tip = repo.resolve_commit(&entry.trunk_ref()).ok();
     let member_parents =
-        unlanded_members(&repo, (&commit, trunk_tip.as_ref()), &members, &mut plan)?;
+        unlanded_members(repo, (&commit, trunk_tip.as_ref()), &members, &mut plan)?;
     let releases = release_refs_by_commit(&tips, &scheme, publish_remote);
     // The members, carriers left out: what `include` measures a branch
     // against, so the plan's note for a local branch says what `include`
     // would do with it.
     let member_commits: Vec<CommitId> =
         members.iter().map(|member| member.commit.clone()).collect();
-    let written = recorded_release_changes(&repo, ledger, &scheme);
+    let written = recorded_release_changes(repo, ledger, &scheme);
     let stacked_context = (!trunks.is_empty()).then_some(StackedHistoryContext {
-        repo: &repo,
+        repo,
         trunks: &trunks,
         releases: &releases,
         carried: &member_commits,
@@ -2131,13 +2170,13 @@ fn plan_scanned(
     // Only the selected series' branches are candidates; one that fits no
     // series is named with the reason, since every verb would refuse it.
     let (series_branches, unfit) = crate::release_model::series_members(
-        &repo,
+        repo,
         entry,
         carried_from_tips(&tips, entry.trunk(), &scheme),
     )?;
     plan.notes.extend(unfit);
     plan.notes.extend(local_branch_notes(&LocalBranchNotes {
-        repo: &repo,
+        repo,
         reference: &reference.to_string(),
         release: &commit,
         parents: &members,
