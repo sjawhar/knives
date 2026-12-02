@@ -2043,6 +2043,152 @@ fn a_fixed_cut_with_corrects_records_a_published_head_of_plain_commits_in_place_
     assert_eq!(commit_at(&lab, "integration"), head);
 }
 
+/// [`adopt_and_plain_commits_lab`] with one more member and a lost line: W0,
+/// a cut of `feat/alpha` (`alpha one`, `alpha two`) and `feat/beta`, pushed;
+/// then an adopt of W0's members and `feat/gamma` made in another clone,
+/// which the publish remote never held, abandoned here; then P, published
+/// by hand as two commits of one parent each on W0 and tagged, the second
+/// of which drops `alpha two`. Returns the lab, its home, the adopt, P and
+/// `feat/gamma`.
+fn adopt_of_one_more_member_and_plain_commits_lab() -> (
+    Lab,
+    tempfile::TempDir,
+    knives::ids::CommitId,
+    knives::ids::CommitId,
+    knives::ids::CommitId,
+) {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let home = fixed_release_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "{}", both_streams(&first));
+    let cut = publish_integration(&lab);
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    let gamma = commit_at(&lab, "feat/gamma");
+    let members = vec![
+        ("feat/alpha", commit_at(&lab, "feat/alpha")),
+        ("feat/beta", commit_at(&lab, "feat/beta")),
+        ("feat/gamma", gamma.clone()),
+    ];
+    for (branch, _) in &members {
+        lab.push_branch(branch);
+    }
+    let other = (lab.second.as_path(), &home);
+    lab.jj_at(other.0, ["git", "fetch", "--remote", "origin"]);
+    let mut compose = vec!["new"];
+    for (_, member) in &members {
+        compose.extend(["-r", member.as_str()]);
+    }
+    compose.extend(["-m", "integration, fixed by hand in another clone"]);
+    lab::jj_in(other.0, &compose);
+    std::fs::write(other.0.join("fix.txt"), "fixed by hand\n").expect("fix by hand");
+    lab.jj_at(
+        other.0,
+        ["bookmark", "create", "release-candidate", "-r", "@"],
+    );
+    lab.jj_at(other.0, ["new", "-r", "main@origin"]);
+    lab.jj_at(
+        other.0,
+        [
+            "git",
+            "push",
+            "--remote",
+            "origin",
+            "--bookmark",
+            "release-candidate",
+        ],
+    );
+    let adopt = commit_in(other.0, "release-candidate");
+    let beyond = "changed beyond the baseline's conflicts: fix.txt (why: a fix by hand)";
+    let delta = adopted_delta(("cut", &cut), beyond);
+    append_edit_event(other, (&adopt, &delta), (&members, None));
+
+    // Publish P as two commits of one parent each on W0, the second
+    // dropping `alpha two`, and tag it.
+    lab.jj_work(["new", "-r", cut.as_str(), "-m", "plain fix one"]);
+    std::fs::write(lab.work_path().join("plain-one.txt"), "one\n").expect("write plain-one.txt");
+    lab.jj_work(["new", "-r", "@", "-m", "plain fix two"]);
+    std::fs::write(lab.work_path().join("plain-two.txt"), "two\n").expect("write plain-two.txt");
+    std::fs::write(lab.work_path().join("alpha.txt"), "alpha one\n").expect("drop alpha two");
+    lab.jj_work(["bookmark", "set", "integration", "-r", "@"]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let head = publish_integration(&lab);
+    lab.jj_work(["tag", "set", "v1.0.0-int.1", "-r", head.as_str()]);
+
+    lab.fetch_work();
+    assert_eq!(
+        commit_at(&lab, "release-candidate@origin"),
+        adopt,
+        "fixture: this clone fetched the unpublished adopt"
+    );
+    lab.jj_work([
+        "bookmark",
+        "forget",
+        "--include-remotes",
+        "release-candidate",
+    ]);
+    lab.jj_work(["abandon", adopt.as_str()]);
+    let work = Repo::open(lab.work_path()).expect("open work checkout");
+    assert!(
+        !work.is_visible(&adopt).expect("read visibility"),
+        "fixture: nothing keeps the adopt visible"
+    );
+    (lab, home, adopt, head, gamma)
+}
+
+#[test]
+fn a_fixed_cut_with_corrects_over_a_release_of_plain_commits_names_only_the_members_it_lacks() {
+    // Given: [`adopt_of_one_more_member_and_plain_commits_lab`]: the newest
+    // recorded write is an unpublished adopt of W0's members and
+    // `feat/gamma`; the published head P is two plain commits on W0, the
+    // second dropping `alpha two`.
+    let (lab, home, adopt, head, gamma) = adopt_of_one_more_member_and_plain_commits_lab();
+    let before = ledger_len(&home);
+
+    // When: `cut --corrects <adopt>` runs, stating the loss of `alpha two`.
+    let corrected = knives_release(
+        &lab,
+        &home,
+        &[
+            "cut",
+            "--corrects",
+            adopt.as_str(),
+            "--allow-loss",
+            "review: alpha two left out",
+        ],
+    );
+    let out = both_streams(&corrected);
+
+    // Then: it withdraws the adopt and records P; the withdrawal names
+    // `feat/gamma` alone as a member of the adopt that P does not carry. P
+    // carries W0's members through its plain commits, as its record reads
+    // them, whatever line of theirs it lost, so neither `feat/alpha` nor
+    // `feat/beta` is named.
+    assert_ne!(corrected.status.code(), Some(3), "{out}");
+    let entries = ledger_entries(&home);
+    assert_eq!(entries.len(), before + 2, "{out}");
+    let withdrawal = &entries[before];
+    assert_eq!(
+        knives::release_model::withdrawn_write(withdrawal, "integration"),
+        Some(adopt),
+        "{withdrawal:?}"
+    );
+    let lacks = format!(
+        "{p} does not carry 1 member(s) of it: feat/gamma@{}",
+        gamma.short(),
+        p = head.short()
+    );
+    assert!(withdrawal.text.ends_with(&lacks), "{withdrawal:?}");
+    assert!(out.contains(&format!("{lacks}\n")), "{out}");
+    assert_eq!(
+        entries[before + 1].evidence.first(),
+        Some(&head.as_str().to_owned()),
+        "{:?}",
+        entries[before + 1]
+    );
+}
+
 #[test]
 fn a_fixed_cut_with_corrects_at_records_an_older_release_in_place_of_the_chain() {
     // Given: [`adopt_and_plain_commits_lab`] (W0 cut, unpublished adopt,

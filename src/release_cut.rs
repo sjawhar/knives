@@ -825,10 +825,17 @@ pub(crate) fn run_release(
                 };
                 // Each withdrawal's line names each member of the write it
                 // withdraws that the published commit does not carry. Every
-                // one is read before the first is written.
+                // one is read before the first is written. A release of plain
+                // commits merges the members its record keeps, never its
+                // first plain commit ([`Withdrawal::drops`]).
+                let merged = if plain.is_some() {
+                    kept.as_slice()
+                } else {
+                    gate.parents
+                };
                 let mut withdrawn = Vec::with_capacity(withdrawals.len());
                 for withdrawal in &withdrawals {
-                    withdrawn.push(withdrawal.drops(&gate)?);
+                    withdrawn.push(withdrawal.drops(&gate, merged)?);
                 }
                 for (withdrawal, drops) in withdrawals.iter().zip(&withdrawn) {
                     withdrawal.record((fork, bound), drops)?;
@@ -1162,11 +1169,23 @@ impl Withdrawal {
     /// Each member of the withdrawn write that the published commit does not
     /// carry: the members of that write alone, each held against the
     /// published commit as the composition gate holds a recorded write's
-    /// ([`release::uncarried_recorded_members`]), with the gate's parents,
-    /// base, trunk and tips. The gate itself holds the published commit
-    /// against the writes the withdrawal leaves, so only this names what
-    /// leaves the record with the withdrawn write.
-    fn drops(&self, gate: &CompositionGate<'_>) -> anyhow::Result<Vec<release::RecordedMember>> {
+    /// ([`release::uncarried_recorded_members`]), with the gate's base, trunk
+    /// and tips. `merged` are the members the published commit merges: a
+    /// member among them is carried, as a parent of the gate is. For a merge
+    /// they are the gate's parents. A release of plain commits merges no
+    /// member, and its parents are plain commits: its members are those its
+    /// record keeps ([`kept_members`]), its carrier's recorded members, which
+    /// it carries through its history, so they are `merged`. Read against
+    /// its first plain commit, each of them would be read by its own lines,
+    /// and one whose line the release lost, which its record keeps, named
+    /// as a member it does not carry. The gate itself holds the published
+    /// commit against the writes the withdrawal leaves, so only this names
+    /// what leaves the record with the withdrawn write.
+    fn drops(
+        &self,
+        gate: &CompositionGate<'_>,
+        merged: &[CommitId],
+    ) -> anyhow::Result<Vec<release::RecordedMember>> {
         let write = RecordedCut {
             kind: self.kind,
             name: self.name.clone(),
@@ -1186,7 +1205,7 @@ impl Withdrawal {
             &mut release::CutSubject::Committed(&self.published),
             &release::CompositionDelta {
                 baseline: &baseline,
-                parents: gate.parents,
+                parents: merged,
                 base: gate.base,
                 trunk: gate.trunk,
                 tips: gate.tips,
