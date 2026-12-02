@@ -5994,4 +5994,42 @@ mod tests {
             "{text:?}"
         );
     }
+
+    #[test]
+    fn an_unread_listing_write_is_fetched_by_the_ref_a_remote_has_at_it_else_by_its_commit() {
+        // Given: three members read against two listing writes this
+        // repository does not hold, the first of which origin has a branch
+        // at, and the second of which no remote has.
+        let unread = |member: &str, commit: &str| release::UnreadMember {
+            member: release::RecordedMember {
+                commit: CommitId::new(member),
+                name: member.to_owned(),
+            },
+            release: "integration".to_owned(),
+            write: knives::release_model::RecordedWrite {
+                kind: RecordedWriteKind::Edit,
+                commit: CommitId::new(commit),
+            },
+        };
+        let members = [
+            unread("aaaaaaaaaaaa", "bbbbbbbbbbbb"),
+            unread("cccccccccccc", "dddddddddddd"),
+            unread("eeeeeeeeeeee", "bbbbbbbbbbbb"),
+        ];
+        let origin = origin_has("refs/heads/integration", "bbbbbbbbbbbb");
+
+        // When: the refusal asks for the fetch of each write.
+        let remedy = unread_fetch_remedy(&members, &origin);
+
+        // Then: each write is named once, in the order the check met it: by
+        // the remote's ref that holds it, else by its commit.
+        assert_eq!(
+            remedy.as_deref(),
+            Some(
+                "fetch origin's refs/heads/integration, which holds bbbbbbbbbbbb and \
+                 dddddddddddd, then cut again"
+            )
+        );
+        assert_eq!(unread_fetch_remedy(&[], &origin), None);
+    }
 }
