@@ -578,7 +578,7 @@ pub(crate) fn refuse_edit_in_hand(
     in_hand: &release::InHand<'_>,
     moving: (&str, &str),
 ) -> anyhow::Result<Result<String, Exit>> {
-    if let Some(refusal) = release::unrecorded_published_refusal(in_hand, entry) {
+    if let Some(refusal) = release::unrecorded_published_refusal(in_hand, entry)? {
         println!("{repo}: {verb} refused, nothing written: {refusal}");
         return Ok(Err(Exit::Incomplete));
     }

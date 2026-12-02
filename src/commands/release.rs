@@ -1844,26 +1844,44 @@ pub fn in_hand_refusal(
 /// it first. A name the ledger records no write of is not refused, its
 /// publish remote's commit being an earlier write, so a fork whose ledger
 /// predates knives is not blocked ([`InHandWrite::NoRecord`]); and a dated or
-/// series release, whose every cut takes a new name, is not either.
-pub fn unrecorded_published_refusal(release: &InHand<'_>, entry: &RepoEntry) -> Option<String> {
+/// series release, whose every cut takes a new name, is not either. A commit
+/// made on top of the release, every parent of it an earlier write
+/// ([`EarlierWrites::published_on_top`]), is refused too where a tag or a
+/// `record: published` note names it: it is a release of plain commits,
+/// which `knives release cut --at <commit>` records; with neither it stays
+/// `adopt`'s to record.
+pub fn unrecorded_published_refusal(
+    release: &InHand<'_>,
+    entry: &RepoEntry,
+) -> Result<Option<String>, crate::jj::JjError> {
     let InHand {
+        repo,
+        ledger,
         name,
         writes,
         published,
         ..
     } = *release;
-    let published = published?;
-    if !matches!(entry.release_scheme(), ReleaseScheme::Fixed(_)) || writes.contains(published) {
-        return None;
+    let Some(published) = published else {
+        return Ok(None);
+    };
+    if !matches!(entry.release_scheme(), ReleaseScheme::Fixed(_)) {
+        return Ok(None);
+    }
+    if writes.contains(published)
+        && (writes.published_on_top() != Some(published)
+            || !PublishedNotes::read(ledger, name).tag_or_note_publishes(repo, published)?)
+    {
+        return Ok(None);
     }
     // The release is a name read from the repository.
     let shown = crate::ledger::inline_human_text(name);
-    Some(format!(
+    Ok(Some(format!(
         "{shown}@{} is {p}, a published release that no ledger event records, and a write over \
          it would leave it out of the ledger: record it first with `knives release cut --at {p}`",
         entry.publish_remote(),
         p = published.short()
-    ))
+    )))
 }
 
 /// How the release a cut is held against stands, for its carried rows
@@ -5828,28 +5846,42 @@ pub struct AdoptedFix {
     measure: FixBaseline,
 }
 
-/// What an adopted fix is measured against, as `adopt` measured it.
+/// What a fix by hand is measured against: as `adopt` measured it, or the
+/// carrier of the record of a release of plain commits.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct FixBaseline {
-    /// The write the adopt replaced and what that write composes, where it
-    /// is the baseline ([`baseline_write`]).
-    replaced: Option<(CommitId, Vec<CommitId>)>,
-    /// What the adopt composes: its members
-    /// ([`crate::release_model::ReleaseReading::members`]).
-    composition: Vec<CommitId>,
+enum FixBaseline {
+    /// An `adopt`'s fix ([`fix_baseline`]).
+    Adopted {
+        /// The write the adopt replaced and what that write composes, where
+        /// it is the baseline ([`baseline_write`]).
+        replaced: Option<(CommitId, Vec<CommitId>)>,
+        /// What the adopt composes: its members
+        /// ([`crate::release_model::ReleaseReading::members`]).
+        composition: Vec<CommitId>,
+    },
+    /// The fix of the record of a release of plain commits
+    /// ([`crate::release_model::plain_commits_carrier`]): the change of
+    /// those commits over this carrier's own tree.
+    Carrier(CommitId),
 }
 
 impl FixBaseline {
     /// The replaced write rebuilt on the adopt's composition, or an
     /// automerge of that composition where the replaced write is not the
-    /// baseline ([`resolution_baseline`]).
+    /// baseline ([`resolution_baseline`]); or the carrier itself.
     fn baseline(&self) -> jj::ResolutionBaseline<'_> {
-        resolution_baseline(
-            self.replaced
-                .as_ref()
-                .map(|(write, composed)| (write, composed.as_slice())),
-            &self.composition,
-        )
+        match self {
+            Self::Adopted {
+                replaced,
+                composition,
+            } => resolution_baseline(
+                replaced
+                    .as_ref()
+                    .map(|(write, composed)| (write, composed.as_slice())),
+                composition,
+            ),
+            Self::Carrier(carrier) => jj::ResolutionBaseline::Written(carrier),
+        }
     }
 }
 
@@ -5902,10 +5934,13 @@ pub const fn resolution_baseline<'a>(
 ///
 /// There is one for each `adopt` that the ledger records of a release of
 /// `entry`'s series, before or after that release's cut, whose hold has not
-/// ended at one file or more. `writes` are the series' recorded writes,
-/// newest first ([`crate::release_model::series_writes`]): the first is the
-/// baseline's [`CompositionBaseline::newest_write`], the newest release's
-/// newest recorded write. An adopt holds a fix when its event records one
+/// ended at one file or more, and one for each record of a release of plain
+/// commits on a recorded write, whose fix is the change of those commits
+/// over that write's tree ([`crate::release_model::plain_commits_carrier`]).
+/// `writes` are the series' recorded writes, newest first
+/// ([`crate::release_model::series_writes`]): the first is the baseline's
+/// [`CompositionBaseline::newest_write`], the newest release's newest
+/// recorded write. An adopt holds a fix when its event records one
 /// ([`crate::release_model::adopted_fix_replaces`]).
 ///
 /// Each file of a fix is held on its own, against its reference: the
@@ -5920,9 +5955,10 @@ pub const fn resolution_baseline<'a>(
 /// nothing here can tell what that write holds: no fix is held, and the
 /// gate refuses for that write ([`CompositionCheck::absent_write`]).
 ///
-/// An adopt whose commit this repository does not hold holds nothing: no
-/// reading here can tell what its fix changed, so it counts neither for nor
-/// against a subject, and the gate names it ([`SeriesFixes::absent`]).
+/// An adopt or a record whose commit this repository does not hold holds
+/// nothing, nor does a record whose carrier it does not hold: no reading
+/// here can tell what its fix changed, so it counts neither for nor against
+/// a subject, and the gate names it ([`SeriesFixes::absent`]).
 pub fn adopted_fixes(
     repo: &Repo,
     entry: &RepoEntry,
@@ -5944,10 +5980,11 @@ pub fn adopted_fixes(
     for name in names.into_iter().rev() {
         let events: Vec<(&Entry, RecordedWrite)> =
             crate::release_model::recorded_write_events(ledger, name).collect();
-        if events
-            .iter()
-            .all(|(event, _)| crate::release_model::adopted_fix_replaces(event, name).is_none())
-        {
+        let holds_fix = |event: &Entry| {
+            crate::release_model::plain_commits_carrier(event, name).is_some()
+                || crate::release_model::adopted_fix_replaces(event, name).is_some()
+        };
+        if !events.iter().any(|(event, _)| holds_fix(event)) {
             continue;
         }
         let published = tips.get(&BookmarkRef::Remote {
@@ -5956,27 +5993,36 @@ pub fn adopted_fixes(
         });
         let earlier = EarlierWrites::read(repo, name, ledger, published)?;
         for (at, (event, adopt)) in events.iter().enumerate() {
-            let Some(replaced) = crate::release_model::adopted_fix_replaces(event, name) else {
+            let carrier = crate::release_model::plain_commits_carrier(event, name);
+            let replaced = crate::release_model::adopted_fix_replaces(event, name);
+            if carrier.is_none() && replaced.is_none() {
                 continue;
-            };
-            if repo.resolve_commit(adopt.commit.as_str()).is_err() {
+            }
+            if repo.resolve_commit(adopt.commit.as_str()).is_err()
+                || carrier
+                    .as_ref()
+                    .is_some_and(|carrier| repo.resolve_commit(carrier.as_str()).is_err())
+            {
                 found.absent.push(AbsentAdopt {
                     name: name.to_owned(),
                     commit: adopt.commit.clone(),
                 });
                 continue;
             }
-            let replaced = events
-                .iter()
-                .skip(at + 1)
-                .find(|(_, older)| older.commit.short() == replaced);
+            let measure = match (carrier, replaced) {
+                (Some(carrier), _) => FixBaseline::Carrier(carrier),
+                (None, replaced) => {
+                    let replaced = replaced.and_then(|replaced| {
+                        events
+                            .iter()
+                            .skip(at + 1)
+                            .find(|(_, older)| older.commit.short() == replaced)
+                    });
+                    fix_baseline(repo, &earlier, &adopt.commit, replaced)?
+                }
+            };
             let recorded = (*event, &adopt.commit);
-            if let Some(fix) = adopted_fix(
-                repo,
-                &earlier,
-                (name, recorded),
-                (replaced, &mut references),
-            )? {
+            if let Some(fix) = adopted_fix(repo, measure, (name, recorded), &mut references)? {
                 found.fixes.push(fix);
             }
         }
@@ -6036,11 +6082,13 @@ impl FixReferences<'_> {
 }
 
 /// The fix by hand that `adopt`, a commit that `event`, an `adopt` event of
-/// `name`, recorded, holds against `replaced`, the write that event
-/// replaced, with its event, when the ledger still records it: each file of
-/// it whose hold has not ended, with its reference, which `references`
-/// finds. `None` where the hold has ended at every file. This repository
-/// holds `adopt` ([`adopted_fixes`]).
+/// `name` or the cut event of a release of plain commits, recorded, holds
+/// against `measure`: the write an adopt's event replaced, with its event,
+/// when the ledger still records it ([`fix_baseline`]), or the carrier of
+/// the release of plain commits. That is each file of it whose hold has not
+/// ended, with its reference, which `references` finds. `None` where the
+/// hold has ended at every file. This repository holds `adopt`
+/// ([`adopted_fixes`]).
 ///
 /// Its files are those of the adopt's change and those that `event` names
 /// beyond them ([`measured_fix_files`]). A deletion is content: the file's
@@ -6056,11 +6104,10 @@ impl FixReferences<'_> {
 /// ([`jj::is_repository_path`]).
 fn adopted_fix(
     repo: &Repo,
-    writes: &EarlierWrites,
+    measure: FixBaseline,
     (name, (event, adopt)): (&str, (&Entry, &CommitId)),
-    (replaced, references): (Option<&(&Entry, RecordedWrite)>, &mut FixReferences<'_>),
+    references: &mut FixReferences<'_>,
 ) -> Result<Option<AdoptedFix>, jj::JjError> {
-    let measure = fix_baseline(repo, writes, adopt, replaced)?;
     let named = crate::release_model::adopted_fix_text(event, name).files();
     let from_text = named.from_text;
     let named: Vec<String> = named
@@ -6167,7 +6214,7 @@ fn fix_baseline(
             .map(|composed| (older.commit.clone(), composed)),
         None => None,
     };
-    Ok(FixBaseline {
+    Ok(FixBaseline::Adopted {
         replaced,
         composition: reading.members,
     })

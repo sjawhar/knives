@@ -425,6 +425,18 @@ pub(crate) fn run_release(
             )?,
             None => EarlierWrites::default(),
         };
+        // A fixed branch's published release of plain commits on a recorded
+        // write is recorded as a cut whose carrier is that write; a merge no
+        // event records below it refuses it first ([`plain_release`]).
+        let plain = match &previous {
+            Some((_, commit)) if fixed_branch => {
+                match plain_release(repo, (&opened, &ledger), (&name, commit), &previous_writes)? {
+                    Ok(plain) => plain,
+                    Err(exit) => return Ok(exit),
+                }
+            }
+            _ => None,
+        };
         let (previous_carriers, previous_members) = match &previous {
             Some((_, commit)) => {
                 previous_writes.partition(&opened.parent_commits(commit.as_str())?)
@@ -438,7 +450,11 @@ pub(crate) fn run_release(
         // name a release that is recorded as one; one knives could not check
         // is cut, says so, and its event carries the mark; so is one the
         // ledger records no write of, and its rows say nothing measured it.
+        // A release of plain commits is none of these: its record measures
+        // the change of its commits over the write they are on, whole, and
+        // holds it as a fix by hand.
         let (carried_from, unchecked) = match &previous {
+            Some(_) if plain.is_some() => (release::CarriedFrom::Recorded, String::new()),
             Some((reference, commit)) => {
                 let in_hand = release::InHand {
                     repo: &opened,
@@ -519,13 +535,20 @@ pub(crate) fn run_release(
             (carried, base)
         };
         let request = release::Cut::from_carried(name.clone(), &carried);
-        let mut candidate = release::candidate_cut(
-            path,
-            &request,
-            previous_commit
-                .as_ref()
-                .map(|previous| (previous, previous_carriers.as_slice())),
-        )?;
+        // A release of plain commits is recorded as it is, never made again,
+        // and neither is its record, whose commit merges no member: neither
+        // has a member parent to build a candidate on.
+        let candidate = if plain.is_some() || request.parents.is_empty() {
+            None
+        } else {
+            Some(release::candidate_cut(
+                path,
+                &request,
+                previous_commit
+                    .as_ref()
+                    .map(|previous| (previous, previous_carriers.as_slice())),
+            )?)
+        };
         // The orphan gate protects unreachable commits; this protects the
         // composition itself. The ledger's events are the only record of a
         // parent set that survives the bookmark moving, so every subject is
@@ -652,7 +675,11 @@ pub(crate) fn run_release(
             let shown_previous = inline_human_text(previous_ref.branch().as_str());
             if let Some(published) = published
                 && fixed_branch
-                && (published == previous_tip || candidate.matches(published.as_str())?)
+                && (published == previous_tip
+                    || match &candidate {
+                        Some(candidate) => candidate.matches(published.as_str())?,
+                        None => false,
+                    })
             {
                 if gate
                     .baseline
@@ -718,7 +745,12 @@ pub(crate) fn run_release(
                     return Ok(Exit::Incomplete);
                 }
                 let parents = opened.parent_commits(published.as_str())?;
-                let carriers = previous_writes.carriers(&parents);
+                // A release of plain commits carries the write they are on,
+                // its own parent only where it is the one commit on it.
+                let carriers = plain.as_ref().map_or_else(
+                    || previous_writes.carriers(&parents),
+                    |plain| vec![plain.carrier.clone()],
+                );
                 if carriers.is_empty()
                     && refuse_unknown_release_parents(
                         (repo, &opened),
@@ -737,11 +769,15 @@ pub(crate) fn run_release(
                 // does a member of the newest write where this repository
                 // does not hold that write, which the gate refuses. Where it
                 // does not hold an older write that lists a member, nothing
-                // stands in for it: the member is unread.
+                // stands in for it: the member is unread. A release of plain
+                // commits merges no member: the gate alone holds it to the
+                // members of the write they are on, and its whole change over
+                // that write is the fix by hand its record holds, so no drift
+                // is read.
                 let committed = CommittedCut {
                     commit: published,
                     parents: &parents,
-                    members: &carried,
+                    members: if plain.is_some() { &[] } else { &carried },
                     context: release::AuditContext {
                         previous: followed.map(|write| &write.commit),
                         forward_members: Some(&gate.baseline),
@@ -751,6 +787,7 @@ pub(crate) fn run_release(
                         drift_from: carriers
                             .first()
                             .or_else(|| followed.map(|write| &write.commit))
+                            .filter(|_| plain.is_none())
                             .map(|from| (from, release::DriftBase::PreviousRelease)),
                         ..context
                     },
@@ -784,6 +821,7 @@ pub(crate) fn run_release(
                     unions: &[],
                     unchecked: &unchecked,
                     composition: None,
+                    plain: plain.as_ref(),
                 };
                 // Each withdrawal's line names each member of the write it
                 // withdraws that the published commit does not carry. Every
@@ -807,6 +845,9 @@ pub(crate) fn run_release(
                 );
                 if let Some(missed) = &missed {
                     println!("{}", missed.line(repo, (&name, published)));
+                }
+                if let Some(plain) = &plain {
+                    println!("{}", plain.line(repo, (&name, published)));
                 }
                 release::report_repeated_headings(path, published);
                 if let Some(orphaned) = &orphaned {
@@ -843,6 +884,7 @@ pub(crate) fn run_release(
             }
             if let Some(published) = published
                 && !fixed_branch
+                && let Some(candidate) = &candidate
                 && candidate.matches(published.as_str())?
             {
                 let why = verbatim_cut_reason(
@@ -865,12 +907,22 @@ pub(crate) fn run_release(
         }
         // `--corrects` and a fixed branch's `--at` read only a composition in
         // hand that the publish remote holds ([`correction`],
-        // [`fixed_record_at`]), which the block above records or refuses.
+        // [`fixed_record_at`]), which the block above records or refuses; so
+        // does a release of plain commits ([`plain_release`]), which builds
+        // no candidate.
         anyhow::ensure!(
             withdrawals.is_empty() && at.is_none(),
             "{repo}: --corrects or --at reached the composition of a new cut of {name}; this is a \
              bug"
         );
+        let Some(mut candidate) = candidate else {
+            println!(
+                "{repo}: refusing to cut {name}: the composition in hand merges no member, as the \
+                 record of a release of plain commits does, so a new cut has no parent to \
+                 compose; nothing was written"
+            );
+            return Ok(Exit::Incomplete);
+        };
         // An audit error or failure simply DROPS the candidate: the merge
         // was never a published operation, so there is nothing to abandon
         // and no crash window that strands one. A file of a fix by hand that
@@ -934,6 +986,7 @@ pub(crate) fn run_release(
                 unions: &unions,
                 unchecked: &unchecked,
                 composition: None,
+                plain: None,
             };
             record_cut_event(fork, &completed, bound)?;
             let exit = worst.worst(report_completed_cut(
@@ -1574,6 +1627,152 @@ fn missed_release(
     Ok(Ok(Some(MissedRelease { newer, follows })))
 }
 
+/// A fixed branch's published release of plain commits on a recorded write
+/// ([`plain_release`]), which its cut records.
+struct PlainRelease {
+    /// The recorded write the commits are on: the record's carrier.
+    carrier: CommitId,
+    /// The files whose content the commits changed over the carrier's tree,
+    /// listed as an `adopt` lists its fix by hand: the record's fix by hand,
+    /// which every later cut holds file by file
+    /// ([`knives::release_model::plain_commits_carrier`]).
+    fix: Vec<knives::ledger::FixFile>,
+}
+
+impl PlainRelease {
+    /// What the cut event says in place of the member parents it has none
+    /// of: the write the commits are on, and the files of the fix by hand.
+    /// The event keeps each path raw.
+    fn event_text(&self) -> String {
+        let files: Vec<&str> = self.fix.iter().map(|file| file.path.as_str()).collect();
+        if files.is_empty() {
+            return format!(
+                "plain commit(s) on {}, which change no file of it",
+                self.carrier.short()
+            );
+        }
+        format!(
+            "plain commit(s) on {}, whose change over it is held as a fix by hand in {} \
+             file(s): {}",
+            self.carrier.short(),
+            files.len(),
+            files.join(", ")
+        )
+    }
+
+    /// What the record of `published`, the release of `name`, says after
+    /// the recorded line. The name is a ledger entry's subject and each path
+    /// is read from the repository, so each is escaped.
+    fn line(&self, repo: &RepoName, (name, published): (&str, &CommitId)) -> String {
+        let files: Vec<String> = self
+            .fix
+            .iter()
+            .map(|file| inline_human_text(&file.path))
+            .collect();
+        let listed = if files.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", files.join(", "))
+        };
+        format!(
+            "{repo}: {} is a release of plain commits on {}'s recorded write {}, its carrier: it \
+             merges no member and keeps that write's, and its change over that write, in {} \
+             file(s){listed}, is recorded as a fix by hand, which every later cut holds file by \
+             file",
+            published.short(),
+            inline_human_text(name),
+            self.carrier.short(),
+            files.len()
+        )
+    }
+}
+
+/// Whether `commit`, the composition in hand of the fixed branch `name`, is
+/// a published release of plain commits on a recorded write, which the cut
+/// records as one cut event whose carrier is that write.
+///
+/// Such a release is published, a tag or a `record: published` note of
+/// `name` naming it, and no event records it as a write (`writes`, where a
+/// commit made on top of the release counts only as one that nothing
+/// publishes, [`EarlierWrites::published_on_top`]); its history reaches a
+/// recorded write only through one or more commits of one parent each, as a
+/// change by hand pushed on a release does. It merges no member:
+/// its members are that write's recorded members, which the gate holds it
+/// to, never one of its commits, and their change, the write's tree to
+/// `commit`'s, file by file, is the fix by hand that its record holds
+/// ([`PlainRelease::fix`]). A commit of one parent on a recorded write that
+/// nothing publishes is no release: it stays `adopt`'s to record
+/// ([`release::in_hand_refusal`]), and more such commits are refused as a
+/// commit that does not merge the release it was made on
+/// ([`refuse_unknown_release_parents`]). Where a merge that no event records
+/// stands between `commit` and the write, the record is refused, naming
+/// that merge's `knives release cut --at`: it may be a release published on
+/// the write and never recorded, which is recorded first, so releases are
+/// recorded in the order of their history. `Ok(None)` for every other
+/// commit; `Err` the exit of the refusal, after saying why.
+fn plain_release(
+    repo: &RepoName,
+    (opened, ledger): (&knives::jj::Repo, &[knives::ledger::Entry]),
+    (name, commit): (&str, &CommitId),
+    writes: &EarlierWrites,
+) -> anyhow::Result<Result<Option<PlainRelease>, Exit>> {
+    let parents = opened.parent_commits(commit.as_str())?;
+    let [first] = parents.as_slice() else {
+        return Ok(Ok(None));
+    };
+    // A commit made on top of the release reads as an earlier write only
+    // where nothing publishes it ([`EarlierWrites::published_on_top`]).
+    if (writes.contains(commit) && writes.published_on_top() != Some(commit))
+        || !release::PublishedNotes::read(ledger, name).tag_or_note_publishes(opened, commit)?
+    {
+        return Ok(Ok(None));
+    }
+    // A commit of one parent whose history holds no write is on none: the
+    // walk below would read that history to its root.
+    let mut below = first.clone();
+    if !writes.contains(&below) {
+        let mut holds = false;
+        for write in writes.commits() {
+            if opened.is_ancestor(write, &below)? {
+                holds = true;
+                break;
+            }
+        }
+        if !holds {
+            return Ok(Ok(None));
+        }
+    }
+    while !writes.contains(&below) {
+        let parents = opened.parent_commits(below.as_str())?;
+        match parents.as_slice() {
+            [parent] => below = parent.clone(),
+            [] => return Ok(Ok(None)),
+            _ => {
+                let shown = inline_human_text(name);
+                println!(
+                    "{repo}: refusing to cut {shown}: {c}, a release of plain commits, stands on \
+                     {m}, a merge that no ledger event records, and not on a write of {shown} \
+                     the ledger records: if {m} is a release of {shown} published and never \
+                     recorded, record it first (`knives release cut --at {m}`), then record {c}; \
+                     nothing was written",
+                    c = commit.short(),
+                    m = below.short()
+                );
+                return Ok(Err(Exit::Incomplete));
+            }
+        }
+    }
+    let changes = knives::jj::resolution_changes(
+        opened,
+        knives::jj::ResolutionBaseline::Written(&below),
+        commit,
+    )?;
+    Ok(Ok(Some(PlainRelease {
+        fix: super::release_adopt::fix_files(&changes),
+        carrier: below,
+    })))
+}
+
 /// Refuse the record of `published`, a commit of the fixed branch `name`
 /// none of whose `parents` is an earlier write of it (`writes`), where a
 /// parent holds one: nothing in the ledger says which parent is the release
@@ -1582,7 +1781,9 @@ fn missed_release(
 /// whose branch the forge deleted is; a parent's place, its descent and its
 /// bookmarks do not tell them apart, so knives names each and records
 /// nothing. Whether it refused: `false` where no parent holds a write, as in
-/// a composition that holds no release of the branch.
+/// a composition that holds no release of the branch. A published release
+/// of plain commits on a recorded write never reaches it: its cut records
+/// it ([`plain_release`]); the same commits that nothing publishes do.
 fn refuse_unknown_release_parents(
     (repo, opened): (&RepoName, &knives::jj::Repo),
     (name, published): (&str, &CommitId),
@@ -1616,7 +1817,8 @@ fn refuse_unknown_release_parents(
          records, so knives cannot tell which parent is the release it was made on; if a parent \
          above is that release, record it first (`knives release cut --at <commit>`), then cut \
          again; if each is a member, {} does not merge the release it was made on, and knives \
-         records only a release that does; nothing was written",
+         records only a release that does, or one of plain commits on a recorded write that a \
+         tag or a `record: published` note names; nothing was written",
         published.short(),
         published.short()
     );
@@ -3406,6 +3608,11 @@ struct CompletedCut<'a> {
     /// knives wrote or recorded as published, whose event reads its
     /// composition from the commit ([`release::parent_sources`]).
     composition: Option<&'a [(String, CommitId)]>,
+    /// The release of plain commits on a recorded write that a fixed
+    /// branch's cut records ([`plain_release`]): its event records no member
+    /// parent, the write as its carrier, and the change of those commits as
+    /// its fix by hand. `None` for every other cut.
+    plain: Option<&'a PlainRelease>,
 }
 
 impl CompletedCut<'_> {
@@ -3448,7 +3655,10 @@ const RECORDED_OUTSIDE: &str = "; recorded: composed outside knives";
 /// none, as a release the ledger records no write of, whose `no record`
 /// mark follows it, so a reason that ends like a mark is never read as one.
 /// The parents recorded are the cut's composition
-/// ([`CompletedCut::composition`], else [`release::parent_sources`]).
+/// ([`CompletedCut::composition`], else [`release::parent_sources`]); a
+/// release of plain commits records none but its carrier, and lists the
+/// files of its fix by hand as an `adopt` event lists them
+/// ([`CompletedCut::plain`], [`knives::ledger::Entry::fix_files`]).
 fn record_cut_event(
     fork: &Fork<'_>,
     cut: &CompletedCut<'_>,
@@ -3460,6 +3670,8 @@ fn record_cut_event(
     let members: std::borrow::Cow<'_, [(String, CommitId)]> =
         if let Some(composition) = cut.composition {
             std::borrow::Cow::Borrowed(composition)
+        } else if cut.plain.is_some() {
+            std::borrow::Cow::Borrowed(&[])
         } else {
             let parents: Vec<CommitId> = opened
                 .parent_commits(cut.created.as_str())?
@@ -3470,7 +3682,9 @@ fn record_cut_event(
                 &opened, entry, cut.scheme, &parents,
             )?)
         };
-    let members_text = members_event_text(&members);
+    let members_text = cut
+        .plain
+        .map_or_else(|| members_event_text(&members), PlainRelease::event_text);
     let carried_writes = if cut.carriers.is_empty() {
         String::new()
     } else {
@@ -3513,6 +3727,7 @@ fn record_cut_event(
     scribe_for(fork, bound)?.record(&Draft {
         evidence,
         parents: recorded,
+        fix_files: cut.plain.map_or_else(Vec::new, |plain| plain.fix.clone()),
         ..Draft::event(
             Some(cut.name),
             format!(
@@ -4068,6 +4283,7 @@ fn record_hand_cut(
         unions: &[],
         unchecked: "",
         composition: Some(&composed.members),
+        plain: None,
     };
     let unpushed = held.published.is_none();
     release::with_last_write_headings(|last| {

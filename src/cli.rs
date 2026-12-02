@@ -720,13 +720,22 @@ pub enum ReleaseAction {
     /// it is recorded where a tag or a `record: published` note names it and
     /// no cut records it, read against the newest recorded write in its
     /// history, never a later one, and every reader then takes it as older
-    /// than the writes that descend from it. A parent
-    /// that is an earlier write of the branch (the ledger records it, or it is
-    /// the publish remote's commit made on top of such writes, or of a branch
-    /// the ledger records no write of) is a carrier, and every other parent a
-    /// member. Where no parent is such a write and a parent holds one, the cut
-    /// refuses and names that parent: it may be a release published on that
-    /// write and never recorded (record it first with `--at`), or a member.
+    /// than the writes that descend from it. A parent that is an earlier
+    /// write of the branch (the ledger records it, or it is the publish
+    /// remote's commit made on top of such writes, or of a branch the ledger
+    /// records no write of) is a carrier, and every other parent a member.
+    /// Where no parent is such a write and a parent holds one, the cut refuses and
+    /// names that parent: it may be a release published on that write and
+    /// never recorded (record it first with `--at`), or a member. A release
+    /// of plain commits is the exception: a commit that a tag or a `record:
+    /// published` note names, whose history reaches a recorded write only
+    /// through commits of one parent each, is recorded as one cut whose
+    /// carrier is that write and whose members are that write's, with the
+    /// change of those commits over that write, file by file, as a fix by
+    /// hand that every later cut holds as it holds an `adopt`'s. A merge that
+    /// no event records between them refuses it and names that merge's
+    /// `--at`. The same commits that nothing publishes are no release: one
+    /// commit on the write stays `adopt`'s to record.
     /// Each member is read against the recorded write the commit follows,
     /// never against the commit itself: a member whose line it lacks is
     /// refused, unless that write recorded the member and lacked the line
@@ -738,9 +747,11 @@ pub enum ReleaseAction {
     /// member the commit's history does not hold is a drop, which
     /// `--allow-drop` names. The event keeps each recorded member the commit
     /// does not merge as a parent, a waived or lost one too. Drift is
-    /// measured from the commit's carrier. Where the cut records the publish
-    /// remote's commit, a false parent line of its message is named on
-    /// stderr, as under `--at`, and changes neither the record nor the exit.
+    /// measured from the commit's carrier, except for a release of plain
+    /// commits, whose change over it is its fix by hand. Where the cut
+    /// records the publish remote's commit, a false parent line of its
+    /// message is named on stderr, as under `--at`, and changes neither the
+    /// record nor the exit.
     ///
     /// With `--at`, record a release cut outside knives instead: the commit
     /// REV becomes NAME's recorded cut, and no commit is made. NAME must sort
@@ -797,7 +808,8 @@ pub enum ReleaseAction {
         /// Record a release cut outside knives: the commit becomes NAME's
         /// recorded cut; no commit is made. On a fixed release branch, omit
         /// NAME: REV must be the publish remote's commit of the branch or in
-        /// its history, and is recorded as a plain `cut` records that commit.
+        /// its history, and is recorded as a plain `cut` records that commit,
+        /// a release of plain commits on a recorded write included.
         /// A REV in the history of a newer recorded write, a release the
         /// ledger missed, must be published (a tag or a `record: published`
         /// note names it) and recorded by no cut; it is read against the
@@ -814,9 +826,13 @@ pub enum ReleaseAction {
         at: Option<String>,
         /// On a fixed release branch, withdraw WRITE, the branch's newest
         /// recorded write, which the publish remote never held, and record
-        /// the published commit (or `--at`'s) in its place. The composition
-        /// in hand must be that commit, and the publish remote must not hold
-        /// WRITE. With WRITE it withdraws each earlier write that WRITE
+        /// the published commit (or `--at`'s) in its place, by the same rule
+        /// as a plain `cut` where it is a release of plain commits. With
+        /// `--at` below a newer published head, that older release is
+        /// recorded in place of the chain; record the later ones after it,
+        /// the oldest first. The composition in hand must be that commit,
+        /// and the publish remote must not hold WRITE. With WRITE it
+        /// withdraws each earlier write that WRITE
         /// replaces, directly or through another adopt, and that the publish
         /// remote never held, also where this repository does not hold that
         /// write's commit; a write the publish remote holds ends the chain

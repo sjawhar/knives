@@ -1197,7 +1197,10 @@ pub fn last_recorded_cut(entries: &[Entry], subject: Option<&str>) -> Option<Rec
 /// carrier ([`carrier_label`]): the published commit of a fixed branch that a
 /// cut records may have the release it followed as a parent, and that is an
 /// earlier write, never a member. `None` for any other entry, and for a cut
-/// event with no member.
+/// event with no member, except one whose every recorded parent is a
+/// carrier: the record of a release of plain commits on a recorded write
+/// ([`plain_commits_carrier`]) merges no member, and its members are those
+/// its evidence keeps of that write's.
 fn cut_record(entry: &Entry) -> Option<RecordedCut> {
     let subject = entry.subject.as_deref()?;
     if entry.kind != Kind::Event || !entry.text.starts_with(&format!("cut {subject} as ")) {
@@ -1206,7 +1209,13 @@ fn cut_record(entry: &Entry) -> Option<RecordedCut> {
     let commit = entry.evidence.first()?;
     let carrier = carrier_label(subject);
     let members = event_members(entry, |parent| parent.branches.contains(&carrier));
-    if members.is_empty() {
+    if members.is_empty()
+        && (entry.parents.is_empty()
+            || !entry
+                .parents
+                .iter()
+                .all(|parent| parent.branches.contains(&carrier)))
+    {
         return None;
     }
     Some(RecordedCut {
@@ -1215,6 +1224,38 @@ fn cut_record(entry: &Entry) -> Option<RecordedCut> {
         commit: CommitId::new(commit.as_str()),
         members,
     })
+}
+
+/// The carrier of the record of a release of plain commits, whose tree its
+/// fix by hand is measured against.
+///
+/// It is the parent that `entry`, a cut event of `release`, lists under the
+/// carrier label ([`carrier_label`]), where the event lists the files of a
+/// fix ([`Entry::fix_files`]).
+///
+/// `knives release cut` records a published release of a fixed branch whose
+/// history reaches a recorded write only through commits of one parent each
+/// as such an event: one cut event at the release, with that write as its
+/// carrier, that write's recorded members as its members, and the change of
+/// those commits, the write's tree to the release's, file by file, as its
+/// fix by hand, in the list an `adopt` event keeps ([`adopted_fix_text`]).
+/// Every later cut holds that fix file by file, as it holds an adopt's
+/// ([`crate::commands::release::adopted_fixes`]). `None` for every other
+/// event: no other cut event lists a fix.
+pub fn plain_commits_carrier(entry: &Entry, release: &str) -> Option<CommitId> {
+    if entry.kind != Kind::Event
+        || entry.subject.as_deref() != Some(release)
+        || entry.fix_files.is_empty()
+        || !entry.text.starts_with(&format!("cut {release} as "))
+    {
+        return None;
+    }
+    let carrier = carrier_label(release);
+    entry
+        .parents
+        .iter()
+        .find(|parent| parent.branches.contains(&carrier))
+        .map(|parent| CommitId::new(parent.commit.as_str()))
 }
 
 /// What the text of an event that withdraws a recorded write begins with,
@@ -1862,16 +1903,19 @@ fn text_paths<'a>(lists: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
     paths
 }
 
-/// What an `adopt` event of `release` names as the files of its fix by
-/// hand, read once ([`AdoptedFixText::files`]).
+/// What an `adopt` event of `release`, or the cut event of a release of
+/// plain commits ([`plain_commits_carrier`]), names as the files of its fix
+/// by hand, read once ([`AdoptedFixText::files`]).
 ///
 /// The files are those it resolved by hand ([`ADOPTED_RESOLVED`]), then
 /// those it changed beyond the baseline's conflicts ([`ADOPTED_BEYOND`]), as
-/// `adopt` measured them where it ran. It names none for every event that
-/// [`adopted_fix_replaces`] reads as no fix.
+/// `adopt` measured them where it ran, or as the cut measured the plain
+/// commits' change over their carrier. It names none for every other event
+/// that [`adopted_fix_replaces`] reads as no fix.
 ///
 /// The event's `fix_files` list holds each path whole
-/// ([`Entry::fix_files`]), and a reader takes it first. An event without
+/// ([`Entry::fix_files`]), and a reader takes it first; the cut event of a
+/// release of plain commits names its files there alone. An event without
 /// the list, as an older knives writes one, names the files in its text
 /// alone ([`AdoptedFixFiles::from_text`]): each list as its files joined by
 /// `, `, then the event's other parts after `; `, in the order that `adopt`
@@ -1887,6 +1931,9 @@ fn text_paths<'a>(lists: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
 /// list, so each list gives every path of at most [`TEXT_PATH_PIECES`]
 /// pieces that it may name ([`text_paths`]).
 pub fn adopted_fix_text<'a>(entry: &'a Entry, release: &str) -> AdoptedFixText<'a> {
+    if plain_commits_carrier(entry, release).is_some() {
+        return AdoptedFixText(FixNames::Listed(&entry.fix_files));
+    }
     let Some((_, parts)) = adopted_fix_parts(entry, release) else {
         return AdoptedFixText(FixNames::Nothing);
     };
@@ -2046,14 +2093,16 @@ fn adopted_fix_parts<'a>(entry: &'a Entry, release: &str) -> Option<(&'a str, &'
 /// of the name at all, as for a fork whose ledger predates knives, so there
 /// is no order of writes to break; or where it is a commit made on top of the
 /// release: its every parent is one of the above, so it holds no member of
-/// its own, no cut can record it, and the `adopt` of the release made again
-/// on it records it under the carrier label. A release published by hand
-/// that no event records, over a name the ledger records writes of, is none:
-/// read as a carrier, an `adopt` or an edit over it left it out of the
-/// parent set it recorded, so the ledger never held that release, and the
-/// order of its writes broke. Every edit and `adopt` of a fixed branch
+/// its own, and the `adopt` of the release made again on it records it
+/// under the carrier label ([`Self::published_on_top`]). A release published
+/// by hand that no event records, over a name the ledger records writes of,
+/// is none: read as a carrier, an `adopt` or an edit over it left it out of
+/// the parent set it recorded, so the ledger never held that release, and
+/// the order of its writes broke. Every edit and `adopt` of a fixed branch
 /// refuses such a commit until a cut records it
-/// ([`crate::commands::release::unrecorded_published_refusal`]).
+/// ([`crate::commands::release::unrecorded_published_refusal`]), and so is
+/// a commit made on top of a fixed branch's release that a tag or a `record:
+/// published` note names: a release of plain commits, which a cut records.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EarlierWrites {
     /// The writes this repository holds, each once: recorded writes newest
@@ -2071,6 +2120,9 @@ pub struct EarlierWrites {
     /// though no event records it as a write (a resolution pushed on top of
     /// a write, then a parent of the release made again on it).
     labelled: Vec<CommitId>,
+    /// The publish remote's commit where it is held only as a commit made on
+    /// top of the release, no event recording it ([`Self::push_published`]).
+    on_top: Option<CommitId>,
 }
 
 impl EarlierWrites {
@@ -2120,7 +2172,7 @@ impl EarlierWrites {
     /// Hold `published`, the publish remote's commit of the name, where no
     /// event records it, only where the ledger records no write of the name,
     /// or as a commit made on top of the release: every parent of it is
-    /// already an earlier write.
+    /// already an earlier write ([`Self::published_on_top`]).
     fn push_published(&mut self, repo: &Repo, published: &CommitId) -> Result<(), jj::JjError> {
         if self.contains(published) || repo.resolve_commit(published.as_str()).is_err() {
             return Ok(());
@@ -2130,6 +2182,7 @@ impl EarlierWrites {
             if parents.is_empty() || !parents.iter().all(|parent| self.contains(parent)) {
                 return Ok(());
             }
+            self.on_top = Some(published.clone());
         }
         let rewrites = repo.rewrites_of(published.as_str())?;
         self.held.push(published.clone());
@@ -2143,6 +2196,16 @@ impl EarlierWrites {
                 self.held.push(commit);
             }
         }
+    }
+
+    /// The publish remote's commit where it is an earlier write only as a
+    /// commit made on top of the release, which no event records: every
+    /// parent of it is an earlier write. On a fixed branch, such a commit
+    /// that a tag or a `record: published` note names is a release of plain
+    /// commits, which a cut records and every edit and `adopt` refuses
+    /// until then ([`crate::commands::release::unrecorded_published_refusal`]).
+    pub const fn published_on_top(&self) -> Option<&CommitId> {
+        self.on_top.as_ref()
     }
 
     /// The earlier writes this repository holds.

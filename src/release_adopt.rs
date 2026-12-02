@@ -1134,7 +1134,7 @@ fn adopt(
     // the commit that release as a parent, and the adopt would record it as
     // a carrier, never as a release: so it waits for that release's record.
     if let Some(refusal) =
-        release::unrecorded_published_refusal(&held.in_hand(ledger, &writes), fork.entry)
+        release::unrecorded_published_refusal(&held.in_hand(ledger, &writes), fork.entry)?
     {
         println!("{repo}: adopt refused, nothing written: {refusal}");
         return Ok(Exit::Incomplete);
@@ -1262,8 +1262,9 @@ fn record(
 /// The adopt event's `fix_files`: the files `changes` resolved by hand,
 /// then those it changed beyond the conflicts, each path whole. Its text
 /// names them too, joined by `, `, as every knives reads them; a path that
-/// holds a separator reads back whole only from this list.
-fn fix_files(changes: &ResolutionChanges) -> Vec<FixFile> {
+/// holds a separator reads back whole only from this list. The cut event of
+/// a release of plain commits lists the change of those commits so too.
+pub(crate) fn fix_files(changes: &ResolutionChanges) -> Vec<FixFile> {
     let resolved = changes
         .resolved
         .iter()
