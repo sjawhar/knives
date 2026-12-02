@@ -3321,3 +3321,104 @@ fn a_fixed_branchs_cut_records_its_published_commit_as_it_is_and_names_its_false
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// A missed release made of plain commits (INFRA-7272, the sixth part)
+// ---------------------------------------------------------------------------
+
+/// W0, a cut of `feat/alpha`, pushed and recorded; then P, published by hand
+/// as two commits of one parent each on W0 (`fix-one.txt`, then
+/// `fix-two.txt`), the head of the branch `fix/two`, and tagged: no merge,
+/// so it merges no member, as oh-my-pi's `7d9fff6d326b` is on `75472ffb259d`.
+/// Returns the lab, its home, W0 and P.
+fn plain_commit_release_on_the_first_cut() -> (Lab, tempfile::TempDir, CommitId, CommitId) {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "fixture: {}", both(&first));
+    let w0 = publish(&lab);
+    commit_files(&lab, "fix/one", w0.as_str(), &[("fix-one.txt", "one\n")]);
+    let p = commit_files(&lab, "fix/two", "fix/one", &[("fix-two.txt", "two\n")]);
+    lab.jj_work(["bookmark", "delete", "fix/one"]);
+    lab.jj_work(["bookmark", "set", "integration", "-r", p.as_str()]);
+    assert_eq!(publish(&lab), p, "fixture: P is the published commit");
+    lab.jj_work(["tag", "set", "v1.0.0-int.1", "-r", p.as_str()]);
+    (lab, home, w0, p)
+}
+
+#[test]
+fn at_records_a_published_release_of_plain_commits_on_the_recorded_cut() {
+    // Given: [`plain_commit_release_on_the_first_cut`].
+    let (lab, home, w0, p) = plain_commit_release_on_the_first_cut();
+    let before = entries(&home).len();
+
+    // When: `cut --at P` runs.
+    let at_p = knives_release(&lab, &home, &["cut", "--at", p.as_str()]);
+    let out = both(&at_p);
+
+    // Then: P is recorded as one cut event at P, with W0, the recorded write
+    // its history reaches, as its carrier; it is not refused for merging no
+    // release it was made on.
+    assert!(
+        !out.contains("does not merge the release it was made on"),
+        "cut --at P refused for its shape: {out}"
+    );
+    assert_ne!(at_p.status.code(), Some(3), "{out}");
+    assert_eq!(entries(&home).len(), before + 1, "{out}");
+    let event = newest_event(&home);
+    assert!(event.text.starts_with("cut integration as "), "{event:?}");
+    assert_eq!(
+        event.evidence.first(),
+        Some(&p.as_str().to_owned()),
+        "{event:?}"
+    );
+    assert!(records_carrier(&event, &w0), "{event:?}");
+}
+
+#[test]
+fn a_later_cut_holds_the_plain_commits_of_a_release_recorded_with_at() {
+    // Given: [`plain_commit_release_on_the_first_cut`], P recorded with
+    // `cut --at P`; then Q published by hand as a merge of P and `feat/beta`
+    // that deletes `fix-one.txt`, which P's first commit added.
+    let (lab, home, _, p) = plain_commit_release_on_the_first_cut();
+    let at_p = knives_release(&lab, &home, &["cut", "--at", p.as_str()]);
+    assert_ne!(at_p.status.code(), Some(3), "fixture: {}", both(&at_p));
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    compose(&lab, &[p.as_str(), "feat/beta"], |work| {
+        std::fs::remove_file(work.join("fix-one.txt")).expect("remove fix-one.txt");
+    });
+    publish(&lab);
+    let before = entries(&home).len();
+
+    // When: a plain cut runs.
+    let cut = knives_release(&lab, &home, &["cut"]);
+    let out = both(&cut);
+
+    // Then: the change of P's commits is held file by file, as an adopt's fix
+    // by hand is: the cut is refused, names `fix-one.txt`, and writes nothing.
+    assert_eq!(cut.status.code(), Some(3), "{out}");
+    assert!(out.contains("fix-one.txt"), "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+}
+
+#[test]
+fn an_edit_over_an_unrecorded_release_of_plain_commits_names_its_record() {
+    // Given: [`plain_commit_release_on_the_first_cut`], P not recorded.
+    let (lab, home, _, p) = plain_commit_release_on_the_first_cut();
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let before = entries(&home).len();
+
+    // When: `include feat/beta` runs over the published P.
+    let include = knives_release(&lab, &home, &["include", "feat/beta"]);
+    let out = both(&include);
+
+    // Then: it is refused, names the `cut --at` that records P first, and
+    // writes nothing.
+    assert_eq!(include.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains(&format!("knives release cut --at {}", p.short())),
+        "{out}"
+    );
+    assert_eq!(entries(&home).len(), before, "{out}");
+}
