@@ -4910,3 +4910,83 @@ fn a_cut_after_an_advance_to_a_member_rebased_in_another_clone_goes_ahead() {
         "{out}"
     );
 }
+
+/// Whether `event`'s text names `commit` among the members it records as
+/// dropped (`dropped: …` or `dropped from …: …`).
+fn records_dropped(event: &knives::ledger::Entry, commit: &knives::ids::CommitId) -> bool {
+    event
+        .text
+        .split("; ")
+        .any(|part| part.starts_with("dropped") && part.contains(commit.short()))
+}
+
+#[test]
+fn a_member_dropped_before_a_fast_forward_is_a_drop_on_the_candidate_path() {
+    // Given: [`first_fixed_cut`] W0 (`feat/alpha`, `feat/beta`), pushed;
+    // `drop feat/beta`, an edit; then the fork recipe's fast-forward, which
+    // gives the release the parents `feat/alpha` and W0, the carrier, whose
+    // history holds `feat/beta`, adopted and not pushed: the cut composes a
+    // candidate of the request's parents, `feat/alpha` alone, W0 left out.
+    let (lab, home, w0) = first_fixed_cut();
+    let (alpha, beta) = (commit_at(&lab, "feat/alpha"), commit_at(&lab, "feat/beta"));
+    let dropped = knives_release(&lab, &home, &["drop", "feat/beta", "--why", "withdrawn"]);
+    assert!(
+        dropped.status.success(),
+        "fixture: {}",
+        both_streams(&dropped)
+    );
+    lab::fast_forward(&lab, "integration");
+    let adopted = knives_release(
+        &lab,
+        &home,
+        &["adopt", "integration", "--why", "fast-forward onto W0"],
+    );
+    assert!(
+        adopted.status.success(),
+        "fixture: {}",
+        both_streams(&adopted)
+    );
+    let parents = release_parents(&lab, "integration");
+    assert!(
+        parents.len() == 2 && parents.contains(&alpha) && parents.contains(&w0),
+        "fixture: the adopt's parents are `feat/alpha` and W0: {parents:?}"
+    );
+    assert_eq!(
+        commit_at(&lab, "integration@origin"),
+        w0,
+        "fixture: the adopt is not pushed"
+    );
+    let before = ledger_len(&home);
+
+    // When: a plain cut runs.
+    let refused = knives_release(&lab, &home, &["cut"]);
+    let out = both_streams(&refused);
+
+    // Then: refused, naming `feat/beta` a drop that `--allow-drop` states,
+    // never a member whose lines the candidate lost: its own parents do not
+    // hold it. Nothing is written.
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(!out.contains("--allow-loss"), "{out}");
+    assert!(
+        out.contains(&format!("--allow-drop {}", beta.short())),
+        "{out}"
+    );
+    assert_eq!(ledger_len(&home), before, "{out}");
+
+    // When: the cut with `--allow-drop <feat/beta>`.
+    let cut = knives_release(&lab, &home, &["cut", "--allow-drop", beta.short()]);
+    let out = both_streams(&cut);
+
+    // Then: the candidate of `feat/alpha` is cut, and its event names
+    // `feat/beta` dropped and no line of it lost.
+    assert_ne!(cut.status.code(), Some(3), "{out}");
+    assert_eq!(release_parents(&lab, "integration"), [alpha], "{out}");
+    let event = newest_integration_event(&home);
+    assert_eq!(
+        event.evidence.first(),
+        Some(&commit_at(&lab, "integration").as_str().to_owned()),
+        "{out}"
+    );
+    assert!(records_dropped(&event, &beta), "{event:?}");
+    assert!(!event.text.contains("; lost: "), "{event:?}");
+}

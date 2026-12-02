@@ -4007,3 +4007,552 @@ fn a_tagged_tip_of_plain_commits_above_an_unrecorded_merge_is_refused_until_the_
     );
     assert!(records_carrier(&tip_event, &merge), "{tip_event:?}");
 }
+
+// ---------------------------------------------------------------------------
+// A drop that a recorded write made, read from the ledger's writes
+// ---------------------------------------------------------------------------
+
+/// Whether `event`'s text names `commit` among the members it records as
+/// dropped (`dropped: …` or `dropped from …: …`).
+fn records_dropped(event: &knives::ledger::Entry, commit: &CommitId) -> bool {
+    event
+        .text
+        .split("; ")
+        .any(|part| part.starts_with("dropped") && part.contains(commit.short()))
+}
+
+/// Whether `event`'s text records a line of `commit` as lost (`lost: …`).
+fn records_lost(event: &knives::ledger::Entry, commit: &CommitId) -> bool {
+    event
+        .text
+        .split("; ")
+        .any(|part| part.starts_with("lost: ") && part.contains(commit.short()))
+}
+
+/// Whether `output`, a cut, went ahead: knives exits 0, or 1 for findings of
+/// the plan around it. A refusal exits 3, and an argument knives does not
+/// take (`--allow-loss` where `src/` has none) exits 2.
+fn went_ahead(output: &std::process::Output) -> bool {
+    matches!(output.status.code(), Some(0 | 1))
+}
+
+/// C, a cut of `feat/m` (`m one`, `m two`) and `feat/n`, pushed; then in the
+/// work checkout `include feat/x` (E1, which lists M, N and X), `drop
+/// feat/m` (E2, which lists N and X) and, where `drop_x`, `drop feat/x` (E3,
+/// which lists N); then releases.md's fast-forward recipe and its adopt (A),
+/// pushed. No remote holds E1 or E2: edits are never pushed. Where `drop_x`,
+/// A does not merge `feat/x`, so the push does not send its commit either.
+/// Returns the lab, its home, [E1, A] and [M, X].
+fn member_dropped_by_an_edit(
+    drop_x: bool,
+) -> (Lab, tempfile::TempDir, [CommitId; 2], [CommitId; 2]) {
+    let lab = Lab::new();
+    lab.branch("feat/m", "m.txt", "m one\nm two\n");
+    lab.branch("feat/n", "n.txt", "n\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "fixture: {}", both(&first));
+    publish(&lab);
+    lab.branch("feat/x", "x.txt", "x\n");
+    let included = knives_release(&lab, &home, &["include", "feat/x"]);
+    assert!(included.status.success(), "fixture: {}", both(&included));
+    let e1 = commit_at(&lab, "integration");
+    let dropped: &[&str] = if drop_x {
+        &["feat/m", "feat/x"]
+    } else {
+        &["feat/m"]
+    };
+    for &branch in dropped {
+        let edit = knives_release(&lab, &home, &["drop", branch, "--why", "withdrawn"]);
+        assert!(
+            edit.status.success(),
+            "fixture: drop {branch}: {}",
+            both(&edit)
+        );
+    }
+    let a = recipe_publish(&lab, &home);
+    let members = [commit_at(&lab, "feat/m"), commit_at(&lab, "feat/x")];
+    (lab, home, [e1, a], members)
+}
+
+#[test]
+fn a_member_a_recorded_edit_dropped_is_a_drop_in_a_clone_that_lacks_the_listing_edit() {
+    // Given: [`member_dropped_by_an_edit`] with `feat/x` kept, so A's
+    // parents are `feat/n`, `feat/x` and C; and a second clone, which holds
+    // A and so every remaining parent's commit, and neither E1, the newest
+    // write that lists `feat/m`, nor E2, the edit that dropped it.
+    let (lab, home, [e1, a], [m, x]) = member_dropped_by_an_edit(false);
+    let clone = fresh_clone(&lab, "without-the-edits");
+    let clone_repo = knives::jj::Repo::open(&clone).expect("open second clone");
+    assert!(
+        clone_repo.resolve_commit(e1.as_str()).is_err()
+            && clone_repo.resolve_commit(x.as_str()).is_ok(),
+        "fixture: the second clone holds `feat/x`'s commit and not E1"
+    );
+    let before = entries(&home).len();
+
+    // When: a plain cut runs in the second clone.
+    let refused = release_in(&lab, &home, &clone, &["cut"]);
+    let out = both(&refused);
+
+    // Then: refused, never as unread for want of E1, and naming `feat/m` a
+    // drop that `--allow-drop` states; nothing is written.
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(!out.contains(&format!("fetch {}", e1.short())), "{out}");
+    assert!(
+        out.contains(&format!("--allow-drop {}", m.short())),
+        "{out}"
+    );
+    assert_eq!(entries(&home).len(), before, "{out}");
+
+    // When: the cut with `--allow-drop <feat/m>` in the second clone.
+    let recorded = release_in(&lab, &home, &clone, &["cut", "--allow-drop", m.short()]);
+    let out = both(&recorded);
+
+    // Then: A is recorded, naming `feat/m` dropped.
+    assert_ne!(recorded.status.code(), Some(3), "{out}");
+    let event = newest_event(&home);
+    assert_eq!(
+        event.evidence.first(),
+        Some(&a.as_str().to_owned()),
+        "{out}"
+    );
+    assert!(records_dropped(&event, &m), "{event:?}");
+}
+
+#[test]
+fn a_drop_the_clone_cannot_prove_is_refused_naming_the_fetch() {
+    // Given: [`member_dropped_by_an_edit`] with `feat/x` dropped too, so A's
+    // parents are `feat/n` and C, the carrier, and A does not reach
+    // `feat/x`; a second clone, which fetches A and C; then `feat/x` pushed,
+    // which that clone does not fetch. `feat/x`'s commit is a remaining
+    // recorded parent of E2, the edit that dropped `feat/m`: its history is
+    // what proves that drop.
+    let (lab, home, [_e1, a], [m, x]) = member_dropped_by_an_edit(true);
+    let clone = fresh_clone(&lab, "without-feat-x");
+    lab.push_branch("feat/x");
+    let holds = |commit: &CommitId| {
+        knives::jj::Repo::open(&clone)
+            .expect("open second clone")
+            .resolve_commit(commit.as_str())
+            .is_ok()
+    };
+    assert!(
+        holds(&a) && !holds(&x),
+        "fixture: the second clone holds A and not `feat/x`'s commit"
+    );
+    let before = entries(&home).len();
+    let stated = ["cut", "--allow-drop", m.short()];
+
+    // When: the cut with `--allow-drop <feat/m>` runs in the second clone.
+    let refused = release_in(&lab, &home, &clone, &stated);
+    let out = both(&refused);
+
+    // Then: nothing proves the drop, and `--allow-drop` does not waive
+    // that: refused, naming the fetch of `feat/x`'s commit; nothing is
+    // written.
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(out.contains("fetch") && out.contains(x.short()), "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+
+    // When: the second clone fetches `feat/x`, and the same cut runs again.
+    lab.jj_at(&clone, ["git", "fetch", "--all-remotes"]);
+    assert!(holds(&x), "fixture: the second clone fetched `feat/x`");
+    let recorded = release_in(&lab, &home, &clone, &stated);
+    let out = both(&recorded);
+
+    // Then: A is recorded, naming `feat/m` dropped.
+    assert_ne!(recorded.status.code(), Some(3), "{out}");
+    let event = newest_event(&home);
+    assert_eq!(
+        event.evidence.first(),
+        Some(&a.as_str().to_owned()),
+        "{out}"
+    );
+    assert!(records_dropped(&event, &m), "{event:?}");
+}
+
+#[test]
+fn a_member_dropped_before_a_fast_forward_is_a_drop_not_a_loss() {
+    // Given: W0, a cut of `feat/alpha` and `feat/beta`, pushed; `drop
+    // feat/beta`, an edit; then releases.md's fast-forward recipe, which
+    // gives A1 the parents `feat/alpha` and W0, the carrier, whose history
+    // holds `feat/beta`; adopted and pushed.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (alpha, beta) = (commit_at(&lab, "feat/alpha"), commit_at(&lab, "feat/beta"));
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "fixture: {}", both(&first));
+    let w0 = publish(&lab);
+    let dropped = knives_release(&lab, &home, &["drop", "feat/beta", "--why", "withdrawn"]);
+    assert!(dropped.status.success(), "fixture: {}", both(&dropped));
+    let a1 = recipe_publish(&lab, &home);
+    assert_eq!(
+        release_parents(&lab, "integration"),
+        [alpha, w0],
+        "fixture: A1's parents are `feat/alpha` and W0"
+    );
+    let before = entries(&home).len();
+
+    // When: a plain cut runs.
+    let refused = knives_release(&lab, &home, &["cut"]);
+    let out = both(&refused);
+
+    // Then: refused, naming `feat/beta` a drop that `--allow-drop` states,
+    // never a member whose lines A1 lost; nothing is written.
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(!out.contains("--allow-loss"), "{out}");
+    assert!(
+        out.contains(&format!("--allow-drop {}", beta.short())),
+        "{out}"
+    );
+    assert_eq!(entries(&home).len(), before, "{out}");
+
+    // When: the cut with `--allow-drop <feat/beta>`.
+    let recorded = knives_release(&lab, &home, &["cut", "--allow-drop", beta.short()]);
+    let out = both(&recorded);
+
+    // Then: A1 is recorded, naming `feat/beta` dropped and no line of it
+    // lost.
+    assert_ne!(recorded.status.code(), Some(3), "{out}");
+    let event = newest_event(&home);
+    assert_eq!(
+        event.evidence.first(),
+        Some(&a1.as_str().to_owned()),
+        "{out}"
+    );
+    assert!(records_dropped(&event, &beta), "{event:?}");
+    assert!(!records_lost(&event, &beta), "{event:?}");
+}
+
+// A row of a true loss runs the cut with `--allow-loss` after the refusals
+// before it, and asserts that record first: the loss is what the row holds,
+// and a `src/` that has no `--allow-loss` fails there, exiting 2 for the
+// flag. Each refusal's output and the ledger's length after it are asserted
+// next.
+
+#[test]
+fn a_member_dropped_included_again_and_short_of_a_line_is_a_loss() {
+    // Given: C, a cut of `feat/m` (`m one`, `m two`) and `feat/n`, pushed;
+    // `drop feat/m`, then `include feat/m`, which lists it again, pushed;
+    // then P, published by hand as a merge of that edit and `feat/z`
+    // without `m two`.
+    let lab = Lab::new();
+    lab.branch("feat/m", "m.txt", "m one\nm two\n");
+    lab.branch("feat/n", "n.txt", "n\n");
+    let m = commit_at(&lab, "feat/m");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "fixture: {}", both(&first));
+    publish(&lab);
+    for args in [
+        &["drop", "feat/m", "--why", "withdrawn"][..],
+        &["include", "feat/m"][..],
+    ] {
+        let edit = knives_release(&lab, &home, args);
+        assert!(edit.status.success(), "fixture: {args:?}: {}", both(&edit));
+    }
+    let included = publish(&lab);
+    lab.branch("feat/z", "z.txt", "z\n");
+    let p = compose(&lab, &[included.as_str(), "feat/z"], |work| {
+        std::fs::write(work.join("m.txt"), "m one\n").expect("write m.txt");
+    });
+    publish(&lab);
+    let before = entries(&home).len();
+
+    // When: the cut with `--allow-drop <feat/m>`, then the cut with
+    // `--allow-loss <reason>`.
+    let stated = knives_release(&lab, &home, &["cut", "--allow-drop", m.short()]);
+    let after_stated = entries(&home).len();
+    let reason = "review: m two is withdrawn";
+    let recorded = knives_release(&lab, &home, &["cut", "--allow-loss", reason]);
+    let (stated_out, out) = (both(&stated), both(&recorded));
+
+    // Then: `--allow-loss` records P, with `m.txt:2` lost for `feat/m` and
+    // its reason; `feat/m` stays a member, and nothing names it dropped.
+    assert!(
+        went_ahead(&recorded),
+        "{out}\nthe cut with --allow-drop: {stated_out}"
+    );
+    let event = newest_event(&home);
+    assert_eq!(
+        event.evidence.first(),
+        Some(&p.as_str().to_owned()),
+        "{out}"
+    );
+    assert!(records_lost(&event, &m), "{event:?}");
+    assert!(event.text.contains("m.txt:2"), "{event:?}");
+    assert!(
+        event.text.contains(&format!("; why lost: {reason}")),
+        "{event:?}"
+    );
+    assert!(!records_dropped(&event, &m), "{event:?}");
+    assert!(records_member(&event, &m), "{event:?}");
+
+    // And: the cut with `--allow-drop <feat/m>` was refused for `m two`,
+    // naming `--allow-loss`, and wrote nothing.
+    assert_eq!(stated.status.code(), Some(3), "{stated_out}");
+    assert!(
+        stated_out.contains("m two") && stated_out.contains("--allow-loss"),
+        "{stated_out}"
+    );
+    assert_eq!(after_stated, before, "{stated_out}");
+}
+
+#[test]
+fn a_removed_parent_a_remaining_member_carries_is_no_drop() {
+    // Given: C, a cut of `feat/n`, `feat/r` (`r one`, `r two`) and
+    // `feat/s`, a commit on `feat/r`, pushed; `drop feat/r`, an edit that
+    // removes R from the parent list while `feat/s`, a remaining member,
+    // holds R in its history, pushed; then P, published by hand as a merge
+    // of that edit and `feat/z` without `r two`.
+    let lab = Lab::new();
+    lab.branch("feat/n", "n.txt", "n\n");
+    lab.branch("feat/r", "r.txt", "r one\nr two\n");
+    let r = commit_at(&lab, "feat/r");
+    let s = commit_files(&lab, "feat/s", "feat/r", &[("s.txt", "s\n")]);
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "fixture: {}", both(&first));
+    let parents = release_parents(&lab, "integration");
+    assert!(
+        parents.contains(&r) && parents.contains(&s),
+        "fixture: C lists R and S: {parents:?}"
+    );
+    publish(&lab);
+    let dropped = knives_release(&lab, &home, &["drop", "feat/r", "--why", "feat/s holds it"]);
+    assert!(dropped.status.success(), "fixture: {}", both(&dropped));
+    let edit = publish(&lab);
+    lab.branch("feat/z", "z.txt", "z\n");
+    let p = compose(&lab, &[edit.as_str(), "feat/z"], |work| {
+        std::fs::write(work.join("r.txt"), "r one\n").expect("write r.txt");
+    });
+    publish(&lab);
+    let before = entries(&home).len();
+
+    // When: a plain cut, then the cut with `--allow-loss <reason>`.
+    let refused = knives_release(&lab, &home, &["cut"]);
+    let after_refused = entries(&home).len();
+    let reason = "review: r two is withdrawn";
+    let recorded = knives_release(&lab, &home, &["cut", "--allow-loss", reason]);
+    let (refused_out, out) = (both(&refused), both(&recorded));
+
+    // Then: `--allow-loss` records P, with `r.txt:2` lost for R and its
+    // reason, and nothing names R dropped.
+    assert!(went_ahead(&recorded), "{out}\nthe plain cut: {refused_out}");
+    let event = newest_event(&home);
+    assert_eq!(
+        event.evidence.first(),
+        Some(&p.as_str().to_owned()),
+        "{out}"
+    );
+    assert!(records_lost(&event, &r), "{event:?}");
+    assert!(event.text.contains("r.txt:2"), "{event:?}");
+    assert!(
+        event.text.contains(&format!("; why lost: {reason}")),
+        "{event:?}"
+    );
+    assert!(!records_dropped(&event, &r), "{event:?}");
+
+    // And: the plain cut was refused for `r two`, naming `--allow-loss` and
+    // never `--allow-drop` for R, and wrote nothing.
+    assert_eq!(refused.status.code(), Some(3), "{refused_out}");
+    assert!(
+        refused_out.contains("r two") && refused_out.contains("--allow-loss"),
+        "{refused_out}"
+    );
+    assert!(
+        !refused_out.contains(&format!("--allow-drop {}", r.short())),
+        "{refused_out}"
+    );
+    assert_eq!(after_refused, before, "{refused_out}");
+}
+
+#[test]
+fn a_drop_after_an_at_record_leaves_that_record_as_it_is() {
+    // Given: W0, a cut of `feat/m` (`m one`, `m two`) and `feat/n`, pushed;
+    // P, published by hand as a merge of W0 and `feat/z` without `m two`,
+    // tagged and not recorded; then A, P's fast-forward that drops `feat/m`
+    // (`feat/n`, `feat/z` and P, its tree without `m.txt`), published and
+    // recorded as an adopt event over P, where knives refuses to write over
+    // a release that no event records.
+    let lab = Lab::new();
+    lab.branch("feat/m", "m.txt", "m one\nm two\n");
+    lab.branch("feat/n", "n.txt", "n\n");
+    let m = commit_at(&lab, "feat/m");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "fixture: {}", both(&first));
+    let w0 = publish(&lab);
+    lab.branch("feat/z", "z.txt", "z\n");
+    let p = compose(&lab, &[w0.as_str(), "feat/z"], |work| {
+        std::fs::write(work.join("m.txt"), "m one\n").expect("write m.txt");
+    });
+    publish(&lab);
+    lab.jj_work(["tag", "set", "v1.0.0-int.1", "-r", p.as_str()]);
+    let a = compose(&lab, &["feat/n", "feat/z", p.as_str()], |work| {
+        std::fs::remove_file(work.join("m.txt")).expect("remove m.txt");
+    });
+    let members = [
+        ("feat/n", commit_at(&lab, "feat/n")),
+        ("feat/z", commit_at(&lab, "feat/z")),
+    ];
+    append_adopt_event(&lab, &home, (&a, ("cut", &w0)), (&members, &p));
+    assert_eq!(publish(&lab), a, "fixture: A is published");
+    let before = entries(&home).len();
+
+    // When: `cut --at P` with `--allow-drop <feat/m>`, then with
+    // `--allow-loss <reason>`.
+    let stated = knives_release(
+        &lab,
+        &home,
+        &["cut", "--at", p.as_str(), "--allow-drop", m.short()],
+    );
+    let after_stated = entries(&home).len();
+    let reason = "review: m two left out of P";
+    let recorded = knives_release(
+        &lab,
+        &home,
+        &["cut", "--at", p.as_str(), "--allow-loss", reason],
+    );
+    let (stated_out, out) = (both(&stated), both(&recorded));
+
+    // Then: the record judges `feat/m` as of P: `--allow-loss` records P with
+    // `m.txt:2` lost for `feat/m` and its reason, `feat/m` among its
+    // members, and nothing names it dropped.
+    assert!(
+        went_ahead(&recorded),
+        "{out}\nthe cut with --allow-drop: {stated_out}"
+    );
+    let event = newest_event(&home);
+    assert_eq!(
+        event.evidence.first(),
+        Some(&p.as_str().to_owned()),
+        "{out}"
+    );
+    assert!(records_lost(&event, &m), "{event:?}");
+    assert!(event.text.contains("m.txt:2"), "{event:?}");
+    assert!(
+        event.text.contains(&format!("; why lost: {reason}")),
+        "{event:?}"
+    );
+    assert!(!records_dropped(&event, &m), "{event:?}");
+    assert!(records_member(&event, &m), "{event:?}");
+
+    // And: `--allow-drop <feat/m>` could not record the line P lacks: that
+    // cut was refused for `m two`, naming `--allow-loss`, and wrote nothing.
+    assert_eq!(stated.status.code(), Some(3), "{stated_out}");
+    assert!(
+        stated_out.contains("m two") && stated_out.contains("--allow-loss"),
+        "{stated_out}"
+    );
+    assert_eq!(after_stated, before, "{stated_out}");
+}
+
+// ---------------------------------------------------------------------------
+// A released commit whose every parent is a recorded write
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_released_merge_of_recorded_writes_gets_mains_no_match_refusal() {
+    // Given: W1, a cut of `feat/alpha`, pushed; E1, `include feat/beta`, an
+    // edit beside it; then T, published by hand as a merge of W1 and E1, and
+    // tagged: a released merge whose every parent is a recorded write.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "fixture: {}", both(&first));
+    let w1 = publish(&lab);
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let included = knives_release(&lab, &home, &["include", "feat/beta"]);
+    assert!(included.status.success(), "fixture: {}", both(&included));
+    let e1 = commit_at(&lab, "integration");
+    let t = compose(&lab, &[w1.as_str(), e1.as_str()], |_| {});
+    assert_eq!(publish(&lab), t, "fixture: T is published");
+    lab.jj_work(["tag", "set", "v1.0.0-int.1", "-r", t.as_str()]);
+    let before = entries(&home).len();
+
+    // When: `adopt integration` runs over T.
+    let adopted = knives_release(
+        &lab,
+        &home,
+        &["adopt", "integration", "--why", "a merge of two writes"],
+    );
+    let out = both(&adopted);
+
+    // Then: `main`'s answer, the refusal of a release whose members match
+    // no recorded write, as `main` prints it; never a refusal that sends
+    // the person to `knives release cut --at`; nothing is written.
+    assert_eq!(adopted.status.code(), Some(3), "{out}");
+    assert!(!out.contains("knives release cut --at"), "{out}");
+    let (w1, t) = (w1.short(), t.short());
+    let refusal = format!(
+        "demo: every parent of integration is an earlier write, and the publish remote holds \
+         {w1}, which is never rewritten: make a new release commit on {t} and {w1}'s members, \
+         which takes {t}'s tree (`jj new {t} 'parents({w1})' -m 'integration, made again on \
+         {t}'`), move integration onto it (`jj bookmark set integration -r @`), then step off \
+         it (`jj new 'trunk()'`), then adopt"
+    );
+    assert!(out.contains(&refusal), "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+}
+
+// ---------------------------------------------------------------------------
+// A recorded release of plain commits that changes no file
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_edit_over_a_recorded_release_of_plain_commits_that_changes_no_file_reads_it_as_the_carrier() {
+    // Given: W0, a cut of `feat/alpha`, pushed; P, published by hand as two
+    // commits of one parent each on W0, `c1`, which adds `fix-one.txt`, and
+    // its revert, the head of `fix/revert`, and tagged: a release of plain
+    // commits whose change over W0 is empty; P recorded with `cut --at P`;
+    // then `feat/x`.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "fixture: {}", both(&first));
+    let w0 = publish(&lab);
+    let c1 = commit_files(&lab, "fix/one", w0.as_str(), &[("fix-one.txt", "one\n")]);
+    lab.jj_work(["new", "-r", c1.as_str(), "-m", "revert fix/one"]);
+    std::fs::remove_file(lab.work_path().join("fix-one.txt")).expect("revert fix-one.txt");
+    lab.jj_work(["bookmark", "create", "fix/revert", "-r", "@"]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    lab.jj_work(["bookmark", "delete", "fix/one"]);
+    let p = commit_at(&lab, "fix/revert");
+    lab.jj_work(["bookmark", "set", "integration", "-r", p.as_str()]);
+    assert_eq!(publish(&lab), p, "fixture: P is the published commit");
+    lab.jj_work(["tag", "set", "v1.0.0-int.1", "-r", p.as_str()]);
+    let at_p = knives_release(&lab, &home, &["cut", "--at", p.as_str()]);
+    assert!(
+        at_p.status.code() != Some(3) && records_carrier(&newest_event(&home), &w0),
+        "fixture: `cut --at P` records P on W0: {}",
+        both(&at_p)
+    );
+    lab.branch("feat/x", "x.txt", "x\n");
+    let x = commit_at(&lab, "feat/x");
+
+    // When: `include feat/x` runs over P.
+    let include = knives_release(&lab, &home, &["include", "feat/x"]);
+    let out = both(&include);
+
+    // Then: it is written on P, read as the carrier, and `feat/x`; no line
+    // names `c1`, the edit records no plain commit as a member, and the new
+    // commit keeps the revert's change and W0's member.
+    assert!(include.status.success(), "{out}");
+    assert_eq!(
+        release_parents(&lab, "integration"),
+        [p.clone(), x],
+        "{out}"
+    );
+    assert!(!out.contains(c1.short()), "{out}");
+    let edit = newest_event(&home);
+    assert!(records_carrier(&edit, &p), "{edit:?}");
+    assert!(!records_member(&edit, &c1), "{edit:?}");
+    assert!(!has_file(&lab, "integration", "fix-one.txt"), "{out}");
+    assert!(has_file(&lab, "integration", "alpha.txt"), "{out}");
+}
