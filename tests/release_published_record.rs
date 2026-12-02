@@ -3732,7 +3732,8 @@ fn a_tagged_direct_child_of_a_recorded_write_is_a_cut_and_an_untagged_one_stays_
     );
     let adopt_out = both(&adopted);
 
-    // Then: `adopt` records it as an edit event at the new commit.
+    // Then: `adopt` records it as an edit event at the new commit, or at the
+    // copy whose parent lines it wrote again (the same change).
     assert!(adopted.status.success(), "{adopt_out}");
     assert_eq!(
         entries(&untagged_home).len(),
@@ -3744,9 +3745,13 @@ fn a_tagged_direct_child_of_a_recorded_write_is_a_cut_and_an_untagged_one_stays_
         adopt_event.text.starts_with("edited integration as "),
         "{adopt_event:?}"
     );
+    let work = knives::jj::Repo::open(untagged_lab.work_path()).expect("open work repo");
+    let recorded = adopt_event.evidence.first().expect("the adopt's commit");
     assert_eq!(
-        adopt_event.evidence.first(),
-        Some(&made_again.as_str().to_owned()),
+        work.change_id_of(recorded)
+            .expect("change id of the recorded commit"),
+        work.change_id_of(made_again.as_str())
+            .expect("change id of the composed commit"),
         "{adopt_event:?}"
     );
 }
