@@ -781,9 +781,11 @@ pub enum ReleaseAction {
         /// On a fixed release branch, record the commit even though it lacks
         /// lines of a member that it merges (a parent, or one held through a
         /// carrier or another member). The member stays a member, never
-        /// named dropped. The cut event names each lost line as
-        /// `; lost: <path>:<line> (<member>: <n> line(s), lost in
-        /// <release>)` for each member, path and release that lost it, then
+        /// named dropped. Without it the cut is refused, and its one refusal
+        /// names every such line. The cut event names each lost line as
+        /// `; lost: <path>:<line> (<member>, <member>: <n> line(s), lost in
+        /// <release>)` for each path and release, naming together the
+        /// members that lost exactly those lines there, then
         /// `; why lost: <reason>`, as `include --allow-loss` records a loss.
         /// Give the review that judged the loss. The reason must not be empty
         /// or only whitespace. Where the cut loses no line, the flag changes

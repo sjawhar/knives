@@ -2191,6 +2191,78 @@ fn a_cut_whose_members_listing_write_this_clone_lacks_is_refused_naming_its_fetc
     assert_eq!(entries(&home).len(), before, "{out}");
 }
 
+#[test]
+fn a_published_parent_read_against_a_listing_write_this_clone_lacks_is_refused_naming_it() {
+    // Given: W1 cut of `feat/alpha` (`alpha one`, `alpha two`), pushed; P1
+    // published by hand as W1 + `feat/gamma` without `alpha two`, recorded:
+    // the newest write that lists `feat/alpha`; `include feat/zeta` (an edit
+    // listing only its parents), pushed: the newest write; P2 published by
+    // hand as a merge of that edit and `feat/alpha` itself without `alpha
+    // two`, so a member parent of P2 lacks a line; and a second clone that
+    // holds P2, the edit and `feat/alpha`, but not P1.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "fixture: {}", both(&first));
+    let w1 = publish(&lab);
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    let p1 = compose(&lab, &[w1.as_str(), "feat/gamma"], |work| {
+        std::fs::write(work.join("alpha.txt"), "alpha one\n").expect("write alpha.txt");
+    });
+    publish(&lab);
+    let recorded_p1 = cut_allowing_loss_fixture(&lab, &home, "fixture: P1 dropped alpha two");
+    assert_eq!(recorded_p1, p1, "fixture: P1 recorded");
+    lab.branch("feat/zeta", "zeta.txt", "zeta\n");
+    let included = knives_release(&lab, &home, &["include", "feat/zeta"]);
+    assert_ne!(
+        included.status.code(),
+        Some(3),
+        "fixture: {}",
+        both(&included)
+    );
+    let edit_commit = publish(&lab);
+    compose(&lab, &[edit_commit.as_str(), "feat/alpha"], |work| {
+        std::fs::write(work.join("alpha.txt"), "alpha one\n").expect("write alpha.txt");
+    });
+    publish(&lab);
+    lab.push_branch("feat/alpha");
+    let clone = fresh_clone(&lab, "parent-without-p1");
+    let clone_repo = knives::jj::Repo::open(&clone).expect("open second clone");
+    assert!(
+        clone_repo.resolve_commit(p1.as_str()).is_err(),
+        "fixture: second clone must not hold P1"
+    );
+    let before = entries(&home).len();
+    let row = |line: &str| {
+        line.starts_with("  !! ")
+            && line.contains(&format!(
+                "the newest recorded write that lists it, {}, is a commit this repository does \
+                 not hold",
+                p1.short()
+            ))
+            && line.contains(&format!("fetch {}, then cut again", p1.short()))
+    };
+
+    // When: a plain cut runs in the second clone, then the same cut with
+    // `--allow-loss`, then with `--allow-drop` naming `feat/alpha`.
+    let alpha = commit_at(&lab, "feat/alpha");
+    for args in [
+        vec!["cut"],
+        vec!["cut", "--allow-loss", "review: alpha two left out"],
+        vec!["cut", "--allow-drop", alpha.short()],
+    ] {
+        let cut = release_in(&lab, &home, &clone, &args);
+        let out = both(&cut);
+
+        // Then: the audit refuses each, naming P1, the write it reads
+        // `feat/alpha` against, and its fetch; nothing is written.
+        assert!(out.lines().any(row), "{args:?}: {out}");
+        assert_eq!(cut.status.code(), Some(3), "{args:?}: {out}");
+        assert_eq!(entries(&home).len(), before, "{args:?}: {out}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // INFRA-7272 part 3: Lost lines
 // ---------------------------------------------------------------------------
@@ -2316,6 +2388,153 @@ fn a_new_members_own_lost_line_is_recorded_as_lost_not_waived() {
         "{event:?}"
     );
     assert!(records_member(&event, &gamma), "{event:?}");
+}
+
+#[test]
+fn a_refusal_names_every_lost_line_of_the_parents_and_the_recorded_members_at_once() {
+    // Given: [`published_over_the_first_cut`], whose merge loses `gamma
+    // two`, a line of its new member parent `feat/gamma` (the audit's
+    // finding), and `alpha two`, a line of the cut's member `feat/alpha`,
+    // which it holds through its carrier (the gate's finding).
+    let (lab, home, published, gamma) = published_over_the_first_cut(|work| {
+        std::fs::write(work.join("gamma.txt"), "gamma one\n").expect("write gamma.txt");
+        std::fs::write(work.join("alpha.txt"), "alpha one\n").expect("write alpha.txt");
+    });
+    let alpha = commit_at(&lab, "feat/alpha");
+    let before = entries(&home).len();
+
+    // When: a plain cut runs, with no `--allow-loss`.
+    let refused = knives_release(&lab, &home, &["cut"]);
+
+    // Then: one refusal offers `--allow-loss` once, never `--allow-drop`,
+    // names both lines, each under its member with the release that lost
+    // it, and writes nothing.
+    let out = assert_refuses_offering_allow_loss(&refused, "lost lines of a parent and a member");
+    assert_eq!(out.matches("--allow-loss").count(), 1, "{out}");
+    assert_eq!(out.matches("lines each member lacks:").count(), 1, "{out}");
+    let lacks: Vec<&str> = out
+        .lines()
+        .skip_while(|line| *line != "  lines each member lacks:")
+        .collect();
+    let named = |member: &CommitId, line: &str| {
+        lacks.windows(2).any(|pair| {
+            let [heading, lost] = pair else {
+                return false;
+            };
+            heading.starts_with("    ")
+                && heading.ends_with(&format!("{}:", member.short()))
+                && lost.contains(line)
+                && lost.ends_with(&format!(" (lost in {})", published.short()))
+        })
+    };
+    for (member, line) in [(&gamma, "gamma two"), (&alpha, "alpha two")] {
+        assert!(
+            named(member, line),
+            "{line} under {}: {out}",
+            member.short()
+        );
+    }
+    assert_eq!(entries(&home).len(), before, "{out}");
+
+    // When: the cut runs with `--allow-loss <reason>`.
+    let reason = "review: gamma two and alpha two left out";
+    let recorded = knives_release(&lab, &home, &["cut", "--allow-loss", reason]);
+    let out = both(&recorded);
+
+    // Then: the published merge is recorded, and its event names both
+    // lines as lost, each with its member and the release, then the reason.
+    assert_ne!(recorded.status.code(), Some(3), "{out}");
+    let event = newest_event(&home);
+    assert_eq!(event.evidence.first(), Some(&published.as_str().to_owned()));
+    assert!(!event.text.contains("dropped"), "{event:?}");
+    for (path, member, commit) in [
+        ("gamma.txt", "feat/gamma", &gamma),
+        ("alpha.txt", "feat/alpha", &alpha),
+    ] {
+        assert!(
+            event.text.contains(&format!(
+                "; lost: {path}:2 ({member}@{}: 1 line(s), lost in {})",
+                commit.short(),
+                published.short()
+            )),
+            "{event:?}"
+        );
+    }
+    assert!(
+        event.text.contains(&format!("; why lost: {reason}")),
+        "{event:?}"
+    );
+    assert!(records_member(&event, &gamma), "{event:?}");
+    assert!(records_member(&event, &alpha), "{event:?}");
+}
+
+#[test]
+fn a_cut_event_names_members_that_lost_the_same_lines_in_one_group() {
+    // Given: W0 cut of `feat/m` (`m one`, `m two`), pushed; `feat/s`
+    // stacked on `feat/m`, merged with W0 and recorded as P0, which lists
+    // both; then P published by hand as a merge of P0 and `feat/zeta` that
+    // loses `m two`, a line `feat/m` added, which `feat/s`'s history holds.
+    let lab = Lab::new();
+    lab.branch("feat/m", "m.txt", "m one\nm two\n");
+    let m = commit_at(&lab, "feat/m");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "fixture: {}", both(&first));
+    let w0 = publish(&lab);
+    let s = commit_files(&lab, "feat/s", m.as_str(), &[("s.txt", "stacked\n")]);
+    let p0 = compose(&lab, &[w0.as_str(), "feat/s"], |_| {});
+    publish(&lab);
+    let cut_p0 = knives_release(&lab, &home, &["cut"]);
+    assert_ne!(cut_p0.status.code(), Some(3), "fixture: {}", both(&cut_p0));
+    let p0_event = newest_event(&home);
+    assert!(
+        records_member(&p0_event, &m) && records_member(&p0_event, &s),
+        "fixture: P0 must list both M and S: {p0_event:?}"
+    );
+    lab.branch("feat/zeta", "zeta.txt", "zeta\n");
+    let p = compose(&lab, &[p0.as_str(), "feat/zeta"], |work| {
+        std::fs::write(work.join("m.txt"), "m one\n").expect("write m.txt");
+    });
+    publish(&lab);
+
+    // When: a plain cut runs.
+    let refused = knives_release(&lab, &home, &["cut"]);
+
+    // Then: refused, offering `--allow-loss`.
+    let out = assert_refuses_offering_allow_loss(&refused, "stacked members' lost line");
+    assert!(out.contains("m two"), "{out}");
+
+    // When: the cut runs with `--allow-loss <reason>`.
+    let reason = "review: m two left out";
+    let recorded = knives_release(&lab, &home, &["cut", "--allow-loss", reason]);
+    let out = both(&recorded);
+
+    // Then: recorded; its event names `m.txt:2` once, in one group that
+    // names both members and P, the release that lost it, then the reason.
+    assert_ne!(recorded.status.code(), Some(3), "{out}");
+    let event = newest_event(&home);
+    assert_eq!(event.evidence.first(), Some(&p.as_str().to_owned()));
+    assert_eq!(event.text.matches("m.txt:2").count(), 1, "{event:?}");
+    assert_eq!(event.text.matches("; lost: ").count(), 1, "{event:?}");
+    let (_, rest) = event
+        .text
+        .split_once("; lost: m.txt:2 (")
+        .unwrap_or_else(|| panic!("no group of m.txt:2: {event:?}"));
+    let (group, _) = rest
+        .split_once("; ")
+        .unwrap_or_else(|| panic!("nothing after the group: {event:?}"));
+    assert!(group.contains(m.short()), "{group}: {event:?}");
+    assert!(group.contains(s.short()), "{group}: {event:?}");
+    assert!(
+        group.ends_with(&format!(": 1 line(s), lost in {})", p.short())),
+        "{group}: {event:?}"
+    );
+    assert!(
+        event.text.contains(&format!("; why lost: {reason}")),
+        "{event:?}"
+    );
+    assert!(records_member(&event, &m), "{event:?}");
+    assert!(records_member(&event, &s), "{event:?}");
 }
 
 #[test]

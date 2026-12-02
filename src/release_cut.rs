@@ -880,7 +880,8 @@ pub(crate) fn run_release(
         }
         let check = {
             let mut subject = release::CutSubject::Candidate(&mut candidate);
-            match recorded_composition_check(repo, &mut subject, &gate, &allow_drop)? {
+            match recorded_composition_check(repo, &mut subject, (&gate, &allow_drop), Vec::new())?
+            {
                 Ok(check) => check,
                 Err(exit) => return Ok(exit),
             }
@@ -1636,7 +1637,9 @@ fn verbatim_cut_reason(
 /// audit passed ([`release::labelled_words_lines`]). Where the missing
 /// members are the parents of a fixed branch's published commit whose lines
 /// `--allow-loss` may record as lost (`lost`, [`lost_parents`]), the refusal
-/// says so before its last line.
+/// says so before its last line: only where the composition gate holds no
+/// record, as its one refusal names those lines otherwise, with its own
+/// ([`checked_committed_cut`]).
 fn report_cut_audit(
     repo: &RepoName,
     audit: &release::CutAudit,
@@ -2103,14 +2106,19 @@ impl PublishedPast<'_> {
 /// `Err` is the refusal, already reported. `Ok` carries what the check
 /// found, for the cut event to restate. On a fixed release branch, a member
 /// the subject merges whose lines it lacks is lost, not dropped
-/// ([`sort_out_losses`]). The subject goes ahead without the drops it finds
+/// ([`sort_out_losses`]). `merged` are the parents of a fixed branch's
+/// published commit whose lines the audit read lost and no reason let
+/// through ([`checked_committed_cut`]): they join the check's lost members,
+/// first, so its one refusal names every lost line, the audit's and the
+/// gate's, and gives `--allow-loss` once. The caller passes none where the
+/// gate holds no record. The subject goes ahead without the drops it finds
 /// only where `allow_drop` names each of them, and without such lines only
 /// where `--allow-loss` gives the reason ([`AllowDrop::names_every`]).
 fn recorded_composition_check(
     repo: &RepoName,
     subject: &mut release::CutSubject<'_>,
-    gate: &CompositionGate<'_>,
-    allow_drop: &AllowDrop,
+    (gate, allow_drop): (&CompositionGate<'_>, &AllowDrop),
+    merged: Vec<release::LostMember>,
 ) -> anyhow::Result<Result<release::CompositionCheck, Exit>> {
     let Some(held) = gate.held() else {
         return Ok(Ok(release::CompositionCheck::default()));
@@ -2140,6 +2148,12 @@ fn recorded_composition_check(
             &mut check,
             (name, committed.unwrap_or(in_hand), committed),
         )?;
+    }
+    if !merged.is_empty() {
+        check.lost = merged
+            .into_iter()
+            .chain(std::mem::take(&mut check.lost))
+            .collect();
     }
     let allowed = check.refuses() && allow_drop.names_every(held, &check);
     let on_drop = match (allowed, &*subject) {
@@ -3440,10 +3454,14 @@ fn keep_recorded_members(held: &[CommitId], evidence: &mut Vec<String>) -> Strin
 /// The event text naming each line of the members of `lost` that
 /// `--allow-loss` let the cut go ahead without, then the reason it gave:
 /// the grammar an `include --allow-loss` writes, with each line and the
-/// release that lost it. For each member, path and release, `; lost:
-/// <path>:<line>, <path>:<line> (<member>: <n> line(s), lost in
+/// release that lost it. For each path and release, `; lost:
+/// <path>:<line>, <path>:<line> (<member>, <member>: <n> line(s), lost in
 /// <release>)`, a path read whole or a mode named by its path alone, then
-/// `; why lost: <reason>`. The release is `created`, the cut's commit,
+/// `; why lost: <reason>`. One group names every member that lost exactly
+/// those lines of that path in that release, as stacked members do, which
+/// lose the same lines at the same line numbers: the event names each line
+/// once there, and never drops a member or a release. The groups are in the
+/// order each first appears. The release is `created`, the cut's commit,
 /// where it is the cut itself. Empty where no line is lost, or no reason
 /// let a loss through. The event keeps each name and path raw.
 fn lost_event_text<'l>(
@@ -3454,7 +3472,9 @@ fn lost_event_text<'l>(
     let Some(reason) = reason else {
         return String::new();
     };
-    let mut text = String::new();
+    // Each path and release, with the lines lost there and the members that
+    // lost exactly those lines.
+    let mut groups: Vec<(&str, &CommitId, Vec<String>, Vec<&str>)> = Vec::new();
     for member in lost {
         let mut parts: Vec<(&str, &CommitId, Vec<String>)> = Vec::new();
         for line in &member.lines {
@@ -3469,17 +3489,28 @@ fn lost_event_text<'l>(
                 None => parts.push((path, by, vec![at])),
             }
         }
-        for (_, by, lines) in parts {
-            // Writing to a String does not fail.
-            let _ = write!(
-                text,
-                "; lost: {} ({}: {} line(s), lost in {})",
-                lines.join(", "),
-                member.member.name,
-                lines.len(),
-                by.short()
-            );
+        let name = member.member.name.as_str();
+        for (path, by, lines) in parts {
+            match groups
+                .iter_mut()
+                .find(|group| group.0 == path && group.1 == by && group.2 == lines)
+            {
+                Some(group) => group.3.push(name),
+                None => groups.push((path, by, lines, vec![name])),
+            }
         }
+    }
+    let mut text = String::new();
+    for (_, by, lines, members) in groups {
+        // Writing to a String does not fail.
+        let _ = write!(
+            text,
+            "; lost: {} ({}: {} line(s), lost in {})",
+            lines.join(", "),
+            members.join(", "),
+            lines.len(),
+            by.short()
+        );
     }
     if !text.is_empty() {
         let _ = write!(text, "; why lost: {reason}");
@@ -3618,8 +3649,14 @@ struct CheckedCut {
 /// is published already and has no other name to be made again under, a
 /// parent the audit reads missing is a member whose lines it lost, which
 /// `--allow-loss` records ([`lost_parents`]), and a refusal over such
-/// members names each line with the release that lost it. A release cut
-/// outside knives is refused instead, to be made again.
+/// members names each line with the release that lost it. Where those are
+/// the audit's only findings and no reason lets them through, they are
+/// taken out of the audit and the gate runs too, so one refusal, the
+/// gate's, names every lost line, the parents' and the recorded members',
+/// and gives `--allow-loss` once: a person judges every line before giving
+/// the reason, never one line under a reason that then records more. Only
+/// where the gate holds no record does the audit refuse them itself. A
+/// release cut outside knives is refused instead, to be made again.
 fn checked_committed_cut(
     repo: &RepoName,
     cut: &CommittedCut<'_>,
@@ -3632,9 +3669,17 @@ fn checked_committed_cut(
         cut.context,
     )?;
     audit.leave_fixes_to_gate(&gate.fixes);
-    let lost = match gate.in_hand {
+    let mut lost = match gate.in_hand {
         Some((name, _)) => lost_parents(repo, &mut audit, (gate, name, cut.commit), allow_drop)?,
         None => Vec::new(),
+    };
+    // `lost_parents` finds lines only where every member the audit read
+    // missing is such a parent, and the audit found nothing else.
+    let merged = if lost.is_empty() || allow_drop.loss().is_some() || gate.held().is_none() {
+        Vec::new()
+    } else {
+        audit.missing.clear();
+        std::mem::take(&mut lost)
     };
     if let Some(exit) = report_cut_audit(
         repo,
@@ -3645,13 +3690,8 @@ fn checked_committed_cut(
         return Ok(Err(exit));
     }
     let mut subject = release::CutSubject::Committed(cut.commit);
-    Ok(
-        recorded_composition_check(repo, &mut subject, gate, allow_drop)?.map(|check| CheckedCut {
-            audit,
-            check,
-            lost,
-        }),
-    )
+    let checked = recorded_composition_check(repo, &mut subject, (gate, allow_drop), merged)?;
+    Ok(checked.map(|check| CheckedCut { audit, check, lost }))
 }
 
 /// The parents of `commit`, a fixed release branch `name`'s published
