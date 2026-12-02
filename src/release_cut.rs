@@ -17,6 +17,7 @@ use knives::config::Role;
 use knives::forge::github::CliForge;
 use knives::ids::{BookmarkRef, BranchName, CommitId, ReleaseScheme, RemoteName, RepoName};
 use knives::ledger::{Draft, Kind, Ledger, inline_human_text, problem_human_text, shell_word};
+use knives::own_lines::{Lost, MemberLines};
 use knives::release_model::{
     CompositionBaseline, EarlierWrites, RecordedCut, RecordedWriteKind, StackedHistoryContext,
     carried_branches, members_event_text, previous_release_for_cut, previous_release_for_record,
@@ -33,6 +34,9 @@ pub(crate) enum ReleaseInvocation {
         name: Option<String>,
         /// Each drop `--allow-drop` names ([`AllowDrop`]).
         allow_drop: Vec<String>,
+        /// The reason `--allow-loss` gives for the lost lines of a member
+        /// the cut merges ([`AllowDrop::loss`]).
+        allow_loss: Option<String>,
         /// The commit `--at` records `name` at: a release cut outside knives,
         /// or on a fixed branch a commit its publish remote holds.
         at: Option<String>,
@@ -43,32 +47,50 @@ pub(crate) enum ReleaseInvocation {
 }
 
 /// The drops that `--allow-drop` names: each one a cut or a record may go
-/// ahead without, and only those.
+/// ahead without, and only those; and the reason `--allow-loss` gives for
+/// the lines a fixed release branch's cut lacks of a member that it merges.
 ///
 /// A value names a member, a commit of the orphan gate, or the newest
 /// recorded write where this repository does not hold it, by its commit (at
 /// least its first 12 characters), and a file of a fix by hand by its path,
 /// for every adopt that the subject lacks there, or as `ADOPT:PATH` for that
 /// adopt alone. A drop that no value names refuses the write, and so does a
-/// value that names nothing the write drops ([`AllowDrop::settle`]). The
-/// lines that state each drop are held until then, so a refusal is never
-/// told after a line that reads as if the write went ahead.
+/// value that names nothing the write drops ([`AllowDrop::settle`]), a
+/// member whose lines it lost among them: that member is no drop, and
+/// `--allow-loss` records its lines ([`release::CompositionCheck::lost`]).
+/// The lines that state each drop and each loss are held until then, so a
+/// refusal is never told after a line that reads as if the write went ahead.
 pub(crate) struct AllowDrop {
     named: Vec<String>,
     used: std::cell::RefCell<Vec<bool>>,
+    /// Whether each value names a member whose lines the write lost
+    /// ([`Self::merged`]), which the refusal of an unused value says.
+    merged: std::cell::RefCell<Vec<bool>>,
+    /// The reason `--allow-loss` gave ([`Self::loss`]).
+    loss: Option<String>,
     /// The lines that state what the write goes ahead without
     /// ([`Self::state`]), printed by [`Self::settle`].
     stated: std::cell::RefCell<Vec<String>>,
 }
 
 impl AllowDrop {
-    pub(crate) fn new(named: Vec<String>) -> Self {
+    pub(crate) fn new(named: Vec<String>, loss: Option<String>) -> Self {
         let used = std::cell::RefCell::new(vec![false; named.len()]);
+        let merged = std::cell::RefCell::new(vec![false; named.len()]);
         Self {
             named,
             used,
+            merged,
+            loss,
             stated: std::cell::RefCell::default(),
         }
+    }
+
+    /// The reason `--allow-loss` gave, with which a fixed release branch's
+    /// cut goes ahead without the lines it lacks of a member that it merges,
+    /// recording each as lost; `None` refuses such a cut.
+    fn loss(&self) -> Option<&str> {
+        self.loss.as_deref()
     }
 
     /// Whether a value names what `names` accepts; each such value counts
@@ -89,6 +111,15 @@ impl AllowDrop {
         self.names(|value| names_commit(value, commit))
     }
 
+    /// Mark each value that names `commit`, a member whose lines the write
+    /// lost, which no value names as a drop: such a value stays unused,
+    /// and its refusal names `--allow-loss` ([`Self::settle`]).
+    fn merged(&self, commit: &CommitId) {
+        for (value, merged) in self.named.iter().zip(self.merged.borrow_mut().iter_mut()) {
+            *merged |= names_commit(value, commit);
+        }
+    }
+
     /// Whether a value names the file `path` of the fix by hand of `adopt`.
     fn file(&self, adopt: &CommitId, path: &str) -> bool {
         self.names(|value| {
@@ -105,12 +136,19 @@ impl AllowDrop {
     /// asked, so each value that names one counts as used. A member read
     /// against an older write that this repository does not hold is no drop
     /// ([`release::CompositionCheck::unread`]): no value names it, and the
-    /// fetch of that write is the way on.
+    /// fetch of that write is the way on. Nor is a member whose lines the
+    /// subject lost ([`release::CompositionCheck::lost`]): each value that
+    /// names one is marked ([`Self::merged`]), and the write goes ahead
+    /// over it only where `--allow-loss` gives the reason.
     fn names_every(&self, held: HeldRecords<'_>, check: &release::CompositionCheck) -> bool {
         let mut every = check.unread.is_empty();
         for member in &check.dropped {
             every &= self.commit(&member.commit);
         }
+        for lost in &check.lost {
+            self.merged(&lost.member.commit);
+        }
+        every &= check.lost.is_empty() || self.loss.is_some();
         for fix in &check.dropped_fixes {
             for file in &fix.files {
                 every &= self.file(&fix.commit, &file.path);
@@ -130,15 +168,17 @@ impl AllowDrop {
 
     /// After a write has asked every gate: the refusal of a write where a
     /// value names nothing that the write drops, exit 3, nothing written and
-    /// no stated drop printed; otherwise each stated line ([`Self::state`]),
-    /// printed now, and `None`.
+    /// no stated drop printed, naming `--allow-loss` where such a value names
+    /// a member whose lines the write lost; otherwise each stated line
+    /// ([`Self::state`]), printed now, and `None`.
     fn settle(&self, repo: &RepoName) -> Option<Exit> {
-        let unused: Vec<String> = self
+        let (used, merged) = (self.used.borrow(), self.merged.borrow());
+        let unused: Vec<(String, bool)> = self
             .named
             .iter()
-            .zip(self.used.borrow().iter())
-            .filter(|(_, used)| !**used)
-            .map(|(value, _)| shell_word(value))
+            .zip(used.iter().zip(merged.iter()))
+            .filter(|(_, (used, _))| !**used)
+            .map(|(value, (_, merged))| (shell_word(value), *merged))
             .collect();
         if unused.is_empty() {
             for line in self.stated.borrow_mut().drain(..) {
@@ -146,8 +186,24 @@ impl AllowDrop {
             }
             return None;
         }
+        let lost: Vec<&str> = unused
+            .iter()
+            .filter(|(_, merged)| *merged)
+            .map(|(value, _)| value.as_str())
+            .collect();
+        let lost = if lost.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ": {} names a member that it merges, whose lost lines `--allow-loss <reason>` \
+                 records as lost",
+                lost.join(", ")
+            )
+        };
+        let unused: Vec<&str> = unused.iter().map(|(value, _)| value.as_str()).collect();
         println!(
-            "{repo}: refusing: --allow-drop {} names no drop of this write; nothing was written",
+            "{repo}: refusing: --allow-drop {} names no drop of this write{lost}; nothing was \
+             written",
             unused.join(", ")
         );
         Some(Exit::Incomplete)
@@ -491,6 +547,10 @@ pub(crate) fn run_release(
         let gate = CompositionGate {
             baseline,
             record: None,
+            in_hand: previous_commit
+                .as_ref()
+                .filter(|_| fixed_branch)
+                .map(|commit| (name.as_str(), commit)),
             opened: &opened,
             entry,
             lock: &lock,
@@ -688,7 +748,6 @@ pub(crate) fn run_release(
                         ..context
                     },
                     carried_from: release::CarriedFrom::NewestWrite,
-                    waivable: true,
                 };
                 let checked = match checked_committed_cut(repo, &committed, (&gate, &allow_drop))? {
                     Ok(checked) => checked,
@@ -700,8 +759,9 @@ pub(crate) fn run_release(
                 let (audit, check) = (&checked.audit, &checked.check);
                 // Every recorded member the gate found the commit carries
                 // stays one, however it carries it, and so does each one whose
-                // lost line `--allow-drop` waived and that the commit's
-                // history holds ([`kept_members`]).
+                // lines it lost that `--allow-loss` recorded, and each one whose
+                // lost line `--allow-drop` waived and that the commit's history
+                // holds ([`kept_members`]).
                 let kept = kept_members(&opened, check, published)?;
                 let completed = CompletedCut {
                     name: &name,
@@ -713,7 +773,8 @@ pub(crate) fn run_release(
                     held: gate.held(),
                     check,
                     stated_drop: None,
-                    waived: &checked.waived,
+                    lost: &checked.lost,
+                    loss: allow_drop.loss(),
                     kept_members: &kept,
                     // Recorded as published, not written: knives unioned nothing.
                     unions: &[],
@@ -858,7 +919,8 @@ pub(crate) fn run_release(
                 held: gate.held(),
                 check: &check,
                 stated_drop: orphaned.as_ref(),
-                waived: &[],
+                lost: &[],
+                loss: allow_drop.loss(),
                 kept_members: &kept,
                 unions: &unions,
                 unchecked: &unchecked,
@@ -888,6 +950,7 @@ pub(crate) fn run_release(
 struct RequestedCut<'a> {
     /// The name a cut takes; `None` for a plan.
     name: Option<String>,
+    /// What `--allow-drop` names and the reason `--allow-loss` gives.
     allow_drop: AllowDrop,
     /// The commit `--at` records the name at.
     at: Option<&'a str>,
@@ -895,9 +958,9 @@ struct RequestedCut<'a> {
     corrects: Option<&'a str>,
 }
 
-/// The name a cut takes, `--allow-drop`, the commit `--at` records the name
-/// at, and the write `--corrects` withdraws, or the usage error's exit after
-/// saying why.
+/// The name a cut takes, `--allow-drop` with `--allow-loss`, the commit
+/// `--at` records the name at, and the write `--corrects` withdraws, or the
+/// usage error's exit after saying why.
 fn requested_cut<'a>(
     invocation: &'a ReleaseInvocation,
     scheme: &knives::ids::ReleaseScheme,
@@ -906,13 +969,14 @@ fn requested_cut<'a>(
     match invocation {
         ReleaseInvocation::Plan => Ok(RequestedCut {
             name: None,
-            allow_drop: AllowDrop::new(Vec::new()),
+            allow_drop: AllowDrop::new(Vec::new(), None),
             at: None,
             corrects: None,
         }),
         ReleaseInvocation::Cut {
             name,
             allow_drop,
+            allow_loss,
             at,
             corrects,
         } => {
@@ -935,7 +999,7 @@ fn requested_cut<'a>(
             {
                 Ok(name) => Ok(RequestedCut {
                     name: Some(name),
-                    allow_drop: AllowDrop::new(allow_drop.clone()),
+                    allow_drop: AllowDrop::new(allow_drop.clone(), allow_loss.clone()),
                     at: at.as_deref(),
                     corrects: corrects.as_deref(),
                 }),
@@ -1566,11 +1630,13 @@ fn verbatim_cut_reason(
 /// names what the drift was measured from (`drift_from`, the audit's
 /// [`release::AuditContext::drift_from`]). Under each inconclusive and
 /// missing row, the lines name what the member lacks
-/// ([`release::lost_lines`]); after the rows, each line of a member that
-/// the cut holds only by its words is named, whether or not the audit
-/// passed ([`release::labelled_words_lines`]). Where the missing members are
-/// drops `--allow-drop` may name (`drops`, [`waived_members`]), the refusal
-/// says so and gives the flag of each before its last line.
+/// ([`release::lost_lines`]), each line of a member of `lost` with the
+/// release that lost it ([`missing_rows`]); after the rows, each line of a
+/// member that the cut holds only by its words is named, whether or not the
+/// audit passed ([`release::labelled_words_lines`]). Where the missing
+/// members are the parents of a fixed branch's published commit whose lines
+/// `--allow-loss` may record as lost (`lost`, [`lost_parents`]), the refusal
+/// says so before its last line.
 fn report_cut_audit(
     repo: &RepoName,
     audit: &release::CutAudit,
@@ -1578,7 +1644,7 @@ fn report_cut_audit(
         release::CarriedFrom,
         Option<(&CommitId, release::DriftBase)>,
     ),
-    drops: &[String],
+    lost: &[release::LostMember],
 ) -> Option<Exit> {
     for name in &audit.carried {
         println!("{}", release::carried_row(name, carried_from));
@@ -1606,14 +1672,8 @@ fn report_cut_audit(
         }
         return None;
     }
-    for name in &audit.missing {
-        println!(
-            "  !! {}: the cut tree is missing or diverges from the member's content",
-            inline_human_text(name)
-        );
-        for line in audit.lost_lines_of(name) {
-            println!("{line}");
-        }
+    for line in missing_rows(audit, lost) {
+        println!("{line}");
     }
     // A member read against a write this repository does not hold: nothing
     // here can tell whether that write already lacked the line, and no older
@@ -1640,15 +1700,41 @@ fn report_cut_audit(
     for line in audit.words_lines() {
         println!("{line}");
     }
-    if !drops.is_empty() {
+    if !lost.is_empty() {
         println!(
             "{repo}: refusing to record the published commit without those members' lines; \
-             re-run with --allow-drop naming each member to state the drop is intended"
+             re-run with --allow-loss <reason> to record each lost line as lost, giving the \
+             review that judged the loss"
         );
-        println!("{}", drop_flags_line(drops));
     }
     println!("{repo}: cut discarded; nothing was written at all. Fix the inputs and re-cut.");
     Some(Exit::Incomplete)
+}
+
+/// The row of each member `audit` read missing, with the lines that name
+/// what it lacks: each line of a member of `lost`, a parent of a fixed
+/// branch's published commit whose lines it lost, with the release that
+/// lost it ([`lost_release_lines`]), and each other's as the audit reads
+/// it. Each name is a member's bookmark, read from the repository, so it
+/// is escaped.
+fn missing_rows(audit: &release::CutAudit, lost: &[release::LostMember]) -> Vec<String> {
+    let mut rows = Vec::new();
+    for name in &audit.missing {
+        rows.push(format!(
+            "  !! {}: the cut tree is missing or diverges from the member's content",
+            inline_human_text(name)
+        ));
+        let member = audit
+            .members
+            .iter()
+            .find(|lines| &lines.label == name)
+            .and_then(|lines| lost.iter().find(|lost| lost.member.commit == lines.commit));
+        rows.extend(member.map_or_else(
+            || audit.lost_lines_of(name),
+            |member| lost_release_lines(member, "the published commit"),
+        ));
+    }
+    rows
 }
 
 /// The fork's lock a cut holds, which a refusal lets go of before it asks the
@@ -1678,6 +1764,13 @@ struct CompositionGate<'a> {
     /// the commit it is recorded at. `None` for a cut knives writes, and for
     /// the fixed branch's published composition that a cut records.
     record: Option<(&'a str, &'a CommitId)>,
+    /// On a fixed release branch, its name and the composition in hand,
+    /// whose history, or the published commit's that a cut records, says
+    /// which recorded member the subject merges: a member it merges whose
+    /// lines it lacks is lost, not dropped ([`sort_out_losses`]). `None`
+    /// for a dated or series release, whose every member a subject lacks a
+    /// line of is a drop.
+    in_hand: Option<(&'a str, &'a CommitId)>,
     opened: &'a knives::jj::Repo,
     /// The fork's registry entry, whose remotes a refusal reads for the
     /// fetch of a commit this repository does not hold ([`Remotes`]).
@@ -2008,8 +2101,11 @@ impl PublishedPast<'_> {
 /// member the previous cut's event or the newest write records.
 ///
 /// `Err` is the refusal, already reported. `Ok` carries what the check
-/// found, for the cut event to restate. The subject goes ahead without the
-/// drops it finds only where `allow_drop` names each of them.
+/// found, for the cut event to restate. On a fixed release branch, a member
+/// the subject merges whose lines it lacks is lost, not dropped
+/// ([`sort_out_losses`]). The subject goes ahead without the drops it finds
+/// only where `allow_drop` names each of them, and without such lines only
+/// where `--allow-loss` gives the reason ([`AllowDrop::names_every`]).
 fn recorded_composition_check(
     repo: &RepoName,
     subject: &mut release::CutSubject<'_>,
@@ -2019,7 +2115,7 @@ fn recorded_composition_check(
     let Some(held) = gate.held() else {
         return Ok(Ok(release::CompositionCheck::default()));
     };
-    let check = release::uncarried_recorded_members(
+    let mut check = release::uncarried_recorded_members(
         gate.opened,
         gate.path,
         subject,
@@ -2032,6 +2128,19 @@ fn recorded_composition_check(
             fixes: &gate.fixes,
         },
     )?;
+    if let Some((name, in_hand)) = gate.in_hand {
+        // A record's subject is the published commit; a candidate is no
+        // commit yet, and its history is the composition in hand's.
+        let committed = match &*subject {
+            release::CutSubject::Committed(commit) => Some(*commit),
+            release::CutSubject::Candidate(_) => None,
+        };
+        sort_out_losses(
+            gate,
+            &mut check,
+            (name, committed.unwrap_or(in_hand), committed),
+        )?;
+    }
     let allowed = check.refuses() && allow_drop.names_every(held, &check);
     let on_drop = match (allowed, &*subject) {
         (true, _) => DropDisposition::Allowed,
@@ -2042,8 +2151,9 @@ fn recorded_composition_check(
     // a commit this repository does not hold, and then once, after the cut
     // lets its lock go ([`Remotes`]).
     let remotes = Remotes::of(gate.entry, gate.lock);
-    // Drops that `--allow-drop` names are stated once every gate has asked
-    // and each value has named a drop ([`AllowDrop::settle`]).
+    // Drops that `--allow-drop` names, and losses `--allow-loss` gives the
+    // reason for, are stated once every gate has asked and each value has
+    // named a drop ([`AllowDrop::settle`]).
     if allowed {
         allow_drop.state(uncarried_cut_lines(repo, held, &check, (on_drop, &remotes)));
         return Ok(Ok(check));
@@ -2063,10 +2173,149 @@ fn recorded_composition_check(
     Ok(Ok(check))
 }
 
+/// Move out of `check`'s drops each member that `merged_by`, the commit of
+/// the fixed release branch `name` whose history the subject's is, merges,
+/// as a parent or through a carrier or another member, and whose lines the
+/// check read: it is lost, not dropped ([`release::CompositionCheck::lost`]),
+/// each line with the release that lost it ([`lost_member`]), where that is
+/// the subject itself `subject`, the published commit a record records, or
+/// `None` for a candidate. A member the subject's history does not hold,
+/// one this repository cannot resolve and one that the trunk holds stay
+/// drops: no line of it was read.
+fn sort_out_losses(
+    gate: &CompositionGate<'_>,
+    check: &mut release::CompositionCheck,
+    (name, merged_by, subject): (&str, &CommitId, Option<&CommitId>),
+) -> anyhow::Result<()> {
+    for member in std::mem::take(&mut check.dropped) {
+        let read = check.members.iter().find(|lines| {
+            lines.commit == member.commit && lines.lost.iter().any(|lost| !lost.carried_forward)
+        });
+        let Some(lines) = read else {
+            check.dropped.push(member);
+            continue;
+        };
+        if !gate.opened.is_ancestor(&member.commit, merged_by)? {
+            check.dropped.push(member);
+            continue;
+        }
+        let after = gate
+            .baseline
+            .listing_write(&member.commit)
+            .map(|write| &write.commit);
+        check.lost.push(lost_member(
+            (gate.opened, gate.ledger, name),
+            (merged_by, after, gate.trunk),
+            (member, lines),
+            subject,
+        )?);
+    }
+    Ok(())
+}
+
+/// `member`, whose reading against the subject is `lines`, as a member
+/// whose lines the subject lost ([`release::LostMember`]): each line that
+/// the reading did not carry forward, with the release that lost it
+/// ([`losing_releases`]), else `subject`, the subject itself.
+fn lost_member(
+    held: (&knives::jj::Repo, &[knives::ledger::Entry], &str),
+    history: (&CommitId, Option<&CommitId>, &CommitId),
+    (member, lines): (release::RecordedMember, &MemberLines),
+    subject: Option<&CommitId>,
+) -> anyhow::Result<release::LostMember> {
+    let releases = losing_releases(held, history, lines)?;
+    let open = lines.lost.iter().filter(|lost| !lost.carried_forward);
+    Ok(release::LostMember {
+        member,
+        lines: open
+            .zip(releases)
+            .map(|(lost, found)| release::LostLine {
+                lost: lost.clone(),
+                release: found.or_else(|| subject.cloned()),
+            })
+            .collect(),
+        word_step_skipped: lines.word_step_skipped.clone(),
+    })
+}
+
+/// The release that lost each line of `lines`, one member's reading
+/// against the subject, that the reading did not carry forward, in its
+/// order: the oldest published release in the history of `merged_by`, the
+/// subject's commit or the composition in hand, after `after`, the newest
+/// recorded write that lists the member, whose tree lacks the line; `None`
+/// where none does, as the subject itself lost it.
+///
+/// Such a release is a merge in that history and not in the trunk's or
+/// `after`'s, other than `merged_by`, that descends from `after` and holds
+/// the member, read oldest first. It is published only where a tag names
+/// its commit or a `record: published` note of `name`, the fixed release
+/// branch, names it ([`release::published_note_names`]): a write the
+/// ledger records that nothing publishes is none. Its tree lacks a line
+/// where the member's reading against it, from the same base and at the
+/// paths of those lines, lacks the line of the same kind at the same path
+/// and line. Where this repository does not hold `after`, the releases are
+/// read past the trunk alone.
+fn losing_releases(
+    (opened, ledger, name): (&knives::jj::Repo, &[knives::ledger::Entry], &str),
+    (merged_by, after, trunk): (&CommitId, Option<&CommitId>, &CommitId),
+    lines: &MemberLines,
+) -> anyhow::Result<Vec<Option<CommitId>>> {
+    let open: Vec<&Lost> = lines
+        .lost
+        .iter()
+        .filter(|lost| !lost.carried_forward)
+        .collect();
+    let mut releases: Vec<Option<CommitId>> = vec![None; open.len()];
+    let paths: Vec<String> = open
+        .iter()
+        .map(|lost| lost.path.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let after = after.filter(|after| opened.resolve_commit(after.as_str()).is_ok());
+    let bases: Vec<CommitId> = std::iter::once(trunk).chain(after).cloned().collect();
+    let mut merges = opened.merge_commits_between(&bases, merged_by)?;
+    merges.reverse();
+    for (candidate, _) in merges {
+        if releases.iter().all(Option::is_some) {
+            break;
+        }
+        if candidate == *merged_by
+            || !opened.is_ancestor(&lines.commit, &candidate)?
+            || (opened.tags_on(&candidate)?.is_empty()
+                && !release::published_note_names(ledger, name, &candidate))
+        {
+            continue;
+        }
+        if let Some(after) = after
+            && !opened.is_ancestor(after, &candidate)?
+        {
+            continue;
+        }
+        let reading = opened.member_lines_at(
+            &lines.label,
+            (&lines.fork_point, &lines.commit),
+            (&candidate, &paths),
+        )?;
+        for (lost, found) in open.iter().zip(releases.iter_mut()) {
+            if found.is_none()
+                && reading
+                    .lost
+                    .iter()
+                    .any(|at| at.kind == lost.kind && at.path == lost.path && at.line == lost.line)
+            {
+                *found = Some(candidate.clone());
+            }
+        }
+    }
+    Ok(releases)
+}
+
 /// What a cut does about recorded members that it lacks.
 #[derive(Clone, Copy)]
 enum DropDisposition {
-    /// `--allow-drop` names each drop: state the drops and carry on.
+    /// `--allow-drop` names each drop, and `--allow-loss` gives the reason
+    /// for each lost line: state them and carry on.
     Allowed,
     /// Refuse; the candidate commit was never published, so it is simply gone.
     RefuseDiscardingCandidate,
@@ -2107,9 +2356,10 @@ fn report_uncarried_cut(
 /// remedy names the fetch of a commit that this repository does not hold
 /// only where one of `remotes` has a branch or tag at it ([`fix_remedy`]).
 /// Under each inconclusive member, and after a refusal or the `--allow-drop`
-/// lines for each member they name, the lines name what the member lacks
-/// ([`lacking_lines`]); last, whether or not the check refuses, each line
-/// of a member that the subject holds only by its words
+/// and `--allow-loss` lines for each member they name, the lines name what
+/// the member lacks, each line of a member the subject merges with the
+/// release that lost it ([`lacking_lines`]); last, whether or not the check
+/// refuses, each line of a member that the subject holds only by its words
 /// ([`release::labelled_words_lines`]).
 ///
 /// The recorded release's name and its members are a ledger entry's subject
@@ -2169,11 +2419,12 @@ fn uncarried_cut_lines(
 
 /// The lines of [`uncarried_cut_lines`] for a check that refuses: each
 /// member the subject lacks with the record that names it
-/// ([`dropped_lines`]), the newest write that this repository does not
+/// ([`dropped_lines`]), each member it merges whose lines it lacks
+/// ([`merged_loss_lines`]), the newest write that this repository does not
 /// hold, and each adopt whose fix the subject lacks ([`fix_lines`]); under
-/// `--allow-drop` each as a statement, else as a refusal with its remedy;
-/// after them, in both cases, what each member they name lacks
-/// ([`lacking_lines`]).
+/// `--allow-drop` and `--allow-loss` each as a statement, else as a refusal
+/// with its remedy; after them, in both cases, what each member they name
+/// lacks ([`lacking_lines`]).
 fn refusal_lines(
     repo: &RepoName,
     held: HeldRecords<'_>,
@@ -2190,6 +2441,9 @@ fn refusal_lines(
             lines.extend(dropped_lines(repo, (held, source), &dropped, allowed));
             sources.push(source);
         }
+    }
+    if !check.lost.is_empty() {
+        lines.extend(merged_loss_lines(repo, held, &check.lost, allowed));
     }
     if let Some(write) = absent {
         lines.push(if allowed {
@@ -2220,13 +2474,17 @@ fn refusal_lines(
                 &check.dropped_fixes,
                 unread_fetch_remedy(&check.unread, remotes),
             ),
-            (on_drop, remotes, !drops.is_empty()),
+            (
+                on_drop,
+                remotes,
+                (!drops.is_empty(), !check.lost.is_empty()),
+            ),
         ));
         if !drops.is_empty() {
             lines.push(drop_flags_line(&drops));
         }
     }
-    lines.extend(lacking_lines(check));
+    lines.extend(lacking_lines(check, held.subject()));
     lines
 }
 
@@ -2318,14 +2576,17 @@ fn unread_fetch_remedy(unread: &[release::UnreadMember], remotes: &Remotes<'_>) 
     Some(format!("fetch {}, then cut again", fetches.join(" and ")))
 }
 
-/// What the members that a refusal or `--allow-drop` names lack, after the
-/// whole block, so that each line of the block stays as it reads: under the
-/// line `lines each member lacks:`, each such member that the check read,
-/// a member it drops and then a member read against a write that this
-/// repository does not hold ([`release::CompositionCheck::unread`]), by its
-/// name, with the lines that name what it lacks ([`release::lost_lines`]).
-/// None where the check read no line that such a member lacks.
-fn lacking_lines(check: &release::CompositionCheck) -> Vec<String> {
+/// What the members that a refusal, `--allow-drop` or `--allow-loss` names
+/// lack, after the whole block, so that each line of the block stays as it
+/// reads: under the line `lines each member lacks:`, each such member that
+/// the check read, a member it drops, then a member read against a write
+/// that this repository does not hold ([`release::CompositionCheck::unread`]),
+/// then a member it merges whose lines it lost, by its name, with the lines
+/// that name what it lacks ([`release::lost_lines`]), each lost one with the
+/// release that lost it, `subject` where that is the subject itself
+/// ([`lost_release_lines`]). None where the check read no line that such a
+/// member lacks.
+fn lacking_lines(check: &release::CompositionCheck, subject: &str) -> Vec<String> {
     let mut lines = Vec::new();
     let unread = check.unread.iter().map(|unread| &unread.member);
     for member in check.dropped.iter().chain(unread) {
@@ -2335,10 +2596,78 @@ fn lacking_lines(check: &release::CompositionCheck) -> Vec<String> {
             lines.extend(lost);
         }
     }
+    for lost in &check.lost {
+        lines.push(format!("    {}:", inline_human_text(&lost.member.name)));
+        lines.extend(lost_release_lines(lost, subject));
+    }
     if !lines.is_empty() {
         lines.insert(0, "  lines each member lacks:".to_owned());
     }
     lines
+}
+
+/// The lines that name what `lost`, a member whose lines the subject lost,
+/// lacks ([`release::lost_lines`]), each ending ` (lost in <release>)` with
+/// the release that lost it, or `subject` where that is the subject itself
+/// and no commit yet. The lines are grouped by their release, in the order
+/// each release first loses one. Each text is read from the repository, so
+/// [`release::lost_lines`] escapes it.
+fn lost_release_lines(lost: &release::LostMember, subject: &str) -> Vec<String> {
+    let mut groups: Vec<(Option<&CommitId>, Vec<Lost>)> = Vec::new();
+    for line in &lost.lines {
+        let by = line.release.as_ref();
+        match groups.iter_mut().find(|(at, _)| *at == by) {
+            Some((_, entries)) => entries.push(line.lost.clone()),
+            None => groups.push((by, vec![line.lost.clone()])),
+        }
+    }
+    let mut lines = Vec::new();
+    for (by, entries) in groups {
+        let by = by.map_or(subject, CommitId::short);
+        lines.extend(
+            release::lost_lines(
+                (&entries, &lost.word_step_skipped),
+                release::LOST_LINE_INDENT,
+            )
+            .into_iter()
+            .map(|line| format!("{line} (lost in {by})")),
+        );
+    }
+    lines
+}
+
+/// The lines of [`refusal_lines`] that name each member of `lost`, which
+/// the subject merges and whose lines it lacks: under `--allow-loss`
+/// (`allowed`) one statement, else a refusal's heading and a line for each
+/// member. Each line it lacks, with the release that lost it, follows the
+/// block ([`lacking_lines`]). A member is rendered with the bookmark that
+/// holds it, a name read from the repository, so it is escaped.
+fn merged_loss_lines(
+    repo: &RepoName,
+    held: HeldRecords<'_>,
+    lost: &[release::LostMember],
+    allowed: bool,
+) -> Vec<String> {
+    let names: Vec<String> = lost
+        .iter()
+        .map(|lost| inline_human_text(&lost.member.name))
+        .collect();
+    if allowed {
+        return vec![format!(
+            "{repo}: --allow-loss: {} without lines of {} member(s) that it merges, each line \
+             recorded as lost with the release that lost it: {}",
+            held.doing(),
+            names.len(),
+            names.join(", ")
+        )];
+    }
+    std::iter::once(format!(
+        "{} lacks lines of {} member(s) that it merges:",
+        held.refusing(repo),
+        names.len()
+    ))
+    .chain(names.iter().map(|name| format!("    {name}")))
+    .collect()
 }
 
 /// The lines of [`uncarried_cut_lines`] that name each adopt of `fixes`,
@@ -2418,7 +2747,10 @@ fn fix_files(files: &[release::HeldFile], render: fn(&str) -> String) -> String 
 /// here keeps the adopt of the new content, which gives those files one.
 /// What each fix asks for is [`fix_remedy`]'s, read once for the refusal.
 /// `--allow-drop` closes the line only where the refusal names a drop
-/// (`drops`): a newest write not held here is no drop.
+/// (`drops`): a newest write not held here is no drop. `--allow-loss`
+/// closes it where the refusal names a member that the subject merges and
+/// whose lines it lacks (`losses`), as the way to record each such line as
+/// lost.
 ///
 /// The move is never named where the publish remote's commit of the newest
 /// write's release holds commits that the write lacks ([`HeldRecords::past`]):
@@ -2435,7 +2767,7 @@ fn refusal_remedy(
         &[release::LackedFix],
         Option<String>,
     ),
-    (on_drop, remotes, drops): (DropDisposition, &Remotes<'_>, bool),
+    (on_drop, remotes, (drops, losses)): (DropDisposition, &Remotes<'_>, (bool, bool)),
 ) -> String {
     let asks: Vec<FixRemedy<'_>> = fixes.iter().map(|fix| fix_remedy(fix, remotes)).collect();
     let adopt_fixes = held
@@ -2448,7 +2780,11 @@ fn refusal_remedy(
             .chain(record_remedy((sources, absent, &asks)))
             .chain(adopt_fixes)
             .collect();
-        return closing_line("nothing was recorded", &remedies, (remotes.unread(), drops));
+        return closing_line(
+            "nothing was recorded",
+            &remedies,
+            (remotes.unread(), (drops, losses)),
+        );
     }
     let outcome = match on_drop {
         DropDisposition::RefuseDiscardingCandidate => "the candidate was discarded",
@@ -2504,7 +2840,7 @@ fn refusal_remedy(
     remedies.extend(adopt_fixes);
     // Past the published commit the remedy already says to name each drop.
     let drops = drops && !held.past.is_some_and(|past| past.held);
-    closing_line(outcome, &remedies, (remotes.unread(), drops))
+    closing_line(outcome, &remedies, (remotes.unread(), (drops, losses)))
 }
 
 /// What a refusal asks for about a fix by hand that the subject lacks
@@ -2570,18 +2906,31 @@ fn fix_remedy<'r>(fix: &'r release::LackedFix, remotes: &'r Remotes<'_>) -> FixR
 /// The last line of a refusal ([`refusal_remedy`]): `outcome`, then
 /// `remedies`, what the refused findings ask for, `or` the `--allow-drop`
 /// that states each drop, given on the line after it
-/// ([`drop_flags_line`]), where the refusal names a drop (`drops`). Where a
-/// remote could not be read for a fetch, `unread` names it.
-fn closing_line(outcome: &str, remedies: &[String], (unread, drops): (&[&str], bool)) -> String {
+/// ([`drop_flags_line`]), where the refusal names a drop (`drops`), and the
+/// `--allow-loss` that records each lost line of a member the subject
+/// merges, where it names such a line (`losses`). Where a remote could not
+/// be read for a fetch, `unread` names it.
+fn closing_line(
+    outcome: &str,
+    remedies: &[String],
+    (unread, (drops, losses)): (&[&str], (bool, bool)),
+) -> String {
     const ALLOW: &str = "re-run with --allow-drop to state the drop is intended";
+    const LOSS: &str = "--allow-loss <reason> to record each lost line as lost, giving the \
+                        review that judged the loss";
     let unread = if unread.is_empty() {
         String::new()
     } else {
         format!("; {} could not be read", unread.join(" and "))
     };
-    match (remedies.is_empty(), drops) {
-        (true, _) => format!("  {outcome}; {ALLOW}{unread}"),
-        (false, true) => format!("  {outcome}; {}, or {ALLOW}{unread}", remedies.join("; ")),
+    let allow = match (drops, losses) {
+        (true, true) => format!("{ALLOW}, and with {LOSS}"),
+        (false, true) => format!("re-run with {LOSS}"),
+        (_, false) => ALLOW.to_owned(),
+    };
+    match (remedies.is_empty(), drops || losses) {
+        (true, _) => format!("  {outcome}; {allow}{unread}"),
+        (false, true) => format!("  {outcome}; {}, or {allow}{unread}", remedies.join("; ")),
         (false, false) => format!("  {outcome}; {}{unread}", remedies.join("; ")),
     }
 }
@@ -2871,16 +3220,21 @@ struct CompletedCut<'a> {
     /// the carrier label ([`knives::release_model::carrier_label`]).
     carriers: &'a [CommitId],
     audit: &'a release::CutAudit,
-    /// Each member the audit read missing that `--allow-drop` let the
-    /// record go ahead without ([`waived_members`]): the event says the
-    /// commit is recorded without those members' lines.
-    waived: &'a [(String, CommitId)],
+    /// Each parent of a fixed branch's published commit whose lines the
+    /// audit read missing and that `--allow-loss` let the record go ahead
+    /// without ([`lost_parents`]): the event records each of those lines as
+    /// lost, with the release that lost it.
+    lost: &'a [release::LostMember],
+    /// The reason `--allow-loss` gave, which the event records after the
+    /// lost lines of `lost` and of [`release::CompositionCheck::lost`].
+    loss: Option<&'a str>,
     /// The recorded members of the previous cut and the newest recorded
     /// write that a fixed branch's published commit carries but does not
     /// merge, through a carrier or a rewrite
-    /// ([`release::CompositionCheck::held`]): the event keeps each in its
-    /// evidence, so the next record is held to it as the gate held this one,
-    /// and a later loss of its lines is named.
+    /// ([`release::CompositionCheck::held`]), and each it merges whose lines
+    /// it lost ([`release::CompositionCheck::lost`]): the event keeps each
+    /// in its evidence, so the next record is held to it as the gate held
+    /// this one, and a later loss of its lines is named.
     kept_members: &'a [CommitId],
     scheme: &'a ReleaseScheme,
     /// The records the cut was held against ([`CompositionGate::held`]), for
@@ -2934,9 +3288,16 @@ const RECORDED_OUTSIDE: &str = "; recorded: composed outside knives";
 /// rewrite and still resolves to the release. Evidence keeps the commit first:
 /// the composition gate parses it from that position. The release logs the
 /// cut unioned close the text, after everything a reader of the event parses,
-/// and a cut composed outside knives says so before them. The parents
-/// recorded are the cut's composition ([`CompletedCut::composition`], else
-/// [`release::parent_sources`]).
+/// and a cut composed outside knives says so before them. The lines that
+/// `--allow-loss` let the cut go ahead without, then its reason
+/// ([`lost_event_text`]), come before the records the cut was held against
+/// ([`restated_delta`]), and so before every part a reader takes from the
+/// end of the text, the unchecked mark: a cut that lost a member's line was
+/// held against a record, whose restatement follows the reason, or against
+/// none, as a release the ledger records no write of, whose `no record`
+/// mark follows it, so a reason that ends like a mark is never read as one.
+/// The parents recorded are the cut's composition
+/// ([`CompletedCut::composition`], else [`release::parent_sources`]).
 fn record_cut_event(
     fork: &Fork<'_>,
     cut: &CompletedCut<'_>,
@@ -2994,7 +3355,10 @@ fn record_cut_event(
                 branches: vec![knives::release_model::carrier_label(cut.name)],
             }),
     );
-    let waived = waived_event_text(cut.waived);
+    let lost = lost_event_text(
+        cut.lost.iter().chain(&cut.check.lost),
+        (cut.loss, cut.created),
+    );
     scribe_for(fork, bound)?.record(&Draft {
         evidence,
         parents: recorded,
@@ -3002,7 +3366,7 @@ fn record_cut_event(
             Some(cut.name),
             format!(
                 "cut {} as {} (change {}) with {} parent(s): \
-                 {members_text}{carried_writes}{kept_text}{delta}{waived}{}{}{}",
+                 {members_text}{carried_writes}{kept_text}{lost}{delta}{}{}{}",
                 cut.name,
                 cut.created.short(),
                 change.short(),
@@ -3022,20 +3386,23 @@ fn record_cut_event(
 }
 
 /// The recorded members a fixed branch's cut or record keeps in its event
-/// though it does not merge them ([`CompletedCut::kept_members`]): each one
-/// the gate found the subject carries ([`release::CompositionCheck::held`]),
-/// and each one whose lost line `--allow-drop` waived that `subject`, the
-/// published commit or the composition in hand, holds in its history, so
-/// the next record is held to the lines it still has. A waived member the
-/// subject never merged is not kept: it lacks every line of it, and keeping
-/// it would carry each of them forward. A member this repository does not
-/// hold is left out: nothing here can read it.
+/// though it does not merge them as parents ([`CompletedCut::kept_members`]):
+/// each one the gate found the subject carries
+/// ([`release::CompositionCheck::held`]), each one whose lines it lost that
+/// `--allow-loss` recorded ([`release::CompositionCheck::lost`]), and each
+/// one `--allow-drop` waived that `subject`, the published commit or the
+/// composition in hand, holds in its history, so the next record is held to
+/// the lines it still has. A waived member the subject never merged is not
+/// kept: it lacks every line of it, and keeping it would carry each of them
+/// forward. A member this repository does not hold is left out: nothing
+/// here can read it.
 fn kept_members(
     opened: &knives::jj::Repo,
     check: &release::CompositionCheck,
     subject: &CommitId,
 ) -> anyhow::Result<Vec<CommitId>> {
     let mut kept = check.held.clone();
+    kept.extend(check.lost.iter().map(|lost| lost.member.commit.clone()));
     for dropped in &check.dropped {
         if opened.resolve_commit(dropped.commit.as_str()).is_ok()
             && opened.is_ancestor(&dropped.commit, subject)?
@@ -3048,10 +3415,11 @@ fn kept_members(
 
 /// Add to `evidence` each of `held`'s members it does not hold yet, and the
 /// event text that names them ([`CompletedCut::kept_members`]). A recorded
-/// member the commit does not merge, carried through a carrier or a rewrite
-/// or with a lost line `--allow-drop` waived, stays a recorded member, as an
-/// edit event keeps every member: a record that listed only the commit's
-/// parents would drop it from every later gate.
+/// member the commit does not merge as a parent, carried through a carrier
+/// or a rewrite, with lines it lost, or with a lost line `--allow-drop`
+/// waived, stays a recorded member, as an edit event keeps every member: a
+/// record that listed only the commit's parents would drop it from every
+/// later gate.
 fn keep_recorded_members(held: &[CommitId], evidence: &mut Vec<String>) -> String {
     let kept: Vec<&CommitId> = held
         .iter()
@@ -3069,31 +3437,66 @@ fn keep_recorded_members(held: &[CommitId], evidence: &mut Vec<String>) -> Strin
     )
 }
 
-/// The event text naming each member `--allow-drop` let the record go ahead
-/// without ([`CompletedCut::waived`]); empty where there is none.
-fn waived_event_text(waived: &[(String, CommitId)]) -> String {
-    if waived.is_empty() {
+/// The event text naming each line of the members of `lost` that
+/// `--allow-loss` let the cut go ahead without, then the reason it gave:
+/// the grammar an `include --allow-loss` writes, with each line and the
+/// release that lost it. For each member, path and release, `; lost:
+/// <path>:<line>, <path>:<line> (<member>: <n> line(s), lost in
+/// <release>)`, a path read whole or a mode named by its path alone, then
+/// `; why lost: <reason>`. The release is `created`, the cut's commit,
+/// where it is the cut itself. Empty where no line is lost, or no reason
+/// let a loss through. The event keeps each name and path raw.
+fn lost_event_text<'l>(
+    lost: impl IntoIterator<Item = &'l release::LostMember>,
+    (reason, created): (Option<&str>, &CommitId),
+) -> String {
+    use std::fmt::Write as _;
+    let Some(reason) = reason else {
         return String::new();
+    };
+    let mut text = String::new();
+    for member in lost {
+        let mut parts: Vec<(&str, &CommitId, Vec<String>)> = Vec::new();
+        for line in &member.lines {
+            let path = line.lost.path.as_str();
+            let by = line.release.as_ref().unwrap_or(created);
+            let at = line
+                .lost
+                .line
+                .map_or_else(|| path.to_owned(), |number| format!("{path}:{number}"));
+            match parts.iter_mut().find(|part| part.0 == path && part.1 == by) {
+                Some(part) => part.2.push(at),
+                None => parts.push((path, by, vec![at])),
+            }
+        }
+        for (_, by, lines) in parts {
+            // Writing to a String does not fail.
+            let _ = write!(
+                text,
+                "; lost: {} ({}: {} line(s), lost in {})",
+                lines.join(", "),
+                member.member.name,
+                lines.len(),
+                by.short()
+            );
+        }
     }
-    let named: Vec<String> = waived
-        .iter()
-        .map(|(label, commit)| format!("{label}@{}", commit.short()))
-        .collect();
-    format!(
-        "; without the lines of {} member(s) that it lacks: {}",
-        named.len(),
-        named.join(", ")
-    )
+    if !text.is_empty() {
+        let _ = write!(text, "; why lost: {reason}");
+    }
+    text
 }
 
 /// What a cut event says after its members about the records the cut was
 /// held against ([`CompositionGate::held`]): the first record as what it is
 /// and how many members it holds ([`HeldRecord::restated`]), `; previous cut
 /// NAME recorded N member(s)` or `; NAME's newest recorded write (an edit)
-/// holds N member(s)`, then `all carried` or the members the subject
-/// dropped, each member that only the other record holds named with that
-/// record, then `; not held against <the newest write> <commit>, which this
-/// repository does not hold` for a subject that `--allow-drop` let go ahead
+/// holds N member(s)`, then `all carried`, `all kept` where the subject
+/// lost lines of a member that it merges ([`lost_event_text`] names them),
+/// or the members the subject dropped, each member that only the other
+/// record holds named with that record, then `; not held against <the
+/// newest write> <commit>, which this repository does not hold` for a
+/// subject that `--allow-drop` let go ahead
 /// without that write, then `; without the fix by hand of <release>'s adopt
 /// <commit>, in <n> file(s): <files>` for each fix by hand that
 /// `--allow-drop` let the subject go ahead without, with the files where it
@@ -3119,10 +3522,10 @@ fn restated_delta(held: Option<HeldRecords<'_>>, check: &release::CompositionChe
             names.join(", ")
         ));
     }
-    let carried = if dropped.is_empty() {
-        "all carried".to_owned()
-    } else {
-        dropped.join("; ")
+    let carried = match (dropped.is_empty(), check.lost.is_empty()) {
+        (true, true) => "all carried".to_owned(),
+        (true, false) => "all kept".to_owned(),
+        (false, _) => dropped.join("; "),
     };
     let absent = held
         .newest_write()
@@ -3194,32 +3597,29 @@ struct CommittedCut<'a> {
     /// ([`release::audit_cut`]).
     context: release::AuditContext<'a>,
     carried_from: release::CarriedFrom,
-    /// Whether `--allow-drop` may name a member the audit reads missing, so
-    /// that the commit is recorded without the lines it lacks of that
-    /// member ([`waived_members`]): the fixed branch's published commit,
-    /// which is published already and has no other name to be made again
-    /// under. A release cut outside knives is refused instead, to be made
-    /// again.
-    waivable: bool,
 }
 
 /// What [`checked_committed_cut`] found, for the cut event to restate.
 struct CheckedCut {
     audit: release::CutAudit,
     check: release::CompositionCheck,
-    /// Each member the audit read missing that `--allow-drop` named, by its
-    /// label and commit: the event records the commit without those lines.
-    waived: Vec<(String, CommitId)>,
+    /// Each parent the audit read missing whose lines `--allow-loss` let the
+    /// record go ahead without ([`lost_parents`]): the event records each of
+    /// those lines as lost.
+    lost: Vec<release::LostMember>,
 }
 
 /// Audit `cut`'s commit ([`report_cut_audit`]), then hold it against the
 /// gate's baseline ([`recorded_composition_check`]). `Err` is the exit of a
 /// refusal, already reported: nothing is recorded. A file of a fix by hand
 /// that the gate holds is the gate's to judge, not the drift check's
-/// ([`release::CutAudit::leave_fixes_to_gate`]). Where the commit is
-/// `waivable`, a member the audit reads missing is a drop that
-/// `--allow-drop` names by its commit ([`waived_members`]), and a refusal
-/// over such members ends with the flag of each.
+/// ([`release::CutAudit::leave_fixes_to_gate`]). Where the commit is a fixed
+/// release branch's published commit ([`CompositionGate::in_hand`]), which
+/// is published already and has no other name to be made again under, a
+/// parent the audit reads missing is a member whose lines it lost, which
+/// `--allow-loss` records ([`lost_parents`]), and a refusal over such
+/// members names each line with the release that lost it. A release cut
+/// outside knives is refused instead, to be made again.
 fn checked_committed_cut(
     repo: &RepoName,
     cut: &CommittedCut<'_>,
@@ -3232,16 +3632,15 @@ fn checked_committed_cut(
         cut.context,
     )?;
     audit.leave_fixes_to_gate(&gate.fixes);
-    let (waived, drops) = if cut.waivable {
-        waived_members(repo, &mut audit, allow_drop)
-    } else {
-        (Vec::new(), Vec::new())
+    let lost = match gate.in_hand {
+        Some((name, _)) => lost_parents(repo, &mut audit, (gate, name, cut.commit), allow_drop)?,
+        None => Vec::new(),
     };
     if let Some(exit) = report_cut_audit(
         repo,
         &audit,
         (cut.carried_from, cut.context.drift_from),
-        &drops,
+        &lost,
     ) {
         return Ok(Err(exit));
     }
@@ -3250,65 +3649,70 @@ fn checked_committed_cut(
         recorded_composition_check(repo, &mut subject, gate, allow_drop)?.map(|check| CheckedCut {
             audit,
             check,
-            waived,
+            lost,
         }),
     )
 }
 
-/// The members of `audit` read missing that `--allow-drop` names, each
-/// taken out of the audit's missing members, with the lines that state each
-/// drop held for [`AllowDrop::settle`]; and, where a value does not name
-/// every such member, none taken out and the name of each, short, for the
-/// refusal's flags ([`drop_flags_line`]). Only members are waived: a file no
-/// member explains, and a member read against a write that this repository
-/// does not hold ([`release::CutAudit::unread`]), refuse the commit whatever
-/// `--allow-drop` names.
-fn waived_members(
+/// The parents of `commit`, a fixed release branch `name`'s published
+/// commit, that `audit` read missing, as members whose lines it lost
+/// ([`lost_member`]): it merges each. Each line is named with the release
+/// that lost it, read in the history of `commit` after the newest recorded
+/// write that lists the member, where one does. Each value of `--allow-drop`
+/// that names one is marked, as it names no drop ([`AllowDrop::merged`]).
+/// Where `--allow-loss` gives the reason, each is taken out of the audit's
+/// missing members, and the lines that state each loss are held for
+/// [`AllowDrop::settle`]. None, so that the audit refuses with no flag,
+/// where a member read missing has no reading, or where a file no member
+/// explains or a member read against a write that this repository does not
+/// hold ([`release::CutAudit::unread`]) refuses the commit whatever
+/// `--allow-loss` gives.
+fn lost_parents(
     repo: &RepoName,
     audit: &mut release::CutAudit,
+    (gate, name, commit): (&CompositionGate<'_>, &str, &CommitId),
     allow_drop: &AllowDrop,
-) -> (Vec<(String, CommitId)>, Vec<String>) {
-    let missing: Vec<(String, CommitId)> = audit
-        .missing
-        .iter()
-        .filter_map(|label| {
-            audit
-                .members
-                .iter()
-                .find(|lines| &lines.label == label)
-                .map(|lines| (label.clone(), lines.commit.clone()))
-        })
-        .collect();
-    if missing.is_empty()
-        || missing.len() != audit.missing.len()
-        || !audit.unexplained.is_empty()
-        || !audit.unread.is_empty()
-    {
-        return (Vec::new(), Vec::new());
+) -> anyhow::Result<Vec<release::LostMember>> {
+    if !audit.unexplained.is_empty() || !audit.unread.is_empty() {
+        return Ok(Vec::new());
     }
-    let mut every = true;
-    for (_, commit) in &missing {
-        every &= allow_drop.commit(commit);
+    let mut lost = Vec::new();
+    for label in &audit.missing {
+        let Some(lines) = audit.members.iter().find(|lines| &lines.label == label) else {
+            return Ok(Vec::new());
+        };
+        let member = release::RecordedMember {
+            commit: lines.commit.clone(),
+            name: format!("{label}@{}", lines.commit.short()),
+        };
+        let after = gate
+            .baseline
+            .listing_write(&lines.commit)
+            .map(|write| &write.commit);
+        lost.push(lost_member(
+            (gate.opened, gate.ledger, name),
+            (commit, after, gate.trunk),
+            (member, lines),
+            Some(commit),
+        )?);
     }
-    if !every {
-        let drops = missing
-            .iter()
-            .map(|(_, commit)| commit.short().to_owned())
-            .collect();
-        return (Vec::new(), drops);
+    for member in &lost {
+        allow_drop.merged(&member.member.commit);
     }
-    let mut lines = Vec::new();
-    for (label, _) in &missing {
-        lines.push(format!(
-            "{repo}: --allow-drop: recording without the lines of {} that the published commit \
-             lacks:",
-            inline_human_text(label)
-        ));
-        lines.extend(audit.lost_lines_of(label));
+    if !lost.is_empty() && allow_drop.loss().is_some() {
+        let mut lines = Vec::new();
+        for member in &lost {
+            lines.push(format!(
+                "{repo}: --allow-loss: recording without the lines of {} that the published \
+                 commit lacks, each recorded as lost:",
+                inline_human_text(&member.member.name)
+            ));
+            lines.extend(lost_release_lines(member, commit.short()));
+        }
+        allow_drop.state(lines);
+        audit.missing.clear();
     }
-    allow_drop.state(lines);
-    audit.missing.clear();
-    (missing, Vec::new())
+    Ok(lost)
 }
 
 /// `knives release cut NAME --at REV`: record the commit `at` names, a
@@ -3385,6 +3789,9 @@ fn record_hand_cut(
     let gate = CompositionGate {
         baseline,
         record,
+        // A release cut outside knives is a dated or series release's: a
+        // member it lacks a line of is a drop.
+        in_hand: None,
         opened,
         entry,
         lock,
@@ -3415,7 +3822,6 @@ fn record_hand_cut(
             releases: &[],
         },
         carried_from: release::CarriedFrom::Unledgered,
-        waivable: false,
     };
     let checked = match checked_committed_cut(repo, &committed, (&gate, allow_drop))? {
         Ok(checked) => checked,
@@ -3435,7 +3841,10 @@ fn record_hand_cut(
         held: gate.held(),
         check: &checked.check,
         stated_drop: None,
-        waived: &[],
+        // No member of a release cut outside knives is lost: one it lacks a
+        // line of is refused, or dropped.
+        lost: &[],
+        loss: None,
         kept_members: &[],
         // Recorded, not written: knives unioned nothing.
         unions: &[],
@@ -5447,12 +5856,15 @@ mod tests {
     fn allow_drop_names_a_commit_or_a_file_and_counts_each_value_it_used() {
         // Given: a commit by its short form, a path, a path of one adopt,
         // and a value shorter than a short commit.
-        let allow = AllowDrop::new(vec![
-            "0123456789ab".to_owned(),
-            "fix.txt".to_owned(),
-            "aaaaaaaaaaaa:other.txt".to_owned(),
-            "0123".to_owned(),
-        ]);
+        let allow = AllowDrop::new(
+            vec![
+                "0123456789ab".to_owned(),
+                "fix.txt".to_owned(),
+                "aaaaaaaaaaaa:other.txt".to_owned(),
+                "0123".to_owned(),
+            ],
+            None,
+        );
         let (adopt, other_adopt) = (
             CommitId::new("aaaaaaaaaaaaaaaaaaaa"),
             CommitId::new("bbbbbbbbbbbbbbbbbbbb"),
@@ -5469,7 +5881,7 @@ mod tests {
         assert_eq!(allow.settle(&RepoName::new("demo")), Some(Exit::Incomplete));
 
         // And: values that each named a drop leave nothing unused.
-        let used = AllowDrop::new(vec!["fix.txt".to_owned()]);
+        let used = AllowDrop::new(vec!["fix.txt".to_owned()], None);
         assert!(used.file(&adopt, "fix.txt"));
         assert_eq!(used.settle(&RepoName::new("demo")), None);
     }

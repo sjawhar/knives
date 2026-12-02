@@ -4258,12 +4258,53 @@ pub struct UnreadMember {
     pub write: RecordedWrite,
 }
 
+/// A member whose lines the subject lacks and whose commit it merges.
+///
+/// It merges the member as a parent, or through a carrier or another member
+/// ([`CompositionCheck::lost`]). Its lines are lost, not the member: a fixed
+/// release branch's cut records each line with the release that lost it
+/// where `--allow-loss` gives the reason, keeps the member, and names no
+/// drop.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LostMember {
+    /// The member, as a refusal and the cut event name it.
+    pub member: RecordedMember,
+    /// Each line, or path, of the member that the subject lacks and that
+    /// the write it was read against held ([`Lost::carried_forward`]), in
+    /// the reading's order.
+    pub lines: Vec<LostLine>,
+    /// Each replaced range of the member's change that the word step did
+    /// not follow, which [`lost_lines`] names once for its lines.
+    pub word_step_skipped: Vec<SkippedRange>,
+}
+
+/// One line of a [`LostMember`], with the release that lost it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LostLine {
+    pub lost: Lost,
+    /// The oldest published release in the subject's history, after the
+    /// newest recorded write that lists the member, whose tree lacks the
+    /// line; the subject itself where no such release lacks it. `None` for
+    /// a subject that is no commit yet, a candidate, which is then that
+    /// release.
+    pub release: Option<CommitId>,
+}
+
 /// How a candidate cut relates to the recorded composition it is held
 /// against.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct CompositionCheck {
-    /// Recorded members whose own lines the candidate does not carry.
+    /// Recorded members whose own lines the candidate does not carry. A
+    /// fixed release branch's cut moves each one that it merges to
+    /// [`Self::lost`].
     pub dropped: Vec<RecordedMember>,
+    /// Recorded members whose lines the subject lacks and that it merges
+    /// ([`LostMember`]), each with its lost lines and the release that lost
+    /// each: no drop, so no `--allow-drop` names one. They refuse the
+    /// subject unless `--allow-loss` gives the reason, and the cut event
+    /// then records each line as lost and keeps the member. Only a fixed
+    /// release branch's cut sorts them out of [`Self::dropped`].
+    pub lost: Vec<LostMember>,
     /// Recorded members whose own path holds an unresolved conflict, in the
     /// candidate or at the member's tip, and which lack nothing else:
     /// unanswerable either way, exactly as the audit reports it.
@@ -4319,10 +4360,12 @@ impl CompositionCheck {
     /// Whether the check finds what refuses the subject: a recorded member
     /// it lacks, a fix by hand it lacks at a file, or a newest write that
     /// this repository does not hold, unless `--allow-drop` names each
-    /// drop; or a member read against a write that this repository does not
-    /// hold, which nothing waives.
+    /// drop; a line of a member it merges, unless `--allow-loss` gives the
+    /// reason ([`Self::lost`]); or a member read against a write that this
+    /// repository does not hold, which nothing waives.
     pub const fn refuses(&self) -> bool {
         !self.dropped.is_empty()
+            || !self.lost.is_empty()
             || self.absent_write
             || !self.dropped_fixes.is_empty()
             || !self.unread.is_empty()

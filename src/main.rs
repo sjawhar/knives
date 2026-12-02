@@ -572,6 +572,7 @@ fn dispatch_release(
         Some(ReleaseAction::Cut {
             name,
             allow_drop,
+            allow_loss,
             at,
             corrects,
         }) => run_release(
@@ -580,6 +581,7 @@ fn dispatch_release(
             &ReleaseInvocation::Cut {
                 name,
                 allow_drop,
+                allow_loss,
                 at,
                 corrects,
             },

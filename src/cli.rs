@@ -729,9 +729,15 @@ pub enum ReleaseAction {
     /// Each member is read against the recorded write the commit follows,
     /// never against the commit itself: a member whose line it lacks is
     /// refused, unless that write recorded the member and lacked the line
-    /// too, or `--allow-drop` names the member. The event keeps each recorded
-    /// member the commit does not merge, a waived one too. Drift is measured
-    /// from the commit's carrier.
+    /// too. A member the commit merges, as a parent or through a carrier or
+    /// another member, has lost lines, not been dropped: the refusal names
+    /// each line with the release that lost it, the oldest published release
+    /// in the commit's history after the write that lists the member whose
+    /// tree lacks the line, else the commit; `--allow-loss` records them. A
+    /// member the commit's history does not hold is a drop, which
+    /// `--allow-drop` names. The event keeps each recorded member the commit
+    /// does not merge as a parent, a waived or lost one too. Drift is
+    /// measured from the commit's carrier.
     ///
     /// With `--at`, record a release cut outside knives instead: the commit
     /// REV becomes NAME's recorded cut, and no commit is made. NAME must sort
@@ -760,16 +766,29 @@ pub enum ReleaseAction {
         /// configured fixed release branch.
         name: Option<String>,
         /// Proceed without one drop the refusal names, and only that one;
-        /// repeat it for each. DROP is a member's commit (one the gate names,
-        /// or one whose line a fixed branch's published commit lacks), a
-        /// commit the orphan gate names, or the newest recorded write's
-        /// commit where this repository does not hold it, each by at least
-        /// its first 12 characters; or a file of a fix by hand by its path, or
-        /// `ADOPT:PATH` for one adopt's fix alone. The refusal lists each
-        /// drop and gives its `--allow-drop`. A drop that no DROP names still
-        /// refuses, and so does a DROP that names no drop.
+        /// repeat it for each. DROP is a member's commit (one the gate names
+        /// that the commit's history does not hold), a commit the orphan gate
+        /// names, or the newest recorded write's commit where this repository
+        /// does not hold it, each by at least its first 12 characters; or a
+        /// file of a fix by hand by its path, or `ADOPT:PATH` for one adopt's
+        /// fix alone. The refusal lists each drop and gives its
+        /// `--allow-drop`. A drop that no DROP names still refuses, and so
+        /// does a DROP that names no drop, such as a member whose lines the
+        /// commit lost, which `--allow-loss` records.
         #[arg(long, value_name = "DROP")]
         allow_drop: Vec<String>,
+        /// On a fixed release branch, record the commit even though it lacks
+        /// lines of a member that it merges (a parent, or one held through a
+        /// carrier or another member). The member stays a member, never
+        /// named dropped. The cut event names each lost line as
+        /// `; lost: <path>:<line> (<member>: <n> line(s), lost in
+        /// <release>)` for each member, path and release that lost it, then
+        /// `; why lost: <reason>`, as `include --allow-loss` records a loss.
+        /// Give the review that judged the loss. The reason must not be empty
+        /// or only whitespace. Where the cut loses no line, the flag changes
+        /// nothing.
+        #[arg(long, value_name = "REASON", value_parser = reason_text)]
+        allow_loss: Option<String>,
         /// Record a release cut outside knives: the commit becomes NAME's
         /// recorded cut; no commit is made. On a fixed release branch, omit
         /// NAME: REV must be the publish remote's commit of the branch or in

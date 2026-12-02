@@ -414,7 +414,7 @@ fn published_over_the_first_cut(
 }
 
 #[test]
-fn a_published_merge_that_drops_a_new_members_line_is_refused_until_allow_drop_names_it() {
+fn a_published_merge_that_drops_a_new_members_line_is_refused_until_allow_loss_records_it() {
     // Given: [`published_over_the_first_cut`], whose merge keeps `gamma
     // one` and drops `gamma two`.
     let (lab, home, published, gamma) = published_over_the_first_cut(|work| {
@@ -426,34 +426,34 @@ fn a_published_merge_that_drops_a_new_members_line_is_refused_until_allow_drop_n
     let refused = knives_release(&lab, &home, &["cut"]);
 
     // Then: `feat/gamma` is read against the cut the published merge
-    // follows, which never recorded it, so its lost line is missing: the
-    // cut is refused, names the line and the member's flag, and writes
-    // nothing.
+    // follows, which never recorded it, so the merge lost its line: the cut
+    // is refused, names the line and `--allow-loss`, never the member's
+    // `--allow-drop`, and writes nothing.
     let out = both(&refused);
     assert_eq!(refused.status.code(), Some(3), "{out}");
     assert!(out.contains("gamma two"), "{out}");
+    assert!(out.contains("--allow-loss"), "{out}");
     assert!(
-        out.contains(&format!(
-            "  name each drop: --allow-drop {}\n",
-            gamma.short()
-        )),
+        !out.contains(&format!("--allow-drop {}", gamma.short())),
         "{out}"
     );
     assert_eq!(entries(&home).len(), before, "{out}");
 
-    // When: the cut runs with that flag.
-    let recorded = cut_dropping(&lab, &home, &named_drops(&out));
+    // When: the cut runs with `--allow-loss`.
+    let reason = "review: gamma two left out";
+    let recorded = knives_release(&lab, &home, &["cut", "--allow-loss", reason]);
 
-    // Then: the published merge is recorded, and its event names the member
-    // whose lines it lacks.
+    // Then: the published merge is recorded, and its event names the line
+    // it lost, with the member, the release that lost it and the reason.
     let out = both(&recorded);
     assert_ne!(recorded.status.code(), Some(3), "{out}");
     let event = newest_event(&home);
     assert_eq!(event.evidence.first(), Some(&published.as_str().to_owned()));
     assert!(
         event.text.contains(&format!(
-            "; without the lines of 1 member(s) that it lacks: feat/gamma@{}",
-            gamma.short()
+            "; lost: gamma.txt:2 (feat/gamma@{}: 1 line(s), lost in {}); why lost: {reason}",
+            gamma.short(),
+            published.short()
         )),
         "{event:?}"
     );
@@ -843,13 +843,14 @@ fn a_landing_whose_own_line_the_published_commit_drops_is_refused() {
     // When: a plain cut runs.
     let cut = knives_release(&lab, &home, &["cut"]);
 
-    // Then: it is refused, names that line and the landing's flag, and
-    // writes nothing.
+    // Then: it is refused, names that line and `--allow-loss`, never the
+    // landing's `--allow-drop`, and writes nothing.
     let out = both(&cut);
     assert_eq!(cut.status.code(), Some(3), "{out}");
     assert!(out.contains("land two"), "{out}");
+    assert!(out.contains("--allow-loss"), "{out}");
     assert!(
-        out.contains(&format!("--allow-drop {}", land.short())),
+        !out.contains(&format!("--allow-drop {}", land.short())),
         "{out}"
     );
     assert_eq!(entries(&home).len(), before, "{out}");
@@ -868,18 +869,27 @@ fn a_landing_on_the_carrier_never_answers_for_a_member_under_it() {
     // When: a plain cut runs.
     let cut = knives_release(&lab, &home, &["cut"]);
 
-    // Then: the lost line is still read: the cut is refused naming it, and
-    // writes nothing.
+    // Then: the lost line is still read: the cut is refused naming it with
+    // `feat/beta` and `--allow-loss`, never blaming the landing, and writes
+    // nothing.
     let out = both(&cut);
     assert_eq!(cut.status.code(), Some(3), "{out}");
     assert!(out.contains("beta two"), "{out}");
     let beta = commit_at(&lab, "feat/beta");
     assert!(
-        out.contains(&format!("--allow-drop {}", beta.short())),
+        out.contains("--allow-loss") && out.contains(beta.short()),
         "{out}"
     );
     assert!(
-        !out.contains(&format!("--allow-drop {}", land.short())),
+        !out.contains(&format!("--allow-drop {}", beta.short())),
+        "{out}"
+    );
+    // The landing is named only in the plan's rows: no missing row, lost
+    // member or drop flag names it.
+    assert!(
+        !out.contains("!! feat/land")
+            && !out.contains(&format!("feat/land@{}", land.short()))
+            && !out.contains(&format!("--allow-drop {}", land.short())),
         "{out}"
     );
     assert_eq!(entries(&home).len(), before, "{out}");
@@ -1128,9 +1138,8 @@ fn a_member_the_published_commit_holds_through_its_carrier_stays_recorded() {
 fn a_member_whose_line_a_record_waives_stays_recorded() {
     // Given: W1, a cut of `feat/alpha` (`alpha one`, `alpha two`), pushed;
     // P1, published by hand as a merge of W1 and `feat/gamma` without `alpha
-    // two`, recorded with the drop its refusal names; then P2, published as
-    // a merge of P1 and `feat/zeta` that also drops `alpha one`, which P1
-    // held.
+    // two`, recorded with `--allow-loss`; then P2, published as a merge of
+    // P1 and `feat/zeta` that also drops `alpha one`, which P1 held.
     let lab = Lab::new();
     lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
     let home = fixed_home(&lab);
@@ -1142,8 +1151,11 @@ fn a_member_whose_line_a_record_waives_stays_recorded() {
         std::fs::write(work.join("alpha.txt"), "alpha one\n").expect("write alpha.txt");
     });
     publish(&lab);
-    let refused = knives_release(&lab, &home, &["cut"]);
-    let recorded = cut_dropping(&lab, &home, &named_drops(&both(&refused)));
+    let recorded = knives_release(
+        &lab,
+        &home,
+        &["cut", "--allow-loss", "review: P1 dropped alpha two"],
+    );
     assert_ne!(
         recorded.status.code(),
         Some(3),
@@ -1305,7 +1317,7 @@ fn a_member_kept_by_a_record_stays_recorded_past_an_edit_and_the_next_record() {
 fn a_record_on_the_newest_write_is_not_held_to_a_line_that_write_already_lacked() {
     // Given: W1, a cut of `feat/alpha` (two lines), pushed; P1, published by
     // hand as a merge of W1 and `feat/gamma` without `alpha two`, recorded
-    // with that drop named; then P2, published by hand as a merge of P1 and
+    // with `--allow-loss`; then P2, published by hand as a merge of P1 and
     // `feat/zeta`, a branch on the trunk, that keeps P1's tree: the shape of
     // the next release on oh-my-pi's Cut13 with a member off the trunk.
     let lab = Lab::new();
@@ -1319,8 +1331,11 @@ fn a_record_on_the_newest_write_is_not_held_to_a_line_that_write_already_lacked(
         std::fs::write(work.join("alpha.txt"), "alpha one\n").expect("write alpha.txt");
     });
     publish(&lab);
-    let refused = knives_release(&lab, &home, &["cut"]);
-    let recorded = cut_dropping(&lab, &home, &named_drops(&both(&refused)));
+    let recorded = knives_release(
+        &lab,
+        &home,
+        &["cut", "--allow-loss", "review: P1 dropped alpha two"],
+    );
     assert_ne!(
         recorded.status.code(),
         Some(3),
@@ -1428,13 +1443,17 @@ fn a_line_of_a_member_of_the_release_it_follows_the_record_lacks_is_refused() {
     // When: a plain cut runs.
     let cut = knives_release(&lab, &home, &["cut"]);
 
-    // Then: refused, naming the line and the member's flag, and nothing is
-    // written.
+    // Then: refused, naming the line, the member and `--allow-loss`, never
+    // the member's `--allow-drop`, and nothing is written.
     let out = both(&cut);
     assert_eq!(cut.status.code(), Some(3), "{out}");
     assert!(out.contains("beta two"), "{out}");
     assert!(
-        out.contains(&format!("--allow-drop {}", beta.short())),
+        out.contains("--allow-loss") && out.contains(beta.short()),
+        "{out}"
+    );
+    assert!(
+        !out.contains(&format!("--allow-drop {}", beta.short())),
         "{out}"
     );
     assert_eq!(entries(&home).len(), before, "{out}");
@@ -1471,7 +1490,11 @@ fn a_line_a_later_member_kept_of_a_member_it_rewrites_is_still_audited() {
     assert!(out.contains("beta two"), "{out}");
     let beta = commit_at(&lab, "feat/beta");
     assert!(
-        out.contains(&format!("--allow-drop {}", beta.short())),
+        out.contains("--allow-loss") && out.contains(beta.short()),
+        "{out}"
+    );
+    assert!(
+        !out.contains(&format!("--allow-drop {}", beta.short())),
         "{out}"
     );
     assert_eq!(entries(&home).len(), before, "{out}");
@@ -1552,13 +1575,17 @@ fn releases_recorded_in_order_refuse_a_line_lost_below_them() {
     let cut = knives_release(&lab, &home, &["cut"]);
 
     // Then: the record of P1 kept `feat/beta` through its carrier, so P2's
-    // cut is refused, names `beta two` and `feat/beta`'s flag, and writes
-    // nothing.
+    // cut is refused, names `beta two`, `feat/beta` and `--allow-loss`, and
+    // writes nothing.
     let out = both(&cut);
     assert_eq!(cut.status.code(), Some(3), "{out}");
     assert!(out.contains("beta two"), "{out}");
     assert!(
-        out.contains(&format!("--allow-drop {}", beta.short())),
+        out.contains("--allow-loss") && out.contains(beta.short()),
+        "{out}"
+    );
+    assert!(
+        !out.contains(&format!("--allow-drop {}", beta.short())),
         "{out}"
     );
     assert_eq!(entries(&home).len(), before, "{out}");
@@ -2244,7 +2271,7 @@ fn a_member_the_commit_merges_records_its_lost_lines_with_their_release_and_reas
 #[test]
 fn a_new_members_own_lost_line_is_recorded_as_lost_not_waived() {
     // Given: the shape of
-    // `a_published_merge_that_drops_a_new_members_line_is_refused_until_allow_drop_names_it`:
+    // `a_published_merge_that_drops_a_new_members_line_is_refused_until_allow_loss_records_it`:
     // a published merge that keeps `gamma one` and loses `gamma two` of its
     // new member `feat/gamma`.
     let (lab, home, published, gamma) = published_over_the_first_cut(|work| {
@@ -2457,7 +2484,16 @@ fn a_member_recorded_with_lost_lines_is_still_held_at_the_next_cut() {
         "P1 cut with --allow-loss: {}",
         both(&recorded)
     );
-    assert!(records_member(&newest_event(&home), &m));
+    let p1_event = newest_event(&home);
+    assert!(records_member(&p1_event, &m));
+    // The record of a commit composed by hand carries knives' own mark: its
+    // members match no recorded write. It is still the record the next cut
+    // is held against.
+    assert_eq!(
+        knives::release_model::unchecked_mark(&p1_event),
+        Some(knives::release_model::UNCHECKED_NO_MATCH),
+        "{p1_event:?}"
+    );
     lab.branch("feat/zeta", "zeta.txt", "zeta\n");
     compose(&lab, &[p1.as_str(), "feat/zeta"], |work| {
         std::fs::write(work.join("m.txt"), "").expect("write m.txt");
@@ -2521,16 +2557,17 @@ fn a_cut_loss_reason_that_ends_like_a_mark_or_holds_parents_reads_as_neither() {
     let recorded = knives_release(&lab, &home, &["cut", "--allow-loss", hostile]);
     let out = both(&recorded);
 
-    // Then: recorded; the event has no unchecked mark, its structured
-    // `parents` are P1's parents (carrier W1 + member `feat/gamma`), and a
-    // next plain cut on P1 keeping its tree takes it as the newest write and
-    // is not refused for `alpha two`.
+    // Then: recorded; the event's unchecked mark is knives' own, `no match`
+    // (P1's members match no recorded write), never the reason's `no
+    // record`; its structured `parents` are P1's parents (carrier W1 +
+    // member `feat/gamma`), and a next plain cut on P1 keeping its tree takes
+    // it as the newest write and is not refused for `alpha two`.
     assert_ne!(recorded.status.code(), Some(3), "{out}");
     let event = newest_event(&home);
     assert_eq!(event.evidence.first(), Some(&p1.as_str().to_owned()));
     assert_eq!(
         knives::release_model::unchecked_mark(&event),
-        None,
+        Some(knives::release_model::UNCHECKED_NO_MATCH),
         "loss reason must not read as an unchecked mark: {event:?}"
     );
     let parent_commits: Vec<&str> = event
@@ -2546,6 +2583,17 @@ fn a_cut_loss_reason_that_ends_like_a_mark_or_holds_parents_reads_as_neither() {
         event.text.contains(&format!("; why lost: {hostile}")),
         "{event:?}"
     );
+    // And: the reason sits before the restated record, so no reason, however
+    // it ends, is the end of the text a reader takes the mark from.
+    let why = event.text.find("; why lost: ").expect("the loss reason");
+    let restated = event
+        .text
+        .find("; previous cut ")
+        .expect("the restated previous cut");
+    assert!(
+        why < restated,
+        "the loss reason must come before the restated record: {event:?}"
+    );
     lab.branch("feat/zeta", "zeta.txt", "zeta\n");
     let p2 = compose(&lab, &[p1.as_str(), "feat/zeta"], |_| {});
     publish(&lab);
@@ -2555,6 +2603,25 @@ fn a_cut_loss_reason_that_ends_like_a_mark_or_holds_parents_reads_as_neither() {
     let next_event = newest_event(&home);
     assert_eq!(next_event.evidence.first(), Some(&p2.as_str().to_owned()));
     assert!(records_carrier(&next_event, &p1), "{next_event:?}");
+
+    // And: the marked record still does a record's job. The next cut read
+    // `feat/alpha` against it, the newest recorded write that lists it (so
+    // `alpha two`, which P1 already lacked, was not charged again), and
+    // keeps `feat/alpha` as a recorded member; a later release that loses
+    // `alpha one`, which P1 held, is refused for it.
+    let alpha = commit_at(&lab, "feat/alpha");
+    assert!(records_member(&next_event, &alpha), "{next_event:?}");
+    lab.branch("feat/eta", "eta.txt", "eta\n");
+    compose(&lab, &[p2.as_str(), "feat/eta"], |work| {
+        std::fs::write(work.join("alpha.txt"), "").expect("write alpha.txt");
+    });
+    publish(&lab);
+    let before = entries(&home).len();
+    let lost = knives_release(&lab, &home, &["cut"]);
+    let lost_out = both(&lost);
+    assert_eq!(lost.status.code(), Some(3), "{lost_out}");
+    assert!(lost_out.contains("alpha one"), "{lost_out}");
+    assert_eq!(entries(&home).len(), before, "{lost_out}");
 }
 
 #[test]
