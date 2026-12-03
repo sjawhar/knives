@@ -429,12 +429,14 @@ pub enum Command {
     ///
     /// Removing the directory loses no work: `finish` first snapshots the working copy
     /// into its commit and names it, so every change made in that workspace is in the
-    /// repository and reachable by change id. When jj cannot snapshot all of it (a stale
-    /// working copy, a file over `snapshot.max-new-file-size`), the claim comes back all
-    /// the same, the workspace is kept exactly as it is, and the next `start` of this
-    /// branch adopts that directory; what jj could snapshot stays in its commit. What
-    /// does not survive is anything jj never tracks — build output, an ignored `.env` —
-    /// so `--no-cleanup` leaves the directory alone.
+    /// repository and reachable by change id. An empty working copy with no description
+    /// holds no work, and jj abandons it when `finish` forgets the workspace, so `finish`
+    /// names it only where something else keeps it visible. When jj cannot snapshot all
+    /// of the working copy (a stale working copy, a file over `snapshot.max-new-file-size`),
+    /// the claim comes back all the same, the workspace is kept exactly as it is, and the
+    /// next `start` of this branch adopts that directory; what jj could snapshot stays in
+    /// its commit. What does not survive is anything jj never tracks — build output, an
+    /// ignored `.env` — so `--no-cleanup` leaves the directory alone.
     ///
     /// `finish` also refuses while another process on this machine has its working
     /// directory or an open file in the workspace, when the claim was taken on
@@ -452,7 +454,9 @@ pub enum Command {
     /// The finish of a release name releases the release claim. Once jj holds
     /// no workspace of the claim (it forgot it, or there was none), `finish`
     /// abandons the earlier commits of the release that nothing holds, in one
-    /// jj operation. It names each earlier commit that something other than
+    /// jj operation, also when it runs from inside the claim's workspace: it
+    /// moves its current directory to the checkout before it removes that
+    /// workspace. It names each earlier commit that something other than
     /// the release holds, with what holds it. While the release holds
     /// conflicts, it abandons none and says so. The sweep does not change the
     /// exit.

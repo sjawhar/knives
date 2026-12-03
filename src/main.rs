@@ -71,9 +71,10 @@ fn main() -> ExitCode {
 /// entry of a fork that shares no ledger is not sent anywhere
 /// ([`knives::ledger_sweep::send_now`]). The registry is read again, since
 /// `dispatch` hands its copy to the command. A command can remove the
-/// directory it ran in (`finish` run from inside the workspace it removes),
-/// and git runs in no directory that is gone, so the send then runs in the
-/// config home, which holds the ledger.
+/// directory it ran in (`finish` run from inside the workspace it removes
+/// moves to the checkout first, but that move can fail), and git runs in no
+/// directory that is gone, so the send then runs in the config home, which
+/// holds the ledger.
 fn send_what_was_written(exit: Exit) -> Exit {
     let appended = knives::ledger::appended();
     if appended.is_empty() {

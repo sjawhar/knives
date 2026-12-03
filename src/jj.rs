@@ -6017,6 +6017,10 @@ pub fn forget_workspace(repo: &Path, name: &str) -> Result<(), JjError> {
 pub struct WorkingCopySnapshot {
     pub change: String,
     pub commit: String,
+    /// Whether that commit is empty and has no description: jj abandons such
+    /// a working copy when it forgets its workspace, unless something else
+    /// holds it, and keeps every other one.
+    pub discardable: bool,
 }
 
 impl std::fmt::Display for WorkingCopySnapshot {
@@ -6028,6 +6032,9 @@ impl std::fmt::Display for WorkingCopySnapshot {
 /// Snapshots the working copy at `directory` into its working-copy commit and
 /// names that commit, so a workspace about to be forgotten or removed keeps
 /// every edit made there.
+///
+/// It also reads whether jj may abandon that commit when the workspace is
+/// forgotten ([`WorkingCopySnapshot::discardable`]).
 ///
 /// Errs when jj cannot snapshot (a stale working copy, a lock it cannot take),
 /// and when it says anything is wrong while succeeding: jj reports a snapshot
@@ -6059,15 +6066,22 @@ pub fn snapshot_workspace(directory: &Path) -> Result<WorkingCopySnapshot, JjErr
             "-r",
             "@",
             "-T",
-            r#"change_id.short(12) ++ " " ++ commit_id.short(12)"#,
+            r#"change_id.short(12) ++ " " ++ commit_id.short(12) ++ " "
+                ++ if(empty, if(description, "described", "discardable"), "changed")"#,
         ],
     )?;
-    let (change, commit) = ids.trim().split_once(' ').ok_or_else(|| JjError::Parse {
-        detail: format!("working-copy ids of {shown}: {ids:?}"),
-    })?;
+    let mut words = ids.split_whitespace();
+    let (Some(change), Some(commit), Some(kind), None) =
+        (words.next(), words.next(), words.next(), words.next())
+    else {
+        return Err(JjError::Parse {
+            detail: format!("working-copy ids of {shown}: {ids:?}"),
+        });
+    };
     Ok(WorkingCopySnapshot {
         change: change.to_owned(),
         commit: commit.to_owned(),
+        discardable: kind == "discardable",
     })
 }
 
