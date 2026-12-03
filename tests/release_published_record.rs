@@ -5204,3 +5204,350 @@ fn a_member_whose_merge_joins_a_member_the_carrier_keeps_and_a_commit_no_member_
     assert!(not_carried(&out).contains(&side.short()), "{out}");
     assert!(!out.contains(alpha.short()), "{out}");
 }
+
+// ---------------------------------------------------------------------------
+// Every reader of a release that keeps members through its carrier
+// ---------------------------------------------------------------------------
+
+/// `shared.txt` on the trunk of [`kept_through_the_carrier`].
+const SHARED_TRUNK: &str = "top\nshared\nbottom\n";
+/// `shared.txt` of `feat/alpha` there: its line 2 rewritten.
+const SHARED_ALPHA: &str = "top\nshared by alpha\nbottom\n";
+/// `shared.txt` of `feat/gamma` there: the same line rewritten otherwise, so
+/// a merge of the two conflicts there.
+const SHARED_GAMMA: &str = "top\nshared by gamma\nbottom\n";
+/// `shared.txt` of P: that conflict resolved by keeping both lines, P's own
+/// change over its members.
+const SHARED_BOTH: &str = "top\nshared by alpha\nshared by gamma\nbottom\n";
+
+/// The red test's fixture with a change of P's own: a trunk whose
+/// `shared.txt` is [`SHARED_TRUNK`]; W0, the first cut of `feat/alpha`
+/// (`alpha.txt`, two lines, and [`SHARED_ALPHA`]), pushed; then P,
+/// published by hand as a merge of W0 and `feat/gamma` (`gamma.txt`, two
+/// lines, and [`SHARED_GAMMA`]) that resolves their conflict in
+/// `shared.txt` to [`SHARED_BOTH`], and recorded by a plain cut. P merges
+/// `feat/gamma` over its carrier, keeps `feat/alpha`, the carrier's member,
+/// which it does not merge, and takes a resolution in its tree, as `sami`'s
+/// hand-cut releases do. Returns the lab, its home, P and [`feat/alpha`,
+/// `feat/gamma`].
+fn kept_through_the_carrier() -> (Lab, tempfile::TempDir, CommitId, [CommitId; 2]) {
+    let lab = lab::trunk_with(&[("shared.txt", SHARED_TRUNK)]);
+    let alpha = commit_files(
+        &lab,
+        "feat/alpha",
+        "main@origin",
+        &[
+            ("alpha.txt", "alpha one\nalpha two\n"),
+            ("shared.txt", SHARED_ALPHA),
+        ],
+    );
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        first.status.success(),
+        "fixture: the first cut: {}",
+        both(&first)
+    );
+    publish(&lab);
+    let gamma = commit_files(
+        &lab,
+        "feat/gamma",
+        "main@origin",
+        &[
+            ("gamma.txt", "gamma one\ngamma two\n"),
+            ("shared.txt", SHARED_GAMMA),
+        ],
+    );
+    compose(&lab, &["integration", "feat/gamma"], |work| {
+        std::fs::write(work.join("shared.txt"), SHARED_BOTH).expect("write shared.txt");
+    });
+    let published = publish(&lab);
+    assert_eq!(
+        lab::file_at_revision(&lab, published.as_str(), "shared.txt"),
+        SHARED_BOTH,
+        "fixture: P resolves `shared.txt` to both lines"
+    );
+    let recorded = knives_release(&lab, &home, &["cut"]);
+    let event = newest_event(&home);
+    assert!(
+        went_ahead(&recorded) && event.evidence.first() == Some(&published.as_str().to_owned()),
+        "fixture: a plain cut records P: {}",
+        both(&recorded)
+    );
+    (lab, home, published, [alpha, gamma])
+}
+
+/// Assert that `edit` is the event of the edit written at `integration`.
+fn assert_edit_at_integration(lab: &Lab, edit: &knives::ledger::Entry) {
+    let written = commit_at(lab, "integration");
+    assert!(edit.text.starts_with("edited integration as"), "{edit:?}");
+    assert_eq!(
+        edit.evidence.first().map(String::as_str),
+        Some(written.as_str()),
+        "{edit:?}"
+    );
+}
+
+#[test]
+fn an_advance_of_a_member_the_carrier_keeps_moves_it_and_the_bare_advance_names_it() {
+    // Given: [`kept_through_the_carrier`]; then a new commit on `feat/alpha`,
+    // past the member P keeps, that adds `alpha-next.txt` and leaves
+    // `shared.txt` as it was.
+    let (lab, home, _, _) = kept_through_the_carrier();
+    commit_files(
+        &lab,
+        "feat/alpha",
+        "feat/alpha",
+        &[("alpha-next.txt", "alpha next\n")],
+    );
+
+    // When: a bare `advance` runs over P.
+    let bare = knives_release(&lab, &home, &["advance"]);
+    let out = both(&bare);
+
+    // Then: it names `feat/alpha` as moved past the member P keeps, and
+    // never says that every member is at its branch tip.
+    assert!(
+        !out.contains("every member of integration is at its branch tip"),
+        "{out}"
+    );
+    assert!(out.contains("feat/alpha"), "{out}");
+
+    // Given: the same fixture again, with the same new commit.
+    let (lab, home, _, [_, gamma]) = kept_through_the_carrier();
+    let moved = commit_files(
+        &lab,
+        "feat/alpha",
+        "feat/alpha",
+        &[("alpha-next.txt", "alpha next\n")],
+    );
+
+    // When: `advance feat/alpha` runs over P.
+    let advanced = knives_release(&lab, &home, &["advance", "feat/alpha"]);
+    let out = both(&advanced);
+
+    // Then: it writes an edit whose member parents are `feat/gamma` and
+    // `feat/alpha`'s new tip, whose tree holds `alpha-next.txt`, and whose
+    // `shared.txt` is still P's resolution, its own change over its members.
+    assert!(advanced.status.success(), "{out}");
+    let edit = newest_event(&home);
+    assert_edit_at_integration(&lab, &edit);
+    let mut members = vec![moved, gamma];
+    members.sort();
+    assert_eq!(recorded_member_parents(&edit), members, "{edit:?}");
+    assert!(has_file(&lab, "integration", "alpha-next.txt"), "{edit:?}");
+    assert_eq!(
+        lab::file_at_revision(&lab, "integration", "shared.txt"),
+        SHARED_BOTH,
+        "{edit:?}"
+    );
+}
+
+#[test]
+fn a_drop_of_a_member_the_carrier_keeps_drops_it() {
+    // Given: [`kept_through_the_carrier`].
+    let (lab, home, p, [alpha, gamma]) = kept_through_the_carrier();
+
+    // When: `drop feat/alpha` runs over P.
+    let dropped = knives_release(&lab, &home, &["drop", "feat/alpha", "--why", "withdrawn"]);
+    let out = both(&dropped);
+
+    // Then: it writes E, whose event names `feat/alpha` dropped, whose one
+    // member parent is `feat/gamma`, and whose tree lacks `alpha.txt` and
+    // holds `feat/gamma`'s `shared.txt` with no conflict: without
+    // `feat/alpha`, the conflict P resolved is gone.
+    assert!(dropped.status.success(), "{out}");
+    let edit = newest_event(&home);
+    assert_edit_at_integration(&lab, &edit);
+    assert!(
+        edit.text
+            .contains(": dropped feat/alpha: withdrawn; parents: "),
+        "{edit:?}"
+    );
+    assert_eq!(
+        recorded_member_parents(&edit),
+        std::slice::from_ref(&gamma),
+        "{edit:?}"
+    );
+    assert!(!has_file(&lab, "integration", "alpha.txt"), "{edit:?}");
+    assert_eq!(
+        lab::file_at_revision(&lab, "integration", "shared.txt"),
+        SHARED_GAMMA,
+        "{edit:?}"
+    );
+    assert!(
+        lab::conflicts_of(&lab, "integration").is_empty(),
+        "{edit:?}"
+    );
+
+    // When: releases.md's fast-forward recipe makes A, on E's member and P,
+    // the published head, with E's tree, adopts A and pushes it; then a
+    // plain cut runs.
+    let a = recipe_publish(&lab, &home);
+    assert_eq!(
+        release_parents(&lab, "integration"),
+        [gamma, p],
+        "fixture: A's parents are `feat/gamma`, E's member, and P"
+    );
+    let before = entries(&home).len();
+    let refused = knives_release(&lab, &home, &["cut"]);
+    let out = both(&refused);
+
+    // Then: refused, naming `feat/alpha` a drop that `--allow-drop` states;
+    // nothing is written.
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    let stated = format!("--allow-drop {}", alpha.short());
+    assert!(
+        out.lines()
+            .any(|line| line.starts_with("  name each drop: ") && line.contains(&stated)),
+        "{out}"
+    );
+    assert_eq!(entries(&home).len(), before, "{out}");
+
+    // When: the cut with `--allow-drop <feat/alpha>`.
+    let recorded = knives_release(&lab, &home, &["cut", "--allow-drop", alpha.short()]);
+    let out = both(&recorded);
+
+    // Then: A, the published adopt's commit, is recorded, naming
+    // `feat/alpha` dropped and no line of it lost, and not keeping it as a
+    // member, though the history of P, a carrier, holds it.
+    assert!(went_ahead(&recorded), "{out}");
+    let event = newest_event(&home);
+    assert!(event.text.starts_with("cut integration as"), "{event:?}");
+    assert_eq!(
+        event.evidence.first(),
+        Some(&a.as_str().to_owned()),
+        "{out}"
+    );
+    assert!(records_dropped(&event, &alpha), "{event:?}");
+    assert!(!records_lost(&event, &alpha), "{event:?}");
+    assert!(!records_member(&event, &alpha), "{event:?}");
+}
+
+#[test]
+fn a_rebase_of_a_release_that_keeps_members_through_its_carrier_moves_them_all() {
+    // Given: [`kept_through_the_carrier`]; then the upstream trunk moved, in
+    // a file of its own; then `knives start`, which writes the checkout's
+    // rebase rule, as the tagged-release rows of `tests/release_rebase.rs`
+    // run it, on a branch no member is.
+    let (lab, home, _, [alpha, gamma]) = kept_through_the_carrier();
+    lab.advance_upstream("upstream moved\n");
+    let trunk = commit_at(&lab, "main@upstream");
+    let started = lab::knives_start(&lab, &home, "feat/zeta");
+    assert!(
+        started.status.success(),
+        "fixture: knives start: {}",
+        both(&started)
+    );
+
+    // When: `rebase main@upstream` runs over P.
+    let rebase = knives_release(&lab, &home, &["rebase", "main@upstream"]);
+    let out = both(&rebase);
+
+    // Then: it writes an edit whose member parents are `feat/alpha` and
+    // `feat/gamma` rebased onto the moved trunk: two commits on it, with the
+    // two members' change ids; and whose `shared.txt` is still P's
+    // resolution, its own change over its members.
+    assert!(rebase.status.success(), "{out}");
+    let edit = newest_event(&home);
+    assert_edit_at_integration(&lab, &edit);
+    let repo = knives::jj::Repo::open(lab.work_path()).expect("open work checkout");
+    let members = recorded_member_parents(&edit);
+    for member in &members {
+        assert!(
+            matches!(repo.is_ancestor(&trunk, member), Ok(true)),
+            "{member:?} is not on the moved trunk: {edit:?}"
+        );
+    }
+    let change = |commit: &CommitId| repo.change_id_of(commit.as_str()).ok();
+    let mut moved: Vec<_> = members.iter().map(change).collect();
+    moved.sort();
+    let mut expected = vec![change(&alpha), change(&gamma)];
+    expected.sort();
+    assert_eq!(moved, expected, "{edit:?}");
+    assert_eq!(
+        lab::file_at_revision(&lab, "integration", "shared.txt"),
+        SHARED_BOTH,
+        "{edit:?}"
+    );
+}
+
+#[test]
+fn the_plan_measures_a_local_branch_against_the_members_a_release_keeps() {
+    // Given: [`kept_through_the_carrier`]; then [`delta_merging_alpha`], the
+    // red test's `feat/delta`, a local branch whose merge joins
+    // `feat/alpha`, which the release keeps through its carrier.
+    let (lab, home, _, [alpha, _]) = kept_through_the_carrier();
+    delta_merging_alpha(&lab);
+
+    // When: the plan runs.
+    let plan = knives_release(&lab, &home, &[]);
+    let out = both(&plan);
+
+    // Then: it measures `feat/delta` against every member of the release,
+    // as `include` does, the member its record keeps among them: it tells
+    // nobody to rebase `feat/delta` off the trunk, and names no commit of
+    // `feat/alpha` as one the release does not carry.
+    assert!(
+        !out.lines()
+            .any(|line| line.contains("feat/delta") && line.contains("rebase it off the trunk")),
+        "{out}"
+    );
+    assert!(!not_carried(&out).contains(&alpha.short()), "{out}");
+}
+
+#[test]
+fn an_edit_over_a_release_that_keeps_members_lists_them_among_its_parents() {
+    // Given: [`kept_through_the_carrier`]; then `feat/zeta`, a new member off
+    // the trunk that merges nothing.
+    let (lab, home, _, [alpha, gamma]) = kept_through_the_carrier();
+    let zeta = commit_files(&lab, "feat/zeta", "main@origin", &[("zeta.txt", "zeta\n")]);
+
+    // When: `include feat/zeta` runs over P.
+    let included = knives_release(&lab, &home, &["include", "feat/zeta"]);
+    let out = both(&included);
+
+    // Then: it writes an edit whose member parents are `feat/gamma`,
+    // `feat/alpha`, the member P keeps through its carrier, and `feat/zeta`,
+    // and whose `shared.txt` is still P's resolution.
+    assert!(included.status.success(), "{out}");
+    let edit = newest_event(&home);
+    assert_edit_at_integration(&lab, &edit);
+    let mut members = vec![alpha, gamma, zeta];
+    members.sort();
+    assert_eq!(recorded_member_parents(&edit), members, "{edit:?}");
+    assert_eq!(
+        lab::file_at_revision(&lab, "integration", "shared.txt"),
+        SHARED_BOTH,
+        "{edit:?}"
+    );
+
+    // Given: the same fixture again; then a new commit on `feat/gamma`,
+    // P's member parent, that adds `gamma-next.txt`.
+    let (lab, home, _, [alpha, _]) = kept_through_the_carrier();
+    let moved = commit_files(
+        &lab,
+        "feat/gamma",
+        "feat/gamma",
+        &[("gamma-next.txt", "gamma next\n")],
+    );
+
+    // When: `advance feat/gamma` runs over P.
+    let advanced = knives_release(&lab, &home, &["advance", "feat/gamma"]);
+    let out = both(&advanced);
+
+    // Then: it writes an edit whose member parents are `feat/alpha` and
+    // `feat/gamma`'s new tip, and whose `shared.txt` is still P's
+    // resolution.
+    assert!(advanced.status.success(), "{out}");
+    let edit = newest_event(&home);
+    assert_edit_at_integration(&lab, &edit);
+    let mut members = vec![alpha, moved];
+    members.sort();
+    assert_eq!(recorded_member_parents(&edit), members, "{edit:?}");
+    assert_eq!(
+        lab::file_at_revision(&lab, "integration", "shared.txt"),
+        SHARED_BOTH,
+        "{edit:?}"
+    );
+}
