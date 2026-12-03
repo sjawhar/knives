@@ -5018,3 +5018,93 @@ fn a_rebase_over_a_recorded_release_of_plain_commits_moves_its_members_and_keeps
     expected.sort();
     assert_eq!(moved, expected, "{edit:?}");
 }
+
+/// `feat/delta`, on the trunk: its own commit, a merge of it and
+/// `feat/alpha`, and a second commit of its own on that merge, the shape of
+/// cybermonklabs/oh-my-pi's `fix/collected-job-pid-names-no-process` at
+/// `16e10cde` (a merge of `#142` round 4, which `sami` holds). The working
+/// copy off it. Returns the merge.
+fn delta_merging_alpha(lab: &Lab) -> CommitId {
+    lab.branch("feat/delta", "delta.txt", "delta one\n");
+    lab.jj_work([
+        "new",
+        "-r",
+        "feat/delta",
+        "-r",
+        "feat/alpha",
+        "-m",
+        "merge feat/alpha into feat/delta",
+    ]);
+    lab.jj_work(["new", "-m", "feat/delta two"]);
+    std::fs::write(lab.work_path().join("delta-two.txt"), "delta two\n")
+        .expect("write delta-two.txt");
+    lab.jj_work(["bookmark", "set", "feat/delta", "-r", "@"]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let parents = release_parents(lab, "feat/delta");
+    assert_eq!(parents.len(), 1, "fixture: feat/delta two: {parents:?}");
+    parents[0].clone()
+}
+
+#[test]
+fn a_member_whose_merge_joins_a_member_the_release_merges_is_included() {
+    // Given (control): the first cut of `feat/alpha`, pushed: a release that
+    // merges `feat/alpha` itself; then [`delta_merging_alpha`].
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "fixture: {}", both(&first));
+    publish(&lab);
+    let merge = delta_merging_alpha(&lab);
+
+    // When: `include feat/delta` runs.
+    let included = knives_release(&lab, &home, &["include", "feat/delta"]);
+    let out = both(&included);
+
+    // Then: the merge's other line is a member the release carries, so
+    // `feat/delta` is included and the output names the merge.
+    assert!(included.status.success(), "{out}");
+    assert!(
+        out.contains(&format!(
+            "feat/delta's history carries merge(s) {} whose other lines",
+            merge.short()
+        )),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_member_whose_merge_joins_a_member_the_carrier_keeps_is_included() {
+    // Given: [`published_over_the_first_cut`] recorded by a plain cut: a
+    // release that merges `feat/gamma` over its carrier, the first cut, and
+    // keeps `feat/alpha`, the carrier's member, which it does not merge, the
+    // shape of `sami`'s `d50e6f813dc1`, `6da9fc510c69` and `3c770bea3079`;
+    // then [`delta_merging_alpha`].
+    let (lab, home, _published, _gamma) = published_over_the_first_cut(|_| {});
+    let recorded = knives_release(&lab, &home, &["cut"]);
+    assert_ne!(
+        recorded.status.code(),
+        Some(3),
+        "fixture: {}",
+        both(&recorded)
+    );
+    let merge = delta_merging_alpha(&lab);
+
+    // When: `include feat/delta` runs.
+    let included = knives_release(&lab, &home, &["include", "feat/delta"]);
+    let out = both(&included);
+
+    // Then: as over a release that merges `feat/alpha` itself (the control
+    // above), the merge's other line is one the release carries, here through
+    // the member its record keeps, so `feat/delta` is included and the output
+    // names the merge; no line says the release does not carry `feat/alpha`.
+    assert!(included.status.success(), "{out}");
+    assert!(
+        out.contains(&format!(
+            "feat/delta's history carries merge(s) {} whose other lines",
+            merge.short()
+        )),
+        "{out}"
+    );
+    assert!(!out.contains("the release does not carry"), "{out}");
+}
