@@ -89,12 +89,15 @@ type BroughtParent = (CommitId, Option<CommitId>);
 struct ReleaseInHand {
     name: String,
     commit: knives::ids::CommitId,
-    /// Every member: the member parents, the release's parents with its
-    /// carriers left out, then each member that the newest recorded write
-    /// at the release's commit keeps through its carrier without merging
-    /// it, which this repository holds ([`read_release_in_hand`]); for a
-    /// recorded release of plain commits, the members its record keeps.
-    /// Every verb finds, moves and drops a member among them, and measures a
+    /// Every member, as [`read_release_in_hand`] reads them: the member
+    /// parents, the release's parents with its carriers left out, then each
+    /// member that the newest recorded write at the release's commit keeps
+    /// through its carrier without merging it, which a carrier holds, the
+    /// trunk does not, and no member parent rewrites; for a recorded release
+    /// of plain commits, the members its record keeps by that rule. Every
+    /// verb finds, moves and drops a member among them, the bare `advance`
+    /// names one that moved, and an edit's parents and its loss check read
+    /// them ([`edit_parents`], [`edit_losses`]); each verb measures a
     /// branch's history against them.
     parents: Vec<knives::ids::CommitId>,
     /// The parents that are earlier writes of the release
@@ -127,10 +130,11 @@ impl ReleaseInHand {
     /// Read the release's members and carriers, the carriers from the
     /// ledger's writes of the name, with `published`, the publish remote's
     /// commit of it in jj's view, only where it is one ([`EarlierWrites`]),
-    /// and its members as [`read_release_in_hand`] reads them, the ones its
-    /// record keeps through its carrier among them, and a recorded release
-    /// of plain commits as the members its record keeps; and its trunk
-    /// positions from `tips`, every bookmark the caller read.
+    /// and its members as [`read_release_in_hand`] reads them at its trunk
+    /// positions, the ones its record keeps through its carrier among them,
+    /// and a recorded release of plain commits as the members its record
+    /// keeps; its trunk positions from `tips`, every bookmark the caller
+    /// read.
     fn read(
         opened: &knives::jj::Repo,
         entry: &knives::config::RepoEntry,
@@ -143,7 +147,9 @@ impl ReleaseInHand {
     ) -> anyhow::Result<Self> {
         let commit = opened.resolve_commit(&name)?;
         let writes = EarlierWrites::read(opened, &name, ledger, published)?;
-        let reading = read_release_in_hand(opened, (ledger, &name), (&writes, &commit))?;
+        let trunk_tips = trunk_positions_in(tips, entry);
+        let reading =
+            read_release_in_hand(opened, (ledger, &name), (&writes, &commit), &trunk_tips)?;
         let through_carrier = reading.kept.is_none() && !reading.unmerged().is_empty();
         Ok(Self {
             name,
@@ -153,7 +159,7 @@ impl ReleaseInHand {
             kept: reading.kept,
             through_carrier,
             writes,
-            trunk_tips: trunk_positions_in(tips, entry),
+            trunk_tips,
         })
     }
 

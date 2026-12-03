@@ -167,13 +167,14 @@ pub(crate) fn run_rebase(
     // A recorded release of plain commits moves the members its record
     // keeps, its carrier's recorded members, and never a plain commit; a
     // release that keeps members through its carrier moves them with its
-    // member parents. The write before the move composes them afresh,
-    // keeping the release's own change ([`read_release_in_hand`],
-    // [`shed_stale_bases`]).
+    // member parents, each by the rule of the members of the release in
+    // hand. The write before the move composes them afresh, keeping the
+    // release's own change ([`read_release_in_hand`], [`shed_stale_bases`]).
     let reading = read_release_in_hand(
         &opened,
         (&ledger, &release_name),
         (&writes, &release_commit),
+        &trunk_positions(&opened, entry)?,
     )?;
     let context = RebaseContext {
         repo,
@@ -561,9 +562,10 @@ struct RebaseContext<'a> {
     entry: &'a knives::config::RepoEntry,
     opened: &'a knives::jj::Repo,
     /// How the release in hand reads ([`read_release_in_hand`]): its
-    /// carriers, which no classification reads, and, for a recorded release
-    /// of plain commits or a release that keeps members through its carrier,
-    /// every member, which are classified in place of its parents.
+    /// carriers, which no classification reads, and its members, the member
+    /// parents and, for a recorded release of plain commits or a release
+    /// that keeps members through its carrier, the kept ones, which are
+    /// classified.
     reading: &'a ReleaseReading,
 }
 
@@ -575,10 +577,12 @@ struct RebaseContext<'a> {
 /// still on it whose branch is neither a release name nor the trunk — is a
 /// member and moves. An unheld parent already reachable from the target is a
 /// legacy trunk parent: the base is never a parent, so it is shed. A carrier
-/// is neither: the write before the rebase leaves it out. A recorded release
-/// of plain commits merges none of its members, and a release that keeps
-/// members through its carrier merges only some: every member is classified
-/// as its parents would be, the kept ones among them, and no plain commit is
+/// is neither: the write before the rebase leaves it out. The parents
+/// classified are the release's members as [`read_release_in_hand`] reads
+/// them: its member parents, then, for a release that keeps members
+/// through its carrier, the kept ones; a recorded release of plain commits
+/// merges none of its members, so every member is classified as its
+/// parents would be, and no plain commit is
 /// ([`ReleaseReading::composes_from_members`]).
 fn classify_rebase_parents(
     context: &RebaseContext<'_>,
@@ -587,15 +591,8 @@ fn classify_rebase_parents(
 ) -> anyhow::Result<Option<(Vec<knives::ids::CommitId>, usize)>> {
     let (repo, entry, opened) = (context.repo, context.entry, context.opened);
     let scheme = entry.release_scheme();
-    let parents: Vec<knives::detect::ReleaseParent> = if context.reading.composes_from_members() {
-        knives::detect::release_parents(&opened.bookmark_tips()?, &context.reading.members)
-    } else {
-        opened
-            .parents_of(release_name)?
-            .into_iter()
-            .filter(|parent| !context.reading.carriers.contains(&parent.commit))
-            .collect()
-    };
+    let parents =
+        knives::detect::release_parents(&opened.bookmark_tips()?, &context.reading.members);
     let mut members: Vec<knives::ids::CommitId> = Vec::new();
     let mut shed = 0usize;
     for parent in &parents {
@@ -1068,8 +1065,11 @@ fn drop_landed_members_in(
     // A recorded release of plain commits merges none of its members: they
     // are the ones its record keeps, its carrier's recorded members, and no
     // plain commit is a landing; a release that keeps members through its
-    // carrier holds them as members too ([`read_release_in_hand`]).
-    let reading = read_release_in_hand(opened, (ledger, release_name), (writes, &release))?;
+    // carrier holds them as members too, each by the rule of the members of
+    // the release in hand ([`read_release_in_hand`]).
+    let trunks = trunk_positions(opened, entry)?;
+    let reading =
+        read_release_in_hand(opened, (ledger, release_name), (writes, &release), &trunks)?;
     let parents = &reading.members;
     // Each landed member the drop would take out, with its pull request, in
     // the forge's order.

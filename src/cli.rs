@@ -750,17 +750,21 @@ pub enum ReleaseAction {
     /// a line that write already lacked is carried forward, and a line it
     /// held that the commit lacks is the member's. Where this repository
     /// does not hold that write, the cut is refused and names its fetch. A
-    /// member that a recorded write removed from the parent list of the write
-    /// before it, or, where that is the record of a release of plain
-    /// commits, from the members it keeps, its carrier's, that the history
-    /// of no remaining parent of that write holds, and that no later write
-    /// includes again, as a member parent or
-    /// in the history of one such as a branch built on it, read in this
-    /// repository, is a drop, which `--allow-drop` names: it is not read
-    /// against a write that lists it, nor lost because a carrier's history
-    /// holds it. A later write's carrier is no member parent and ends no
-    /// drop. A member brought back is read again line by line against the
-    /// newest recorded write that lists it. Where this repository does not
+    /// member that a recorded write removed, a recorded member of the write
+    /// before it (a member parent, or a member that its record keeps through
+    /// its carrier: one its carrier holds and the trunk does not, as every
+    /// reader of the release in hand reads its members; one a member parent
+    /// rewrites is read as that parent), that the history of no remaining
+    /// parent of that write holds, and that no later write includes again,
+    /// as a member parent or in the history of one such as a branch built on
+    /// it, read in this repository, is a drop, which `--allow-drop` names: it
+    /// is not read against a write that lists it, nor lost because a
+    /// carrier's history holds it. A later write's carrier is no member
+    /// parent and ends no drop, and a later write's member parent ends it
+    /// only while it is still a member of the release being checked: a drop,
+    /// an `include` of a branch built on the member and a `drop` of that
+    /// branch leave a drop. A member brought back is read again line by line
+    /// against the newest recorded write that lists it. Where this repository does not
     /// hold such a remaining parent or member parent, nothing proves the
     /// drop: the cut is refused, names the fetch of that commit, and
     /// `--allow-drop` does not waive it. Any other member the commit merges,

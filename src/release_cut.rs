@@ -19,9 +19,10 @@ use knives::ids::{BookmarkRef, BranchName, CommitId, ReleaseScheme, RemoteName, 
 use knives::ledger::{Draft, Kind, Ledger, inline_human_text, problem_human_text, shell_word};
 use knives::own_lines::{Lost, MemberLines};
 use knives::release_model::{
-    CompositionBaseline, EarlierWrites, RecordedCut, RecordedWriteKind, StackedHistoryContext,
-    carried_branches, members_event_text, previous_release_for_cut, previous_release_for_record,
-    read_release, series_members, trunk_positions, trunk_positions_in, trunk_reaches,
+    CompositionBaseline, EarlierWrites, RecordedCut, RecordedWriteKind, ReleaseReading,
+    StackedHistoryContext, carried_branches, members_event_text, previous_release_for_cut,
+    previous_release_for_record, read_release, read_release_in_hand, series_members,
+    trunk_positions, trunk_positions_in, trunk_reaches,
 };
 use knives::store::{BranchLock, ForkLock};
 
@@ -582,6 +583,18 @@ pub(crate) fn run_release(
         {
             baseline.read_against_history_of(&opened, commit)?;
         }
+        // The members of the composition in hand, by the rule of the members
+        // of the release in hand: a later write's member parent ends a drop
+        // only where it is still one of them, its member parents (the
+        // subject's) or one its record keeps through its carrier.
+        let trunks = trunk_positions_in(&tips, entry);
+        let in_hand_reading = previous
+            .as_ref()
+            .map(|(reference, commit)| {
+                let release = (ledger.as_slice(), reference.branch().as_str());
+                read_release_in_hand(&opened, release, (&previous_writes, commit), &trunks)
+            })
+            .transpose()?;
         let gate = CompositionGate {
             baseline,
             record: None,
@@ -595,6 +608,9 @@ pub(crate) fn run_release(
             ledger: &ledger,
             path,
             parents: &request.parents,
+            kept: in_hand_reading
+                .as_ref()
+                .map_or(&[][..], ReleaseReading::unmerged),
             base: &audit_base,
             trunk: &trunk,
             tips: &tips,
@@ -1227,6 +1243,7 @@ impl Withdrawal {
             &release::CompositionDelta {
                 baseline: &baseline,
                 parents: merged,
+                kept: &[],
                 base: gate.base,
                 trunk: gate.trunk,
                 tips: gate.tips,
@@ -2131,6 +2148,14 @@ struct CompositionGate<'a> {
     /// The subject's member parents, carriers left out: a candidate's are
     /// all its parents, whose histories make up its own ([`subject_history`]).
     parents: &'a [knives::ids::CommitId],
+    /// The members of the release being checked beyond [`Self::parents`]:
+    /// each member that the record of the composition in hand keeps through
+    /// its carrier, by the rule of the members of the release in hand
+    /// ([`knives::release_model::read_release_in_hand`]); none for a release
+    /// cut outside knives, which no record keeps members of. A later write's
+    /// member parent ends a drop only where it is one of these or of
+    /// [`Self::parents`] ([`release::CompositionDelta::kept`]).
+    kept: &'a [knives::ids::CommitId],
     base: &'a knives::ids::CommitId,
     trunk: &'a knives::ids::CommitId,
     tips: &'a knives::detect::BookmarkTips,
@@ -2477,6 +2502,7 @@ fn recorded_composition_check(
         &release::CompositionDelta {
             baseline: &gate.baseline,
             parents: gate.parents,
+            kept: gate.kept,
             base: gate.base,
             trunk: gate.trunk,
             tips: gate.tips,
@@ -4390,6 +4416,7 @@ fn record_hand_cut(
         ledger: &ledger,
         path: &fork.checkout.path,
         parents: &parents,
+        kept: &[],
         base: &composed.base,
         trunk: &trunk,
         tips: &tips,

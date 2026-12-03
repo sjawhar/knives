@@ -1040,6 +1040,33 @@ impl RecordedCut {
             .iter()
             .filter(|parent| self.members.contains(parent))
     }
+
+    /// Whether the write lists `member`, a commit this repository holds, as
+    /// a recorded member by the rule of the members of a release
+    /// ([`read_release_in_hand`]): a member parent of it, or a member that
+    /// its record keeps without merging it, which one of its carriers (each
+    /// parent it records as no member) holds and no trunk position of
+    /// `trunks` holds ([`holds_kept_member`]). A kept member that a member
+    /// parent of the write rewrites is read as that parent, so the write
+    /// lists it.
+    pub fn lists(
+        &self,
+        repo: &Repo,
+        trunks: &[CommitId],
+        member: &CommitId,
+    ) -> Result<bool, jj::JjError> {
+        if !self.members.contains(member) {
+            return Ok(false);
+        }
+        if self.parents.contains(member) {
+            return Ok(true);
+        }
+        let carriers = self
+            .parents
+            .iter()
+            .filter(|parent| !self.members.contains(parent));
+        holds_kept_member(repo, carriers, trunks, member)
+    }
 }
 
 /// The parent set a cut or edit records: each parent with every carried branch
@@ -2658,21 +2685,26 @@ impl CompositionBaseline {
     /// records, never from a bookmark.
     ///
     /// The removing write is the one just after the newest write that lists
-    /// `member` ([`RecordedCut::members`]), in the series' one order of
-    /// writes: `member` is a recorded member of that listing write, a member
+    /// `member` ([`RecordedCut::lists`]), in the series' one order of
+    /// writes: `member` is a recorded member of that listing write by the
+    /// rule of the members of a release ([`read_release_in_hand`]), a member
     /// parent of it ([`RecordedCut::parents`]) or a member that its record
-    /// keeps through its carrier without merging it, which for the record of
-    /// a release of plain commits is every recorded member of its carrier,
-    /// and a write after it that leaves `member` out, as a `drop` composed
-    /// afresh from every member does, removed it. Both are read from every
-    /// one of [`Self::writes`], whatever [`Self::read_against`] keeps: on the
+    /// keeps without merging it, which one of its carriers holds and the
+    /// trunk does not (for the record of a release of plain commits, a
+    /// recorded member of its carrier), or one that a member parent of it
+    /// rewrites, which it lists as that parent; and a write after it that
+    /// leaves `member` out, as a `drop` composed afresh from every member
+    /// does, removed it. `trunks` are the trunk positions that rule reads.
+    /// Both are read from every one of [`Self::writes`], whatever
+    /// [`Self::read_against`] keeps: on the
     /// record of a release the ledger missed, they are every write recorded
     /// before that release, so a drop edit that the release's history does
     /// not hold, as after the fast-forward recipe, still removed the member.
     /// Every write after the listing write leaves `member` out of its list,
     /// but one of them includes it again where the history of one of its
     /// member parents holds it ([`RecordedCut::member_parents`]), such as a
-    /// branch built on it; a carrier is no member parent, so a carrier's
+    /// branch built on it, while that parent is still a member of the
+    /// release being checked; a carrier is no member parent, so a carrier's
     /// history never ends a drop. Whether a later write does, and whether the
     /// history of one of the removing write's remaining parents, a carrier
     /// among them, still holds `member`, either of which makes it no drop, is
@@ -2680,14 +2712,21 @@ impl CompositionBaseline {
     /// an `include` composed on a release of plain commits keeps that release
     /// as a parent, whose history holds each of its members, so it removes
     /// none. `None` where the newest write lists `member`, and where no write
-    /// lists it.
-    pub fn removal(&self, member: &CommitId) -> Option<(&RecordedCut, &[RecordedCut])> {
-        let listed = self
-            .writes
-            .iter()
-            .position(|write| write.members.contains(member))?;
-        let removing = listed.checked_sub(1)?;
-        Some((self.writes.get(removing)?, self.writes.get(..removing)?))
+    /// lists it. `member` is a commit this repository holds.
+    pub fn removal(
+        &self,
+        repo: &Repo,
+        (member, trunks): (&CommitId, &[CommitId]),
+    ) -> Result<Option<(&RecordedCut, &[RecordedCut])>, jj::JjError> {
+        for (listed, write) in self.writes.iter().enumerate() {
+            if write.lists(repo, trunks, member)? {
+                let Some(removing) = listed.checked_sub(1) else {
+                    return Ok(None);
+                };
+                return Ok(self.writes.get(removing).zip(self.writes.get(..removing)));
+            }
+        }
+        Ok(None)
     }
 
     /// Read each member against the writes in `commit`'s history alone
@@ -2724,7 +2763,8 @@ pub struct ReleaseReading {
     /// lists its parents, then, read in hand, each member that the record of
     /// the release keeps through its carrier without merging it
     /// ([`Self::unmerged`]); for a recorded release of plain commits, the
-    /// members its record keeps.
+    /// members its record keeps. A kept member is one only by the rule of
+    /// [`read_release_in_hand`].
     pub members: Vec<CommitId>,
     /// How many of [`Self::members`], from the first, the release merges as
     /// parents: every one, but for the members its record keeps through its
@@ -2808,18 +2848,28 @@ pub fn read_release(
     })
 }
 
-/// How the release in hand at `commit` reads for a write over it and for
-/// the plan: every member it holds.
+/// The members of the release in hand at `commit`, for a write over it, the
+/// plan and the drop rule: every member it holds, by one rule.
 ///
-/// It reads as [`read_release`] reads it, then each member that the newest
-/// recorded write of `release` at `commit` keeps without merging it as a
-/// parent ([`recorded_members_at`]) and that this repository holds, as the
+/// It reads as [`read_release`] reads it, its member parents first, then
+/// each member that the newest recorded write of `release` at `commit`
+/// keeps without merging it as a parent ([`recorded_members_at`]), as the
 /// record of a release that merges one member onto its carrier keeps the
 /// carrier's recorded members, which the release holds through that
 /// carrier ([`ReleaseReading::unmerged`]); except where `commit` is a
 /// recorded release of plain commits on a recorded write
-/// ([`plain_commits_carrier`]). `ledger` is this repository's ledger, and
-/// `writes` are the earlier writes of the commit's own name.
+/// ([`plain_commits_carrier`]), below. A kept member is a member only where
+/// a carrier of the release holds it in its history (for the record of a
+/// release of plain commits, its carrier), no trunk position of `trunks`
+/// holds it ([`holds_kept_member`]), and no member parent of the release
+/// stands for it as a rewrite ([`Repo::standing_rewrites_of`]): one that the
+/// trunk holds has landed and is no member, and one that a member parent
+/// rewrites is read as that parent, so it is no member of its own. A kept
+/// member this repository does not hold is left out, but for the record of
+/// a release of plain commits, which keeps it. `ledger` is this
+/// repository's ledger, `writes` are the earlier writes of the commit's own
+/// name, and `trunks` are its trunk positions, as
+/// [`MemberSuccession::of`] reads them ([`trunk_positions`]).
 ///
 /// A member that the record keeps through its carrier is a member as a
 /// member parent is: every edit, the rebase and the plan read it, and a
@@ -2850,29 +2900,72 @@ pub fn read_release_in_hand(
     repo: &Repo,
     (ledger, release): (&[Entry], &str),
     (writes, commit): (&EarlierWrites, &CommitId),
+    trunks: &[CommitId],
 ) -> Result<ReleaseReading, jj::JjError> {
     if let Some(plain) = writes
         .plain
         .iter()
         .find(|plain| plain.release.commit == *commit)
     {
+        let mut members = Vec::with_capacity(plain.members.len());
+        for member in &plain.members {
+            if repo.resolve_commit(member.as_str()).is_err()
+                || holds_kept_member(repo, [&plain.release.carrier], trunks, member)?
+            {
+                members.push(member.clone());
+            }
+        }
         return Ok(ReleaseReading {
-            members: plain.members.clone(),
+            members,
             merged: 0,
             carriers: Vec::new(),
             kept: Some(plain.release.clone()),
         });
     }
     let mut reading = read_release(repo, (writes, commit))?;
+    let mut kept: Vec<CommitId> = Vec::new();
     for member in recorded_members_at(ledger, release, commit) {
-        if !reading.members.contains(&member)
-            && !reading.carriers.contains(&member)
-            && repo.resolve_commit(member.as_str()).is_ok()
+        if reading.members.contains(&member)
+            || reading.carriers.contains(&member)
+            || kept.contains(&member)
+            || repo.resolve_commit(member.as_str()).is_err()
         {
-            reading.members.push(member);
+            continue;
+        }
+        if holds_kept_member(repo, &reading.carriers, trunks, &member)?
+            && !repo
+                .standing_rewrites_of(&member)?
+                .iter()
+                .any(|rewrite| reading.members.contains(rewrite))
+        {
+            kept.push(member);
         }
     }
+    reading.members.extend(kept);
     Ok(reading)
+}
+
+/// Whether a release holds `member`, a member its record keeps without
+/// merging it as a parent, as a member ([`read_release_in_hand`]).
+///
+/// It does where one of `carriers`, the release's carriers (for the record
+/// of a release of plain commits, its carrier), holds it in its history,
+/// and no trunk position of `trunks` holds it ([`trunk_reaches`]): a kept
+/// member the trunk holds has landed. A carrier this repository does not
+/// hold is read as holding it: nothing here reads its history. `member` is
+/// a commit this repository holds.
+pub fn holds_kept_member<'c>(
+    repo: &Repo,
+    carriers: impl IntoIterator<Item = &'c CommitId>,
+    trunks: &[CommitId],
+    member: &CommitId,
+) -> Result<bool, jj::JjError> {
+    for carrier in carriers {
+        if repo.resolve_commit(carrier.as_str()).is_err() || repo.is_ancestor(member, carrier)? {
+            return Ok(!trunk_reaches(repo, trunks, member)?);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
