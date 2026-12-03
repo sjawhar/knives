@@ -1751,44 +1751,65 @@ fn cut_allowing_loss_fixture(lab: &Lab, home: &tempfile::TempDir, reason: &str) 
     )
 }
 
-/// A cut of `feat/alpha` (`alpha one`, `alpha two`), W1, pushed; P1 published
-/// by hand as a merge of W1 and `feat/gamma` without `alpha two`, and
-/// recorded; and `include feat/zeta` (an edit listing only its parents),
-/// pushed. Returns the lab, home, P1, the edit's commit and `feat/alpha`.
-fn p1_recorded_then_included() -> (Lab, tempfile::TempDir, CommitId, CommitId, CommitId) {
+/// A cut of `feat/alpha` (`alpha one`, `alpha two`) and `feat/delta`, a
+/// branch on `feat/alpha`, W1, pushed; P1 published by hand as a merge of
+/// `feat/alpha`, `feat/delta` and `feat/gamma`, its member parents with no
+/// carrier, without `alpha two`, and recorded; and `drop feat/alpha`, whose
+/// edit leaves `feat/alpha` out as a parent and keeps `feat/delta` and
+/// `feat/gamma`, no drop since `feat/delta` holds `feat/alpha` in its
+/// history, and lacks `alpha two` as P1 does, pushed. Returns the lab, home,
+/// P1, the edit's commit and `feat/alpha`.
+fn p1_recorded_then_alpha_dropped() -> (Lab, tempfile::TempDir, CommitId, CommitId, CommitId) {
     let lab = Lab::new();
     lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
     let alpha = commit_at(&lab, "feat/alpha");
+    let delta = commit_on(&lab, "feat/delta", "feat/alpha", "delta.txt");
     let home = fixed_home(&lab);
     let first = knives_release(&lab, &home, &["cut"]);
     assert!(first.status.success(), "fixture: {}", both(&first));
-    let w1 = publish(&lab);
+    let w1_parents = release_parents(&lab, "integration");
+    assert!(
+        w1_parents.contains(&alpha) && w1_parents.contains(&delta),
+        "fixture: W1 lists `feat/alpha` and `feat/delta`: {w1_parents:?}"
+    );
+    publish(&lab);
     lab.branch("feat/gamma", "gamma.txt", "gamma\n");
-    let p1 = compose(&lab, &[w1.as_str(), "feat/gamma"], |work| {
+    let gamma = commit_at(&lab, "feat/gamma");
+    let members = ["feat/alpha", "feat/delta", "feat/gamma"];
+    let p1 = compose(&lab, &members, |work| {
         std::fs::write(work.join("alpha.txt"), "alpha one\n").expect("write alpha.txt");
     });
     publish(&lab);
     let recorded_p1 = cut_allowing_loss_fixture(&lab, &home, "fixture: P1 dropped alpha two");
     assert_eq!(recorded_p1, p1, "fixture: P1 recorded");
-    lab.branch("feat/zeta", "zeta.txt", "zeta\n");
-    let included = knives_release(&lab, &home, &["include", "feat/zeta"]);
+    let dropped = knives_release(&lab, &home, &["drop", "feat/alpha", "--why", "withdrawn"]);
     assert_ne!(
-        included.status.code(),
+        dropped.status.code(),
         Some(3),
         "fixture: {}",
-        both(&included)
+        both(&dropped)
+    );
+    assert_eq!(
+        release_parents(&lab, "integration"),
+        [delta, gamma],
+        "fixture: the drop's edit keeps `feat/delta` and `feat/gamma` alone"
+    );
+    assert_eq!(
+        lab::file_at_revision(&lab, "integration", "alpha.txt"),
+        "alpha one\n",
+        "fixture: the drop's edit lacks `alpha two`, as P1 does"
     );
     let edit_commit = publish(&lab);
     (lab, home, p1, edit_commit, alpha)
 }
 
-/// [`p1_recorded_then_included`], then P2 published by hand as a merge of
+/// [`p1_recorded_then_alpha_dropped`], then P2 published by hand as a merge of
 /// that edit and `feat/eta` with `edit` run on it. Returns the lab, home,
 /// P1, P2 and `feat/alpha`.
 fn member_absent_in_previous_cut_then_edit(
     edit: impl FnOnce(&std::path::Path),
 ) -> (Lab, tempfile::TempDir, CommitId, CommitId, CommitId) {
-    let (lab, home, p1, edit_commit, alpha) = p1_recorded_then_included();
+    let (lab, home, p1, edit_commit, alpha) = p1_recorded_then_alpha_dropped();
     lab.branch("feat/eta", "eta.txt", "eta\n");
     let p2 = compose(&lab, &[edit_commit.as_str(), "feat/eta"], edit);
     publish(&lab);
@@ -2016,10 +2037,14 @@ fn assert_refuses_offering_allow_loss(output: &std::process::Output, context: &s
 
 #[test]
 fn a_cut_reads_a_previous_cut_member_against_the_newest_write_that_lists_it() {
-    // Given: W1 cut of `feat/alpha` (`alpha one`, `alpha two`), pushed; P1
-    // published by hand as W1 + `feat/gamma` without `alpha two`, recorded;
-    // `include feat/zeta` (lists only its parents), pushed; P2 published by
-    // hand as that edit + `feat/eta` keeping its tree.
+    // Given: W1 cut of `feat/alpha` (`alpha one`, `alpha two`) and
+    // `feat/delta`, a branch on `feat/alpha`, pushed; P1 published by hand
+    // as a merge of `feat/alpha`, `feat/delta` and `feat/gamma` without
+    // `alpha two`, recorded; `drop feat/alpha` (its edit keeps `feat/delta`
+    // and `feat/gamma`; no drop, since `feat/delta` holds `feat/alpha`),
+    // pushed, so P1 is the newest write that lists `feat/alpha`; P2
+    // published by hand as that edit + `feat/eta` keeping its tree, which
+    // lacks `alpha two`.
     let (lab, home, _p1, p2, alpha) = member_absent_in_previous_cut_then_edit(|_| {});
 
     // When: a plain cut runs.
@@ -2169,9 +2194,9 @@ fn a_member_reached_only_through_its_carrier_is_still_read_line_by_line() {
 #[test]
 fn a_cut_whose_members_listing_write_this_clone_lacks_is_refused_naming_its_fetch() {
     // Given: as the first row, with `feat/alpha` pushed so a second clone
-    // holds the newest write overall (the edit) and P2, and `feat/alpha`,
-    // while lacking P1's commit (P1 was never an ancestor of the pushed edit
-    // or P2).
+    // holds the newest write overall (the drop's edit) and P2, and
+    // `feat/alpha`, while lacking P1's commit (P1 was never an ancestor of
+    // the pushed edit or P2).
     let (lab, home, p1, _p2, _alpha) = member_absent_in_previous_cut_then_edit(|_| {});
     lab.push_branch("feat/alpha");
     let clone = fresh_clone(&lab, "without-p1");
@@ -2199,14 +2224,17 @@ fn a_cut_whose_members_listing_write_this_clone_lacks_is_refused_naming_its_fetc
 
 #[test]
 fn a_published_parent_read_against_a_listing_write_this_clone_lacks_is_refused_naming_it() {
-    // Given: W1 cut of `feat/alpha` (`alpha one`, `alpha two`), pushed; P1
-    // published by hand as W1 + `feat/gamma` without `alpha two`, recorded:
-    // the newest write that lists `feat/alpha`; `include feat/zeta` (an edit
-    // listing only its parents), pushed: the newest write; P2 published by
-    // hand as a merge of that edit and `feat/alpha` itself without `alpha
-    // two`, so a member parent of P2 lacks a line; and a second clone that
-    // holds P2, the edit and `feat/alpha`, but not P1.
-    let (lab, home, p1, edit_commit, alpha) = p1_recorded_then_included();
+    // Given: W1 cut of `feat/alpha` (`alpha one`, `alpha two`) and
+    // `feat/delta`, a branch on `feat/alpha`, pushed; P1 published by hand
+    // as a merge of `feat/alpha`, `feat/delta` and `feat/gamma` without
+    // `alpha two`, recorded: the newest write that lists `feat/alpha`;
+    // `drop feat/alpha` (its edit keeps `feat/delta` and `feat/gamma`; no
+    // drop, since `feat/delta` holds `feat/alpha`), pushed: the newest
+    // write; P2 published by hand as a merge of that edit and `feat/alpha`
+    // itself without `alpha two`, so a member parent of P2 lacks a line;
+    // and a second clone that holds P2, the edit and `feat/alpha`, but not
+    // P1.
+    let (lab, home, p1, edit_commit, alpha) = p1_recorded_then_alpha_dropped();
     compose(&lab, &[edit_commit.as_str(), "feat/alpha"], |work| {
         std::fs::write(work.join("alpha.txt"), "alpha one\n").expect("write alpha.txt");
     });
