@@ -5108,3 +5108,99 @@ fn a_member_whose_merge_joins_a_member_the_carrier_keeps_is_included() {
     );
     assert!(!out.contains("the release does not carry"), "{out}");
 }
+
+/// `side`, a commit on the trunk that adds `side.txt`, which no member
+/// holds; then `feat/delta`, on the trunk: its own commit, one merge of it,
+/// `feat/alpha` and `side`, and a second commit of its own on that merge.
+/// The working copy off it. Returns `side`'s commit.
+fn delta_merging_alpha_and_side(lab: &Lab) -> CommitId {
+    lab.branch("side", "side.txt", "side\n");
+    lab.branch("feat/delta", "delta.txt", "delta one\n");
+    let lines = [
+        commit_at(lab, "feat/delta"),
+        commit_at(lab, "feat/alpha"),
+        commit_at(lab, "side"),
+    ];
+    lab.jj_work([
+        "new",
+        "-r",
+        "feat/delta",
+        "-r",
+        "feat/alpha",
+        "-r",
+        "side",
+        "-m",
+        "merge feat/alpha and side into feat/delta",
+    ]);
+    lab.jj_work(["new", "-m", "feat/delta two"]);
+    std::fs::write(lab.work_path().join("delta-two.txt"), "delta two\n")
+        .expect("write delta-two.txt");
+    lab.jj_work(["bookmark", "set", "feat/delta", "-r", "@"]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let parents = release_parents(lab, "feat/delta");
+    assert_eq!(parents.len(), 1, "fixture: feat/delta two: {parents:?}");
+    let merged = release_parents(lab, parents[0].as_str());
+    assert_eq!(merged, lines, "fixture: the merge's parents");
+    let [_, _, side] = lines;
+    side
+}
+
+/// The short ids `out` lists as commits the release does not carry, from
+/// each `it brings N commit(s) the release does not carry: …` it prints.
+fn not_carried(out: &str) -> Vec<&str> {
+    out.lines()
+        .filter_map(|line| line.split_once("commit(s) the release does not carry: "))
+        .flat_map(|(_, listed)| {
+            listed
+                .split_once(';')
+                .map_or(listed, |(list, _)| list)
+                .split(", ")
+        })
+        .collect()
+}
+
+#[test]
+fn a_member_whose_merge_joins_a_member_the_carrier_keeps_and_a_commit_no_member_holds_is_refused() {
+    // Given (control): [`published_over_the_first_cut`] recorded by a plain
+    // cut, as in `a_member_whose_merge_joins_a_member_the_carrier_keeps_is_included`;
+    // then [`delta_merging_alpha_and_side`], whose merge joins `feat/alpha`,
+    // which the release keeps through its carrier, and `side`, a commit
+    // neither the trunk nor the published release holds.
+    let (lab, home, published, _gamma) = published_over_the_first_cut(|_| {});
+    let recorded = knives_release(&lab, &home, &["cut"]);
+    assert_ne!(
+        recorded.status.code(),
+        Some(3),
+        "fixture: {}",
+        both(&recorded)
+    );
+    let side = delta_merging_alpha_and_side(&lab);
+    for (holder, revision) in [
+        ("the trunk", "main@origin"),
+        ("the trunk", "main@upstream"),
+        ("the published release", published.as_str()),
+    ] {
+        let holds = knives::jj::Repo::open(lab.work_path())
+            .expect("open work checkout")
+            .is_ancestor(&side, &commit_at(&lab, revision));
+        assert!(
+            matches!(holds, Ok(false)),
+            "fixture: {holder} ({revision}) does not hold `side`'s commit: {holds:?}"
+        );
+    }
+    let alpha = commit_at(&lab, "feat/alpha");
+    let (before, integration) = (entries(&home).len(), commit_at(&lab, "integration"));
+
+    // When: `include feat/delta` runs.
+    let refused = knives_release(&lab, &home, &["include", "feat/delta"]);
+    let out = both(&refused);
+
+    // Then: what the release keeps waives no other commit: `feat/delta` is
+    // refused and nothing is written; the refusal lists `side`'s commit as
+    // one the release does not carry, and names no commit of `feat/alpha`.
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+    assert_eq!(commit_at(&lab, "integration"), integration, "{out}");
+    assert!(not_carried(&out).contains(&side.short()), "{out}");
+    assert!(!out.contains(alpha.short()), "{out}");
+}
