@@ -3538,29 +3538,6 @@ fn an_advance_over_a_recorded_release_of_plain_commits_names_no_plain_commit() {
 }
 
 #[test]
-fn a_rebase_over_a_recorded_release_of_plain_commits_names_no_plain_commit() {
-    // Given: [`recorded_plain_commit_release`]; then the upstream trunk
-    // moved.
-    let (lab, home, p, c1) = recorded_plain_commit_release();
-    lab.advance_upstream("upstream moved\n");
-    let trunk = commit_at(&lab, "main@upstream");
-    let before = entries(&home).len();
-
-    // When: `rebase` onto the moved trunk runs over P.
-    let rebase = knives_release(&lab, &home, &["rebase", trunk.as_str()]);
-    let out = both(&rebase);
-
-    // Then: it is refused, as P merges no member parent to move: it names no
-    // plain commit as a stale parent, writes nothing, and leaves
-    // `integration` at P.
-    assert_eq!(rebase.status.code(), Some(3), "{out}");
-    assert!(out.contains("has no member parents to move"), "{out}");
-    assert!(!out.contains(c1.short()), "{out}");
-    assert_eq!(entries(&home).len(), before, "{out}");
-    assert_eq!(commit_at(&lab, "integration"), p, "{out}");
-}
-
-#[test]
 fn the_plan_of_a_recorded_release_of_plain_commits_reads_it_as_the_carrier() {
     // Given: [`recorded_plain_commit_release`].
     let (lab, home, p, c1) = recorded_plain_commit_release();
@@ -4806,4 +4783,231 @@ fn a_member_brought_back_by_a_branch_built_on_it_is_read_again_line_by_line() {
     );
     assert!(!stated_out.contains("name each drop:"), "{stated_out}");
     assert_eq!(after_stated, before, "{stated_out}");
+}
+
+// ---------------------------------------------------------------------------
+// Edits over a recorded release of plain commits
+// ---------------------------------------------------------------------------
+
+/// W0, a cut of `feat/alpha` and `feat/beta`, each with its own file,
+/// pushed; P, published by hand as two commits of one parent each on W0
+/// (`c1`, which adds `fix-one.txt`, then P, which adds `fix-two.txt`), the
+/// head of `fix/two`, and tagged; then `cut --at P`, which records P, a
+/// release of plain commits whose carrier is W0. Returns the lab, its home,
+/// [W0, `c1`, P] and [`feat/alpha`, `feat/beta`].
+fn plain_release_of_two_members() -> (Lab, tempfile::TempDir, [CommitId; 3], [CommitId; 2]) {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let members = [commit_at(&lab, "feat/alpha"), commit_at(&lab, "feat/beta")];
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "fixture: {}", both(&first));
+    let parents = release_parents(&lab, "integration");
+    assert!(
+        parents.len() == 2 && members.iter().all(|member| parents.contains(member)),
+        "fixture: W0 merges `feat/alpha` and `feat/beta`: {parents:?}"
+    );
+    let w0 = publish(&lab);
+    let c1 = commit_files(&lab, "fix/one", w0.as_str(), &[("fix-one.txt", "one\n")]);
+    let p = commit_files(&lab, "fix/two", "fix/one", &[("fix-two.txt", "two\n")]);
+    lab.jj_work(["bookmark", "delete", "fix/one"]);
+    lab.jj_work(["bookmark", "set", "integration", "-r", p.as_str()]);
+    assert_eq!(publish(&lab), p, "fixture: P is the published commit");
+    lab.jj_work(["tag", "set", "v1.0.0-int.1", "-r", p.as_str()]);
+    let at_p = knives_release(&lab, &home, &["cut", "--at", p.as_str()]);
+    assert!(
+        at_p.status.code() != Some(3) && records_carrier(&newest_event(&home), &w0),
+        "fixture: `cut --at P` records P on W0: {}",
+        both(&at_p)
+    );
+    (lab, home, [w0, c1, p], members)
+}
+
+/// The commits that `event` records as its member parents: each recorded
+/// parent but a carrier ([`records_carrier`]), sorted.
+fn recorded_member_parents(event: &knives::ledger::Entry) -> Vec<CommitId> {
+    let carrier = knives::release_model::carrier_label("integration");
+    let mut members: Vec<CommitId> = event
+        .parents
+        .iter()
+        .filter(|parent| parent.branches != [carrier.as_str()])
+        .map(|parent| CommitId::new(parent.commit.as_str()))
+        .collect();
+    members.sort();
+    members
+}
+
+/// Assert that `edit` is the event of the edit at `integration`, and that
+/// the edit keeps the change of `plain`, P's plain commits: its tree holds
+/// `fix-one.txt` and `fix-two.txt`, and its event names no plain commit as
+/// a member.
+fn assert_edit_keeps_plain_commits(lab: &Lab, edit: &knives::ledger::Entry, plain: &[CommitId]) {
+    let written = commit_at(lab, "integration");
+    assert!(edit.text.starts_with("edited integration as"), "{edit:?}");
+    assert_eq!(
+        edit.evidence.first().map(String::as_str),
+        Some(written.as_str()),
+        "{edit:?}"
+    );
+    for file in ["fix-one.txt", "fix-two.txt"] {
+        assert!(has_file(lab, "integration", file), "{file}: {edit:?}");
+    }
+    for commit in plain {
+        assert!(!records_member(edit, commit), "{commit:?}: {edit:?}");
+    }
+}
+
+#[test]
+fn a_drop_over_a_recorded_release_of_plain_commits_is_a_drop() {
+    // Given: [`plain_release_of_two_members`].
+    let (lab, home, [_w0, c1, p], [alpha, beta]) = plain_release_of_two_members();
+
+    // When: `drop feat/beta` runs over P.
+    let dropped = knives_release(&lab, &home, &["drop", "feat/beta", "--why", "withdrawn"]);
+    let out = both(&dropped);
+
+    // Then: it writes E, composed afresh from W0's recorded members without
+    // `feat/beta`: E keeps the plain commits' change with no plain commit
+    // among its members, and `feat/alpha` is its one member parent.
+    assert!(dropped.status.success(), "{out}");
+    let edit = newest_event(&home);
+    assert_edit_keeps_plain_commits(&lab, &edit, &[c1, p.clone()]);
+    assert_eq!(
+        recorded_member_parents(&edit),
+        std::slice::from_ref(&alpha),
+        "{edit:?}"
+    );
+
+    // When: releases.md's fast-forward recipe makes A, on E's member and P,
+    // the published head, with E's tree, adopts A and pushes it; then a
+    // plain cut runs.
+    let a = recipe_publish(&lab, &home);
+    assert_eq!(
+        release_parents(&lab, "integration"),
+        [alpha, p.clone()],
+        "fixture: A's parents are `feat/alpha`, E's member, and P"
+    );
+    let before = entries(&home).len();
+    let refused = knives_release(&lab, &home, &["cut"]);
+    let out = both(&refused);
+
+    // Then: refused, naming `feat/beta` a drop that `--allow-drop` states,
+    // never a member whose lines A lost; nothing is written.
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    let stated = format!("--allow-drop {}", beta.short());
+    assert!(
+        out.lines()
+            .any(|line| line.starts_with("  name each drop: ") && line.contains(&stated)),
+        "{out}"
+    );
+    assert!(!out.contains("--allow-loss"), "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+
+    // When: the cut with `--allow-drop <feat/beta>`.
+    let recorded = knives_release(&lab, &home, &["cut", "--allow-drop", beta.short()]);
+    let out = both(&recorded);
+
+    // Then: A, the published adopt's commit, is recorded with P as its
+    // carrier, naming `feat/beta` dropped and no line of it lost, and not
+    // keeping it as a member, though the history of P, a carrier, holds it.
+    assert!(went_ahead(&recorded), "{out}");
+    let event = newest_event(&home);
+    assert!(event.text.starts_with("cut integration as"), "{event:?}");
+    assert_eq!(
+        event.evidence.first(),
+        Some(&a.as_str().to_owned()),
+        "{out}"
+    );
+    assert!(records_carrier(&event, &p), "{event:?}");
+    assert!(records_dropped(&event, &beta), "{event:?}");
+    assert!(!records_lost(&event, &beta), "{event:?}");
+    assert!(!records_member(&event, &beta), "{event:?}");
+}
+
+#[test]
+fn an_advance_over_a_recorded_release_of_plain_commits_moves_the_member_and_keeps_the_plain_commits()
+ {
+    // Given: [`plain_release_of_two_members`]; then a new commit on
+    // `feat/alpha`, past the member P keeps.
+    let (lab, home, _, _) = plain_release_of_two_members();
+    commit_files(
+        &lab,
+        "feat/alpha",
+        "feat/alpha",
+        &[("alpha.txt", "alpha\nmore\n")],
+    );
+
+    // When: a bare `advance` runs over P.
+    let bare = knives_release(&lab, &home, &["advance"]);
+    let out = both(&bare);
+
+    // Then: it names `feat/alpha` as moved past the member P keeps, and
+    // never says that every member is at its branch tip.
+    assert!(
+        !out.contains("every member of integration is at its branch tip"),
+        "{out}"
+    );
+    assert!(out.contains("feat/alpha"), "{out}");
+
+    // Given: the same fixture again, with the same new commit.
+    let (lab, home, [_w0, c1, p], [_alpha, beta]) = plain_release_of_two_members();
+    let moved = commit_files(
+        &lab,
+        "feat/alpha",
+        "feat/alpha",
+        &[("alpha.txt", "alpha\nmore\n")],
+    );
+
+    // When: `advance feat/alpha` runs over P.
+    let advanced = knives_release(&lab, &home, &["advance", "feat/alpha"]);
+    let out = both(&advanced);
+
+    // Then: it writes an edit that keeps the plain commits' change with no
+    // plain commit among its members, and whose member parents are
+    // `feat/alpha`'s new tip and `feat/beta`.
+    assert!(advanced.status.success(), "{out}");
+    let edit = newest_event(&home);
+    assert_edit_keeps_plain_commits(&lab, &edit, &[c1, p]);
+    let mut members = vec![moved, beta];
+    members.sort();
+    assert_eq!(recorded_member_parents(&edit), members, "{edit:?}");
+}
+
+#[test]
+fn a_rebase_over_a_recorded_release_of_plain_commits_moves_its_members_and_keeps_the_plain_commits()
+{
+    // Given: [`plain_release_of_two_members`]; then the upstream trunk
+    // moved.
+    let (lab, home, [_w0, c1, p], [alpha, beta]) = plain_release_of_two_members();
+    lab.advance_upstream("upstream moved\n");
+    let trunk = commit_at(&lab, "main@upstream");
+
+    // When: `rebase main@upstream` runs over P.
+    let rebase = knives_release(&lab, &home, &["rebase", "main@upstream"]);
+    let out = both(&rebase);
+
+    // Then: it writes an edit that keeps the plain commits' change with no
+    // plain commit among its members, and whose member parents are
+    // `feat/alpha` and `feat/beta` rebased onto the moved trunk: two commits
+    // on it, with the two members' change ids; its output names no plain
+    // commit, `c1` among them, as a stale member.
+    assert!(rebase.status.success(), "{out}");
+    assert!(!out.contains(c1.short()), "{out}");
+    let edit = newest_event(&home);
+    assert_edit_keeps_plain_commits(&lab, &edit, &[c1, p]);
+    let repo = knives::jj::Repo::open(lab.work_path()).expect("open work checkout");
+    let members = recorded_member_parents(&edit);
+    for member in &members {
+        assert!(
+            matches!(repo.is_ancestor(&trunk, member), Ok(true)),
+            "{member:?} is not on the moved trunk: {edit:?}"
+        );
+    }
+    let change = |commit: &CommitId| repo.change_id_of(commit.as_str()).ok();
+    let mut moved: Vec<_> = members.iter().map(change).collect();
+    moved.sort();
+    let mut expected = vec![change(&alpha), change(&beta)];
+    expected.sort();
+    assert_eq!(moved, expected, "{edit:?}");
 }
