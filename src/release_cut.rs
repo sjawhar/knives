@@ -1219,7 +1219,6 @@ impl Withdrawal {
             writes: vec![write.clone()],
             newest_write: Some(write),
             read_against: None,
-            plain_records: Vec::new(),
         };
         let check = release::uncarried_recorded_members(
             gate.opened,

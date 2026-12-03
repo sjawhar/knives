@@ -3467,15 +3467,19 @@ pub enum Measured<'a> {
     /// so what the source resolved over a carrier becomes its own change and
     /// the duplicate keeps it.
     WithoutCarriers(&'a [CommitId]),
-    /// The merge of these commits, none of them a parent of the source: the
-    /// members that the record of a release of plain commits keeps, its
-    /// carrier's recorded members
-    /// ([`crate::release_model::ReleaseReading::measured`]). The source is
-    /// first written again on them with its own tree, so its own change is
-    /// the plain commits' change over the carrier's tree, with what the
-    /// carrier resolved over its members, and the duplicate keeps it, as it
-    /// keeps a fix by hand over a carrier. No plain commit is a parent of
-    /// what is written.
+    /// The merge of these commits: every member of a release that holds
+    /// members it does not merge as parents
+    /// ([`crate::release_model::ReleaseReading::measured`]). For a release
+    /// of plain commits they are the members its record keeps, its carrier's
+    /// recorded members, none of them a parent of the source; for a release
+    /// that merges a member onto its carrier, its member parents and the
+    /// members its record keeps through that carrier. The source is first
+    /// written again on them with its own tree, so its own change is what it
+    /// holds over their merge: the plain commits' change over the carrier's
+    /// tree, with what the carrier resolved over its members, or what the
+    /// release resolved over its members; and the duplicate keeps it, as it
+    /// keeps a fix by hand over a carrier. No plain commit and no carrier is
+    /// a parent of what is written.
     Against(&'a [CommitId]),
 }
 
@@ -4166,8 +4170,11 @@ type Duplicated = (
 
 /// [`duplicated_release`] of `source`, its own change measured against the
 /// merge of `measured` ([`Measured`]): its parents less its carriers
-/// ([`without_carriers`]), or the members that the record of a release of
-/// plain commits keeps.
+/// ([`without_carriers`]), or every member of a release that holds members
+/// it does not merge as parents: the members that the record of a release
+/// of plain commits keeps, or the member parents and the members that the
+/// record of a release that merges a member onto its carrier keeps through
+/// it.
 ///
 /// A duplicate replays the source's own change, its tree against the merge
 /// of its parents, onto the new parents. With a carrier among those parents
@@ -4175,15 +4182,16 @@ type Duplicated = (
 /// source's own change is empty there and a duplicate onto the members alone
 /// loses them; a release of plain commits has its plain commits as parents,
 /// and a duplicate onto its members would lose every plain commit's change
-/// but the last. So a source whose parents are not `measured` is first
-/// written again as an in-between commit on `measured` with its own tree,
-/// description and author, which makes those resolutions, or that change,
-/// its own change; that commit is duplicated; and it is recorded abandoned
-/// in the same transaction, so the write still leaves one new visible
-/// commit. A new commit, never a rewrite of the source: a rewrite would
-/// record the source rewritten and move everything resting on it, a working
-/// copy included. `parents` are the new parents, as [`duplicated_release`]
-/// takes them.
+/// but the last; and a release that keeps members through its carrier holds
+/// what it resolved over them only over that carrier. So a source whose
+/// parents are not `measured` is first written again as an in-between
+/// commit on `measured` with its own tree, description and author, which
+/// makes those resolutions, or that change, its own change; that commit is
+/// duplicated; and it is recorded abandoned in the same transaction, so the
+/// write still leaves one new visible commit. A new commit, never a rewrite
+/// of the source: a rewrite would record the source rewritten and move
+/// everything resting on it, a working copy included. `parents` are the new
+/// parents, as [`duplicated_release`] takes them.
 fn duplicated_from(
     tx: &mut Transaction,
     (source, message): (&jj_lib::commit::Commit, Option<&str>),

@@ -549,8 +549,12 @@ impl Plan {
     /// carrier is an earlier write of the release a fast-forward push gave
     /// it, never a member: no member check reads it, and the parent list
     /// labels it. The list is the release's parents, its carriers among
-    /// them. A recorded release of plain commits lists itself alone,
-    /// labelled as a carrier: the earlier write an `include` composes on
+    /// them. The members are its member parents, then each member that its
+    /// record keeps through its carrier
+    /// ([`crate::release_model::ReleaseReading::unmerged`]), which no parent
+    /// is: every member check reads it as any member. A recorded release of
+    /// plain commits lists itself alone, labelled as a carrier: the earlier
+    /// write an `include` composes on
     /// ([`crate::release_model::ReleaseReading::kept`]), so no plain commit
     /// under it is listed, read as a member or named stale.
     fn read_parents(
@@ -560,19 +564,20 @@ impl Plan {
     ) -> anyhow::Result<(Vec<ReleaseParent>, Vec<ReleaseParent>)> {
         let release = reference.branch().as_str();
         let writes = EarlierWrites::read(repo, release, ledger, self.published.as_ref())?;
-        let reading = read_release_in_hand(repo, (&writes, commit))?;
+        let reading = read_release_in_hand(repo, (ledger, release), (&writes, commit))?;
+        let tips = repo.bookmark_tips()?;
         let parents = match &reading.kept {
-            Some(kept) => crate::detect::release_parents(
-                &repo.bookmark_tips()?,
-                std::slice::from_ref(&kept.commit),
-            ),
-            None => repo.parents_of(commit.as_str())?,
+            Some(kept) => release_parents(&tips, std::slice::from_ref(&kept.commit)),
+            None => release_parents(&tips, &repo.parent_commits(commit.as_str())?),
         };
-        let members = parents
+        let mut members: Vec<ReleaseParent> = parents
             .iter()
             .filter(|parent| reading.members.contains(&parent.commit))
             .cloned()
             .collect();
+        if reading.kept.is_none() {
+            members.extend(release_parents(&tips, reading.unmerged()));
+        }
         self.carriers = reading
             .carriers
             .into_iter()
@@ -2185,11 +2190,10 @@ fn plan_scanned(
     let member_parents =
         unlanded_members(repo, (&commit, trunk_tip.as_ref()), &members, &mut plan)?;
     let releases = release_refs_by_commit(&tips, &scheme, publish_remote);
-    // The member parents, carriers left out: what the plan's note for a
-    // local branch measures it against, so the note says what `include`
-    // would do with it, except where the record of the release keeps a
-    // member without merging it ([`crate::release_model::recorded_members_at`]),
-    // which `include` counts too and this note does not.
+    // Every member, carriers left out, the members the record of the release
+    // keeps through its carrier among them: what `include` measures a branch
+    // against, so the plan's note for a local branch says what `include`
+    // would do with it.
     let member_commits: Vec<CommitId> =
         members.iter().map(|member| member.commit.clone()).collect();
     let written = recorded_release_changes(repo, ledger, &scheme);
@@ -2279,8 +2283,10 @@ struct LocalBranchNotes<'a> {
     repo: &'a Repo,
     reference: &'a str,
     release: &'a CommitId,
-    /// Every parent, a landed member's included: the record may still name a
-    /// branch at a parent the trunk has since reached.
+    /// Every member, a landed member's included, and the members the record
+    /// of the release keeps through its carrier ([`Plan::read_parents`]): the
+    /// record may still name a branch at a parent the trunk has since
+    /// reached.
     parents: &'a [ReleaseParent],
     trunks: &'a [CommitId],
     stacked: Option<StackedHistoryContext<'a>>,

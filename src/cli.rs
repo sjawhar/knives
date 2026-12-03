@@ -871,9 +871,11 @@ pub enum ReleaseAction {
     /// move onto the target, and the release merge moves with them, member
     /// bookmarks and workspaces following; recorded conflict resolutions
     /// replay as ordinary rebase semantics. A member that the target's
-    /// history holds does not move. A published release in hand (a tag, or a
-    /// `record: published` note, names its commit) is refused: cut a new
-    /// dated release first. Every other release name that is pushed or
+    /// history holds does not move. The members are those `include` names:
+    /// the member parents and each member the release's record keeps through
+    /// its carrier, which moves with them. A published release in hand (a
+    /// tag, or a `record: published` note, names its commit) is refused: cut
+    /// a new dated release first. Every other release name that is pushed or
     /// published stays on its commit, and one never pushed follows its
     /// rewrite. Pushed or published earlier releases keep their names and
     /// commit ids, and every tag stays; the copies the rebase makes of them
@@ -909,27 +911,30 @@ pub enum ReleaseAction {
     },
     /// Add a branch (or commit) to the release in hand as one new parent.
     ///
-    /// Nothing else changes: every other parent stays at the commit the release
-    /// already has. A member whose branch has advanced is not moved — that is a
-    /// content change beyond including it, and `advance` is how it is asked for.
-    /// Like `drop` and `advance`, the write is checked before it is made. An
-    /// edit that would lose a line of a remaining member, away from any
-    /// conflict that it leaves, writes nothing, names each such line with
-    /// its path and member, and exits 3. A line at a conflict that the edit
-    /// leaves is not counted. The edit's conflict report names the file of
-    /// that conflict.
+    /// Nothing else changes: every other member stays at the commit the
+    /// release already has. A member whose branch has advanced is not moved —
+    /// that is a content change beyond including it, and `advance` is how it
+    /// is asked for. Like `drop` and `advance`, the write is checked before it
+    /// is made. An edit that would lose a line of a remaining member, away
+    /// from any conflict that it leaves, writes nothing, names each such line
+    /// with its path and member, and exits 3. A line at a conflict that the
+    /// edit leaves is not counted. The edit's conflict report names the file
+    /// of that conflict.
     ///
-    /// The branch's history past the trunk is measured against every member
-    /// of the release in hand: its member parents, and each member that the
-    /// newest recorded write at the release's commit keeps without merging
-    /// it, as the record of a release that merges one member onto its
-    /// carrier keeps the carrier's members. A merge whose side lines those
-    /// members already carry brings only the branch's own commits, and the
-    /// edit names it. A merge that brings in a line none of them holds, or a
-    /// release cut they do not carry, is refused (exit 3, nothing written);
-    /// for such a merge the refusal lists each commit the branch brings that
-    /// the release does not carry, and says to rebase the branch off the
-    /// trunk.
+    /// The members of the release in hand, which `include`, `drop`, `advance`
+    /// and `rebase` read alike, are its member parents and each member that
+    /// the newest recorded write at the release's commit keeps without
+    /// merging it, as the record of a release that merges one member onto
+    /// its carrier keeps the carrier's members. Over such a release, every
+    /// edit composes the members afresh, the kept ones among its new parents,
+    /// and keeps what the release resolved over them. The branch's history
+    /// past the trunk is measured against every member. A merge whose side
+    /// lines those members already carry brings only the branch's own
+    /// commits, and the edit names it. A merge that brings in a line none of
+    /// them holds, or a release cut they do not carry, is refused (exit 3,
+    /// nothing written); for such a merge the refusal lists each commit the
+    /// branch brings that the release does not carry, and says to rebase the
+    /// branch off the trunk.
     Include {
         /// A branch name, or any revision when no bookmark fits.
         branch: String,
@@ -946,12 +951,13 @@ pub enum ReleaseAction {
         #[arg(long, value_name = "REASON", value_parser = reason_text)]
         allow_loss: Option<String>,
     },
-    /// Remove a branch's parent from the release in hand.
+    /// Remove a branch's member from the release in hand.
     ///
     /// The branch and its bookmark are untouched — only the release changes. When
     /// the branch has advanced past its released parent, ancestry finds the
-    /// parent; a commit id works when no bookmark does. The write is checked
-    /// as `include`'s is.
+    /// parent; a commit id works when no bookmark does. A member the
+    /// release's record keeps through its carrier is dropped as a member
+    /// parent is (see `include`). The write is checked as `include`'s is.
     Drop {
         /// A branch name, or the parent's commit id when no bookmark fits.
         branch: String,
@@ -966,11 +972,13 @@ pub enum ReleaseAction {
         #[arg(long, value_name = "REASON", value_parser = reason_text)]
         allow_loss: Option<String>,
     },
-    /// Advance member parents to their branches' current tips.
+    /// Advance members to their branches' current tips.
     ///
     /// Moving a member is a content change, so it happens only when asked for:
     /// named branches move, and a bare `advance` moves every member whose branch
-    /// has advanced. The trunk parent is `rebase`'s job.
+    /// has advanced. The members are those `include` names: a member the
+    /// release's record keeps through its carrier moves as a member parent
+    /// does. The trunk parent is `rebase`'s job.
     ///
     /// Matching a branch to its released parent is ancestry-based, which a `jj
     /// duplicate` rebuild breaks: the rebuilt tip shares no history with the
