@@ -5052,9 +5052,7 @@ fn a_rebase_over_a_recorded_release_of_plain_commits_moves_its_members_and_keeps
 }
 
 /// `feat/delta`, on the trunk: its own commit, a merge of it and
-/// `feat/alpha`, and a second commit of its own on that merge, the shape of
-/// cybermonklabs/oh-my-pi's `fix/collected-job-pid-names-no-process` at
-/// `16e10cde` (a merge of `#142` round 4, which `sami` holds). The working
+/// `feat/alpha`, and a second commit of its own on that merge. The working
 /// copy off it. Returns the merge.
 fn delta_merging_alpha(lab: &Lab) -> CommitId {
     lab.branch("feat/delta", "delta.txt", "delta one\n");
@@ -5109,8 +5107,7 @@ fn a_member_whose_merge_joins_a_member_the_release_merges_is_included() {
 fn a_member_whose_merge_joins_a_member_the_carrier_keeps_is_included() {
     // Given: [`published_over_the_first_cut`] recorded by a plain cut: a
     // release that merges `feat/gamma` over its carrier, the first cut, and
-    // keeps `feat/alpha`, the carrier's member, which it does not merge, the
-    // shape of `sami`'s `d50e6f813dc1`, `6da9fc510c69` and `3c770bea3079`;
+    // keeps `feat/alpha`, the carrier's member, which it does not merge;
     // then [`delta_merging_alpha`].
     let (lab, home, _published, _gamma) = published_over_the_first_cut(|_| {});
     let recorded = knives_release(&lab, &home, &["cut"]);
@@ -5252,7 +5249,7 @@ const SHARED_GAMMA: &str = "top\nshared by gamma\nbottom\n";
 /// change over its members.
 const SHARED_BOTH: &str = "top\nshared by alpha\nshared by gamma\nbottom\n";
 
-/// The red test's fixture with a change of P's own: a trunk whose
+/// [`published_over_the_first_cut`] with a change of P's own: a trunk whose
 /// `shared.txt` is [`SHARED_TRUNK`]; W0, the first cut of `feat/alpha`
 /// (`alpha.txt`, two lines, and [`SHARED_ALPHA`]), pushed; then P,
 /// published by hand as a merge of W0 and `feat/gamma` (`gamma.txt`, two
@@ -5506,9 +5503,9 @@ fn a_rebase_of_a_release_that_keeps_members_through_its_carrier_moves_them_all()
 
 #[test]
 fn the_plan_measures_a_local_branch_against_the_members_a_release_keeps() {
-    // Given: [`kept_through_the_carrier`]; then [`delta_merging_alpha`], the
-    // red test's `feat/delta`, a local branch whose merge joins
-    // `feat/alpha`, which the release keeps through its carrier.
+    // Given: [`kept_through_the_carrier`]; then [`delta_merging_alpha`], a
+    // local branch whose merge joins `feat/alpha`, which the release keeps
+    // through its carrier.
     let (lab, home, _, [alpha, _]) = kept_through_the_carrier();
     delta_merging_alpha(&lab);
 
