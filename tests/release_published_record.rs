@@ -18,8 +18,12 @@
     reason = "a fixture or assertion that cannot proceed IS the test failure"
 )]
 
+#[path = "common/forge_shim.rs"]
+mod forge_shim;
 #[path = "common/lab.rs"]
 mod lab;
+#[path = "common/release_forge.rs"]
+mod release_forge;
 
 use knives::ids::CommitId;
 use lab::{
@@ -5578,4 +5582,252 @@ fn an_edit_over_a_release_that_keeps_members_lists_them_among_its_parents() {
         SHARED_BOTH,
         "{edit:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Review 6174674661's three faults: what a member of the release in hand is
+// (spec version 27, R2, "Members a release keeps")
+// ---------------------------------------------------------------------------
+
+/// W0, the first cut of `feat/alpha`, `feat/beta` and `feat/land`, pushed;
+/// then `feat/land` merged upstream by a merge commit as pull request #7;
+/// then `knives start` and the bare `knives release rebase`, which moves
+/// `feat/alpha` and `feat/beta` onto that merge and retires `feat/land` as
+/// landed; then releases.md's fast-forward recipe, which adopts A1 and pushes
+/// it; then a plain cut, which records A1. The trunk holds `feat/land`, and
+/// A1's carrier W0 holds it in its history. Returns the lab, its home, A1 and
+/// `feat/land`'s commit.
+fn a_landed_member_retired_by_rebase() -> (Lab, tempfile::TempDir, CommitId, CommitId) {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    lab.branch("feat/land", "land.txt", "land\n");
+    let land = commit_at(&lab, "feat/land");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        first.status.success(),
+        "fixture: the first cut: {}",
+        both(&first)
+    );
+    publish(&lab);
+    lab.publish_pull("feat/land", 7);
+    lab.merge_pull_with_merge_commit(7);
+    let merged_at = commit_at(&lab, "main@upstream");
+    let pulls = format!(
+        "[{}]",
+        forge_shim::pull_record(7, "MERGED", "feat/land", Some(merged_at.as_str()))
+    );
+    let started = lab::knives_start(&lab, &home, "feat/zeta");
+    assert!(
+        started.status.success(),
+        "fixture: knives start: {}",
+        both(&started)
+    );
+    let rebase = release_forge::knives_release_with_forge(&lab, &home, &pulls, &["rebase"]);
+    let out = both(&rebase);
+    assert!(
+        rebase.status.success() && out.contains("dropped feat/land: landed upstream as #7"),
+        "fixture: the bare rebase retires `feat/land`: {out}"
+    );
+    assert!(
+        !release_parents(&lab, "integration").contains(&land),
+        "fixture: the rebase's edit does not merge `feat/land`"
+    );
+    let a1 = recipe_publish(&lab, &home);
+    let recorded = knives_release(&lab, &home, &["cut"]);
+    let event = newest_event(&home);
+    assert!(
+        went_ahead(&recorded) && event.evidence.first() == Some(&a1.as_str().to_owned()),
+        "fixture: a plain cut records A1: {}",
+        both(&recorded)
+    );
+    (lab, home, a1, land)
+}
+
+#[test]
+fn a_kept_member_the_trunk_holds_is_no_member_of_the_next_edit() {
+    // Given: [`a_landed_member_retired_by_rebase`]; then `feat/y`, a new
+    // member that merges nothing.
+    let (lab, home, _a1, land) = a_landed_member_retired_by_rebase();
+    commit_files(&lab, "feat/y", "main@origin", &[("y.txt", "y\n")]);
+
+    // When: `include feat/y` runs over A1.
+    let included = knives_release(&lab, &home, &["include", "feat/y"]);
+    let out = both(&included);
+
+    // Then: `feat/land` has landed: the trunk holds it, so it is no member of
+    // the release in hand, and the edit neither merges it nor lists it as a
+    // member parent.
+    assert!(included.status.success(), "{out}");
+    let edit = newest_event(&home);
+    assert_edit_at_integration(&lab, &edit);
+    assert!(!recorded_member_parents(&edit).contains(&land), "{edit:?}");
+    assert!(
+        !release_parents(&lab, "integration").contains(&land),
+        "{edit:?}"
+    );
+}
+
+/// W0, the first cut of `feat/x` (`X_old`, `x.txt`) and `feat/b`, pushed;
+/// then `feat/x` rewritten by hand to `X_new` (the same change, a new
+/// description); then P, published by hand as a merge of W0 and `X_new`,
+/// and recorded by a plain cut. The record merges `X_new` and keeps
+/// `X_old`, which its carrier W0 holds, and which `X_new` stands for as a
+/// rewrite. Returns the lab, its home, P, [`X_old`, `X_new`] and `feat/b`'s
+/// commit.
+fn a_member_rewritten_by_hand_over_its_carrier()
+-> (Lab, tempfile::TempDir, CommitId, [CommitId; 2], CommitId) {
+    let lab = Lab::new();
+    lab.branch("feat/x", "x.txt", "x one\nx two\n");
+    lab.branch("feat/b", "b.txt", "b\n");
+    let x_old = commit_at(&lab, "feat/x");
+    let b = commit_at(&lab, "feat/b");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        first.status.success(),
+        "fixture: the first cut: {}",
+        both(&first)
+    );
+    publish(&lab);
+    lab.jj_work([
+        "describe",
+        "-r",
+        "feat/x",
+        "-m",
+        "feat/x, rewritten by hand",
+    ]);
+    let x_new = commit_at(&lab, "feat/x");
+    assert_ne!(x_old, x_new, "fixture: the rewrite moved `feat/x`");
+    let p = compose(&lab, &["integration", "feat/x"], |_| {});
+    assert_eq!(publish(&lab), p, "fixture: P is the published commit");
+    let recorded = knives_release(&lab, &home, &["cut"]);
+    let event = newest_event(&home);
+    assert!(
+        went_ahead(&recorded) && event.evidence.first() == Some(&p.as_str().to_owned()),
+        "fixture: a plain cut records P: {}",
+        both(&recorded)
+    );
+    (lab, home, p, [x_old, x_new], b)
+}
+
+#[test]
+fn a_kept_member_a_member_parent_rewrites_is_dropped_with_that_parent() {
+    // Given: [`a_member_rewritten_by_hand_over_its_carrier`].
+    let (lab, home, _p, [x_old, x_new], b) = a_member_rewritten_by_hand_over_its_carrier();
+
+    // When: `drop feat/x` runs over P.
+    let dropped = knives_release(&lab, &home, &["drop", "feat/x", "--why", "withdrawn"]);
+    let out = both(&dropped);
+
+    // Then: `X_old`, the member P keeps, is read as `X_new`, the member
+    // parent that rewrites it, so the drop removes both: the edit's one
+    // member parent is `feat/b`, and its tree lacks `x.txt`.
+    assert!(dropped.status.success(), "{out}");
+    let edit = newest_event(&home);
+    assert_edit_at_integration(&lab, &edit);
+    assert_eq!(
+        recorded_member_parents(&edit),
+        std::slice::from_ref(&b),
+        "{edit:?}"
+    );
+    let parents = release_parents(&lab, "integration");
+    assert!(
+        !parents.contains(&x_old) && !parents.contains(&x_new),
+        "{parents:?}"
+    );
+    assert!(!has_file(&lab, "integration", "x.txt"), "{edit:?}");
+}
+
+#[test]
+fn a_drop_made_again_after_a_branch_built_on_the_member_stays_a_drop() {
+    // Given: W0, the first cut of `feat/m` and `feat/n`, pushed; then E1,
+    // `drop feat/m`; E2, `include feat/m-next`, a branch built on `feat/m`;
+    // E3, `drop feat/m-next`; then releases.md's fast-forward recipe, which
+    // gives A3 the member `feat/n` and W0 as carrier, adopts it and pushes it.
+    let lab = Lab::new();
+    lab.branch("feat/m", "m.txt", "m one\nm two\n");
+    lab.branch("feat/n", "n.txt", "n\n");
+    let m = commit_at(&lab, "feat/m");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        first.status.success(),
+        "fixture: the first cut: {}",
+        both(&first)
+    );
+    publish(&lab);
+    let e1 = knives_release(&lab, &home, &["drop", "feat/m", "--why", "withdrawn"]);
+    assert!(e1.status.success(), "fixture: E1: {}", both(&e1));
+    commit_on(&lab, "feat/m-next", "feat/m", "m-next.txt");
+    let e2 = knives_release(&lab, &home, &["include", "feat/m-next"]);
+    assert!(e2.status.success(), "fixture: E2: {}", both(&e2));
+    let e3 = knives_release(&lab, &home, &["drop", "feat/m-next", "--why", "withdrawn"]);
+    assert!(e3.status.success(), "fixture: E3: {}", both(&e3));
+    let a3 = recipe_publish(&lab, &home);
+    let before = entries(&home).len();
+
+    // When: a plain cut runs.
+    let refused = knives_release(&lab, &home, &["cut"]);
+    let out = both(&refused);
+
+    // Then: E3 removes again what E2 brought back, so `feat/m` is still
+    // removed for A3: the cut is refused, naming `feat/m` a drop that
+    // `--allow-drop` states, and writes nothing.
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    let stated = format!("--allow-drop {}", m.short());
+    assert!(
+        out.lines()
+            .any(|line| line.starts_with("  name each drop: ") && line.contains(&stated)),
+        "{out}"
+    );
+    assert_eq!(entries(&home).len(), before, "{out}");
+
+    // When: the cut with `--allow-drop <feat/m>`.
+    let recorded = knives_release(&lab, &home, &["cut", "--allow-drop", m.short()]);
+    let out = both(&recorded);
+
+    // Then: A3 is recorded, naming `feat/m` dropped and no line of it lost,
+    // and not keeping it as a member.
+    assert!(went_ahead(&recorded), "{out}");
+    let event = newest_event(&home);
+    assert_eq!(
+        event.evidence.first(),
+        Some(&a3.as_str().to_owned()),
+        "{out}"
+    );
+    assert!(records_dropped(&event, &m), "{event:?}");
+    assert!(!records_lost(&event, &m), "{event:?}");
+    assert!(!records_member(&event, &m), "{event:?}");
+}
+
+#[test]
+fn the_plan_over_a_recorded_release_of_plain_commits_measures_a_branch_as_include_does() {
+    // Given: [`plain_release_of_two_members`]; then [`delta_merging_alpha`],
+    // a local branch whose merge joins `feat/alpha`, a member P's record
+    // keeps through its carrier W0.
+    let (lab, home, _, [alpha, _]) = plain_release_of_two_members();
+    delta_merging_alpha(&lab);
+
+    // When: the plan runs; then `include feat/delta` runs.
+    let plan = knives_release(&lab, &home, &[]);
+    let out = both(&plan);
+    let included = knives_release(&lab, &home, &["include", "feat/delta"]);
+
+    // Then: `include` takes `feat/delta`, and the plan measures it the same
+    // way, against the members P keeps: it tells nobody to rebase
+    // `feat/delta` off the trunk, and names no commit of `feat/alpha` as one
+    // the release does not carry.
+    assert!(
+        included.status.success(),
+        "include takes feat/delta: {}",
+        both(&included)
+    );
+    assert!(
+        !out.lines()
+            .any(|line| line.contains("feat/delta") && line.contains("rebase it off the trunk")),
+        "{out}"
+    );
+    assert!(!not_carried(&out).contains(&alpha.short()), "{out}");
 }
