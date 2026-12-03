@@ -363,7 +363,7 @@ fn built_edit(
 ) -> Result<BuiltEdit, JjError> {
     let (parent_commits, parent_ids) = resolved_parents(repo, write.parents)?;
     let source = repo.commit(source.as_str())?;
-    let measured = write.measured.parents(&source);
+    let measured = write.measured.parents(repo, &source)?;
     let plain = block_on(merge_commit_trees(tx.repo(), &parent_commits))
         .map_err(|error| store_error(&error))?;
     let (written, unions, plain_merged) = duplicated_from(

@@ -550,7 +550,7 @@ impl Plan {
     /// it, never a member: no member check reads it, and the parent list
     /// labels it. The list is the release's parents, its carriers among
     /// them. A recorded release of plain commits lists itself alone,
-    /// labelled as a carrier: the earlier write its next composition keeps
+    /// labelled as a carrier: the earlier write an `include` composes on
     /// ([`crate::release_model::ReleaseReading::kept`]), so no plain commit
     /// under it is listed, read as a member or named stale.
     fn read_parents(
@@ -562,9 +562,10 @@ impl Plan {
         let writes = EarlierWrites::read(repo, release, ledger, self.published.as_ref())?;
         let reading = read_release_in_hand(repo, (&writes, commit))?;
         let parents = match &reading.kept {
-            Some(kept) => {
-                crate::detect::release_parents(&repo.bookmark_tips()?, std::slice::from_ref(kept))
-            }
+            Some(kept) => crate::detect::release_parents(
+                &repo.bookmark_tips()?,
+                std::slice::from_ref(&kept.commit),
+            ),
             None => repo.parents_of(commit.as_str())?,
         };
         let members = parents
@@ -572,7 +573,11 @@ impl Plan {
             .filter(|parent| reading.members.contains(&parent.commit))
             .cloned()
             .collect();
-        self.carriers = reading.carriers.into_iter().chain(reading.kept).collect();
+        self.carriers = reading
+            .carriers
+            .into_iter()
+            .chain(reading.kept.map(|kept| kept.commit))
+            .collect();
         Ok((parents, members))
     }
 

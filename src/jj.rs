@@ -3467,14 +3467,29 @@ pub enum Measured<'a> {
     /// so what the source resolved over a carrier becomes its own change and
     /// the duplicate keeps it.
     WithoutCarriers(&'a [CommitId]),
+    /// The merge of these commits, none of them a parent of the source: the
+    /// members that the record of a release of plain commits keeps, its
+    /// carrier's recorded members
+    /// ([`crate::release_model::ReleaseReading::measured`]). The source is
+    /// first written again on them with its own tree, so its own change is
+    /// the plain commits' change over the carrier's tree, with what the
+    /// carrier resolved over its members, and the duplicate keeps it, as it
+    /// keeps a fix by hand over a carrier. No plain commit is a parent of
+    /// what is written.
+    Against(&'a [CommitId]),
 }
 
 impl Measured<'_> {
-    /// `source`'s parents that its own change is measured against
-    /// ([`duplicated_from`]).
-    fn parents(self, source: &jj_lib::commit::Commit) -> Vec<JjCommitId> {
+    /// `source`'s parents, or the commits in `repo` that its own change is
+    /// measured against ([`duplicated_from`]).
+    fn parents(
+        self,
+        repo: &Repo,
+        source: &jj_lib::commit::Commit,
+    ) -> Result<Vec<JjCommitId>, JjError> {
         match self {
-            Self::WithoutCarriers(carriers) => without_carriers(source, carriers),
+            Self::WithoutCarriers(carriers) => Ok(without_carriers(source, carriers)),
+            Self::Against(members) => Ok(resolved_parents(repo, members)?.1),
         }
     }
 }
@@ -3641,7 +3656,7 @@ fn built_release(
         });
     };
     let source = repo.commit(source.as_str())?;
-    let measured = write.measured.parents(&source);
+    let measured = write.measured.parents(repo, &source)?;
     let (written, unions, _) =
         duplicated_from(tx, (&source, write.message), measured, (&parent_ids, None))?;
     Ok(BuiltRelease {
@@ -4150,20 +4165,25 @@ type Duplicated = (
 );
 
 /// [`duplicated_release`] of `source`, its own change measured against the
-/// merge of `measured`: its parents less its carriers ([`without_carriers`]).
+/// merge of `measured` ([`Measured`]): its parents less its carriers
+/// ([`without_carriers`]), or the members that the record of a release of
+/// plain commits keeps.
 ///
 /// A duplicate replays the source's own change, its tree against the merge
 /// of its parents, onto the new parents. With a carrier among those parents
 /// the merge already holds every resolution the carrier holds, so the
 /// source's own change is empty there and a duplicate onto the members alone
-/// loses them. So a source whose parents are not `measured` is first written
-/// again as an in-between commit on `measured` with its own tree, description
-/// and author, which makes those resolutions its own change; that commit is
-/// duplicated; and it is recorded abandoned in the same transaction, so the
-/// write still leaves one new visible commit. A new commit, never a rewrite
-/// of the source: a rewrite would record the source rewritten and move
-/// everything resting on it, a working copy included. `parents` are the
-/// new parents, as [`duplicated_release`] takes them.
+/// loses them; a release of plain commits has its plain commits as parents,
+/// and a duplicate onto its members would lose every plain commit's change
+/// but the last. So a source whose parents are not `measured` is first
+/// written again as an in-between commit on `measured` with its own tree,
+/// description and author, which makes those resolutions, or that change,
+/// its own change; that commit is duplicated; and it is recorded abandoned
+/// in the same transaction, so the write still leaves one new visible
+/// commit. A new commit, never a rewrite of the source: a rewrite would
+/// record the source rewritten and move everything resting on it, a working
+/// copy included. `parents` are the new parents, as [`duplicated_release`]
+/// takes them.
 fn duplicated_from(
     tx: &mut Transaction,
     (source, message): (&jj_lib::commit::Commit, Option<&str>),

@@ -1247,8 +1247,11 @@ fn cut_record(entry: &Entry) -> Option<RecordedCut> {
 /// ([`carrier_label`]), and no member parent: the shape that `knives release
 /// cut` writes for it, and no other cut event has. Every reader of the
 /// record reads it by this one test: [`cut_record`], which reads it as a cut
-/// with no member parent, [`EarlierWrites::read`], which keeps its commit as
-/// the earlier write an edit composes on, and the readers of its fix by hand.
+/// with no member parent, [`EarlierWrites::read`], which keeps its commit,
+/// its carrier and its members for the release in hand at it
+/// ([`read_release_in_hand`]), [`CompositionBaseline::read`], which reads a
+/// drop from its members ([`CompositionBaseline::removal`]), and the readers
+/// of its fix by hand.
 ///
 /// `knives release cut` records a published release of a fixed branch whose
 /// history reaches a recorded write only through commits of one parent each
@@ -1501,7 +1504,7 @@ fn write_positions(entries: &[Entry], release: &str) -> Vec<(usize, RecordedWrit
 /// in, decides only where history cannot: where this repository does not
 /// hold one of the two commits, or neither is in the other's history (an
 /// edit composes its members afresh, so it holds no earlier write but a
-/// recorded release of plain commits it composes on,
+/// recorded release of plain commits an `include` composes on,
 /// [`read_release_in_hand`]). So the record of a release published under a
 /// newer write and recorded after it, a release the ledger missed (`knives
 /// release cut --at`), reads as older than that write to every reader of the
@@ -2172,11 +2175,21 @@ pub struct EarlierWrites {
     /// parent made on top of the release, no event recording it
     /// ([`Self::push_published`]).
     on_top: Option<CommitId>,
-    /// Every commit a recorded cut event records as a release of plain
-    /// commits on a recorded write ([`plain_commits_carrier`]): the release
-    /// in hand at one of them is the earlier write its next composition
-    /// carries ([`read_release_in_hand`]).
-    plain: Vec<CommitId>,
+    /// Every release that a recorded cut event records as a release of
+    /// plain commits on a recorded write ([`plain_commits_carrier`]), with
+    /// the members its record keeps: the release in hand at one of them
+    /// reads as those members, and an `include` composes on it
+    /// ([`read_release_in_hand`]).
+    plain: Vec<PlainRecord>,
+}
+
+/// The record of a release of plain commits that [`EarlierWrites`] holds:
+/// the release and its carrier, and the members its record keeps
+/// ([`recorded_write_members`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlainRecord {
+    release: RecordedPlainRelease,
+    members: Vec<CommitId>,
 }
 
 impl EarlierWrites {
@@ -2196,10 +2209,19 @@ impl EarlierWrites {
             {
                 writes.changes.push(change.to_owned());
             }
-            if plain_commits_carrier(entry, release).is_some()
-                && !writes.plain.contains(&write.commit)
+            if let Some(carrier) = plain_commits_carrier(entry, release)
+                && !writes
+                    .plain
+                    .iter()
+                    .any(|plain| plain.release.commit == write.commit)
             {
-                writes.plain.push(write.commit.clone());
+                writes.plain.push(PlainRecord {
+                    release: RecordedPlainRelease {
+                        commit: write.commit.clone(),
+                        carrier,
+                    },
+                    members: recorded_write_members(entry, release),
+                });
             }
             if !writes.recorded.contains(&write.commit) {
                 writes.recorded.push(write.commit);
@@ -2547,6 +2569,12 @@ pub struct CompositionBaseline {
     /// record of a release the ledger missed reads members only against the
     /// writes in that release's history ([`Self::read_against_history_of`]).
     pub read_against: Option<Vec<bool>>,
+    /// For each of [`Self::writes`], in its order, whether its event is the
+    /// record of a release of plain commits ([`plain_commits_carrier`]):
+    /// its members are its carrier's recorded members, which it keeps and
+    /// merges as no parent, and a drop is read from them
+    /// ([`Self::removal`]). A write past its end is no such record.
+    pub plain_records: Vec<bool>,
 }
 
 impl CompositionBaseline {
@@ -2555,20 +2583,24 @@ impl CompositionBaseline {
     /// baseline.
     pub fn read(entries: &[Entry], entry: &RepoEntry, except: Option<&str>) -> Self {
         let scheme = entry.release_scheme();
-        let writes: Vec<RecordedCut> = series_write_events(entries, &scheme, except)
-            .map(|(name, event, write)| RecordedCut {
+        let mut writes = Vec::new();
+        let mut plain_records = Vec::new();
+        for (name, event, write) in series_write_events(entries, &scheme, except) {
+            plain_records.push(plain_commits_carrier(event, name).is_some());
+            writes.push(RecordedCut {
                 kind: write.kind,
                 name: name.to_owned(),
                 commit: write.commit,
                 members: recorded_write_members(event, name),
                 parents: recorded_write_parents(event),
-            })
-            .collect();
+            });
+        }
         Self {
             previous_cut: last_series_cut(entries, entry),
             newest_write: writes.first().cloned(),
             writes,
             read_against: None,
+            plain_records,
         }
     }
 
@@ -2618,23 +2650,29 @@ impl CompositionBaseline {
     /// The removing write is the one just after the newest write that lists
     /// `member` ([`RecordedCut::members`]), in the series' one order of
     /// writes, where that listing write has `member` in its parent list
-    /// ([`RecordedCut::parents`]). Both are read from every one of
-    /// [`Self::writes`], whatever [`Self::read_against`] keeps: on the record
-    /// of a release the ledger missed, they are every write recorded before
-    /// that release, so a drop edit that the release's history does not
-    /// hold, as after the fast-forward recipe, still removed the member.
-    /// Every write after the listing write leaves `member` out of its list,
-    /// but one of them includes it again where the history of one of its
-    /// member parents holds it ([`RecordedCut::member_parents`]), such as a
-    /// branch built on it; a carrier is no member parent, so a carrier's
-    /// history never ends a drop. Whether a later write does, and whether the
-    /// history of one of the removing write's remaining parents, a carrier
-    /// among them, still holds `member`, either of which makes it no drop, is
-    /// read in the clone
-    /// ([`crate::commands::release::uncarried_recorded_members`]). `None`
-    /// where the newest write lists `member`, where no write lists it, and
-    /// where the newest write that lists it keeps it without merging it as a
-    /// parent: a record keeps a member that its commit holds through a
+    /// ([`RecordedCut::parents`]), or is the record of a release of plain
+    /// commits ([`Self::plain_records`]), whose members are its carrier's
+    /// recorded members, merged as no parent: a write after it that leaves
+    /// one out, as a `drop` composed afresh from them does, removed it. Both
+    /// are read from every one of [`Self::writes`], whatever
+    /// [`Self::read_against`] keeps: on the record of a release the ledger
+    /// missed, they are every write recorded before that release, so a drop
+    /// edit that the release's history does not hold, as after the
+    /// fast-forward recipe, still removed the member. Every write after the
+    /// listing write leaves `member` out of its list, but one of them
+    /// includes it again where the history of one of its member parents
+    /// holds it ([`RecordedCut::member_parents`]), such as a branch built on
+    /// it; a carrier is no member parent, so a carrier's history never ends
+    /// a drop. Whether a later write does, and whether the history of one of
+    /// the removing write's remaining parents, a carrier among them, still
+    /// holds `member`, either of which makes it no drop, is read in the
+    /// clone ([`crate::commands::release::uncarried_recorded_members`]): an
+    /// `include` composed on a release of plain commits keeps that release
+    /// as a parent, whose history holds each of its members, so it removes
+    /// none. `None` where the newest write lists `member`, where no write
+    /// lists it, and where the newest write that lists it keeps it without
+    /// merging it as a parent and is no record of a release of plain
+    /// commits: a record keeps a member that its commit holds through a
     /// carrier, and an edit after it, whose event lists only its parents,
     /// stops listing that member without removing it.
     pub fn removal(&self, member: &CommitId) -> Option<(&RecordedCut, &[RecordedCut])> {
@@ -2642,7 +2680,9 @@ impl CompositionBaseline {
             .writes
             .iter()
             .position(|write| write.members.contains(member))?;
-        if !self.writes.get(listed)?.parents.contains(member) {
+        if !self.writes.get(listed)?.parents.contains(member)
+            && self.plain_records.get(listed) != Some(&true)
+        {
             return None;
         }
         let removing = listed.checked_sub(1)?;
@@ -2673,20 +2713,51 @@ impl CompositionBaseline {
 }
 
 /// How one release reads: its members and its carriers ([`read_release`]),
-/// and, read in hand, the earlier write its next composition keeps
-/// ([`read_release_in_hand`]).
+/// and, read in hand, the recorded release of plain commits an `include`
+/// composes on ([`read_release_in_hand`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseReading {
-    /// Each member, in the order a flat cut of them lists its parents.
+    /// Each member, in the order a flat cut of them lists its parents; for
+    /// a recorded release of plain commits, the members its record keeps.
     pub members: Vec<CommitId>,
     /// The parents that are earlier writes of the release's own name
     /// ([`EarlierWrites::carriers`]): never a member.
     pub carriers: Vec<CommitId>,
-    /// The release itself, where [`read_release_in_hand`] reads it as a
-    /// recorded release of plain commits: the earlier write every new
-    /// composition of it keeps as its first parent. `None` for every other
-    /// reading.
-    pub kept: Option<CommitId>,
+    /// The release itself, with its carrier, where [`read_release_in_hand`]
+    /// reads it as a recorded release of plain commits: the earlier write an
+    /// edit that changes none of its members, an `include`, keeps as its
+    /// first parent. `None` for every other reading.
+    pub kept: Option<RecordedPlainRelease>,
+}
+
+impl ReleaseReading {
+    /// What a write that composes the release from [`Self::members`]
+    /// measures the release's own change against ([`jj::Measured`]): its
+    /// parents less its carriers, or, for a recorded release of plain
+    /// commits, which merges none of its members, those members, so that
+    /// the write keeps the plain commits' change over the carrier, as it
+    /// keeps a fix by hand over a carrier, with no plain commit among its
+    /// parents.
+    pub fn measured(&self) -> jj::Measured<'_> {
+        if self.kept.is_some() {
+            jj::Measured::Against(&self.members)
+        } else {
+            jj::Measured::WithoutCarriers(&self.carriers)
+        }
+    }
+}
+
+/// A recorded release of plain commits on a recorded write
+/// ([`plain_commits_carrier`]), as [`read_release_in_hand`] reads the
+/// release in hand at it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedPlainRelease {
+    /// The release: the commit its record records, the last of its plain
+    /// commits.
+    pub commit: CommitId,
+    /// The recorded write the plain commits are on, its record's carrier:
+    /// every plain commit descends from it.
+    pub carrier: CommitId,
 }
 
 /// What `commit` reads as: its parents, the carriers among them left out
@@ -2714,24 +2785,34 @@ pub fn read_release(
 ///
 /// Such a release merges no member. Its parents are plain commits, which no
 /// knives write composed and its record lists as no member; its members are
-/// those of the recorded write below them, which it holds through its own
-/// history. So it reads as no member and no carrier, and as the earlier
-/// write its next composition carries ([`ReleaseReading::kept`]): an edit
-/// composes on it, first, labelled as a carrier, as a cut and an `adopt`
-/// label an earlier write, and so descends from the commit the publish
-/// remote holds and keeps every plain commit's change. Read as a member,
-/// the first plain commit would be moved, dropped or named stale, and a
-/// composition on it would leave out each plain commit between it and the
-/// release.
+/// its carrier's recorded members that its record keeps, which it holds
+/// through its own history. So it reads as those members, no carrier, and
+/// the release itself, kept ([`ReleaseReading::kept`]). An edit that
+/// changes none of them, an `include`, composes on the release, first,
+/// labelled as a carrier, as a cut and an `adopt` label an earlier write,
+/// and so descends from the commit the publish remote holds and keeps every
+/// plain commit's change. An edit that drops, advances or rebases one of
+/// them composes them afresh with that change, as an edit over any write
+/// does, and keeps the plain commits' change over the carrier, as it keeps
+/// an `adopt`'s fix by hand ([`ReleaseReading::measured`]); it does not
+/// descend from the release, so its push takes the fast-forward recipe.
+/// Read as a member, the first plain commit would be moved, dropped or
+/// named stale, and a composition on it would leave out each plain commit
+/// between it and the release; no plain commit is ever a member or a
+/// parent of such a write.
 pub fn read_release_in_hand(
     repo: &Repo,
     (writes, commit): (&EarlierWrites, &CommitId),
 ) -> Result<ReleaseReading, jj::JjError> {
-    if writes.plain.contains(commit) {
+    if let Some(plain) = writes
+        .plain
+        .iter()
+        .find(|plain| plain.release.commit == *commit)
+    {
         return Ok(ReleaseReading {
-            members: Vec::new(),
+            members: plain.members.clone(),
             carriers: Vec::new(),
-            kept: Some(commit.clone()),
+            kept: Some(plain.release.clone()),
         });
     }
     read_release(repo, (writes, commit))

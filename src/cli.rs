@@ -733,7 +733,11 @@ pub enum ReleaseAction {
     /// through commits of one parent each, is recorded as one cut whose
     /// carrier is that write and whose members are that write's, with the
     /// change of those commits over that write, file by file, as a fix by
-    /// hand that every later cut holds as it holds an `adopt`'s. A merge that
+    /// hand that every later cut holds as it holds an `adopt`'s. Every edit
+    /// reads its members as that write's: `include` composes on it, and
+    /// `drop`, `advance` and `rebase` compose those members afresh with the
+    /// change of those commits kept, no plain commit a parent or a member,
+    /// so their push takes the fast-forward recipe. A merge that
     /// no event records between them refuses it and names that merge's
     /// `--at`. The same commits that nothing publishes are no release: one
     /// commit on the write stays `adopt`'s to record.
@@ -743,8 +747,10 @@ pub enum ReleaseAction {
     /// held that the commit lacks is the member's. Where this repository
     /// does not hold that write, the cut is refused and names its fetch. A
     /// member that a recorded write removed from the parent list of the write
-    /// before it, that the history of no remaining parent of that write
-    /// holds, and that no later write includes again, as a member parent or
+    /// before it, or, where that is the record of a release of plain
+    /// commits, from the members it keeps, its carrier's, that the history
+    /// of no remaining parent of that write holds, and that no later write
+    /// includes again, as a member parent or
     /// in the history of one such as a branch built on it, read in this
     /// repository, is a drop, which `--allow-drop` names: it is not read
     /// against a write that lists it, nor lost because a carrier's history
