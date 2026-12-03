@@ -4978,10 +4978,17 @@ fn an_advance_over_a_recorded_release_of_plain_commits_moves_the_member_and_keep
 fn a_rebase_over_a_recorded_release_of_plain_commits_moves_its_members_and_keeps_the_plain_commits()
 {
     // Given: [`plain_release_of_two_members`]; then the upstream trunk
-    // moved.
+    // moved; then `knives start`, which writes the checkout's rebase rule,
+    // as the tagged-release rows of `tests/release_rebase.rs` run it.
     let (lab, home, [_w0, c1, p], [alpha, beta]) = plain_release_of_two_members();
     lab.advance_upstream("upstream moved\n");
     let trunk = commit_at(&lab, "main@upstream");
+    let started = lab::knives_start(&lab, &home, "feat/gamma");
+    assert!(
+        started.status.success(),
+        "fixture: knives start: {}",
+        both(&started)
+    );
 
     // When: `rebase main@upstream` runs over P.
     let rebase = knives_release(&lab, &home, &["rebase", "main@upstream"]);
