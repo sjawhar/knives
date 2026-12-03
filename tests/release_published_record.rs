@@ -6014,3 +6014,118 @@ fn a_member_dropped_again_stays_out_of_an_advance() {
         "{parents:?}"
     );
 }
+
+#[test]
+fn a_member_brought_back_through_a_carrier_is_no_drop_of_a_release_published_on_it() {
+    // Given: [`member_brought_back_by_a_branch_built_on_it`] where
+    // `feat/alpha-next` lacks only `alpha two`, a line that A already
+    // lacked, E2 pushed; then `feat/z`, a new member off the trunk, and P,
+    // published by hand as a merge of E2, its carrier, and `feat/z`, so P
+    // lacks `alpha two` too.
+    let (lab, home, e2, alpha) = member_brought_back_by_a_branch_built_on_it(false);
+    commit_files(&lab, "feat/z", "main@origin", &[("z.txt", "z\n")]);
+    let p = compose(&lab, &[e2.as_str(), "feat/z"], |_| {});
+    assert_eq!(publish(&lab), p, "fixture: P is the published commit");
+
+    // When: a plain cut runs.
+    let recorded = knives_release(&lab, &home, &["cut"]);
+    let out = both(&recorded);
+
+    // Then: `feat/alpha-next`, which E2 lists, is a kept member of P through
+    // its carrier E2: the trunk does not hold it, and no member parent of P
+    // rewrites it. So it still brings `feat/alpha` back for P: `feat/alpha`
+    // is no drop, and is read line by line against A, which already lacked
+    // `alpha two`. The cut records P, keeps `feat/alpha` a member, and names
+    // it neither dropped nor lost.
+    assert!(went_ahead(&recorded), "{out}");
+    let event = newest_event(&home);
+    assert_eq!(
+        event.evidence.first(),
+        Some(&p.as_str().to_owned()),
+        "{out}"
+    );
+    assert!(records_member(&event, &alpha), "{event:?}");
+    assert!(!records_dropped(&event, &alpha), "{event:?}");
+    assert!(!records_lost(&event, &alpha), "{event:?}");
+}
+
+#[test]
+fn a_carrier_member_that_a_member_parent_rewrites_brings_no_dropped_member_back() {
+    // Given: W0, the first cut of `feat/m` (`m one`, `m two`) and `feat/n`,
+    // pushed; then E1, `drop feat/m`; E2, `include feat/x`, a branch built
+    // on `feat/m` (`X_old`), pushed; then `feat/x` rewritten by hand off
+    // `feat/m` onto the trunk (`X_new`, the same change, so a rewrite that
+    // stands for `X_old`); then P, published by hand as a merge of E2, its
+    // carrier, and `X_new`, with `m.txt` taken out.
+    let lab = Lab::new();
+    lab.branch("feat/m", "m.txt", "m one\nm two\n");
+    lab.branch("feat/n", "n.txt", "n\n");
+    let m = commit_at(&lab, "feat/m");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        first.status.success(),
+        "fixture: the first cut: {}",
+        both(&first)
+    );
+    publish(&lab);
+    let e1 = knives_release(&lab, &home, &["drop", "feat/m", "--why", "withdrawn"]);
+    assert!(e1.status.success(), "fixture: E1: {}", both(&e1));
+    let x_old = commit_on(&lab, "feat/x", "feat/m", "x.txt");
+    let included = knives_release(&lab, &home, &["include", "feat/x"]);
+    assert!(
+        included.status.success(),
+        "fixture: E2: {}",
+        both(&included)
+    );
+    let e2 = publish(&lab);
+    lab.jj_work(["rebase", "-r", "feat/x", "-d", "main@origin"]);
+    let x_new = commit_at(&lab, "feat/x");
+    let checkout = lab.work_path();
+    assert_eq!(
+        lab.revision(checkout, x_new.as_str(), "change_id"),
+        lab.revision(checkout, x_old.as_str(), "change_id"),
+        "fixture: X_new is a rewrite of X_old, the same change"
+    );
+    let holds_m = knives::jj::Repo::open(checkout)
+        .expect("open work checkout")
+        .is_ancestor(&m, &x_new);
+    assert!(
+        matches!(holds_m, Ok(false)),
+        "fixture: X_new's history does not hold `feat/m`: {holds_m:?}"
+    );
+    // The rebase moved the local `integration` too, off `X_old`; the publish
+    // remote still holds E2, the commit P merges.
+    let rebased = commit_at(&lab, "integration");
+    let p = compose(&lab, &[e2.as_str(), x_new.as_str()], |work| {
+        std::fs::remove_file(work.join("m.txt")).expect("remove m.txt");
+    });
+    if rebased != e2 {
+        lab.jj_work(["abandon", rebased.as_str()]);
+    }
+    assert_eq!(publish(&lab), p, "fixture: P is the published commit");
+    assert!(
+        !has_file(&lab, p.as_str(), "m.txt"),
+        "fixture: P lacks `m.txt`"
+    );
+    let before = entries(&home).len();
+
+    // When: a plain cut runs.
+    let refused = knives_release(&lab, &home, &["cut"]);
+    let out = both(&refused);
+
+    // Then: `X_old`, which E2 lists, is a candidate kept member of P, but
+    // P's member parent `X_new` rewrites it, so it is read as `X_new`, whose
+    // history does not hold `feat/m`: it brings nothing back, and a
+    // carrier's ancestry alone cancels no drop. So `feat/m` is still a drop
+    // for P: the cut is refused, naming `feat/m` a drop that `--allow-drop`
+    // states, and writes nothing.
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    let stated = format!("--allow-drop {}", m.short());
+    assert!(
+        out.lines()
+            .any(|line| line.starts_with("  name each drop: ") && line.contains(&stated)),
+        "{out}"
+    );
+    assert_eq!(entries(&home).len(), before, "{out}");
+}
