@@ -5828,3 +5828,189 @@ fn the_plan_over_a_recorded_release_of_plain_commits_measures_a_branch_as_includ
     );
     assert!(!not_carried(&out).contains(&alpha.short()), "{out}");
 }
+
+#[test]
+fn a_kept_member_the_trunk_holds_is_no_member_of_an_advance_or_the_plan() {
+    // Given: [`a_landed_member_retired_by_rebase`].
+    let (lab, home, _a1, land) = a_landed_member_retired_by_rebase();
+
+    // When: the plan runs over A1.
+    let plan = knives_release(&lab, &home, &[]);
+    let out = both(&plan);
+
+    // Then: `feat/land` has landed: the trunk holds it, so it is no member of
+    // the release in hand, and the plan names neither `feat/land` nor its
+    // commit in any line.
+    assert!(
+        !out.contains("feat/land") && !out.contains(land.short()),
+        "{out}"
+    );
+
+    // Given: a new commit on `feat/alpha`, past A1's member parent.
+    commit_files(
+        &lab,
+        "feat/alpha",
+        "feat/alpha",
+        &[("alpha-next.txt", "alpha next\n")],
+    );
+
+    // When: `advance feat/alpha` runs over A1.
+    let advanced = knives_release(&lab, &home, &["advance", "feat/alpha"]);
+    let out = both(&advanced);
+
+    // Then: the advance composes afresh from the members of the release in
+    // hand, which `feat/land` is not: the edit neither merges it nor lists it
+    // as a member parent.
+    assert!(advanced.status.success(), "{out}");
+    let edit = newest_event(&home);
+    assert_edit_at_integration(&lab, &edit);
+    assert!(!recorded_member_parents(&edit).contains(&land), "{edit:?}");
+    assert!(
+        !release_parents(&lab, "integration").contains(&land),
+        "{edit:?}"
+    );
+}
+
+#[test]
+fn a_kept_member_a_member_parent_rewrites_is_read_as_that_parent_by_include_and_the_plan() {
+    // Given: [`a_member_rewritten_by_hand_over_its_carrier`].
+    let (lab, home, _p, [x_old, x_new], b) = a_member_rewritten_by_hand_over_its_carrier();
+
+    // When: the plan runs over P.
+    let plan = knives_release(&lab, &home, &[]);
+    let out = both(&plan);
+
+    // Then: `X_old`, the member P keeps, is read as `X_new`, the member
+    // parent that rewrites it, so the plan names `X_old`'s commit in no line.
+    assert!(!out.contains(x_old.short()), "{out}");
+
+    // Given: `feat/y`, a new member that merges nothing.
+    let y = commit_files(&lab, "feat/y", "main@origin", &[("y.txt", "y\n")]);
+
+    // When: `include feat/y` runs over P.
+    let included = knives_release(&lab, &home, &["include", "feat/y"]);
+    let out = both(&included);
+
+    // Then: the edit's member parents are `X_new`, `feat/b` and `feat/y`, and
+    // `X_old` is no parent of it.
+    assert!(included.status.success(), "{out}");
+    let edit = newest_event(&home);
+    assert_edit_at_integration(&lab, &edit);
+    let mut members = vec![x_new, b, y];
+    members.sort();
+    assert_eq!(recorded_member_parents(&edit), members, "{edit:?}");
+    assert!(
+        !release_parents(&lab, "integration").contains(&x_old),
+        "{edit:?}"
+    );
+}
+
+/// W0, the first cut of `feat/m` (`m one`, `m two`) and `feat/n`, pushed;
+/// then E1, `drop feat/m`; E2, `include feat/m-next`, a branch built on
+/// `feat/m`; E3, `drop feat/m-next`; then releases.md's fast-forward recipe,
+/// which gives A3 the member `feat/n` and W0 as carrier, adopts it and pushes
+/// it; then the cut with `--allow-drop <feat/m>`, which records A3 with
+/// `feat/m` dropped. Returns the lab, its home and the commits of `feat/m`,
+/// `feat/m-next` and `feat/n`.
+fn a_member_dropped_again_after_a_branch_built_on_it() -> (Lab, tempfile::TempDir, [CommitId; 3]) {
+    let lab = Lab::new();
+    lab.branch("feat/m", "m.txt", "m one\nm two\n");
+    lab.branch("feat/n", "n.txt", "n\n");
+    let m = commit_at(&lab, "feat/m");
+    let n = commit_at(&lab, "feat/n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        first.status.success(),
+        "fixture: the first cut: {}",
+        both(&first)
+    );
+    publish(&lab);
+    let e1 = knives_release(&lab, &home, &["drop", "feat/m", "--why", "withdrawn"]);
+    assert!(e1.status.success(), "fixture: E1: {}", both(&e1));
+    let m_next = commit_on(&lab, "feat/m-next", "feat/m", "m-next.txt");
+    let e2 = knives_release(&lab, &home, &["include", "feat/m-next"]);
+    assert!(e2.status.success(), "fixture: E2: {}", both(&e2));
+    let e3 = knives_release(&lab, &home, &["drop", "feat/m-next", "--why", "withdrawn"]);
+    assert!(e3.status.success(), "fixture: E3: {}", both(&e3));
+    let a3 = recipe_publish(&lab, &home);
+    let recorded = knives_release(&lab, &home, &["cut", "--allow-drop", m.short()]);
+    let event = newest_event(&home);
+    assert!(
+        went_ahead(&recorded) && event.evidence.first() == Some(&a3.as_str().to_owned()),
+        "fixture: the cut with `--allow-drop <feat/m>` records A3: {}",
+        both(&recorded)
+    );
+    (lab, home, [m, m_next, n])
+}
+
+#[test]
+fn a_member_dropped_again_is_no_member_of_the_next_include_or_the_plan() {
+    // Given: [`a_member_dropped_again_after_a_branch_built_on_it`].
+    let (lab, home, [m, m_next, n]) = a_member_dropped_again_after_a_branch_built_on_it();
+
+    // When: the plan runs over A3.
+    let plan = knives_release(&lab, &home, &[]);
+    let out = both(&plan);
+
+    // Then: `feat/m`, dropped by E1 and again by E3, is no member of the
+    // release in hand: no line names `feat/m` as a branch, nor its commit.
+    // Each word is read whole, so `feat/m-next`, a local branch of its own,
+    // is not `feat/m`.
+    assert!(!out.contains(m.short()), "{out}");
+    let between_words = |c: char| !(c.is_alphanumeric() || matches!(c, '/' | '-' | '_'));
+    let mut words = out.split(between_words);
+    assert!(!words.any(|word| word == "feat/m"), "{out}");
+
+    // Given: `feat/y`, a new member that merges nothing.
+    let y = commit_files(&lab, "feat/y", "main@origin", &[("y.txt", "y\n")]);
+
+    // When: `include feat/y` runs over A3.
+    let included = knives_release(&lab, &home, &["include", "feat/y"]);
+    let out = both(&included);
+
+    // Then: the edit's member parents are `feat/n` and `feat/y`, and neither
+    // `feat/m` nor `feat/m-next` is a parent of it.
+    assert!(included.status.success(), "{out}");
+    let edit = newest_event(&home);
+    assert_edit_at_integration(&lab, &edit);
+    let mut members = vec![n, y];
+    members.sort();
+    assert_eq!(recorded_member_parents(&edit), members, "{edit:?}");
+    let parents = release_parents(&lab, "integration");
+    assert!(
+        !parents.contains(&m) && !parents.contains(&m_next),
+        "{parents:?}"
+    );
+}
+
+#[test]
+fn a_member_dropped_again_stays_out_of_an_advance() {
+    // Given: [`a_member_dropped_again_after_a_branch_built_on_it`]; then a
+    // new commit on `feat/n`, past A3's member parent.
+    let (lab, home, [m, m_next, _n]) = a_member_dropped_again_after_a_branch_built_on_it();
+    let moved = commit_files(&lab, "feat/n", "feat/n", &[("n.txt", "n\nn two\n")]);
+
+    // When: `advance feat/n` runs over A3.
+    let advanced = knives_release(&lab, &home, &["advance", "feat/n"]);
+    let out = both(&advanced);
+
+    // Then: the advance composes afresh from the members of the release in
+    // hand, `feat/n` alone: the edit's one member parent is `feat/n`'s new
+    // tip, and neither `feat/m` nor `feat/m-next` is a member parent or a
+    // parent of it.
+    assert!(advanced.status.success(), "{out}");
+    let edit = newest_event(&home);
+    assert_edit_at_integration(&lab, &edit);
+    let members = recorded_member_parents(&edit);
+    assert_eq!(members, std::slice::from_ref(&moved), "{edit:?}");
+    assert!(
+        !members.contains(&m) && !members.contains(&m_next),
+        "{edit:?}"
+    );
+    let parents = release_parents(&lab, "integration");
+    assert!(
+        !parents.contains(&m) && !parents.contains(&m_next),
+        "{parents:?}"
+    );
+}
