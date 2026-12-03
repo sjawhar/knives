@@ -902,8 +902,8 @@ fn a_landing_on_the_carrier_never_answers_for_a_member_under_it() {
 fn a_fresh_composition_is_refused_until_pushed_then_its_record_refuses_a_new_members_lost_line() {
     // Given: W1, a cut of `feat/alpha`, pushed; then `integration` composed
     // afresh by hand of `feat/alpha` and `feat/gamma` (five lines), its third
-    // line left out, and not pushed: dc16713e's shape, a composition that
-    // does not descend from the published W1.
+    // line left out, and not pushed: a composition that does not descend
+    // from the published W1.
     let lab = Lab::new();
     lab.branch("feat/alpha", "alpha.txt", "alpha\n");
     let home = fixed_home(&lab);

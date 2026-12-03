@@ -1027,6 +1027,20 @@ pub struct RecordedCut {
     pub parents: Vec<CommitId>,
 }
 
+impl RecordedCut {
+    /// The member parents the event records: each of [`Self::parents`] that
+    /// it records as a member too ([`Self::members`]). A carrier, which the
+    /// parent set labels ([`carrier_label`]), is an earlier write of the
+    /// release and never a member, so it is none of them. A later write
+    /// includes a removed member again only through one of these
+    /// ([`CompositionBaseline::removal`]).
+    pub fn member_parents(&self) -> impl Iterator<Item = &CommitId> {
+        self.parents
+            .iter()
+            .filter(|parent| self.members.contains(parent))
+    }
+}
+
 /// The parent set a cut or edit records: each parent with every carried branch
 /// at its commit when the record was written.
 ///
@@ -1661,14 +1675,15 @@ pub fn recorded_write_members(event: &Entry, release: &str) -> Vec<CommitId> {
     event_members(event, |parent| parent.branches.contains(&carrier))
 }
 
-/// The parent list that `event`, a cut or edit event, records: its recorded
-/// parents ([`Entry::parents`]), a carrier among them under its label. A
-/// member that it keeps without merging it, such as one that a record's
-/// commit holds through its carrier, is in its evidence alone
-/// ([`recorded_write_members`]), never in this list. An event that an older
-/// knives wrote without its parents lists them in its evidence alone, after
-/// the write.
-fn recorded_write_parents(event: &Entry) -> Vec<CommitId> {
+/// The parent list that `event`, a cut or edit event, records.
+///
+/// It is its recorded parents ([`Entry::parents`]), a carrier among them
+/// under its label. A member that it keeps without merging it, such as one
+/// that a record's commit holds through its carrier, is in its evidence
+/// alone ([`recorded_write_members`]), never in this list. An event that an
+/// older knives wrote without its parents lists them in its evidence alone,
+/// after the write.
+pub fn recorded_write_parents(event: &Entry) -> Vec<CommitId> {
     if event.parents.is_empty() {
         return event
             .evidence
@@ -2504,7 +2519,8 @@ pub fn last_series_cut(entries: &[Entry], entry: &RepoEntry) -> Option<RecordedC
 /// `include` added after it. Each member of either record is read against
 /// the newest recorded write of the series that lists it
 /// ([`Self::listing_write`]), from every write of the series
-/// ([`Self::writes`]).
+/// ([`Self::writes`]) that [`Self::read_against`] keeps, and a drop is read
+/// from every one of them ([`Self::removal`]).
 #[derive(Debug)]
 pub struct CompositionBaseline {
     pub previous_cut: Option<RecordedCut>,
@@ -2526,6 +2542,11 @@ pub struct CompositionBaseline {
     /// records ([`recorded_write_members`]), whether or not this repository
     /// holds its commit. The first is [`Self::newest_write`].
     pub writes: Vec<RecordedCut>,
+    /// For each of [`Self::writes`], in its order, whether a member is read
+    /// against it ([`Self::listing_write`]): `None` where every one is. The
+    /// record of a release the ledger missed reads members only against the
+    /// writes in that release's history ([`Self::read_against_history_of`]).
+    pub read_against: Option<Vec<bool>>,
 }
 
 impl CompositionBaseline {
@@ -2547,6 +2568,7 @@ impl CompositionBaseline {
             previous_cut: last_series_cut(entries, entry),
             newest_write: writes.first().cloned(),
             writes,
+            read_against: None,
         }
     }
 
@@ -2566,39 +2588,56 @@ impl CompositionBaseline {
     }
 
     /// The newest recorded write that lists `member`: the first of
-    /// [`Self::writes`] whose event records it as a member, whether or not
-    /// this repository holds its commit. It is what the member is read
-    /// against: a line of it that this write already lacked is that write's,
-    /// carried forward, and never charged to a later release again, and a
-    /// line it held is still the member's. So an edit that stopped listing
-    /// the member, as an edit event lists only its parents, does not make
-    /// the member's older losses new ones. `None` where no write lists it.
+    /// [`Self::writes`] that [`Self::read_against`] keeps whose event
+    /// records it as a member, whether or not this repository holds its
+    /// commit. It is what the member is read against: a line of it that this
+    /// write already lacked is that write's, carried forward, and never
+    /// charged to a later release again, and a line it held is still the
+    /// member's. So an edit that stopped listing the member, as an edit event
+    /// lists only its parents, does not make the member's older losses new
+    /// ones. `None` where no such write lists it.
     pub fn listing_write(&self, member: &CommitId) -> Option<&RecordedCut> {
         self.writes
             .iter()
-            .find(|write| write.members.contains(member))
+            .enumerate()
+            .find(|(at, write)| {
+                write.members.contains(member)
+                    && self
+                        .read_against
+                        .as_ref()
+                        .is_none_or(|kept| kept.get(*at) == Some(&true))
+            })
+            .map(|(_, write)| write)
     }
 
-    /// The recorded write that removed `member`, where one did and no later
-    /// write lists it again: what makes `member` a drop for the release
-    /// being checked, read from the parent lists that the ledger records,
-    /// never from a bookmark.
+    /// The recorded write that removed `member`, where one did, with every
+    /// write after it, newest first: what makes `member` a drop for the
+    /// release being checked, read from the parent lists that the ledger
+    /// records, never from a bookmark.
     ///
-    /// It is the write just after the newest write that lists `member`
-    /// ([`Self::listing_write`]), in the series' one order of writes
-    /// ([`Self::writes`]), where that listing write has `member` in its
-    /// parent list ([`RecordedCut::parents`]). Every write after the listing
-    /// write leaves `member` out, so none includes it again. Whether the
+    /// The removing write is the one just after the newest write that lists
+    /// `member` ([`RecordedCut::members`]), in the series' one order of
+    /// writes, where that listing write has `member` in its parent list
+    /// ([`RecordedCut::parents`]). Both are read from every one of
+    /// [`Self::writes`], whatever [`Self::read_against`] keeps: on the record
+    /// of a release the ledger missed, they are every write recorded before
+    /// that release, so a drop edit that the release's history does not
+    /// hold, as after the fast-forward recipe, still removed the member.
+    /// Every write after the listing write leaves `member` out of its list,
+    /// but one of them includes it again where the history of one of its
+    /// member parents holds it ([`RecordedCut::member_parents`]), such as a
+    /// branch built on it; a carrier is no member parent, so a carrier's
+    /// history never ends a drop. Whether a later write does, and whether the
     /// history of one of the removing write's remaining parents, a carrier
-    /// among them, still holds `member`, which makes it no drop, is read in
-    /// the clone
+    /// among them, still holds `member`, either of which makes it no drop, is
+    /// read in the clone
     /// ([`crate::commands::release::uncarried_recorded_members`]). `None`
     /// where the newest write lists `member`, where no write lists it, and
     /// where the newest write that lists it keeps it without merging it as a
     /// parent: a record keeps a member that its commit holds through a
     /// carrier, and an edit after it, whose event lists only its parents,
     /// stops listing that member without removing it.
-    pub fn removal(&self, member: &CommitId) -> Option<&RecordedCut> {
+    pub fn removal(&self, member: &CommitId) -> Option<(&RecordedCut, &[RecordedCut])> {
         let listed = self
             .writes
             .iter()
@@ -2606,28 +2645,29 @@ impl CompositionBaseline {
         if !self.writes.get(listed)?.parents.contains(member) {
             return None;
         }
-        self.writes.get(listed.checked_sub(1)?)
+        let removing = listed.checked_sub(1)?;
+        Some((self.writes.get(removing)?, self.writes.get(..removing)?))
     }
 
-    /// Leave in [`Self::writes`] only the writes in `commit`'s history, so
-    /// that the record of `commit`, a release the ledger missed that a newer
-    /// recorded write descends from, reads each member against a write that
-    /// release descends from, never against a later one
-    /// ([`Self::listing_write`]). A write this repository does not hold is
-    /// in no history it can read, so it leaves too. One read of `commit`'s
-    /// history answers for every write ([`Repo::in_history_of`]).
-    pub fn keep_writes_in_history_of(
+    /// Read each member against the writes in `commit`'s history alone
+    /// ([`Self::read_against`]), so that the record of `commit`, a release
+    /// the ledger missed that a newer recorded write descends from, reads
+    /// each member against a write that release descends from, never
+    /// against a later one ([`Self::listing_write`]). A write this
+    /// repository does not hold is in no history it can read, so no member
+    /// is read against it either. A drop is still read from every write
+    /// ([`Self::removal`]): the ledger is already as of the write that
+    /// release follows ([`ledger_as_of`]), so they are the writes recorded
+    /// before it, and one that removed a member removed it for that release
+    /// too, though its history does not hold that write. One read of
+    /// `commit`'s history answers for every write ([`Repo::in_history_of`]).
+    pub fn read_against_history_of(
         &mut self,
         repo: &Repo,
         commit: &CommitId,
     ) -> Result<(), jj::JjError> {
         let commits: Vec<&CommitId> = self.writes.iter().map(|write| &write.commit).collect();
-        let kept = repo.in_history_of(&commits, commit)?;
-        self.writes = std::mem::take(&mut self.writes)
-            .into_iter()
-            .zip(kept)
-            .filter_map(|(write, kept)| kept.then_some(write))
-            .collect();
+        self.read_against = Some(repo.in_history_of(&commits, commit)?);
         Ok(())
     }
 }

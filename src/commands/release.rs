@@ -5644,8 +5644,10 @@ pub struct UnreadMember {
 ///
 /// The subject lacks a line of it, and a recorded write removed it
 /// ([`CompositionBaseline::removal`]), where this repository does not hold a
-/// remaining parent of that write ([`ledger_drop`]): nothing here can tell
-/// whether that parent's history holds the member.
+/// commit whose history would make it no drop ([`ledger_drop`]): a remaining
+/// parent of that write, or a member parent of a later write, which would
+/// include it again. Nothing here can tell whether that commit's history
+/// holds the member.
 #[derive(Debug, PartialEq, Eq)]
 pub struct UnprovenDrop {
     pub member: RecordedMember,
@@ -5654,9 +5656,14 @@ pub struct UnprovenDrop {
     pub release: String,
     /// That write.
     pub write: RecordedWrite,
-    /// The first remaining parent of that write that this repository does
-    /// not hold, a ledger entry's evidence: what to fetch.
+    /// The first such commit that this repository does not hold, a ledger
+    /// entry's evidence: what to fetch. It is a remaining parent of that
+    /// write, or a member parent of [`Self::later`].
     pub parent: CommitId,
+    /// The later write whose member parent `parent` is, with its release, a
+    /// ledger entry's subject. `None` where `parent` is a remaining parent of
+    /// the write that removed the member.
+    pub later: Option<(String, RecordedWrite)>,
 }
 
 /// A member whose lines the subject lacks and whose commit it merges.
@@ -5700,9 +5707,10 @@ pub struct CompositionCheck {
     /// [`Self::lost`], except a drop that a recorded write made
     /// ([`Self::removed`]).
     pub dropped: Vec<RecordedMember>,
-    /// The members of [`Self::dropped`] that a recorded write removed, and
-    /// that no remaining parent of that write holds in its history
-    /// ([`ledger_drop`]): each is a drop for every subject, which
+    /// The members of [`Self::dropped`] that a recorded write removed, that
+    /// no remaining parent of that write holds in its history, and that no
+    /// later write includes again, through a member parent whose history
+    /// holds it ([`ledger_drop`]): each is a drop for every subject, which
     /// `--allow-drop` states, though a carrier's history holds it, and none
     /// is read against a write that lists it.
     pub removed: Vec<CommitId>,
@@ -5735,9 +5743,10 @@ pub struct CompositionCheck {
     pub unread: Vec<UnreadMember>,
     /// The recorded members that the subject lacks a line of, that a
     /// recorded write removed, and whose drop nothing here proves, as this
-    /// repository does not hold a remaining parent of that write
+    /// repository does not hold a remaining parent of that write or a member
+    /// parent of a later write, whose history may hold the member
     /// ([`UnprovenDrop`]): the subject is refused, naming the fetch of that
-    /// parent, and no `--allow-drop` names one.
+    /// commit, and no `--allow-drop` names one.
     pub unproven: Vec<UnprovenDrop>,
     /// The fixes by hand that the series holds and the subject lacks at one
     /// of their files or more ([`CompositionDelta::fixes`]), each with the
@@ -6335,18 +6344,21 @@ pub struct CompositionDelta<'a> {
 /// carries it, and this subject does not. Every other member is read from
 /// its fork point with the trunk ([`Repo::change_base`]). One that lacks a
 /// line and that a recorded write removed, which no remaining parent of
-/// that write holds in its history, is a drop ([`ledger_drop`],
+/// that write holds in its history and no later write includes again, as a
+/// member parent or in the history of one, is a drop ([`ledger_drop`],
 /// [`CompositionCheck::removed`]): it is not read against a write that lists
 /// it, and `--allow-drop` states it. Where this repository does not hold
-/// such a remaining parent, nothing proves the drop
-/// ([`CompositionCheck::unproven`]). Every other member that lacks a line
-/// is read against the newest recorded write that lists it
-/// ([`member_reference`]), whichever write the subject follows and whether
-/// that write is the newest: a line that write already lacked is carried
-/// forward, and a line it held that the subject lacks still drops the
-/// member. Ancestry through another parent never stands in for that reading
-/// ([`reaches_any`]). A member that lacks a line where this repository does
-/// not hold that write, and that write is not the newest one, is unread
+/// such a remaining parent or member parent, nothing proves the drop
+/// ([`CompositionCheck::unproven`]). Every other member that lacks a line,
+/// one brought back by a later write among them, is read against the newest
+/// recorded write that lists it ([`member_reference`]), whichever write the
+/// subject follows and whether that write is the newest: a line that write
+/// already lacked is carried forward, and a line it held that the subject
+/// lacks still drops the member. Ancestry through another parent never
+/// stands in for that reading ([`reaches_any`]), and a later write that
+/// brings the member back ends its drop without carrying any of its lines.
+/// A member that lacks a line where this repository does not hold that
+/// write, and that write is not the newest one, is unread
 /// ([`CompositionCheck::unread`]): nothing older stands in for it. A
 /// recorded commit this repository cannot resolve counts as dropped:
 /// unverifiable must not read as carried. So does the newest write itself:
@@ -6470,10 +6482,13 @@ pub fn uncarried_recorded_members(
 /// against the subject, from `base`, lacks a line, beyond that reading.
 ///
 /// A member that a recorded write removed, which no remaining parent of that
-/// write holds in its history, is a drop, read against no write that lists
-/// it ([`ledger_drop`], [`CompositionCheck::removed`]); where this
-/// repository does not hold such a parent, nothing proves the drop
-/// ([`CompositionCheck::unproven`]). A line of any other member that the
+/// write holds in its history and no later write includes again, is a drop,
+/// read against no write that lists it ([`ledger_drop`],
+/// [`CompositionCheck::removed`]); where this repository does not hold such
+/// a remaining parent, or a later write's member parent, nothing proves the
+/// drop ([`CompositionCheck::unproven`]). That is asked first: a drop is read
+/// from the ledger's writes, never from the subject's lines. A line of any
+/// other member, one that a later write brought back among them, that the
 /// newest recorded write that lists it already lacked is that write's,
 /// carried forward, as the audit carries it ([`audit_cut`]): a subject is
 /// held to the members the writes recorded, never to more than the write
@@ -6495,7 +6510,11 @@ fn read_lacking_member(
             check.members.push(lines);
             return Ok(None);
         }
-        LedgerDrop::Unproven { write, parent } => {
+        LedgerDrop::Unproven {
+            write,
+            parent,
+            later,
+        } => {
             check.unproven.push(UnprovenDrop {
                 member: recorded,
                 release: write.name.clone(),
@@ -6503,7 +6522,16 @@ fn read_lacking_member(
                     kind: write.kind,
                     commit: write.commit.clone(),
                 },
-                parent,
+                parent: parent.clone(),
+                later: later.map(|later| {
+                    (
+                        later.name.clone(),
+                        RecordedWrite {
+                            kind: later.kind,
+                            commit: later.commit.clone(),
+                        },
+                    )
+                }),
             });
             check.members.push(lines);
             return Ok(None);
@@ -6534,19 +6562,23 @@ fn read_lacking_member(
 /// Whether a recorded member that the subject lacks a line of is a drop
 /// that a recorded write made ([`ledger_drop`]).
 enum LedgerDrop<'b> {
-    /// No recorded write removed it, or a remaining parent of the write that
-    /// did holds it in its history: no drop, and it is read against the
-    /// newest recorded write that lists it ([`member_reference`]).
+    /// No recorded write removed it, a remaining parent of the write that
+    /// did holds it in its history, or a later write includes it again: no
+    /// drop, and it is read against the newest recorded write that lists it
+    /// ([`member_reference`]).
     NoDrop,
-    /// A recorded write removed it, and no remaining parent of that write
-    /// holds it in its history.
+    /// A recorded write removed it, no remaining parent of that write holds
+    /// it in its history, and no later write includes it again.
     Drop,
-    /// A recorded write, `write`, removed it, and no remaining parent of it
-    /// that this repository holds holds the member; `parent`, a remaining
-    /// parent this repository does not hold, may: nothing proves the drop.
+    /// A recorded write, `write`, removed it, and no commit that this
+    /// repository holds whose history would make it no drop holds the
+    /// member; `parent`, such a commit that this repository does not hold,
+    /// may: a remaining parent of `write` where `later` is `None`, else a
+    /// member parent of `later`, a write after it. Nothing proves the drop.
     Unproven {
         write: &'b RecordedCut,
-        parent: CommitId,
+        parent: &'b CommitId,
+        later: Option<&'b RecordedCut>,
     },
 }
 
@@ -6555,33 +6587,50 @@ enum LedgerDrop<'b> {
 /// from a bookmark ([`LedgerDrop`]).
 ///
 /// It is one where a recorded write removed it from the parent list of the
-/// write before it and no later write lists it again
-/// ([`CompositionBaseline::removal`]), and the Git history of no remaining
-/// parent of that write, read in this repository, holds it. A remaining
-/// parent that holds it still carries it, so its lost line is a loss. A
-/// drop is stated with `--allow-drop` in every clone, whether or not the
-/// clone holds the writes that listed and removed the member: their parent
-/// lists are the ledger's. Where this repository does not hold a remaining
+/// write before it ([`CompositionBaseline::removal`]), the Git history of no
+/// remaining parent of that write holds it, and no later write of the series
+/// before the release being checked includes it again: none has a member
+/// parent ([`RecordedCut::member_parents`]) whose history holds it, such as a
+/// branch built on it. Each history is read in this repository. A remaining
+/// parent that holds it still carries it, so its lost line is a loss. A later
+/// write that holds it brought it back, so it is read again line by line
+/// against the newest recorded write that lists it ([`member_reference`]).
+/// A carrier of a later write is no member parent: its history neither ends
+/// a drop nor proves that the member is carried. A drop is stated with
+/// `--allow-drop` in every clone, whether or not the clone holds the writes
+/// that listed and removed the member: their parent lists are the ledger's.
+/// Where this repository does not hold such a remaining parent or member
 /// parent, and none it holds holds the member, nothing proves the drop.
 fn ledger_drop<'b>(
     repo: &Repo,
     baseline: &'b CompositionBaseline,
     member: &CommitId,
 ) -> Result<LedgerDrop<'b>, jj::JjError> {
-    let Some(write) = baseline.removal(member) else {
+    let Some((write, later)) = baseline.removal(member) else {
         return Ok(LedgerDrop::NoDrop);
     };
+    // Each commit whose history makes the member no drop where it holds
+    // it, with the later write whose member parent it is: the removing
+    // write's remaining parents, then each later write's member parents,
+    // the oldest write first.
+    let remaining = write.parents.iter().map(|parent| (parent, None));
+    let brought_back = later.iter().rev().flat_map(|after| {
+        after
+            .member_parents()
+            .map(move |parent| (parent, Some(after)))
+    });
     let mut absent = None;
-    for parent in &write.parents {
+    for (parent, later) in remaining.chain(brought_back) {
         if repo.resolve_commit(parent.as_str()).is_err() {
-            absent.get_or_insert(parent);
+            absent.get_or_insert((parent, later));
         } else if repo.is_ancestor(member, parent)? {
             return Ok(LedgerDrop::NoDrop);
         }
     }
-    let found = absent.map_or(LedgerDrop::Drop, |parent| LedgerDrop::Unproven {
+    let found = absent.map_or(LedgerDrop::Drop, |(parent, later)| LedgerDrop::Unproven {
         write,
-        parent: parent.clone(),
+        parent,
+        later,
     });
     Ok(found)
 }
