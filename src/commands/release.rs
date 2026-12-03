@@ -6301,10 +6301,14 @@ pub struct CompositionDelta<'a> {
     pub parents: &'a [CommitId],
     /// The members of the release being checked beyond [`Self::parents`],
     /// its member parents: each member that its record keeps through its
-    /// carrier, by the rule of the members of the release in hand
-    /// ([`crate::release_model::read_release_in_hand`]). A later write's
-    /// member parent ends a drop only where it is one of these or of
-    /// [`Self::parents`] ([`ledger_drop`]).
+    /// carrier, or, for a release that no event records yet, each member
+    /// that its carriers list and that is not still removed, by the rule of
+    /// the members of the release in hand
+    /// ([`crate::release_model::read_release_in_hand`]). Neither is a member
+    /// parent. A later write's member parent ends a drop only where it is
+    /// one of these or of [`Self::parents`] ([`ledger_drop`]); the member
+    /// brought back is then read line by line, so a carrier's ancestry alone
+    /// cancels no drop and excuses no lost line.
     pub kept: &'a [CommitId],
     /// The audit's base: what every current member forks from. A recorded
     /// member that is an ancestor of it entered the cut through the base — how

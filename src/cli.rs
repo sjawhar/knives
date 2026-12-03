@@ -763,11 +763,16 @@ pub enum ReleaseAction {
     /// parent and ends no drop, and a later write's member parent ends it
     /// only while it is still a member of the release being checked: a drop,
     /// an `include` of a branch built on the member and a `drop` of that
-    /// branch leave a drop. A member brought back is read again line by line
-    /// against the newest recorded write that lists it. Where this repository does not
-    /// hold such a remaining parent or member parent, nothing proves the
-    /// drop: the cut is refused, names the fetch of that commit, and
-    /// `--allow-drop` does not waive it. Any other member the commit merges,
+    /// branch leave a drop. The commit being recorded, which no event
+    /// records yet, has as members its member parents and those its
+    /// carrier's write lists that the trunk does not hold, that no later
+    /// write removed, and that no member parent of it rewrites. A member
+    /// brought back is read again line by line against the newest recorded
+    /// write that lists it, so a carrier's history alone ends no drop. Where
+    /// this repository does not hold such a remaining parent or member
+    /// parent, nothing proves the drop: the cut is refused, names the fetch
+    /// of that commit, and `--allow-drop` does not waive it. Any other member
+    /// the commit merges,
     /// as a parent or through a carrier or another member, has lost lines,
     /// not been dropped: the refusal names each line with the release that
     /// lost it, the oldest published release in the commit's history after

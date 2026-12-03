@@ -94,11 +94,12 @@ struct ReleaseInHand {
     /// member that the newest recorded write at the release's commit keeps
     /// through its carrier without merging it, which a carrier holds, the
     /// trunk does not, and no member parent rewrites; for a recorded release
-    /// of plain commits, the members its record keeps by that rule. Every
-    /// verb finds, moves and drops a member among them, the bare `advance`
-    /// names one that moved, and an edit's parents and its loss check read
-    /// them ([`edit_parents`], [`edit_losses`]); each verb measures a
-    /// branch's history against them.
+    /// of plain commits, the members its record keeps by that rule; and for
+    /// a release that no event records, the members its carriers' writes
+    /// list, by the same rule. Every verb finds, moves and drops a member
+    /// among them, the bare `advance` names one that moved, and an edit's
+    /// parents and its loss check read them ([`edit_parents`],
+    /// [`edit_losses`]); each verb measures a branch's history against them.
     parents: Vec<knives::ids::CommitId>,
     /// The parents that are earlier writes of the release
     /// ([`knives::release_model::EarlierWrites::carriers`]).

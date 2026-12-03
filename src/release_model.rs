@@ -1055,18 +1055,27 @@ impl RecordedCut {
         trunks: &[CommitId],
         member: &CommitId,
     ) -> Result<bool, jj::JjError> {
-        if !self.members.contains(member) {
-            return Ok(false);
-        }
-        if self.parents.contains(member) {
-            return Ok(true);
-        }
-        let carriers = self
-            .parents
-            .iter()
-            .filter(|parent| !self.members.contains(parent));
-        holds_kept_member(repo, carriers, trunks, member)
+        write_lists(repo, (&self.members, &self.parents), trunks, member)
     }
+}
+
+/// Whether a write whose event records `members` and the parent list
+/// `parents` lists `member`, a commit this repository holds
+/// ([`RecordedCut::lists`]).
+fn write_lists(
+    repo: &Repo,
+    (members, parents): (&[CommitId], &[CommitId]),
+    trunks: &[CommitId],
+    member: &CommitId,
+) -> Result<bool, jj::JjError> {
+    if !members.contains(member) {
+        return Ok(false);
+    }
+    if parents.contains(member) {
+        return Ok(true);
+    }
+    let carriers = parents.iter().filter(|parent| !members.contains(parent));
+    holds_kept_member(repo, carriers, trunks, member)
 }
 
 /// The parent set a cut or edit records: each parent with every carried branch
@@ -1714,14 +1723,16 @@ pub fn recorded_write_members(event: &Entry, release: &str) -> Vec<CommitId> {
 /// merging it as a parent, as the record of a release that merges one
 /// member onto its carrier keeps that carrier's recorded members
 /// (`; keeps <n> recorded member(s) it does not merge`), which the release
-/// holds through the carrier. Empty where no recorded write of the name is
-/// `commit`.
-pub fn recorded_members_at(entries: &[Entry], release: &str, commit: &CommitId) -> Vec<CommitId> {
+/// holds through the carrier. `None` where no recorded write of the name is
+/// `commit`: no event records it yet.
+pub fn recorded_members_at(
+    entries: &[Entry],
+    release: &str,
+    commit: &CommitId,
+) -> Option<Vec<CommitId>> {
     recorded_write_events(entries, release)
         .find(|(_, write)| write.commit == *commit)
-        .map_or_else(Vec::new, |(event, _)| {
-            recorded_write_members(event, release)
-        })
+        .map(|(event, _)| recorded_write_members(event, release))
 }
 
 /// The parent list that `event`, a cut or edit event, records.
@@ -2876,8 +2887,18 @@ pub fn read_release(
 /// write over the release composes every member afresh, the kept ones
 /// among its parents, and keeps the release's own change over them, what
 /// it resolved over its members ([`ReleaseReading::measured`]). A release
-/// whose record keeps no member beyond its parents, and one no event
-/// records, reads as [`read_release`] reads it.
+/// whose record keeps no member beyond its parents reads as
+/// [`read_release`] reads it.
+///
+/// A release that no event records yet, such as one published by hand as a
+/// merge of one member onto its carrier, has no record that keeps members.
+/// Its candidates are instead the members that each of its carriers' writes
+/// lists and that are not still removed ([`listed_by_carriers`]): each is a
+/// kept member of the release by the same tests, no member parent and not
+/// merged as one, so one that the trunk holds is no member and one that a
+/// member parent of the release rewrites is read as that parent. Such a
+/// release whose carriers list none, as one with no carrier, reads as
+/// [`read_release`] reads it.
 ///
 /// A recorded release of plain commits merges no member. Its parents are
 /// plain commits, which no knives write composed and its record lists as no
@@ -2923,8 +2944,12 @@ pub fn read_release_in_hand(
         });
     }
     let mut reading = read_release(repo, (writes, commit))?;
+    let candidates = match recorded_members_at(ledger, release, commit) {
+        Some(recorded) => recorded,
+        None => listed_by_carriers(repo, (ledger, release), &reading.carriers, trunks)?,
+    };
     let mut kept: Vec<CommitId> = Vec::new();
-    for member in recorded_members_at(ledger, release, commit) {
+    for member in candidates {
         if reading.members.contains(&member)
             || reading.carriers.contains(&member)
             || kept.contains(&member)
@@ -2943,6 +2968,50 @@ pub fn read_release_in_hand(
     }
     reading.members.extend(kept);
     Ok(reading)
+}
+
+/// The members that the writes of `carriers`, the carriers of a release
+/// that no event records yet, list ([`RecordedCut::lists`]) and that are not
+/// still removed: the newest recorded write of `release` is that carrier's
+/// write, or lists the member too. They are the candidate kept members of
+/// that release ([`read_release_in_hand`]). A member that a write after the
+/// carrier's removed, and no later write lists again, is still removed, so
+/// it brings no dropped member back; a carrier that no event records lists
+/// none, and so does each member this repository does not hold. `trunks`
+/// are the trunk positions [`RecordedCut::lists`] reads.
+fn listed_by_carriers(
+    repo: &Repo,
+    (ledger, release): (&[Entry], &str),
+    carriers: &[CommitId],
+    trunks: &[CommitId],
+) -> Result<Vec<CommitId>, jj::JjError> {
+    let Some((newest_event, newest)) = recorded_write_events(ledger, release).next() else {
+        return Ok(Vec::new());
+    };
+    let newest_members = recorded_write_members(newest_event, release);
+    let newest_parents = recorded_write_parents(newest_event);
+    let mut listed: Vec<CommitId> = Vec::new();
+    for carrier in carriers {
+        let found =
+            recorded_write_events(ledger, release).find(|(_, write)| write.commit == *carrier);
+        let Some((event, _)) = found else { continue };
+        let members = recorded_write_members(event, release);
+        let parents = recorded_write_parents(event);
+        for member in &members {
+            if listed.contains(member) || repo.resolve_commit(member.as_str()).is_err() {
+                continue;
+            }
+            if !write_lists(repo, (&members, &parents), trunks, member)? {
+                continue;
+            }
+            if newest.commit == *carrier
+                || write_lists(repo, (&newest_members, &newest_parents), trunks, member)?
+            {
+                listed.push(member.clone());
+            }
+        }
+    }
+    Ok(listed)
 }
 
 /// Whether a release holds `member`, a member its record keeps without

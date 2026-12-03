@@ -586,7 +586,9 @@ pub(crate) fn run_release(
         // The members of the composition in hand, by the rule of the members
         // of the release in hand: a later write's member parent ends a drop
         // only where it is still one of them, its member parents (the
-        // subject's) or one its record keeps through its carrier.
+        // subject's) or one its record keeps through its carrier; for the
+        // published commit or the `--at` REV that no event records yet, one
+        // that its carriers list and that is not still removed.
         let trunks = trunk_positions_in(&tips, entry);
         let in_hand_reading = previous
             .as_ref()
@@ -2148,13 +2150,15 @@ struct CompositionGate<'a> {
     /// The subject's member parents, carriers left out: a candidate's are
     /// all its parents, whose histories make up its own ([`subject_history`]).
     parents: &'a [knives::ids::CommitId],
-    /// The members of the release being checked beyond [`Self::parents`]:
-    /// each member that the record of the composition in hand keeps through
-    /// its carrier, by the rule of the members of the release in hand
-    /// ([`knives::release_model::read_release_in_hand`]); none for a release
-    /// cut outside knives, which no record keeps members of. A later write's
-    /// member parent ends a drop only where it is one of these or of
-    /// [`Self::parents`] ([`release::CompositionDelta::kept`]).
+    /// The members of the release being checked beyond [`Self::parents`],
+    /// by the rule of the members of the release in hand
+    /// ([`knives::release_model::read_release_in_hand`]): each member that
+    /// the record of the composition in hand keeps through its carrier, or,
+    /// for a release that no event records yet (the published commit, or
+    /// the `--at` REV), each member that its carriers list and that is not
+    /// still removed. A later write's member parent ends a drop only where
+    /// it is one of these or of [`Self::parents`]
+    /// ([`release::CompositionDelta::kept`]).
     kept: &'a [knives::ids::CommitId],
     base: &'a knives::ids::CommitId,
     trunk: &'a knives::ids::CommitId,
@@ -4401,6 +4405,10 @@ fn record_hand_cut(
         Err(exit) => return Ok(Err(exit)),
     };
     let parents = opened.parent_commits(commit.as_str())?;
+    // The members of REV by the rule of the members of the release in hand,
+    // which no event records yet: those its carriers list ([`CompositionGate::kept`]).
+    let trunks = trunk_positions_in(&tips, entry);
+    let reading = read_release_in_hand(opened, (&ledger, name), (&writes, commit), &trunks)?;
     let record = Some((name, commit));
     let (baseline, fixes) =
         CompositionGate::read_baseline((opened, entry), (&ledger, &tips), record)?;
@@ -4416,7 +4424,7 @@ fn record_hand_cut(
         ledger: &ledger,
         path: &fork.checkout.path,
         parents: &parents,
-        kept: &[],
+        kept: reading.unmerged(),
         base: &composed.base,
         trunk: &trunk,
         tips: &tips,
