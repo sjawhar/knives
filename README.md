@@ -484,7 +484,17 @@ lacks, is reported as `stacked-history`, and the plan stops calling the cut `fla
 whose side parents the release already carries brings nothing but the member's own line:
 `include` takes such a branch beside the members it merges, a named `advance` takes one that
 continues a member (the one the last event recorded under its name, keeping the others it
-merged), and both name the merge. A fork that lands each branch on its release, as one merge
+merged), and both name the merge. `include` measures a branch against every member of the
+release in hand: its member parents, and each member that the newest recorded write at the
+release's commit keeps without merging it, as the record of a release that merges one member
+onto its carrier keeps the carrier's recorded members (`; keeps <n> recorded member(s) it does
+not merge`), which the release holds through that carrier. So a branch whose merge joins such a
+kept member is included as one whose merge joins a member parent is, and one whose merge brings
+in a commit that no member and no trunk position holds is still refused: the refusal lists the
+commits the branch brings past the trunk and every member, which are the commits the release
+does not carry, and so no commit of a kept member. `advance` and the plan's note on a local
+branch measure a branch against the member parents alone. A fork that lands each branch on its
+release, as one merge
 of the release and the branch's own line, builds its next release of those landings, and each
 landing holds the release merge it landed on by construction. Where other members carry every
 release merge a member holds (a carrier, above, is no member and counts for none of them), the

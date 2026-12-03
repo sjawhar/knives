@@ -422,10 +422,13 @@ pub struct StackedHistoryContext<'a> {
     /// release refs ([`release_refs_by_commit`]), or those of every series
     /// ([`releases_of_every_series`]).
     pub releases: &'a BTreeMap<CommitId, Vec<String>>,
-    /// Commits whose history the release already carries: the release's
-    /// members for an edit (less any it replaces), the other members for a
-    /// member of it. Empty where a branch stands alone (a first cut, a pull
-    /// request).
+    /// Commits whose history the release already carries: for an `include`,
+    /// every member of the release in hand, its member parents and the
+    /// members its record keeps without merging them
+    /// ([`recorded_members_at`]); for an `advance` and the plan's note on a
+    /// local branch, its member parents, less any the branch replaces; the
+    /// other members for a member of it. Empty where a branch stands alone
+    /// (a first cut, a pull request).
     pub carried: &'a [CommitId],
     /// Change ids of the commits the ledger records knives writing under a
     /// release name ([`recorded_release_changes`]): an earlier write no ref
@@ -1676,6 +1679,24 @@ pub fn ledger_as_of(
 pub fn recorded_write_members(event: &Entry, release: &str) -> Vec<CommitId> {
     let carrier = carrier_label(release);
     event_members(event, |parent| parent.branches.contains(&carrier))
+}
+
+/// The members that the newest recorded write of `release` at `commit`
+/// records ([`recorded_write_members`]).
+///
+/// A withdrawn write is no such write ([`recorded_write_events`]). The
+/// members are its member parents, and each member it keeps without
+/// merging it as a parent, as the record of a release that merges one
+/// member onto its carrier keeps that carrier's recorded members
+/// (`; keeps <n> recorded member(s) it does not merge`), which the release
+/// holds through the carrier. Empty where no recorded write of the name is
+/// `commit`.
+pub fn recorded_members_at(entries: &[Entry], release: &str, commit: &CommitId) -> Vec<CommitId> {
+    recorded_write_events(entries, release)
+        .find(|(_, write)| write.commit == *commit)
+        .map_or_else(Vec::new, |(event, _)| {
+            recorded_write_members(event, release)
+        })
 }
 
 /// The parent list that `event`, a cut or edit event, records.

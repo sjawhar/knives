@@ -2185,9 +2185,11 @@ fn plan_scanned(
     let member_parents =
         unlanded_members(repo, (&commit, trunk_tip.as_ref()), &members, &mut plan)?;
     let releases = release_refs_by_commit(&tips, &scheme, publish_remote);
-    // The members, carriers left out: what `include` measures a branch
-    // against, so the plan's note for a local branch says what `include`
-    // would do with it.
+    // The member parents, carriers left out: what the plan's note for a
+    // local branch measures it against, so the note says what `include`
+    // would do with it, except where the record of the release keeps a
+    // member without merging it ([`crate::release_model::recorded_members_at`]),
+    // which `include` counts too and this note does not.
     let member_commits: Vec<CommitId> =
         members.iter().map(|member| member.commit.clone()).collect();
     let written = recorded_release_changes(repo, ledger, &scheme);

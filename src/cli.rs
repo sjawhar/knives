@@ -918,6 +918,18 @@ pub enum ReleaseAction {
     /// its path and member, and exits 3. A line at a conflict that the edit
     /// leaves is not counted. The edit's conflict report names the file of
     /// that conflict.
+    ///
+    /// The branch's history past the trunk is measured against every member
+    /// of the release in hand: its member parents, and each member that the
+    /// newest recorded write at the release's commit keeps without merging
+    /// it, as the record of a release that merges one member onto its
+    /// carrier keeps the carrier's members. A merge whose side lines those
+    /// members already carry brings only the branch's own commits, and the
+    /// edit names it. A merge that brings in a line none of them holds, or a
+    /// release cut they do not carry, is refused (exit 3, nothing written);
+    /// for such a merge the refusal lists each commit the branch brings that
+    /// the release does not carry, and says to rebase the branch off the
+    /// trunk.
     Include {
         /// A branch name, or any revision when no bookmark fits.
         branch: String,
