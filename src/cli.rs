@@ -723,8 +723,9 @@ pub enum ReleaseAction {
     /// a newer recorded write descends from is a release the ledger missed:
     /// it is recorded where a tag or a `record: published` note names it and
     /// no cut records it, read against the newest recorded write in its
-    /// history, never a later one, with each drop read from every write
-    /// recorded before it, and every reader then takes it as older than the
+    /// history, never a later one, with each drop read from its own members
+    /// and from the writes recorded before it, and every reader then takes
+    /// it as older than the
     /// writes that descend from it. A parent that is an earlier
     /// write of the branch (the ledger records it, or it is the publish
     /// remote's commit made on top of such writes, or of a branch the ledger
@@ -750,29 +751,36 @@ pub enum ReleaseAction {
     /// a line that write already lacked is carried forward, and a line it
     /// held that the commit lacks is the member's. Where this repository
     /// does not hold that write, the cut is refused and names its fetch. A
-    /// member that a recorded write removed, a recorded member of the write
-    /// before it (a member parent, or a member that its record keeps through
-    /// its carrier: one its carrier holds and the trunk does not, as every
-    /// reader of the release in hand reads its members; one a member parent
-    /// rewrites is read as that parent), that the history of no remaining
-    /// parent of that write holds, and that no later write includes again,
-    /// as a member parent or in the history of one such as a branch built on
-    /// it, read in this repository, is a drop, which `--allow-drop` names: it
-    /// is not read against a write that lists it, nor lost because a
-    /// carrier's history holds it. A later write's carrier is no member
-    /// parent and ends no drop, and a later write's member parent ends it
-    /// only while it is still a member of the release being checked: a drop,
-    /// an `include` of a branch built on the member and a `drop` of that
-    /// branch leave a drop. The commit being recorded, which no event
-    /// records yet, has as members its member parents and those its
-    /// carrier's write lists that the trunk does not hold, that no later
-    /// write removed, and that no member parent of it rewrites. A member
+    /// member of the previous cut or of the newest recorded write (a member
+    /// parent of that write, or a member that its record keeps through its
+    /// carrier: one its carrier holds and the release's base does not, as
+    /// every reader of the release in hand reads its members; one a member
+    /// parent rewrites is read as that parent) that no member of the commit
+    /// is, stands for as a rewrite, or holds in its history, such as a
+    /// branch built on it, read in this repository, is a drop, which
+    /// `--allow-drop` names, where the write that left it out is an edit that
+    /// composes the release afresh (`include`, `drop`, `advance` or
+    /// `rebase`): the first write after the newest that lists it that has
+    /// no member parent, read from its own event, that holds it. Where no
+    /// write left it out, or a cut or an `adopt` did, it is no drop, and
+    /// each line it lacks is a loss. Where this repository does not hold a
+    /// member parent of a later write whose history that answer needs,
+    /// nothing proves the drop: the cut is refused, names that write and
+    /// the fetch of that commit, and `--allow-drop` does not waive it. A
+    /// drop is not read against a write that lists it, nor lost because a
+    /// carrier's history holds it. A carrier is no member of the commit and
+    /// ends no drop that an edit made, and a member that only another
+    /// earlier write listed
+    /// is not asked about: a drop, an `include` of a branch built on the
+    /// member and a `drop` of that branch leave a drop. The commit being
+    /// recorded, which no event records yet, has as members its member
+    /// parents and those its carrier's write lists that the release's base
+    /// does not hold, that are not still removed (the newest recorded write
+    /// is that carrier's, or lists them too), and that no member parent of it
+    /// rewrites; a release of plain commits has its carrier's. A member
     /// brought back is read again line by line against the newest recorded
-    /// write that lists it, so a carrier's history alone ends no drop. Where
-    /// this repository does not hold such a remaining parent or member
-    /// parent, nothing proves the drop: the cut is refused, names the fetch
-    /// of that commit, and `--allow-drop` does not waive it. Any other member
-    /// the commit merges,
+    /// write that lists it, so a carrier's history alone ends no drop. Any
+    /// other member the commit merges,
     /// as a parent or through a carrier or another member, has lost lines,
     /// not been dropped: the refusal names each line with the release that
     /// lost it, the oldest published release in the commit's history after
@@ -780,7 +788,7 @@ pub enum ReleaseAction {
     /// commit; `--allow-loss` records them. A member the commit's history
     /// does not hold is a drop too. The event keeps each recorded member the
     /// commit does not merge as a parent, a waived or lost one too, but a
-    /// drop that a recorded write made. Drift is
+    /// drop. Drift is
     /// measured from the commit's carrier, except for a release of plain
     /// commits, whose change over it is its fix by hand. Where the cut
     /// records the publish remote's commit, a false parent line of its

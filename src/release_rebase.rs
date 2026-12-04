@@ -174,7 +174,7 @@ pub(crate) fn run_rebase(
         &opened,
         (&ledger, &release_name),
         (&writes, &release_commit),
-        &trunk_positions(&opened, entry)?,
+        members_base(&opened, entry, &release_commit)?.as_ref(),
     )?;
     let context = RebaseContext {
         repo,
@@ -582,8 +582,7 @@ struct RebaseContext<'a> {
 /// them: its member parents, then, for a release that keeps members
 /// through its carrier, the kept ones; a recorded release of plain commits
 /// merges none of its members, so every member is classified as its
-/// parents would be, and no plain commit is
-/// ([`ReleaseReading::composes_from_members`]).
+/// parents would be, and no plain commit is.
 fn classify_rebase_parents(
     context: &RebaseContext<'_>,
     release_name: &str,
@@ -1066,10 +1065,14 @@ fn drop_landed_members_in(
     // are the ones its record keeps, its carrier's recorded members, and no
     // plain commit is a landing; a release that keeps members through its
     // carrier holds them as members too, each by the rule of the members of
-    // the release in hand ([`read_release_in_hand`]).
-    let trunks = trunk_positions(opened, entry)?;
-    let reading =
-        read_release_in_hand(opened, (ledger, release_name), (writes, &release), &trunks)?;
+    // the release in hand, read at its base ([`read_release_in_hand`]).
+    let base = members_base(opened, entry, &release)?;
+    let reading = read_release_in_hand(
+        opened,
+        (ledger, release_name),
+        (writes, &release),
+        base.as_ref(),
+    )?;
     let parents = &reading.members;
     // Each landed member the drop would take out, with its pull request, in
     // the forge's order.
@@ -1488,6 +1491,21 @@ fn tagged_copy_lines(
         ));
     }
     lines
+}
+
+/// The base the members of the release at `commit` are read from
+/// ([`release::members_base`]), with the trunk tip of `entry`; `None` where
+/// the trunk does not resolve, which holds no member.
+fn members_base(
+    opened: &knives::jj::Repo,
+    entry: &knives::config::RepoEntry,
+    commit: &knives::ids::CommitId,
+) -> anyhow::Result<Option<knives::ids::CommitId>> {
+    opened
+        .resolve_commit(&entry.trunk_ref())
+        .ok()
+        .map(|trunk| release::members_base(opened, commit, &trunk))
+        .transpose()
 }
 
 /// `feat/alpha (now 1a2b3c4d5e6f)` for every maintained branch that continues a

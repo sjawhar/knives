@@ -32,7 +32,7 @@ use crate::ledger::{Entry, Kind, Ledger, RecordedParent};
 use crate::own_lines::{Lost, LostKind, MemberLines, Reading, SkippedRange};
 use crate::pins::{Pin, PinKind};
 use crate::release_model::{
-    BranchSuccessions, CompositionBaseline, ConsumerScan, EarlierWrites, MemberEvidence,
+    BranchSuccessions, CompositionBaseline, ConsumerScan, EarlierWrites, LeftOut, MemberEvidence,
     MemberHistory, MemberSuccession, RecordedCut, RecordedWrite, SeriesWrite,
     StackedHistoryContext, carried_from_tips, double_cut_findings, last_recorded_parents,
     matched_write, member_history, member_parents, newest_release, read_release,
@@ -544,10 +544,11 @@ impl Plan {
     /// The release's parent list as the plan shows it, and its members, the
     /// parents every member check reads.
     ///
-    /// The release reads as [`read_release_in_hand`] reads it, at `trunks`,
-    /// its trunk positions, its carriers read into [`Plan::carriers`] from
-    /// `ledger` and [`Plan::published`]. A carrier is an earlier write of
-    /// the release a fast-forward push gave it, never a member: no member
+    /// The release reads as [`read_release_in_hand`] reads it, at `base`,
+    /// its base ([`members_base`]), its carriers read into
+    /// [`Plan::carriers`] from `ledger` and [`Plan::published`]. A carrier
+    /// is an earlier write of the release a fast-forward push gave it, never
+    /// a member: no member
     /// check reads it, and the parent list labels it. The list is the
     /// release's parents, its carriers among them. The members are
     /// [`read_release_in_hand`]'s, as `include` reads them: its member
@@ -561,12 +562,12 @@ impl Plan {
     /// the ones its record keeps.
     fn read_parents(
         &mut self,
-        (repo, ledger, trunks): (&Repo, &[Entry], &[CommitId]),
+        (repo, ledger, base): (&Repo, &[Entry], Option<&CommitId>),
         (reference, commit): (&BookmarkRef, &CommitId),
     ) -> anyhow::Result<(Vec<ReleaseParent>, Vec<ReleaseParent>)> {
         let release = reference.branch().as_str();
         let writes = EarlierWrites::read(repo, release, ledger, self.published.as_ref())?;
-        let reading = read_release_in_hand(repo, (ledger, release), (&writes, commit), trunks)?;
+        let reading = read_release_in_hand(repo, (ledger, release), (&writes, commit), base)?;
         let tips = repo.bookmark_tips()?;
         let parents = match &reading.kept {
             Some(kept) => release_parents(&tips, std::slice::from_ref(&kept.commit)),
@@ -685,6 +686,23 @@ pub fn shared_base(
         return Ok(None);
     }
     Ok(repo.common_ancestor(&parents, trunk_tip)?)
+}
+
+/// The base that the members of `release` are read from.
+///
+/// It is its [`shared_base`] with `trunk_tip`, or the tip itself where
+/// histories criss-cross, as the cut audit reads it: the one base that every
+/// reader of the members of the release in hand reads
+/// ([`read_release_in_hand`]), the composition gate's among them
+/// ([`CompositionDelta::base`]). A kept member it holds has landed, and one
+/// that upstream merged after it stays a member until a rebase moves the
+/// base past it, as a member parent does.
+pub fn members_base(
+    repo: &Repo,
+    release: &CommitId,
+    trunk_tip: &CommitId,
+) -> anyhow::Result<CommitId> {
+    Ok(shared_base(repo, release, trunk_tip)?.unwrap_or_else(|| trunk_tip.clone()))
 }
 
 /// What a recut keeps reachable: the commits the orphan gate treats as work.
@@ -2081,20 +2099,16 @@ fn no_cut_yet(scheme: &ReleaseScheme) -> String {
     }
 }
 
-/// The members of the release `commit` that the trunk tip does not reach:
-/// the ones every member check reads. A member it reaches is a base, and
-/// one other than the release's shared base is a superseded base, a finding
-/// of `plan`.
+/// The members of the release that the trunk tip does not reach: the ones
+/// every member check reads. A member it reaches is a base, and one other
+/// than `shared`, the release's shared base with that tip ([`shared_base`]),
+/// is a superseded base, a finding of `plan`.
 fn unlanded_members(
     repo: &Repo,
-    (commit, trunk_tip): (&CommitId, Option<&CommitId>),
+    (trunk_tip, shared): (Option<&CommitId>, Option<&CommitId>),
     members: &[ReleaseParent],
     plan: &mut Plan,
 ) -> anyhow::Result<Vec<ReleaseParent>> {
-    let base = match trunk_tip {
-        Some(trunk) => shared_base(repo, commit, trunk)?,
-        None => None,
-    };
     let mut member_parents = Vec::new();
     for parent in members {
         let trunk_reachable = match trunk_tip {
@@ -2103,10 +2117,7 @@ fn unlanded_members(
         };
         if !trunk_reachable {
             member_parents.push(parent.clone());
-        } else if base
-            .as_ref()
-            .is_some_and(|candidate| candidate != &parent.commit)
-        {
+        } else if shared.is_some_and(|candidate| candidate != &parent.commit) {
             plan.base_findings.push(Finding::new(
                 FindingKind::SupersededBase,
                 Subject::Commit(parent.commit.clone()),
@@ -2114,7 +2125,7 @@ fn unlanded_members(
                     "parent {} is an older upstream base superseded by {}; \
                      `knives release rebase` self-heals this",
                     parent.commit.short(),
-                    base.as_ref().map_or("", CommitId::short),
+                    shared.map_or("", CommitId::short),
                 ),
             ));
         }
@@ -2180,10 +2191,22 @@ fn plan_scanned(
         .cloned();
 
     let trunks = trunk_positions(repo, entry)?;
-    let (parents, members) = plan.read_parents((repo, ledger, &trunks), (&reference, &commit))?;
     let trunk_tip = repo.resolve_commit(&entry.trunk_ref()).ok();
-    let member_parents =
-        unlanded_members(repo, (&commit, trunk_tip.as_ref()), &members, &mut plan)?;
+    let shared = trunk_tip
+        .as_ref()
+        .map(|tip| shared_base(repo, &commit, tip))
+        .transpose()?
+        .flatten();
+    // The release's base, which its members are read from
+    // ([`members_base`]): its shared base, or the trunk tip.
+    let base = shared.as_ref().or(trunk_tip.as_ref());
+    let (parents, members) = plan.read_parents((repo, ledger, base), (&reference, &commit))?;
+    let member_parents = unlanded_members(
+        repo,
+        (trunk_tip.as_ref(), shared.as_ref()),
+        &members,
+        &mut plan,
+    )?;
     let releases = release_refs_by_commit(&tips, &scheme, publish_remote);
     // Every member, carriers left out, the members the record of the release
     // keeps through its carrier among them: what `include` measures a branch
@@ -5650,28 +5673,24 @@ pub struct UnreadMember {
 
 /// A recorded member whose drop nothing in this repository proves.
 ///
-/// The subject lacks a line of it, and a recorded write removed it
-/// ([`CompositionBaseline::removal`]), where this repository does not hold a
-/// commit whose history would make it no drop ([`ledger_drop`]): a remaining
-/// parent of that write, or a member parent of a later write, which would
-/// include it again. Nothing here can tell whether that commit's history
-/// holds the member.
+/// The subject lacks a line of it, no member of the release being checked
+/// is it, stands for it or holds it, and whether the write that left it out
+/// is an edit that composes afresh needs a commit this repository does not
+/// hold ([`CompositionBaseline::left_out`], [`LeftOut::Unknown`]): a member
+/// parent of the first write after the newest that lists the member that no
+/// member parent this repository holds shows kept it. Nothing here can tell
+/// whether that commit's history holds the member, so nothing here can tell
+/// whether that write left it out.
 #[derive(Debug, PartialEq, Eq)]
 pub struct UnprovenDrop {
     pub member: RecordedMember,
-    /// The release of the write that removed the member, a ledger entry's
-    /// subject.
+    /// The release of that write, a ledger entry's subject.
     pub release: String,
-    /// That write.
+    /// That write: the one whose member parent is to be fetched.
     pub write: RecordedWrite,
-    /// The first such commit that this repository does not hold, a ledger
-    /// entry's evidence: what to fetch. It is a remaining parent of that
-    /// write, or a member parent of [`Self::later`].
+    /// That member parent, which this repository does not hold, a ledger
+    /// entry's evidence: what to fetch.
     pub parent: CommitId,
-    /// The later write whose member parent `parent` is, with its release, a
-    /// ledger entry's subject. `None` where `parent` is a remaining parent of
-    /// the write that removed the member.
-    pub later: Option<(String, RecordedWrite)>,
 }
 
 /// A member whose lines the subject lacks and whose commit it merges.
@@ -5712,15 +5731,15 @@ pub struct LostLine {
 pub struct CompositionCheck {
     /// Recorded members whose own lines the candidate does not carry. A
     /// fixed release branch's cut moves each one that it merges to
-    /// [`Self::lost`], except a drop that a recorded write made
-    /// ([`Self::removed`]).
+    /// [`Self::lost`], except a drop ([`Self::removed`]).
     pub dropped: Vec<RecordedMember>,
-    /// The members of [`Self::dropped`] that a recorded write removed, that
-    /// no remaining parent of that write holds in its history, and that no
-    /// later write includes again, through a member parent whose history
-    /// holds it ([`ledger_drop`]): each is a drop for every subject, which
-    /// `--allow-drop` states, though a carrier's history holds it, and none
-    /// is read against a write that lists it.
+    /// The members of [`Self::dropped`] that are drops for the release being
+    /// checked: a recorded member of the previous cut or of the newest
+    /// recorded write that no member of that release is, stands for as a
+    /// rewrite, or holds in its history, and that an edit that composes the
+    /// release afresh left out ([`ledger_drop`]). Each is a drop for every
+    /// subject, which `--allow-drop` states, though a carrier's history holds
+    /// it, and none is read against a write that lists it.
     pub removed: Vec<CommitId>,
     /// Recorded members whose lines the subject lacks and that it merges
     /// ([`LostMember`]), each with its lost lines and the release that lost
@@ -5749,12 +5768,12 @@ pub struct CompositionCheck {
     /// subject is refused, naming each such write and its fetch. No
     /// `--allow-drop` names one: none is a drop.
     pub unread: Vec<UnreadMember>,
-    /// The recorded members that the subject lacks a line of, that a
-    /// recorded write removed, and whose drop nothing here proves, as this
-    /// repository does not hold a remaining parent of that write or a member
-    /// parent of a later write, whose history may hold the member
-    /// ([`UnprovenDrop`]): the subject is refused, naming the fetch of that
-    /// commit, and no `--allow-drop` names one.
+    /// The recorded members that the subject lacks a line of, that no member
+    /// of the release being checked is, stands for or holds, and whose drop
+    /// nothing here proves, as whether a write left each out needs a member
+    /// parent of that write that this repository does not hold
+    /// ([`UnprovenDrop`]): the subject is refused, naming that write and the
+    /// fetch of that commit, and no `--allow-drop` names one.
     pub unproven: Vec<UnprovenDrop>,
     /// The fixes by hand that the series holds and the subject lacks at one
     /// of their files or more ([`CompositionDelta::fixes`]), each with the
@@ -6299,24 +6318,29 @@ pub struct CompositionDelta<'a> {
     pub baseline: &'a CompositionBaseline,
     /// The cut's parents, for identity, rewrite and same-tree fast paths.
     pub parents: &'a [CommitId],
-    /// The members of the release being checked beyond [`Self::parents`],
-    /// its member parents: each member that its record keeps through its
-    /// carrier, or, for a release that no event records yet, each member
-    /// that its carriers list and that is not still removed, by the rule of
-    /// the members of the release in hand
-    /// ([`crate::release_model::read_release_in_hand`]). Neither is a member
-    /// parent. A later write's member parent ends a drop only where it is
-    /// one of these or of [`Self::parents`] ([`ledger_drop`]); the member
-    /// brought back is then read line by line, so a carrier's ancestry alone
-    /// cancels no drop and excuses no lost line.
-    pub kept: &'a [CommitId],
-    /// The audit's base: what every current member forks from. A recorded
+    /// Every member of the release being checked, by the rule of the
+    /// members of the release in hand
+    /// ([`crate::release_model::read_release_in_hand`]): its member parents,
+    /// then each member that its record keeps through its carrier, or, for a
+    /// release that no event records yet, each member that its carriers list
+    /// and that is not still removed; for the record of a release of plain
+    /// commits, its carrier's members; for a candidate, its own member
+    /// parents and those its carrier's record keeps. A carrier is none of
+    /// them. The drop rule reads these as the members of the release being
+    /// checked ([`ledger_drop`]): a recorded member that one of them is,
+    /// stands for as a rewrite or holds in its history is no drop, and it is
+    /// then read line by line, so a carrier's ancestry alone cancels no drop
+    /// and excuses no lost line.
+    pub members: &'a [CommitId],
+    /// The audit's base: what every current member forks from, the one base
+    /// that every reader of the members reads ([`members_base`]). A recorded
     /// member that is an ancestor of it entered the cut through the base — how
     /// a merge-landed member reads as carried after a rebase.
     pub base: &'a CommitId,
     /// The upstream trunk tip. A member reachable from it but not from the
-    /// base or any parent landed upstream past what the cut ships: the trunk
-    /// carries it, this cut does not, and that is a drop.
+    /// base, and no member of the release being checked
+    /// ([`Self::members`]), landed upstream past what the cut ships: the
+    /// trunk carries it, this cut does not, and that is a drop.
     pub trunk: &'a CommitId,
     pub tips: &'a BookmarkTips,
     /// The fixes by hand that the series holds ([`adopted_fixes`]): each
@@ -6358,24 +6382,29 @@ pub struct CompositionDelta<'a> {
 /// for one that landed upstream as a squash, or one rewritten in another
 /// clone. A member whose own path the subject leaves conflicted, or that is
 /// conflicted at the member's tip, and that lacks nothing else, is
-/// inconclusive. A member the trunk reaches but the cut subject does not is
-/// dropped without a reading, as at knives 5.1.0 (spec R6): the trunk
-/// carries it, and this subject does not. Every other member is read from
-/// its fork point with the trunk ([`Repo::change_base`]). One that lacks a
-/// line and that a recorded write removed, which no remaining parent of
-/// that write holds in its history and no later write includes again, as a
-/// member parent or in the history of one, is a drop ([`ledger_drop`],
-/// [`CompositionCheck::removed`]): it is not read against a write that lists
-/// it, and `--allow-drop` states it. Where this repository does not hold
-/// such a remaining parent or member parent, nothing proves the drop
-/// ([`CompositionCheck::unproven`]). Every other member that lacks a line,
-/// one brought back by a later write among them, is read against the newest
-/// recorded write that lists it ([`member_reference`]), whichever write the
-/// subject follows and whether that write is the newest: a line that write
-/// already lacked is carried forward, and a line it held that the subject
-/// lacks still drops the member. Ancestry through another parent never
-/// stands in for that reading ([`reaches_any`]), and a later write that
-/// brings the member back ends its drop without carrying any of its lines.
+/// inconclusive. A member the trunk reaches that is no member of the
+/// release being checked ([`CompositionDelta::members`]) is dropped without
+/// a reading, as at knives 5.1.0 (spec R6): the trunk carries it, and this
+/// subject does not; one that is such a member is read as any member is, so
+/// a kept member that upstream merged after the base stays carried. Every
+/// other member is read from its fork point with the trunk
+/// ([`Repo::change_base`]). One that lacks a line, that no member of the
+/// release being checked is, stands for as a rewrite or holds in its
+/// history, and that an edit that composes the release afresh left out
+/// ([`CompositionBaseline::left_out`]) is a drop ([`ledger_drop`],
+/// [`CompositionCheck::removed`]): it is not read against a write that
+/// lists it, and `--allow-drop` states it. Where whether that write left it
+/// out needs a member parent of it that this repository does not hold,
+/// nothing proves the drop ([`CompositionCheck::unproven`]). Every other
+/// member that lacks a line, one that a member of that release brings back
+/// among them, and one that no write left out, or that a cut or an `adopt`
+/// left out, is read against the newest recorded write that lists it
+/// ([`member_reference`]), whichever write the subject follows and whether
+/// that write is the newest: a line that write already lacked is carried
+/// forward, and a line it held that the subject lacks still drops the
+/// member. Ancestry through another parent never stands in for that
+/// reading ([`reaches_any`]), and a member that brings the member back ends
+/// its drop without carrying any of its lines.
 /// A member that lacks a line where this repository does not hold that
 /// write, and that write is not the newest one, is unread
 /// ([`CompositionCheck::unread`]): nothing older stands in for it. A
@@ -6459,12 +6488,14 @@ pub fn uncarried_recorded_members(
             check.held.push(member.clone());
             continue;
         }
-        if repo.is_ancestor(member, delta.trunk)? {
+        if !delta.members.contains(member) && repo.is_ancestor(member, delta.trunk)? {
             check.dropped.push(recorded_member(member, delta.tips));
             continue;
         }
         // The guard leaves a member that the trunk does not contain, whose
-        // base is its fork point with the trunk.
+        // base is its fork point with the trunk, and a member of the release
+        // being checked that the trunk took in after the base, whose base is
+        // where the trunk took it in ([`Repo::release_base`]).
         let change_base = repo.change_base(member, delta.trunk)?;
         let base = repo.release_base((member, &change_base), delta.parents, || {
             repo.taken_in(member, delta.trunk)
@@ -6500,18 +6531,19 @@ pub fn uncarried_recorded_members(
 /// Read `recorded`, the recorded member at `member` whose reading `lines`
 /// against the subject, from `base`, lacks a line, beyond that reading.
 ///
-/// A member that a recorded write removed, which no remaining parent of that
-/// write holds in its history and no later write includes again while the
-/// member parent that brings it back is still a member of the release being
-/// checked, is a drop, read against no write that lists it ([`ledger_drop`],
-/// [`CompositionCheck::removed`]); where this repository does not hold such
-/// a remaining parent, or such a later write's member parent, nothing proves
+/// A member that the previous cut or the newest recorded write lists, that
+/// no member of the release being checked is, stands for as a rewrite or
+/// holds in its history, and that an edit that composes the release afresh
+/// left out, is a drop, read against no write that lists it
+/// ([`ledger_drop`], [`CompositionCheck::removed`]); where whether a write
+/// left it out needs a commit this repository does not hold, nothing proves
 /// the drop ([`CompositionCheck::unproven`]). That is asked first: a drop is
-/// read from the ledger's writes, never from the subject's lines. A line of
-/// any other member, one that a later write brought back among them, that
-/// the newest recorded write that lists it already lacked is that write's,
-/// carried forward, as the audit carries it ([`audit_cut`]): a subject is
-/// held to the members the writes recorded, never to more than the write
+/// read from the members of the release being checked and from the writes'
+/// events, never from the subject's lines. A line of any other member, one
+/// that a member of that release brings back among them, that the newest
+/// recorded write that lists it already lacked is that write's, carried
+/// forward, as the audit carries it ([`audit_cut`]): a subject is held to
+/// the members the writes recorded, never to more than the write
 /// that last listed each held of it. Where this repository does not hold
 /// that write, nothing older stands in for it: the member is unread
 /// ([`member_reference`]). `None` where `check` holds the member now;
@@ -6531,11 +6563,7 @@ fn read_lacking_member(
             check.members.push(lines);
             return Ok(None);
         }
-        LedgerDrop::Unproven {
-            write,
-            parent,
-            later,
-        } => {
+        LedgerDrop::Unproven { write, parent } => {
             check.unproven.push(UnprovenDrop {
                 member: recorded,
                 release: write.name.clone(),
@@ -6544,15 +6572,6 @@ fn read_lacking_member(
                     commit: write.commit.clone(),
                 },
                 parent: parent.clone(),
-                later: later.map(|later| {
-                    (
-                        later.name.clone(),
-                        RecordedWrite {
-                            kind: later.kind,
-                            commit: later.commit.clone(),
-                        },
-                    )
-                }),
             });
             check.members.push(lines);
             return Ok(None);
@@ -6580,96 +6599,93 @@ fn read_lacking_member(
     Ok(Some((recorded, lines)))
 }
 
-/// Whether a recorded member that the subject lacks a line of is a drop
-/// that a recorded write made ([`ledger_drop`]).
+/// Whether a recorded member that the subject lacks a line of is a drop for
+/// the release being checked ([`ledger_drop`]).
 enum LedgerDrop<'b> {
-    /// No recorded write removed it, a remaining parent of the write that
-    /// did holds it in its history, or a later write includes it again
-    /// through a member parent that is still a member of the release being
-    /// checked: no drop, and it is read against the newest recorded write
-    /// that lists it ([`member_reference`]).
+    /// A member of the release being checked is it, stands for it as a
+    /// rewrite or holds it in its history; neither record that the gate
+    /// holds the release to lists it; no write left it out; or a cut or an
+    /// `adopt` did: no drop, and it is read against the newest recorded
+    /// write that lists it ([`member_reference`]).
     NoDrop,
-    /// A recorded write removed it, no remaining parent of that write holds
-    /// it in its history, and no later write includes it again through a
-    /// member of the release being checked.
+    /// The previous cut or the newest recorded write lists it, no member of
+    /// the release being checked is it, stands for it as a rewrite or holds
+    /// it in its history, and an edit that composes the release afresh left
+    /// it out.
     Drop,
-    /// A recorded write, `write`, removed it, and no commit that this
-    /// repository holds whose history would make it no drop holds the
-    /// member; `parent`, such a commit that this repository does not hold,
-    /// may: a remaining parent of `write` where `later` is `None`, else a
-    /// member parent of `later`, a write after it. Nothing proves the drop.
+    /// As [`Self::Drop`], but whether `write`, the first write after the
+    /// newest that lists it that no member parent this repository holds
+    /// shows kept it, left it out needs the history of `parent`, a member
+    /// parent of `write` that this repository does not hold
+    /// ([`LeftOut::Unknown`]). Nothing proves the drop.
     Unproven {
         write: &'b RecordedCut,
         parent: &'b CommitId,
-        later: Option<&'b RecordedCut>,
     },
 }
 
 /// Whether the recorded member at `member`, a commit this repository holds,
-/// is a drop for the release being checked, read from the commits that the
-/// writes of `delta`'s baseline record, never from a bookmark
-/// ([`LedgerDrop`]).
+/// is a drop for the release being checked ([`LedgerDrop`]), read from the
+/// members of that release ([`CompositionDelta::members`]) and from the
+/// events of the series' writes, never from a bookmark and never by a rule
+/// of its own.
 ///
-/// It is one where a recorded write removed it from the write before it
-/// ([`CompositionBaseline::removal`]), a recorded member of that write by
-/// the rule of the members of a release ([`RecordedCut::lists`]: a member
-/// parent of it, or a member that its record keeps through its carrier, the
-/// trunk tip of `delta` the trunk that rule reads), the Git history of no
-/// remaining parent of that write holds it, and no later write of the
-/// series before the release being checked, nor that release where it is
-/// a recorded write, includes it again: none has a member parent
-/// ([`RecordedCut::member_parents`]) whose history holds it, such as a
-/// branch built on it, that is still a member of the release being checked
-/// ([`CompositionDelta::parents`], [`CompositionDelta::kept`]). Membership
-/// is read at that release alone: a member parent of a later write that a
-/// still later write removed again ends nothing, so a drop, an `include` of
-/// a branch built on the member, and a drop of that branch leave a drop.
-/// Each history is read in this repository. A remaining parent that holds it
-/// still carries it, so its lost line is a loss. A later write that holds it
-/// brought it back, so it is read again line by line against the newest
-/// recorded write that lists it ([`member_reference`]). A carrier of a later
-/// write is no member parent: its history neither ends a drop nor proves
-/// that the member is carried. A drop is stated with `--allow-drop` in every
-/// clone, whether or not the clone holds the writes that listed and removed
-/// the member: their parent lists are the ledger's. Where this repository
-/// does not hold such a remaining parent or member parent, and none it holds
-/// holds the member, nothing proves the drop.
+/// The members it asks about are those the composition gate holds the
+/// release to: a recorded member of the previous cut or of the newest
+/// recorded write by the rule of the members of a release
+/// ([`RecordedCut::lists`]: a member parent of that write, or a member its
+/// record keeps through its carrier, read at `delta`'s base). A member that
+/// only some other earlier write listed is not asked about, so a drop, an
+/// `include` of a branch built on the member, and a drop of that branch
+/// leave a drop of the member alone. It is a drop where no member of the
+/// release being checked is it, stands for it as a rewrite
+/// ([`Repo::standing_rewrites_of`]) or holds it in its history, such as a
+/// branch built on it, and where the write that left it out
+/// ([`CompositionBaseline::left_out`]) is an edit that composes the release
+/// afresh: an `include`, `drop`, `advance` or `rebase`. A member that holds
+/// it still carries it, so its lost line is a loss, and one that brings it
+/// back has it read again line by line against the newest recorded write
+/// that lists it ([`member_reference`]); so is a member that no write left
+/// out, or that a cut or an `adopt` left out, whose lost line is a loss
+/// that only `--allow-loss` records. A carrier is no member of the release
+/// being checked: its history neither ends a drop that an edit made nor
+/// proves that the member is carried. Each history is read in this
+/// repository. Where it does not hold a member parent of a later write
+/// whose history the answer needs, nothing proves the drop. A drop is
+/// stated with `--allow-drop` in every clone, whether or not the clone holds
+/// the writes that listed and left out the member.
 fn ledger_drop<'b>(
     repo: &Repo,
     delta: &CompositionDelta<'b>,
     member: &CommitId,
 ) -> Result<LedgerDrop<'b>, jj::JjError> {
     let baseline: &'b CompositionBaseline = delta.baseline;
-    let trunks = std::slice::from_ref(delta.trunk);
-    let Some((write, later)) = baseline.removal(repo, (member, trunks))? else {
+    let mut listed = false;
+    for write in baseline.previous_cut.iter().chain(&baseline.newest_write) {
+        if write.lists(repo, Some(delta.base), member)? {
+            listed = true;
+            break;
+        }
+    }
+    if !listed {
         return Ok(LedgerDrop::NoDrop);
-    };
-    // Each commit whose history makes the member no drop where it holds
-    // it, with the later write whose member parent it is: the removing
-    // write's remaining parents, then each later write's member parents
-    // that are still members of the release being checked, the oldest
-    // write first.
-    let remaining = write.parents.iter().map(|parent| (parent, None));
-    let brought_back = later.iter().rev().flat_map(move |after| {
-        after
-            .member_parents()
-            .filter(move |parent| delta.parents.contains(parent) || delta.kept.contains(parent))
-            .map(move |parent| (parent, Some(after)))
-    });
-    let mut absent = None;
-    for (parent, later) in remaining.chain(brought_back) {
-        if repo.resolve_commit(parent.as_str()).is_err() {
-            absent.get_or_insert((parent, later));
-        } else if repo.is_ancestor(member, parent)? {
+    }
+    for held in delta.members {
+        if held == member
+            || (repo.resolve_commit(held.as_str()).is_ok() && repo.is_ancestor(member, held)?)
+        {
             return Ok(LedgerDrop::NoDrop);
         }
     }
-    let found = absent.map_or(LedgerDrop::Drop, |(parent, later)| LedgerDrop::Unproven {
-        write,
-        parent,
-        later,
-    });
-    Ok(found)
+    let rewrites = repo.standing_rewrites_of(member)?;
+    if delta.members.iter().any(|held| rewrites.contains(held)) {
+        return Ok(LedgerDrop::NoDrop);
+    }
+    Ok(match baseline.left_out(repo, (member, Some(delta.base)))? {
+        LeftOut::Kept | LeftOut::By { afresh: false, .. } => LedgerDrop::NoDrop,
+        LeftOut::By { afresh: true, .. } => LedgerDrop::Drop,
+        LeftOut::Unknown { write, parent } => LedgerDrop::Unproven { write, parent },
+    })
 }
 
 /// What a recorded member's lost lines are read against
