@@ -4130,12 +4130,13 @@ fn a_member_a_recorded_edit_dropped_is_a_drop_in_a_clone_that_lacks_the_listing_
 }
 
 #[test]
-fn a_drop_needs_no_commit_outside_the_release_being_checked() {
+fn a_drop_the_clone_cannot_prove_is_refused_naming_the_fetch() {
     // Given: [`member_dropped_by_an_edit`] with `feat/x` dropped too, so A's
     // parents are `feat/n` and C, the carrier, and A does not reach
     // `feat/x`; a second clone, which fetches A and C; then `feat/x` pushed,
-    // which that clone does not fetch. `feat/x`'s commit is a parent of
-    // earlier edits only (E1 and E2): no member of A is it or holds it.
+    // which that clone does not fetch. `feat/x`'s commit is a remaining
+    // recorded parent of E2, the edit that dropped `feat/m`: its history is
+    // what proves that drop.
     let (lab, home, [_e1, a], [m, x]) = member_dropped_by_an_edit(true);
     let clone = fresh_clone(&lab, "without-feat-x");
     lab.push_branch("feat/x");
@@ -4149,19 +4150,28 @@ fn a_drop_needs_no_commit_outside_the_release_being_checked() {
         holds(&a) && !holds(&x),
         "fixture: the second clone holds A and not `feat/x`'s commit"
     );
+    let before = entries(&home).len();
+    let stated = ["cut", "--allow-drop", m.short()];
 
-    // When: the cut with `--allow-drop <feat/m>` runs in the second clone,
-    // with no fetch.
-    let recorded = release_in(&lab, &home, &clone, &["cut", "--allow-drop", m.short()]);
+    // When: the cut with `--allow-drop <feat/m>` runs in the second clone.
+    let refused = release_in(&lab, &home, &clone, &stated);
+    let out = both(&refused);
+
+    // Then: nothing proves the drop, and `--allow-drop` does not waive
+    // that: refused, naming the fetch of `feat/x`'s commit; nothing is
+    // written.
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(out.contains("fetch") && out.contains(x.short()), "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+
+    // When: the second clone fetches `feat/x`, and the same cut runs again.
+    lab.jj_at(&clone, ["git", "fetch", "--all-remotes"]);
+    assert!(holds(&x), "fixture: the second clone fetched `feat/x`");
+    let recorded = release_in(&lab, &home, &clone, &stated);
     let out = both(&recorded);
 
-    // Then: the drop rule reads only the members of A, the release being
-    // checked, and the clone holds each of them: none of them is `feat/m`,
-    // stands for it as a rewrite or holds it in its history, so `feat/m` is
-    // a drop, which `--allow-drop` states. A parent of an earlier edit only,
-    // such as `feat/x`, decides nothing: A is recorded, naming `feat/m`
-    // dropped, and the cut names no fetch of `feat/x`.
-    assert!(went_ahead(&recorded), "{out}");
+    // Then: A is recorded, naming `feat/m` dropped.
+    assert_ne!(recorded.status.code(), Some(3), "{out}");
     let event = newest_event(&home);
     assert_eq!(
         event.evidence.first(),
@@ -4169,11 +4179,6 @@ fn a_drop_needs_no_commit_outside_the_release_being_checked() {
         "{out}"
     );
     assert!(records_dropped(&event, &m), "{event:?}");
-    assert!(
-        !out.lines()
-            .any(|line| line.contains("fetch") && line.contains(x.short())),
-        "{out}"
-    );
 }
 
 #[test]
@@ -5251,9 +5256,8 @@ const SHARED_BOTH: &str = "top\nshared by alpha\nshared by gamma\nbottom\n";
 /// lines, and [`SHARED_GAMMA`]) that resolves their conflict in
 /// `shared.txt` to [`SHARED_BOTH`], and recorded by a plain cut. P merges
 /// `feat/gamma` over its carrier, keeps `feat/alpha`, the carrier's member,
-/// which it does not merge, and takes a resolution in its tree, as `sami`'s
-/// hand-cut releases do. Returns the lab, its home, P and [`feat/alpha`,
-/// `feat/gamma`].
+/// which it does not merge, and takes a resolution in its tree. Returns the
+/// lab, its home, P and [`feat/alpha`, `feat/gamma`].
 fn kept_through_the_carrier() -> (Lab, tempfile::TempDir, CommitId, [CommitId; 2]) {
     let lab = lab::trunk_with(&[("shared.txt", SHARED_TRUNK)]);
     let alpha = commit_files(
@@ -5577,8 +5581,7 @@ fn an_edit_over_a_release_that_keeps_members_lists_them_among_its_parents() {
 }
 
 // ---------------------------------------------------------------------------
-// Review 6174674661's three faults: what a member of the release in hand is
-// (spec version 27, R2, "Members a release keeps")
+// What a member of the release in hand is
 // ---------------------------------------------------------------------------
 
 /// W0, the first cut of `feat/alpha`, `feat/beta` and `feat/land`, pushed;
@@ -6491,4 +6494,291 @@ fn a_kept_member_upstream_merged_after_the_base_stays_a_member_until_a_rebase() 
     );
     assert!(!records_dropped(&event, &k), "{event:?}");
     assert!(!records_lost(&event, &k), "{event:?}");
+}
+
+/// Record an edit event of `commit` on `integration` in `home`'s ledger with
+/// knives' own `Scribe` and `Draft`, in the shape an older knives wrote an
+/// `include` of `included`: `parents` are its recorded parents in order, each
+/// with its branch, and an empty branch names a parent with no label at all,
+/// as that older knives listed the earlier write it composed on, with no
+/// carrier label.
+fn append_older_include_event(
+    lab: &Lab,
+    home: &tempfile::TempDir,
+    (commit, included): (&CommitId, &str),
+    parents: &[(&str, CommitId)],
+) {
+    let opened = knives::jj::Repo::open(lab.work_path()).expect("open work checkout");
+    let change = opened
+        .change_id_of(commit.as_str())
+        .expect("change id of the included commit");
+    let mut evidence = vec![commit.as_str().to_owned()];
+    let mut recorded = Vec::new();
+    let mut provenance = Vec::new();
+    for (branch, parent) in parents {
+        evidence.push(parent.as_str().to_owned());
+        let (label, branches) = if branch.is_empty() {
+            (parent.short().to_owned(), Vec::new())
+        } else {
+            ((*branch).to_owned(), vec![(*branch).to_owned()])
+        };
+        recorded.push(knives::ledger::RecordedParent {
+            commit: parent.as_str().to_owned(),
+            branches,
+        });
+        provenance.push((label, parent.clone()));
+    }
+    let text = format!(
+        "edited integration as {} (change {}) with {} parent(s): included {included}; \
+         parents: {}",
+        commit.short(),
+        change.short(),
+        provenance.len(),
+        knives::release_model::members_event_text(&provenance)
+    );
+    knives::ledger::Scribe::new(
+        knives::ledger::Ledger::at(home.path().join("ledger").join("demo")),
+        knives::ids::UpstreamName::new("demo"),
+        lab.work_path().to_owned(),
+        "fixture".to_owned(),
+    )
+    .record(&knives::ledger::Draft {
+        evidence,
+        parents: recorded,
+        ..knives::ledger::Draft::event(Some("integration"), text, None)
+    })
+    .expect("append include event");
+}
+
+/// [`published_over_the_first_cut`]: P, a merge of W0, its carrier, and
+/// `feat/gamma`, without `alpha two` and recorded by
+/// [`cut_allowing_loss_fixture`] where `p_without_alpha_two`, else whole and
+/// recorded by a plain cut. Then `feat/delta`, a new member that merges
+/// nothing, and E1, `include feat/delta` as an older knives wrote it: its
+/// commit composed by hand as a merge of W0, `feat/gamma` and `feat/delta`
+/// whose `alpha.txt` lacks `alpha two`, set as `integration` and recorded by
+/// [`append_older_include_event`] with W0 among its parents with no carrier
+/// label. Asserts that P's record keeps `feat/alpha` through W0. Returns the
+/// lab, its home, [W0, E1] and [`feat/alpha`, `feat/gamma`, `feat/delta`].
+fn older_include_over_a_kept_member(
+    p_without_alpha_two: bool,
+) -> (Lab, tempfile::TempDir, [CommitId; 2], [CommitId; 3]) {
+    let p_alpha_txt = if p_without_alpha_two {
+        "alpha one\n"
+    } else {
+        "alpha one\nalpha two\n"
+    };
+    let (lab, home, p, gamma) = published_over_the_first_cut(|work| {
+        std::fs::write(work.join("alpha.txt"), p_alpha_txt).expect("write alpha.txt");
+    });
+    let alpha = commit_at(&lab, "feat/alpha");
+    let w0 = release_parents(&lab, p.as_str())
+        .first()
+        .cloned()
+        .expect("P's first parent");
+    assert_eq!(
+        release_parents(&lab, p.as_str()),
+        [w0.clone(), gamma.clone()],
+        "fixture: P's parents are W0 and `feat/gamma`"
+    );
+    assert_eq!(
+        lab::file_at_revision(&lab, p.as_str(), "alpha.txt"),
+        p_alpha_txt,
+        "fixture: P's `alpha.txt`"
+    );
+    if p_without_alpha_two {
+        let recorded = cut_allowing_loss_fixture(&lab, &home, "review: alpha two is withdrawn");
+        assert_eq!(recorded, p, "fixture: the cut records P");
+    } else {
+        let recorded = knives_release(&lab, &home, &["cut"]);
+        assert!(went_ahead(&recorded), "fixture: {}", both(&recorded));
+    }
+    let p_record = newest_event(&home);
+    assert!(
+        p_record.evidence.first() == Some(&p.as_str().to_owned())
+            && records_carrier(&p_record, &w0),
+        "fixture: the cut records P on W0: {p_record:?}"
+    );
+    assert!(
+        records_member(&p_record, &alpha),
+        "P's record keeps `feat/alpha` through its carrier W0: {p_record:?}"
+    );
+    lab.branch("feat/delta", "delta.txt", "delta\n");
+    let delta = commit_at(&lab, "feat/delta");
+    let e1 = compose(&lab, &[w0.as_str(), "feat/gamma", "feat/delta"], |work| {
+        std::fs::write(work.join("alpha.txt"), "alpha one\n").expect("write alpha.txt");
+    });
+    assert_eq!(
+        release_parents(&lab, "integration"),
+        [w0.clone(), gamma.clone(), delta.clone()],
+        "fixture: E1's parents are W0, `feat/gamma` and `feat/delta`"
+    );
+    assert_eq!(
+        lab::file_at_revision(&lab, "integration", "alpha.txt"),
+        "alpha one\n",
+        "fixture: E1's `alpha.txt` lacks `alpha two`"
+    );
+    append_older_include_event(
+        &lab,
+        &home,
+        (&e1, "feat/delta"),
+        &[
+            ("", w0.clone()),
+            ("feat/gamma", gamma.clone()),
+            ("feat/delta", delta.clone()),
+        ],
+    );
+    let include = newest_event(&home);
+    let w0_unlabelled = include
+        .parents
+        .iter()
+        .any(|parent| parent.commit == w0.as_str() && parent.branches.is_empty());
+    assert!(
+        include.text.contains(": included feat/delta; parents: ")
+            && include.evidence.first() == Some(&e1.as_str().to_owned())
+            && w0_unlabelled,
+        "fixture: E1 is recorded as an include whose parents list W0 with no label: {include:?}"
+    );
+    (lab, home, [w0, e1], [alpha, gamma, delta])
+}
+
+#[test]
+fn a_member_kept_through_a_carrier_an_older_include_lists_unlabelled_is_no_drop() {
+    // Given: [`older_include_over_a_kept_member`] with P without `alpha
+    // two`: P's record keeps `feat/alpha` through its carrier W0 and already
+    // lacks `alpha two`; and E1, the older `include feat/delta`, which keeps
+    // P's `alpha.txt` and whose unlabelled parent W0 holds `feat/alpha`.
+    let (lab, home, _, [alpha, _, _]) = older_include_over_a_kept_member(true);
+
+    // When: releases.md's fast-forward recipe publishes E1 as A, an adopt,
+    // and a plain cut runs.
+    let a = recipe_publish(&lab, &home);
+    let cut = knives_release(&lab, &home, &["cut"]);
+    let out = both(&cut);
+
+    // Then: E1's member parent W0 holds `feat/alpha`, so E1 did not leave it
+    // out, and A, which did, is no edit: `feat/alpha` is no drop. The cut
+    // names no drop to state and goes ahead with no waiver; it records A,
+    // keeps `feat/alpha` a member, and names it neither dropped nor lost.
+    assert!(!out.contains("name each drop"), "{out}");
+    assert!(went_ahead(&cut), "{out}");
+    let event = newest_event(&home);
+    assert_eq!(
+        event.evidence.first(),
+        Some(&a.as_str().to_owned()),
+        "{out}"
+    );
+    assert!(records_member(&event, &alpha), "{event:?}");
+    assert!(!records_dropped(&event, &alpha), "{event:?}");
+    assert!(!records_lost(&event, &alpha), "{event:?}");
+}
+
+#[test]
+fn an_unproven_drop_names_the_later_edit_that_left_the_member_out() {
+    // Given: [`older_include_over_a_kept_member`] with P whole: P's record
+    // keeps `feat/alpha` through its carrier W0 and holds both its lines;
+    // E1, the older `include feat/delta`, takes `alpha two` out, and its
+    // unlabelled parent W0 still holds `feat/alpha`. Then `feat/x`, a branch
+    // off the trunk, and E2, `include feat/x`; E3, `drop feat/x`;
+    // releases.md's fast-forward recipe, which adopts A and pushes it; a
+    // second clone, which fetches A; then `feat/x` pushed, which that clone
+    // does not fetch.
+    let (lab, home, [_w0, e1], [alpha, _, _]) = older_include_over_a_kept_member(false);
+    lab.branch("feat/x", "x.txt", "x\n");
+    let x = commit_at(&lab, "feat/x");
+    let included = knives_release(&lab, &home, &["include", "feat/x"]);
+    assert!(
+        included.status.success(),
+        "fixture: E2: {}",
+        both(&included)
+    );
+    let e2 = commit_at(&lab, "integration");
+    assert!(
+        release_parents(&lab, "integration").contains(&x),
+        "fixture: E2 merges `feat/x`"
+    );
+    let dropped = knives_release(&lab, &home, &["drop", "feat/x", "--why", "withdrawn"]);
+    assert!(dropped.status.success(), "fixture: E3: {}", both(&dropped));
+    assert!(
+        !release_parents(&lab, "integration").contains(&x),
+        "fixture: E3 leaves out `feat/x`"
+    );
+    let a = recipe_publish(&lab, &home);
+    let a_alpha_txt = if has_file(&lab, a.as_str(), "alpha.txt") {
+        lab::file_at_revision(&lab, a.as_str(), "alpha.txt")
+    } else {
+        String::new()
+    };
+    assert!(
+        !a_alpha_txt.contains("alpha two"),
+        "fixture: A lacks `alpha two`: {a_alpha_txt:?}"
+    );
+    let clone = fresh_clone(&lab, "without-feat-x");
+    lab.push_branch("feat/x");
+    let holds = |commit: &CommitId| {
+        knives::jj::Repo::open(&clone)
+            .expect("open second clone")
+            .resolve_commit(commit.as_str())
+            .is_ok()
+    };
+    assert!(
+        holds(&a) && !holds(&x),
+        "fixture: the second clone holds A and not `feat/x`'s commit"
+    );
+    let before = entries(&home).len();
+    let stated = ["cut", "--allow-drop", alpha.short()];
+
+    // When: a plain cut runs in the second clone, then the cut with
+    // `--allow-drop <feat/alpha>`.
+    let refused = release_in(&lab, &home, &clone, &["cut"]);
+    let out = both(&refused);
+    let refused_stated = release_in(&lab, &home, &clone, &stated);
+    let stated_out = both(&refused_stated);
+
+    // Then: E1 did not leave `feat/alpha` out, since its member parent W0
+    // holds it, and whether E2 did needs `feat/x`'s history, which the clone
+    // does not hold. The plain cut is refused: it names E2 as the write whose
+    // member parent `feat/x` must be fetched, names `feat/x`'s commit and its
+    // fetch, names E1 nowhere, and does not say that E2 removed
+    // `feat/alpha`. `--allow-drop` does not waive it: that cut is refused
+    // too. Nothing is written.
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(
+        out.lines()
+            .any(|line| line.contains(e2.short()) && line.contains(x.short())),
+        "{out}"
+    );
+    assert!(
+        out.lines()
+            .any(|line| line.contains("fetch") && line.contains(x.short())),
+        "{out}"
+    );
+    assert!(!out.contains(e1.short()), "{out}");
+    assert!(
+        out.lines()
+            .filter(|line| line.contains(e2.short()))
+            .all(|line| !line.contains("removed")),
+        "{out}"
+    );
+    assert_eq!(refused_stated.status.code(), Some(3), "{stated_out}");
+    assert_eq!(entries(&home).len(), before, "{out}\n{stated_out}");
+
+    // When: the second clone fetches `feat/x`, and the cut with
+    // `--allow-drop <feat/alpha>` runs again.
+    lab.jj_at(&clone, ["git", "fetch", "--all-remotes"]);
+    assert!(holds(&x), "fixture: the second clone fetched `feat/x`");
+    let recorded = release_in(&lab, &home, &clone, &stated);
+    let out = both(&recorded);
+
+    // Then: `feat/x`'s history does not hold `feat/alpha`, so E2, an edit,
+    // left it out: it is a drop, which `--allow-drop` states. A is recorded,
+    // naming `feat/alpha` dropped.
+    assert!(went_ahead(&recorded), "{out}");
+    let event = newest_event(&home);
+    assert_eq!(
+        event.evidence.first(),
+        Some(&a.as_str().to_owned()),
+        "{out}"
+    );
+    assert!(records_dropped(&event, &alpha), "{event:?}");
 }
