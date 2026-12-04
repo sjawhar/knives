@@ -8237,3 +8237,141 @@ fn a_fix_whose_member_and_reference_have_conflicting_base_heads_is_refused() {
     assert!(refusing_line(&out).contains(p2.short()), "{out}");
     assert_eq!(entries(&home).len(), before, "{out}");
 }
+
+/// The trunk holds `notes.txt` (`1` to `9`); `feat/alpha` adds `alpha.txt`
+/// alone; W0, its cut, pushed; `5` changed to `five` in `notes.txt` by hand
+/// and adopted as A1, pushed; `feat/delta` on the trunk changes `8` to
+/// `eight`; `include feat/delta` and the recipe's adopt A2, pushed;
+/// `feat/g` on A1 adds `five and a half` after `five`, changes `8` to
+/// `eight` and adds `g.txt`; `feat/h` on `feat/g` changes `eight` back to
+/// `8`, adds `nine and a half` after `9` and adds `h.txt`; P2, a hand merge
+/// of A2, `feat/g` and `feat/h` whose `notes.txt` holds `eight` and
+/// `nine and a half`, published. Returns the lab, its home and
+/// `[A1, A2, P2]`.
+fn a_reference_line_an_upper_member_reverts() -> (Lab, tempfile::TempDir, [CommitId; 3]) {
+    let lab = lab::trunk_with(&[("notes.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n")]);
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        first.status.success(),
+        "fixture: the first cut: {}",
+        both(&first)
+    );
+    publish(&lab);
+    lab::edit_by_hand(
+        &lab,
+        "integration",
+        &[("notes.txt", "1\n2\n3\n4\nfive\n6\n7\n8\n9\n")],
+    );
+    let adopted = knives_release(
+        &lab,
+        &home,
+        &["adopt", "integration", "--why", "fixture: five by hand"],
+    );
+    assert!(
+        went_ahead(&adopted),
+        "fixture: the adopt of the fix: {}",
+        both(&adopted)
+    );
+    let a1 = publish(&lab);
+    let delta_notes = "1\n2\n3\n4\n5\n6\n7\neight\n9\n";
+    lab.branch("feat/delta", "notes.txt", delta_notes);
+    let included = knives_release(&lab, &home, &["include", "feat/delta"]);
+    assert!(
+        included.status.success(),
+        "fixture: include feat/delta: {}",
+        both(&included)
+    );
+    let a2 = recipe_publish(&lab, &home);
+    assert_eq!(
+        lab::file_at_revision(&lab, a2.as_str(), "notes.txt"),
+        "1\n2\n3\n4\nfive\n6\n7\neight\n9\n",
+        "fixture: A2's notes.txt holds the fix and feat/delta's `eight`"
+    );
+    let g_notes = "1\n2\n3\n4\nfive\nfive and a half\n6\n7\neight\n9\n";
+    commit_files(
+        &lab,
+        "feat/g",
+        a1.as_str(),
+        &[("notes.txt", g_notes), ("g.txt", "g\n")],
+    );
+    let h_notes = "1\n2\n3\n4\nfive\nfive and a half\n6\n7\n8\n9\nnine and a half\n";
+    commit_files(
+        &lab,
+        "feat/h",
+        "feat/g",
+        &[("notes.txt", h_notes), ("h.txt", "h\n")],
+    );
+    let p2_notes = "1\n2\n3\n4\nfive\nfive and a half\n6\n7\neight\n9\nnine and a half\n";
+    let p2 = compose(&lab, &[a2.as_str(), "feat/g", "feat/h"], |work| {
+        std::fs::write(work.join("notes.txt"), p2_notes).expect("write notes.txt");
+    });
+    assert_eq!(publish(&lab), p2, "fixture: P2 is the published commit");
+    assert_eq!(
+        lab::file_at_revision(&lab, p2.as_str(), "notes.txt"),
+        p2_notes,
+        "fixture: P2's notes.txt holds `eight` and `nine and a half`"
+    );
+    (lab, home, [a1, a2, p2])
+}
+
+#[test]
+fn a_release_that_puts_back_a_line_an_upper_member_reverted_leaves_the_fix_uncarried() {
+    // Given: [`a_reference_line_an_upper_member_reverts`]: A1's fix changes
+    // `5` to `five` in `notes.txt`; A2, the file's reference, changes `8` to
+    // `eight`; `feat/g` on A1 adds `five and a half` and changes `8` to
+    // `eight`; `feat/h` on `feat/g` changes `eight` back to `8` and adds
+    // `nine and a half`; P2, published, holds `eight` and `nine and a half`.
+    // `feat/g`'s change merged onto A2's file, then `feat/h`'s onto that,
+    // gives `feat/h`'s file, with `8`; the one flattened merge of A2's file
+    // with `feat/h`'s change from A1 gives P2's, with `eight`.
+    let (lab, home, [a1, a2, p2]) = a_reference_line_an_upper_member_reverts();
+    let adopted_notes = lab::file_at_revision(&lab, a1.as_str(), "notes.txt");
+    let reference_notes = lab::file_at_revision(&lab, a2.as_str(), "notes.txt");
+    let g_notes = lab::file_at_revision(&lab, "feat/g", "notes.txt");
+    let h_notes = lab::file_at_revision(&lab, "feat/h", "notes.txt");
+    let released_notes = lab::file_at_revision(&lab, p2.as_str(), "notes.txt");
+    let (lower_code, lower) = git_merge_file(&reference_notes, &adopted_notes, &g_notes);
+    assert_eq!(
+        lower_code,
+        Some(0),
+        "fixture: merging feat/g's change onto A2's file is clean: {lower}"
+    );
+    assert_eq!(
+        lower, "1\n2\n3\n4\nfive\nfive and a half\n6\n7\neight\n9\n",
+        "fixture: merging feat/g's change onto A2's file gives X1"
+    );
+    let (upper_code, upper) = git_merge_file(&lower, &g_notes, &h_notes);
+    assert_eq!(
+        upper_code,
+        Some(0),
+        "fixture: merging feat/h's change onto X1 is clean: {upper}"
+    );
+    assert_eq!(
+        upper, h_notes,
+        "fixture: merging feat/h's change onto X1 gives feat/h's file, with `8`"
+    );
+    let (flat_code, flat) = git_merge_file(&reference_notes, &adopted_notes, &h_notes);
+    assert_eq!(
+        flat_code,
+        Some(0),
+        "fixture: the flattened merge onto A2's file is clean: {flat}"
+    );
+    assert_eq!(
+        flat, released_notes,
+        "fixture: the flattened merge gives P2's file, with `eight`"
+    );
+    let before = entries(&home).len();
+
+    // When: a plain cut runs, with no `--allow-drop`.
+    let cut = knives_release(&lab, &home, &["cut"]);
+
+    // Then: P2's file is not the reference's with the members' changes
+    // applied in their stacking order, since it puts back `eight`, which
+    // `feat/h` reverted, so P2 does not carry A1's fix: the cut is refused
+    // for it at `notes.txt`, names P2 in its first line, and records nothing.
+    let out = assert_refused_for_the_fix_at(&cut, "notes.txt");
+    assert!(refusing_line(&out).contains(p2.short()), "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+}
