@@ -5596,7 +5596,7 @@ const KEPT_RELEASE: &str = include_str!("fixtures/kept_resolution/release.txt");
 /// first cut of `feat/b` and `feat/c`, pushed; `feat/gamma`, one commit on the
 /// trunk; then P, published by hand as a merge of W0 and `feat/gamma` that
 /// resolves their conflict in `shared.txt` to [`KEPT_RELEASE`], and recorded
-/// by a cut that states the lines that resolution loses. P merges
+/// by a plain cut, since that resolution loses no line. P merges
 /// `feat/gamma` over its carrier W0 and keeps `feat/b` and `feat/c` through
 /// it; a merge of its members takes the trunk as the base of `feat/b` and R
 /// as the base of `feat/c`. Returns the lab, its home and P.
@@ -5634,17 +5634,7 @@ fn a_release_that_resolves_members_on_two_bases() -> (Lab, tempfile::TempDir, Co
         std::fs::write(work.join("shared.txt"), KEPT_RELEASE).expect("write shared.txt");
     });
     let published = publish(&lab);
-    let recorded = knives_release(
-        &lab,
-        &home,
-        &["cut", "--allow-loss", "fixture: P's resolution"],
-    );
-    let event = newest_event(&home);
-    assert!(
-        went_ahead(&recorded) && event.evidence.first() == Some(&published.as_str().to_owned()),
-        "fixture: a cut records P: {}",
-        both(&recorded)
-    );
+    record_by_a_plain_cut(&lab, &home, &published);
     (lab, home, published)
 }
 
@@ -7162,4 +7152,165 @@ fn at_reads_a_release_whose_one_record_is_an_adopt_against_the_write_before_it()
         "{out}"
     );
     assert!(!event.text.contains("alpha.txt"), "{event:?}");
+}
+
+/// The trunk, R, `feat/b` and `feat/c` of
+/// [`a_release_that_resolves_members_on_two_bases`], built by its steps, and
+/// `feat/zeta`, one commit on the trunk that adds `zeta.txt` and leaves
+/// `shared.txt` as the trunk has it; W0, the first cut of `feat/b` and
+/// `feat/c`, and of `feat/zeta` too where `zeta_in_w0`, pushed; `feat/gamma`,
+/// as that fixture builds it; then P, published by hand as a merge of W0, its
+/// carrier, `feat/gamma` and, unless `zeta_in_w0`, `feat/zeta`, that resolves
+/// the conflict in `shared.txt` to [`KEPT_RELEASE`], and recorded by a plain
+/// cut ([`record_by_a_plain_cut`]). Returns the lab, its home, P and the
+/// commits of `feat/b`, `feat/c` and `feat/zeta`.
+fn a_release_that_resolves_members_beside_zeta(
+    zeta_in_w0: bool,
+) -> (Lab, tempfile::TempDir, CommitId, [CommitId; 3]) {
+    let lab = lab::trunk_with(&[("shared.txt", KEPT_TRUNK)]);
+    let r = commit_files(&lab, "kept-base", "main@origin", &[("shared.txt", KEPT_R)]);
+    lab.jj_work(["bookmark", "forget", "kept-base"]);
+    let b = commit_files(
+        &lab,
+        "feat/b",
+        r.as_str(),
+        &[("shared.txt", KEPT_B), ("b.txt", "b\n")],
+    );
+    let c = commit_files(
+        &lab,
+        "feat/c",
+        r.as_str(),
+        &[("shared.txt", KEPT_C), ("c.txt", "c\n")],
+    );
+    let add_zeta = || commit_files(&lab, "feat/zeta", "main@origin", &[("zeta.txt", "zeta\n")]);
+    let early_zeta = zeta_in_w0.then(add_zeta);
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    let w0 = newest_event(&home);
+    assert!(
+        went_ahead(&first)
+            && lab::conflicts_of(&lab, "integration").is_empty()
+            && records_member(&w0, &b)
+            && records_member(&w0, &c)
+            && early_zeta.iter().all(|zeta| records_member(&w0, zeta)),
+        "fixture: the first cut merges its members cleanly and lists each: {}",
+        both(&first)
+    );
+    publish(&lab);
+    commit_files(
+        &lab,
+        "feat/gamma",
+        "main@origin",
+        &[("shared.txt", KEPT_GAMMA), ("gamma.txt", "gamma\n")],
+    );
+    let zeta = early_zeta.unwrap_or_else(add_zeta);
+    let parents: &[&str] = if zeta_in_w0 {
+        &["integration", "feat/gamma"]
+    } else {
+        &["integration", "feat/gamma", "feat/zeta"]
+    };
+    compose(&lab, parents, |work| {
+        std::fs::write(work.join("shared.txt"), KEPT_RELEASE).expect("write shared.txt");
+    });
+    let published = publish(&lab);
+    record_by_a_plain_cut(&lab, &home, &published);
+    (lab, home, published, [b, c, zeta])
+}
+
+/// Record `published`, P of [`a_release_that_resolves_members_on_two_bases`]
+/// or [`a_release_that_resolves_members_beside_zeta`], by a plain cut, which
+/// goes ahead since P's resolution of `shared.txt` loses no line: it exits 0,
+/// its event is a cut whose first evidence is P, and `shared.txt` at P is
+/// [`KEPT_RELEASE`].
+fn record_by_a_plain_cut(lab: &Lab, home: &tempfile::TempDir, published: &CommitId) {
+    let recorded = knives_release(lab, home, &["cut"]);
+    assert_eq!(
+        recorded.status.code(),
+        Some(0),
+        "fixture: a plain cut records P: {}",
+        both(&recorded)
+    );
+    let event = newest_event(home);
+    assert!(
+        event.text.starts_with("cut integration as")
+            && event.evidence.first() == Some(&published.as_str().to_owned()),
+        "fixture: a plain cut records P: {event:?}"
+    );
+    assert_eq!(
+        lab::file_at_revision(lab, published.as_str(), "shared.txt"),
+        KEPT_RELEASE,
+        "fixture: P keeps its resolution of shared.txt"
+    );
+}
+
+/// Assert that `dropped`, the output of `drop feat/zeta` over P of
+/// [`a_release_that_resolves_members_beside_zeta`], went through and removed
+/// `zeta`, `feat/zeta`'s commit: no member parent of the edit's event is
+/// `zeta`, and `zeta.txt` is gone from `integration`; and that it leaves no
+/// file for a person: `shared.txt`, which `feat/zeta` does not change, is
+/// still P's resolution.
+fn assert_zeta_dropped_keeping_the_resolution(
+    lab: &Lab,
+    home: &tempfile::TempDir,
+    zeta: &CommitId,
+    dropped: &std::process::Output,
+) {
+    let out = both(dropped);
+    assert!(dropped.status.success(), "{out}");
+    assert!(
+        !recorded_member_parents(&newest_event(home)).contains(zeta),
+        "{out}"
+    );
+    assert!(!has_file(lab, "integration", "zeta.txt"), "{out}");
+    assert_eq!(
+        lab::conflicts_of(lab, "integration"),
+        Vec::<String>::new(),
+        "{out}"
+    );
+    assert_eq!(
+        lab::file_at_revision(lab, "integration", "shared.txt"),
+        KEPT_RELEASE,
+        "{out}"
+    );
+}
+
+#[test]
+fn a_drop_of_a_member_parent_that_leaves_the_resolved_file_keeps_the_resolution() {
+    // Given (control): [`a_release_that_resolves_members_beside_zeta`] with
+    // `feat/zeta` a parent of P: P merges `feat/gamma` and `feat/zeta` over
+    // its carrier W0, of `feat/b` and `feat/c`, and resolves `shared.txt`,
+    // which `feat/zeta` leaves as the trunk has it.
+    let (lab, home, _p, [_, _, zeta]) = a_release_that_resolves_members_beside_zeta(false);
+
+    // When: `drop feat/zeta` runs over P.
+    let dropped = knives_release(&lab, &home, &["drop", "feat/zeta", "--why", "withdrawn"]);
+
+    // Then: it removes `feat/zeta` and leaves no file for a person:
+    // `shared.txt` is still P's resolution.
+    assert_zeta_dropped_keeping_the_resolution(&lab, &home, &zeta, &dropped);
+}
+
+#[test]
+fn a_drop_of_a_member_that_leaves_the_resolved_file_keeps_the_resolution() {
+    // Given: [`a_release_that_resolves_members_beside_zeta`] with `feat/zeta`
+    // in W0: P merges `feat/gamma` over its carrier W0, of `feat/b`, `feat/c`
+    // and `feat/zeta`, and resolves `shared.txt`, which `feat/zeta` leaves as
+    // the trunk has it. P's record keeps the three through W0 and lists
+    // `feat/zeta` after `feat/b` and `feat/c`, as an include's new parents
+    // list the new member last.
+    let (lab, home, _p, [b, c, zeta]) = a_release_that_resolves_members_beside_zeta(true);
+    let event = newest_event(&home);
+    assert!(
+        records_member(&event, &b) && records_member(&event, &c) && records_member(&event, &zeta),
+        "{event:?}"
+    );
+    let at = |member: &CommitId| event.evidence.iter().position(|e| e == member.as_str());
+    assert!(at(&zeta) > at(&b) && at(&zeta) > at(&c), "{event:?}");
+
+    // When: `drop feat/zeta` runs over P.
+    let dropped = knives_release(&lab, &home, &["drop", "feat/zeta", "--why", "withdrawn"]);
+
+    // Then: it removes `feat/zeta` and leaves no file for a person:
+    // `shared.txt` is still P's resolution.
+    assert_zeta_dropped_keeping_the_resolution(&lab, &home, &zeta, &dropped);
 }
