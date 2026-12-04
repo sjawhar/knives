@@ -7729,21 +7729,20 @@ fn a_criss_cross_fix_release() -> (Lab, tempfile::TempDir, CommitId) {
 #[test]
 fn a_fix_whose_member_and_reference_have_two_common_ancestors_is_read_file_by_file() {
     // Given: [`a_criss_cross_fix_release`]: M and R have two best common
-    // ancestors, `feat/p` and `feat/q`, which agree at `u.txt` and differ at
-    // `v.txt`.
+    // ancestors, `feat/p` and `feat/q`, the heads of M's base at each file.
+    // `feat/q` changed neither file since A1, their own common base, so it
+    // adds nothing to their merge: M's base is `feat/p`'s file at `v.txt`
+    // and A1's at `u.txt`.
     let (lab, home, p2) = a_criss_cross_fix_release();
-    let before = entries(&home).len();
 
     // When: a plain cut runs, with no `--allow-drop`.
     let cut = knives_release(&lab, &home, &["cut"]);
 
-    // Then: the cut is refused for A1's fix at `v.txt`, where the two
-    // ancestors differ, does not name `u.txt`, where they agree and the merge
-    // gives P2's file, names P2, and records nothing.
-    let out = assert_refused_for_the_fix_at(&cut, "v.txt");
-    assert!(!out.contains("u.txt"), "{out}");
-    assert!(out.contains(p2.short()), "{out}");
-    assert_eq!(entries(&home).len(), before, "{out}");
+    // Then: at each file, M's change from that base merged onto R's file,
+    // the reference's, is clean and gives P2's file, so P2 carries A1's fix
+    // at both `u.txt` and `v.txt`: the cut goes ahead, records P2, and names
+    // no fix as dropped.
+    assert_recorded_carrying_fix(&cut, &home, &p2);
 }
 
 #[test]
@@ -8041,6 +8040,200 @@ fn a_release_whose_file_is_not_the_merge_of_its_stacked_members_leaves_the_fix_u
     // not carry A1's fix: the cut is refused for it at `shared.txt`, names P2
     // in its first line, and records nothing.
     let out = assert_refused_for_the_fix_at(&cut, "shared.txt");
+    assert!(refusing_line(&out).contains(p2.short()), "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+}
+
+#[test]
+fn a_release_whose_stacked_member_merges_the_reference_carries_that_fix() {
+    // Given: [`a_fix_by_hand_held_by_a_later_write`]; `feat/gamma`, one commit
+    // on A1 that adds `gamma` to `shared.txt` after the fix's lines; then
+    // `feat/gamma-two`, a merge of A2 and `feat/gamma` that adds `gamma two`
+    // after `gamma`; then P2, published by hand as a merge of A2, its
+    // carrier, `feat/gamma` and `feat/gamma-two`, and tagged, and P3
+    // published on it and tagged. `feat/gamma-two`'s base at `shared.txt`
+    // has two heads, A2 and `feat/gamma`, whose files differ by `gamma`; A2
+    // changed nothing there since A1, their own common base, so their merge
+    // is `feat/gamma`'s file.
+    let (lab, home, a1, a2) = a_fix_by_hand_held_by_a_later_write();
+    let gamma = commit_files(
+        &lab,
+        "feat/gamma",
+        a1.as_str(),
+        &[
+            ("shared.txt", "alpha\nbeta\ngamma\n"),
+            ("gamma.txt", "gamma\n"),
+        ],
+    );
+    lab.jj_work([
+        "new",
+        "-r",
+        a2.as_str(),
+        "-r",
+        "feat/gamma",
+        "-m",
+        "feat/gamma-two",
+    ]);
+    std::fs::write(
+        lab.work_path().join("shared.txt"),
+        "alpha\nbeta\ngamma\ngamma two\n",
+    )
+    .expect("write shared.txt");
+    std::fs::write(lab.work_path().join("gamma-two.txt"), "gamma two\n")
+        .expect("write gamma-two.txt");
+    lab.jj_work(["bookmark", "create", "feat/gamma-two", "-r", "@"]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let gamma_two = commit_at(&lab, "feat/gamma-two");
+    let p2 = compose(&lab, &[a2.as_str(), "feat/gamma", "feat/gamma-two"], |_| {});
+    assert_eq!(publish(&lab), p2, "fixture: P2 is the published commit");
+    assert_eq!(
+        lab::file_at_revision(&lab, p2.as_str(), "shared.txt"),
+        "alpha\nbeta\ngamma\ngamma two\n",
+        "fixture: P2 holds the fix with both members' lines on top"
+    );
+    assert_eq!(
+        knives::jj::Repo::open(lab.work_path())
+            .expect("open work checkout")
+            .parent_commits(p2.as_str())
+            .expect("read P2's parents"),
+        [a2, gamma, gamma_two],
+        "fixture: P2 merges A2, feat/gamma and feat/gamma-two"
+    );
+    publish_tagged_p3(&lab, &p2);
+
+    // When: `cut --at P2` runs, with no `--allow-drop`.
+    let cut = knives_release(&lab, &home, &["cut", "--at", p2.as_str()]);
+
+    // Then: `feat/gamma`'s change merged onto the reference's file, A2's,
+    // then `feat/gamma-two`'s from that merged base, gives P2's file, so P2
+    // carries A1's fix by hand: the cut goes ahead, records P2, and names no
+    // fix as dropped.
+    assert_recorded_carrying_fix(&cut, &home, &p2);
+}
+
+/// As [`a_criss_cross_fix_release`], except that `feat/p` on A1 changes `7`
+/// to `seven-p` in `v.txt` and adds `p.txt`, and `feat/q` on A1 changes `7`
+/// to `seven-q` in `v.txt` and adds `q.txt`: both differ from A1 at line 7
+/// of `v.txt`, one unchanged line below the fix, and both hold A1's `u.txt`.
+/// R, a hand merge of A1, `feat/p` and `feat/q` that holds `seven-p` then
+/// `seven-q` in `v.txt`, is published and recorded by a plain cut with no
+/// waiver. Then M, a merge of `feat/p` and `feat/q`, adds `five and a half`
+/// after `five` in both files, and P2 is a published hand merge of R and M
+/// holding M's two files. Returns the lab, its home and P2.
+fn a_conflicting_heads_fix_release() -> (Lab, tempfile::TempDir, CommitId) {
+    let base = "1\n2\n3\n4\n5\n6\n7\n8\n9\n";
+    let lab = lab::trunk_with(&[("u.txt", base), ("v.txt", base)]);
+    lab.branch("feat/a", "a.txt", "a\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        first.status.success(),
+        "fixture: the first cut: {}",
+        both(&first)
+    );
+    publish(&lab);
+    let fixed = "1\n2\n3\n4\nfive\n6\n7\n8\n9\n";
+    lab::edit_by_hand(&lab, "integration", &[("u.txt", fixed), ("v.txt", fixed)]);
+    let adopted = knives_release(
+        &lab,
+        &home,
+        &["adopt", "integration", "--why", "fixture: five by hand"],
+    );
+    assert!(
+        went_ahead(&adopted),
+        "fixture: adopt A1: {}",
+        both(&adopted)
+    );
+    let a1 = publish(&lab);
+    commit_files(
+        &lab,
+        "feat/p",
+        a1.as_str(),
+        &[
+            ("v.txt", "1\n2\n3\n4\nfive\n6\nseven-p\n8\n9\n"),
+            ("p.txt", "p\n"),
+        ],
+    );
+    commit_files(
+        &lab,
+        "feat/q",
+        a1.as_str(),
+        &[
+            ("v.txt", "1\n2\n3\n4\nfive\n6\nseven-q\n8\n9\n"),
+            ("q.txt", "q\n"),
+        ],
+    );
+    let v_r = "1\n2\n3\n4\nfive\n6\nseven-p\nseven-q\n8\n9\n";
+    let r = compose(&lab, &[a1.as_str(), "feat/p", "feat/q"], |work| {
+        std::fs::write(work.join("u.txt"), fixed).expect("write u.txt");
+        std::fs::write(work.join("v.txt"), v_r).expect("write v.txt");
+    });
+    assert_eq!(publish(&lab), r, "fixture: R is the published commit");
+    assert_eq!(
+        lab::file_at_revision(&lab, r.as_str(), "u.txt"),
+        fixed,
+        "fixture: R holds five in u.txt"
+    );
+    assert_eq!(
+        lab::file_at_revision(&lab, r.as_str(), "v.txt"),
+        v_r,
+        "fixture: R holds five, seven-p and seven-q in v.txt"
+    );
+    let cut_r = knives_release(&lab, &home, &["cut"]);
+    let cut_r_out = both(&cut_r);
+    assert!(
+        went_ahead(&cut_r),
+        "fixture: R's cut goes ahead with no waiver: {cut_r_out}"
+    );
+    assert_eq!(
+        newest_event(&home).evidence.first(),
+        Some(&r.as_str().to_owned()),
+        "fixture: R is recorded: {cut_r_out}"
+    );
+    let u_m = "1\n2\n3\n4\nfive\nfive and a half\n6\n7\n8\n9\n";
+    let v_m = "1\n2\n3\n4\nfive\nfive and a half\n6\nseven-p\nseven-q\n8\n9\n";
+    lab.jj_work(["new", "-r", "feat/p", "-r", "feat/q", "-m", "feat/m"]);
+    std::fs::write(lab.work_path().join("u.txt"), u_m).expect("write u.txt");
+    std::fs::write(lab.work_path().join("v.txt"), v_m).expect("write v.txt");
+    lab.jj_work(["bookmark", "create", "feat/m", "-r", "@"]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let p2 = compose(&lab, &[r.as_str(), "feat/m"], |work| {
+        std::fs::write(work.join("u.txt"), u_m).expect("write u.txt");
+        std::fs::write(work.join("v.txt"), v_m).expect("write v.txt");
+    });
+    assert_eq!(publish(&lab), p2, "fixture: P2 is the published commit");
+    assert_eq!(
+        lab::file_at_revision(&lab, p2.as_str(), "u.txt"),
+        u_m,
+        "fixture: P2 holds M's u.txt"
+    );
+    assert_eq!(
+        lab::file_at_revision(&lab, p2.as_str(), "v.txt"),
+        v_m,
+        "fixture: P2 holds M's v.txt"
+    );
+    (lab, home, p2)
+}
+
+#[test]
+fn a_fix_whose_member_and_reference_have_conflicting_base_heads_is_refused() {
+    // Given: [`a_conflicting_heads_fix_release`]: M and R have two best
+    // common ancestors, `feat/p` and `feat/q`, the heads of M's base at each
+    // file. At `u.txt` both hold A1's file; at `v.txt` each changed line 7
+    // its own way since A1, their own common base, so their merge there is
+    // not clean.
+    let (lab, home, p2) = a_conflicting_heads_fix_release();
+    let before = entries(&home).len();
+
+    // When: a plain cut runs, with no `--allow-drop`.
+    let cut = knives_release(&lab, &home, &["cut"]);
+
+    // Then: the cut is refused for A1's fix at `v.txt`, where M's base is no
+    // clean merge, does not name `u.txt`, where the heads agree and M's
+    // change merged onto R's file gives P2's, names P2 in its first line,
+    // and records nothing.
+    let out = assert_refused_for_the_fix_at(&cut, "v.txt");
+    assert!(!out.contains("u.txt"), "{out}");
     assert!(refusing_line(&out).contains(p2.short()), "{out}");
     assert_eq!(entries(&home).len(), before, "{out}");
 }
