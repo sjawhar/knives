@@ -19,7 +19,7 @@ use jj_lib::default_backend_factories::{
 };
 use jj_lib::local_working_copy::LocalWorkingCopy;
 use jj_lib::matchers::EverythingMatcher;
-use jj_lib::merge::Merge;
+use jj_lib::merge::{Diff, Merge};
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::object_id::{HexPrefix, ObjectId as _, PrefixResolution};
@@ -33,6 +33,7 @@ use jj_lib::revset::{ResolvedRevsetExpression, RevsetEvaluationError, SymbolReso
 use jj_lib::rewrite::{CommitRewriter, duplicate_commits, merge_commit_trees, rebase_commit};
 use jj_lib::settings::UserSettings;
 use jj_lib::transaction::Transaction;
+use jj_lib::tree_merge::resolve_file_values;
 use jj_lib::working_copy::WorkingCopy as _;
 use jj_lib::workspace::Workspace;
 use jj_lib::workspace_store::{SimpleWorkspaceStore, WorkspaceStore as _, WorkspaceStoreError};
@@ -1627,6 +1628,103 @@ impl Repo {
         Ok(value(first)? == value(second)?)
     }
 
+    /// Whether `subject` holds at `path` (repository-internal, `/`-separated)
+    /// what one merge there gives ([`Self::reference_merge`]): `reference`'s
+    /// value with the change there of each of `members` whose tip
+    /// `reference`'s history does not hold. Where that merge is not read at
+    /// `path`, or a conflict remains, the subject does not hold it.
+    pub fn holds_reference_merge(
+        &self,
+        subject: &CommitId,
+        (reference, members): (&CommitId, &[CommitId]),
+        path: &str,
+    ) -> Result<bool, JjError> {
+        let path = internal_path(path)?;
+        let Some(merged) = self.reference_merge((reference, members), path)? else {
+            return Ok(false);
+        };
+        Ok(path_value_at(&self.commit(subject.as_str())?.tree(), path)? == merged)
+    }
+
+    /// One jj-lib merge of the values at `path` of `reference` and of each of
+    /// `members` whose tip `reference`'s history does not hold: `reference`'s
+    /// value and each such tip's value as its sides, and each such member's
+    /// base there as a base, so each member adds its change there from its
+    /// base to its tip. It is resolved as jj-lib resolves a file conflict,
+    /// the trivial merge and then the line merge of the contents
+    /// ([`resolve_file_values`]), so it reads the line merge that `git
+    /// merge-file` reads for one member. A member whose base and tip hold
+    /// the same value there adds nothing. A member's base is read from the
+    /// heads of its common ancestors with `reference`
+    /// ([`Self::shared_base_value`]).
+    ///
+    /// `None` where the merge is not read at `path`: a member this repository
+    /// does not hold, or whose base there cannot be read; and where the
+    /// merge leaves a conflict.
+    fn reference_merge(
+        &self,
+        (reference, members): (&CommitId, &[CommitId]),
+        path: &RepoPath,
+    ) -> Result<Option<MergedTreeValue>, JjError> {
+        let reference = self.commit(reference.as_str())?;
+        let mut changes = Vec::new();
+        for member in members {
+            let Ok(tip) = self.commit(member.as_str()) else {
+                return Ok(None);
+            };
+            if self.backend_is_ancestor(tip.id(), reference.id())? {
+                continue;
+            }
+            let Some(base) = self.shared_base_value((&tip, &reference), path)? else {
+                return Ok(None);
+            };
+            let at_tip = path_value_at(&tip.tree(), path)?;
+            if base != at_tip {
+                changes.push(Diff::new(base, at_tip));
+            }
+        }
+        let referenced = path_value_at(&reference.tree(), path)?;
+        let merged = Merge::from_diffs(referenced, changes).flatten();
+        let resolved = block_on(resolve_file_values(self.repo.store(), path, merged))
+            .map_err(|error| store_error(&error))?;
+        Ok(resolved.is_resolved().then_some(resolved))
+    }
+
+    /// The base at `path` of `member`'s change against `reference`, read
+    /// from the heads of their common ancestors, their best common
+    /// ancestors: with one, its value there; with several, their value
+    /// there where every one of them holds the same value. `None` where they
+    /// hold different values there, or there is none.
+    fn shared_base_value(
+        &self,
+        (member, reference): (&jj_lib::commit::Commit, &jj_lib::commit::Commit),
+        path: &RepoPath,
+    ) -> Result<Option<MergedTreeValue>, JjError> {
+        let (member_id, reference_id) = (
+            std::slice::from_ref(member.id()),
+            std::slice::from_ref(reference.id()),
+        );
+        let ancestors = self.repo.index().common_ancestors(member_id, reference_id);
+        let heads = block_on(ancestors).map_err(|error| JjError::Revision {
+            revision: member.id().hex(),
+            detail: error.to_string(),
+        })?;
+        let mut base: Option<MergedTreeValue> = None;
+        for head in &heads {
+            let head = self
+                .repo
+                .store()
+                .get_commit(head)
+                .map_err(|error| store_error(&error))?;
+            let value = path_value_at(&head.tree(), path)?;
+            if base.as_ref().is_some_and(|shared| *shared != value) {
+                return Ok(None);
+            }
+            base = Some(value);
+        }
+        Ok(base)
+    }
+
     /// Whether `revision` holds a conflict at `path` (repository-internal,
     /// `/`-separated). A file, symlink or directory there is no conflict,
     /// and neither is nothing at all.
@@ -2660,6 +2758,12 @@ fn stored_value(
         // Nothing at the path, or a directory: no file.
         Some(_) => own_lines::Value::Absent,
     })
+}
+
+/// What `tree` holds at `path`: a file, symlink, directory or conflict, or
+/// nothing.
+fn path_value_at(tree: &MergedTree, path: &RepoPath) -> Result<MergedTreeValue, JjError> {
+    block_on(tree.path_value(path)).map_err(|error| store_error(&error))
 }
 
 /// `path` as a repository-internal path, `/`-separated.
@@ -4671,6 +4775,20 @@ impl Candidate {
             block_on(self.commit.tree().path_value(path)).map_err(|error| store_error(&error))?;
         let wanted = block_on(theirs.path_value(path)).map_err(|error| store_error(&error))?;
         Ok(held == wanted)
+    }
+
+    /// [`Repo::holds_reference_merge`] with the candidate as the subject,
+    /// read from its tree in its scratch transaction.
+    pub fn holds_reference_merge(
+        &self,
+        (reference, members): (&CommitId, &[CommitId]),
+        path: &str,
+    ) -> Result<bool, JjError> {
+        let path = internal_path(path)?;
+        let Some(merged) = self.repo.reference_merge((reference, members), path)? else {
+            return Ok(false);
+        };
+        Ok(path_value_at(&self.commit.tree(), path)? == merged)
     }
 
     /// Paths whose content differs between `previous` and the candidate.

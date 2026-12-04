@@ -2732,9 +2732,10 @@ fn a_fixed_cut_lacking_a_fix_past_its_newest_write_records_it_then_names_a_fix_f
     assert_eq!(output.status.code(), Some(3), "{out}");
     assert!(
         out.contains(&format!(
-            "demo: refusing to cut: this cut does not carry the fix by hand of integration's \
-             adopt {}, in 1 file(s): fix.txt\n  nothing was recorded; {}\n  name each drop: \
-             --allow-drop fix.txt\n",
+            "demo: refusing to cut: this cut of {} does not carry the fix by hand of \
+             integration's adopt {}, in 1 file(s): fix.txt\n  nothing was recorded; {}\n  name \
+             each drop: --allow-drop fix.txt\n",
+            published.short(),
             adopt.short(),
             record_then_fix_forward(&published, &adopt)
         )),
@@ -4310,8 +4311,9 @@ fn a_fixed_record_without_a_member_only_an_unpushed_edit_holds_says_to_move_the_
     assert_eq!(output.status.code(), Some(3), "{out}");
     assert!(
         out.contains(&format!(
-            "demo: refusing to cut: this cut does not carry 1 member(s) which integration's \
-             newest recorded write (an edit) holds:\n    feat/gamma@{}\n",
+            "demo: refusing to cut: this cut of {} does not carry 1 member(s) which \
+             integration's newest recorded write (an edit) holds:\n    feat/gamma@{}\n",
+            published.short(),
             commit_at(&lab, "feat/gamma").short()
         )),
         "{out}"
@@ -4469,9 +4471,10 @@ fn a_fixed_record_without_a_member_a_pushed_drop_removed_names_include_for_it() 
     assert!(
         out.contains(&format!(
             "demo: refusing to cut: the previous cut integration recorded 1 member(s) this cut \
-             does not carry:\n    feat/gamma@{}\n  nothing was recorded; `knives release include \
-             <branch>` restores a member the previous cut recorded, or re-run with --allow-drop \
-             to state the drop is intended\n",
+             of {} does not carry:\n    feat/gamma@{}\n  nothing was recorded; `knives release \
+             include <branch>` restores a member the previous cut recorded, or re-run with \
+             --allow-drop to state the drop is intended\n",
+            commit_at(&lab, "integration").short(),
             commit_at(&lab, "feat/gamma").short()
         )),
         "{out}"

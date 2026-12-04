@@ -2283,6 +2283,7 @@ impl CompositionGate<'_> {
             other: records.next(),
             record: self.record,
             past: None,
+            committed: None,
         })
     }
 
@@ -2380,8 +2381,8 @@ impl<'a> HeldRecord<'a> {
 }
 
 /// The records a composition gate holds the cut subject against, in the
-/// order its messages name them ([`CompositionGate::held`]), and the record
-/// the gate holds.
+/// order its messages name them ([`CompositionGate::held`]), the record
+/// the gate holds, and the commit the cut records.
 #[derive(Clone, Copy)]
 struct HeldRecords<'a> {
     first: HeldRecord<'a>,
@@ -2393,6 +2394,15 @@ struct HeldRecords<'a> {
     /// move of the release to that write would leave it behind, read only
     /// for a refusal's remedy ([`CompositionGate::published_past`]).
     past: Option<PublishedPast<'a>>,
+    /// The commit the cut records, where the subject is one
+    /// ([`release::CutSubject::Committed`]): on a fixed release branch, the
+    /// publish remote's commit for a plain cut and REV for `--at REV`, never
+    /// the composition in hand ([`CompositionGate::in_hand`]), which is the
+    /// local release where it differs. `None` for a candidate, which is no
+    /// commit yet. Set by [`recorded_composition_check`]: a cut's refusal
+    /// names it ([`Self::this_cut`]), and the remedy past the published
+    /// commit records it ([`PublishedPast::remedy`]).
+    committed: Option<&'a CommitId>,
 }
 
 impl<'a> HeldRecords<'a> {
@@ -2460,10 +2470,12 @@ impl<'a> HeldRecords<'a> {
     }
 
     /// A refusal up to the subject's verb, escaped: `REPO: refusing to cut:
-    /// this cut`, or `REPO: refusing to record NAME at COMMIT: it`.
+    /// this cut`, `REPO: refusing to cut: this cut of COMMIT` where the cut
+    /// records COMMIT ([`Self::this_cut`]), or `REPO: refusing to record NAME
+    /// at COMMIT: it`.
     fn refusing(self, repo: &RepoName) -> String {
         self.record.map_or_else(
-            || format!("{repo}: refusing to cut: this cut"),
+            || format!("{repo}: refusing to cut: {}", self.this_cut()),
             |(name, at)| {
                 format!(
                     "{repo}: refusing to record {} at {}: it",
@@ -2471,6 +2483,16 @@ impl<'a> HeldRecords<'a> {
                     at.short()
                 )
             },
+        )
+    }
+
+    /// What a cut's refusal calls its subject: `this cut`, or `this cut of
+    /// COMMIT` where the cut records COMMIT ([`Self::committed`]), so every
+    /// refusal of a cut that records a commit names it.
+    fn this_cut(self) -> String {
+        self.committed.map_or_else(
+            || "this cut".to_owned(),
+            |commit| format!("this cut of {}", commit.short()),
         )
     }
 
@@ -2503,24 +2525,39 @@ impl PublishedPast<'_> {
     /// its newest recorded write, where `subject` (what the gate holds)
     /// lacks what that write holds, after `unread`, each fetch a fix asks
     /// for ([`unread_fetch`]). Where this repository holds the write: record
-    /// the published commit as it is, each drop named with `--allow-drop`,
-    /// then carry what it lacks past it ([`fix_forward`]), so every step is
-    /// recorded and nothing the remote holds is rewritten or left behind.
-    /// Where it does not: the fetch and the cut again, which reads the write
-    /// then. The release and the write are a ledger entry's subject and first
-    /// evidence string: shown escaped.
-    fn remedy(self, (write, subject): (&RecordedCut, &str), unread: &str) -> String {
+    /// `recorded`, the commit the cut records ([`HeldRecords::committed`]),
+    /// or the published commit for a candidate, as it is, each drop named
+    /// with `--allow-drop`; then, where that is the published commit, carry
+    /// what it lacks past it ([`fix_forward`]), so every step is recorded and
+    /// nothing the remote holds is rewritten or left behind. After the record
+    /// of an older REV no merge is made onto it: the later releases are
+    /// recorded in order. Where it does not: the fetch and the cut again,
+    /// which reads the write then. The release and the write are a ledger
+    /// entry's subject and first evidence string: shown escaped.
+    fn remedy(
+        self,
+        (write, subject): (&RecordedCut, &str),
+        (recorded, unread): (Option<&CommitId>, &str),
+    ) -> String {
         let (name, at) = (
             inline_human_text(&write.name),
             inline_human_text(write.commit.short()),
         );
         let (remote, published) = (self.remote, self.commit.short());
         if self.held {
-            return format!(
+            let recorded = recorded.unwrap_or(self.commit);
+            let record = format!(
                 "{name}@{remote} ({published}) holds commits that {at}, its newest recorded \
                  write, lacks, and knives never moves {name} behind its publish remote: re-run \
-                 with --allow-drop naming each drop below, which records {published} as it is \
-                 and names each drop; then, {}",
+                 with --allow-drop naming each drop below, which records {} as it is and names \
+                 each drop",
+                recorded.short()
+            );
+            if recorded != self.commit {
+                return record;
+            }
+            return format!(
+                "{record}; then, {}",
                 fix_forward(
                     &write.name,
                     self.commit,
@@ -2565,6 +2602,15 @@ fn recorded_composition_check(
     let Some(held) = gate.held() else {
         return Ok(Ok(release::CompositionCheck::default()));
     };
+    // A record's subject is the commit the cut records, which its refusal
+    // names; a candidate is no commit yet: its history is its own parents',
+    // and a release that lost one of its lines is found in the composition
+    // in hand's.
+    let committed = match &*subject {
+        release::CutSubject::Committed(commit) => Some(*commit),
+        release::CutSubject::Candidate(_) => None,
+    };
+    let held = HeldRecords { committed, ..held };
     let mut check = release::uncarried_recorded_members(
         gate.opened,
         gate.path,
@@ -2580,13 +2626,6 @@ fn recorded_composition_check(
         },
     )?;
     if let Some((name, in_hand)) = gate.in_hand {
-        // A record's subject is the published commit; a candidate is no
-        // commit yet: its history is its own parents', and a release that
-        // lost one of its lines is found in the composition in hand's.
-        let committed = match &*subject {
-            release::CutSubject::Committed(commit) => Some(*commit),
-            release::CutSubject::Candidate(_) => None,
-        };
         sort_out_losses(
             gate,
             &mut check,
@@ -3342,9 +3381,11 @@ fn fix_files(files: &[release::HeldFile], render: fn(&str) -> String) -> String 
 ///
 /// The move is never named where the publish remote's commit of the newest
 /// write's release holds commits that the write lacks ([`HeldRecords::past`]):
-/// it would leave that commit behind. The record of that commit as it is,
-/// each drop named, then the fix-forward past it, takes its place, or, where this
-/// repository does not hold the write, the fetch and the cut again
+/// it would leave that commit behind. The record as it is of the commit the
+/// cut records ([`HeldRecords::committed`]), or of the published commit for
+/// a candidate, each drop named, then, where that commit is the published
+/// one, the fix-forward past it, takes its place, or, where this repository
+/// does not hold the write, the fetch and the cut again
 /// ([`PublishedPast::remedy`]); and the edit by hand is not named, as it
 /// would rewrite the commit the remote holds.
 fn refusal_remedy(
@@ -3418,7 +3459,7 @@ fn refusal_remedy(
                     shell_word(commit)
                 )
             },
-            |past| past.remedy((recorded, held.subject()), &unread),
+            |past| past.remedy((recorded, held.subject()), (held.committed, &unread)),
         ));
     }
     if let Some(write) = absent {
@@ -3738,10 +3779,12 @@ fn adopt_remedy(write: HeldRecord<'_>) -> String {
 /// each member.
 ///
 /// A cut names a member of the previous cut as it always has, and a member
-/// only the newest write holds with that release and its write. A record
-/// names a member of the newest write with that release, as the newest the
-/// ledger records in the series, and a member only the previous cut holds
-/// with that cut ([`HeldRecords::holds`]).
+/// only the newest write holds with that release and its write; a cut that
+/// records a commit names that commit in either heading
+/// ([`HeldRecords::this_cut`]). A record names a member of the newest write
+/// with that release, as the newest the ledger records in the series, and a
+/// member only the previous cut holds with that cut
+/// ([`HeldRecords::holds`]).
 fn dropped_lines(
     repo: &RepoName,
     (held, source): (HeldRecords<'_>, HeldRecord<'_>),
@@ -3764,8 +3807,9 @@ fn dropped_lines(
     }
     let heading = match (source, held.record) {
         (HeldRecord::PreviousCut(_), None) => format!(
-            "{repo}: refusing to cut: the {} recorded {count} member(s) this cut does not carry:",
-            source.title(&name)
+            "{repo}: refusing to cut: the {} recorded {count} member(s) {} does not carry:",
+            source.title(&name),
+            held.this_cut()
         ),
         _ => format!(
             "{} does not carry {count} member(s) {holds}:",
@@ -5727,22 +5771,21 @@ mod tests {
         );
         let mut lines = vec![published.clone()];
         let at = CommitId::new("eeee");
-        let gates = [
-            HeldRecords {
-                first: HeldRecord::PreviousCut(&cut),
-                other: Some(HeldRecord::NewestWrite(&write)),
-                record: None,
-                past: None,
-            },
-            HeldRecords {
-                first: HeldRecord::NewestWrite(&write),
-                other: Some(HeldRecord::PreviousCut(&cut)),
-                record: Some(("release/2026-11-14", &at)),
-                past: None,
-            },
-        ];
+        let cut_first = HeldRecords {
+            first: HeldRecord::PreviousCut(&cut),
+            other: Some(HeldRecord::NewestWrite(&write)),
+            record: None,
+            past: None,
+            committed: None,
+        };
+        let record_first = HeldRecords {
+            first: HeldRecord::NewestWrite(&write),
+            other: Some(HeldRecord::PreviousCut(&cut)),
+            record: Some(("release/2026-11-14", &at)),
+            ..cut_first
+        };
         let none = no_remote();
-        for held in gates {
+        for held in [cut_first, record_first] {
             for on_drop in [
                 DropDisposition::Allowed,
                 DropDisposition::RefuseDiscardingCandidate,
@@ -5815,6 +5858,7 @@ mod tests {
             other: None,
             record: Some(("release/2026-11-14", &at)),
             past: None,
+            committed: None,
         };
 
         // When: the gate says what it found, refused and allowed.
@@ -5887,6 +5931,7 @@ mod tests {
             other: None,
             record: Some(("release/2026-11-14", &at)),
             past: None,
+            committed: None,
         };
         let refuse = DropDisposition::RefuseRecordingNothing;
 
@@ -6003,6 +6048,7 @@ mod tests {
             other: None,
             record: Some(("release/2026-11-14", &at)),
             past: None,
+            committed: None,
         };
         let cut = HeldRecords {
             record: None,
@@ -6120,6 +6166,7 @@ mod tests {
             other: Some(HeldRecord::NewestWrite(&write)),
             record: None,
             past: None,
+            committed: None,
         };
 
         // When: the gate refuses the cut.
@@ -6180,6 +6227,7 @@ mod tests {
             other: Some(HeldRecord::NewestWrite(&write)),
             record: None,
             past: None,
+            committed: None,
         };
 
         // When: the gate refuses the cut.
@@ -6230,6 +6278,7 @@ mod tests {
                 other: None,
                 record: None,
                 past,
+                committed: None,
             };
             let check = CompositionCheck {
                 dropped_fixes: vec![held_fix()],
@@ -6381,6 +6430,7 @@ mod tests {
             other: None,
             record: Some(("release/2026-11-14", &at)),
             past: None,
+            committed: None,
         };
         let check = CompositionCheck {
             dropped_fixes: fixes,
@@ -6437,6 +6487,7 @@ mod tests {
             other: Some(HeldRecord::NewestWrite(&write)),
             record: None,
             past: None,
+            committed: None,
         };
 
         // When: its event restates the records it was held against.
@@ -6489,6 +6540,7 @@ mod tests {
             other: None,
             record: None,
             past: None,
+            committed: None,
         };
 
         // When: its event restates the records it was held against.
