@@ -5580,6 +5580,125 @@ fn an_edit_over_a_release_that_keeps_members_lists_them_among_its_parents() {
     );
 }
 
+/// `shared.txt` of [`a_release_that_resolves_members_on_two_bases`], cut down
+/// from the real file whose resolution an include lost
+/// (`tests/fixtures/kept_resolution/README.md`): the trunk's, R's, and the
+/// members' and the release's.
+const KEPT_TRUNK: &str = include_str!("fixtures/kept_resolution/trunk.txt");
+const KEPT_R: &str = include_str!("fixtures/kept_resolution/r.txt");
+const KEPT_GAMMA: &str = include_str!("fixtures/kept_resolution/gamma.txt");
+const KEPT_B: &str = include_str!("fixtures/kept_resolution/b.txt");
+const KEPT_C: &str = include_str!("fixtures/kept_resolution/c.txt");
+const KEPT_RELEASE: &str = include_str!("fixtures/kept_resolution/release.txt");
+
+/// A trunk whose `shared.txt` is [`KEPT_TRUNK`]; R, a commit on the trunk
+/// that no branch names; `feat/b` and `feat/c`, each one commit on R; W0, the
+/// first cut of `feat/b` and `feat/c`, pushed; `feat/gamma`, one commit on the
+/// trunk; then P, published by hand as a merge of W0 and `feat/gamma` that
+/// resolves their conflict in `shared.txt` to [`KEPT_RELEASE`], and recorded
+/// by a cut that states the lines that resolution loses. P merges
+/// `feat/gamma` over its carrier W0 and keeps `feat/b` and `feat/c` through
+/// it; a merge of its members takes the trunk as the base of `feat/b` and R
+/// as the base of `feat/c`. Returns the lab, its home and P.
+fn a_release_that_resolves_members_on_two_bases() -> (Lab, tempfile::TempDir, CommitId) {
+    let lab = lab::trunk_with(&[("shared.txt", KEPT_TRUNK)]);
+    let r = commit_files(&lab, "kept-base", "main@origin", &[("shared.txt", KEPT_R)]);
+    lab.jj_work(["bookmark", "forget", "kept-base"]);
+    commit_files(
+        &lab,
+        "feat/b",
+        r.as_str(),
+        &[("shared.txt", KEPT_B), ("b.txt", "b\n")],
+    );
+    commit_files(
+        &lab,
+        "feat/c",
+        r.as_str(),
+        &[("shared.txt", KEPT_C), ("c.txt", "c\n")],
+    );
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        went_ahead(&first) && lab::conflicts_of(&lab, "integration").is_empty(),
+        "fixture: the first cut merges `feat/b` and `feat/c` cleanly: {}",
+        both(&first)
+    );
+    publish(&lab);
+    commit_files(
+        &lab,
+        "feat/gamma",
+        "main@origin",
+        &[("shared.txt", KEPT_GAMMA), ("gamma.txt", "gamma\n")],
+    );
+    compose(&lab, &["integration", "feat/gamma"], |work| {
+        std::fs::write(work.join("shared.txt"), KEPT_RELEASE).expect("write shared.txt");
+    });
+    let published = publish(&lab);
+    let recorded = knives_release(
+        &lab,
+        &home,
+        &["cut", "--allow-loss", "fixture: P's resolution"],
+    );
+    let event = newest_event(&home);
+    assert!(
+        went_ahead(&recorded) && event.evidence.first() == Some(&published.as_str().to_owned()),
+        "fixture: a cut records P: {}",
+        both(&recorded)
+    );
+    (lab, home, published)
+}
+
+#[test]
+fn an_include_over_a_release_that_keeps_members_keeps_its_resolution_of_a_file_the_member_leaves() {
+    // Given: [`a_release_that_resolves_members_on_two_bases`]; then
+    // `feat/zeta`, a new member on the trunk that adds `zeta.txt` and leaves
+    // `shared.txt` as the trunk has it.
+    let (lab, home, _p) = a_release_that_resolves_members_on_two_bases();
+    commit_files(&lab, "feat/zeta", "main@origin", &[("zeta.txt", "zeta\n")]);
+
+    // When: `include feat/zeta` runs over P.
+    let included = knives_release(&lab, &home, &["include", "feat/zeta"]);
+    let out = both(&included);
+
+    // Then: it leaves no file for a person: `shared.txt`, which `feat/zeta`
+    // does not change, is still P's resolution.
+    assert!(included.status.success(), "{out}");
+    assert_eq!(
+        lab::conflicts_of(&lab, "integration"),
+        Vec::<String>::new(),
+        "{out}"
+    );
+    assert_eq!(
+        lab::file_at_revision(&lab, "integration", "shared.txt"),
+        KEPT_RELEASE,
+        "{out}"
+    );
+
+    // When: releases.md's fast-forward steps publish the edit, then a plain
+    // cut runs.
+    let a = recipe_publish(&lab, &home);
+    let cut = knives_release(&lab, &home, &["cut"]);
+    let out = both(&cut);
+
+    // Then: the cut records the published commit, and the audit names no
+    // `release-drift` for `integration`.
+    assert!(went_ahead(&cut), "{out}");
+    assert_eq!(
+        newest_event(&home).evidence.first(),
+        Some(&a.as_str().to_owned()),
+        "{out}"
+    );
+    let report = audit_report(&lab, &home);
+    assert!(
+        !report["findings"].as_array().is_some_and(|findings| {
+            findings.iter().any(|finding| {
+                finding["kind"] == "release-drift" && finding.to_string().contains("integration")
+            })
+        }),
+        "{report}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // What a member of the release in hand is
 // ---------------------------------------------------------------------------
