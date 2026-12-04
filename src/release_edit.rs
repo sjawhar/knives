@@ -738,8 +738,9 @@ fn refuse_if_frozen(
 /// the release-log union joins keeps what the duplicate writes there,
 /// whatever the plain merge of the new parents holds. So does a file whose
 /// every conflict hunk the release still leaves open. Any other file whose
-/// conflict the release resolved keeps that resolution only where the plain
-/// merge of the new parents leaves the same conflict there. Elsewhere the
+/// conflict the release resolved keeps that resolution where the plain
+/// merge of the new parents holds the same terms there, or leaves the same
+/// conflict there. Elsewhere the
 /// write puts that plain merge in the file, and names the file where that
 /// changed it ([`knives::jj::edit_candidate`]), whether or not an adopt
 /// recorded the resolution. Every conflict the write leaves is reported. The

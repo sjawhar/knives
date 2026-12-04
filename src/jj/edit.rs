@@ -88,8 +88,9 @@ impl Repo {
 /// conflict the release-log union joins keeps what the duplicate writes
 /// there. So does a file whose every conflict hunk the release still leaves
 /// open, with the sides it had. Any other file whose conflict the release
-/// resolved keeps that resolution only where the plain merge of the new
-/// parents leaves the same conflict there. Elsewhere it is written as that
+/// resolved keeps that resolution where the plain merge of the new parents
+/// holds the same terms there, or leaves the same conflict there
+/// ([`RuleTrees::ruled`]). Elsewhere it is written as that
 /// plain merge, and the edit names the file where that changed it
 /// ([`EditCandidate::publish`]). Then the release-log union runs, as on
 /// every write.
@@ -607,12 +608,13 @@ fn counted_lines(
 /// hand's members (its carriers left out, [`super::duplicated_from`]), and
 /// acts on each path where that merge leaves a conflict
 /// ([`RuleTrees::ruled`]): there the release's own change answers the
-/// conflict. It keeps that resolution only where `new` leaves the same
-/// conflict, and otherwise sets the value of `new` there, conflicted, clean
-/// or absent. Every other path keeps the duplicate's value. Both merges are
-/// jj's own, as `jj new` makes them, with no release-log union: the union
-/// runs over the tree written here, as on every write
-/// ([`super::duplicated_release`]).
+/// conflict. It keeps that resolution where `new` there, simplified, holds
+/// the same terms as that merge, as where a new member leaves the file as
+/// its merge base has it, or leaves the same conflict hunks, and otherwise
+/// sets the value of `new` there, conflicted, clean or absent. Every other
+/// path keeps the duplicate's value. Both merges are jj's own, as `jj new`
+/// makes them, with no release-log union: the union runs over the tree
+/// written here, as on every write ([`super::duplicated_release`]).
 pub(super) fn ruled_tree(
     repo: &dyn jj_lib::repo::Repo,
     (source, duplicate): (&jj_lib::commit::Commit, MergedTree),
@@ -665,9 +667,16 @@ impl RuleTrees {
     ///
     /// A release log ([`changelog_union::eligible`]) whose conflict the union
     /// joins is left to the union ([`left_to_union`]). Every other path keeps
-    /// the duplicate's value where [`keeps_duplicate`] says so, or where the
-    /// new merge holds what the duplicate holds there: then nothing changes,
-    /// and nothing is named.
+    /// the duplicate's value where the new merge there, simplified, holds the
+    /// same terms as `old`: the same path values, the file id and its mode or
+    /// absent, each as many times, among its sides (`adds`) and among its
+    /// bases (`removes`), in any order ([`same_terms`]). A new member that
+    /// leaves the file as its merge base has it adds a side that cancels with
+    /// that base, so the two merges hold the same terms, whatever hunks jj
+    /// renders for them. Where the terms differ, it keeps the duplicate's
+    /// value where [`keeps_duplicate`] says so, or where the new merge holds
+    /// what the duplicate holds there: then nothing changes, and nothing is
+    /// named.
     fn ruled(
         &self,
         path: &RepoPath,
@@ -695,11 +704,16 @@ impl RuleTrees {
             |merged| ConflictHunks::Text(hunk_list(merged)),
         );
         let new = value_at(&self.new)?;
-        if keeps_duplicate(
-            &answered,
-            conflict_at(store, path, &release)?.as_ref(),
-            conflict_at(store, path, &new)?.as_ref(),
-        ) || new.simplify() == value_at(&self.duplicate)?.simplify()
+        let simplified = new.simplify();
+        let same_merge = same_terms(simplified.adds(), old.adds())
+            && same_terms(simplified.removes(), old.removes());
+        if same_merge
+            || keeps_duplicate(
+                &answered,
+                conflict_at(store, path, &release)?.as_ref(),
+                conflict_at(store, path, &new)?.as_ref(),
+            )
+            || simplified == value_at(&self.duplicate)?.simplify()
         {
             return Ok(None);
         }
@@ -820,7 +834,9 @@ fn hunk_list(merged: &MergeResult) -> Vec<ConflictHunk> {
 }
 
 /// Whether spec R11 keeps the duplicate's value at a path where the plain
-/// merge of the release in hand's own parents leaves `answered`.
+/// merge of the release in hand's own parents leaves `answered`, and the
+/// new parents' plain merge there holds other terms than that merge
+/// ([`RuleTrees::ruled`]): it compares the hunks the two merges leave.
 ///
 /// It does where that conflict has no unresolved hunk; where `release`, the
 /// release's own value there when it is a conflict, leaves the same hunks,
