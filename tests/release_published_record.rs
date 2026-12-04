@@ -8527,15 +8527,19 @@ fn two_unrelated_members_whose_clean_orders_disagree_leave_the_fix_uncarried_lis
     // recording nothing.
     let out = both(&cut);
     assert_eq!(cut.status.code(), Some(3), "{out}");
-    let a_then_b_blob = git_blob_short(&a_then_b);
-    let b_then_a_blob = git_blob_short(&b_then_a);
+    let a_then_b_result = format!(
+        "file 100644 {} from 1 clean order(s), such as feat/a, feat/b",
+        git_blob_short(&a_then_b)
+    );
+    let b_then_a_result = format!(
+        "file 100644 {} from 1 clean order(s), such as feat/b, feat/a",
+        git_blob_short(&b_then_a)
+    );
     for expected in [
         "give different files",
         "notes.txt",
-        "feat/a",
-        "feat/b",
-        a_then_b_blob.as_str(),
-        b_then_a_blob.as_str(),
+        a_then_b_result.as_str(),
+        b_then_a_result.as_str(),
         "--allow-drop does not settle this",
     ] {
         assert!(out.contains(expected), "{expected}: {out}");
@@ -8600,15 +8604,19 @@ fn two_unrelated_members_whose_clean_orders_disagree_leave_the_fix_uncarried_lis
     // recording nothing.
     let out = both(&cut);
     assert_eq!(cut.status.code(), Some(3), "{out}");
-    let a_then_b_blob = git_blob_short(&a_then_b);
-    let b_then_a_blob = git_blob_short(&b_then_a);
+    let a_then_b_result = format!(
+        "file 100644 {} from 1 clean order(s), such as feat/a, feat/b",
+        git_blob_short(&a_then_b)
+    );
+    let b_then_a_result = format!(
+        "file 100644 {} from 1 clean order(s), such as feat/b, feat/a",
+        git_blob_short(&b_then_a)
+    );
     for expected in [
         "give different files",
         "notes.txt",
-        "feat/a",
-        "feat/b",
-        a_then_b_blob.as_str(),
-        b_then_a_blob.as_str(),
+        a_then_b_result.as_str(),
+        b_then_a_result.as_str(),
         "--allow-drop does not settle this",
     ] {
         assert!(out.contains(expected), "{expected}: {out}");
@@ -8770,8 +8778,8 @@ fn an_allow_drop_does_not_record_a_release_whose_clean_orders_disagree() {
 /// `m<k>.txt`: `feat/m1` adds `five and a half` after `five`, and `feat/m2`
 /// .. `feat/m9` change `12`, `16`, .. `40` to `twelve`, `sixteen`, ..
 /// `forty`; P2, a hand merge of A1 and the nine members whose `notes.txt`
-/// holds all nine changes, published. Returns the lab and its home.
-fn nine_members_beside_a_fix() -> (Lab, tempfile::TempDir) {
+/// holds all nine changes, published. Returns the lab, its home and P2.
+fn nine_members_beside_a_fix() -> (Lab, tempfile::TempDir, CommitId) {
     // `notes.txt`: the lines `1` to `40`, each line named in `changes`
     // written as its word, and `five and a half` after line 5 where `half`.
     let notes = |changes: &[(usize, &str)], half: bool| -> String {
@@ -8869,7 +8877,7 @@ fn nine_members_beside_a_fix() -> (Lab, tempfile::TempDir) {
         Some(0),
         "fixture: feat/m2's change onto that is clean: {after_m2}"
     );
-    (lab, home)
+    (lab, home, p2)
 }
 
 #[test]
@@ -8877,7 +8885,7 @@ fn a_fix_file_more_than_eight_members_change_is_refused_naming_the_bound() {
     // Given: [`nine_members_beside_a_fix`]: A1's fix changes `5` to `five`
     // in `notes.txt`; nine members on A1 each change `notes.txt` at a line of
     // their own; P2, published, merges A1 and the nine.
-    let (lab, home) = nine_members_beside_a_fix();
+    let (lab, home, p2) = nine_members_beside_a_fix();
     let before = entries(&home).len();
 
     // When: a plain cut runs, with no `--allow-drop`.
@@ -8897,4 +8905,348 @@ fn a_fix_file_more_than_eight_members_change_is_refused_naming_the_bound() {
     }
     assert!(out.contains("--allow-drop does not settle this"), "{out}");
     assert_eq!(entries(&home).len(), before, "{out}");
+
+    // And when: P3 is published on P2 and `cut --at P2 --allow-drop notes.txt`
+    // runs, the bound refusal still stands and nothing is recorded.
+    publish_tagged_p3(&lab, &p2);
+    let at_p2 = knives_release(
+        &lab,
+        &home,
+        &["cut", "--at", p2.as_str(), "--allow-drop", "notes.txt"],
+    );
+    let at_out = both(&at_p2);
+    assert_eq!(at_p2.status.code(), Some(3), "{at_out}");
+    assert!(at_out.contains("more than the 8"), "{at_out}");
+    assert!(at_out.contains("notes.txt"), "{at_out}");
+    assert!(
+        at_out.contains("--allow-drop does not settle this"),
+        "{at_out}"
+    );
+    assert_eq!(entries(&home).len(), before, "{at_out}");
+}
+
+/// As [`two_unrelated_members_beside_a_fix`] with `feat/b` changing `eight`
+/// back to `8`, plus a third unrelated member `feat/c` on A2 that changes `2`
+/// to `two` and adds `c.txt`; P2, a hand merge of A2, `feat/a`, `feat/b` and
+/// `feat/c` whose `notes.txt` holds `two`, `five and a half` and `eight`,
+/// published. Returns the lab, its home and `[A1, A2, P2]`.
+fn three_unrelated_members_beside_a_fix() -> (Lab, tempfile::TempDir, [CommitId; 3]) {
+    let lab = lab::trunk_with(&[("notes.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n")]);
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        first.status.success(),
+        "fixture: the first cut: {}",
+        both(&first)
+    );
+    publish(&lab);
+    lab::edit_by_hand(
+        &lab,
+        "integration",
+        &[("notes.txt", "1\n2\n3\n4\nfive\n6\n7\n8\n9\n")],
+    );
+    let adopted = knives_release(
+        &lab,
+        &home,
+        &["adopt", "integration", "--why", "fixture: five by hand"],
+    );
+    assert!(
+        went_ahead(&adopted),
+        "fixture: the adopt of the fix: {}",
+        both(&adopted)
+    );
+    let a1 = publish(&lab);
+    let delta_notes = "1\n2\n3\n4\n5\n6\n7\neight\n9\n";
+    lab.branch("feat/delta", "notes.txt", delta_notes);
+    let included = knives_release(&lab, &home, &["include", "feat/delta"]);
+    assert!(
+        included.status.success(),
+        "fixture: include feat/delta: {}",
+        both(&included)
+    );
+    let a2 = recipe_publish(&lab, &home);
+    assert_eq!(
+        lab::file_at_revision(&lab, a2.as_str(), "notes.txt"),
+        "1\n2\n3\n4\nfive\n6\n7\neight\n9\n",
+        "fixture: A2's notes.txt holds the fix and feat/delta's `eight`"
+    );
+    let a_notes = "1\n2\n3\n4\nfive\nfive and a half\n6\n7\neight\n9\n";
+    let a = commit_files(
+        &lab,
+        "feat/a",
+        a1.as_str(),
+        &[("notes.txt", a_notes), ("a.txt", "a\n")],
+    );
+    let b_notes = "1\n2\n3\n4\nfive\n6\n7\n8\n9\n";
+    let b = commit_files(
+        &lab,
+        "feat/b",
+        a2.as_str(),
+        &[("notes.txt", b_notes), ("b.txt", "b\n")],
+    );
+    let c_notes = "1\ntwo\n3\n4\nfive\n6\n7\neight\n9\n";
+    let c = commit_files(
+        &lab,
+        "feat/c",
+        a2.as_str(),
+        &[("notes.txt", c_notes), ("c.txt", "c\n")],
+    );
+    let p2_notes = "1\ntwo\n3\n4\nfive\nfive and a half\n6\n7\neight\n9\n";
+    let p2 = compose(&lab, &[a2.as_str(), "feat/a", "feat/b", "feat/c"], |work| {
+        std::fs::write(work.join("notes.txt"), p2_notes).expect("write notes.txt");
+    });
+    assert_eq!(publish(&lab), p2, "fixture: P2 is the published commit");
+    assert_eq!(
+        lab::file_at_revision(&lab, p2.as_str(), "notes.txt"),
+        p2_notes,
+        "fixture: P2's notes.txt holds `two`, `five and a half` and `eight`"
+    );
+    assert_eq!(
+        knives::jj::Repo::open(lab.work_path())
+            .expect("open work checkout")
+            .parent_commits(p2.as_str())
+            .expect("read P2's parents"),
+        [a2.clone(), a, b, c],
+        "fixture: P2 merges A2, feat/a, feat/b and feat/c"
+    );
+    (lab, home, [a1, a2, p2])
+}
+
+#[test]
+fn three_unrelated_members_whose_clean_orders_disagree_name_each_result_with_its_count() {
+    // Given: [`three_unrelated_members_beside_a_fix`]: `feat/a` on A1 adds
+    // `five and a half` and changes `8` to `eight`; `feat/b` on A2 changes
+    // `eight` back to `8`; `feat/c` on A2 changes `2` to `two`, commuting
+    // with both. Three clean orders give the `8` file (smallest: `feat/a,
+    // feat/b, feat/c`) and three give the `eight` file (smallest: `feat/b,
+    // feat/a, feat/c`).
+    let (lab, home, [a1, a2, p2]) = three_unrelated_members_beside_a_fix();
+    let adopted_notes = lab::file_at_revision(&lab, a1.as_str(), "notes.txt");
+    let reference_notes = lab::file_at_revision(&lab, a2.as_str(), "notes.txt");
+    let a_notes = lab::file_at_revision(&lab, "feat/a", "notes.txt");
+    let b_notes = lab::file_at_revision(&lab, "feat/b", "notes.txt");
+    let c_notes = lab::file_at_revision(&lab, "feat/c", "notes.txt");
+    let (first_a_code, first_a) = git_merge_file(&reference_notes, &adopted_notes, &a_notes);
+    assert_eq!(
+        first_a_code,
+        Some(0),
+        "fixture: A, B, C, feat/a's step: {first_a}"
+    );
+    let (plus_b_code, plus_b) = git_merge_file(&first_a, &reference_notes, &b_notes);
+    assert_eq!(
+        plus_b_code,
+        Some(0),
+        "fixture: A, B, C, feat/b's step: {plus_b}"
+    );
+    let (abc_code, abc) = git_merge_file(&plus_b, &reference_notes, &c_notes);
+    assert_eq!(abc_code, Some(0), "fixture: A, B, C, feat/c's step: {abc}");
+    assert_eq!(
+        abc, "1\ntwo\n3\n4\nfive\nfive and a half\n6\n7\n8\n9\n",
+        "fixture: A, B, C gives the `8` file"
+    );
+    let (start_b_code, start_b) = git_merge_file(&reference_notes, &reference_notes, &b_notes);
+    assert_eq!(
+        start_b_code,
+        Some(0),
+        "fixture: B, A, C, feat/b's step: {start_b}"
+    );
+    let (with_a_code, with_a) = git_merge_file(&start_b, &adopted_notes, &a_notes);
+    assert_eq!(
+        with_a_code,
+        Some(0),
+        "fixture: B, A, C, feat/a's step: {with_a}"
+    );
+    let (bac_code, bac) = git_merge_file(&with_a, &reference_notes, &c_notes);
+    assert_eq!(bac_code, Some(0), "fixture: B, A, C, feat/c's step: {bac}");
+    assert_eq!(
+        bac, "1\ntwo\n3\n4\nfive\nfive and a half\n6\n7\neight\n9\n",
+        "fixture: B, A, C gives the `eight` file"
+    );
+    assert_ne!(abc, bac, "fixture: the two clean results differ");
+    let before = entries(&home).len();
+
+    // When: a plain cut runs, with no `--allow-drop`.
+    let cut = knives_release(&lab, &home, &["cut"]);
+
+    // Then: the cut is refused, naming P2 in its first line, each distinct
+    // result with its count and smallest order, saying `--allow-drop` does
+    // not settle it, and recording nothing.
+    let out = both(&cut);
+    assert_eq!(cut.status.code(), Some(3), "{out}");
+    let with_8_result = format!(
+        "file 100644 {} from 3 clean order(s), such as feat/a, feat/b, feat/c",
+        git_blob_short(&abc)
+    );
+    let with_eight_result = format!(
+        "file 100644 {} from 3 clean order(s), such as feat/b, feat/a, feat/c",
+        git_blob_short(&bac)
+    );
+    for expected in [
+        "give different files",
+        "notes.txt",
+        with_8_result.as_str(),
+        with_eight_result.as_str(),
+        "--allow-drop does not settle this",
+    ] {
+        assert!(out.contains(expected), "{expected}: {out}");
+    }
+    assert!(refusing_line(&out).contains(p2.short()), "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+}
+
+/// As [`two_unrelated_members_beside_a_fix`] with `feat/b` changing `eight`
+/// back to `8`, but without `five and a half` in `feat/a` or P2, so P2's
+/// `notes.txt` equals A2's exactly. Returns the lab, its home and
+/// `[A1, A2, P2]`.
+fn fast_path_release_holding_the_reference(
+    b_first: bool,
+) -> (Lab, tempfile::TempDir, [CommitId; 3]) {
+    let lab = lab::trunk_with(&[("notes.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n")]);
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        first.status.success(),
+        "fixture: the first cut: {}",
+        both(&first)
+    );
+    publish(&lab);
+    lab::edit_by_hand(
+        &lab,
+        "integration",
+        &[("notes.txt", "1\n2\n3\n4\nfive\n6\n7\n8\n9\n")],
+    );
+    let adopted = knives_release(
+        &lab,
+        &home,
+        &["adopt", "integration", "--why", "fixture: five by hand"],
+    );
+    assert!(
+        went_ahead(&adopted),
+        "fixture: the adopt of the fix: {}",
+        both(&adopted)
+    );
+    let a1 = publish(&lab);
+    let delta_notes = "1\n2\n3\n4\n5\n6\n7\neight\n9\n";
+    lab.branch("feat/delta", "notes.txt", delta_notes);
+    let included = knives_release(&lab, &home, &["include", "feat/delta"]);
+    assert!(
+        included.status.success(),
+        "fixture: include feat/delta: {}",
+        both(&included)
+    );
+    let a2 = recipe_publish(&lab, &home);
+    let ref_notes = "1\n2\n3\n4\nfive\n6\n7\neight\n9\n";
+    assert_eq!(
+        lab::file_at_revision(&lab, a2.as_str(), "notes.txt"),
+        ref_notes,
+        "fixture: A2's notes.txt holds the fix and feat/delta's `eight`"
+    );
+    let a = commit_files(
+        &lab,
+        "feat/a",
+        a1.as_str(),
+        &[("notes.txt", ref_notes), ("a.txt", "a\n")],
+    );
+    let b_notes = "1\n2\n3\n4\nfive\n6\n7\n8\n9\n";
+    let b = commit_files(
+        &lab,
+        "feat/b",
+        a2.as_str(),
+        &[("notes.txt", b_notes), ("b.txt", "b\n")],
+    );
+    let (members, parents) = if b_first {
+        (["feat/b", "feat/a"], [a2.clone(), b, a])
+    } else {
+        (["feat/a", "feat/b"], [a2.clone(), a, b])
+    };
+    let p2 = compose(&lab, &[a2.as_str(), members[0], members[1]], |work| {
+        std::fs::write(work.join("notes.txt"), ref_notes).expect("write notes.txt");
+    });
+    assert_eq!(publish(&lab), p2, "fixture: P2 is the published commit");
+    assert_eq!(
+        lab::file_at_revision(&lab, p2.as_str(), "notes.txt"),
+        lab::file_at_revision(&lab, a2.as_str(), "notes.txt"),
+        "fixture: P2's notes.txt equals A2's exactly"
+    );
+    assert_eq!(
+        knives::jj::Repo::open(lab.work_path())
+            .expect("open work checkout")
+            .parent_commits(p2.as_str())
+            .expect("read P2's parents"),
+        parents,
+        "fixture: P2 merges A2, then {} and {}",
+        members[0],
+        members[1]
+    );
+    (lab, home, [a1, a2, p2])
+}
+
+#[test]
+fn a_fast_path_release_holding_the_reference_reads_its_members_lines_in_both_orders() {
+    for b_first in [false, true] {
+        // Given: [`fast_path_release_holding_the_reference`] in each parent
+        // order: A1's fix changes `5` to `five`; A2 changes `8` to `eight`;
+        // `feat/a` on A1 changes `8` to `eight` (with no `five and a half`);
+        // `feat/b` on A2 changes `eight` back to `8`; P2 holds A2's exact
+        // `notes.txt`. "A then B" is clean and gives `8`; "B then A" is clean
+        // and gives `eight`; the two differ.
+        let (lab, home, [a1, a2, p2]) = fast_path_release_holding_the_reference(b_first);
+        let adopted_notes = lab::file_at_revision(&lab, a1.as_str(), "notes.txt");
+        let reference_notes = lab::file_at_revision(&lab, a2.as_str(), "notes.txt");
+        let a_notes = lab::file_at_revision(&lab, "feat/a", "notes.txt");
+        let b_notes = lab::file_at_revision(&lab, "feat/b", "notes.txt");
+        let (x_code, x) = git_merge_file(&reference_notes, &adopted_notes, &a_notes);
+        assert_eq!(x_code, Some(0), "fixture: A then B, feat/a's step: {x}");
+        let (a_then_b_code, a_then_b) = git_merge_file(&x, &reference_notes, &b_notes);
+        assert_eq!(
+            a_then_b_code,
+            Some(0),
+            "fixture: A then B, feat/b's step: {a_then_b}"
+        );
+        assert_eq!(
+            a_then_b, "1\n2\n3\n4\nfive\n6\n7\n8\n9\n",
+            "fixture: A then B gives `8`"
+        );
+        let (y_code, y) = git_merge_file(&reference_notes, &reference_notes, &b_notes);
+        assert_eq!(y_code, Some(0), "fixture: B then A, feat/b's step: {y}");
+        assert_eq!(y, b_notes, "fixture: feat/b's step gives feat/b's file");
+        let (b_then_a_code, b_then_a) = git_merge_file(&y, &adopted_notes, &a_notes);
+        assert_eq!(
+            b_then_a_code,
+            Some(0),
+            "fixture: B then A, feat/a's step: {b_then_a}"
+        );
+        assert_eq!(
+            b_then_a, "1\n2\n3\n4\nfive\n6\n7\neight\n9\n",
+            "fixture: B then A gives `eight`"
+        );
+        assert_ne!(a_then_b, b_then_a, "fixture: the two clean orders differ");
+        let before = entries(&home).len();
+
+        // When: a plain cut runs, with no `--allow-drop` and no `--allow-loss`.
+        let cut = knives_release(&lab, &home, &["cut"]);
+
+        // Then: P2 holds A2's exact file, so the fast path carries A1's fix,
+        // and the member-line audit reports `feat/b`'s disagreement with
+        // `feat/a` at `notes.txt:8` as unresolved (exiting 1 and recording P2)
+        // in either parent order.
+        let out = both(&cut);
+        assert_eq!(cut.status.code(), Some(1), "{out}");
+        assert!(
+            out.contains(
+                "feat/b: unresolved: feat/a changed the lines this release lacks too; \
+                 the member's review judges them"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("notes.txt:8: added line lost ‹8›"), "{out}");
+        assert!(
+            out.contains("notes.txt:8: removed line put back ‹eight›"),
+            "{out}"
+        );
+        assert_recorded_carrying_fix(&cut, &home, &p2);
+        assert_eq!(entries(&home).len(), before + 1, "{out}");
+    }
 }
