@@ -7939,3 +7939,50 @@ fn a_plain_cut_refusal_names_the_published_commit_not_the_local_release() {
     assert!(first_line.contains(p2.short()), "{out}");
     assert!(!first_line.contains(local.short()), "{out}");
 }
+
+#[test]
+fn a_release_whose_stacked_members_both_change_a_fix_file_carries_that_fix() {
+    // Given: [`a_fix_by_hand_held_by_a_later_write`]; `feat/gamma`, one commit
+    // on A1 that adds `gamma` to `shared.txt` after the fix's lines; and
+    // `feat/gamma-two`, one commit on `feat/gamma` that adds `gamma two`
+    // after `gamma`; then P2, published by hand as a merge of A2, its
+    // carrier, `feat/gamma` and `feat/gamma-two`, and tagged, and P3
+    // published on it and tagged. P2's `shared.txt` is the reference's file
+    // with `feat/gamma`'s change, then `feat/gamma-two`'s on top of it: every
+    // line of the fix is there.
+    let (lab, home, a1, a2) = a_fix_by_hand_held_by_a_later_write();
+    commit_files(
+        &lab,
+        "feat/gamma",
+        a1.as_str(),
+        &[
+            ("shared.txt", "alpha\nbeta\ngamma\n"),
+            ("gamma.txt", "gamma\n"),
+        ],
+    );
+    commit_files(
+        &lab,
+        "feat/gamma-two",
+        "feat/gamma",
+        &[
+            ("shared.txt", "alpha\nbeta\ngamma\ngamma two\n"),
+            ("gamma-two.txt", "gamma two\n"),
+        ],
+    );
+    let p2 = compose(&lab, &[a2.as_str(), "feat/gamma", "feat/gamma-two"], |_| {});
+    assert_eq!(publish(&lab), p2, "fixture: P2 is the published commit");
+    assert_eq!(
+        lab::file_at_revision(&lab, p2.as_str(), "shared.txt"),
+        "alpha\nbeta\ngamma\ngamma two\n",
+        "fixture: P2 holds the fix with both members' lines on top"
+    );
+    publish_tagged_p3(&lab, &p2);
+
+    // When: `cut --at P2` runs, with no `--allow-drop`.
+    let cut = knives_release(&lab, &home, &["cut", "--at", p2.as_str()]);
+
+    // Then: each member's change counts once, `feat/gamma-two`'s read from
+    // `feat/gamma`'s tip, so P2 carries A1's fix by hand: the cut goes ahead,
+    // records P2, and names no fix as dropped.
+    assert_recorded_carrying_fix(&cut, &home, &p2);
+}
