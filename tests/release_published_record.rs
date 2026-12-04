@@ -7314,3 +7314,97 @@ fn a_drop_of_a_member_that_leaves_the_resolved_file_keeps_the_resolution() {
     // `shared.txt` is still P's resolution.
     assert_zeta_dropped_keeping_the_resolution(&lab, &home, &zeta, &dropped);
 }
+
+/// W0, the first cut of `feat/alpha` and `feat/beta`, which both add
+/// `shared.txt`, so the cut leaves it conflicted; the conflict resolved by
+/// hand to `alpha` then `beta` and adopted as A1, a fix by hand, pushed; then
+/// `include feat/delta`, which adds `delta.txt`, and releases.md's
+/// fast-forward recipe, which adopts A2 and pushes it. A2 holds A1's
+/// `shared.txt` as it is: it is the file's reference, and the fix is held
+/// there. Returns the lab, its home, A1 and A2.
+fn a_fix_by_hand_held_by_a_later_write() -> (Lab, tempfile::TempDir, CommitId, CommitId) {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "shared.txt", "alpha\n");
+    lab.branch("feat/beta", "shared.txt", "beta\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        went_ahead(&first)
+            && lab::conflicts_of(&lab, "integration") == vec!["shared.txt".to_owned()],
+        "fixture: the first cut leaves shared.txt conflicted: {}",
+        both(&first)
+    );
+    lab.jj_work(["edit", "integration"]);
+    std::fs::write(lab.work_path().join("shared.txt"), "alpha\nbeta\n").expect("resolve");
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let adopted = knives_release(
+        &lab,
+        &home,
+        &[
+            "adopt",
+            "integration",
+            "--why",
+            "fixture: shared.txt resolved by hand",
+        ],
+    );
+    assert!(
+        adopted.status.success(),
+        "fixture: the adopt of the resolution: {}",
+        both(&adopted)
+    );
+    let a1 = publish(&lab);
+    lab.branch("feat/delta", "delta.txt", "delta\n");
+    let included = knives_release(&lab, &home, &["include", "feat/delta"]);
+    assert!(
+        included.status.success(),
+        "fixture: include feat/delta: {}",
+        both(&included)
+    );
+    let a2 = recipe_publish(&lab, &home);
+    assert_eq!(
+        lab::file_at_revision(&lab, a2.as_str(), "shared.txt"),
+        "alpha\nbeta\n",
+        "fixture: A2 holds A1's fix as it is"
+    );
+    (lab, home, a1, a2)
+}
+
+#[test]
+fn a_release_whose_member_adds_a_line_beside_a_fix_by_hand_carries_that_fix() {
+    // Given: [`a_fix_by_hand_held_by_a_later_write`]; then `feat/gamma`, one
+    // commit on A1 that adds `gamma` to `shared.txt` after the fix's lines
+    // and adds `gamma.txt`; then P2, published by hand as a merge of A2, its
+    // carrier, and `feat/gamma`. P2's `shared.txt` is the reference's file
+    // with `feat/gamma`'s change on top: every line of the fix is there.
+    let (lab, home, a1, _a2) = a_fix_by_hand_held_by_a_later_write();
+    commit_files(
+        &lab,
+        "feat/gamma",
+        a1.as_str(),
+        &[
+            ("shared.txt", "alpha\nbeta\ngamma\n"),
+            ("gamma.txt", "gamma\n"),
+        ],
+    );
+    compose(&lab, &["integration", "feat/gamma"], |_| {});
+    let p2 = publish(&lab);
+    assert_eq!(
+        lab::file_at_revision(&lab, p2.as_str(), "shared.txt"),
+        "alpha\nbeta\ngamma\n",
+        "fixture: P2 holds the fix with gamma's line on top"
+    );
+
+    // When: a plain cut runs, with no `--allow-drop`.
+    let cut = knives_release(&lab, &home, &["cut"]);
+    let out = both(&cut);
+
+    // Then: P2 carries A1's fix by hand, so the cut is not refused for it,
+    // and it records P2.
+    assert!(!out.contains("does not carry the fix by hand"), "{out}");
+    assert!(went_ahead(&cut), "{out}");
+    assert_eq!(
+        newest_event(&home).evidence.first(),
+        Some(&p2.as_str().to_owned()),
+        "{out}"
+    );
+}
