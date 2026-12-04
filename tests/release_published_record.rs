@@ -6854,3 +6854,193 @@ fn at_records_a_published_release_whose_one_record_is_an_adopt() {
     assert!(out.contains("is already recorded"), "{out}");
     assert_eq!(entries(&home).len(), before, "{out}");
 }
+
+#[test]
+fn the_plain_cut_of_a_release_on_an_adopt_records_it_after_the_at_record() {
+    // Given: [`a_release_published_on_an_adopt_no_cut_records`]: A1 is the
+    // newest recorded write, by its adopt, and no cut event records it; P2,
+    // a merge of A1 and `feat/gamma`, is published and tagged.
+    let (lab, home, a1, p2) = a_release_published_on_an_adopt_no_cut_records();
+
+    // When: `cut --at A1` runs.
+    let at_a1 = knives_release(&lab, &home, &["cut", "--at", a1.as_str()]);
+    let out = both(&at_a1);
+
+    // Then: it is not refused, and records A1.
+    assert_ne!(at_a1.status.code(), Some(3), "{out}");
+    assert_eq!(
+        newest_event(&home).evidence.first(),
+        Some(&a1.as_str().to_owned()),
+        "{out}"
+    );
+
+    // When: a plain cut runs.
+    let cut = knives_release(&lab, &home, &["cut"]);
+    let out = both(&cut);
+
+    // Then: it goes ahead and records P2, the later release, naming A1 as
+    // the previous recorded cut.
+    assert!(went_ahead(&cut), "{out}");
+    assert_eq!(
+        newest_event(&home).evidence.first(),
+        Some(&p2.as_str().to_owned()),
+        "{out}"
+    );
+    let previous = format!("previous recorded cut integration was {}", a1.short());
+    assert!(out.contains(&previous), "{out}");
+
+    // When (control): `cut --at A1` runs once more, now that a cut event
+    // records A1 and P2 is recorded on it.
+    let before = entries(&home).len();
+    let again = knives_release(&lab, &home, &["cut", "--at", a1.as_str()]);
+    let out = both(&again);
+
+    // Then: it is refused, says A1 is already recorded, and writes nothing.
+    assert_eq!(again.status.code(), Some(3), "{out}");
+    assert!(out.contains("is already recorded"), "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+}
+
+/// W0, the first cut of `feat/alpha` (`alpha one`, `alpha two`), pushed;
+/// then `include feat/beta` (E), unpublished; then releases.md's
+/// fast-forward recipe, as [`recipe_publish`] runs it, which builds A1 from
+/// E's parents and W0, with `alpha two` taken out of `alpha.txt` by hand
+/// before its adopt; A1 pushed and tagged: a published release whose one
+/// record is that adopt; then P2, published by hand as a merge of A1 and
+/// `feat/gamma`, and tagged. Returns the lab, its home, W0, E, A1 and P2.
+fn a_release_on_an_adopt_that_lost_a_line_no_cut_records() -> (Lab, tempfile::TempDir, [CommitId; 4])
+{
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        first.status.success(),
+        "fixture: the first cut: {}",
+        both(&first)
+    );
+    let w0 = publish(&lab);
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let included = knives_release(&lab, &home, &["include", "feat/beta"]);
+    assert!(
+        included.status.success(),
+        "fixture: include feat/beta: {}",
+        both(&included)
+    );
+    lab.fetch_work();
+    let old = commit_at(&lab, "integration@origin");
+    let e = commit_at(&lab, "integration");
+    let mut args: Vec<String> = vec!["rebase".into(), "-r".into(), "integration".into()];
+    for parent in release_parents(&lab, "integration") {
+        args.extend(["-d".into(), parent.as_str().to_owned()]);
+    }
+    args.extend(["-d".into(), old.as_str().to_owned()]);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    lab::jj_in(lab.work_path(), &args);
+    lab.jj_work(["restore", "--from", e.as_str(), "--into", "integration"]);
+    lab::edit_by_hand(&lab, "integration", &[("alpha.txt", "alpha one\n")]);
+    let why = format!(
+        "fast-forward of {} onto the published head {}, with alpha two taken out by hand",
+        e.as_str(),
+        old.as_str()
+    );
+    let adopted = knives_release(
+        &lab,
+        &home,
+        &["adopt", "integration", "--why", why.as_str()],
+    );
+    // `adopt` records A1 and exits 1 for its finding: a line of `feat/alpha`
+    // absent from a file the baseline left without a conflict.
+    let out = both(&adopted);
+    assert!(
+        matches!(adopted.status.code(), Some(0 | 1))
+            && out.contains("as the newest write of integration"),
+        "fixture: the recipe's adopt: {out}"
+    );
+    let a1 = publish(&lab);
+    assert_eq!(
+        release_parents(&lab, "integration").last(),
+        Some(&old),
+        "fixture: the recipe puts the published head last"
+    );
+    lab.jj_work(["tag", "set", "v1.0.0-int.1", "-r", a1.as_str()]);
+    assert!(
+        newest_event(&home)
+            .text
+            .starts_with("edited integration as"),
+        "fixture: A1's one record is the recipe's adopt"
+    );
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    let p2 = compose(&lab, &[a1.as_str(), "feat/gamma"], |_| {});
+    assert_eq!(publish(&lab), p2, "fixture: P2 is the published commit");
+    lab.jj_work(["tag", "set", "v1.0.0-int.2", "-r", p2.as_str()]);
+    (lab, home, [w0, e, a1, p2])
+}
+
+#[test]
+fn at_reads_a_release_whose_one_record_is_an_adopt_against_the_write_before_it() {
+    // Given: [`a_release_on_an_adopt_that_lost_a_line_no_cut_records`]: A1
+    // is the newest recorded write, by its adopt, and no cut event records
+    // it; W0, the newest recorded write in A1's history, holds `alpha two`
+    // of the recorded member `feat/alpha`, E is no ancestor of A1, and A1
+    // lacks `alpha two`.
+    let (lab, home, [w0, e, a1, p2]) = a_release_on_an_adopt_that_lost_a_line_no_cut_records();
+    let w0_alpha = lab.jj_work_output(["file", "show", "-r", w0.as_str(), "alpha.txt"]);
+    assert!(w0_alpha.contains("alpha two"), "fixture: {w0_alpha}");
+    assert!(
+        !reaches(&lab, a1.as_str(), &e),
+        "fixture: E is an ancestor of A1"
+    );
+    let a1_alpha = lab.jj_work_output(["file", "show", "-r", a1.as_str(), "alpha.txt"]);
+    assert!(!a1_alpha.contains("alpha two"), "fixture: {a1_alpha}");
+    let before = entries(&home).len();
+
+    // When: `cut --at A1` runs with no `--allow-loss`.
+    let refused = knives_release(&lab, &home, &["cut", "--at", a1.as_str()]);
+    let out = both(&refused);
+
+    // Then: A1 is read against W0, never against its own adopt: the cut is
+    // refused for `alpha two`, `alpha.txt:2`, and writes nothing.
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(out.contains("alpha.txt:2"), "{out}");
+    assert!(out.contains("alpha two"), "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+
+    // When: `cut --at A1` runs with `--allow-loss`.
+    let reason = "review: alpha two withdrawn";
+    let recorded = knives_release(
+        &lab,
+        &home,
+        &["cut", "--at", a1.as_str(), "--allow-loss", reason],
+    );
+    let out = both(&recorded);
+
+    // Then: it records the loss at A1, with its reason.
+    assert!(went_ahead(&recorded), "{out}");
+    let event = newest_event(&home);
+    assert_eq!(
+        event.evidence.first(),
+        Some(&a1.as_str().to_owned()),
+        "{event:?}"
+    );
+    assert!(event.text.contains("alpha.txt:2"), "{event:?}");
+    assert!(
+        event.text.contains(&format!("; why lost: {reason}")),
+        "{event:?}"
+    );
+
+    // When: a plain cut runs, with no `--allow-loss`.
+    let cut = knives_release(&lab, &home, &["cut"]);
+    let out = both(&cut);
+
+    // Then: it goes ahead and records P2, charging `alpha two` no more: its
+    // event names no `alpha.txt`.
+    assert!(went_ahead(&cut), "{out}");
+    let event = newest_event(&home);
+    assert_eq!(
+        event.evidence.first(),
+        Some(&p2.as_str().to_owned()),
+        "{out}"
+    );
+    assert!(!event.text.contains("alpha.txt"), "{event:?}");
+}
