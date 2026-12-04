@@ -6849,7 +6849,8 @@ fn at_records_a_published_release_whose_one_record_is_an_adopt() {
     let again = knives_release(&lab, &home, &["cut", "--at", a1.as_str()]);
     let out = both(&again);
 
-    // Then: it says A1 is already recorded, and writes nothing.
+    // Then: it is refused, says A1 is already recorded, and writes nothing.
+    assert_eq!(again.status.code(), Some(3), "{out}");
     assert!(out.contains("is already recorded"), "{out}");
     assert_eq!(entries(&home).len(), before, "{out}");
 }
