@@ -6782,3 +6782,74 @@ fn an_unproven_drop_names_the_later_edit_that_left_the_member_out() {
     );
     assert!(records_dropped(&event, &alpha), "{event:?}");
 }
+
+/// W0, the first cut of `feat/alpha`, pushed; then `include feat/beta` and
+/// releases.md's fast-forward recipe, which adopts A1 on W0 and pushes it,
+/// and A1 tagged: a published release whose one record is the recipe's
+/// adopt, which is no cut event; then P2, published by hand as a merge of A1
+/// and `feat/gamma`, and tagged. Returns the lab, its home, A1 and P2.
+fn a_release_published_on_an_adopt_no_cut_records() -> (Lab, tempfile::TempDir, CommitId, CommitId)
+{
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        first.status.success(),
+        "fixture: the first cut: {}",
+        both(&first)
+    );
+    publish(&lab);
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let included = knives_release(&lab, &home, &["include", "feat/beta"]);
+    assert!(
+        included.status.success(),
+        "fixture: include feat/beta: {}",
+        both(&included)
+    );
+    let a1 = recipe_publish(&lab, &home);
+    lab.jj_work(["tag", "set", "v1.0.0-int.1", "-r", a1.as_str()]);
+    assert!(
+        newest_event(&home)
+            .text
+            .starts_with("edited integration as"),
+        "fixture: A1's one record is the recipe's adopt"
+    );
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    let p2 = compose(&lab, &[a1.as_str(), "feat/gamma"], |_| {});
+    assert_eq!(publish(&lab), p2, "fixture: P2 is the published commit");
+    lab.jj_work(["tag", "set", "v1.0.0-int.2", "-r", p2.as_str()]);
+    (lab, home, a1, p2)
+}
+
+#[test]
+fn at_records_a_published_release_whose_one_record_is_an_adopt() {
+    // Given: [`a_release_published_on_an_adopt_no_cut_records`]: A1 is the
+    // newest recorded write, by its adopt, and no cut event records it.
+    let (lab, home, a1, _p2) = a_release_published_on_an_adopt_no_cut_records();
+
+    // When: `cut --at A1` runs.
+    let recorded = knives_release(&lab, &home, &["cut", "--at", a1.as_str()]);
+    let out = both(&recorded);
+
+    // Then: an adopt is no record of a release, so the cut writes a cut
+    // event at A1.
+    assert_ne!(recorded.status.code(), Some(3), "{out}");
+    let event = newest_event(&home);
+    assert!(event.text.starts_with("cut integration as"), "{event:?}");
+    assert_eq!(
+        event.evidence.first(),
+        Some(&a1.as_str().to_owned()),
+        "{event:?}"
+    );
+
+    // When (control): `cut --at A1` runs again, now that a cut event
+    // records A1.
+    let before = entries(&home).len();
+    let again = knives_release(&lab, &home, &["cut", "--at", a1.as_str()]);
+    let out = both(&again);
+
+    // Then: it says A1 is already recorded, and writes nothing.
+    assert!(out.contains("is already recorded"), "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+}
