@@ -398,7 +398,8 @@ pub(crate) fn run_release(
             None => Vec::new(),
         };
         // A fixed branch's `--at` of a published release that a newer
-        // recorded write descends from records a release the ledger missed,
+        // recorded write descends from, or whose own record is an edit or an
+        // `adopt`, which is no cut event, records a release the ledger missed,
         // read against the ledger as it stood after the write it follows
         // ([`missed_release`]): every read below reads that ledger.
         let missed = match (&previous, at) {
@@ -719,11 +720,15 @@ pub(crate) fn run_release(
                         None => false,
                     })
             {
-                if gate
-                    .baseline
-                    .previous_cut
-                    .as_ref()
-                    .is_some_and(|recorded| recorded.commit == *published)
+                // The previous cut records the publish remote's commit: a
+                // cut of it has nothing to record. `--at` of an older commit
+                // that the previous cut records is refused below.
+                if remote_tip == Some(published)
+                    && gate
+                        .baseline
+                        .previous_cut
+                        .as_ref()
+                        .is_some_and(|recorded| recorded.commit == *published)
                 {
                     println!(
                         "{repo}: refusing to cut {name}: identical to {shown_previous}@{publish_remote} ({}); nothing to cut",
@@ -738,22 +743,32 @@ pub(crate) fn run_release(
                     .newest_write
                     .as_ref()
                     .filter(|write| opened.resolve_commit(write.commit.as_str()).is_ok());
-                // A release in the history of a newer recorded write is one
-                // the ledger missed, read against the ledger as it stood
-                // after the write it follows ([`missed_release`]), so that
-                // write is in its history. What is left here is the newest
-                // recorded write itself, an edit or an `adopt`, which the
-                // ledger records already.
+                // `--at` records a release that no cut event records. One
+                // that a cut records and a newer recorded write descends
+                // from is refused with that write ([`missed_release`]); what
+                // is left here is one that a cut records and no newer write
+                // descends from, such as the branch's newest recorded write.
+                // An edit or an `adopt` at REV is no cut event: that release
+                // is read against the write before it ([`missed_release`]).
                 if at.is_some()
-                    && let Some(newest) = followed
-                    && opened.is_ancestor(published, &newest.commit)?
+                    && knives::release_model::recorded_writes(&ledger, &name).any(|write| {
+                        write.kind == RecordedWriteKind::Cut
+                            && names_commit(write.commit.as_str(), published)
+                    })
                 {
+                    let standing = followed
+                        .filter(|newest| names_commit(newest.commit.as_str(), published))
+                        .map_or_else(String::new, |newest| {
+                            format!(
+                                "it is {}'s newest recorded write ({}), and ",
+                                inline_human_text(&name),
+                                inline_human_text(newest.commit.short())
+                            )
+                        });
                     println!(
-                        "{repo}: refusing to cut {name} --at {}: it is {}'s newest recorded write \
-                         ({}), so the ledger records it already; nothing was written",
-                        published.short(),
-                        inline_human_text(&name),
-                        inline_human_text(newest.commit.short())
+                        "{repo}: refusing to cut {name} --at {}: {standing}a cut of it is already \
+                         recorded; nothing was written",
+                        published.short()
                     );
                     return Ok(Exit::Incomplete);
                 }
@@ -889,8 +904,11 @@ pub(crate) fn run_release(
                         gate.baseline.previous_cut.as_ref()
                     )
                 );
-                if let Some(missed) = &missed {
-                    println!("{}", missed.line(repo, (&name, published)));
+                if let Some(line) = missed
+                    .as_ref()
+                    .and_then(|missed| missed.line(repo, (&name, published)))
+                {
+                    println!("{line}");
                 }
                 if let Some(plain) = &plain {
                     println!("{}", plain.line(repo, (&name, published)));
@@ -1560,8 +1578,8 @@ fn moves_behind_published(
 /// nothing. A record names a commit the publish remote holds, so releases
 /// published one on the other are recorded in order, each by its own
 /// commit, the oldest first, and a published release that a newer recorded
-/// write descends from is recorded as one the ledger missed
-/// ([`missed_release`]).
+/// write descends from, or whose own record is an edit or an `adopt`, is
+/// recorded as one the ledger missed ([`missed_release`]).
 fn fixed_record_at(
     repo: &RepoName,
     (opened, entry, tips): (
@@ -1608,11 +1626,13 @@ fn fixed_record_at(
     Ok(Ok((BookmarkRef::Local(BranchName::new(name)), commit)))
 }
 
-/// A published release of a fixed branch that a newer recorded write
-/// descends from, which `cut --at` records ([`missed_release`]).
+/// A published release of a fixed branch that the ledger missed, which
+/// `cut --at` records ([`missed_release`]).
 struct MissedRelease {
-    /// The newest recorded write that descends from the release.
-    newer: knives::release_model::RecordedWrite,
+    /// The newest recorded write that descends from the release; `None`
+    /// where none does and the release's own record is an edit or an
+    /// `adopt`, which is no cut event.
+    newer: Option<knives::release_model::RecordedWrite>,
     /// The newest recorded write the release descends from, which its
     /// record is read against.
     follows: knives::release_model::RecordedWrite,
@@ -1620,19 +1640,21 @@ struct MissedRelease {
 
 impl MissedRelease {
     /// What the record of `published`, the release, says after the
-    /// recorded line: where it stands among the writes of `name`. The name
-    /// is a ledger entry's subject and each write a ledger entry's first
-    /// evidence string, so each is escaped.
-    fn line(&self, repo: &RepoName, (name, published): (&str, &CommitId)) -> String {
+    /// recorded line where a newer recorded write descends from it: where
+    /// it stands among the writes of `name`; `None` where none does. The
+    /// name is a ledger entry's subject and each write a ledger entry's
+    /// first evidence string, so each is escaped.
+    fn line(&self, repo: &RepoName, (name, published): (&str, &CommitId)) -> Option<String> {
+        let newer = self.newer.as_ref()?;
         let shown = inline_human_text(name);
-        let newer = inline_human_text(self.newer.commit.short());
-        format!(
+        let newer = inline_human_text(newer.commit.short());
+        Some(format!(
             "{repo}: {} is a release in the history of {shown}'s recorded write {newer}, \
              published and not recorded before: it was read against {}, the recorded write it \
              follows, and every reader of {shown}'s writes takes it as older than {newer}",
             published.short(),
             inline_human_text(&release::described_write(&self.follows))
-        )
+        ))
     }
 }
 
@@ -1640,36 +1662,34 @@ impl MissedRelease {
 /// ledger missed, and the ledger that record reads.
 ///
 /// Such a REV is one that a recorded write this repository holds descends
-/// from: a release published before that write and recorded after it.
-/// Otherwise `Ok(None)`, and the record reads the whole ledger, as one of a
-/// commit newer than every recorded write does. REV is recorded only where
-/// no cut event records it (else it `is already recorded`), and where a tag
-/// or a `record: published` note of `name` names it: a commit in the
+/// from: a release published before that write and recorded after it. It
+/// is also one that no such write descends from whose own record is an edit
+/// or an `adopt` this repository holds, such as the fast-forward recipe's
+/// `adopt` before a later release was published on it: an edit or an
+/// `adopt` is no cut event, so it is no record of a release. Otherwise
+/// `Ok(None)`, and the record reads the whole ledger, as one of a commit
+/// newer than every recorded write does; a REV that a cut event records is
+/// then refused by [`run_release`]'s fixed-branch gate. REV is recorded only
+/// where no cut event records it (else it `is already recorded`), and where
+/// a tag or a `record: published` note of `name` names it: a commit in the
 /// branch's history that nothing publishes, such as a member, or a merge
 /// never released, is no release. It is then read against the newest
-/// recorded write in its history, never a later one: `ledger` keeps no write
-/// that the order of the branch's writes puts after that one
-/// ([`knives::release_model::ledger_as_of`]), so a newer write, held here or
-/// not, neither holds REV to its members nor stops the record. With no
-/// recorded write in its history, nothing records the release REV was
-/// published on, and it is refused. Releases published one on the other are
-/// so recorded in the order of their history, the oldest first: REV whose
-/// parent is an older release no event records is refused, naming that
-/// parent ([`refuse_unknown_release_parents`]). `Err` is the exit of a
-/// refusal, after saying why; nothing is written.
+/// recorded write in its history, never against its own edit or `adopt` nor
+/// a later write: `ledger` keeps no write that the order of the branch's
+/// writes puts after that one ([`knives::release_model::ledger_as_of`]), so
+/// a newer write, held here or not, neither holds REV to its members nor
+/// stops the record. With no recorded write in its history, nothing records
+/// the release REV was published on, and it is refused. Releases published
+/// one on the other are so recorded in the order of their history, the
+/// oldest first: REV whose parent is an older release no event records is
+/// refused, naming that parent ([`refuse_unknown_release_parents`]). `Err`
+/// is the exit of a refusal, after saying why; nothing is written.
 fn missed_release(
     repo: &RepoName,
     (opened, ledger): (&knives::jj::Repo, &mut Vec<knives::ledger::Entry>),
     (name, commit): (&str, &CommitId),
 ) -> anyhow::Result<Result<Option<MissedRelease>, Exit>> {
-    let Some(newer) =
-        knives::release_model::newest_write_after(opened, (ledger.as_slice(), name), commit)?
-    else {
-        return Ok(Ok(None));
-    };
     let shown = inline_human_text(name);
-    // `newer`'s commit is a ledger entry's first evidence string.
-    let shown_newer = inline_human_text(newer.commit.short());
     let refuse = |why: String| -> anyhow::Result<Result<Option<MissedRelease>, Exit>> {
         println!(
             "{repo}: refusing to cut {shown} --at {}: {why}; nothing was written",
@@ -1678,34 +1698,62 @@ fn missed_release(
         Ok(Err(Exit::Incomplete))
     };
     let recorded = ledger.as_slice();
-    if knives::release_model::recorded_writes(recorded, name).any(|write| {
+    let cut = knives::release_model::recorded_writes(recorded, name).any(|write| {
         write.kind == RecordedWriteKind::Cut && names_commit(write.commit.as_str(), commit)
-    }) {
-        // `newer` is the newest recorded write that this repository holds
-        // and whose history holds REV, which is the branch's newest
-        // recorded write only where no newer one is recorded.
-        let standing = if knives::release_model::recorded_writes(recorded, name)
-            .next()
-            .is_some_and(|newest| newest.commit == newer.commit)
-        {
-            format!("it is {shown}'s newest recorded write ({shown_newer}) or in its history")
-        } else {
+    });
+    let newer = knives::release_model::newest_write_after(opened, (recorded, name), commit)?;
+    // Where REV stands among the recorded writes, which each refusal below
+    // names: in the history of `newer`, or the commit of its own edit or
+    // `adopt`.
+    let standing = match &newer {
+        Some(newer) => {
+            // `newer`'s commit is a ledger entry's first evidence string.
+            let shown_newer = inline_human_text(newer.commit.short());
+            if cut {
+                // `newer` is the newest recorded write that this repository
+                // holds and whose history holds REV, which is the branch's
+                // newest recorded write only where no newer one is recorded.
+                let standing = if knives::release_model::recorded_writes(recorded, name)
+                    .next()
+                    .is_some_and(|newest| newest.commit == newer.commit)
+                {
+                    format!(
+                        "it is {shown}'s newest recorded write ({shown_newer}) or in its history"
+                    )
+                } else {
+                    format!("it is in the history of {shown}'s recorded write {shown_newer}")
+                };
+                return refuse(format!("{standing}, and a cut of it is already recorded"));
+            }
             format!("it is in the history of {shown}'s recorded write {shown_newer}")
-        };
-        return refuse(format!("{standing}, and a cut of it is already recorded"));
-    }
+        }
+        None if cut => return Ok(Ok(None)),
+        None => {
+            let Some(own) = knives::release_model::recorded_writes(recorded, name).find(|write| {
+                write.kind == RecordedWriteKind::Edit
+                    && opened
+                        .resolve_commit(write.commit.as_str())
+                        .is_ok_and(|held| held == *commit)
+            }) else {
+                return Ok(Ok(None));
+            };
+            // `own`'s commit is a ledger entry's first evidence string.
+            format!(
+                "it is the commit of {}, which is no cut event",
+                inline_human_text(&release::described_write(&own))
+            )
+        }
+    };
     if !release::PublishedNotes::read(recorded, name).tag_or_note_publishes(opened, commit)? {
         return refuse(format!(
-            "it is in the history of {shown}'s recorded write {shown_newer}, and it is not \
-             published: no tag names it, and no `record: published` note of {shown} names it, so \
-             it is no release the ledger missed"
+            "{standing}, and it is not published: no tag names it, and no `record: published` \
+             note of {shown} names it, so it is no release the ledger missed"
         ));
     }
     let Some(follows) = knives::release_model::ledger_as_of(opened, (ledger, name), commit)? else {
         return refuse(format!(
-            "it is in the history of {shown}'s recorded write {shown_newer}, and no recorded \
-             write of {shown} is in its own history, so nothing records the release it was \
-             published on"
+            "{standing}, and no recorded write of {shown} is in its own history, so nothing \
+             records the release it was published on"
         ));
     };
     Ok(Ok(Some(MissedRelease { newer, follows })))

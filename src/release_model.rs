@@ -1662,18 +1662,19 @@ pub fn newest_write_after(
     Ok(None)
 }
 
-/// The ledger as the record of `commit`, a release in the history of a newer
-/// recorded write of `release` ([`newest_write_after`]), reads it, and the
-/// write that record follows.
+/// The ledger as the record of `commit`, a release the ledger missed, reads
+/// it, and the write that record follows.
 ///
+/// Such a release is in the history of a newer recorded write of `release`
+/// ([`newest_write_after`]), or its own record is an edit or an `adopt`.
 /// That write is the newest recorded write in `commit`'s history, `commit`
 /// itself aside, in the order of `entries` ([`order_writes_by_history`]).
 /// Every recorded write of `release` that the order puts after it is set
-/// aside from `entries`: the record is read against the write it follows,
-/// never against a later one, so no later write's members, fixes by hand or
-/// absence from this repository hold it. Every other entry stays. `None`,
-/// and `entries` unchanged, where no recorded write is in `commit`'s
-/// history.
+/// aside from `entries`, an edit or an `adopt` at `commit` among them: the
+/// record is read against the write it follows, never against its own edit
+/// or a later write, so no such write's members, fixes by hand or absence
+/// from this repository hold it. Every other entry stays. `None`, and
+/// `entries` unchanged, where no recorded write is in `commit`'s history.
 pub fn ledger_as_of(
     repo: &Repo,
     (entries, release): (&mut Vec<Entry>, &str),
@@ -2779,10 +2780,11 @@ impl CompositionBaseline {
 
     /// Read each member against the writes in `commit`'s history alone
     /// ([`Self::read_against`]), so that the record of `commit`, a release
-    /// the ledger missed that a newer recorded write descends from, reads
-    /// each member against a write that release descends from, never
-    /// against a later one ([`Self::listing_write`]). A write this
-    /// repository does not hold is in no history it can read, so no member
+    /// the ledger missed that a newer recorded write descends from or whose
+    /// own record is an edit or an `adopt`, reads each member against a
+    /// write that release descends from, never against its own edit or a
+    /// later one ([`Self::listing_write`]). A write this repository does not
+    /// hold is in no history it can read, so no member
     /// is read against it either. Which write left a member out is still
     /// read from every write ([`Self::left_out`]): the ledger is already as
     /// of the write that release follows ([`ledger_as_of`]), so they are the

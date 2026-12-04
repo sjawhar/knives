@@ -720,12 +720,15 @@ pub enum ReleaseAction {
     /// ledger records is refused: push it, then cut. `--at REV`
     /// records REV, a commit the publish remote's commit is or holds, so that
     /// releases published one on the other are recorded in order. A REV that
-    /// a newer recorded write descends from is a release the ledger missed:
-    /// it is recorded where a tag or a `record: published` note names it and
-    /// no cut records it, read against the newest recorded write in its
-    /// history, never a later one, with each drop read from its own members
-    /// and from the writes recorded before it, and every reader then takes
-    /// it as older than the
+    /// a newer recorded write descends from is a release the ledger missed,
+    /// and so is one whose own record is the newest recorded write, an edit
+    /// or an `adopt` (no cut event), such as the fast-forward recipe's adopt
+    /// before a later release was published on it: it is recorded where a
+    /// tag or a `record: published` note names it and no cut records it (else
+    /// it is already recorded), read against the newest recorded write in its
+    /// history before it, never its own edit or adopt nor a later write, with
+    /// each drop read from its own members and from the writes recorded
+    /// before it, and every reader then takes it as older than the
     /// writes that descend from it. A parent that is an earlier
     /// write of the branch (the ledger records it, or it is the publish
     /// remote's commit made on top of such writes, or of a branch the ledger
@@ -855,12 +858,17 @@ pub enum ReleaseAction {
         /// NAME: REV must be the publish remote's commit of the branch or in
         /// its history, and is recorded as a plain `cut` records that commit,
         /// a release of plain commits on a recorded write included.
-        /// A REV in the history of a newer recorded write, a release the
-        /// ledger missed, must be published (a tag or a `record: published`
-        /// note names it) and recorded by no cut; it is read against the
-        /// newest recorded write in its own history, and a newer write this
-        /// repository lacks does not stop it. Record such releases in the
-        /// order of their history, the oldest first.
+        /// A REV in the history of a newer recorded write, or whose own
+        /// record is the newest recorded write, an edit or an `adopt` (no cut
+        /// event), is a release the ledger missed: it must be published (a tag
+        /// or a `record: published` note names it) and recorded by no cut,
+        /// else it is already recorded; it is read against the newest recorded
+        /// write in its own history before it, never its own edit or adopt,
+        /// and a newer write this repository lacks does not stop it. Where
+        /// REV's own record was the newest write, the next plain cut of a
+        /// later release published on REV records that release with REV as
+        /// the previous recorded cut. Record such releases in the order of
+        /// their history, the oldest first.
         /// REV's message is read, never written. Each false line of its
         /// parent block is named on stderr: a line after `release: <name>`
         /// and an empty line, before the next empty line, that starts with
