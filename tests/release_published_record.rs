@@ -7986,3 +7986,61 @@ fn a_release_whose_stacked_members_both_change_a_fix_file_carries_that_fix() {
     // records P2, and names no fix as dropped.
     assert_recorded_carrying_fix(&cut, &home, &p2);
 }
+
+#[test]
+fn a_release_whose_file_is_not_the_merge_of_its_stacked_members_leaves_the_fix_uncarried() {
+    // Given: [`a_fix_by_hand_held_by_a_later_write`]; `feat/gamma`, one commit
+    // on A1 that adds `gamma` to `shared.txt` after the fix's lines; and
+    // `feat/gamma-two`, one commit on `feat/gamma` that adds `gamma two`
+    // after `gamma`; then P2, published by hand as a merge of A2, its
+    // carrier, `feat/gamma` and `feat/gamma-two` whose `shared.txt` is
+    // `alpha`, `beta`, `gamma`, `gamma two`, `by hand`, and tagged, and P3
+    // published on it and tagged. The merge of the reference's file with each
+    // member's change once is clean and gives `alpha`, `beta`, `gamma`,
+    // `gamma two`: another file than P2's, though no member's line is lost.
+    let (lab, home, a1, a2) = a_fix_by_hand_held_by_a_later_write();
+    commit_files(
+        &lab,
+        "feat/gamma",
+        a1.as_str(),
+        &[
+            ("shared.txt", "alpha\nbeta\ngamma\n"),
+            ("gamma.txt", "gamma\n"),
+        ],
+    );
+    commit_files(
+        &lab,
+        "feat/gamma-two",
+        "feat/gamma",
+        &[
+            ("shared.txt", "alpha\nbeta\ngamma\ngamma two\n"),
+            ("gamma-two.txt", "gamma two\n"),
+        ],
+    );
+    let by_hand = "alpha\nbeta\ngamma\ngamma two\nby hand\n";
+    let p2 = compose(
+        &lab,
+        &[a2.as_str(), "feat/gamma", "feat/gamma-two"],
+        |work| {
+            std::fs::write(work.join("shared.txt"), by_hand).expect("write shared.txt");
+        },
+    );
+    assert_eq!(publish(&lab), p2, "fixture: P2 is the published commit");
+    assert_eq!(
+        lab::file_at_revision(&lab, p2.as_str(), "shared.txt"),
+        by_hand,
+        "fixture: P2's shared.txt holds both members' lines and a line by hand"
+    );
+    publish_tagged_p3(&lab, &p2);
+    let before = entries(&home).len();
+
+    // When: `cut --at P2` runs, with no `--allow-drop`.
+    let cut = knives_release(&lab, &home, &["cut", "--at", p2.as_str()]);
+
+    // Then: that merge is clean but gives another file than P2's, so P2 does
+    // not carry A1's fix: the cut is refused for it at `shared.txt`, names P2
+    // in its first line, and records nothing.
+    let out = assert_refused_for_the_fix_at(&cut, "shared.txt");
+    assert!(refusing_line(&out).contains(p2.short()), "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+}
