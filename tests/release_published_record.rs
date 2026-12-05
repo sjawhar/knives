@@ -11371,12 +11371,14 @@ fn a_member_that_inserts_where_the_fix_inserts_leaves_the_file_undecided() {
 /// session's machine, W2: a merge of A, K and `feat/y` (Y, a new member off
 /// T0, pushed), fixed by hand in place, recorded as an adopt that replaces
 /// P's recorded cut and lists A, K and Y, and pushed as `release-candidate`,
-/// never published. Then [`p2_merging_p_and_feat_z`] with `feat/z` off T0:
-/// P2, published by hand as a merge of P, its carrier, and `feat/z`, which no
-/// event records. Last, the work checkout fetches W2, forgets
-/// `release-candidate` and abandons W2, so nothing keeps it visible. Returns
-/// the lab, its home and `[W2, P2, K, Y]`.
-fn corrects_over_a_kept_member_upstream_merged() -> (Lab, tempfile::TempDir, [CommitId; 4]) {
+/// never published. Then P2, published by hand as a merge of P, its carrier,
+/// and `feat/z`, a new member off T0 that does not hold K, with `resolution`
+/// run on its working copy first, which no event records. Last, the work
+/// checkout fetches W2, forgets `release-candidate` and abandons W2, so
+/// nothing keeps it visible. Returns the lab, its home and `[W2, P2, K, Y]`.
+fn corrects_over_a_kept_member_upstream_merged(
+    resolution: impl FnOnce(&std::path::Path),
+) -> (Lab, tempfile::TempDir, [CommitId; 4]) {
     let (lab, home, t0, p, [alpha, k]) = alpha_and_k_kept_through_the_carrier();
     lab.publish_pull("feat/k", 7);
     lab.merge_pull_with_merge_commit(7);
@@ -11397,12 +11399,12 @@ fn corrects_over_a_kept_member_upstream_merged() -> (Lab, tempfile::TempDir, [Co
     ];
     let other = lab.second.as_path();
     lab.jj_at(other, ["git", "fetch", "--remote", "origin"]);
-    let mut compose = vec!["new"];
+    let mut merge_args = vec!["new"];
     for (_, member) in &members {
-        compose.extend(["-r", member.as_str()]);
+        merge_args.extend(["-r", member.as_str()]);
     }
-    compose.extend(["-m", "integration, fixed by hand in another clone"]);
-    lab::jj_in(other, &compose);
+    merge_args.extend(["-m", "integration, fixed by hand in another clone"]);
+    lab::jj_in(other, &merge_args);
     std::fs::write(other.join("fix.txt"), "fixed by hand\n").expect("fix by hand");
     lab.jj_at(
         other,
@@ -11433,7 +11435,18 @@ fn corrects_over_a_kept_member_upstream_merged() -> (Lab, tempfile::TempDir, [Co
     // P2 is published first: publishing fetches `origin`, which holds
     // `release-candidate`, so W2 is hidden after it, as in a clone where
     // nothing keeps it visible.
-    let p2 = p2_merging_p_and_feat_z(&lab, &p, &t0, &k);
+    let z = commit_files(&lab, "feat/z", t0.as_str(), &[("z.txt", "z\n")]);
+    assert!(
+        !reaches(&lab, z.as_str(), &k),
+        "fixture: `feat/z` does not hold K"
+    );
+    let p2 = compose(&lab, &[p.as_str(), "feat/z"], resolution);
+    assert_eq!(publish(&lab), p2, "fixture: P2 is the published commit");
+    assert_eq!(
+        release_parents(&lab, "integration"),
+        [p, z],
+        "fixture: P2's parents are P and `feat/z`"
+    );
     let p2_recorded = entries(&home)
         .iter()
         .any(|entry| entry.evidence.contains(&p2.as_str().to_owned()));
@@ -11473,7 +11486,7 @@ fn a_corrects_withdrawal_reads_a_kept_member_upstream_merged_as_the_gate_does() 
     // recorded write and lists A, K and Y; P2, published, merges P, its
     // carrier, and `feat/z`, so it holds K only through its carrier and does
     // not hold Y; upstream merged K after P's base, T0.
-    let (lab, home, [w2, p2, k, y]) = corrects_over_a_kept_member_upstream_merged();
+    let (lab, home, [w2, p2, k, y]) = corrects_over_a_kept_member_upstream_merged(|_| {});
     let before = entries(&home).len();
 
     // When: the cut runs with `--corrects` naming W2.
@@ -11532,6 +11545,108 @@ fn a_corrects_withdrawal_reads_a_kept_member_upstream_merged_as_the_gate_does() 
     assert!(records_member(&event, &k), "{event:?}");
     assert!(!records_dropped(&event, &k), "{event:?}");
     assert!(!records_lost(&event, &k), "{event:?}");
+    // And: read again, integration's recorded writes hold no W2.
+    let w2_recorded = knives::release_model::recorded_write_events(&after, "integration")
+        .any(|(_, write)| write.commit == w2);
+    assert!(!w2_recorded, "{out}");
+}
+
+#[test]
+fn a_corrects_withdrawal_names_no_kept_member_whose_line_the_published_commit_lost() {
+    // Given: [`corrects_over_a_kept_member_upstream_merged`], with P2's hand
+    // resolution dropping `alpha two` from `alpha.txt`: P2 keeps A only
+    // through its carrier and lacks `alpha two`, a line of A that W2 held.
+    let (lab, home, [w2, p2, k, y]) = corrects_over_a_kept_member_upstream_merged(|work| {
+        std::fs::write(work.join("alpha.txt"), "alpha one\n").expect("write alpha.txt");
+    });
+    let alpha = commit_at(&lab, "feat/alpha");
+    assert_eq!(
+        lab::file_at_revision(&lab, p2.as_str(), "alpha.txt"),
+        "alpha one\n",
+        "fixture: P2's alpha.txt lacks alpha two"
+    );
+    let shown = std::process::Command::new("jj")
+        .args(["--ignore-working-copy", "file", "show", "-r", w2.as_str()])
+        .arg("root:alpha.txt")
+        .current_dir(&lab.second)
+        .output()
+        .expect("run jj file show in the other clone");
+    let w2_alpha = String::from_utf8_lossy(&shown.stdout);
+    assert!(
+        w2_alpha.lines().any(|line| line == "alpha two"),
+        "fixture: W2's alpha.txt holds alpha two: {w2_alpha}"
+    );
+    let before = entries(&home).len();
+
+    // When: the cut runs with `--corrects` naming W2, and `--allow-loss`.
+    let corrected = knives_release(
+        &lab,
+        &home,
+        &[
+            "cut",
+            "--corrects",
+            w2.as_str(),
+            "--allow-loss",
+            "fixture: losses judged",
+        ],
+    );
+    let out = both(&corrected);
+
+    // Then: it is not refused, and records P2 as the cut.
+    assert_ne!(corrected.status.code(), Some(3), "{out}");
+    let recorded = format!(
+        "recorded published composition integration@origin ({}) as the cut",
+        p2.short()
+    );
+    assert!(out.contains(&recorded), "{out}");
+    // And: the withdrawal of W2 reads A as the cut event does, a member P2
+    // keeps through its carrier whose line P2 lost: it names Y as the one
+    // member P2 does not carry, and no withdrawal names A.
+    let withdrew_lines: Vec<&str> = out
+        .lines()
+        .filter(|line| line.contains("withdrew integration's recorded write"))
+        .collect();
+    let w2_line = withdrew_lines
+        .iter()
+        .find(|line| line.contains(w2.short()))
+        .unwrap_or_else(|| panic!("no withdrawal of W2: {out}"));
+    let uncarried = format!("does not carry 1 member(s) of it: feat/y@{}", y.short());
+    assert!(w2_line.contains(&uncarried), "{w2_line}\n{out}");
+    assert!(
+        withdrew_lines
+            .iter()
+            .all(|line| !line.contains("feat/alpha")),
+        "{out}"
+    );
+    // And: the ledger's withdrawal of W2, evidence W2 then P2, names Y and
+    // not A.
+    let after = entries(&home);
+    let evidence = [w2.as_str().to_owned(), p2.as_str().to_owned()];
+    let w2_entry = after
+        .iter()
+        .skip(before)
+        .find(|entry| entry.evidence == evidence)
+        .unwrap_or_else(|| panic!("no withdrawal entry of W2: {out}"));
+    assert!(
+        w2_entry.text.contains("feat/y") && !w2_entry.text.contains("feat/alpha"),
+        "{w2_entry:?}"
+    );
+    // And: the cut event that follows keeps A as a member and records its
+    // line as lost, not A as dropped, and keeps K as a member.
+    let event = newest_event(&home);
+    assert!(
+        event.text.starts_with("cut integration as"),
+        "{event:?}\n{out}"
+    );
+    assert_eq!(
+        event.evidence.first(),
+        Some(&p2.as_str().to_owned()),
+        "{out}"
+    );
+    assert!(records_member(&event, &alpha), "{event:?}");
+    assert!(records_lost(&event, &alpha), "{event:?}");
+    assert!(!records_dropped(&event, &alpha), "{event:?}");
+    assert!(records_member(&event, &k), "{event:?}");
     // And: read again, integration's recorded writes hold no W2.
     let w2_recorded = knives::release_model::recorded_write_events(&after, "integration")
         .any(|(_, write)| write.commit == w2);
