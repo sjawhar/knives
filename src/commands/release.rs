@@ -6967,11 +6967,15 @@ struct FixLacks {
 /// no member's change, read against that baseline file, touches the fix's
 /// lines ([`crate::own_lines::touches_change`]): the fix's lines in the
 /// subject are then the baseline's own, reverted whole. A member that
-/// touches the fix's lines leaves the file undecided. Where no order is
-/// clean and the fix is not shown undone, where two clean orders give
-/// different files, or where more than [`jj::MAX_ORDERED_MEMBERS`] members
-/// change it, the file is undecided: the subject may hold the fix, and
-/// nothing here reads whether it does.
+/// touches the fix's lines leaves the file undecided, and so does a member
+/// that changes the file and is built on another member that changes it:
+/// the touch is read from the members' net change, in which two stacked
+/// members can cancel each other's touch of the fix's lines, while two
+/// members with no such relation that both touch them conflict, so no
+/// order is clean. Where no order is clean and the fix is not shown undone,
+/// where two clean orders give different files, or where more than
+/// [`jj::MAX_ORDERED_MEMBERS`] members change it, the file is undecided:
+/// the subject may hold the fix, and nothing here reads whether it does.
 ///
 /// Only the subject's own tree counts: the candidate a cut builds, or the
 /// commit a record names. A subject with the adopt on its first-parent line

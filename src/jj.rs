@@ -345,11 +345,24 @@ impl OrderWalk<'_> {
     /// A member that touches the fix's lines leaves the file undecided: no
     /// reading of lines can tell, inside a line that a member changed too,
     /// whether the fix's part of it survived, and a person settles it.
+    ///
+    /// Where any of the walk's changes is built on another of them (a
+    /// member that changes the file built on another member that changes
+    /// it, [`Self::after`]), no start shows the fix undone, and the file
+    /// stays undecided: the touch test reads the members' net change, and
+    /// two stacked members can cancel each other's touch of the fix's lines
+    /// in it, as where a lower member changes a fix's line and an upper one
+    /// puts it back. Two members with no such relation cannot: where both
+    /// touch the fix's lines they conflict with each other, so no order is
+    /// clean from the start. This is checked before any start is read.
     fn fix_undone(
         &mut self,
         held: &MergedTreeValue,
         (adopt, baseline): (&CommitId, ResolutionBaseline<'_>),
     ) -> Result<bool, JjError> {
+        if self.after.iter().any(|built_on| *built_on != 0) {
+            return Ok(false);
+        }
         let Some(held) = held.as_resolved() else {
             return Ok(false);
         };
