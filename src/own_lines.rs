@@ -753,8 +753,7 @@ fn line_hunks(old: &[u8], new: &[u8]) -> Vec<Hunk> {
 /// `start` to `changed`, and the hunks of `start` to `held`. Each hunk is
 /// read as a half-open range `[a, b)` of `start`'s lines, an insertion as
 /// the empty range at its place. They touch where a hunk of one touches a
-/// hunk of the other ([`touch`]). Text that is not a file gives no line:
-/// the caller passes no bytes for it.
+/// hunk of the other ([`touch`]).
 pub fn touches_change(start: &[u8], changed: &[u8], held: &[u8]) -> bool {
     let fix_hunks = line_hunks(start, changed);
     line_hunks(start, held)

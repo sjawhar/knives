@@ -326,14 +326,19 @@ impl OrderWalk<'_> {
     /// place, and two touch where they overlap, where both insert at one
     /// place, or where one inserts strictly inside the other; hunks that
     /// only meet at an end do not touch. Then the fix's lines in the subject
-    /// are the baseline's own, reverted whole. A value that is not a regular
-    /// file has no lines ([`Self::text`]). The start values are those of
+    /// are the baseline's own, reverted whole. Where `held` equals the start
+    /// verbatim, no net member change touched anything, so the fix is
+    /// reverted whole. Otherwise, where any of the start, the adopt or
+    /// `held` is not a regular file (absent, a symlink, a submodule or a
+    /// directory, [`Self::file`]), or both the adopt and `held` change the
+    /// executable bit from the start, the member change touched the entry
+    /// itself, so that start shows nothing. The start values are those of
     /// `baseline`, the baseline the adopt's fix is measured against, at the
     /// path: its value where it holds one there, else each side of the
     /// conflict it holds there (its added terms); a value equal to the
     /// adopt's is never used, so a resolution that kept one side verbatim is
     /// not shown undone by that side. The baseline is read only here, where
-    /// it is needed, and the files' lines only for a start whose orders give
+    /// it is needed, and the files' bytes only for a start whose orders give
     /// `held`. A subject that leaves the path conflicted is never shown so:
     /// every clean order gives a value with no conflict.
     ///
@@ -364,10 +369,22 @@ impl OrderWalk<'_> {
         if shown.is_empty() {
             return Ok(false);
         }
-        let adopted_text = self.text(adopted.as_resolved().and_then(Option::as_ref))?;
-        let held_text = self.text(held.as_ref())?;
+        if shown.contains(&held) {
+            return Ok(true);
+        }
+        let (Some((adopted_exec, adopted_text)), Some((held_exec, held_text))) = (
+            self.file(adopted.as_resolved().and_then(Option::as_ref))?,
+            self.file(held.as_ref())?,
+        ) else {
+            return Ok(false);
+        };
         for side in shown {
-            let start_text = self.text(side.as_ref())?;
+            let Some((start_exec, start_text)) = self.file(side.as_ref())? else {
+                continue;
+            };
+            if start_exec != adopted_exec && held_exec != start_exec {
+                continue;
+            }
             if !own_lines::touches_change(&start_text, &adopted_text, &held_text) {
                 return Ok(true);
             }
@@ -375,16 +392,16 @@ impl OrderWalk<'_> {
         Ok(false)
     }
 
-    /// The bytes of `value` at the path where it is one regular file, read
-    /// through the store; none, so no line, for anything else: nothing
-    /// there, a symlink, a submodule or a directory.
-    fn text(&self, value: Option<&TreeValue>) -> Result<Vec<u8>, JjError> {
-        let Some(TreeValue::File { id, .. }) = value else {
-            return Ok(Vec::new());
+    /// The executable bit and bytes of `value` at the path where it is one
+    /// regular file, read through the store; `None` for anything else:
+    /// nothing there, a symlink, a submodule or a directory.
+    fn file(&self, value: Option<&TreeValue>) -> Result<Option<(bool, Vec<u8>)>, JjError> {
+        let Some(TreeValue::File { id, executable, .. }) = value else {
+            return Ok(None);
         };
         let content = file_content(self.repo.repo.store(), self.path, id)
             .map_err(|error| store_error(&error))?;
-        Ok(content.unwrap_or_default())
+        Ok(Some((*executable, content.unwrap_or_default())))
     }
 }
 
