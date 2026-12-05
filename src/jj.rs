@@ -346,21 +346,24 @@ impl OrderWalk<'_> {
     /// reading of lines can tell, inside a line that a member changed too,
     /// whether the fix's part of it survived, and a person settles it.
     ///
-    /// Where any of the walk's changes is built on another of them (a
-    /// member that changes the file built on another member that changes
-    /// it, [`Self::after`]), no start shows the fix undone, and the file
-    /// stays undecided: the touch test reads the members' net change, and
-    /// two stacked members can cancel each other's touch of the fix's lines
-    /// in it, as where a lower member changes a fix's line and an upper one
-    /// puts it back. Two members with no such relation cannot: where both
-    /// touch the fix's lines they conflict with each other, so no order is
-    /// clean from the start. This is checked before any start is read.
+    /// Only one member is read so: where the walk holds two or more changes
+    /// (two or more members that the reference does not hold change the
+    /// file), no start shows the fix undone, and the file stays undecided.
+    /// The touch test reads the members' net change, and with two or more
+    /// members their touches of the fix's lines can cancel in it, whether
+    /// or not one is built on another: a lower member can change a fix's
+    /// line and an upper one put it back, and two unrelated members on
+    /// different bases can do the same, one order of them clean. So the
+    /// established loss is read where exactly one member changes the file:
+    /// its change applies cleanly onto a baseline value that differs from
+    /// the adopt's and gives `held` exactly, and it does not touch the fix's
+    /// lines. This is checked before any start is read.
     fn fix_undone(
         &mut self,
         held: &MergedTreeValue,
         (adopt, baseline): (&CommitId, ResolutionBaseline<'_>),
     ) -> Result<bool, JjError> {
-        if self.after.iter().any(|built_on| *built_on != 0) {
+        if self.steps.len() != 1 {
             return Ok(false);
         }
         let Some(held) = held.as_resolved() else {
