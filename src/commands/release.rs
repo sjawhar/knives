@@ -6389,14 +6389,7 @@ pub struct CompositionDelta<'a> {
     /// checked ([`ledger_drop`]): a recorded member that one of them is,
     /// stands for as a rewrite or holds in its history is no drop, and it is
     /// then read line by line, so a carrier's ancestry alone cancels no drop
-    /// and excuses no lost line. The fix check reads them too: off the two
-    /// fast paths, a fix by hand is carried at a file where the changes
-    /// there of each of them that the reference's history does not hold,
-    /// applied one at a time to the reference's file in every order their
-    /// stacking allows, give the subject's file in each clean order; where
-    /// no such order is clean, it is lacked where from a baseline file of
-    /// the adopt they give it, and undecided otherwise, as where two clean
-    /// orders give different files ([`fix_lacks`]).
+    /// and excuses no lost line. The fix check reads them too ([`fix_lacks`]).
     pub members: &'a [CommitId],
     /// The audit's base: what every current member forks from, the one base
     /// that every reader of the members reads ([`members_base`]). A recorded
