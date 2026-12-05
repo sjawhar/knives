@@ -11273,3 +11273,92 @@ fn unrelated_members_whose_touches_of_the_fixs_line_cancel_leave_the_file_undeci
         assert!(!records_p2, "{context}: {out}");
     }
 }
+
+#[test]
+fn a_member_that_inserts_where_the_fix_inserts_leaves_the_file_undecided() {
+    // Given: [`one_member_over_a_fix`]: the trunk's `notes.txt` is
+    // `begin()`, `prepare()`, `send()`, `end()`; A1's fix inserts `guard()`
+    // between `prepare()` and `send()`; `feat/v`, built on the trunk, the one
+    // member that changes the file, replaces `prepare()` with `prepare_v2()`
+    // and `guard()`; P2 holds `feat/v`'s `notes.txt`. Read against W0's file,
+    // `feat/v`'s hunk ends where the fix's insertion is. By `git merge-file`,
+    // `feat/v`'s change onto A1's file conflicts, `prepare()` against
+    // `prepare_v2()`; onto W0's file it is clean and gives P2's file; the
+    // fix's change replayed onto P2's file conflicts, `prepare_v2()` against
+    // `prepare()`; and P2's file is not A1's.
+    let trunk = "begin()\nprepare()\nsend()\nend()\n";
+    let fixed = "begin()\nprepare()\nguard()\nsend()\nend()\n";
+    let written = "begin()\nprepare_v2()\nguard()\nsend()\nend()\n";
+    let (lab, home, [w0, a1, p2]) = one_member_over_a_fix((trunk, fixed), ("feat/v", written));
+    let baseline_notes = lab::file_at_revision(&lab, w0.as_str(), "notes.txt");
+    let adopted_notes = lab::file_at_revision(&lab, a1.as_str(), "notes.txt");
+    let v_notes = lab::file_at_revision(&lab, "feat/v", "notes.txt");
+    let p2_notes = lab::file_at_revision(&lab, p2.as_str(), "notes.txt");
+    let (ref_code, from_ref) = git_merge_file(&adopted_notes, &baseline_notes, &v_notes);
+    assert_eq!(
+        ref_code,
+        Some(1),
+        "fixture: feat/v's change onto A1's file conflicts once: {from_ref}"
+    );
+    assert!(
+        from_ref.starts_with("begin()\n<<<<<<<")
+            && from_ref.contains("prepare()\n=======\nprepare_v2()\n")
+            && from_ref.ends_with("\nguard()\nsend()\nend()\n"),
+        "fixture: the conflict is prepare() against prepare_v2(): {from_ref}"
+    );
+    let (mirror_code, mirror) = git_merge_file(&baseline_notes, &baseline_notes, &v_notes);
+    assert_eq!(
+        mirror_code,
+        Some(0),
+        "fixture: feat/v's change onto W0's file is clean: {mirror}"
+    );
+    assert_eq!(mirror, p2_notes, "fixture: the mirror gives P2's file");
+    let (replay_code, replayed) = git_merge_file(&p2_notes, &baseline_notes, &adopted_notes);
+    assert_eq!(
+        replay_code,
+        Some(1),
+        "fixture: the fix's change onto P2's file conflicts once: {replayed}"
+    );
+    assert!(
+        replayed.starts_with("begin()\n<<<<<<<")
+            && replayed.contains("prepare_v2()\n=======\nprepare()\n")
+            && replayed.ends_with("\nguard()\nsend()\nend()\n"),
+        "fixture: the conflict is prepare_v2() against prepare(): {replayed}"
+    );
+    assert_ne!(p2_notes, adopted_notes, "fixture: P2's file is not A1's");
+    let before = entries(&home);
+
+    // When: two cuts run in turn: a plain cut, then a cut naming `notes.txt`
+    // with `--allow-drop`.
+    for args in [&["cut"][..], &["cut", "--allow-drop", "notes.txt"][..]] {
+        let cut = knives_release(&lab, &home, args);
+
+        // Then: no order is clean from the reference, and `feat/v`'s hunk
+        // meets the fix's hunk at an end, so it touches the fix: the fix is
+        // not shown undone, and each cut is refused as undecided, naming
+        // `notes.txt`, saying that `--allow-drop` does not settle it, never
+        // naming the waivable refusal, naming P2 in its first line, and
+        // recording nothing: no cut event records P2.
+        let out = both(&cut);
+        let context = format!("{args:?}");
+        assert_eq!(cut.status.code(), Some(3), "{context}: {out}");
+        for expected in [
+            "conflict in every order",
+            "notes.txt",
+            "--allow-drop does not settle this",
+        ] {
+            assert!(out.contains(expected), "{context}: {expected}: {out}");
+        }
+        assert!(
+            !out.contains("does not carry the fix by hand"),
+            "{context}: {out}"
+        );
+        assert!(refusing_line(&out).contains(p2.short()), "{context}: {out}");
+        assert_eq!(entries(&home), before, "{context}: {out}");
+        let records_p2 = entries(&home).iter().any(|event| {
+            event.text.starts_with("cut integration as")
+                && event.evidence.first().map(String::as_str) == Some(p2.as_str())
+        });
+        assert!(!records_p2, "{context}: {out}");
+    }
+}
