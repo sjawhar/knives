@@ -161,7 +161,8 @@ pub enum TakenIn {
 pub const MAX_ORDERED_MEMBERS: usize = 8;
 
 /// Whether a subject carries a file of a fix by hand whose reference is a
-/// recorded write ([`Repo::reference_hold`]).
+/// recorded write, off the two fast paths, by the order rule
+/// ([`Repo::reference_hold`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReferenceHold {
     /// The subject holds the fix there.
@@ -183,8 +184,9 @@ pub enum Undecided {
     /// The clean orders of the members' changes give different files: each
     /// file once, in ascending order of its text.
     Ambiguous(Vec<OrderResult>),
-    /// No order of the members' changes is clean at every step: the members
-    /// that change the file.
+    /// No order of the members' changes is clean at every step from the
+    /// reference's file, and none shows the fix undone from a baseline file
+    /// ([`OrderWalk::fix_undone`]): the members that change the file.
     NoCleanOrder(Vec<String>),
     /// More than [`MAX_ORDERED_MEMBERS`] members change the file: those
     /// members.
@@ -202,18 +204,6 @@ pub struct OrderResult {
     /// The smallest of those orders, compared member by member by name: the
     /// members' names in the order applied.
     pub first: Vec<String>,
-}
-
-/// What the members' changes at a path make of a reference's value there
-/// ([`Repo::reference_orders`]).
-enum ReferenceOrders {
-    /// No member changes the path, or one is a commit this repository does
-    /// not hold, whose change is not read: the reference's value. The two
-    /// fast paths answer ([`Repo::hold_of`]).
-    Unchanged(MergedTreeValue),
-    /// Every clean complete order gives this value.
-    Settled(MergedTreeValue),
-    Undecided(Undecided),
 }
 
 /// One member's change at a path ([`Repo::file_changes`]).
@@ -237,9 +227,10 @@ struct FileChange<'a> {
 type OrderEnd = (Option<TreeValue>, u64, Vec<usize>);
 
 /// The depth-first walk of the orders of the members' changes at one path
-/// ([`Repo::reference_orders`]), memoised on each state, the changes
-/// applied and the value after them, so no state is explored twice and the
-/// counts stay exact.
+/// ([`Repo::hold_of`]), memoised on each state, the changes applied and the
+/// value after them, so no state is explored twice and the counts stay
+/// exact. A state's ends do not depend on where the walk started, so one
+/// memo serves every start ([`Self::fix_undone`]).
 struct OrderWalk<'r> {
     repo: &'r Repo,
     path: &'r RepoPath,
@@ -320,6 +311,79 @@ impl OrderWalk<'_> {
         .map_err(|error| store_error(&error))?;
         Ok(resolved.is_resolved().then_some(resolved))
     }
+
+    /// Whether the fix by hand of `adopt` is shown undone at the path, the
+    /// mirror of the carry rule: where the walk from the reference's file
+    /// found no clean order, for a value of `baseline`, the baseline the
+    /// adopt's fix is measured against, at the path that differs from the
+    /// adopt's value there, some order of the changes is clean from it and
+    /// every clean complete order gives `held`, the subject's value. That
+    /// value is the baseline's where it holds one there, else each side of
+    /// the conflict it holds there (its added terms); a value equal to the
+    /// adopt's is never used, so a resolution that kept one side verbatim is
+    /// not shown undone by that side. The baseline is read only here, where
+    /// it is needed. A subject that leaves the path conflicted is never
+    /// shown so: every clean order gives a value with no conflict.
+    fn fix_undone(
+        &mut self,
+        held: &MergedTreeValue,
+        (adopt, baseline): (&CommitId, ResolutionBaseline<'_>),
+    ) -> Result<bool, JjError> {
+        let Some(held) = held.as_resolved() else {
+            return Ok(false);
+        };
+        let adopted = path_value_at(&self.repo.commit(adopt.as_str())?.tree(), self.path)?;
+        let based = path_value_at(&baseline_tree(self.repo, baseline)?, self.path)?;
+        for side in based.adds() {
+            let start = Merge::resolved(side.clone());
+            if start == adopted {
+                continue;
+            }
+            if let [(end, ..)] = &*self.ends(0, start)?
+                && end == held
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// For each of `changes`, by bit, the changes of the members that it is
+/// built on, which it comes after in every order ([`OrderWalk::after`]).
+fn built_on_masks(changes: &[FileChange<'_>]) -> Vec<u32> {
+    changes
+        .iter()
+        .map(|change| {
+            changes
+                .iter()
+                .enumerate()
+                .filter(|(_, below)| change.built_on.contains(&below.member))
+                .fold(0, |mask, (index, _)| mask | (1 << index))
+        })
+        .collect()
+}
+
+/// Each file of `several`, the ends of the clean complete orders of
+/// `changes` that give different files, as an ambiguous refusal names it
+/// ([`Undecided::Ambiguous`]): its value's text ([`value_text`]), the count
+/// of those orders, and the smallest of them by the members' names, in
+/// ascending order of that text.
+fn order_results(several: &[OrderEnd], changes: &[FileChange<'_>]) -> Vec<OrderResult> {
+    let mut results: Vec<OrderResult> = several
+        .iter()
+        .map(|(end, orders, first)| OrderResult {
+            value: value_text(end.as_ref()),
+            orders: *orders,
+            first: first
+                .iter()
+                .filter_map(|&index| changes.get(index))
+                .map(|change| change.name.to_owned())
+                .collect(),
+        })
+        .collect();
+    results.sort_unstable();
+    results
 }
 
 /// A file that a clean order gives, as an undecided refusal names it
@@ -1818,81 +1882,55 @@ impl Repo {
     }
 
     /// Whether `subject` carries at `path` (repository-internal,
-    /// `/`-separated) the file of a fix by hand whose reference is
-    /// `reference`, a recorded write, read with `members`, the members of
-    /// the release being checked, each with its name ([`Self::hold_of`]).
-    /// `replayed` says whether the adopt's change replays empty onto the
-    /// subject there.
+    /// `/`-separated), off the two fast paths, the file of a fix by hand
+    /// whose reference is `reference`, a recorded write, read with
+    /// `members`, the members of the release being checked, each with its
+    /// name, and `adopt`, the adopt's commit with the baseline its fix is
+    /// measured against ([`Self::hold_of`]).
     pub fn reference_hold(
         &self,
         subject: &CommitId,
         (reference, members): (&CommitId, &[(String, CommitId)]),
-        (path, replayed): (&str, bool),
+        (path, adopt): (&str, (&CommitId, ResolutionBaseline<'_>)),
     ) -> Result<ReferenceHold, JjError> {
         let path = internal_path(path)?;
         let held = path_value_at(&self.commit(subject.as_str())?.tree(), path)?;
-        self.hold_of(&held, (reference, members), (path, replayed))
+        self.hold_of(&held, (reference, members), (path, adopt))
     }
 
-    /// Whether `held`, a subject's value at `path`, carries the file of a
-    /// fix by hand there whose reference is `reference`, by what the changes
-    /// there of `members` make of the reference's value
-    /// ([`Self::reference_orders`]). Where no member changes the file, it is
-    /// carried where `replayed` (the adopt's change replays empty onto the
-    /// subject there) or where `held` is the reference's exact value, the two
-    /// fast paths, and lacked otherwise. Where the clean orders of their
-    /// changes give one value, it is carried where `held` is that value, and
-    /// lacked otherwise. Else it is undecided, on every path, fast or not:
-    /// no order is clean, the clean orders give different values, or more
-    /// than [`MAX_ORDERED_MEMBERS`] members change it.
+    /// Whether `held`, a subject's value at `path`, carries there the file
+    /// of a fix by hand whose reference is `reference`, by the order rule:
+    /// the caller has read the two fast paths, the replay of the adopt's
+    /// change and the reference's exact file, and neither carries it.
+    ///
+    /// The members that change the path are those of `members` whose tip
+    /// `reference`'s history does not hold and whose base and tip differ
+    /// there ([`Self::file_changes`]). Where none does, or one is a commit
+    /// this repository does not hold, whose change is not read, the file is
+    /// lacked. Where more than [`MAX_ORDERED_MEMBERS`] change it, it is
+    /// undecided ([`Undecided::Bound`]). Otherwise their changes are applied
+    /// one at a time from the reference's value, never as one flattened
+    /// merge, in every order in which each comes after every other such
+    /// member that is an ancestor of it, and members with no such relation
+    /// in any order ([`OrderWalk`]): a step that leaves a conflict ends its
+    /// order, and a member whose base cannot be read leaves no order clean.
+    /// Where the clean complete orders give one value, the file is carried
+    /// where `held` is that value, and lacked otherwise; where they give
+    /// several, it is undecided ([`Undecided::Ambiguous`], [`order_results`]).
+    /// Where no order is clean, it is lacked where the fix is shown undone
+    /// from a baseline file of `adopt`, the adopt's commit with the baseline
+    /// its fix is measured against ([`OrderWalk::fix_undone`]), and
+    /// undecided otherwise ([`Undecided::NoCleanOrder`]).
     fn hold_of(
         &self,
         held: &MergedTreeValue,
         (reference, members): (&CommitId, &[(String, CommitId)]),
-        (path, replayed): (&RepoPath, bool),
+        (path, adopt): (&RepoPath, (&CommitId, ResolutionBaseline<'_>)),
     ) -> Result<ReferenceHold, JjError> {
-        let carried = match self.reference_orders((reference, members), path)? {
-            ReferenceOrders::Unchanged(referenced) => replayed || *held == referenced,
-            ReferenceOrders::Settled(value) => *held == value,
-            ReferenceOrders::Undecided(why) => return Ok(ReferenceHold::Undecided(why)),
-        };
-        Ok(if carried {
-            ReferenceHold::Carried
-        } else {
-            ReferenceHold::Lacked
-        })
-    }
-
-    /// What the changes at `path` of `members`, each with its name, make of
-    /// `reference`'s value there.
-    ///
-    /// The members that change the path are those whose tip `reference`'s
-    /// history does not hold and whose base and tip differ there
-    /// ([`Self::file_changes`]). Where none does, or one is a commit this
-    /// repository does not hold, whose change is not read, the reference's
-    /// value stands ([`ReferenceOrders::Unchanged`]). Where more than
-    /// [`MAX_ORDERED_MEMBERS`] change it, it is undecided
-    /// ([`Undecided::Bound`]). Otherwise their changes are applied one at a
-    /// time from the reference's value, never as one flattened merge, in
-    /// every order in which each comes after every other such member that is
-    /// an ancestor of it, and members with no such relation in any order
-    /// ([`OrderWalk`]): a step that leaves a conflict ends its order, and a
-    /// member whose base cannot be read leaves no order clean. Where no order
-    /// is clean at every step, it is undecided ([`Undecided::NoCleanOrder`]);
-    /// where the clean complete orders give one value, that value
-    /// ([`ReferenceOrders::Settled`]); where they give several, it is
-    /// undecided ([`Undecided::Ambiguous`]), each value with the count of the
-    /// clean orders that give it and the smallest of them by name.
-    fn reference_orders(
-        &self,
-        (reference, members): (&CommitId, &[(String, CommitId)]),
-        path: &RepoPath,
-    ) -> Result<ReferenceOrders, JjError> {
         let reference = self.commit(reference.as_str())?;
-        let referenced = path_value_at(&reference.tree(), path)?;
         let changes = match self.file_changes((&reference, members), path)? {
             Some(changes) if !changes.is_empty() => changes,
-            _ => return Ok(ReferenceOrders::Unchanged(referenced)),
+            _ => return Ok(ReferenceHold::Lacked),
         };
         let names = || -> Vec<String> {
             changes
@@ -1901,25 +1939,16 @@ impl Repo {
                 .collect()
         };
         if changes.len() > MAX_ORDERED_MEMBERS {
-            return Ok(ReferenceOrders::Undecided(Undecided::Bound(names())));
+            return Ok(ReferenceHold::Undecided(Undecided::Bound(names())));
         }
         let Some(steps) = changes
             .iter()
             .map(|change| Some(Diff::new(change.base.clone()?, change.at_tip.clone())))
             .collect::<Option<Vec<_>>>()
         else {
-            return Ok(ReferenceOrders::Undecided(Undecided::NoCleanOrder(names())));
+            return Ok(ReferenceHold::Undecided(Undecided::NoCleanOrder(names())));
         };
-        let after: Vec<u32> = changes
-            .iter()
-            .map(|change| {
-                changes
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, below)| change.built_on.contains(&below.member))
-                    .fold(0, |mask, (index, _)| mask | (1 << index))
-            })
-            .collect();
+        let after = built_on_masks(&changes);
         let mut walk = OrderWalk {
             repo: self,
             path,
@@ -1927,25 +1956,20 @@ impl Repo {
             after: &after,
             memo: HashMap::new(),
         };
-        let ends = walk.ends(0, referenced)?;
+        let ends = walk.ends(0, path_value_at(&reference.tree(), path)?)?;
         Ok(match &*ends {
-            [] => ReferenceOrders::Undecided(Undecided::NoCleanOrder(names())),
-            [(end, ..)] => ReferenceOrders::Settled(Merge::resolved(end.clone())),
+            [(end, ..)] if held.as_resolved() == Some(end) => ReferenceHold::Carried,
+            [_] => ReferenceHold::Lacked,
+            [] => {
+                if walk.fix_undone(held, adopt)? {
+                    ReferenceHold::Lacked
+                } else {
+                    ReferenceHold::Undecided(Undecided::NoCleanOrder(names()))
+                }
+            }
             several => {
-                let mut results: Vec<OrderResult> = several
-                    .iter()
-                    .map(|(end, orders, first)| OrderResult {
-                        value: value_text(end.as_ref()),
-                        orders: *orders,
-                        first: first
-                            .iter()
-                            .filter_map(|&index| changes.get(index))
-                            .map(|change| change.name.to_owned())
-                            .collect(),
-                    })
-                    .collect();
-                results.sort_unstable();
-                ReferenceOrders::Undecided(Undecided::Ambiguous(results))
+                let results = order_results(several, &changes);
+                ReferenceHold::Undecided(Undecided::Ambiguous(results))
             }
         })
     }
@@ -5102,17 +5126,29 @@ impl Candidate {
         uncarried_change(&mut self.tx, (base, &resolution), &self.commit)
     }
 
+    /// Whether the candidate holds the same value as `other` at `path`
+    /// (repository-internal, `/`-separated): the same file, symlink,
+    /// directory or conflict, or nothing at either.
+    pub fn same_path_value(&self, other: &CommitId, path: &str) -> Result<bool, JjError> {
+        let path = internal_path(path)?;
+        let theirs = self.repo.commit(other.as_str())?.tree();
+        let held =
+            block_on(self.commit.tree().path_value(path)).map_err(|error| store_error(&error))?;
+        let wanted = block_on(theirs.path_value(path)).map_err(|error| store_error(&error))?;
+        Ok(held == wanted)
+    }
+
     /// [`Repo::reference_hold`] with the candidate as the subject, read
     /// from its tree in its scratch transaction.
     pub fn reference_hold(
         &self,
         (reference, members): (&CommitId, &[(String, CommitId)]),
-        (path, replayed): (&str, bool),
+        (path, adopt): (&str, (&CommitId, ResolutionBaseline<'_>)),
     ) -> Result<ReferenceHold, JjError> {
         let path = internal_path(path)?;
         let held = path_value_at(&self.commit.tree(), path)?;
         self.repo
-            .hold_of(&held, (reference, members), (path, replayed))
+            .hold_of(&held, (reference, members), (path, adopt))
     }
 
     /// Paths whose content differs between `previous` and the candidate.

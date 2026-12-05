@@ -5185,24 +5185,35 @@ impl CutSubject<'_> {
         }
     }
 
+    /// Whether the subject holds what `other` holds at `path`, a
+    /// repository-internal path: the same file, symlink, directory or
+    /// conflict, or nothing at either.
+    fn same_path_value(&self, repo: &Repo, other: &CommitId, path: &str) -> anyhow::Result<bool> {
+        match self {
+            Self::Candidate(candidate) => Ok(candidate.same_path_value(other, path)?),
+            Self::Committed(cut) => Ok(repo.same_path_value(cut, other, path)?),
+        }
+    }
+
     /// Whether the subject carries at `path`, a repository-internal path,
-    /// the file of a fix by hand whose reference is the recorded write
-    /// `reference`, read with `members`, the members of the release being
-    /// checked, each with its name: carried, lacked, or undecided with why
-    /// ([`jj::Repo::reference_hold`]). `replayed` says whether the adopt's
-    /// change replays empty onto the subject there.
+    /// off the two fast paths, the file of a fix by hand whose reference is
+    /// the recorded write `reference`, read with `members`, the members of
+    /// the release being checked, each with its name, and `adopt`, the
+    /// adopt's commit with the baseline its fix is measured against:
+    /// carried, lacked, or undecided with why
+    /// ([`jj::Repo::reference_hold`]).
     fn reference_hold(
         &self,
         repo: &Repo,
         (reference, members): (&CommitId, &[(String, CommitId)]),
-        (path, replayed): (&str, bool),
+        (path, adopt): (&str, (&CommitId, jj::ResolutionBaseline<'_>)),
     ) -> anyhow::Result<jj::ReferenceHold> {
         match self {
             Self::Candidate(candidate) => {
-                Ok(candidate.reference_hold((reference, members), (path, replayed))?)
+                Ok(candidate.reference_hold((reference, members), (path, adopt))?)
             }
             Self::Committed(cut) => {
-                Ok(repo.reference_hold(cut, (reference, members), (path, replayed))?)
+                Ok(repo.reference_hold(cut, (reference, members), (path, adopt))?)
             }
         }
     }
@@ -5801,13 +5812,13 @@ pub struct CompositionCheck {
     /// it makes is no reference of those files, so the fix stays held.
     pub inconclusive_fixes: Vec<LackedFix>,
     /// The fixes by hand that the series holds at a file whose carriage
-    /// nothing here reads, each with those files and why
-    /// ([`jj::Undecided`], [`fix_lacks`]): no order of the changes there of
-    /// the members of the release being checked is clean, their clean
-    /// orders give different files, or more members than knives orders
-    /// change it. The subject may hold the fix, so none is a drop: it
-    /// refuses the subject whatever `--allow-drop` names or `--allow-loss`
-    /// gives, and nothing states or records it.
+    /// nothing here reads, off the two fast paths, each with those files and
+    /// why ([`jj::Undecided`], [`fix_lacks`]): no order of the changes there
+    /// of the members of the release being checked is clean and none shows
+    /// the fix undone, their clean orders give different files, or more
+    /// members than knives orders change it. The subject may hold the fix,
+    /// so none is a drop: it refuses the subject whatever `--allow-drop`
+    /// names or `--allow-loss` gives, and nothing states or records it.
     pub undecided_fixes: Vec<UndecidedFix>,
     /// Each `adopt` of a release of the series whose commit this repository
     /// does not hold ([`CompositionDelta::absent`]): nothing here can tell
@@ -6378,12 +6389,14 @@ pub struct CompositionDelta<'a> {
     /// checked ([`ledger_drop`]): a recorded member that one of them is,
     /// stands for as a rewrite or holds in its history is no drop, and it is
     /// then read line by line, so a carrier's ancestry alone cancels no drop
-    /// and excuses no lost line. The fix check reads them too: a fix by hand
-    /// is carried at a file where the changes there of each of them that
-    /// the reference's history does not hold, applied one at a time to the
-    /// reference's file in every order their stacking allows, give the
-    /// subject's file in each clean order, and undecided there where no such
-    /// order is clean or two give different files ([`fix_lacks`]).
+    /// and excuses no lost line. The fix check reads them too: off the two
+    /// fast paths, a fix by hand is carried at a file where the changes
+    /// there of each of them that the reference's history does not hold,
+    /// applied one at a time to the reference's file in every order their
+    /// stacking allows, give the subject's file in each clean order; where
+    /// no such order is clean, it is lacked where from a baseline file of
+    /// the adopt they give it, and undecided otherwise, as where two clean
+    /// orders give different files ([`fix_lacks`]).
     pub members: &'a [CommitId],
     /// The audit's base: what every current member forks from, the one base
     /// that every reader of the members reads ([`members_base`]). A recorded
@@ -6474,14 +6487,16 @@ pub struct CompositionDelta<'a> {
 /// named by its adopt, with each file it lacks
 /// ([`CompositionCheck::dropped_fixes`]); at a file that the subject leaves
 /// conflicted, where the newest recorded write is conflicted there too, as
-/// a knives cut over a conflicted write is, the fix is inconclusive instead
-/// and refuses nothing ([`CompositionCheck::inconclusive_fixes`]), so the
-/// cut goes ahead with the conflict for the person to resolve in place and
-/// `adopt`. A file the subject leaves conflicted where the newest write is
-/// not, as on a bookmark left behind a later adopt, is lacked. A file whose
-/// carriage nothing here reads is undecided
-/// ([`CompositionCheck::undecided_fixes`]). Each adopt this repository does
-/// not hold is named, and holds nothing ([`CompositionCheck::absent_adopts`]).
+/// a knives cut over a conflicted write is, the fix is inconclusive instead,
+/// before any order of the members' changes is read, and refuses nothing
+/// ([`CompositionCheck::inconclusive_fixes`]), so the cut goes ahead with
+/// the conflict for the person to resolve in place and `adopt`. A file the
+/// subject leaves conflicted where the newest write is not, as on a
+/// bookmark left behind a later adopt, is never carried: it is lacked, or
+/// undecided where the order rule reads nothing. A file whose carriage
+/// nothing here reads is undecided ([`CompositionCheck::undecided_fixes`]).
+/// Each adopt this repository does not hold is named, and holds nothing
+/// ([`CompositionCheck::absent_adopts`]).
 pub fn uncarried_recorded_members(
     repo: &Repo,
     path: &Path,
@@ -6860,33 +6875,26 @@ fn excusing_twin(
 
 /// Record what the subject lacks of `fix`, one of the fixes by hand that the
 /// series holds, read with `members`, the members of the release being
-/// checked, each with its name ([`CompositionDelta::members`],
-/// [`fix_lacks`]), in `check`: a file that the subject leaves conflicted, of
-/// `conflicted`, where `newest`, the newest recorded write, holds that
-/// conflict too, as inconclusive ([`CompositionCheck::inconclusive_fixes`]):
-/// the conflict came from a recorded write, and the person resolves it in
-/// place. Every other file it lacks as dropped
-/// ([`CompositionCheck::dropped_fixes`]), refused with the move to the
-/// newest write. Each file whose carriage nothing here reads as undecided
-/// ([`CompositionCheck::undecided_fixes`]), refused whatever the waivers.
+/// checked, each with its name ([`CompositionDelta::members`]), file by
+/// file ([`fix_lacks`]), in `check`: each file that the subject leaves
+/// conflicted, of `conflicted`, where `newest`, the newest recorded write,
+/// holds that conflict too, as inconclusive
+/// ([`CompositionCheck::inconclusive_fixes`]): the conflict came from a
+/// recorded write, and the person resolves it in place. Every other file
+/// it lacks as dropped ([`CompositionCheck::dropped_fixes`]), refused with
+/// the move to the newest write. Each file whose carriage nothing here
+/// reads as undecided ([`CompositionCheck::undecided_fixes`]), refused
+/// whatever the waivers.
 fn fix_findings(
     (repo, subject): (&Repo, &mut CutSubject<'_>),
     (fix, members): (&AdoptedFix, &[(String, CommitId)]),
     (newest, conflicted): (&CommitId, &[String]),
     check: &mut CompositionCheck,
 ) -> anyhow::Result<()> {
-    let (lacks, undecided) = fix_lacks(repo, subject, (fix, members))?;
-    let (mut open, mut lacked) = (Vec::new(), Vec::new());
-    for file in lacks {
-        if conflicted.contains(&file.path) && repo.conflicted_at(newest, &file.path)? {
-            open.push(file);
-        } else {
-            lacked.push(file);
-        }
-    }
+    let lacks = fix_lacks((repo, subject), (fix, members), (newest, conflicted))?;
     for (files, found) in [
-        (lacked, &mut check.dropped_fixes),
-        (open, &mut check.inconclusive_fixes),
+        (lacks.lacked, &mut check.dropped_fixes),
+        (lacks.open, &mut check.inconclusive_fixes),
     ] {
         if !files.is_empty() {
             found.push(LackedFix {
@@ -6896,91 +6904,117 @@ fn fix_findings(
             });
         }
     }
-    if !undecided.is_empty() {
+    if !lacks.undecided.is_empty() {
         check.undecided_fixes.push(UndecidedFix {
             name: fix.name.clone(),
             commit: fix.commit.clone(),
-            files: undecided,
+            files: lacks.undecided,
         });
     }
     Ok(())
 }
 
+/// What the cut subject lacks of a fix by hand, file by file
+/// ([`fix_lacks`]).
+#[derive(Debug, Default)]
+struct FixLacks {
+    /// The files it does not carry ([`CompositionCheck::dropped_fixes`]).
+    lacked: Vec<HeldFile>,
+    /// The files it leaves conflicted where the newest recorded write is
+    /// conflicted too ([`CompositionCheck::inconclusive_fixes`]).
+    open: Vec<HeldFile>,
+    /// The files whose carriage nothing here reads
+    /// ([`CompositionCheck::undecided_fixes`]).
+    undecided: Vec<UndecidedFile>,
+}
+
 /// What the cut subject makes of the files of `fix`, one of the fixes by
-/// hand that the series holds ([`AdoptedFix`]): the files it does not
-/// carry, then the files whose carriage nothing here reads, each judged on
-/// its own against its reference ([`HeldFile::reference`]) and `members`,
-/// the members of the release being checked, each with its name
+/// hand that the series holds ([`AdoptedFix`]), each judged on its own
+/// against its reference ([`HeldFile::reference`]) and `members`, the
+/// members of the release being checked, each with its name
 /// ([`CompositionDelta::members`]).
 ///
-/// Where the reference is a write ([`FixReference::Write`]), the
-/// reference's file is the one that counts, not the adopt's own, as later
-/// writes may have changed the file beside the fix
-/// ([`CutSubject::reference_hold`]). The members that change the file are
-/// those whose tip the reference's history does not hold and whose base and
-/// tip differ there. A member's base is read from the heads of its common
-/// ancestors with the reference and of the tips of the other such members
-/// that it is built on, so a change that both hold counts once; where those
-/// heads hold different files there, from their clean merge, and where
-/// that merge is not clean, it cannot be read. Where no member changes the
-/// file, the subject carries it where the adopt's change replays empty onto
-/// it there ([`HeldFile::replayed`]), so a member that changes other lines
-/// of a file whose lines the fix changed leaves the fix there, or where it
-/// holds exactly what the reference holds there, nothing at both included:
-/// a later write may change a file of the fix, a later adopt that refines
-/// it or an `include` of a member that touches it, and the replay then
+/// Two fast paths carry a file first, and no order is read there: the
+/// adopt's change replays empty onto the subject there
+/// ([`HeldFile::replayed`]), so a member that changes other lines of a file
+/// whose lines the fix changed leaves the fix there, or, where the
+/// reference is a write ([`FixReference::Write`]), the subject holds
+/// exactly what the reference holds there, nothing at both included: a
+/// later write may change a file of the fix, a later adopt that refines it
+/// or an `include` of a member that touches it, and the replay then
 /// conflicts, as it does for any other content at a file the fix added.
-/// Where members change it, their changes are applied one at a time to the
-/// reference's file, in every order their stacking allows: where the clean
-/// orders all give one file, the subject carries it where it holds that
-/// file, so a member that adds a line beside the fix's lines, those of a
-/// conflict resolved by hand included, leaves the fix there, and lacks it
-/// otherwise. Where no order is clean, where two clean orders give
-/// different files, or where more than [`jj::MAX_ORDERED_MEMBERS`] members
-/// change it, the file is undecided on every path, the two above included:
-/// the subject may hold the fix, and nothing here reads whether it does.
+/// Each member's lines are read by the member-line reading, as for any
+/// release ([`jj::Repo::member_lines`]). Then a file that the subject
+/// leaves conflicted, of `conflicted`, where `newest`, the newest recorded
+/// write, is conflicted there too, is inconclusive ([`FixLacks::open`]),
+/// before any order is read. A file with no reference here
+/// ([`FixReference::Unread`], [`FixReference::Conflicted`]) is otherwise
+/// lacked, as the replay alone holds it. So a subject that holds a file
+/// that the fix deleted lacks the fix there.
 ///
-/// A file with no reference here ([`FixReference::Unread`],
-/// [`FixReference::Conflicted`]) is held by the replay alone. So a subject
-/// that holds a file that the fix deleted lacks the fix there, unless a
-/// member that the reference's history does not hold adds that file again,
-/// and so does one that leaves the file conflicted; the caller reports that
-/// file as inconclusive where the newest recorded write is conflicted there
-/// too ([`fix_findings`]).
+/// Every other file is read by the order rule
+/// ([`CutSubject::reference_hold`]): the reference's file counts, not the
+/// adopt's own, as later writes may have changed the file beside the fix.
+/// The changes there of the members whose tip the reference's history does
+/// not hold are applied one at a time to the reference's file, in every
+/// order their stacking allows: where the clean orders all give one file,
+/// the subject carries it where it holds that file, so a member that adds a
+/// line beside the fix's lines, those of a conflict resolved by hand
+/// included, leaves the fix there, and lacks it otherwise. Where no order
+/// is clean, the fix is shown undone, and lacked, where from a baseline
+/// file of the adopt that differs from the adopt's own file the clean
+/// orders all give the subject's file, the mirror of the carry rule. Where
+/// no order is clean and the fix is not shown undone, where two clean
+/// orders give different files, or where more than
+/// [`jj::MAX_ORDERED_MEMBERS`] members change it, the file is undecided:
+/// the subject may hold the fix, and nothing here reads whether it does.
 ///
 /// Only the subject's own tree counts: the candidate a cut builds, or the
 /// commit a record names. A subject with the adopt on its first-parent line
 /// carries nothing for it, as its own merge may undo the fix.
 fn fix_lacks(
-    repo: &Repo,
-    subject: &mut CutSubject<'_>,
+    (repo, subject): (&Repo, &mut CutSubject<'_>),
     (fix, members): (&AdoptedFix, &[(String, CommitId)]),
-) -> anyhow::Result<(Vec<HeldFile>, Vec<UndecidedFile>)> {
+    (newest, conflicted): (&CommitId, &[String]),
+) -> anyhow::Result<FixLacks> {
     let uncarried = if fix.files.iter().any(|file| file.replayed) {
         subject.uncarried_resolution_paths(repo, fix.measure.baseline(), &fix.commit)?
     } else {
         Vec::new()
     };
-    let (mut lacked, mut undecided) = (Vec::new(), Vec::new());
+    let mut lacks = FixLacks::default();
     for file in &fix.files {
-        let replayed = file.replayed && !uncarried.contains(&file.path);
-        let hold = match &file.reference {
+        if file.replayed && !uncarried.contains(&file.path) {
+            continue;
+        }
+        let reference = match &file.reference {
             FixReference::Write(reference) => {
-                subject.reference_hold(repo, (reference, members), (&file.path, replayed))?
+                if subject.same_path_value(repo, reference, &file.path)? {
+                    continue;
+                }
+                Some(reference)
             }
-            FixReference::Unread { .. } | FixReference::Conflicted if replayed => continue,
-            FixReference::Unread { .. } | FixReference::Conflicted => jj::ReferenceHold::Lacked,
+            FixReference::Unread { .. } | FixReference::Conflicted => None,
         };
-        match hold {
+        if conflicted.contains(&file.path) && repo.conflicted_at(newest, &file.path)? {
+            lacks.open.push(file.clone());
+            continue;
+        }
+        let Some(reference) = reference else {
+            lacks.lacked.push(file.clone());
+            continue;
+        };
+        let adopt = (&fix.commit, fix.measure.baseline());
+        match subject.reference_hold(repo, (reference, members), (&file.path, adopt))? {
             jj::ReferenceHold::Carried => {}
-            jj::ReferenceHold::Lacked => lacked.push(file.clone()),
+            jj::ReferenceHold::Lacked => lacks.lacked.push(file.clone()),
             jj::ReferenceHold::Undecided(why) => {
                 let path = file.path.clone();
-                undecided.push(UndecidedFile { path, why });
+                lacks.undecided.push(UndecidedFile { path, why });
             }
         }
     }
-    Ok((lacked, undecided))
+    Ok(lacks)
 }
 
 /// `commit` as the gate names it ([`recorded_member_name`]).
