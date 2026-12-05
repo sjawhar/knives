@@ -3385,20 +3385,23 @@ fn a_conflicted_cut_keeps_an_adopted_fix_held_and_a_record_without_it_is_refused
     let entries = ledger_entries(&home);
     let recorded = record(&lab, &home, "release/2026-08-07", &commit);
 
-    // Then: it is refused, naming the adopt, and nothing is written: neither
-    // conflicted write is the reference of shared.txt, so the next release's
-    // cut is, and it holds the fix.
+    // Then: it is refused as undecided, naming the adopt, and nothing is
+    // written: neither conflicted write is the reference of shared.txt, so
+    // the next release's cut is, and it holds the fix; no order of the
+    // members' changes is clean from it, and `feat/beta` changes `l2`, the
+    // fix's line, so the fix is not shown undone and `--allow-drop` does not
+    // settle it.
     let out = text(&recorded);
     assert_eq!(recorded.status.code(), Some(3), "{out}");
-    assert!(
-        out.contains(&format!(
-            "demo: refusing to record release/2026-08-07 at {}: it does not carry the fix by hand \
-             of {RELEASE}'s adopt {}, in 1 file(s): shared.txt\n",
-            commit.short(),
-            adopt.short()
-        )),
-        "{out}"
-    );
+    for expected in [
+        "conflict in every order",
+        "shared.txt",
+        "--allow-drop does not settle this",
+        adopt.short(),
+    ] {
+        assert!(out.contains(expected), "{expected}: {out}");
+    }
+    assert!(!out.contains("does not carry the fix by hand"), "{out}");
     assert_eq!(ledger_entries(&home), entries, "{out}");
 }
 
