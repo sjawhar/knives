@@ -9211,7 +9211,7 @@ fn fast_path_release_holding_the_reference(
 }
 
 #[test]
-fn a_release_holding_the_reference_whose_clean_orders_disagree_is_refused_in_both_orders() {
+fn a_fast_path_release_holding_the_reference_reads_its_members_lines_in_both_orders() {
     for b_first in [false, true] {
         // Given: [`fast_path_release_holding_the_reference`] in each parent
         // order: A1's fix changes `5` to `five`; A2 changes `8` to `eight`;
@@ -9255,32 +9255,41 @@ fn a_release_holding_the_reference_whose_clean_orders_disagree_is_refused_in_bot
         // When: a plain cut runs, with no `--allow-drop` and no `--allow-loss`.
         let cut = knives_release(&lab, &home, &["cut"]);
 
-        // Then: even though P2 holds A2's exact file, the members' clean
-        // orders give different files, so the cut is refused in either parent
-        // order, naming `notes.txt`, both results with their orders, saying
-        // that `--allow-drop` does not settle it, naming P2 in its first line,
-        // and recording nothing.
+        // Then: P2 holds A2's exact file, the reference's, so A1's fix is
+        // carried whatever the members' orders give, and each member's lines
+        // are read as for any release: `feat/b`'s `8`, and the `eight` it
+        // removed, are lines `feat/a` changed too, so they read unresolved,
+        // naming `feat/a`. The cut exits 1, names no fix refusal, and records
+        // P2, in either parent order.
         let out = both(&cut);
-        assert_eq!(cut.status.code(), Some(3), "{out}");
-        let a_then_b_result = format!(
-            "file 100644 {} from 1 clean order(s), such as feat/a, feat/b",
-            git_blob_short(&a_then_b)
-        );
-        let b_then_a_result = format!(
-            "file 100644 {} from 1 clean order(s), such as feat/b, feat/a",
-            git_blob_short(&b_then_a)
-        );
-        for expected in [
+        let context = format!("b_first {b_first}");
+        assert_eq!(cut.status.code(), Some(1), "{context}: {out}");
+        for refusal in [
+            "leaves undecided the fix",
             "give different files",
-            "notes.txt",
-            a_then_b_result.as_str(),
-            b_then_a_result.as_str(),
-            "--allow-drop does not settle this",
+            "conflict in every order",
         ] {
-            assert!(out.contains(expected), "{expected}: {out}");
+            assert!(!out.contains(refusal), "{context}: {refusal}: {out}");
         }
-        assert!(refusing_line(&out).contains(p2.short()), "{out}");
-        assert_eq!(entries(&home).len(), before, "{out}");
+        let unresolved = concat!(
+            "  feat/b: unresolved: feat/a changed the lines this release lacks too; ",
+            "the member's review judges them\n",
+            "      notes.txt:8: added line lost ‹8›\n",
+            "      notes.txt:8: removed line put back ‹eight›\n"
+        );
+        assert!(out.contains(unresolved), "{context}: {out}");
+        assert_eq!(
+            out.matches("added line lost").count(),
+            1,
+            "{context}: {out}"
+        );
+        assert_eq!(
+            out.matches("removed line put back").count(),
+            1,
+            "{context}: {out}"
+        );
+        assert_recorded_carrying_fix(&cut, &home, &p2);
+        assert_eq!(entries(&home).len(), before + 1, "{context}: {out}");
     }
 }
 
@@ -9375,7 +9384,7 @@ fn fast_path_release_with_conflicting_members(
 }
 
 #[test]
-fn a_release_holding_the_reference_whose_members_conflict_in_every_order_is_undecided() {
+fn a_release_holding_the_reference_whose_members_conflict_in_every_order_carries_the_fix() {
     for b_first in [false, true] {
         // Given: [`fast_path_release_with_conflicting_members`] in each parent
         // order: A1's fix changes `5` to `five`; A2 changes `8` to `eight`;
@@ -9403,36 +9412,89 @@ fn a_release_holding_the_reference_whose_members_conflict_in_every_order_is_unde
             "fixture: B then A, feat/a's step is not clean: {b_then_a}"
         );
         let before = entries(&home);
+        let (a, b) = (commit_at(&lab, "feat/a"), commit_at(&lab, "feat/b"));
+        let refusals = [
+            "does not carry the fix by hand",
+            "leaves undecided the fix",
+            "give different files",
+            "conflict in every order",
+        ];
 
-        // When: three cuts run in turn: a plain cut, a cut naming `notes.txt`
-        // with `--allow-drop`, and a cut with `--allow-loss`.
-        for args in [
-            &["cut"][..],
-            &["cut", "--allow-drop", "notes.txt"][..],
-            &["cut", "--allow-loss", "fixture: both lines judged lost"][..],
+        // When: a plain cut runs, with no `--allow-drop` and no `--allow-loss`.
+        let cut = knives_release(&lab, &home, &["cut"]);
+
+        // Then: P2 holds A2's exact file, the reference's, so A1's fix is
+        // carried whatever the members' orders give; the cut is refused only
+        // for the members' own lines P2 lacks, `feat/a`'s `ate`, and
+        // `feat/b`'s `ait` and the `eight` it removed, in either parent
+        // order. It names no fix refusal, names P2 in its first line, and
+        // records nothing.
+        let out = both(&cut);
+        let context = format!("b_first {b_first}");
+        assert_eq!(cut.status.code(), Some(3), "{context}: {out}");
+        for refusal in refusals {
+            assert!(!out.contains(refusal), "{context}: {refusal}: {out}");
+        }
+        let a_block = format!(
+            concat!(
+                "    feat/a@{a}:\n",
+                "      notes.txt:8: added line lost ‹ate› (lost in {p2})\n"
+            ),
+            a = a.short(),
+            p2 = p2.short()
+        );
+        let b_block = format!(
+            concat!(
+                "    feat/b@{b}:\n",
+                "      notes.txt:8: added line lost ‹ait› (lost in {p2})\n",
+                "      notes.txt:8: removed line put back ‹eight› (lost in {p2})\n"
+            ),
+            b = b.short(),
+            p2 = p2.short()
+        );
+        for expected in [
+            "lacks lines of 2 member(s)",
+            a_block.as_str(),
+            b_block.as_str(),
         ] {
-            let cut = knives_release(&lab, &home, args);
+            assert!(out.contains(expected), "{context}: {expected}: {out}");
+        }
+        assert!(refusing_line(&out).contains(p2.short()), "{context}: {out}");
+        assert_eq!(entries(&home), before, "{context}: {out}");
 
-            // Then: P2 holds A2's exact file, so it may hold A1's fix, and no
-            // order of the members' changes is clean, so knives cannot read
-            // whether P2 carries the fix: each cut is refused as undecided in
-            // either parent order, naming `notes.txt` and both members,
-            // saying that `--allow-drop` does not settle it, naming P2 in its
-            // first line, and recording nothing.
-            let out = both(&cut);
-            let context = format!("b_first {b_first}, {args:?}");
-            assert_eq!(cut.status.code(), Some(3), "{context}: {out}");
-            for expected in [
-                "conflict in every order",
-                "notes.txt",
-                "feat/a",
-                "feat/b",
-                "--allow-drop does not settle this",
-            ] {
-                assert!(out.contains(expected), "{context}: {expected}: {out}");
-            }
-            assert!(refusing_line(&out).contains(p2.short()), "{context}: {out}");
-            assert_eq!(entries(&home), before, "{context}: {out}");
+        // When: the cut runs again with `--allow-loss`.
+        let recorded = knives_release(
+            &lab,
+            &home,
+            &["cut", "--allow-loss", "fixture: losses judged"],
+        );
+
+        // Then: it records P2 with the fix carried, each member's lost line
+        // recorded as lost with the reason, and names no fix refusal.
+        let allowed = format!("{context}, --allow-loss: {}", both(&recorded));
+        assert_eq!(recorded.status.code(), Some(1), "{allowed}");
+        for refusal in refusals {
+            assert!(!allowed.contains(refusal), "{refusal}: {allowed}");
+        }
+        assert_recorded_carrying_fix(&recorded, &home, &p2);
+        assert_eq!(entries(&home).len(), before.len() + 1, "{allowed}");
+        let event = newest_event(&home);
+        let a_lost = format!(
+            "lost: notes.txt:8 (feat/a@{}: 1 line(s), lost in {})",
+            a.short(),
+            p2.short()
+        );
+        let b_lost = format!(
+            "lost: notes.txt:8, notes.txt:8 (feat/b@{}: 2 line(s), lost in {})",
+            b.short(),
+            p2.short()
+        );
+        for expected in [
+            a_lost.as_str(),
+            b_lost.as_str(),
+            "why lost: fixture: losses judged",
+        ] {
+            assert!(event.text.contains(expected), "{context}: {event:?}");
         }
     }
 }
@@ -9532,7 +9594,7 @@ fn fast_path_release_whose_member_reverts_its_change(
 }
 
 #[test]
-fn a_release_holding_the_reference_whose_member_reverts_its_change_records_no_lost_line() {
+fn a_release_holding_the_reference_whose_member_reverts_its_change_names_it_unresolved() {
     for b_first in [false, true] {
         // Given: [`fast_path_release_whose_member_reverts_its_change`] in each
         // parent order: A1's fix changes `5` to `five`; A2 replaces `2` with
@@ -9561,44 +9623,46 @@ fn a_release_holding_the_reference_whose_member_reverts_its_change_records_no_lo
             Some(0),
             "fixture: B then A, feat/a's step is not clean: {b_then_a}"
         );
-        let before = entries(&home);
+        let before = entries(&home).len();
 
-        // When: three cuts run in turn: a plain cut, a cut naming `notes.txt`
-        // with `--allow-drop`, and a cut with `--allow-loss`.
-        for args in [
-            &["cut"][..],
-            &["cut", "--allow-drop", "notes.txt"][..],
-            &["cut", "--allow-loss", "fixture: both lines judged lost"][..],
+        // When: a plain cut runs, with no `--allow-drop` and no `--allow-loss`.
+        let cut = knives_release(&lab, &home, &["cut"]);
+
+        // Then: P2 holds A2's exact file, the reference's, so A1's fix is
+        // carried whatever the members' orders give, and each member's lines
+        // are read as for any release: `feat/b`'s `8`, and the `eight` it
+        // removed, are lines `feat/a` changed too, so they read unresolved,
+        // naming `feat/a`. The cut exits 1, names no fix refusal, and records
+        // P2, in either parent order.
+        let out = both(&cut);
+        let context = format!("b_first {b_first}");
+        assert_eq!(cut.status.code(), Some(1), "{context}: {out}");
+        for refusal in [
+            "leaves undecided the fix",
+            "give different files",
+            "conflict in every order",
         ] {
-            let cut = knives_release(&lab, &home, args);
-
-            // Then: P2 holds A2's exact file, so it may hold A1's fix, and no
-            // order of the members' changes is clean, so knives cannot read
-            // whether P2 carries the fix: each cut is refused as undecided in
-            // either parent order, naming `notes.txt` and both members,
-            // saying that `--allow-drop` does not settle it, naming P2 in its
-            // first line, and recording nothing: no cut event records P2, so
-            // no waiver records `feat/b`'s lost `8`.
-            let out = both(&cut);
-            let context = format!("b_first {b_first}, {args:?}");
-            assert_eq!(cut.status.code(), Some(3), "{context}: {out}");
-            for expected in [
-                "conflict in every order",
-                "notes.txt",
-                "feat/a",
-                "feat/b",
-                "--allow-drop does not settle this",
-            ] {
-                assert!(out.contains(expected), "{context}: {expected}: {out}");
-            }
-            assert!(refusing_line(&out).contains(p2.short()), "{context}: {out}");
-            assert_eq!(entries(&home), before, "{context}: {out}");
-            let records_p2 = entries(&home).iter().any(|event| {
-                event.text.starts_with("cut integration as")
-                    && event.evidence.first().map(String::as_str) == Some(p2.as_str())
-            });
-            assert!(!records_p2, "{context}: {out}");
+            assert!(!out.contains(refusal), "{context}: {refusal}: {out}");
         }
+        let unresolved = concat!(
+            "  feat/b: unresolved: feat/a changed the lines this release lacks too; ",
+            "the member's review judges them\n",
+            "      notes.txt:9: added line lost ‹8›\n",
+            "      notes.txt:9: removed line put back ‹eight›\n"
+        );
+        assert!(out.contains(unresolved), "{context}: {out}");
+        assert_eq!(
+            out.matches("added line lost").count(),
+            1,
+            "{context}: {out}"
+        );
+        assert_eq!(
+            out.matches("removed line put back").count(),
+            1,
+            "{context}: {out}"
+        );
+        assert_recorded_carrying_fix(&cut, &home, &p2);
+        assert_eq!(entries(&home).len(), before + 1, "{context}: {out}");
     }
 }
 
