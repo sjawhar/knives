@@ -6964,12 +6964,14 @@ struct FixLacks {
 /// is clean, the fix is shown undone, and lacked, where from a baseline
 /// file of the adopt that differs from the adopt's own file the clean
 /// orders all give the subject's file, the mirror of the carry rule, and
-/// the subject's file does not hold the fix's change line by line
-/// ([`crate::own_lines::lacks_change_by_line`]). Where no order is clean
-/// and the fix is not shown undone, where two clean
-/// orders give different files, or where more than
-/// [`jj::MAX_ORDERED_MEMBERS`] members change it, the file is undecided:
-/// the subject may hold the fix, and nothing here reads whether it does.
+/// no member's change, read against that baseline file, touches the fix's
+/// lines ([`crate::own_lines::touches_change`]): the fix's lines in the
+/// subject are then the baseline's own, reverted whole. A member that
+/// touches the fix's lines leaves the file undecided. Where no order is
+/// clean and the fix is not shown undone, where two clean orders give
+/// different files, or where more than [`jj::MAX_ORDERED_MEMBERS`] members
+/// change it, the file is undecided: the subject may hold the fix, and
+/// nothing here reads whether it does.
 ///
 /// Only the subject's own tree counts: the candidate a cut builds, or the
 /// commit a record names. A subject with the adopt on its first-parent line

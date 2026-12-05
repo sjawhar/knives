@@ -316,26 +316,30 @@ impl OrderWalk<'_> {
     /// mirror of the carry rule, where the walk from the reference's file
     /// found no clean order. A start value shows it where both hold: some
     /// order of the changes is clean from that start and every clean
-    /// complete order gives `held`, the subject's value; and the subject's
-    /// file does not hold the adopt's change line by line, read against
-    /// that same start ([`own_lines::lacks_change_by_line`]): some line that
-    /// the adopt's value adds relative to the start is absent from the
-    /// subject's file, or, where it adds no line and only removes lines,
-    /// some line it removes is still present there. A value that is not a
-    /// file adds or removes no line ([`Self::text`]). The start values are
-    /// those of `baseline`, the baseline the adopt's fix is measured
-    /// against, at the path: its value where it holds one there, else each
-    /// side of the conflict it holds there (its added terms); a value equal
-    /// to the adopt's is never used, so a resolution that kept one side
-    /// verbatim is not shown undone by that side. The baseline is read only
-    /// here, where it is needed, and the files' lines only for a start whose
-    /// orders give `held`. A subject that leaves the path conflicted is
-    /// never shown so: every clean order gives a value with no conflict.
+    /// complete order gives `held`, the subject's value; and no member's
+    /// change, read against that same start, touches the fix's lines
+    /// ([`own_lines::touches_change`]): no hunk of the line diff from the
+    /// start's file to the subject's file, the members' changes that the
+    /// clean orders give, touches a hunk of the line diff from the start's
+    /// file to the adopt's file, the fix's hunks. Each hunk is a half-open
+    /// range of the start's lines, an insertion the empty range at its
+    /// place, and two touch where they overlap, where both insert at one
+    /// place, or where one inserts strictly inside the other; hunks that
+    /// only meet at an end do not touch. Then the fix's lines in the subject
+    /// are the baseline's own, reverted whole. A value that is not a regular
+    /// file has no lines ([`Self::text`]). The start values are those of
+    /// `baseline`, the baseline the adopt's fix is measured against, at the
+    /// path: its value where it holds one there, else each side of the
+    /// conflict it holds there (its added terms); a value equal to the
+    /// adopt's is never used, so a resolution that kept one side verbatim is
+    /// not shown undone by that side. The baseline is read only here, where
+    /// it is needed, and the files' lines only for a start whose orders give
+    /// `held`. A subject that leaves the path conflicted is never shown so:
+    /// every clean order gives a value with no conflict.
     ///
-    /// The line condition is a further condition, never a proof: it only
-    /// ever leaves undecided a file that the orders alone would show
-    /// undone, as a subject whose file holds the fix's lines may hold the
-    /// fix.
+    /// A member that touches the fix's lines leaves the file undecided: no
+    /// reading of lines can tell, inside a line that a member changed too,
+    /// whether the fix's part of it survived, and a person settles it.
     fn fix_undone(
         &mut self,
         held: &MergedTreeValue,
@@ -364,7 +368,7 @@ impl OrderWalk<'_> {
         let held_text = self.text(held.as_ref())?;
         for side in shown {
             let start_text = self.text(side.as_ref())?;
-            if own_lines::lacks_change_by_line(&start_text, &adopted_text, &held_text) {
+            if !own_lines::touches_change(&start_text, &adopted_text, &held_text) {
                 return Ok(true);
             }
         }
