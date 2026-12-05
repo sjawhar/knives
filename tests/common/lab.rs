@@ -1882,3 +1882,53 @@ pub fn print_parent_lines(lab: &Lab, revision: &str) -> (String, Vec<knives::ids
     }
     (message, parents)
 }
+
+/// Record an edit event of `integration` in `home`'s ledger of the `demo`
+/// fork with knives' own `Scribe` and `Draft`, in the shape `adopt` writes
+/// one, from `clone`, the checkout that holds `commit`, the write. Its text
+/// says `delta` (`adopted: replaces the recorded …`); its evidence is the
+/// commit, then each of `members` (its branch and commit), each a recorded
+/// parent under its branch.
+pub fn record_integration_edit_event(
+    (clone, home): (&Path, &TempDir),
+    (commit, delta): (&knives::ids::CommitId, &str),
+    members: &[(&str, knives::ids::CommitId)],
+) {
+    let change = knives::jj::Repo::open(clone)
+        .expect("open the clone")
+        .change_id_of(commit.as_str())
+        .expect("change id of the write");
+    let provenance: Vec<(String, knives::ids::CommitId)> = members
+        .iter()
+        .map(|(branch, member)| ((*branch).to_owned(), member.clone()))
+        .collect();
+    let parents = members
+        .iter()
+        .map(|(branch, member)| knives::ledger::RecordedParent {
+            commit: member.as_str().to_owned(),
+            branches: vec![(*branch).to_owned()],
+        })
+        .collect();
+    let text = format!(
+        "edited integration as {} (change {}) with {} parent(s): {delta}; parents: {}",
+        commit.short(),
+        change.short(),
+        provenance.len(),
+        knives::release_model::members_event_text(&provenance)
+    );
+    knives::ledger::Scribe::new(
+        knives::ledger::Ledger::at(home.path().join("ledger").join("demo")),
+        knives::ids::UpstreamName::new("demo"),
+        clone.to_owned(),
+        "fixture".to_owned(),
+    )
+    .record(&knives::ledger::Draft {
+        evidence: std::iter::once(commit)
+            .chain(members.iter().map(|(_, member)| member))
+            .map(|recorded| recorded.as_str().to_owned())
+            .collect(),
+        parents,
+        ..knives::ledger::Draft::event(Some("integration"), text, None)
+    })
+    .expect("append the edit event");
+}
