@@ -6963,8 +6963,10 @@ struct FixLacks {
 /// included, leaves the fix there, and lacks it otherwise. Where no order
 /// is clean, the fix is shown undone, and lacked, where from a baseline
 /// file of the adopt that differs from the adopt's own file the clean
-/// orders all give the subject's file, the mirror of the carry rule. Where
-/// no order is clean and the fix is not shown undone, where two clean
+/// orders all give the subject's file, the mirror of the carry rule, and
+/// the subject's file does not hold the fix's change line by line
+/// ([`crate::own_lines::lacks_change_by_line`]). Where no order is clean
+/// and the fix is not shown undone, where two clean
 /// orders give different files, or where more than
 /// [`jj::MAX_ORDERED_MEMBERS`] members change it, the file is undecided:
 /// the subject may hold the fix, and nothing here reads whether it does.

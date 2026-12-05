@@ -313,17 +313,29 @@ impl OrderWalk<'_> {
     }
 
     /// Whether the fix by hand of `adopt` is shown undone at the path, the
-    /// mirror of the carry rule: where the walk from the reference's file
-    /// found no clean order, for a value of `baseline`, the baseline the
-    /// adopt's fix is measured against, at the path that differs from the
-    /// adopt's value there, some order of the changes is clean from it and
-    /// every clean complete order gives `held`, the subject's value. That
-    /// value is the baseline's where it holds one there, else each side of
-    /// the conflict it holds there (its added terms); a value equal to the
-    /// adopt's is never used, so a resolution that kept one side verbatim is
-    /// not shown undone by that side. The baseline is read only here, where
-    /// it is needed. A subject that leaves the path conflicted is never
-    /// shown so: every clean order gives a value with no conflict.
+    /// mirror of the carry rule, where the walk from the reference's file
+    /// found no clean order. A start value shows it where both hold: some
+    /// order of the changes is clean from that start and every clean
+    /// complete order gives `held`, the subject's value; and the subject's
+    /// file does not hold the adopt's change line by line, read against
+    /// that same start ([`own_lines::lacks_change_by_line`]): some line that
+    /// the adopt's value adds relative to the start is absent from the
+    /// subject's file, or, where it adds no line and only removes lines,
+    /// some line it removes is still present there. A value that is not a
+    /// file adds or removes no line ([`Self::text`]). The start values are
+    /// those of `baseline`, the baseline the adopt's fix is measured
+    /// against, at the path: its value where it holds one there, else each
+    /// side of the conflict it holds there (its added terms); a value equal
+    /// to the adopt's is never used, so a resolution that kept one side
+    /// verbatim is not shown undone by that side. The baseline is read only
+    /// here, where it is needed, and the files' lines only for a start whose
+    /// orders give `held`. A subject that leaves the path conflicted is
+    /// never shown so: every clean order gives a value with no conflict.
+    ///
+    /// The line condition is a further condition, never a proof: it only
+    /// ever leaves undecided a file that the orders alone would show
+    /// undone, as a subject whose file holds the fix's lines may hold the
+    /// fix.
     fn fix_undone(
         &mut self,
         held: &MergedTreeValue,
@@ -334,18 +346,41 @@ impl OrderWalk<'_> {
         };
         let adopted = path_value_at(&self.repo.commit(adopt.as_str())?.tree(), self.path)?;
         let based = path_value_at(&baseline_tree(self.repo, baseline)?, self.path)?;
+        let mut shown = Vec::new();
         for side in based.adds() {
-            let start = Merge::resolved(side.clone());
-            if start == adopted {
+            if adopted.as_resolved() == Some(side) {
                 continue;
             }
-            if let [(end, ..)] = &*self.ends(0, start)?
+            if let [(end, ..)] = &*self.ends(0, Merge::resolved(side.clone()))?
                 && end == held
             {
+                shown.push(side);
+            }
+        }
+        if shown.is_empty() {
+            return Ok(false);
+        }
+        let adopted_text = self.text(adopted.as_resolved().and_then(Option::as_ref))?;
+        let held_text = self.text(held.as_ref())?;
+        for side in shown {
+            let start_text = self.text(side.as_ref())?;
+            if own_lines::lacks_change_by_line(&start_text, &adopted_text, &held_text) {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// The bytes of `value` at the path where it is one regular file, read
+    /// through the store; none, so no line, for anything else: nothing
+    /// there, a symlink, a submodule or a directory.
+    fn text(&self, value: Option<&TreeValue>) -> Result<Vec<u8>, JjError> {
+        let Some(TreeValue::File { id, .. }) = value else {
+            return Ok(Vec::new());
+        };
+        let content = file_content(self.repo.repo.store(), self.path, id)
+            .map_err(|error| store_error(&error))?;
+        Ok(content.unwrap_or_default())
     }
 }
 

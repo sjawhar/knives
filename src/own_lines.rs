@@ -746,6 +746,45 @@ fn line_hunks(old: &[u8], new: &[u8]) -> Vec<Hunk> {
         .collect()
 }
 
+/// Whether `held` lacks, line by line, the change from `start` to
+/// `changed`.
+///
+/// It does where some line that `changed` adds relative to `start`, a line
+/// of an added hunk of their line diff ([`line_hunks`]), is absent from
+/// `held`, no line of `held` equal to it byte for byte, its line feed
+/// aside; or, where the change adds no line and only removes lines, some
+/// line that it removes is still present in `held`. A change that adds and
+/// removes no line is held. Text that is not a file gives no line: the
+/// caller passes no bytes for it.
+///
+/// This is a condition, never a proof: a line can be held at another place
+/// than the change's, and still counts as held.
+pub fn lacks_change_by_line(start: &[u8], changed: &[u8], held: &[u8]) -> bool {
+    let (start_lines, changed_lines) = (bare_lines(start), bare_lines(changed));
+    let held: HashSet<&[u8]> = bare_lines(held).into_iter().collect();
+    let hunks = line_hunks(start, changed);
+    let mut added = hunks
+        .iter()
+        .filter_map(|hunk| changed_lines.get(hunk.new.clone()))
+        .flatten()
+        .peekable();
+    if added.peek().is_some() {
+        return added.any(|line| !held.contains(line));
+    }
+    hunks
+        .iter()
+        .filter_map(|hunk| start_lines.get(hunk.old.clone()))
+        .flatten()
+        .any(|line| held.contains(line))
+}
+
+/// The lines of `text`, each without its line feed ([`bare`]).
+fn bare_lines(text: &[u8]) -> Vec<&[u8]> {
+    text.split_inclusive(|byte| *byte == b'\n')
+        .map(bare)
+        .collect()
+}
+
 /// The byte offset where each line of `text` starts.
 fn line_starts(text: &[u8]) -> Vec<usize> {
     text.split_inclusive(|byte| *byte == b'\n')
