@@ -10925,3 +10925,351 @@ fn a_symlink_fix_whose_member_retargets_the_same_link_is_undecided() {
         assert!(!records_p2, "{context}: {out}");
     }
 }
+
+/// As [`fast_path_release_holding_the_reference`], except that `feat/a`
+/// also adds `a-line` after `1`, a line no later member changes; P2's
+/// `notes.txt` is still A2's exactly, so it lacks `a-line`. Returns the lab,
+/// its home and `[A2, P2]`.
+fn fast_path_release_lacking_a_members_own_line(
+    b_first: bool,
+) -> (Lab, tempfile::TempDir, [CommitId; 2]) {
+    let lab = lab::trunk_with(&[("notes.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n")]);
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        first.status.success(),
+        "fixture: the first cut: {}",
+        both(&first)
+    );
+    publish(&lab);
+    lab::edit_by_hand(
+        &lab,
+        "integration",
+        &[("notes.txt", "1\n2\n3\n4\nfive\n6\n7\n8\n9\n")],
+    );
+    let adopted = knives_release(
+        &lab,
+        &home,
+        &["adopt", "integration", "--why", "fixture: five by hand"],
+    );
+    assert!(
+        went_ahead(&adopted),
+        "fixture: the adopt of the fix: {}",
+        both(&adopted)
+    );
+    let a1 = publish(&lab);
+    let delta_notes = "1\n2\n3\n4\n5\n6\n7\neight\n9\n";
+    lab.branch("feat/delta", "notes.txt", delta_notes);
+    let included = knives_release(&lab, &home, &["include", "feat/delta"]);
+    assert!(
+        included.status.success(),
+        "fixture: include feat/delta: {}",
+        both(&included)
+    );
+    let a2 = recipe_publish(&lab, &home);
+    let ref_notes = "1\n2\n3\n4\nfive\n6\n7\neight\n9\n";
+    assert_eq!(
+        lab::file_at_revision(&lab, a2.as_str(), "notes.txt"),
+        ref_notes,
+        "fixture: A2's notes.txt holds the fix and feat/delta's `eight`"
+    );
+    let a_notes = "1\na-line\n2\n3\n4\nfive\n6\n7\neight\n9\n";
+    let a = commit_files(
+        &lab,
+        "feat/a",
+        a1.as_str(),
+        &[("notes.txt", a_notes), ("a.txt", "a\n")],
+    );
+    let b_notes = "1\n2\n3\n4\nfive\n6\n7\n8\n9\n";
+    let b = commit_files(
+        &lab,
+        "feat/b",
+        a2.as_str(),
+        &[("notes.txt", b_notes), ("b.txt", "b\n")],
+    );
+    let (members, parents) = if b_first {
+        (["feat/b", "feat/a"], [a2.clone(), b, a])
+    } else {
+        (["feat/a", "feat/b"], [a2.clone(), a, b])
+    };
+    let p2 = compose(&lab, &[a2.as_str(), members[0], members[1]], |work| {
+        std::fs::write(work.join("notes.txt"), ref_notes).expect("write notes.txt");
+    });
+    assert_eq!(publish(&lab), p2, "fixture: P2 is the published commit");
+    assert_eq!(
+        knives::jj::Repo::open(lab.work_path())
+            .expect("open work checkout")
+            .parent_commits(p2.as_str())
+            .expect("read P2's parents"),
+        parents,
+        "fixture: P2 merges A2, then {} and {}",
+        members[0],
+        members[1]
+    );
+    (lab, home, [a2, p2])
+}
+
+#[test]
+fn a_fast_path_release_that_lacks_a_members_own_line_is_refused_in_both_orders() {
+    for b_first in [false, true] {
+        // Given: [`fast_path_release_lacking_a_members_own_line`] in each
+        // parent order: P2 holds A2's exact `notes.txt`, so it is on the fast
+        // path and carries A1's fix, and it lacks `a-line`, which `feat/a`
+        // adds and no later member changes.
+        let (lab, home, [a2, p2]) = fast_path_release_lacking_a_members_own_line(b_first);
+        let reference_notes = lab::file_at_revision(&lab, a2.as_str(), "notes.txt");
+        let p2_notes = lab::file_at_revision(&lab, p2.as_str(), "notes.txt");
+        assert_eq!(
+            p2_notes, reference_notes,
+            "fixture: P2's notes.txt equals A2's"
+        );
+        assert!(
+            !p2_notes.lines().any(|line| line == "a-line"),
+            "fixture: P2's file lacks a-line: {p2_notes}"
+        );
+        let before = entries(&home);
+        let refusals = [
+            "does not carry the fix by hand",
+            "leaves undecided the fix",
+            "give different files",
+            "conflict in every order",
+        ];
+
+        // When: a plain cut runs, with no `--allow-loss`.
+        let cut = knives_release(&lab, &home, &["cut"]);
+
+        // Then: the fix is carried, and the cut is refused for `feat/a`'s
+        // own `a-line`, which P2 lacks, in either parent order; it names no
+        // fix refusal, names P2 in its first line, and records nothing.
+        let out = both(&cut);
+        let context = format!("b_first {b_first}");
+        assert_eq!(cut.status.code(), Some(3), "{context}: {out}");
+        for expected in [
+            "lacks lines of",
+            "feat/a",
+            "notes.txt:2: added line lost ‹a-line›",
+        ] {
+            assert!(out.contains(expected), "{context}: {expected}: {out}");
+        }
+        for refusal in refusals {
+            assert!(!out.contains(refusal), "{context}: {refusal}: {out}");
+        }
+        assert!(refusing_line(&out).contains(p2.short()), "{context}: {out}");
+        assert_eq!(entries(&home), before, "{context}: {out}");
+
+        // When: the cut runs again with `--allow-loss`.
+        let recorded = knives_release(
+            &lab,
+            &home,
+            &["cut", "--allow-loss", "fixture: losses judged"],
+        );
+
+        // Then: it goes ahead and records P2, with `a-line` recorded as lost
+        // with the reason, and names no fix refusal.
+        let allowed = format!("{context}, --allow-loss: {}", both(&recorded));
+        assert_eq!(recorded.status.code(), Some(1), "{allowed}");
+        for refusal in refusals {
+            assert!(!allowed.contains(refusal), "{refusal}: {allowed}");
+        }
+        let event = newest_event(&home);
+        assert!(
+            event.text.starts_with("cut integration as"),
+            "{event:?}\n{allowed}"
+        );
+        assert_eq!(
+            event.evidence.first(),
+            Some(&p2.as_str().to_owned()),
+            "{allowed}"
+        );
+        for expected in [
+            "lost: notes.txt:2 (feat/a@",
+            "why lost: fixture: losses judged",
+        ] {
+            assert!(event.text.contains(expected), "{context}: {event:?}");
+        }
+    }
+}
+
+/// The trunk holds `notes.txt` (`1` to `9`, one per line); `feat/alpha` adds
+/// `alpha.txt` alone; W0, its cut, pushed; `5` changed to `five` by hand and
+/// adopted as A1, pushed; `feat/delta`, a branch on the trunk that changes
+/// `2` to `two`, included and published by the recipe as A2, an earlier
+/// recorded write holding `(two, five)` at lines 2 and 5; then `feat/delta`
+/// extended to change `two` to `TWO`, `advance feat/delta`, and the recipe
+/// again, as A3, the reference, holding `(TWO, five)`. `feat/x`, a commit on
+/// the trunk, writes `(two, five)` (and adds `x.txt`); `feat/y`, a commit on
+/// A2 and not on `feat/x`, writes `(deux, 5)` (and adds `y.txt`); P2, a hand
+/// merge of A3, `feat/x` and `feat/y` holding `(deux, 5)`, published.
+/// Returns the lab, its home and `[W0, A2, A3, P2]`.
+fn unrelated_members_cancelling_a_touch() -> (Lab, tempfile::TempDir, [CommitId; 4]) {
+    let lab = lab::trunk_with(&[("notes.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n")]);
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        first.status.success(),
+        "fixture: the first cut: {}",
+        both(&first)
+    );
+    let w0 = publish(&lab);
+    lab::edit_by_hand(
+        &lab,
+        "integration",
+        &[("notes.txt", "1\n2\n3\n4\nfive\n6\n7\n8\n9\n")],
+    );
+    let adopted = knives_release(
+        &lab,
+        &home,
+        &["adopt", "integration", "--why", "fixture: five by hand"],
+    );
+    assert!(
+        went_ahead(&adopted),
+        "fixture: the adopt of the fix: {}",
+        both(&adopted)
+    );
+    publish(&lab);
+    lab.branch("feat/delta", "notes.txt", "1\ntwo\n3\n4\n5\n6\n7\n8\n9\n");
+    let included = knives_release(&lab, &home, &["include", "feat/delta"]);
+    assert!(
+        included.status.success(),
+        "fixture: include feat/delta: {}",
+        both(&included)
+    );
+    let a2 = recipe_publish(&lab, &home);
+    assert_eq!(
+        lab::file_at_revision(&lab, a2.as_str(), "notes.txt"),
+        "1\ntwo\n3\n4\nfive\n6\n7\n8\n9\n",
+        "fixture: A2 holds (two, five)"
+    );
+    lab::extend_branch(
+        &lab,
+        "feat/delta",
+        "notes.txt",
+        "1\nTWO\n3\n4\n5\n6\n7\n8\n9\n",
+    );
+    let advanced = knives_release(&lab, &home, &["advance", "feat/delta"]);
+    assert!(
+        went_ahead(&advanced),
+        "fixture: advance feat/delta: {}",
+        both(&advanced)
+    );
+    let a3 = recipe_publish(&lab, &home);
+    assert_eq!(
+        lab::file_at_revision(&lab, a3.as_str(), "notes.txt"),
+        "1\nTWO\n3\n4\nfive\n6\n7\n8\n9\n",
+        "fixture: A3 holds (TWO, five)"
+    );
+    let x_notes = "1\ntwo\n3\n4\nfive\n6\n7\n8\n9\n";
+    commit_files(
+        &lab,
+        "feat/x",
+        "main@origin",
+        &[("notes.txt", x_notes), ("x.txt", "x\n")],
+    );
+    let y_notes = "1\ndeux\n3\n4\n5\n6\n7\n8\n9\n";
+    commit_files(
+        &lab,
+        "feat/y",
+        a2.as_str(),
+        &[("notes.txt", y_notes), ("y.txt", "y\n")],
+    );
+    let p2 = compose(&lab, &[a3.as_str(), "feat/x", "feat/y"], |work| {
+        std::fs::write(work.join("notes.txt"), y_notes).expect("write notes.txt");
+    });
+    assert_eq!(publish(&lab), p2, "fixture: P2 is the published commit");
+    assert_eq!(
+        lab::file_at_revision(&lab, p2.as_str(), "notes.txt"),
+        y_notes,
+        "fixture: P2 holds (deux, 5)"
+    );
+    (lab, home, [w0, a2, a3, p2])
+}
+
+#[test]
+fn unrelated_members_whose_touches_of_the_fixs_line_cancel_leave_the_file_undecided() {
+    // Given: [`unrelated_members_cancelling_a_touch`]: W0's file holds `(2,
+    // 5)` at lines 2 and 5; A1's fix changes `5` to `five`; A2, an earlier
+    // recorded write, holds `(two, five)`; A3, the reference, holds `(TWO,
+    // five)`; `feat/x`, built on the trunk, changes `(2, 5)` to `(two,
+    // five)`; `feat/y`, built on A2 and not on `feat/x`, changes `(two, five)`
+    // to `(deux, 5)`; P2 holds `(deux, 5)`. From A3's file, `feat/x`'s change
+    // and `feat/y`'s change each conflict at line 2, so no order is clean
+    // from the reference. From W0's file, `feat/x` then `feat/y` is clean and
+    // gives P2's file, and `feat/y` then `feat/x` conflicts at line 2: the
+    // net change touches line 2 only, yet both members touched line 5.
+    let (lab, home, [w0, a2, a3, p2]) = unrelated_members_cancelling_a_touch();
+    let baseline_notes = lab::file_at_revision(&lab, w0.as_str(), "notes.txt");
+    let earlier_notes = lab::file_at_revision(&lab, a2.as_str(), "notes.txt");
+    let reference_notes = lab::file_at_revision(&lab, a3.as_str(), "notes.txt");
+    let x_notes = lab::file_at_revision(&lab, "feat/x", "notes.txt");
+    let y_notes = lab::file_at_revision(&lab, "feat/y", "notes.txt");
+    let p2_notes = lab::file_at_revision(&lab, p2.as_str(), "notes.txt");
+    let (x_onto_ref, x_conflict) = git_merge_file(&reference_notes, &baseline_notes, &x_notes);
+    assert!(
+        x_onto_ref != Some(0) && x_conflict.starts_with("1\n<<<<<<<"),
+        "fixture: feat/x's change onto A3's file conflicts at line 2: {x_conflict}"
+    );
+    let (y_onto_ref, y_conflict) = git_merge_file(&reference_notes, &earlier_notes, &y_notes);
+    assert!(
+        y_onto_ref != Some(0) && y_conflict.starts_with("1\n<<<<<<<"),
+        "fixture: feat/y's change onto A3's file conflicts at line 2: {y_conflict}"
+    );
+    let (x_step, with_x) = git_merge_file(&baseline_notes, &baseline_notes, &x_notes);
+    let (y_order, x_then_y) = git_merge_file(&with_x, &earlier_notes, &y_notes);
+    assert_eq!(
+        (x_step, y_order),
+        (Some(0), Some(0)),
+        "fixture: from W0, feat/x then feat/y is clean: {with_x}\n{x_then_y}"
+    );
+    assert_eq!(
+        x_then_y, p2_notes,
+        "fixture: from W0, feat/x then feat/y gives P2's file"
+    );
+    let (y_first, from_y) = git_merge_file(&baseline_notes, &earlier_notes, &y_notes);
+    assert!(
+        y_first != Some(0) && from_y.starts_with("1\n<<<<<<<"),
+        "fixture: from W0, feat/y then feat/x conflicts at line 2: {from_y}"
+    );
+    assert_eq!(
+        p2_notes.lines().nth(4),
+        Some("5"),
+        "fixture: P2's line 5 is the baseline's `5`"
+    );
+    assert_ne!(p2_notes, reference_notes, "fixture: P2's file is not A3's");
+    let before = entries(&home);
+
+    // When: two cuts run in turn: a plain cut, then a cut naming `notes.txt`
+    // with `--allow-drop`.
+    for args in [&["cut"][..], &["cut", "--allow-drop", "notes.txt"][..]] {
+        let cut = knives_release(&lab, &home, args);
+
+        // Then: no order is clean from the reference, and two members that
+        // the reference does not hold change `notes.txt`, so the
+        // established loss does not apply: each cut is refused as
+        // undecided, naming `notes.txt`, saying that `--allow-drop` does not
+        // settle it, never naming the waivable refusal, naming P2 in its
+        // first line, and recording nothing: no cut event records P2.
+        let out = both(&cut);
+        let context = format!("{args:?}");
+        assert_eq!(cut.status.code(), Some(3), "{context}: {out}");
+        for expected in [
+            "conflict in every order",
+            "notes.txt",
+            "--allow-drop does not settle this",
+        ] {
+            assert!(out.contains(expected), "{context}: {expected}: {out}");
+        }
+        assert!(
+            !out.contains("does not carry the fix by hand"),
+            "{context}: {out}"
+        );
+        assert!(refusing_line(&out).contains(p2.short()), "{context}: {out}");
+        assert_eq!(entries(&home), before, "{context}: {out}");
+        let records_p2 = entries(&home).iter().any(|event| {
+            event.text.starts_with("cut integration as")
+                && event.evidence.first().map(String::as_str) == Some(p2.as_str())
+        });
+        assert!(!records_p2, "{context}: {out}");
+    }
+}
