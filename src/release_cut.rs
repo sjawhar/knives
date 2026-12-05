@@ -861,8 +861,8 @@ pub(crate) fn run_release(
                 // stays one, however it carries it, and so does each one whose
                 // lines it lost that `--allow-loss` recorded, and each one whose
                 // lost line `--allow-drop` waived and that the commit's history
-                // holds, but a drop: a member that an edit composing the
-                // release afresh left out ([`kept_members`]).
+                // holds, but a drop for the release being checked
+                // ([`release::CompositionCheck::removed`], [`kept_members`]).
                 let kept = kept_members(&opened, check, std::slice::from_ref(published))?;
                 let completed = CompletedCut {
                     name: &name,
@@ -885,15 +885,26 @@ pub(crate) fn run_release(
                 };
                 // Each withdrawal's line names each member of the write it
                 // withdraws that the published commit does not carry, read
-                // against the members the gate itself reads: for a merge, its
-                // parents, and the members of the release in hand at the base.
-                // Every one is read before the first is written. A release of
-                // plain commits merges the members its record keeps, never its
-                // first plain commit ([`Withdrawal::drops`]).
+                // against the members the gate itself reads, and with every
+                // member the cut event keeps read as carried, so no withdrawal
+                // names a member that the cut event then keeps: for a merge,
+                // the gate's parents and each kept member, each once, and the
+                // members of the release in hand at the base. Every one is read
+                // before the first is written. A release of plain commits
+                // merges the members its record keeps, never its first plain
+                // commit ([`Withdrawal::drops`]).
+                let carried: Vec<CommitId>;
                 let (parents, members) = if plain.is_some() {
                     (kept.as_slice(), kept.as_slice())
                 } else {
-                    (gate.parents, gate.members)
+                    let mut each = gate.parents.to_vec();
+                    for member in &kept {
+                        if !each.contains(member) {
+                            each.push(member.clone());
+                        }
+                    }
+                    carried = each;
+                    (carried.as_slice(), gate.members)
                 };
                 let mut withdrawn = Vec::with_capacity(withdrawals.len());
                 for withdrawal in &withdrawals {
@@ -1242,21 +1253,19 @@ impl Withdrawal {
     /// carry: the members of that write alone, each held against the
     /// published commit as the composition gate holds a recorded write's
     /// ([`release::uncarried_recorded_members`]), with the gate's base, trunk
-    /// and tips. `parents` are the published commit's parents, and a member
-    /// among them is carried, as a parent of the gate is; `members` are the
-    /// members of the published commit, which the drop rule and the trunk
-    /// guard read ([`release::CompositionDelta::members`]). For a merge they
-    /// are the ones the gate itself reads: the gate's parents, and the
-    /// members of the release in hand at the base
-    /// ([`CompositionGate::members`]), so a member that the trunk took in
-    /// after the base is read by its lines here as it is there, and the
-    /// withdrawal and the cut event never disagree about it. A release of
-    /// plain commits merges no member, and its parents are plain commits:
-    /// its members are those its record keeps ([`kept_members`]), its
-    /// carrier's recorded members, which it carries through its history, so
-    /// they are both. Read against its first plain commit, each of them
-    /// would be read by its own lines, and one whose line the release lost,
-    /// which its record keeps, named as a member it does not carry. The gate
+    /// and tips. `parents` are the members that read as carried with no
+    /// reading of their lines: the members the cut event keeps
+    /// ([`kept_members`]), for a merge with the gate's parents among them,
+    /// for a release of plain commits those its record keeps. `members` are
+    /// the members of the published commit, which the drop rule and the
+    /// trunk guard read ([`release::CompositionDelta::members`]): for a merge
+    /// the members of the release in hand at the base, as the gate itself
+    /// reads them ([`CompositionGate::members`]); for a release of plain
+    /// commits, which merges no member and whose parents are plain commits,
+    /// those its record keeps, its carrier's recorded members, which it
+    /// carries through its history. So the withdrawal names as not carried
+    /// no member that the cut event keeps, such as one whose line the
+    /// published commit lost, which the cut event records as lost. The gate
     /// itself holds the published commit against the writes the withdrawal
     /// leaves, so only this names what leaves the record with the withdrawn
     /// write.

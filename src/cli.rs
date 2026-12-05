@@ -826,26 +826,22 @@ pub enum ReleaseAction {
         name: Option<String>,
         /// Proceed without one drop the refusal names, and only that one;
         /// repeat it for each. DROP is a member's commit (one the gate names
-        /// as a drop: a member that an edit composing the release afresh,
-        /// `include`, `drop`, `advance` or `rebase`, left out and that no
-        /// member of the commit is, stands for as a rewrite or holds in its
-        /// history, or one that the commit's history does not hold; a member
-        /// that a cut or an `adopt` left out, or that no write left out, is no
-        /// drop), a commit the orphan gate names,
-        /// or the newest recorded write's commit where this repository does
-        /// not hold it, each by at least its first 12 characters; or a file
-        /// of a fix by hand by its path, or `ADOPT:PATH` for one adopt's fix
-        /// alone. The refusal lists each drop and gives its `--allow-drop`. A
-        /// drop that no DROP names still refuses, and so does a DROP that
-        /// names no drop, such as a member whose lines the commit lost, which
+        /// as a drop: on a fixed release branch, as above; on a dated
+        /// release, each recorded member the commit does not carry), a commit
+        /// the orphan gate names, or the newest recorded write's commit where
+        /// this repository does not hold it, each by at least its first 12
+        /// characters; or a file of a fix by hand by its path, or
+        /// `ADOPT:PATH` for one adopt's fix alone. The refusal lists each drop
+        /// and gives its `--allow-drop`. A drop that no DROP names still
+        /// refuses, and so does a DROP that names no drop, such as a member
+        /// whose lines a fixed release branch's commit lost, which
         /// `--allow-loss` records.
         #[arg(long, value_name = "DROP")]
         allow_drop: Vec<String>,
         /// On a fixed release branch, record the commit even though it lacks
         /// lines of a member that it merges (a parent, or one held through a
-        /// carrier or another member), other than a drop, a member that an
-        /// edit composing the release afresh left out, which `--allow-drop`
-        /// states. The member stays a
+        /// carrier or another member), other than a drop (`--allow-drop`).
+        /// The member stays a
         /// member, never named dropped. Without it the cut is refused, and
         /// its one refusal names every such line. The cut event names each
         /// lost line as
