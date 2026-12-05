@@ -1624,6 +1624,125 @@ fn a_release_already_at_its_target_still_drops_landed_members() {
     );
 }
 
+/// A home whose registry names `integration` the fixed release branch, with
+/// no local consumer.
+fn fixed_home(lab: &Lab) -> tempfile::TempDir {
+    let (home, _consumer) = release_test_home(lab);
+    std::fs::remove_file(home.path().join("local-consumer")).expect("remove local consumer");
+    let registry = home.path().join("repos.toml");
+    let config = std::fs::read_to_string(&registry).expect("read registry");
+    std::fs::write(
+        &registry,
+        format!("{config}release_branch = \"integration\"\n"),
+    )
+    .expect("configure fixed release branch");
+    home
+}
+
+/// Both streams of a knives run, for an assertion's message.
+fn both(output: &std::process::Output) -> String {
+    format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+/// Push `integration` and fetch it back; its published commit.
+fn publish(lab: &Lab) -> knives::ids::CommitId {
+    lab.push_branch("integration");
+    lab.fetch_work();
+    let published = commit_at(lab, "integration@origin");
+    assert_eq!(commit_at(lab, "integration"), published, "fixture: publish");
+    published
+}
+
+/// A commit on `base` that writes `files`, its bookmark `name` created there
+/// or moved there; the working copy off it. Its commit.
+fn commit_files(
+    lab: &Lab,
+    name: &str,
+    base: &str,
+    files: &[(&str, &str)],
+) -> knives::ids::CommitId {
+    lab.jj_work(["new", "-r", base, "-m", name]);
+    for (file, content) in files {
+        std::fs::write(lab.work_path().join(file), content).expect("write file");
+    }
+    lab.jj_work(["bookmark", "set", name, "-r", "@", "--allow-backwards"]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    commit_at(lab, name)
+}
+
+/// W0, a cut of `feat/alpha`, pushed and recorded; then P, published by hand
+/// as two commits of one parent each on W0 (`fix-one.txt`, then
+/// `fix-two.txt`) and tagged, and recorded with `cut --at P`: a recorded
+/// release of plain commits, which merges no member. Returns the lab, its
+/// home, P and
+/// `c1`, P's first plain commit.
+fn recorded_plain_commit_release() -> (
+    Lab,
+    tempfile::TempDir,
+    knives::ids::CommitId,
+    knives::ids::CommitId,
+) {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "fixture: {}", both(&first));
+    let w0 = publish(&lab);
+    let c1 = commit_files(&lab, "fix/one", w0.as_str(), &[("fix-one.txt", "one\n")]);
+    let p = commit_files(&lab, "fix/two", "fix/one", &[("fix-two.txt", "two\n")]);
+    lab.jj_work(["bookmark", "delete", "fix/one"]);
+    lab.jj_work(["bookmark", "set", "integration", "-r", p.as_str()]);
+    assert_eq!(publish(&lab), p, "fixture: P is the published commit");
+    lab.jj_work(["tag", "set", "v1.0.0-int.1", "-r", p.as_str()]);
+    let at_p = knives_release(&lab, &home, &["cut", "--at", p.as_str()]);
+    assert_ne!(at_p.status.code(), Some(3), "fixture: {}", both(&at_p));
+    (lab, home, p, c1)
+}
+
+#[test]
+fn a_rebase_cleanup_over_a_recorded_release_of_plain_commits_takes_no_plain_commit_as_landed() {
+    // Given: [`recorded_plain_commit_release`]; then `fix/one` set again at
+    // `c1`, P's first plain commit, published as pull request #7, and
+    // upstream's trunk fast-forwarded to it, so the forge reports #7 merged
+    // by `c1`: the bare rebase's target is `c1`, which P already holds.
+    let (lab, home, p, c1) = recorded_plain_commit_release();
+    lab.jj_work(["bookmark", "set", "fix/one", "-r", c1.as_str()]);
+    lab.publish_pull("fix/one", 7);
+    lab.fast_forward_pull(7);
+    assert_eq!(
+        commit_at(&lab, "main@upstream"),
+        c1,
+        "fixture: the trunk is at c1"
+    );
+    let pulls = format!(
+        "[{}]",
+        pull_record(7, "MERGED", "fix/one", Some(c1.as_str()))
+    );
+    let before = events_about(&home, "integration").len();
+
+    // When: the bare rebase runs, finds P already holds its target, and
+    // runs the landed-member cleanup.
+    let rebase = knives_release_with_forge(&lab, &home, &pulls, &["rebase"]);
+    let out = both(&rebase);
+
+    // Then: it takes `c1` as no landed member, since P merges no member: it
+    // drops nothing and refuses nothing, names no `fix/one`, writes no
+    // event, and leaves `integration` at P.
+    assert!(
+        out.contains(&format!("integration already contains {}", c1.short())),
+        "the cleanup did not run: {out}"
+    );
+    assert!(rebase.status.success(), "{out}");
+    assert!(!out.contains("landed"), "{out}");
+    assert!(!out.contains("fix/one"), "{out}");
+    assert_eq!(events_about(&home, "integration").len(), before, "{out}");
+    assert_eq!(commit_at(&lab, "integration"), p, "{out}");
+}
+
 #[test]
 fn a_release_already_containing_the_reference_by_ancestry_is_left_alone() {
     // Given: a release whose alpha parent merged the upstream advance, so the

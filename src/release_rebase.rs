@@ -17,13 +17,14 @@ use knives::forge::github::CliForge;
 use knives::ids::{ReleaseScheme, RepoName};
 use knives::ledger::inline_human_text;
 use knives::release_model::{
-    BranchSuccessions, EarlierWrites, carried_from_tips, carrier_label, trunk_positions,
+    BranchSuccessions, EarlierWrites, ReleaseReading, carried_from_tips, carrier_label,
+    read_release_in_hand, trunk_positions,
 };
 use knives::store::ForkLock;
 
 use super::release_edit::{
-    EditRecord, record_edit_event, refuse_edit_in_hand, release_is_locally_movable, release_writes,
-    report_hidden, report_replaced,
+    EditRecord, ledger_and_release_writes, record_edit_event, refuse_edit_in_hand,
+    release_is_locally_movable, report_hidden, report_replaced,
 };
 
 /// Rebase the composition onto an upstream commit: `jj rebase -b <release> -d <target>`.
@@ -91,7 +92,10 @@ pub(crate) fn run_rebase(
     // read under it ([`release::Fetched::plan`]).
     let _fork = ForkLock::acquire(&fork.upstream)?;
     let opened = knives::jj::Repo::open(path)?;
-    let plan = fetched.plan(fork, &consumers)?;
+    // The ledger the plan read, a fixed branch's writes in the order of
+    // their history, so the record of a release that a newer write descends
+    // from is never the newest write ([`release::Fetched::plan`]).
+    let (plan, ledger) = fetched.plan(fork, &consumers)?;
     if !plan.problems.is_empty() {
         println!("{}", release::render(&plan));
         return Ok(Exit::Incomplete);
@@ -127,7 +131,6 @@ pub(crate) fn run_rebase(
     ) {
         return Ok(exit);
     }
-    let ledger = knives::ledger::Ledger::for_fork(fork).read()?.entries;
     // An earlier write of the release a fast-forward push gave it is no
     // member: nothing classifies it, and the write before the rebase leaves
     // it out, so the rebase moves the members and the release only.
@@ -149,6 +152,7 @@ pub(crate) fn run_rebase(
         };
     if let Some(exit) = existing_rebase_exit(ExistingRebaseInput {
         opened: &opened,
+        ledger: &ledger,
         writes: &writes,
         fork,
         release_name: &release_name,
@@ -160,12 +164,23 @@ pub(crate) fn run_rebase(
     })? {
         return Ok(exit);
     }
-    let carriers = writes.carriers(&opened.parent_commits(release_commit.as_str())?);
+    // A recorded release of plain commits moves the members its record
+    // keeps, its carrier's recorded members, and never a plain commit; a
+    // release that keeps members through its carrier moves them with its
+    // member parents, each by the rule of the members of the release in
+    // hand. The write before the move composes them afresh, keeping the
+    // release's own change ([`read_release_in_hand`], [`shed_stale_bases`]).
+    let reading = read_release_in_hand(
+        &opened,
+        (&ledger, &release_name),
+        (&writes, &release_commit),
+        members_base(&opened, entry, &release_commit)?.as_ref(),
+    )?;
     let context = RebaseContext {
         repo,
         entry,
         opened: &opened,
-        carriers: &carriers,
+        reading: &reading,
     };
     let Some((members, shed)) = classify_rebase_parents(&context, &release_name, &onto)? else {
         return Ok(Exit::Incomplete);
@@ -208,7 +223,7 @@ pub(crate) fn run_rebase(
             (fork, &opened, &mut *last),
             (&release_name, &release_commit),
             (&members, shed),
-            (&carriers, writes.commits()),
+            (&reading, writes.commits()),
         )?;
         // The release the rebase moves: the write, when there was one.
         let (before_rebase, shed_unions) = shed_write.map_or_else(
@@ -457,24 +472,34 @@ fn stale_rule_exit(fork: &Fork<'_>) -> anyhow::Result<Option<Exit>> {
     Ok(Some(Exit::Incomplete))
 }
 
-/// Rewrite the release to its member parents only, shedding stale bases and
+/// Rewrite the release to its members only, shedding stale bases and
 /// leaving out its carriers, the earlier writes of it a fast-forward push gave
-/// it, in one write; what the write made, or `None` when there was neither to
-/// leave out.
+/// it, and the plain commits of a recorded release of plain commits, in one
+/// write; what the write made, or `None` when there was nothing to leave
+/// out.
 ///
 /// A carrier left in would make the rebase copy it: `jj rebase -b` rewrites
 /// every descendant of the members it moves, and a carrier is a merge of
 /// them. Written out first, the release's resolutions over it become its own
 /// change and move with it, and the carrier is hidden in the same write when
-/// nothing holds it. Its message is a cut's of the member parents, each
-/// named from `opened`, the repository before the write, with what the write
-/// left out as its own paragraph ([`release::composition_message`]), so a
-/// move after it that fails leaves a release whose parent block is true
-/// ([`release::read_parent_block`]). The release it writes is read through
-/// one opening as soon as the write is done ([`release::ReportedWrite`]) and
-/// left in `last`, the command's last write, so a step after the write that
-/// fails still leaves it there. It prints no conflict report: the re-describe
-/// after the move reports its unions.
+/// nothing holds it. A release whose record keeps members through its
+/// carrier is written so too, with those members among its parents: they
+/// move with its member parents, and the write is measured against every
+/// member, so what the release resolved over them becomes its own change and
+/// moves with it. A recorded release of plain commits is written so too:
+/// its members are those its record keeps, none of them a parent of it, and
+/// the write composes them afresh with no plain commit among its parents,
+/// measured against them, so the plain commits' change becomes its own and
+/// moves with it ([`ReleaseReading::measured`]). Its message is a cut's of
+/// the member parents, each named from `opened`, the repository before the
+/// write, with what the write left out as its own paragraph
+/// ([`release::composition_message`]), so a move after it that fails leaves
+/// a release whose parent block is true ([`release::read_parent_block`]).
+/// The release it writes is read through one opening as soon as the write
+/// is done ([`release::ReportedWrite`]) and left in `last`, the command's
+/// last write, so a step after the write that fails still leaves it there.
+/// It prints no conflict report: the re-describe after the move reports its
+/// unions.
 fn shed_stale_bases(
     (fork, opened, last): (
         &Fork<'_>,
@@ -483,16 +508,24 @@ fn shed_stale_bases(
     ),
     (release_name, release_commit): (&str, &knives::ids::CommitId),
     (members, shed): (&[knives::ids::CommitId], usize),
-    (carriers, earlier): (&[knives::ids::CommitId], &[knives::ids::CommitId]),
+    (reading, earlier): (&ReleaseReading, &[knives::ids::CommitId]),
 ) -> anyhow::Result<Option<knives::jj::ReleaseWritten>> {
     let mut done = Vec::new();
     if shed > 0 {
         done.push(format!("shed {shed} stale base parent(s)"));
     }
-    if !carriers.is_empty() {
+    if !reading.carriers.is_empty() {
         done.push(format!(
             "leave out {} earlier write(s) of the release",
-            carriers.len()
+            reading.carriers.len()
+        ));
+    }
+    if reading.kept.is_some() {
+        done.push("leave out its plain commits, keeping their change".to_owned());
+    } else if !reading.unmerged().is_empty() {
+        done.push(format!(
+            "merge the {} member(s) it keeps through its carrier",
+            reading.unmerged().len()
         ));
     }
     if done.is_empty() {
@@ -507,7 +540,7 @@ fn shed_stale_bases(
         &knives::jj::ReleaseWrite {
             source: Some(release_commit),
             parents: members,
-            measured: knives::jj::Measured::WithoutCarriers(carriers),
+            measured: reading.measured(),
             message: Some(&message),
             bookmark: Some(release_name),
             publish_remote: Some(fork.entry.publish_remote()),
@@ -528,9 +561,12 @@ struct RebaseContext<'a> {
     repo: &'a RepoName,
     entry: &'a knives::config::RepoEntry,
     opened: &'a knives::jj::Repo,
-    /// The release's parents that are earlier writes of it, which no
-    /// classification reads.
-    carriers: &'a [knives::ids::CommitId],
+    /// How the release in hand reads ([`read_release_in_hand`]): its
+    /// carriers, which no classification reads, and its members, the member
+    /// parents and, for a recorded release of plain commits or a release
+    /// that keeps members through its carrier, the kept ones, which are
+    /// classified.
+    reading: &'a ReleaseReading,
 }
 
 /// The release's moving members and the count of shed legacy base parents, or
@@ -541,7 +577,12 @@ struct RebaseContext<'a> {
 /// still on it whose branch is neither a release name nor the trunk — is a
 /// member and moves. An unheld parent already reachable from the target is a
 /// legacy trunk parent: the base is never a parent, so it is shed. A carrier
-/// is neither: the write before the rebase leaves it out.
+/// is neither: the write before the rebase leaves it out. The parents
+/// classified are the release's members as [`read_release_in_hand`] reads
+/// them: its member parents, then, for a release that keeps members
+/// through its carrier, the kept ones; a recorded release of plain commits
+/// merges none of its members, so every member is classified as its
+/// parents would be, and no plain commit is.
 fn classify_rebase_parents(
     context: &RebaseContext<'_>,
     release_name: &str,
@@ -549,11 +590,8 @@ fn classify_rebase_parents(
 ) -> anyhow::Result<Option<(Vec<knives::ids::CommitId>, usize)>> {
     let (repo, entry, opened) = (context.repo, context.entry, context.opened);
     let scheme = entry.release_scheme();
-    let parents: Vec<knives::detect::ReleaseParent> = opened
-        .parents_of(release_name)?
-        .into_iter()
-        .filter(|parent| !context.carriers.contains(&parent.commit))
-        .collect();
+    let parents =
+        knives::detect::release_parents(&opened.bookmark_tips()?, &context.reading.members);
     let mut members: Vec<knives::ids::CommitId> = Vec::new();
     let mut shed = 0usize;
     for parent in &parents {
@@ -646,6 +684,9 @@ enum NoTarget {
 #[derive(Clone, Copy)]
 struct ExistingRebaseInput<'a> {
     opened: &'a knives::jj::Repo,
+    /// The ledger the plan read, which reads the release in hand's members
+    /// ([`read_release_in_hand`]).
+    ledger: &'a [knives::ledger::Entry],
     /// Every earlier write of the release, read from `opened`.
     writes: &'a EarlierWrites,
     fork: &'a Fork<'a>,
@@ -661,6 +702,7 @@ struct ExistingRebaseInput<'a> {
 fn existing_rebase_exit(input: ExistingRebaseInput<'_>) -> anyhow::Result<Option<Exit>> {
     let ExistingRebaseInput {
         opened,
+        ledger,
         writes,
         fork,
         release_name,
@@ -690,7 +732,7 @@ fn existing_rebase_exit(input: ExistingRebaseInput<'_>) -> anyhow::Result<Option
     release::with_last_write_headings(|last| {
         drop_landed_members_in(
             fork,
-            (opened, writes),
+            (opened, ledger, writes),
             // Nothing moved, so no member was left conflicted by a move.
             (release_name, destination, &[]),
             (bound, unchecked, last),
@@ -964,10 +1006,10 @@ fn drop_landed_members(
     }) {
         return Ok(members_exit(conflicted));
     }
-    let writes = release_writes(fork, &opened, release_name)?;
+    let (ledger, writes) = ledger_and_release_writes(fork, &opened, release_name)?;
     drop_landed_members_in(
         fork,
-        (&opened, &writes),
+        (&opened, &ledger, &writes),
         (release_name, destination, conflicted),
         (bound, unchecked, last),
     )
@@ -989,20 +1031,25 @@ fn drop_landed_members(
 /// `knives::jj::edit_candidate`): a member it drops carries nothing past the
 /// target, so its removal changes no merge of the kept parents. It leaves
 /// out the release's carriers, as every write composing from its parents
-/// does: a carrier never counts as a parent that remains. `opened` is the
-/// repository as it is now, and
-/// `writes` the release's earlier writes read from it. `unchecked` is the
-/// mark its event ends with ([`release::unchecked_suffix`]). The release it
-/// writes is read through one opening as soon as the write is done
-/// ([`release::ReportedWrite`]) and left in `last`, the command's last
-/// write, so a step after the write that fails still leaves it there.
+/// does: a carrier never counts as a parent that remains. Over a recorded
+/// release of plain commits, its members are those its record keeps, and
+/// the write keeps the plain commits' change with none of them a parent;
+/// over a release that keeps members through its carrier, its members are
+/// its member parents and those, and the write keeps its own change over
+/// them ([`ReleaseReading::measured`]). `opened` is the repository as it is
+/// now, `ledger` this repository's ledger, and `writes` the release's
+/// earlier writes read from it. `unchecked` is the mark its event ends with
+/// ([`release::unchecked_suffix`]). The release it writes is read through
+/// one opening as soon as the write is done ([`release::ReportedWrite`]) and
+/// left in `last`, the command's last write, so a step after the write that
+/// fails still leaves it there.
 /// `conflicted` are the members the rebase before it moved and left
 /// conflicted, read once after the move; where the drop writes, its report
 /// ends the command and names them. It gives the exit: [`Exit::Incomplete`]
 /// where it refuses, else [`members_exit`] of `conflicted`.
 fn drop_landed_members_in(
     fork: &Fork<'_>,
-    (opened, writes): (&knives::jj::Repo, &EarlierWrites),
+    (opened, ledger, writes): (&knives::jj::Repo, &[knives::ledger::Entry], &EarlierWrites),
     (release_name, destination, conflicted): (
         &str,
         &RebaseDestination,
@@ -1013,7 +1060,20 @@ fn drop_landed_members_in(
     let repo = &fork.name;
     let entry = fork.entry;
     let path = &fork.checkout.path;
-    let (carriers, parents) = writes.partition(&opened.parent_commits(release_name)?);
+    let release = opened.resolve_commit(release_name)?;
+    // A recorded release of plain commits merges none of its members: they
+    // are the ones its record keeps, its carrier's recorded members, and no
+    // plain commit is a landing; a release that keeps members through its
+    // carrier holds them as members too, each by the rule of the members of
+    // the release in hand, read at its base ([`read_release_in_hand`]).
+    let base = members_base(opened, entry, &release)?;
+    let reading = read_release_in_hand(
+        opened,
+        (ledger, release_name),
+        (writes, &release),
+        base.as_ref(),
+    )?;
+    let parents = &reading.members;
     // Each landed member the drop would take out, with its pull request, in
     // the forge's order.
     let mut dropped: Vec<(knives::ids::CommitId, &PullRequest)> = Vec::new();
@@ -1042,7 +1102,7 @@ fn drop_landed_members_in(
     let Some((kept, delta)) = keep_the_target(
         (repo, &shown_release, destination),
         opened,
-        &parents,
+        parents,
         dropped,
     )?
     else {
@@ -1051,7 +1111,6 @@ fn drop_landed_members_in(
     if delta.is_empty() {
         return Ok(members_exit(conflicted));
     }
-    let release = opened.resolve_commit(release_name)?;
     let provenance = release::parent_sources(opened, entry, &entry.release_scheme(), &kept)?;
     let message = release::composition_message(release_name, &provenance, &delta);
     let written = knives::jj::write_release(
@@ -1059,7 +1118,7 @@ fn drop_landed_members_in(
         &knives::jj::ReleaseWrite {
             source: Some(&release),
             parents: &kept,
-            measured: knives::jj::Measured::WithoutCarriers(&carriers),
+            measured: reading.measured(),
             message: Some(&message),
             bookmark: Some(release_name),
             publish_remote: Some(entry.publish_remote()),
@@ -1432,6 +1491,21 @@ fn tagged_copy_lines(
         ));
     }
     lines
+}
+
+/// The base the members of the release at `commit` are read from
+/// ([`release::members_base`]), with the trunk tip of `entry`; `None` where
+/// the trunk does not resolve, which holds no member.
+fn members_base(
+    opened: &knives::jj::Repo,
+    entry: &knives::config::RepoEntry,
+    commit: &knives::ids::CommitId,
+) -> anyhow::Result<Option<knives::ids::CommitId>> {
+    opened
+        .resolve_commit(&entry.trunk_ref())
+        .ok()
+        .map(|trunk| release::members_base(opened, commit, &trunk))
+        .transpose()
 }
 
 /// `feat/alpha (now 1a2b3c4d5e6f)` for every maintained branch that continues a

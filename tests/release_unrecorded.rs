@@ -505,6 +505,56 @@ fn a_name_the_ledger_records_no_write_of_is_not_refused() {
     assert!(!out.contains("recorded resolution"), "{out}");
 }
 
+#[test]
+fn a_write_over_a_published_merge_on_a_branch_with_no_recorded_write_is_not_refused() {
+    // Given: the fixed release branch merged by hand of `feat/alpha` and
+    // `feat/beta` and pushed, a published merge of two members that no
+    // ledger event records, on a branch whose ledger records no write; and
+    // `feat/gamma` to include.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    lab.jj_work(["new", "feat/alpha", "feat/beta", "-m", FIXED]);
+    lab.jj_work(["bookmark", "create", FIXED, "-r", "@"]);
+    step_off_onto_trunk(&lab);
+    let home = fixed_home(&lab);
+    lab.push_branch(FIXED);
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    step_off_onto_trunk(&lab);
+    let published = commit_at(&lab, "integration@origin");
+    let members = release_parents(&lab, FIXED);
+    assert_eq!(commit_at(&lab, FIXED), published, "fixture: published");
+    assert_eq!(members.len(), 2, "fixture: a merge of two members");
+
+    // When: an edit runs over it.
+    let out = release_ran(&lab, &home, &["include", "feat/gamma"]);
+
+    // Then: it is not refused, as it is on a branch whose ledger records a
+    // write, where the refusal names `knives release cut --at`: the include
+    // is written, says knives could not check the release, and marks its
+    // event, the one write the ledger records; the published merge stays.
+    assert_unchecked(&out, (FIXED, FIXED), &home, Why::NoRecord);
+    assert!(
+        !out.contains("a published release that no ledger event records"),
+        "{out}"
+    );
+    assert!(!out.contains("knives release cut --at"), "{out}");
+    let entries = ledger_entries(&home);
+    let writes: Vec<CommitId> = knives::release_model::recorded_writes(&entries, FIXED)
+        .map(|write| write.commit)
+        .collect();
+    assert_eq!(writes, [commit_at(&lab, FIXED)], "{out}");
+    let event = newest_event(&home, FIXED);
+    assert!(
+        event.text.contains(" parent(s): included feat/gamma"),
+        "{}",
+        event.text
+    );
+    let gamma = commit_at(&lab, "feat/gamma");
+    assert!(release_parents(&lab, FIXED).contains(&gamma), "{out}");
+    assert_eq!(commit_at(&lab, "integration@origin"), published);
+}
+
 /// A dated release of alpha, beta and gamma cut, alpha and beta both writing
 /// `shared.txt`; then the ledger removed, so the name has no recorded write,
 /// and the conflict resolved by hand. Returns the lab and its home.

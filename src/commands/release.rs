@@ -32,11 +32,12 @@ use crate::ledger::{Entry, Kind, Ledger, RecordedParent};
 use crate::own_lines::{Lost, LostKind, MemberLines, Reading, SkippedRange};
 use crate::pins::{Pin, PinKind};
 use crate::release_model::{
-    BranchSuccessions, CompositionBaseline, ConsumerScan, EarlierWrites, MemberEvidence,
-    MemberHistory, MemberSuccession, RecordedWrite, SeriesWrite, StackedHistoryContext,
-    carried_from_tips, double_cut_findings, last_recorded_parents, matched_write, member_history,
-    member_parents, newest_release, read_release, recorded_release_changes, release_refs_by_commit,
-    repo_slug, trunk_positions,
+    BranchSuccessions, CompositionBaseline, ConsumerScan, EarlierWrites, LeftOut, MemberEvidence,
+    MemberHistory, MemberSuccession, RecordedCut, RecordedWrite, SeriesWrite,
+    StackedHistoryContext, carried_from_tips, double_cut_findings, last_recorded_parents,
+    matched_write, member_history, member_parents, newest_release, read_release,
+    read_release_in_hand, recorded_release_changes, release_refs_by_commit, repo_slug,
+    trunk_positions,
 };
 
 /// Registered forge consumers and explicitly requested local checkout scans.
@@ -110,10 +111,13 @@ pub fn fetch(fork: &Fork<'_>, registry: &Registry, consumers: &ConsumerInputs<'_
 
 impl Fetched {
     /// The release plan for `fork`, from its ledger and repository as they
-    /// are now, with the consumer pins [`fetch`] read.
+    /// are now, with the consumer pins [`fetch`] read, and the ledger it was
+    /// read from, with the writes of each fixed release branch in the order
+    /// of their history ([`crate::release_model::order_writes_by_history`]).
     ///
     /// It is what a release command decides from; a writer reads it under its
-    /// fork's lock, after the network.
+    /// fork's lock, after the network, and decides from that ledger too:
+    /// nothing writes the ledger before the writer's own event.
     ///
     /// A pull that failed is one of the plan's problems, and so is each entry
     /// or statement the ledger read could not fully read. The plan still
@@ -121,12 +125,27 @@ impl Fetched {
     /// write from it refuses, exactly as it does when a consumer could not be
     /// consulted: the drop guard checks a member against the newest recorded
     /// cut, and a stale ledger would check it against the wrong one.
-    pub fn plan(self, fork: &Fork<'_>, consumers: &ConsumerInputs<'_>) -> anyhow::Result<Plan> {
+    pub fn plan(
+        self,
+        fork: &Fork<'_>,
+        consumers: &ConsumerInputs<'_>,
+    ) -> anyhow::Result<(Plan, Vec<Entry>)> {
         let read = Ledger::for_fork(fork).read()?;
-        let mut plan = plan_scanned(fork, consumers, &read.entries, Some(self.scans))?;
+        let repo = Repo::open(&fork.checkout.path)?;
+        let mut ledger = read.entries;
+        // A fixed branch's writes are read in the order of their history, so
+        // the record of a release that a newer write descends from is never
+        // the parent set a member is matched by, nor a writer's newest write
+        // or previous cut.
+        crate::release_model::order_writes_by_history(
+            &repo,
+            &fork.entry.release_scheme(),
+            &mut ledger,
+        )?;
+        let mut plan = plan_scanned(fork, consumers, (&repo, &ledger), Some(self.scans))?;
         plan.problems.extend(self.pulled);
         plan.problems.extend(read.problems);
-        Ok(plan)
+        Ok((plan, ledger))
     }
 }
 
@@ -270,47 +289,71 @@ pub fn published_release(
             return Ok(Some(format!("tag {tag} names {}", commit.short())));
         }
     }
-    Ok(published_note(ledger, release, &seen))
+    Ok(PublishedNotes::read(ledger, release)
+        .naming(&seen)
+        .map(|commit| format!("a record: published note names {}", commit.short())))
 }
 
-/// The `record: published …` note half of [`published_release`]: the newest
-/// such note on `release` that names one of `commits` in its evidence,
-/// rendered for a human, or `None`. A note names a commit by its id as a
-/// string, so this reads only the ledger.
-fn published_note(ledger: &[Entry], release: &str, commits: &[&CommitId]) -> Option<String> {
-    let recorded = ledger.iter().rev().find_map(|entry| {
-        let is_record = entry.kind == Kind::Note
-            && entry.subject.as_deref() == Some(release)
-            && entry
-                .text
-                .trim_start()
-                .strip_prefix("record:")
-                .is_some_and(|rest| rest.trim_start().starts_with("published"));
-        if !is_record {
-            return None;
-        }
-        commits.iter().copied().find(|commit| {
-            entry.evidence.iter().any(|evidence| {
-                let evidence = evidence.trim();
-                evidence.len() >= 7
-                    && evidence
-                        .chars()
-                        .all(|character| character.is_ascii_hexdigit())
-                    && commit
-                        .as_str()
-                        .get(..evidence.len())
-                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(evidence))
+/// The `record: published …` notes on one release, newest first: the note
+/// half of [`published_release`].
+///
+/// They are read from the ledger once for every commit a caller asks about.
+/// Other `record:` rows do not count. A note names a commit by its id as a
+/// string, at least 7 hex digits of it in its evidence, so this reads only
+/// the ledger.
+#[derive(Debug)]
+pub struct PublishedNotes<'l>(Vec<&'l Entry>);
+
+impl<'l> PublishedNotes<'l> {
+    /// Every `record: published …` note on `release` that `ledger` holds.
+    pub fn read(ledger: &'l [Entry], release: &str) -> Self {
+        Self(
+            ledger
+                .iter()
+                .rev()
+                .filter(|entry| {
+                    entry.kind == Kind::Note
+                        && entry.subject.as_deref() == Some(release)
+                        && entry
+                            .text
+                            .trim_start()
+                            .strip_prefix("record:")
+                            .is_some_and(|rest| rest.trim_start().starts_with("published"))
+                })
+                .collect(),
+        )
+    }
+
+    /// The newest note that names one of `commits` in its evidence, as the
+    /// first of `commits` it names, or `None`.
+    fn naming<'c>(&self, commits: &[&'c CommitId]) -> Option<&'c CommitId> {
+        self.0.iter().find_map(|note| {
+            commits.iter().copied().find(|commit| {
+                note.evidence.iter().any(|evidence| {
+                    let evidence = evidence.trim();
+                    evidence.len() >= 7
+                        && evidence
+                            .chars()
+                            .all(|character| character.is_ascii_hexdigit())
+                        && commit
+                            .as_str()
+                            .get(..evidence.len())
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(evidence))
+                })
             })
         })
-    });
-    recorded.map(|commit| format!("a record: published note names {}", commit.short()))
-}
+    }
 
-/// Whether a `record: published …` note on `release` names `commit`: the
-/// note half of [`published_release`], read on that one commit and under
-/// every release scheme.
-pub fn published_note_names(ledger: &[Entry], release: &str, commit: &CommitId) -> bool {
-    published_note(ledger, release, &[commit]).is_some()
+    /// Whether `commit` is published, read on that commit itself and under
+    /// every release scheme, a fixed release branch included: a tag is on it
+    /// ([`Repo::tags_on`], read first), or one of these notes names it.
+    pub fn tag_or_note_publishes(
+        &self,
+        repo: &Repo,
+        commit: &CommitId,
+    ) -> Result<bool, crate::jj::JjError> {
+        Ok(!repo.tags_on(commit)?.is_empty() || self.naming(&[commit]).is_some())
+    }
 }
 
 /// Refuse `name` when it is a series' own prefix, such as `release/9.2` on an
@@ -501,26 +544,41 @@ impl Plan {
     /// The release's parent list as the plan shows it, and its members, the
     /// parents every member check reads.
     ///
-    /// The release reads as [`read_release`] reads it, its carriers read into
-    /// [`Plan::carriers`] from `ledger` and [`Plan::published`]. A carrier is
-    /// an earlier write of the release a fast-forward push gave it, never a
-    /// member: no member check reads it, and the parent list labels it. The
-    /// list is the release's parents, its carriers among them.
+    /// The release reads as [`read_release_in_hand`] reads it, at `base`,
+    /// its base ([`members_base`]), its carriers read into
+    /// [`Plan::carriers`] from `ledger` and [`Plan::published`]. A carrier
+    /// is an earlier write of the release a fast-forward push gave it, never
+    /// a member: no member
+    /// check reads it, and the parent list labels it. The list is the
+    /// release's parents, its carriers among them. The members are
+    /// [`read_release_in_hand`]'s, as `include` reads them: its member
+    /// parents, then each member that its record keeps through its carrier
+    /// ([`crate::release_model::ReleaseReading::unmerged`]), which no parent
+    /// is: every member check reads it as any member. A recorded release of
+    /// plain commits lists itself alone, labelled as a carrier: the earlier
+    /// write an `include` composes on
+    /// ([`crate::release_model::ReleaseReading::kept`]), so no plain commit
+    /// under it is listed, read as a member or named stale; its members are
+    /// the ones its record keeps.
     fn read_parents(
         &mut self,
-        (repo, ledger): (&Repo, &[Entry]),
+        (repo, ledger, base): (&Repo, &[Entry], Option<&CommitId>),
         (reference, commit): (&BookmarkRef, &CommitId),
     ) -> anyhow::Result<(Vec<ReleaseParent>, Vec<ReleaseParent>)> {
         let release = reference.branch().as_str();
         let writes = EarlierWrites::read(repo, release, ledger, self.published.as_ref())?;
-        let reading = read_release(repo, (&writes, commit))?;
-        let parents = repo.parents_of(commit.as_str())?;
-        let members = parents
-            .iter()
-            .filter(|parent| reading.members.contains(&parent.commit))
-            .cloned()
+        let reading = read_release_in_hand(repo, (ledger, release), (&writes, commit), base)?;
+        let tips = repo.bookmark_tips()?;
+        let parents = match &reading.kept {
+            Some(kept) => release_parents(&tips, std::slice::from_ref(&kept.commit)),
+            None => release_parents(&tips, &repo.parent_commits(commit.as_str())?),
+        };
+        let members = release_parents(&tips, &reading.members);
+        self.carriers = reading
+            .carriers
+            .into_iter()
+            .chain(reading.kept.map(|kept| kept.commit))
             .collect();
-        self.carriers = reading.carriers;
         Ok((parents, members))
     }
 
@@ -628,6 +686,23 @@ pub fn shared_base(
         return Ok(None);
     }
     Ok(repo.common_ancestor(&parents, trunk_tip)?)
+}
+
+/// The base that the members of `release` are read from.
+///
+/// It is its [`shared_base`] with `trunk_tip`, or the tip itself where
+/// histories criss-cross, as the cut audit reads it: the one base that every
+/// reader of the members of the release in hand reads
+/// ([`read_release_in_hand`]), the composition gate's among them
+/// ([`CompositionDelta::base`]). A kept member it holds has landed, and one
+/// that upstream merged after it stays a member until a rebase moves the
+/// base past it, as a member parent does.
+pub fn members_base(
+    repo: &Repo,
+    release: &CommitId,
+    trunk_tip: &CommitId,
+) -> anyhow::Result<CommitId> {
+    Ok(shared_base(repo, release, trunk_tip)?.unwrap_or_else(|| trunk_tip.clone()))
 }
 
 /// What a recut keeps reachable: the commits the orphan gate treats as work.
@@ -1789,6 +1864,62 @@ pub fn in_hand_refusal(
     )))
 }
 
+/// Why an edit or an `adopt` of a fixed release branch refuses over the
+/// publish remote's commit of it, as one line after the repository's name, or
+/// `None` when it does not.
+///
+/// It refuses where that commit is no earlier write of the name
+/// ([`EarlierWrites`], read with it): no event records it, while the ledger
+/// records writes of the name, so it is a release published without knives.
+/// A write over it records a parent set that leaves that release out, so the
+/// ledger would never hold the release, and its writes would no longer read
+/// in the order of their history. `knives release cut --at <commit>` records
+/// it first. A name the ledger records no write of is not refused, its
+/// publish remote's commit being an earlier write, so a fork whose ledger
+/// predates knives is not blocked ([`InHandWrite::NoRecord`]); and a dated or
+/// series release, whose every cut takes a new name, is not either. A commit
+/// of one parent made on top of the release, that parent an earlier write
+/// ([`EarlierWrites::published_on_top`]), is refused too where a tag or a
+/// `record: published` note names it: it is a release of plain commits,
+/// which `knives release cut --at <commit>` records; with neither it stays
+/// `adopt`'s to record. A released merge whose every parent is an earlier
+/// write is not refused: it is an earlier write, as `adopt` reads it, which
+/// gives it the refusal of a release whose members match no recorded write
+/// ([`no_match_refusal`]).
+pub fn unrecorded_published_refusal(
+    release: &InHand<'_>,
+    entry: &RepoEntry,
+) -> Result<Option<String>, crate::jj::JjError> {
+    let InHand {
+        repo,
+        ledger,
+        name,
+        writes,
+        published,
+        ..
+    } = *release;
+    let Some(published) = published else {
+        return Ok(None);
+    };
+    if !matches!(entry.release_scheme(), ReleaseScheme::Fixed(_)) {
+        return Ok(None);
+    }
+    if writes.contains(published)
+        && (writes.published_on_top() != Some(published)
+            || !PublishedNotes::read(ledger, name).tag_or_note_publishes(repo, published)?)
+    {
+        return Ok(None);
+    }
+    // The release is a name read from the repository.
+    let shown = crate::ledger::inline_human_text(name);
+    Ok(Some(format!(
+        "{shown}@{} is {p}, a published release that no ledger event records, and a write over \
+         it would leave it out of the ledger: record it first with `knives release cut --at {p}`",
+        entry.publish_remote(),
+        p = published.short()
+    )))
+}
+
 /// How the release a cut is held against stands, for its carried rows
 /// ([`carried_row`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1968,20 +2099,16 @@ fn no_cut_yet(scheme: &ReleaseScheme) -> String {
     }
 }
 
-/// The members of the release `commit` that the trunk tip does not reach:
-/// the ones every member check reads. A member it reaches is a base, and
-/// one other than the release's shared base is a superseded base, a finding
-/// of `plan`.
+/// The members of the release that the trunk tip does not reach: the ones
+/// every member check reads. A member it reaches is a base, and one other
+/// than `shared`, the release's shared base with that tip ([`shared_base`]),
+/// is a superseded base, a finding of `plan`.
 fn unlanded_members(
     repo: &Repo,
-    (commit, trunk_tip): (&CommitId, Option<&CommitId>),
+    (trunk_tip, shared): (Option<&CommitId>, Option<&CommitId>),
     members: &[ReleaseParent],
     plan: &mut Plan,
 ) -> anyhow::Result<Vec<ReleaseParent>> {
-    let base = match trunk_tip {
-        Some(trunk) => shared_base(repo, commit, trunk)?,
-        None => None,
-    };
     let mut member_parents = Vec::new();
     for parent in members {
         let trunk_reachable = match trunk_tip {
@@ -1990,10 +2117,7 @@ fn unlanded_members(
         };
         if !trunk_reachable {
             member_parents.push(parent.clone());
-        } else if base
-            .as_ref()
-            .is_some_and(|candidate| candidate != &parent.commit)
-        {
+        } else if shared.is_some_and(|candidate| candidate != &parent.commit) {
             plan.base_findings.push(Finding::new(
                 FindingKind::SupersededBase,
                 Subject::Commit(parent.commit.clone()),
@@ -2001,7 +2125,7 @@ fn unlanded_members(
                     "parent {} is an older upstream base superseded by {}; \
                      `knives release rebase` self-heals this",
                     parent.commit.short(),
-                    base.as_ref().map_or("", CommitId::short),
+                    shared.map_or("", CommitId::short),
                 ),
             ));
         }
@@ -2011,25 +2135,30 @@ fn unlanded_members(
 
 /// The release in hand and what it does not carry.
 ///
-/// `ledger` is this repository's ledger, read by the caller: the last recorded
-/// parent set is what names a member whose branch was rebased outside jj or
-/// landed upstream, where the repository no longer can. Each consumer the
-/// registry names is scanned on the forge here; a writer scans them first,
-/// before its fork's lock, and plans from those ([`Fetched::plan`]).
+/// `ledger` is this repository's ledger, read by the caller, with the writes
+/// of each fixed release branch in the order of their history
+/// ([`crate::release_model::order_writes_by_history`]), so the record of a
+/// release that a newer write descends from is never the parent set a member
+/// is matched by: the last recorded parent set is what names a member whose
+/// branch was rebased outside jj or landed upstream, where the repository no
+/// longer can. Each consumer the registry names is scanned on the forge here;
+/// a writer scans them first, before its fork's lock, and plans from those
+/// ([`Fetched::plan`]).
 pub fn plan(
     fork: &Fork<'_>,
     consumers: &ConsumerInputs<'_>,
     ledger: &[Entry],
 ) -> anyhow::Result<Plan> {
-    plan_scanned(fork, consumers, ledger, None)
+    let repo = Repo::open(&fork.checkout.path)?;
+    plan_scanned(fork, consumers, (&repo, ledger), None)
 }
 
-/// [`plan`], with each registered consumer's scan already made where `scans`
-/// holds them, in the registry's order.
+/// [`plan`], read in `repo`, with each registered consumer's scan already
+/// made where `scans` holds them, in the registry's order.
 fn plan_scanned(
     fork: &Fork<'_>,
     consumers: &ConsumerInputs<'_>,
-    ledger: &[Entry],
+    (repo, ledger): (&Repo, &[Entry]),
     scans: Option<Vec<ConsumerScan>>,
 ) -> anyhow::Result<Plan> {
     let entry = fork.entry;
@@ -2038,11 +2167,11 @@ fn plan_scanned(
         repo: fork.name.to_string(),
         ..Plan::default()
     };
-    let repo = Repo::open(path)?;
     let tips = repo.bookmark_tips()?;
 
-    // The newest release we cut. Historical ones are frozen and not our concern.
     let scheme = entry.release_scheme();
+
+    // The newest release we cut. Historical ones are frozen and not our concern.
     let (findings, notes) = double_cut_findings(path, &tips, &scheme, entry.publish_remote())?;
     plan.base_findings.extend(findings);
     plan.notes.extend(notes);
@@ -2061,20 +2190,33 @@ fn plan_scanned(
         })
         .cloned();
 
-    let (parents, members) = plan.read_parents((&repo, ledger), (&reference, &commit))?;
-    let trunks = trunk_positions(&repo, entry)?;
+    let trunks = trunk_positions(repo, entry)?;
     let trunk_tip = repo.resolve_commit(&entry.trunk_ref()).ok();
-    let member_parents =
-        unlanded_members(&repo, (&commit, trunk_tip.as_ref()), &members, &mut plan)?;
+    let shared = trunk_tip
+        .as_ref()
+        .map(|tip| shared_base(repo, &commit, tip))
+        .transpose()?
+        .flatten();
+    // The release's base, which its members are read from
+    // ([`members_base`]): its shared base, or the trunk tip.
+    let base = shared.as_ref().or(trunk_tip.as_ref());
+    let (parents, members) = plan.read_parents((repo, ledger, base), (&reference, &commit))?;
+    let member_parents = unlanded_members(
+        repo,
+        (trunk_tip.as_ref(), shared.as_ref()),
+        &members,
+        &mut plan,
+    )?;
     let releases = release_refs_by_commit(&tips, &scheme, publish_remote);
-    // The members, carriers left out: what `include` measures a branch
+    // Every member, carriers left out, the members the record of the release
+    // keeps through its carrier among them: what `include` measures a branch
     // against, so the plan's note for a local branch says what `include`
     // would do with it.
     let member_commits: Vec<CommitId> =
         members.iter().map(|member| member.commit.clone()).collect();
-    let written = recorded_release_changes(&repo, ledger, &scheme);
+    let written = recorded_release_changes(repo, ledger, &scheme);
     let stacked_context = (!trunks.is_empty()).then_some(StackedHistoryContext {
-        repo: &repo,
+        repo,
         trunks: &trunks,
         releases: &releases,
         carried: &member_commits,
@@ -2088,13 +2230,13 @@ fn plan_scanned(
     // Only the selected series' branches are candidates; one that fits no
     // series is named with the reason, since every verb would refuse it.
     let (series_branches, unfit) = crate::release_model::series_members(
-        &repo,
+        repo,
         entry,
         carried_from_tips(&tips, entry.trunk(), &scheme),
     )?;
     plan.notes.extend(unfit);
     plan.notes.extend(local_branch_notes(&LocalBranchNotes {
-        repo: &repo,
+        repo,
         reference: &reference.to_string(),
         release: &commit,
         parents: &members,
@@ -2159,8 +2301,10 @@ struct LocalBranchNotes<'a> {
     repo: &'a Repo,
     reference: &'a str,
     release: &'a CommitId,
-    /// Every parent, a landed member's included: the record may still name a
-    /// branch at a parent the trunk has since reached.
+    /// Every member, a landed member's included, and the members the record
+    /// of the release keeps through its carrier ([`Plan::read_parents`]): the
+    /// record may still name a branch at a parent the trunk has since
+    /// reached.
     parents: &'a [ReleaseParent],
     trunks: &'a [CommitId],
     stacked: Option<StackedHistoryContext<'a>>,
@@ -2582,17 +2726,17 @@ fn false_parent_lines(
 /// Gather the parents, holders, and optional content audit for a named release.
 ///
 /// `ledger` is the fork's ledger: the writes it records under the name, with
-/// the publish remote's commit of it, are the carriers a row labels
-/// ([`EarlierWrites`]). `verify` reads each member's own lines (`--verify`),
-/// each from its base ([`member_base`]), against the release it replaced,
-/// never a later one ([`release_replaced`]). A member that release holds
-/// and that lacks only lines that release also lacks is carried from it,
-/// and the report says so per member; a member whose lines the tree does
-/// not hold otherwise reads as missing, however the release came to drop
-/// them. A release whose commit is a hand edit on top of its cut is
-/// verified through that cut's parents ([`composing_merge`]): its rows
-/// are those, and a note says so. `verify` also reads the false lines of the
-/// release commit's parent block, and of that cut's
+/// the publish remote's commit of it where it is one, are the carriers a row
+/// labels ([`EarlierWrites`]). `verify` reads each member's own lines
+/// (`--verify`), each from its base ([`member_base`]), against the release
+/// it replaced, never a later one ([`release_replaced`]). A member that
+/// release holds and that lacks only lines that release also lacks is
+/// carried from it, and the report says so per member; a member whose lines
+/// the tree does not hold otherwise reads as missing, however the release
+/// came to drop them. A release whose commit is a hand edit on top of its
+/// cut is verified through that cut's parents ([`composing_merge`]): its
+/// rows are those, and a note says so. `verify` also reads the false lines
+/// of the release commit's parent block, and of that cut's
 /// ([`false_parent_lines`]).
 pub fn gather_members(
     opened: &Repo,
@@ -4735,6 +4879,14 @@ pub struct CutAudit {
     /// Not carried: each is listed with its lines for its review, and makes
     /// `--verify` and a cut exit with findings; it refuses nothing.
     pub unresolved: Vec<(String, String)>,
+    /// Members the subject lacks a line of whose newest listing write
+    /// ([`AuditContext::forward_members`]) this repository does not hold,
+    /// each with that write: nothing here can tell whether that write
+    /// already lacked the line, and no older write stands in for it, so
+    /// each refuses the cut until that write is fetched, and no
+    /// `--allow-drop` lets it through.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unread: Vec<(String, CommitId)>,
     /// Each member's own lines against the cut, carried or not, each from its
     /// fork point with the upstream trunk ([`audit_cut`]): what the cut
     /// lacks of them, and the lines it holds only by their words.
@@ -4743,7 +4895,7 @@ pub struct CutAudit {
 
 impl CutAudit {
     pub const fn passed(&self) -> bool {
-        self.missing.is_empty() && self.unexplained.is_empty()
+        self.missing.is_empty() && self.unexplained.is_empty() && self.unread.is_empty()
     }
 
     /// The lines that name what the member labelled `name` lacks, to print
@@ -4809,18 +4961,23 @@ impl CutAudit {
 #[derive(Debug, Clone, Copy)]
 pub struct AuditContext<'a> {
     /// The release a member's lost lines may be carried forward from: a
-    /// cut's previous release. `None` carries nothing forward, so a member
-    /// the subject lacks a line of is missing, however the subject came to
-    /// drop it.
+    /// cut's previous release, unless `forward_members` gives each member
+    /// its own. `None` carries nothing forward, so a member the subject
+    /// lacks a line of is missing, however the subject came to drop it.
     pub previous: Option<&'a CommitId>,
-    /// The members whose lost lines may be carried forward from
-    /// `previous`, where only some may: the members of the recorded write a
-    /// fixed branch's published commit follows, which that record reads its
-    /// members against. A member that write does not record carries nothing
-    /// forward, as for a record of a release cut outside knives. `None`:
-    /// every member may, as for a cut, whose members all come from the
+    /// Where each member's lost lines are carried forward from its own
+    /// recorded write, not from `previous`: the baseline whose writes give
+    /// each member the newest recorded write that lists it
+    /// ([`CompositionBaseline::listing_write`], [`member_reference`]), which
+    /// a fixed branch's record of its published commit, and a cut of a
+    /// release in hand that no knives write measured, read their members
+    /// against. A member that no write lists carries nothing forward, as for
+    /// a record of a release cut outside knives; one whose write this
+    /// repository does not hold is unread where it lacks a line
+    /// ([`CutAudit::unread`]). `None`: every member's are carried forward
+    /// from `previous`, as for a cut, whose members all come from the
     /// release it duplicates.
-    pub forward_members: Option<&'a [CommitId]>,
+    pub forward_members: Option<&'a CompositionBaseline>,
     /// The upstream trunk's tip. Each member's own change is the diff from
     /// its base against it ([`Repo::change_base`], [`Repo::release_base`])
     /// to its tip (spec R6), so the trunk's commits after the member's fork
@@ -5038,6 +5195,29 @@ impl CutSubject<'_> {
         }
     }
 
+    /// Whether the subject carries at `path`, a repository-internal path,
+    /// off the two fast paths, the file of a fix by hand whose reference is
+    /// the recorded write `reference`, read with `members`, the members of
+    /// the release being checked, each with its name, and `adopt`, the
+    /// adopt's commit with the baseline its fix is measured against:
+    /// carried, lacked, or undecided with why
+    /// ([`jj::Repo::reference_hold`]).
+    fn reference_hold(
+        &self,
+        repo: &Repo,
+        (reference, members): (&CommitId, &[(String, CommitId)]),
+        (path, adopt): (&str, (&CommitId, jj::ResolutionBaseline<'_>)),
+    ) -> anyhow::Result<jj::ReferenceHold> {
+        match self {
+            Self::Candidate(candidate) => {
+                Ok(candidate.reference_hold((reference, members), (path, adopt))?)
+            }
+            Self::Committed(cut) => {
+                Ok(repo.reference_hold(cut, (reference, members), (path, adopt))?)
+            }
+        }
+    }
+
     fn changed_files_since(
         &mut self,
         repo: &Path,
@@ -5070,11 +5250,14 @@ impl CutSubject<'_> {
 /// nothing else. A member that lacks a line fails the audit, unless
 /// `context.previous`, which holds the member, lacks that line too, read
 /// from the same base, or another member changed it too ([`read_overlaps`]).
-/// `context.forward_members` restricts carry-forward to the recorded members
-/// of a fixed branch's followed write. A member whose every lost line is
-/// otherwise carried forward reads unresolved. Each parent the trunk holds
-/// (`context.trunk_parents`) is read beside the members, from
-/// `context.trunk_parent_base`.
+/// With `context.forward_members`, each member is read against its own
+/// write instead, the newest recorded write that lists it
+/// ([`member_reference`]); a member that no write lists carries nothing
+/// forward, and one that lacks a line where this repository does not hold
+/// that write is unread ([`CutAudit::unread`]), never read against an older
+/// write. A member whose every lost line is otherwise carried forward reads
+/// unresolved. Each parent the trunk holds (`context.trunk_parents`) is read
+/// beside the members, from `context.trunk_parent_base`.
 ///
 /// The drift is what changed since `context.drift_from`, the release the
 /// audited one follows, that no member, trunk parent or trunk explains:
@@ -5124,28 +5307,48 @@ pub fn audit_cut(
         // forward: a member new to the subject was never in it, so that
         // release lacks all of the member's lines, and none of that is a
         // resolution.
-        if matches!(lines.reading, Reading::Missing | Reading::Inconclusive)
-            && let Some(previous) = context.previous
-            && opened.is_ancestor(tip, previous)?
-            && context
+        //
+        // A fixed branch's record and a cut of a release in hand that no
+        // knives write measured read each member against its own write
+        // instead (`context.forward_members`): the newest recorded write
+        // that lists it, so a line that write already lacked is carried
+        // forward whichever write the subject follows. Where this repository
+        // does not hold that write, nothing older stands in for it: a member
+        // that lacks a line is unread.
+        let mut unread = None;
+        if matches!(lines.reading, Reading::Missing | Reading::Inconclusive) {
+            let reference = context
                 .forward_members
-                .is_none_or(|members| members.contains(tip))
-        {
-            lines.carry_forward(&opened.member_lines(name, (&base, tip), previous)?);
+                .map(|baseline| member_reference(&opened, baseline, tip));
+            let from = match reference {
+                None => context.previous,
+                Some(MemberReference::Held(write)) => Some(&write.commit),
+                Some(MemberReference::Absent(write)) => {
+                    unread = Some(write.commit.clone());
+                    None
+                }
+                Some(MemberReference::CarriesNothing) => None,
+            };
+            if let Some(from) = from
+                && opened.is_ancestor(tip, from)?
+            {
+                lines.carry_forward(&opened.member_lines(name, (&base, tip), from)?);
+            }
         }
         let overlaps = if lines.reading == Reading::Missing {
             read_overlaps(&opened, (tip, &base), members, &mut lines)?
         } else {
             Vec::new()
         };
-        match lines.reading {
-            Reading::Carried => {}
-            Reading::Inconclusive => audit.inconclusive.push(name.clone()),
-            Reading::CarriedForward if !overlaps.is_empty() => {
+        match (lines.reading, unread) {
+            (Reading::Carried, _) => {}
+            (Reading::Inconclusive, _) => audit.inconclusive.push(name.clone()),
+            (Reading::CarriedForward, _) if !overlaps.is_empty() => {
                 audit.unresolved.push((name.clone(), overlaps.join(", ")));
             }
-            Reading::CarriedForward => audit.carried.push(name.clone()),
-            Reading::Missing => audit.missing.push(name.clone()),
+            (Reading::CarriedForward, _) => audit.carried.push(name.clone()),
+            (Reading::Missing, Some(write)) => audit.unread.push((name.clone(), write)),
+            (Reading::Missing, None) => audit.missing.push(name.clone()),
         }
         audit.members.push(lines);
     }
@@ -5478,12 +5681,96 @@ pub struct RecordedMember {
     pub name: String,
 }
 
+/// A recorded member that the subject lacks a line of, read against the
+/// newest recorded write that lists it, which this repository does not
+/// hold and which is not the newest write ([`member_reference`]).
+#[derive(Debug, PartialEq, Eq)]
+pub struct UnreadMember {
+    pub member: RecordedMember,
+    /// The release of the write that lists the member, a ledger entry's
+    /// subject.
+    pub release: String,
+    /// That write: the newest recorded write that lists the member.
+    pub write: RecordedWrite,
+}
+
+/// A recorded member whose drop nothing in this repository proves.
+///
+/// The subject lacks a line of it, no member of the release being checked
+/// is it, stands for it or holds it, and whether the write that left it out
+/// is an edit that composes afresh needs a commit this repository does not
+/// hold ([`CompositionBaseline::left_out`], [`LeftOut::Unknown`]): a member
+/// parent of the first write after the newest that lists the member that no
+/// member parent this repository holds shows kept it. Nothing here can tell
+/// whether that commit's history holds the member, so nothing here can tell
+/// whether that write left it out.
+#[derive(Debug, PartialEq, Eq)]
+pub struct UnprovenDrop {
+    pub member: RecordedMember,
+    /// The release of that write, a ledger entry's subject.
+    pub release: String,
+    /// That write: the one whose member parent is to be fetched.
+    pub write: RecordedWrite,
+    /// That member parent, which this repository does not hold, a ledger
+    /// entry's evidence: what to fetch.
+    pub parent: CommitId,
+}
+
+/// A member whose lines the subject lacks and whose commit it merges.
+///
+/// It merges the member as a parent, or through a carrier or another member
+/// ([`CompositionCheck::lost`]). Its lines are lost, not the member: a fixed
+/// release branch's cut records each line with the release that lost it
+/// where `--allow-loss` gives the reason, keeps the member, and names no
+/// drop.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LostMember {
+    /// The member, as a refusal and the cut event name it.
+    pub member: RecordedMember,
+    /// Each line, or path, of the member that the subject lacks and that
+    /// the write it was read against held ([`Lost::carried_forward`]), in
+    /// the reading's order.
+    pub lines: Vec<LostLine>,
+    /// Each replaced range of the member's change that the word step did
+    /// not follow, which [`lost_lines`] names once for its lines.
+    pub word_step_skipped: Vec<SkippedRange>,
+}
+
+/// One line of a [`LostMember`], with the release that lost it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LostLine {
+    pub lost: Lost,
+    /// The oldest published release in the subject's history, after the
+    /// newest recorded write that lists the member, whose tree lacks the
+    /// line; the subject itself where no such release lacks it. `None` for
+    /// a subject that is no commit yet, a candidate, which is then that
+    /// release.
+    pub release: Option<CommitId>,
+}
+
 /// How a candidate cut relates to the recorded composition it is held
 /// against.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct CompositionCheck {
-    /// Recorded members whose own lines the candidate does not carry.
+    /// Recorded members whose own lines the candidate does not carry. A
+    /// fixed release branch's cut moves each one that it merges to
+    /// [`Self::lost`], except a drop ([`Self::removed`]).
     pub dropped: Vec<RecordedMember>,
+    /// The members of [`Self::dropped`] that are drops for the release being
+    /// checked: a recorded member of the previous cut or of the newest
+    /// recorded write that no member of that release is, stands for as a
+    /// rewrite, or holds in its history, and that an edit that composes the
+    /// release afresh left out ([`ledger_drop`]). Each is a drop for every
+    /// subject, which `--allow-drop` states, though a carrier's history holds
+    /// it, and none is read against a write that lists it.
+    pub removed: Vec<CommitId>,
+    /// Recorded members whose lines the subject lacks and that it merges
+    /// ([`LostMember`]), each with its lost lines and the release that lost
+    /// each: no drop, so no `--allow-drop` names one. They refuse the
+    /// subject unless `--allow-loss` gives the reason, and the cut event
+    /// then records each line as lost and keeps the member. Only a fixed
+    /// release branch's cut sorts them out of [`Self::dropped`].
+    pub lost: Vec<LostMember>,
     /// Recorded members whose own path holds an unresolved conflict, in the
     /// candidate or at the member's tip, and which lack nothing else:
     /// unanswerable either way, exactly as the audit reports it.
@@ -5496,6 +5783,21 @@ pub struct CompositionCheck {
     /// that write carries, so the subject is refused as one that lacks it,
     /// as a recorded member this repository cannot resolve is.
     pub absent_write: bool,
+    /// The recorded members that the subject lacks a line of and that are
+    /// read against a recorded write this repository does not hold, the
+    /// newest that lists each, where that write is not the newest write
+    /// ([`member_reference`]): nothing here can tell whether that write
+    /// already lacked the line, and no older write stands in for it, so the
+    /// subject is refused, naming each such write and its fetch. No
+    /// `--allow-drop` names one: none is a drop.
+    pub unread: Vec<UnreadMember>,
+    /// The recorded members that the subject lacks a line of, that no member
+    /// of the release being checked is, stands for or holds, and whose drop
+    /// nothing here proves, as whether a write left each out needs a member
+    /// parent of that write that this repository does not hold
+    /// ([`UnprovenDrop`]): the subject is refused, naming that write and the
+    /// fetch of that commit, and no `--allow-drop` names one.
+    pub unproven: Vec<UnprovenDrop>,
     /// The fixes by hand that the series holds and the subject lacks at one
     /// of their files or more ([`CompositionDelta::fixes`]), each with the
     /// files it lacks. A file that the subject leaves conflicted is here too,
@@ -5509,6 +5811,15 @@ pub struct CompositionCheck {
     /// conflict for the person to resolve in place and `adopt`; the write
     /// it makes is no reference of those files, so the fix stays held.
     pub inconclusive_fixes: Vec<LackedFix>,
+    /// The fixes by hand that the series holds at a file whose carriage
+    /// nothing here reads, off the two fast paths, each with those files and
+    /// why ([`jj::Undecided`], [`fix_lacks`]): no order of the changes there
+    /// of the members of the release being checked is clean and none shows
+    /// the fix undone, their clean orders give different files, or more
+    /// members than knives orders change it. The subject may hold the fix,
+    /// so none is a drop: it refuses the subject whatever `--allow-drop`
+    /// names or `--allow-loss` gives, and nothing states or records it.
+    pub undecided_fixes: Vec<UndecidedFix>,
     /// Each `adopt` of a release of the series whose commit this repository
     /// does not hold ([`CompositionDelta::absent`]): nothing here can tell
     /// what its fix by hand changed, so it holds nothing and refuses
@@ -5528,12 +5839,22 @@ pub struct CompositionCheck {
 }
 
 impl CompositionCheck {
-    /// Whether the check finds what refuses the subject unless
-    /// `--allow-drop` names each drop: a recorded member it lacks, a fix by
-    /// hand it lacks at a file, or a newest write that this repository does
-    /// not hold.
+    /// Whether the check finds what refuses the subject: a recorded member
+    /// it lacks, a fix by hand it lacks at a file, or a newest write that
+    /// this repository does not hold, unless `--allow-drop` names each
+    /// drop; a line of a member it merges, unless `--allow-loss` gives the
+    /// reason ([`Self::lost`]); or a member read against a write that this
+    /// repository does not hold, a member whose drop nothing here proves,
+    /// or a fix by hand whose carriage nothing here reads at a file
+    /// ([`Self::undecided_fixes`]), which nothing waives.
     pub const fn refuses(&self) -> bool {
-        !self.dropped.is_empty() || self.absent_write || !self.dropped_fixes.is_empty()
+        !self.dropped.is_empty()
+            || !self.lost.is_empty()
+            || self.absent_write
+            || !self.dropped_fixes.is_empty()
+            || !self.unread.is_empty()
+            || !self.unproven.is_empty()
+            || !self.undecided_fixes.is_empty()
     }
 
     /// Whether the check could not answer for a member or a fix by hand,
@@ -5574,6 +5895,31 @@ pub struct LackedFix {
     /// The files of the fix that the subject does not carry
     /// ([`fix_lacks`]), each with the write it was held against.
     pub files: Vec<HeldFile>,
+}
+
+/// A fix by hand that the series holds and whose carriage the cut subject
+/// leaves undecided at the files it names
+/// ([`CompositionCheck::undecided_fixes`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndecidedFix {
+    /// The release the adopt recorded.
+    pub name: String,
+    /// The adopt's commit.
+    pub commit: CommitId,
+    /// The files of the fix whose carriage nothing here reads
+    /// ([`fix_lacks`]).
+    pub files: Vec<UndecidedFile>,
+}
+
+/// A file of a fix by hand whose carriage nothing here reads, and why
+/// ([`UndecidedFix`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndecidedFile {
+    /// The file, a repository path.
+    pub path: String,
+    /// Why, with the members that change the file, each by its name
+    /// ([`release_member_name`]).
+    pub why: jj::Undecided,
 }
 
 /// An `adopt` of a release of the series whose commit this repository does
@@ -5642,28 +5988,42 @@ pub struct AdoptedFix {
     measure: FixBaseline,
 }
 
-/// What an adopted fix is measured against, as `adopt` measured it.
+/// What a fix by hand is measured against: as `adopt` measured it, or the
+/// carrier of the record of a release of plain commits.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct FixBaseline {
-    /// The write the adopt replaced and what that write composes, where it
-    /// is the baseline ([`baseline_write`]).
-    replaced: Option<(CommitId, Vec<CommitId>)>,
-    /// What the adopt composes: its members
-    /// ([`crate::release_model::ReleaseReading::members`]).
-    composition: Vec<CommitId>,
+enum FixBaseline {
+    /// An `adopt`'s fix ([`fix_baseline`]).
+    Adopted {
+        /// The write the adopt replaced and what that write composes, where
+        /// it is the baseline ([`baseline_write`]).
+        replaced: Option<(CommitId, Vec<CommitId>)>,
+        /// What the adopt composes: its members
+        /// ([`crate::release_model::ReleaseReading::members`]).
+        composition: Vec<CommitId>,
+    },
+    /// The fix of the record of a release of plain commits
+    /// ([`crate::release_model::plain_commits_carrier`]): the change of
+    /// those commits over this carrier's own tree.
+    Carrier(CommitId),
 }
 
 impl FixBaseline {
     /// The replaced write rebuilt on the adopt's composition, or an
     /// automerge of that composition where the replaced write is not the
-    /// baseline ([`resolution_baseline`]).
+    /// baseline ([`resolution_baseline`]); or the carrier itself.
     fn baseline(&self) -> jj::ResolutionBaseline<'_> {
-        resolution_baseline(
-            self.replaced
-                .as_ref()
-                .map(|(write, composed)| (write, composed.as_slice())),
-            &self.composition,
-        )
+        match self {
+            Self::Adopted {
+                replaced,
+                composition,
+            } => resolution_baseline(
+                replaced
+                    .as_ref()
+                    .map(|(write, composed)| (write, composed.as_slice())),
+                composition,
+            ),
+            Self::Carrier(carrier) => jj::ResolutionBaseline::Written(carrier),
+        }
     }
 }
 
@@ -5716,10 +6076,15 @@ pub const fn resolution_baseline<'a>(
 ///
 /// There is one for each `adopt` that the ledger records of a release of
 /// `entry`'s series, before or after that release's cut, whose hold has not
-/// ended at one file or more. `writes` are the series' recorded writes,
-/// newest first ([`crate::release_model::series_writes`]): the first is the
-/// baseline's [`CompositionBaseline::newest_write`], the newest release's
-/// newest recorded write. An adopt holds a fix when its event records one
+/// ended at one file or more, and one for each record of a release of plain
+/// commits on a recorded write that lists the files of a fix
+/// ([`crate::release_model::plain_commits_carrier`], [`Entry::fix_files`]),
+/// whose fix is the change of those commits over that write's tree: a
+/// record of commits that change no file of it holds no fix.
+/// `writes` are the series' recorded writes, newest first
+/// ([`crate::release_model::series_writes`]): the first is the baseline's
+/// [`CompositionBaseline::newest_write`], the newest release's newest
+/// recorded write. An adopt holds a fix when its event records one
 /// ([`crate::release_model::adopted_fix_replaces`]).
 ///
 /// Each file of a fix is held on its own, against its reference: the
@@ -5734,9 +6099,10 @@ pub const fn resolution_baseline<'a>(
 /// nothing here can tell what that write holds: no fix is held, and the
 /// gate refuses for that write ([`CompositionCheck::absent_write`]).
 ///
-/// An adopt whose commit this repository does not hold holds nothing: no
-/// reading here can tell what its fix changed, so it counts neither for nor
-/// against a subject, and the gate names it ([`SeriesFixes::absent`]).
+/// An adopt or a record whose commit this repository does not hold holds
+/// nothing, nor does a record whose carrier it does not hold: no reading
+/// here can tell what its fix changed, so it counts neither for nor against
+/// a subject, and the gate names it ([`SeriesFixes::absent`]).
 pub fn adopted_fixes(
     repo: &Repo,
     entry: &RepoEntry,
@@ -5758,10 +6124,17 @@ pub fn adopted_fixes(
     for name in names.into_iter().rev() {
         let events: Vec<(&Entry, RecordedWrite)> =
             crate::release_model::recorded_write_events(ledger, name).collect();
-        if events
-            .iter()
-            .all(|(event, _)| crate::release_model::adopted_fix_replaces(event, name).is_none())
-        {
+        // The carrier of a record of a release of plain commits that holds a
+        // fix: one whose commits change a file of that carrier.
+        let fix_carrier = |event: &Entry| {
+            crate::release_model::plain_commits_carrier(event, name)
+                .filter(|_| !event.fix_files.is_empty())
+        };
+        let holds_fix = |event: &Entry| {
+            fix_carrier(event).is_some()
+                || crate::release_model::adopted_fix_replaces(event, name).is_some()
+        };
+        if !events.iter().any(|(event, _)| holds_fix(event)) {
             continue;
         }
         let published = tips.get(&BookmarkRef::Remote {
@@ -5770,27 +6143,36 @@ pub fn adopted_fixes(
         });
         let earlier = EarlierWrites::read(repo, name, ledger, published)?;
         for (at, (event, adopt)) in events.iter().enumerate() {
-            let Some(replaced) = crate::release_model::adopted_fix_replaces(event, name) else {
+            let carrier = fix_carrier(event);
+            let replaced = crate::release_model::adopted_fix_replaces(event, name);
+            if carrier.is_none() && replaced.is_none() {
                 continue;
-            };
-            if repo.resolve_commit(adopt.commit.as_str()).is_err() {
+            }
+            if repo.resolve_commit(adopt.commit.as_str()).is_err()
+                || carrier
+                    .as_ref()
+                    .is_some_and(|carrier| repo.resolve_commit(carrier.as_str()).is_err())
+            {
                 found.absent.push(AbsentAdopt {
                     name: name.to_owned(),
                     commit: adopt.commit.clone(),
                 });
                 continue;
             }
-            let replaced = events
-                .iter()
-                .skip(at + 1)
-                .find(|(_, older)| older.commit.short() == replaced);
+            let measure = match (carrier, replaced) {
+                (Some(carrier), _) => FixBaseline::Carrier(carrier),
+                (None, replaced) => {
+                    let replaced = replaced.and_then(|replaced| {
+                        events
+                            .iter()
+                            .skip(at + 1)
+                            .find(|(_, older)| older.commit.short() == replaced)
+                    });
+                    fix_baseline(repo, &earlier, &adopt.commit, replaced)?
+                }
+            };
             let recorded = (*event, &adopt.commit);
-            if let Some(fix) = adopted_fix(
-                repo,
-                &earlier,
-                (name, recorded),
-                (replaced, &mut references),
-            )? {
+            if let Some(fix) = adopted_fix(repo, measure, (name, recorded), &mut references)? {
                 found.fixes.push(fix);
             }
         }
@@ -5850,11 +6232,13 @@ impl FixReferences<'_> {
 }
 
 /// The fix by hand that `adopt`, a commit that `event`, an `adopt` event of
-/// `name`, recorded, holds against `replaced`, the write that event
-/// replaced, with its event, when the ledger still records it: each file of
-/// it whose hold has not ended, with its reference, which `references`
-/// finds. `None` where the hold has ended at every file. This repository
-/// holds `adopt` ([`adopted_fixes`]).
+/// `name` or the cut event of a release of plain commits, recorded, holds
+/// against `measure`: the write an adopt's event replaced, with its event,
+/// when the ledger still records it ([`fix_baseline`]), or the carrier of
+/// the release of plain commits. That is each file of it whose hold has not
+/// ended, with its reference, which `references` finds. `None` where the
+/// hold has ended at every file. This repository holds `adopt`
+/// ([`adopted_fixes`]).
 ///
 /// Its files are those of the adopt's change and those that `event` names
 /// beyond them ([`measured_fix_files`]). A deletion is content: the file's
@@ -5870,11 +6254,10 @@ impl FixReferences<'_> {
 /// ([`jj::is_repository_path`]).
 fn adopted_fix(
     repo: &Repo,
-    writes: &EarlierWrites,
+    measure: FixBaseline,
     (name, (event, adopt)): (&str, (&Entry, &CommitId)),
-    (replaced, references): (Option<&(&Entry, RecordedWrite)>, &mut FixReferences<'_>),
+    references: &mut FixReferences<'_>,
 ) -> Result<Option<AdoptedFix>, jj::JjError> {
-    let measure = fix_baseline(repo, writes, adopt, replaced)?;
     let named = crate::release_model::adopted_fix_text(event, name).files();
     let from_text = named.from_text;
     let named: Vec<String> = named
@@ -5981,7 +6364,7 @@ fn fix_baseline(
             .map(|composed| (older.commit.clone(), composed)),
         None => None,
     };
-    Ok(FixBaseline {
+    Ok(FixBaseline::Adopted {
         replaced,
         composition: reading.members,
     })
@@ -5994,13 +6377,29 @@ pub struct CompositionDelta<'a> {
     pub baseline: &'a CompositionBaseline,
     /// The cut's parents, for identity, rewrite and same-tree fast paths.
     pub parents: &'a [CommitId],
-    /// The audit's base: what every current member forks from. A recorded
+    /// Every member of the release being checked, by the rule of the
+    /// members of the release in hand
+    /// ([`crate::release_model::read_release_in_hand`]): its member parents,
+    /// then each member that its record keeps through its carrier, or, for a
+    /// release that no event records yet, each member that its carriers list
+    /// and that is not still removed; for the record of a release of plain
+    /// commits, its carrier's members; for a candidate, its own member
+    /// parents and those its carrier's record keeps. A carrier is none of
+    /// them. The drop rule reads these as the members of the release being
+    /// checked ([`ledger_drop`]): a recorded member that one of them is,
+    /// stands for as a rewrite or holds in its history is no drop, and it is
+    /// then read line by line, so a carrier's ancestry alone cancels no drop
+    /// and excuses no lost line. The fix check reads them too ([`fix_lacks`]).
+    pub members: &'a [CommitId],
+    /// The audit's base: what every current member forks from, the one base
+    /// that every reader of the members reads ([`members_base`]). A recorded
     /// member that is an ancestor of it entered the cut through the base — how
     /// a merge-landed member reads as carried after a rebase.
     pub base: &'a CommitId,
     /// The upstream trunk tip. A member reachable from it but not from the
-    /// base or any parent landed upstream past what the cut ships: the trunk
-    /// carries it, this cut does not, and that is a drop.
+    /// base, and no member of the release being checked
+    /// ([`Self::members`]), landed upstream past what the cut ships: the
+    /// trunk carries it, this cut does not, and that is a drop.
     pub trunk: &'a CommitId,
     pub tips: &'a BookmarkTips,
     /// The fixes by hand that the series holds ([`adopted_fixes`]): each
@@ -6042,27 +6441,54 @@ pub struct CompositionDelta<'a> {
 /// for one that landed upstream as a squash, or one rewritten in another
 /// clone. A member whose own path the subject leaves conflicted, or that is
 /// conflicted at the member's tip, and that lacks nothing else, is
-/// inconclusive. A member the trunk reaches but the cut subject does not is
-/// dropped without a reading, as at knives 5.1.0 (spec R6): the trunk
-/// carries it, and this subject does not. Every other member is read from
-/// its fork point with the trunk ([`Repo::change_base`]). A recorded
-/// commit this repository cannot resolve counts as dropped: unverifiable
-/// must not read as carried. So does the newest write itself: a subject
-/// held against a write this repository does not hold is refused
+/// inconclusive. A member the trunk reaches that is no member of the
+/// release being checked ([`CompositionDelta::members`]) is dropped without
+/// a reading, as at knives 5.1.0 (spec R6): the trunk carries it, and this
+/// subject does not; one that is such a member is read as any member is, so
+/// a kept member that upstream merged after the base stays carried. Every
+/// other member is read from its fork point with the trunk
+/// ([`Repo::change_base`]). One that lacks a line, that no member of the
+/// release being checked is, stands for as a rewrite or holds in its
+/// history, and that an edit that composes the release afresh left out
+/// ([`CompositionBaseline::left_out`]) is a drop ([`ledger_drop`],
+/// [`CompositionCheck::removed`]): it is not read against a write that
+/// lists it, and `--allow-drop` states it. Where whether that write left it
+/// out needs a member parent of it that this repository does not hold,
+/// nothing proves the drop ([`CompositionCheck::unproven`]). Every other
+/// member that lacks a line, one that a member of that release brings back
+/// among them, and one that no write left out, or that a cut or an `adopt`
+/// left out, is read against the newest recorded write that lists it
+/// ([`member_reference`]), whichever write the subject follows and whether
+/// that write is the newest: a line that write already lacked is carried
+/// forward, and a line it held that the subject lacks still drops the
+/// member. Ancestry through another parent never stands in for that
+/// reading ([`reaches_any`]), and a member that brings the member back ends
+/// its drop without carrying any of its lines.
+/// A member that lacks a line where this repository does not hold that
+/// write, and that write is not the newest one, is unread
+/// ([`CompositionCheck::unread`]): nothing older stands in for it. A
+/// recorded commit this repository cannot resolve counts as dropped:
+/// unverifiable must not read as carried. So does the newest write itself:
+/// a subject held against a write this repository does not hold is refused
 /// ([`CompositionCheck::absent_write`]), never held to less.
 ///
 /// Each fix by hand that the series holds ([`CompositionDelta::fixes`]) is
-/// held file by file, each file against its reference ([`fix_lacks`]),
+/// held file by file, each file against its reference and the members of
+/// the release being checked ([`CompositionDelta::members`], [`fix_lacks`]),
+/// each named as its local bookmark names it ([`release_member_name`]),
 /// whatever the subject's ancestry. A fix the subject lacks at a file is
 /// named by its adopt, with each file it lacks
 /// ([`CompositionCheck::dropped_fixes`]); at a file that the subject leaves
 /// conflicted, where the newest recorded write is conflicted there too, as
-/// a knives cut over a conflicted write is, the fix is inconclusive instead
-/// and refuses nothing ([`CompositionCheck::inconclusive_fixes`]), so the
-/// cut goes ahead with the conflict for the person to resolve in place and
-/// `adopt`. A file the subject leaves conflicted where the newest write is
-/// not, as on a bookmark left behind a later adopt, is lacked. Each adopt
-/// this repository does not hold is named, and holds nothing
+/// a knives cut over a conflicted write is, the fix is inconclusive instead,
+/// before any order of the members' changes is read, and refuses nothing
+/// ([`CompositionCheck::inconclusive_fixes`]), so the cut goes ahead with
+/// the conflict for the person to resolve in place and `adopt`. A file the
+/// subject leaves conflicted where the newest write is not, as on a
+/// bookmark left behind a later adopt, is never carried: it is lacked, or
+/// undecided where the order rule reads nothing. A file whose carriage
+/// nothing here reads is undecided ([`CompositionCheck::undecided_fixes`]).
+/// Each adopt this repository does not hold is named, and holds nothing
 /// ([`CompositionCheck::absent_adopts`]).
 pub fn uncarried_recorded_members(
     repo: &Repo,
@@ -6074,12 +6500,17 @@ pub fn uncarried_recorded_members(
     let conflicted = subject.conflicted_files(path)?;
     if let Some(write) = &delta.baseline.newest_write {
         check.absent_write = repo.resolve_commit(write.commit.as_str()).is_err();
+        let named: Vec<(String, CommitId)> = delta
+            .members
+            .iter()
+            .map(|member| (release_member_name(member, delta.tips), member.clone()))
+            .collect();
         // The series holds no fix where this repository does not hold that
         // write ([`adopted_fixes`]).
         for fix in &delta.fixes.fixes {
             fix_findings(
                 (repo, &mut *subject),
-                fix,
+                (fix, named.as_slice()),
                 (&write.commit, &conflicted),
                 &mut check,
             )?;
@@ -6126,33 +6557,30 @@ pub fn uncarried_recorded_members(
             check.held.push(member.clone());
             continue;
         }
-        if repo.is_ancestor(member, delta.trunk)? {
+        if !delta.members.contains(member) && repo.is_ancestor(member, delta.trunk)? {
             check.dropped.push(recorded_member(member, delta.tips));
             continue;
         }
         // The guard leaves a member that the trunk does not contain, whose
-        // base is its fork point with the trunk.
+        // base is its fork point with the trunk, and a member of the release
+        // being checked that the trunk took in after the base, whose base is
+        // where the trunk took it in ([`Repo::release_base`]).
         let change_base = repo.change_base(member, delta.trunk)?;
         let base = repo.release_base((member, &change_base), delta.parents, || {
             repo.taken_in(member, delta.trunk)
         })?;
         let recorded = recorded_member(member, delta.tips);
-        let mut lines = subject.member_lines(repo, &recorded.name, (&base, member))?;
-        // A line of a member of the newest recorded write that the write
-        // itself already lacked is that write's, carried forward, as the
-        // audit carries it ([`audit_cut`]): a subject is held to the members
-        // that write recorded, never to more than it held of them.
-        if lines.reading == Reading::Missing
-            && newest.contains(member)
-            && let Some(write) = &delta.baseline.newest_write
-            && !check.absent_write
-        {
-            lines.carry_forward(&repo.member_lines(
-                &recorded.name,
-                (&base, member),
-                &write.commit,
-            )?);
-        }
+        let lines = subject.member_lines(repo, &recorded.name, (&base, member))?;
+        let (recorded, lines) = if lines.reading == Reading::Missing {
+            let read = (recorded, lines);
+            let at = (member, &base);
+            match read_lacking_member((repo, delta), at, read, &mut check)? {
+                Some(read) => read,
+                None => continue,
+            }
+        } else {
+            (recorded, lines)
+        };
         if let Some(twin) = excusing_twin(repo, (member, &lines), delta)? {
             check.twins.push((recorded.name, twin));
             check.held.push(member.clone());
@@ -6167,6 +6595,211 @@ pub fn uncarried_recorded_members(
         check.members.push(lines);
     }
     Ok(check)
+}
+
+/// Read `recorded`, the recorded member at `member` whose reading `lines`
+/// against the subject, from `base`, lacks a line, beyond that reading.
+///
+/// A member that the previous cut or the newest recorded write lists, that
+/// no member of the release being checked is, stands for as a rewrite or
+/// holds in its history, and that an edit that composes the release afresh
+/// left out, is a drop, read against no write that lists it
+/// ([`ledger_drop`], [`CompositionCheck::removed`]); where whether a write
+/// left it out needs a commit this repository does not hold, nothing proves
+/// the drop ([`CompositionCheck::unproven`]). That is asked first: a drop is
+/// read from the members of the release being checked and from the writes'
+/// events, never from the subject's lines. A line of any other member, one
+/// that a member of that release brings back among them, that the newest
+/// recorded write that lists it already lacked is that write's, carried
+/// forward, as the audit carries it ([`audit_cut`]): a subject is held to
+/// the members the writes recorded, never to more than the write
+/// that last listed each held of it. Where this repository does not hold
+/// that write, nothing older stands in for it: the member is unread
+/// ([`member_reference`]). `None` where `check` holds the member now;
+/// otherwise the member and its reading, to be judged by that reading.
+fn read_lacking_member(
+    (repo, delta): (&Repo, &CompositionDelta<'_>),
+    (member, base): (&CommitId, &CommitId),
+    (recorded, mut lines): (RecordedMember, MemberLines),
+    check: &mut CompositionCheck,
+) -> anyhow::Result<Option<(RecordedMember, MemberLines)>> {
+    let baseline = delta.baseline;
+    match ledger_drop(repo, delta, member)? {
+        LedgerDrop::NoDrop => {}
+        LedgerDrop::Drop => {
+            check.removed.push(member.clone());
+            check.dropped.push(recorded);
+            check.members.push(lines);
+            return Ok(None);
+        }
+        LedgerDrop::Unproven { write, parent } => {
+            check.unproven.push(UnprovenDrop {
+                member: recorded,
+                release: write.name.clone(),
+                write: RecordedWrite {
+                    kind: write.kind,
+                    commit: write.commit.clone(),
+                },
+                parent: parent.clone(),
+            });
+            check.members.push(lines);
+            return Ok(None);
+        }
+    }
+    match member_reference(repo, baseline, member) {
+        MemberReference::Held(write) => {
+            let held = repo.member_lines(&recorded.name, (base, member), &write.commit)?;
+            lines.carry_forward(&held);
+        }
+        MemberReference::Absent(write) => {
+            check.unread.push(UnreadMember {
+                member: recorded,
+                release: write.name.clone(),
+                write: RecordedWrite {
+                    kind: write.kind,
+                    commit: write.commit.clone(),
+                },
+            });
+            check.members.push(lines);
+            return Ok(None);
+        }
+        MemberReference::CarriesNothing => {}
+    }
+    Ok(Some((recorded, lines)))
+}
+
+/// Whether a recorded member that the subject lacks a line of is a drop for
+/// the release being checked ([`ledger_drop`]).
+enum LedgerDrop<'b> {
+    /// A member of the release being checked is it, stands for it as a
+    /// rewrite or holds it in its history; neither record that the gate
+    /// holds the release to lists it; no write left it out; or a cut or an
+    /// `adopt` did: no drop, and it is read against the newest recorded
+    /// write that lists it ([`member_reference`]).
+    NoDrop,
+    /// The previous cut or the newest recorded write lists it, no member of
+    /// the release being checked is it, stands for it as a rewrite or holds
+    /// it in its history, and an edit that composes the release afresh left
+    /// it out.
+    Drop,
+    /// As [`Self::Drop`], but whether `write`, the first write after the
+    /// newest that lists it that no member parent this repository holds
+    /// shows kept it, left it out needs the history of `parent`, a member
+    /// parent of `write` that this repository does not hold
+    /// ([`LeftOut::Unknown`]). Nothing proves the drop.
+    Unproven {
+        write: &'b RecordedCut,
+        parent: &'b CommitId,
+    },
+}
+
+/// Whether the recorded member at `member`, a commit this repository holds,
+/// is a drop for the release being checked ([`LedgerDrop`]), read from the
+/// members of that release ([`CompositionDelta::members`]) and from the
+/// events of the series' writes, never from a bookmark and never by a rule
+/// of its own.
+///
+/// The members it asks about are those the composition gate holds the
+/// release to: a recorded member of the previous cut or of the newest
+/// recorded write by the rule of the members of a release
+/// ([`RecordedCut::lists`]: a member parent of that write, or a member its
+/// record keeps through its carrier, read at `delta`'s base). A member that
+/// only some other earlier write listed is not asked about, so a drop, an
+/// `include` of a branch built on the member, and a drop of that branch
+/// leave a drop of the member alone. It is a drop where no member of the
+/// release being checked is it, stands for it as a rewrite
+/// ([`Repo::standing_rewrites_of`]) or holds it in its history, such as a
+/// branch built on it, and where the write that left it out
+/// ([`CompositionBaseline::left_out`]) is an edit that composes the release
+/// afresh: an `include`, `drop`, `advance` or `rebase`. A member that holds
+/// it still carries it, so its lost line is a loss, and one that brings it
+/// back has it read again line by line against the newest recorded write
+/// that lists it ([`member_reference`]); so is a member that no write left
+/// out, or that a cut or an `adopt` left out, whose lost line is a loss
+/// that only `--allow-loss` records. A carrier is no member of the release
+/// being checked: its history neither ends a drop that an edit made nor
+/// proves that the member is carried. Each history is read in this
+/// repository. Where it does not hold a member parent of a later write
+/// whose history the answer needs, nothing proves the drop. A drop is
+/// stated with `--allow-drop` in every clone, whether or not the clone holds
+/// the writes that listed and left out the member.
+fn ledger_drop<'b>(
+    repo: &Repo,
+    delta: &CompositionDelta<'b>,
+    member: &CommitId,
+) -> Result<LedgerDrop<'b>, jj::JjError> {
+    let baseline: &'b CompositionBaseline = delta.baseline;
+    let mut listed = false;
+    for write in baseline.previous_cut.iter().chain(&baseline.newest_write) {
+        if write.lists(repo, Some(delta.base), member)? {
+            listed = true;
+            break;
+        }
+    }
+    if !listed {
+        return Ok(LedgerDrop::NoDrop);
+    }
+    for held in delta.members {
+        if held == member
+            || (repo.resolve_commit(held.as_str()).is_ok() && repo.is_ancestor(member, held)?)
+        {
+            return Ok(LedgerDrop::NoDrop);
+        }
+    }
+    let rewrites = repo.standing_rewrites_of(member)?;
+    if delta.members.iter().any(|held| rewrites.contains(held)) {
+        return Ok(LedgerDrop::NoDrop);
+    }
+    Ok(match baseline.left_out(repo, (member, Some(delta.base)))? {
+        LeftOut::Kept | LeftOut::By { afresh: false, .. } => LedgerDrop::NoDrop,
+        LeftOut::By { afresh: true, .. } => LedgerDrop::Drop,
+        LeftOut::Unknown { write, parent } => LedgerDrop::Unproven { write, parent },
+    })
+}
+
+/// What a recorded member's lost lines are read against
+/// ([`member_reference`]).
+enum MemberReference<'b> {
+    /// The newest recorded write that lists the member, which this
+    /// repository holds: a line of the member that it already lacked is
+    /// carried forward.
+    Held(&'b RecordedCut),
+    /// That write, which this repository does not hold, and which is not the
+    /// newest write: nothing here can tell which of the member's lines it
+    /// lacked, and no older write stands in for it.
+    Absent(&'b RecordedCut),
+    /// No recorded write lists the member, or the one that does is the
+    /// newest write and this repository does not hold it, which the gate
+    /// refuses on its own ([`CompositionCheck::absent_write`]): nothing is
+    /// carried forward.
+    CarriesNothing,
+}
+
+/// What the recorded member at `member` is read against: the newest
+/// recorded write of `baseline` that lists it
+/// ([`CompositionBaseline::listing_write`]), chosen among every recorded
+/// write of the series whether or not this repository holds its commit, so
+/// a member is never read against an older write where the clone lacks
+/// that one ([`MemberReference`]).
+fn member_reference<'b>(
+    repo: &Repo,
+    baseline: &'b CompositionBaseline,
+    member: &CommitId,
+) -> MemberReference<'b> {
+    let Some(write) = baseline.listing_write(member) else {
+        return MemberReference::CarriesNothing;
+    };
+    if repo.resolve_commit(write.commit.as_str()).is_ok() {
+        MemberReference::Held(write)
+    } else if baseline
+        .newest_write
+        .as_ref()
+        .is_some_and(|newest| newest.commit == write.commit)
+    {
+        MemberReference::CarriesNothing
+    } else {
+        MemberReference::Absent(write)
+    }
 }
 
 /// What carries a recorded member that is neither a parent nor reached by
@@ -6234,30 +6867,27 @@ fn excusing_twin(
 }
 
 /// Record what the subject lacks of `fix`, one of the fixes by hand that the
-/// series holds ([`fix_lacks`]), in `check`: a file that the subject leaves
+/// series holds, read with `members`, the members of the release being
+/// checked, each with its name ([`CompositionDelta::members`]), file by
+/// file ([`fix_lacks`]), in `check`: each file that the subject leaves
 /// conflicted, of `conflicted`, where `newest`, the newest recorded write,
 /// holds that conflict too, as inconclusive
 /// ([`CompositionCheck::inconclusive_fixes`]): the conflict came from a
 /// recorded write, and the person resolves it in place. Every other file
 /// it lacks as dropped ([`CompositionCheck::dropped_fixes`]), refused with
-/// the move to the newest write.
+/// the move to the newest write. Each file whose carriage nothing here
+/// reads as undecided ([`CompositionCheck::undecided_fixes`]), refused
+/// whatever the waivers.
 fn fix_findings(
     (repo, subject): (&Repo, &mut CutSubject<'_>),
-    fix: &AdoptedFix,
+    (fix, members): (&AdoptedFix, &[(String, CommitId)]),
     (newest, conflicted): (&CommitId, &[String]),
     check: &mut CompositionCheck,
 ) -> anyhow::Result<()> {
-    let (mut open, mut lacked) = (Vec::new(), Vec::new());
-    for file in fix_lacks(repo, subject, fix)? {
-        if conflicted.contains(&file.path) && repo.conflicted_at(newest, &file.path)? {
-            open.push(file);
-        } else {
-            lacked.push(file);
-        }
-    }
+    let lacks = fix_lacks((repo, subject), (fix, members), (newest, conflicted))?;
     for (files, found) in [
-        (lacked, &mut check.dropped_fixes),
-        (open, &mut check.inconclusive_fixes),
+        (lacks.lacked, &mut check.dropped_fixes),
+        (lacks.open, &mut check.inconclusive_fixes),
     ] {
         if !files.is_empty() {
             found.push(LackedFix {
@@ -6267,55 +6897,124 @@ fn fix_findings(
             });
         }
     }
+    if !lacks.undecided.is_empty() {
+        check.undecided_fixes.push(UndecidedFix {
+            name: fix.name.clone(),
+            commit: fix.commit.clone(),
+            files: lacks.undecided,
+        });
+    }
     Ok(())
 }
 
-/// The files of `fix`, one of the fixes by hand that the series holds
-/// ([`AdoptedFix`]), that the cut subject does not carry, each judged on its
-/// own against its reference ([`HeldFile::reference`]).
+/// What the cut subject lacks of a fix by hand, file by file
+/// ([`fix_lacks`]).
+#[derive(Debug, Default)]
+struct FixLacks {
+    /// The files it does not carry ([`CompositionCheck::dropped_fixes`]).
+    lacked: Vec<HeldFile>,
+    /// The files it leaves conflicted where the newest recorded write is
+    /// conflicted too ([`CompositionCheck::inconclusive_fixes`]).
+    open: Vec<HeldFile>,
+    /// The files whose carriage nothing here reads
+    /// ([`CompositionCheck::undecided_fixes`]).
+    undecided: Vec<UndecidedFile>,
+}
+
+/// What the cut subject makes of the files of `fix`, one of the fixes by
+/// hand that the series holds ([`AdoptedFix`]), each judged on its own
+/// against its reference ([`HeldFile::reference`]) and `members`, the
+/// members of the release being checked, each with its name
+/// ([`CompositionDelta::members`]).
 ///
-/// The subject carries a file that the adopt's change changes where that
-/// change replays empty onto it there ([`HeldFile::replayed`]): a member
-/// that changes other lines of a file whose lines the fix changed leaves
-/// the fix there. Otherwise it carries a file where it holds exactly what
-/// the file's reference holds there, nothing at both included: a later
-/// write may change a file of the fix, a later adopt that refines it or an
-/// `include` of a member that touches it, and the replay then conflicts,
-/// as it does for any other content at a file the fix added. A file with no
-/// reference is held by the replay alone. So a subject that holds a file
-/// that the fix deleted lacks the fix there, and so does one that leaves
-/// the file conflicted; the caller reports that file as inconclusive where
-/// the newest recorded write is conflicted there too ([`fix_findings`]).
+/// Two fast paths carry a file first, and no order is read there: the
+/// adopt's change replays empty onto the subject there
+/// ([`HeldFile::replayed`]), so a member that changes other lines of a file
+/// whose lines the fix changed leaves the fix there, or, where the
+/// reference is a write ([`FixReference::Write`]), the subject holds
+/// exactly what the reference holds there, nothing at both included: a
+/// later write may change a file of the fix, a later adopt that refines it
+/// or an `include` of a member that touches it, and the replay then
+/// conflicts, as it does for any other content at a file the fix added.
+/// Each member's lines are read by the member-line reading, as for any
+/// release ([`jj::Repo::member_lines`]). Then a file that the subject
+/// leaves conflicted, of `conflicted`, where `newest`, the newest recorded
+/// write, is conflicted there too, is inconclusive ([`FixLacks::open`]),
+/// before any order is read. A file with no reference here
+/// ([`FixReference::Unread`], [`FixReference::Conflicted`]) is otherwise
+/// lacked, as the replay alone holds it. So a subject that holds a file
+/// that the fix deleted lacks the fix there.
+///
+/// Every other file is read by the order rule
+/// ([`CutSubject::reference_hold`]): the reference's file counts, not the
+/// adopt's own, as later writes may have changed the file beside the fix.
+/// The changes there of the members whose tip the reference's history does
+/// not hold are applied one at a time to the reference's file, in every
+/// order their stacking allows: where the clean orders all give one file,
+/// the subject carries it where it holds that file, so a member that adds a
+/// line beside the fix's lines, those of a conflict resolved by hand
+/// included, leaves the fix there, and lacks it otherwise. Where no order
+/// is clean, the fix is shown undone, and lacked, the mirror of the carry
+/// rule, only where exactly one member that the reference does not hold
+/// changes the file: its change applies cleanly onto a baseline file of the
+/// adopt that differs from the adopt's own file and gives the subject's
+/// file exactly, and it does not touch the fix's lines, read against that
+/// baseline file ([`crate::own_lines::touches_change`]): the fix's lines in
+/// the subject are then the baseline's own, reverted whole. A member that
+/// touches the fix's lines leaves the file undecided, and so do two or more
+/// members that change it: the touch is read from the members' net change,
+/// in which their touches of the fix's lines can cancel, whether or not one
+/// is built on another. Where no order is clean and the fix is not shown
+/// undone, where two clean orders give different files, or where more than
+/// [`jj::MAX_ORDERED_MEMBERS`] members change it, the file is undecided:
+/// the subject may hold the fix, and nothing here reads whether it does.
 ///
 /// Only the subject's own tree counts: the candidate a cut builds, or the
 /// commit a record names. A subject with the adopt on its first-parent line
 /// carries nothing for it, as its own merge may undo the fix.
 fn fix_lacks(
-    repo: &Repo,
-    subject: &mut CutSubject<'_>,
-    fix: &AdoptedFix,
-) -> anyhow::Result<Vec<HeldFile>> {
+    (repo, subject): (&Repo, &mut CutSubject<'_>),
+    (fix, members): (&AdoptedFix, &[(String, CommitId)]),
+    (newest, conflicted): (&CommitId, &[String]),
+) -> anyhow::Result<FixLacks> {
     let uncarried = if fix.files.iter().any(|file| file.replayed) {
         subject.uncarried_resolution_paths(repo, fix.measure.baseline(), &fix.commit)?
     } else {
         Vec::new()
     };
-    let mut lacked = Vec::new();
+    let mut lacks = FixLacks::default();
     for file in &fix.files {
         if file.replayed && !uncarried.contains(&file.path) {
             continue;
         }
-        let held = match &file.reference {
+        let reference = match &file.reference {
             FixReference::Write(reference) => {
-                subject.same_path_value(repo, reference, &file.path)?
+                if subject.same_path_value(repo, reference, &file.path)? {
+                    continue;
+                }
+                Some(reference)
             }
-            FixReference::Unread { .. } | FixReference::Conflicted => false,
+            FixReference::Unread { .. } | FixReference::Conflicted => None,
         };
-        if !held {
-            lacked.push(file.clone());
+        if conflicted.contains(&file.path) && repo.conflicted_at(newest, &file.path)? {
+            lacks.open.push(file.clone());
+            continue;
+        }
+        let Some(reference) = reference else {
+            lacks.lacked.push(file.clone());
+            continue;
+        };
+        let adopt = (&fix.commit, fix.measure.baseline());
+        match subject.reference_hold(repo, (reference, members), (&file.path, adopt))? {
+            jj::ReferenceHold::Carried => {}
+            jj::ReferenceHold::Lacked => lacks.lacked.push(file.clone()),
+            jj::ReferenceHold::Undecided(why) => {
+                let path = file.path.clone();
+                lacks.undecided.push(UndecidedFile { path, why });
+            }
         }
     }
-    Ok(lacked)
+    Ok(lacks)
 }
 
 /// `commit` as the gate names it ([`recorded_member_name`]).
@@ -6342,14 +7041,25 @@ fn reaches_any(
 /// `feat/gamma@a9a6c3e8ad93` when a local bookmark still holds the commit,
 /// otherwise the commit alone.
 fn recorded_member_name(commit: &CommitId, tips: &BookmarkTips) -> String {
-    let named = tips.iter().find_map(|(reference, tip)| match reference {
-        BookmarkRef::Local(branch) if tip == commit => Some(branch.to_string()),
-        BookmarkRef::Local(_) | BookmarkRef::Remote { .. } => None,
-    });
-    named.map_or_else(
+    local_bookmark(commit, tips).map_or_else(
         || commit.short().to_owned(),
         |branch| format!("{branch}@{}", commit.short()),
     )
+}
+
+/// A member of the release being checked as an undecided fix by hand names
+/// it ([`UndecidedFile::why`]): `feat/gamma` when a local bookmark holds
+/// the commit, otherwise the commit alone, short.
+fn release_member_name(commit: &CommitId, tips: &BookmarkTips) -> String {
+    local_bookmark(commit, tips).unwrap_or_else(|| commit.short().to_owned())
+}
+
+/// The first local bookmark that holds `commit`, if one does.
+fn local_bookmark(commit: &CommitId, tips: &BookmarkTips) -> Option<String> {
+    tips.iter().find_map(|(reference, tip)| match reference {
+        BookmarkRef::Local(branch) if tip == commit => Some(branch.to_string()),
+        BookmarkRef::Local(_) | BookmarkRef::Remote { .. } => None,
+    })
 }
 
 #[cfg(test)]
@@ -7265,6 +7975,7 @@ mod members_tests {
             inconclusive: Vec::new(),
             members: Vec::new(),
             unresolved: Vec::new(),
+            unread: Vec::new(),
         };
 
         let rendered = render_members(&report(Some(audit)));
@@ -7360,6 +8071,7 @@ mod members_tests {
                 carried: Vec::new(),
                 members: Vec::new(),
                 unresolved: Vec::new(),
+                unread: Vec::new(),
             }),
             false_parent_lines: Vec::new(),
             notes: Vec::new(),

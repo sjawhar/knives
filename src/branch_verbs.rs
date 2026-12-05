@@ -28,7 +28,8 @@ use knives::commands::start::{collides_with_checkout, possesses, workspace_path}
 use knives::config::Registry;
 use knives::ids::{BranchName, BranchTarget, CommitId, RepoName, UpstreamName, is_release_name};
 use knives::jj::{
-    JjError, Repo, StaleRegistration, WorkspaceIdentity, path_occupant, remove_finished_worktree,
+    JjError, Repo, StaleRegistration, WorkingCopySnapshot, WorkspaceIdentity, path_occupant,
+    remove_finished_worktree,
 };
 use knives::ledger::{
     ClaimChange, Displaced, Draft, Entry, LedgerError, Scribe, Stated, default_ledger_root,
@@ -252,7 +253,7 @@ pub(crate) fn run_finish(
     // owner's working copy is theirs to snapshot, as the disposal below is
     // theirs to run.
     let kept = if released.displaced.is_some() {
-        Ok(())
+        Ok(None)
     } else {
         keep_working_copy(fork, branch, cleared.working_copy.as_deref())
     };
@@ -278,18 +279,21 @@ pub(crate) fn run_finish(
     // jj's own text, which prints more than one line, so they reach the
     // terminal escaped ([`inline_human_text`] and
     // [`knives::ledger::problem_human_text`]).
-    if let Err(refused) = kept {
-        eprintln!(
-            "{}/{branch}: claim {claim}; jj could not snapshot all of the working copy at {}, \
-             so the workspace is kept exactly as it is and the next `knives start {}` \
-             adopts that directory without touching what is in it\n{}",
-            fork.name,
-            inline_human_text(&refused.at.display().to_string()),
-            knives::ledger::shell_word(branch.as_str()),
-            knives::ledger::problem_human_text(&refused.refused.to_string()),
-        );
-        return Ok(Exit::Incomplete);
-    }
+    let empty = match kept {
+        Ok(empty) => empty,
+        Err(refused) => {
+            eprintln!(
+                "{}/{branch}: claim {claim}; jj could not snapshot all of the working copy at \
+                 {}, so the workspace is kept exactly as it is and the next `knives start {}` \
+                 adopts that directory without touching what is in it\n{}",
+                fork.name,
+                inline_human_text(&refused.at.display().to_string()),
+                knives::ledger::shell_word(branch.as_str()),
+                knives::ledger::problem_human_text(&refused.refused.to_string()),
+            );
+            return Ok(Exit::Incomplete);
+        }
+    };
     let (disposal, unregistered) = if let Some(displaced) = released.displaced.as_ref() {
         (left_to_its_owner(&place, &displaced.owner), false)
     } else {
@@ -300,6 +304,11 @@ pub(crate) fn run_finish(
             options.cleanup,
         )?
     };
+    // An empty, undescribed working copy is named only now, and only where jj
+    // kept it when it forgot the workspace.
+    if let Some(empty) = empty {
+        name_if_still_visible(fork, branch, &empty);
+    }
     println!("{}/{branch}: claim {claim}; {disposal}", fork.name);
     // With no workspace of a release claim left in jj, nothing of it holds a
     // release commit any more: sweep as the next release write would.
@@ -793,6 +802,7 @@ fn removal_note(
                 // Safe because jj already snapshotted the working copy into a commit:
                 // the work is in the repository and reachable by change id. Untracked
                 // files are the exception, which is what --no-cleanup is for.
+                leave_before_removal(place.directory, place.checkout);
                 std::fs::remove_dir_all(place.directory)?;
                 format!(
                     "{shown} removed; its commits remain in the repository{}",
@@ -964,28 +974,74 @@ struct NotSnapshotted {
     refused: knives::jj::JjError,
 }
 
-/// Snapshots this branch's working copy into jj before it is forgotten, and
-/// names the commit that keeps it at once, before anything can fail on the
-/// way to removing it. A snapshot that fails or leaves something out leaves
-/// the workspace as it is and the disposal undone; what jj did snapshot stays
-/// in its commit, and the claim is handed back either way.
+/// Snapshots this branch's working copy into jj before it is forgotten. A
+/// working copy with changes or a description is named at once, before
+/// anything can fail on the way to removing it: jj keeps it when it forgets
+/// the workspace. An empty, undescribed one holds no work, and jj abandons it
+/// at the forget unless something else holds it, so it is returned to be
+/// named once the disposal is done, and only where it is still visible
+/// ([`name_if_still_visible`]). A snapshot that fails or leaves something out
+/// leaves the workspace as it is and the disposal undone; what jj did
+/// snapshot stays in its commit, and the claim is handed back either way.
 fn keep_working_copy(
     fork: &Fork<'_>,
     branch: &BranchName,
     working_copy: Option<&Path>,
-) -> Result<(), NotSnapshotted> {
+) -> Result<Option<WorkingCopySnapshot>, NotSnapshotted> {
     let Some(working_copy) = working_copy else {
-        return Ok(());
+        return Ok(None);
     };
     match knives::jj::snapshot_workspace(working_copy) {
+        Ok(kept) if kept.discardable => Ok(Some(kept)),
         Ok(kept) => {
             println!("{}/{branch}: its working copy is kept as {kept}", fork.name);
-            Ok(())
+            Ok(None)
         }
         Err(refused) => Err(NotSnapshotted {
             at: working_copy.to_owned(),
             refused,
         }),
+    }
+}
+
+/// Names `empty`, this branch's empty, undescribed working copy, as kept
+/// where it is still visible once the disposal is done: where a bookmark,
+/// another workspace or a commit on it held it when jj forgot the workspace,
+/// or where the workspace was not forgotten. Where jj abandoned it, nothing is
+/// said: it held no work. A read that fails names nothing, says so on stderr,
+/// and changes no exit; jj's detail prints more than one line, so it goes out
+/// escaped ([`problem_human_text`]).
+fn name_if_still_visible(fork: &Fork<'_>, branch: &BranchName, empty: &WorkingCopySnapshot) {
+    let commit = CommitId::new(empty.commit.as_str());
+    match Repo::open(&fork.checkout.path).and_then(|repo| repo.is_visible(&commit)) {
+        Ok(true) => println!(
+            "{}/{branch}: its working copy is kept as {empty}",
+            fork.name
+        ),
+        Ok(false) => {}
+        Err(error) => eprintln!(
+            "{}/{branch}: could not read whether its empty working copy, {empty}, is kept: {}",
+            fork.name,
+            problem_human_text(&error.to_string())
+        ),
+    }
+}
+
+/// Moves this process's current directory to `checkout` where it is inside
+/// `directory`, which `finish` is about to remove (`finish` run from inside
+/// the workspace it hands back): every later step, the sweep of a release's
+/// earlier writes among them ([`sweep_earlier_writes`]), then runs in a
+/// directory that exists, as it does when `finish` runs from the checkout.
+/// As where the send of the ledger entries finds its directory gone
+/// (`src/main.rs`), a move that fails is no error of its own: a later step
+/// that then cannot open the repository says so.
+fn leave_before_removal(directory: &Path, checkout: &Path) {
+    let inside = match (std::env::current_dir(), directory.canonicalize()) {
+        (Ok(current), Ok(directory)) => current.starts_with(directory),
+        _ => false,
+    };
+    if inside {
+        let _ = std::env::set_current_dir(checkout);
     }
 }
 

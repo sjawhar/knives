@@ -429,12 +429,14 @@ pub enum Command {
     ///
     /// Removing the directory loses no work: `finish` first snapshots the working copy
     /// into its commit and names it, so every change made in that workspace is in the
-    /// repository and reachable by change id. When jj cannot snapshot all of it (a stale
-    /// working copy, a file over `snapshot.max-new-file-size`), the claim comes back all
-    /// the same, the workspace is kept exactly as it is, and the next `start` of this
-    /// branch adopts that directory; what jj could snapshot stays in its commit. What
-    /// does not survive is anything jj never tracks — build output, an ignored `.env` —
-    /// so `--no-cleanup` leaves the directory alone.
+    /// repository and reachable by change id. An empty working copy with no description
+    /// holds no work, and jj abandons it when `finish` forgets the workspace, so `finish`
+    /// names it only where something else keeps it visible. When jj cannot snapshot all
+    /// of the working copy (a stale working copy, a file over `snapshot.max-new-file-size`),
+    /// the claim comes back all the same, the workspace is kept exactly as it is, and the
+    /// next `start` of this branch adopts that directory; what jj could snapshot stays in
+    /// its commit. What does not survive is anything jj never tracks — build output, an
+    /// ignored `.env` — so `--no-cleanup` leaves the directory alone.
     ///
     /// `finish` also refuses while another process on this machine has its working
     /// directory or an open file in the workspace, when the claim was taken on
@@ -452,7 +454,9 @@ pub enum Command {
     /// The finish of a release name releases the release claim. Once jj holds
     /// no workspace of the claim (it forgot it, or there was none), `finish`
     /// abandons the earlier commits of the release that nothing holds, in one
-    /// jj operation. It names each earlier commit that something other than
+    /// jj operation, also when it runs from inside the claim's workspace: it
+    /// moves its current directory to the checkout before it removes that
+    /// workspace. It names each earlier commit that something other than
     /// the release holds, with what holds it. While the release holds
     /// conflicts, it abandons none and says so. The sweep does not change the
     /// exit.
@@ -715,20 +719,84 @@ pub enum ReleaseAction {
     /// knives write measured: one that is neither that commit nor a write the
     /// ledger records is refused: push it, then cut. `--at REV`
     /// records REV, a commit the publish remote's commit is or holds, so that
-    /// releases published one on the other are recorded in order. A parent
-    /// that is an earlier write of the branch (the ledger records it, or it is
-    /// the publish remote's commit) is a carrier, and every other parent a
-    /// member. Where no parent is such a write and a parent holds one, the cut
-    /// refuses and names that parent: it may be a release published on that
-    /// write and never recorded (record it first with `--at`), or a member.
-    /// Each member is read against the recorded write the commit follows,
-    /// never against the commit itself: a member whose line it lacks is
-    /// refused, unless that write recorded the member and lacked the line
-    /// too, or `--allow-drop` names the member. The event keeps each recorded
-    /// member the commit does not merge, a waived one too. Drift is measured
-    /// from the commit's carrier. Where the cut records the publish remote's
-    /// commit, a false parent line of its message is named on stderr, as
-    /// under `--at`, and changes neither the record nor the exit.
+    /// releases published one on the other are recorded in order. A REV that
+    /// a newer recorded write descends from is a release the ledger missed,
+    /// and so is one whose own record is the newest recorded write, an edit
+    /// or an `adopt` (no cut event), such as the fast-forward recipe's adopt
+    /// before a later release was published on it: it is recorded where a
+    /// tag or a `record: published` note names it and no cut records it (else
+    /// it is already recorded), read against the newest recorded write in its
+    /// history before it, never its own edit or adopt nor a later write, with
+    /// each drop read from its own members and from the writes recorded
+    /// before it, and every reader then takes it as older than the
+    /// writes that descend from it. A parent that is an earlier
+    /// write of the branch (the ledger records it, or it is the publish
+    /// remote's commit made on top of such writes, or of a branch the ledger
+    /// records no write of) is a carrier, and every other parent a member.
+    /// Where no parent is such a write and a parent holds one, the cut refuses and
+    /// names that parent: it may be a release published on that write and
+    /// never recorded (record it first with `--at`), or a member. A release
+    /// of plain commits is the exception: a commit that a tag or a `record:
+    /// published` note names, whose history reaches a recorded write only
+    /// through commits of one parent each, is recorded as one cut whose
+    /// carrier is that write and whose members are that write's, with the
+    /// change of those commits over that write, file by file, as a fix by
+    /// hand that every later cut holds as it holds an `adopt`'s. Every edit
+    /// reads its members as that write's: `include` composes on it, and
+    /// `drop`, `advance` and `rebase` compose those members afresh with the
+    /// change of those commits kept, no plain commit a parent or a member,
+    /// so their push takes the fast-forward recipe. A merge that
+    /// no event records between them refuses it and names that merge's
+    /// `--at`. The same commits that nothing publishes are no release: one
+    /// commit on the write stays `adopt`'s to record.
+    /// Each member is read against the newest recorded write that lists it,
+    /// whichever write the commit follows, never against the commit itself:
+    /// a line that write already lacked is carried forward, and a line it
+    /// held that the commit lacks is the member's. Where this repository
+    /// does not hold that write, the cut is refused and names its fetch. A
+    /// member of the previous cut or of the newest recorded write (a member
+    /// parent of that write, or a member that its record keeps through its
+    /// carrier: one its carrier holds and the release's base does not, as
+    /// every reader of the release in hand reads its members; one a member
+    /// parent rewrites is read as that parent) that no member of the commit
+    /// is, stands for as a rewrite, or holds in its history, such as a
+    /// branch built on it, read in this repository, is a drop, which
+    /// `--allow-drop` names, where the write that left it out is an edit that
+    /// composes the release afresh (`include`, `drop`, `advance` or
+    /// `rebase`): the first write after the newest that lists it that has
+    /// no member parent, read from its own event, that holds it. Where no
+    /// write left it out, or a cut or an `adopt` did, it is no drop, and
+    /// each line it lacks is a loss. Where this repository does not hold a
+    /// member parent of a later write whose history that answer needs,
+    /// nothing proves the drop: the cut is refused, names that write and
+    /// the fetch of that commit, and `--allow-drop` does not waive it. A
+    /// drop is not read against a write that lists it, nor lost because a
+    /// carrier's history holds it. A carrier is no member of the commit and
+    /// ends no drop that an edit made, and a member that only another
+    /// earlier write listed
+    /// is not asked about: a drop, an `include` of a branch built on the
+    /// member and a `drop` of that branch leave a drop. The commit being
+    /// recorded, which no event records yet, has as members its member
+    /// parents and those its carrier's write lists that the release's base
+    /// does not hold, that are not still removed (the newest recorded write
+    /// is that carrier's, or lists them too), and that no member parent of it
+    /// rewrites; a release of plain commits has its carrier's. A member
+    /// brought back is read again line by line against the newest recorded
+    /// write that lists it, so a carrier's history alone ends no drop. Any
+    /// other member the commit merges,
+    /// as a parent or through a carrier or another member, has lost lines,
+    /// not been dropped: the refusal names each line with the release that
+    /// lost it, the oldest published release in the commit's history after
+    /// the write that lists the member whose tree lacks the line, else the
+    /// commit; `--allow-loss` records them. A member the commit's history
+    /// does not hold is a drop too. The event keeps each recorded member the
+    /// commit does not merge as a parent, a waived or lost one too, but a
+    /// drop. Drift is
+    /// measured from the commit's carrier, except for a release of plain
+    /// commits, whose change over it is its fix by hand. Where the cut
+    /// records the publish remote's commit, a false parent line of its
+    /// message is named on stderr, as under `--at`, and changes neither the
+    /// record nor the exit.
     ///
     /// With `--at`, record a release cut outside knives instead: the commit
     /// REV becomes NAME's recorded cut, and no commit is made. NAME must sort
@@ -757,20 +825,51 @@ pub enum ReleaseAction {
         /// configured fixed release branch.
         name: Option<String>,
         /// Proceed without one drop the refusal names, and only that one;
-        /// repeat it for each. DROP is a member's commit (one the gate names,
-        /// or one whose line a fixed branch's published commit lacks), a
-        /// commit the orphan gate names, or the newest recorded write's
-        /// commit where this repository does not hold it, each by at least
-        /// its first 12 characters; or a file of a fix by hand by its path, or
-        /// `ADOPT:PATH` for one adopt's fix alone. The refusal lists each
-        /// drop and gives its `--allow-drop`. A drop that no DROP names still
-        /// refuses, and so does a DROP that names no drop.
+        /// repeat it for each. DROP is a member's commit (one the gate names
+        /// as a drop: on a fixed release branch, as above; on a dated
+        /// release, each recorded member the commit does not carry), a commit
+        /// the orphan gate names, or the newest recorded write's commit where
+        /// this repository does not hold it, each by at least its first 12
+        /// characters; or a file of a fix by hand by its path, or
+        /// `ADOPT:PATH` for one adopt's fix alone. The refusal lists each drop
+        /// and gives its `--allow-drop`. A drop that no DROP names still
+        /// refuses, and so does a DROP that names no drop, such as a member
+        /// whose lines a fixed release branch's commit lost, which
+        /// `--allow-loss` records.
         #[arg(long, value_name = "DROP")]
         allow_drop: Vec<String>,
+        /// On a fixed release branch, record the commit even though it lacks
+        /// lines of a member that it merges (a parent, or one held through a
+        /// carrier or another member), other than a drop (`--allow-drop`).
+        /// The member stays a
+        /// member, never named dropped. Without it the cut is refused, and
+        /// its one refusal names every such line. The cut event names each
+        /// lost line as
+        /// `; lost: <path>:<line> (<member>, <member>: <n> line(s), lost in
+        /// <release>)` for each path and release, naming together the
+        /// members that lost exactly those lines there, then
+        /// `; why lost: <reason>`, as `include --allow-loss` records a loss.
+        /// Give the review that judged the loss. The reason must not be empty
+        /// or only whitespace. Where the cut loses no line, the flag changes
+        /// nothing.
+        #[arg(long, value_name = "REASON", value_parser = reason_text)]
+        allow_loss: Option<String>,
         /// Record a release cut outside knives: the commit becomes NAME's
         /// recorded cut; no commit is made. On a fixed release branch, omit
         /// NAME: REV must be the publish remote's commit of the branch or in
-        /// its history, and is recorded as a plain `cut` records that commit.
+        /// its history, and is recorded as a plain `cut` records that commit,
+        /// a release of plain commits on a recorded write included.
+        /// A REV in the history of a newer recorded write, or whose own
+        /// record is the newest recorded write, an edit or an `adopt` (no cut
+        /// event), is a release the ledger missed: it must be published (a tag
+        /// or a `record: published` note names it) and recorded by no cut,
+        /// else it is already recorded; it is read against the newest recorded
+        /// write in its own history before it, never its own edit or adopt,
+        /// and a newer write this repository lacks does not stop it. Where
+        /// REV's own record was the newest write, the next plain cut of a
+        /// later release published on REV records that release with REV as
+        /// the previous recorded cut. Record such releases in the order of
+        /// their history, the oldest first.
         /// REV's message is read, never written. Each false line of its
         /// parent block is named on stderr: a line after `release: <name>`
         /// and an empty line, before the next empty line, that starts with
@@ -781,10 +880,18 @@ pub enum ReleaseAction {
         at: Option<String>,
         /// On a fixed release branch, withdraw WRITE, the branch's newest
         /// recorded write, which the publish remote never held, and record
-        /// the published commit (or `--at`'s) in its place. The composition
-        /// in hand must be that commit, and the publish remote must not hold
-        /// WRITE. The ledger keeps both events: no reader takes WRITE for a
-        /// write of the branch again.
+        /// the published commit (or `--at`'s) in its place, by the same rule
+        /// as a plain `cut` where it is a release of plain commits. With
+        /// `--at` below a newer published head, that older release is
+        /// recorded in place of the chain; record the later ones after it,
+        /// the oldest first. The composition in hand must be that commit,
+        /// and the publish remote must not hold WRITE. With WRITE it
+        /// withdraws each earlier write that WRITE
+        /// replaces, directly or through another adopt, and that the publish
+        /// remote never held, also where this repository does not hold that
+        /// write's commit; a write the publish remote holds ends the chain
+        /// and stays recorded. The ledger keeps every event: no reader takes
+        /// a withdrawn write for a write of the branch again.
         #[arg(long, value_name = "WRITE")]
         corrects: Option<String>,
     },
@@ -794,9 +901,11 @@ pub enum ReleaseAction {
     /// move onto the target, and the release merge moves with them, member
     /// bookmarks and workspaces following; recorded conflict resolutions
     /// replay as ordinary rebase semantics. A member that the target's
-    /// history holds does not move. A published release in hand (a tag, or a
-    /// `record: published` note, names its commit) is refused: cut a new
-    /// dated release first. Every other release name that is pushed or
+    /// history holds does not move. The members are those `include` names:
+    /// the member parents and each member the release's record keeps through
+    /// its carrier, which moves with them. A published release in hand (a
+    /// tag, or a `record: published` note, names its commit) is refused: cut
+    /// a new dated release first. Every other release name that is pushed or
     /// published stays on its commit, and one never pushed follows its
     /// rewrite. Pushed or published earlier releases keep their names and
     /// commit ids, and every tag stays; the copies the rebase makes of them
@@ -832,15 +941,30 @@ pub enum ReleaseAction {
     },
     /// Add a branch (or commit) to the release in hand as one new parent.
     ///
-    /// Nothing else changes: every other parent stays at the commit the release
-    /// already has. A member whose branch has advanced is not moved — that is a
-    /// content change beyond including it, and `advance` is how it is asked for.
-    /// Like `drop` and `advance`, the write is checked before it is made. An
-    /// edit that would lose a line of a remaining member, away from any
-    /// conflict that it leaves, writes nothing, names each such line with
-    /// its path and member, and exits 3. A line at a conflict that the edit
-    /// leaves is not counted. The edit's conflict report names the file of
-    /// that conflict.
+    /// Nothing else changes: every other member stays at the commit the
+    /// release already has. A member whose branch has advanced is not moved —
+    /// that is a content change beyond including it, and `advance` is how it
+    /// is asked for. Like `drop` and `advance`, the write is checked before it
+    /// is made. An edit that would lose a line of a remaining member, away
+    /// from any conflict that it leaves, writes nothing, names each such line
+    /// with its path and member, and exits 3. A line at a conflict that the
+    /// edit leaves is not counted. The edit's conflict report names the file
+    /// of that conflict.
+    ///
+    /// The members of the release in hand, which `include`, `drop`, `advance`
+    /// and `rebase` read alike, are its member parents and each member that
+    /// the newest recorded write at the release's commit keeps without
+    /// merging it, as the record of a release that merges one member onto
+    /// its carrier keeps the carrier's members. Over such a release, every
+    /// edit composes the members afresh, the kept ones among its new parents,
+    /// and keeps what the release resolved over them. The branch's history
+    /// past the trunk is measured against every member. A merge whose side
+    /// lines those members already carry brings only the branch's own
+    /// commits, and the edit names it. A merge that brings in a line none of
+    /// them holds, or a release cut they do not carry, is refused (exit 3,
+    /// nothing written); for such a merge the refusal lists each commit the
+    /// branch brings that the release does not carry, and says to rebase the
+    /// branch off the trunk.
     Include {
         /// A branch name, or any revision when no bookmark fits.
         branch: String,
@@ -857,12 +981,13 @@ pub enum ReleaseAction {
         #[arg(long, value_name = "REASON", value_parser = reason_text)]
         allow_loss: Option<String>,
     },
-    /// Remove a branch's parent from the release in hand.
+    /// Remove a branch's member from the release in hand.
     ///
     /// The branch and its bookmark are untouched — only the release changes. When
     /// the branch has advanced past its released parent, ancestry finds the
-    /// parent; a commit id works when no bookmark does. The write is checked
-    /// as `include`'s is.
+    /// parent; a commit id works when no bookmark does. A member the
+    /// release's record keeps through its carrier is dropped as a member
+    /// parent is (see `include`). The write is checked as `include`'s is.
     Drop {
         /// A branch name, or the parent's commit id when no bookmark fits.
         branch: String,
@@ -877,11 +1002,13 @@ pub enum ReleaseAction {
         #[arg(long, value_name = "REASON", value_parser = reason_text)]
         allow_loss: Option<String>,
     },
-    /// Advance member parents to their branches' current tips.
+    /// Advance members to their branches' current tips.
     ///
     /// Moving a member is a content change, so it happens only when asked for:
     /// named branches move, and a bare `advance` moves every member whose branch
-    /// has advanced. The trunk parent is `rebase`'s job.
+    /// has advanced. The members are those `include` names: a member the
+    /// release's record keeps through its carrier moves as a member parent
+    /// does. The trunk parent is `rebase`'s job.
     ///
     /// Matching a branch to its released parent is ancestry-based, which a `jj
     /// duplicate` rebuild breaks: the rebuilt tip shares no history with the
@@ -923,7 +1050,10 @@ pub enum ReleaseAction {
     /// are abandoned. It writes no commit and moves no bookmark, unless the
     /// commit's parent lines are to be written again (below). A name the
     /// ledger records no cut of, a release cut outside knives, is recorded
-    /// first with `knives release cut NAME --at <commit>`.
+    /// first with `knives release cut NAME --at <commit>`. On a fixed release
+    /// branch, so is a publish remote's commit that no event records: until
+    /// `knives release cut --at <commit>` records it, `adopt` and every edit
+    /// refuse.
     ///
     /// A knives write that `jj describe`, `jj sign`, `jj metaedit` or a push
     /// that signs rewrote has a new commit id, with the same change, parents

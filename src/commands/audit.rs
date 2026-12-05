@@ -1,5 +1,6 @@
 //! `knives audit`: reconcile the fork estate against live refs and recorded facts.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
@@ -146,17 +147,7 @@ pub fn gather(input: &AuditInput<'_>) -> Report {
         live: &live,
         scheme: &scheme,
     }));
-    add_release_drifts(
-        &mut report,
-        &ReleaseDriftScan {
-            local: &local,
-            published: live.release(),
-            schemes: &release_schemes(entry),
-            publish_remote: entry.publish_remote(),
-            entries: input.store.ledger_entries(&fork.upstream),
-            is_metadata_rewrite: &|recorded, current| opened.is_metadata_rewrite(recorded, current),
-        },
-    );
+    add_fork_release_drifts(&mut report, (input, &opened), (&local, &live));
     add_misplaced_origin_release_refs(&mut report, &live, &scheme, entry.publish_remote());
     add_unfit_branches(&mut report, &opened, entry, &carried);
     add_orphan_commits(&mut report, &opened, path);
@@ -388,6 +379,57 @@ fn release_schemes(entry: &RepoEntry) -> Vec<crate::ids::ReleaseScheme> {
         .collect()
 }
 
+/// [`add_release_drifts`] over the fork's ledger, each fixed release
+/// branch's writes in the order of their history ([`ordered_entries`]), for
+/// the local release refs `local` and the publish remote's refs in `live`.
+fn add_fork_release_drifts(
+    report: &mut Report,
+    (input, opened): (&AuditInput<'_>, &Repo),
+    (local, live): (&BTreeMap<BranchName, CommitId>, &pushed::LiveRefs),
+) {
+    let (fork, entry) = (input.fork, input.fork.entry);
+    let schemes = release_schemes(entry);
+    let entries = ordered_entries(
+        report,
+        opened,
+        (&schemes, input.store.ledger_entries(&fork.upstream)),
+    );
+    add_release_drifts(
+        report,
+        &ReleaseDriftScan {
+            local,
+            published: live.release(),
+            schemes: &schemes,
+            publish_remote: entry.publish_remote(),
+            entries: &entries,
+            is_metadata_rewrite: &|recorded, current| opened.is_metadata_rewrite(recorded, current),
+        },
+    );
+}
+
+/// The fork's ledger with the writes of each fixed release branch in the
+/// order of their history ([`crate::release_model::in_history_order`]): a
+/// drift check holds a ref against the newest write by history, never
+/// against the record of a release that a newer write descends from, which
+/// the ledger recorded later. Where this repository cannot read that order,
+/// a problem says so and the ledger's own order stands.
+fn ordered_entries<'a>(
+    report: &mut Report,
+    opened: &Repo,
+    (schemes, entries): (&[crate::ids::ReleaseScheme], &'a [Entry]),
+) -> Cow<'a, [Entry]> {
+    let mut ordered = Cow::Borrowed(entries);
+    for scheme in schemes {
+        if let Err(error) = crate::release_model::in_history_order(opened, scheme, &mut ordered) {
+            report.problems.push(format!(
+                "could not order the recorded writes of {} by their history: {error}",
+                scheme.cut_shape()
+            ));
+        }
+    }
+    ordered
+}
+
 struct ReleaseDrift<'a> {
     entries: &'a [Entry],
     reference: BookmarkRef,
@@ -497,8 +539,10 @@ fn add_unchecked_note(report: &mut Report, entries: &[Entry], name: &str) {
 
 /// Hold one release ref against the commits knives wrote under its name.
 ///
-/// At the newest write it is silent. A commit with that write's change id,
-/// parents and tree is the write re-signed or metaedited: signed by a push
+/// At the newest write it is silent; a fixed branch's newest write is the
+/// newest in the order of its writes' history ([`ordered_entries`]). A
+/// commit with that write's change id, parents and tree is the write
+/// re-signed or metaedited: signed by a push
 /// under `git.sign-on-push`, written by a knives that did not yet sign as the
 /// user's jj does, or edited by hand since. The publish remote at any earlier
 /// write of the name (or a re-signed copy of one) is knives' own work that a

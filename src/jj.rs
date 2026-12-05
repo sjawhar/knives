@@ -19,7 +19,7 @@ use jj_lib::default_backend_factories::{
 };
 use jj_lib::local_working_copy::LocalWorkingCopy;
 use jj_lib::matchers::EverythingMatcher;
-use jj_lib::merge::Merge;
+use jj_lib::merge::{Diff, Merge};
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::object_id::{HexPrefix, ObjectId as _, PrefixResolution};
@@ -33,6 +33,7 @@ use jj_lib::revset::{ResolvedRevsetExpression, RevsetEvaluationError, SymbolReso
 use jj_lib::rewrite::{CommitRewriter, duplicate_commits, merge_commit_trees, rebase_commit};
 use jj_lib::settings::UserSettings;
 use jj_lib::transaction::Transaction;
+use jj_lib::tree_merge::resolve_file_values;
 use jj_lib::working_copy::WorkingCopy as _;
 use jj_lib::workspace::Workspace;
 use jj_lib::workspace_store::{SimpleWorkspaceStore, WorkspaceStore as _, WorkspaceStoreError};
@@ -149,6 +150,331 @@ pub enum TakenIn {
     /// revision began, so what a release holds gives its base
     /// ([`Repo::line_base`]).
     OnTrunkLine,
+}
+
+/// The most members that change one file whose orders knives reads
+/// ([`Repo::reference_hold`]).
+///
+/// That is at most 8! = 40,320 orders before the states repeat. Where more
+/// members change a file, it is undecided ([`Undecided::Bound`]), never
+/// carried.
+pub const MAX_ORDERED_MEMBERS: usize = 8;
+
+/// Whether a subject carries a file of a fix by hand whose reference is a
+/// recorded write, off the two fast paths, by the order rule
+/// ([`Repo::reference_hold`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReferenceHold {
+    /// The subject holds the fix there.
+    Carried,
+    /// Not carried: a lacked fix, which `--allow-drop` states.
+    Lacked,
+    /// Nothing here reads whether the subject carries it, and why: no
+    /// waiver states it.
+    Undecided(Undecided),
+}
+
+/// Why knives cannot read whether a subject carries a file of a fix by hand
+/// ([`ReferenceHold::Undecided`]).
+///
+/// Each member is named as the caller named it, and the members are given
+/// in the order of their names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Undecided {
+    /// The clean orders of the members' changes give different files: each
+    /// file once, in ascending order of its text.
+    Ambiguous(Vec<OrderResult>),
+    /// No order of the members' changes is clean at every step from the
+    /// reference's file, and none shows the fix undone from a baseline file
+    /// ([`OrderWalk::fix_undone`]): the members that change the file.
+    NoCleanOrder(Vec<String>),
+    /// More than [`MAX_ORDERED_MEMBERS`] members change the file: those
+    /// members.
+    Bound(Vec<String>),
+}
+
+/// A file that clean complete orders of the members' changes give
+/// ([`Undecided::Ambiguous`]), ordered by the text of its value first.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OrderResult {
+    /// The file: `absent`, or `<kind> <mode> <id>` ([`value_text`]).
+    pub value: String,
+    /// How many clean complete orders give it.
+    pub orders: u64,
+    /// The smallest of those orders, compared member by member by name: the
+    /// members' names in the order applied.
+    pub first: Vec<String>,
+}
+
+/// One member's change at a path ([`Repo::file_changes`]).
+struct FileChange<'a> {
+    name: &'a str,
+    /// Its index among the members whose tip the reference's history does
+    /// not hold.
+    member: usize,
+    /// The indices there of the members that it is built on: those whose
+    /// tip is an ancestor of its own.
+    built_on: Vec<usize>,
+    /// Its base there, `None` where it cannot be read
+    /// ([`Repo::shared_base_value`]).
+    base: Option<MergedTreeValue>,
+    at_tip: MergedTreeValue,
+}
+
+/// A file a clean complete order gives from a state of an [`OrderWalk`]:
+/// the file, how many such orders give it, and the smallest of them by
+/// name, the indices of its changes in the order applied.
+type OrderEnd = (Option<TreeValue>, u64, Vec<usize>);
+
+/// The depth-first walk of the orders of the members' changes at one path
+/// ([`Repo::hold_of`]), memoised on each state, the changes applied and the
+/// value after them, so no state is explored twice and the counts stay
+/// exact. A state's ends do not depend on where the walk started, so one
+/// memo serves every start ([`Self::fix_undone`]).
+struct OrderWalk<'r> {
+    repo: &'r Repo,
+    path: &'r RepoPath,
+    /// Each change, from its member's base to its tip, in the order of the
+    /// members' names.
+    steps: &'r [Diff<MergedTreeValue>],
+    /// For each change, by bit, the changes of the members that it is built
+    /// on: it comes after each of them.
+    after: &'r [u32],
+    memo: HashMap<(u32, MergedTreeValue), std::rc::Rc<[OrderEnd]>>,
+}
+
+impl OrderWalk<'_> {
+    /// The files that the clean complete orders give from `value`, after
+    /// the changes `applied` (by bit), each once with the count of those
+    /// orders and the smallest of the rest of them. The changes are tried in
+    /// the order of the members' names, so the first that reaches a file
+    /// starts its smallest order.
+    fn ends(
+        &mut self,
+        applied: u32,
+        value: MergedTreeValue,
+    ) -> Result<std::rc::Rc<[OrderEnd]>, JjError> {
+        if applied == (1 << self.steps.len()) - 1 {
+            // Every step resolved, so the value is a file, or nothing.
+            let ends: Vec<OrderEnd> = value
+                .into_resolved()
+                .map_or_else(|_| Vec::new(), |end| vec![(end, 1, Vec::new())]);
+            return Ok(ends.into());
+        }
+        let key = (applied, value);
+        if let Some(ends) = self.memo.get(&key) {
+            return Ok(std::rc::Rc::clone(ends));
+        }
+        let mut ends: Vec<OrderEnd> = Vec::new();
+        let (steps, after) = (self.steps, self.after);
+        for (next, (step, built_on)) in steps.iter().zip(after).enumerate() {
+            let bit = 1 << next;
+            if applied & bit != 0 || built_on & !applied != 0 {
+                continue;
+            }
+            let Some(stepped) = self.step(&key.1, step)? else {
+                continue;
+            };
+            for (end, orders, rest) in self.ends(applied | bit, stepped)?.iter() {
+                match ends.iter_mut().find(|(known, ..)| known == end) {
+                    Some((_, total, _)) => *total += orders,
+                    None => ends.push((
+                        end.clone(),
+                        *orders,
+                        std::iter::once(next).chain(rest.iter().copied()).collect(),
+                    )),
+                }
+            }
+        }
+        let ends: std::rc::Rc<[OrderEnd]> = ends.into();
+        self.memo.insert(key, std::rc::Rc::clone(&ends));
+        Ok(ends)
+    }
+
+    /// `value` with `step`, one member's change, merged in: one `Merge` with
+    /// `value` and the member's tip as sides and its base as the base,
+    /// resolved as jj-lib resolves a file conflict, the trivial merge and
+    /// then the line merge of the contents ([`resolve_file_values`]), the
+    /// line merge that `git merge-file` reads. `None` where a conflict
+    /// remains: the order ends there.
+    fn step(
+        &self,
+        value: &MergedTreeValue,
+        step: &Diff<MergedTreeValue>,
+    ) -> Result<Option<MergedTreeValue>, JjError> {
+        let merged = Merge::from_diffs(value.clone(), [step.clone()]).flatten();
+        let resolved = block_on(resolve_file_values(
+            self.repo.repo.store(),
+            self.path,
+            merged,
+        ))
+        .map_err(|error| store_error(&error))?;
+        Ok(resolved.is_resolved().then_some(resolved))
+    }
+
+    /// Whether the fix by hand of `adopt` is shown undone at the path, the
+    /// mirror of the carry rule, where the walk from the reference's file
+    /// found no clean order. A start value shows it where both hold: some
+    /// order of the changes is clean from that start and every clean
+    /// complete order gives `held`, the subject's value; and no member's
+    /// change, read against that same start, touches the fix's lines
+    /// ([`own_lines::touches_change`]): no hunk of the line diff from the
+    /// start's file to the subject's file, the members' changes that the
+    /// clean orders give, touches a hunk of the line diff from the start's
+    /// file to the adopt's file, the fix's hunks. Each hunk is a half-open
+    /// range of the start's lines, an insertion the empty range at its
+    /// place, and two touch where they overlap or meet at an end, so an
+    /// insertion at a place touches any hunk that starts or ends there and
+    /// two adjacent hunks touch. Then the fix's lines in the subject
+    /// are the baseline's own, reverted whole. Where `held` equals the start
+    /// verbatim, no net member change touched anything, so the fix is
+    /// reverted whole. Otherwise, where any of the start, the adopt or
+    /// `held` is not a regular file (absent, a symlink, a submodule or a
+    /// directory, [`Self::file`]), or both the adopt and `held` change the
+    /// executable bit from the start, the member change touched the entry
+    /// itself, so that start shows nothing. The start values are those of
+    /// `baseline`, the baseline the adopt's fix is measured against, at the
+    /// path: its value where it holds one there, else each side of the
+    /// conflict it holds there (its added terms); a value equal to the
+    /// adopt's is never used, so a resolution that kept one side verbatim is
+    /// not shown undone by that side. The baseline is read only here, where
+    /// it is needed, and the files' bytes only for a start whose orders give
+    /// `held`. A subject that leaves the path conflicted is never shown so:
+    /// every clean order gives a value with no conflict.
+    ///
+    /// A member that touches the fix's lines leaves the file undecided: no
+    /// reading of lines can tell, inside a line that a member changed too,
+    /// whether the fix's part of it survived, and a person settles it.
+    ///
+    /// Only one member is read so: where the walk holds two or more changes
+    /// (two or more members that the reference does not hold change the
+    /// file), no start shows the fix undone, and the file stays undecided.
+    /// The touch test reads the members' net change, and with two or more
+    /// members their touches of the fix's lines can cancel in it, whether
+    /// or not one is built on another: a lower member can change a fix's
+    /// line and an upper one put it back, and two unrelated members on
+    /// different bases can do the same, one order of them clean. So the
+    /// established loss is read where exactly one member changes the file:
+    /// its change applies cleanly onto a baseline value that differs from
+    /// the adopt's and gives `held` exactly, and it does not touch the fix's
+    /// lines. This is checked before any start is read.
+    fn fix_undone(
+        &mut self,
+        held: &MergedTreeValue,
+        (adopt, baseline): (&CommitId, ResolutionBaseline<'_>),
+    ) -> Result<bool, JjError> {
+        if self.steps.len() != 1 {
+            return Ok(false);
+        }
+        let Some(held) = held.as_resolved() else {
+            return Ok(false);
+        };
+        let adopted = path_value_at(&self.repo.commit(adopt.as_str())?.tree(), self.path)?;
+        let based = path_value_at(&baseline_tree(self.repo, baseline)?, self.path)?;
+        let mut shown = Vec::new();
+        for side in based.adds() {
+            if adopted.as_resolved() == Some(side) {
+                continue;
+            }
+            if let [(end, ..)] = &*self.ends(0, Merge::resolved(side.clone()))?
+                && end == held
+            {
+                shown.push(side);
+            }
+        }
+        if shown.is_empty() {
+            return Ok(false);
+        }
+        if shown.contains(&held) {
+            return Ok(true);
+        }
+        let (Some((adopted_exec, adopted_text)), Some((held_exec, held_text))) = (
+            self.file(adopted.as_resolved().and_then(Option::as_ref))?,
+            self.file(held.as_ref())?,
+        ) else {
+            return Ok(false);
+        };
+        for side in shown {
+            let Some((start_exec, start_text)) = self.file(side.as_ref())? else {
+                continue;
+            };
+            if start_exec != adopted_exec && held_exec != start_exec {
+                continue;
+            }
+            if !own_lines::touches_change(&start_text, &adopted_text, &held_text) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The executable bit and bytes of `value` at the path where it is one
+    /// regular file, read through the store; `None` for anything else:
+    /// nothing there, a symlink, a submodule or a directory.
+    fn file(&self, value: Option<&TreeValue>) -> Result<Option<(bool, Vec<u8>)>, JjError> {
+        let Some(TreeValue::File { id, executable, .. }) = value else {
+            return Ok(None);
+        };
+        let content = file_content(self.repo.repo.store(), self.path, id)
+            .map_err(|error| store_error(&error))?;
+        Ok(Some((*executable, content.unwrap_or_default())))
+    }
+}
+
+/// For each of `changes`, by bit, the changes of the members that it is
+/// built on, which it comes after in every order ([`OrderWalk::after`]).
+fn built_on_masks(changes: &[FileChange<'_>]) -> Vec<u32> {
+    changes
+        .iter()
+        .map(|change| {
+            changes
+                .iter()
+                .enumerate()
+                .filter(|(_, below)| change.built_on.contains(&below.member))
+                .fold(0, |mask, (index, _)| mask | (1 << index))
+        })
+        .collect()
+}
+
+/// Each file of `several`, the ends of the clean complete orders of
+/// `changes` that give different files, as an ambiguous refusal names it
+/// ([`Undecided::Ambiguous`]): its value's text ([`value_text`]), the count
+/// of those orders, and the smallest of them by the members' names, in
+/// ascending order of that text.
+fn order_results(several: &[OrderEnd], changes: &[FileChange<'_>]) -> Vec<OrderResult> {
+    let mut results: Vec<OrderResult> = several
+        .iter()
+        .map(|(end, orders, first)| OrderResult {
+            value: value_text(end.as_ref()),
+            orders: *orders,
+            first: first
+                .iter()
+                .filter_map(|&index| changes.get(index))
+                .map(|change| change.name.to_owned())
+                .collect(),
+        })
+        .collect();
+    results.sort_unstable();
+    results
+}
+
+/// A file that a clean order gives, as an undecided refusal names it
+/// ([`OrderResult::value`]): `absent`, or `<kind> <mode> <id>`, its kind
+/// (`file`, `symlink`, `submodule` or `tree`), its git mode, and 12 hex
+/// characters of its object id.
+fn value_text(value: Option<&TreeValue>) -> String {
+    let (kind, mode, id) = match value {
+        None => return "absent".to_owned(),
+        Some(TreeValue::File { id, executable, .. }) => (
+            "file",
+            if *executable { "100755" } else { "100644" },
+            id.hex(),
+        ),
+        Some(TreeValue::Symlink(id)) => ("symlink", "120000", id.hex()),
+        Some(TreeValue::GitSubmodule(id)) => ("submodule", "160000", id.hex()),
+        Some(TreeValue::Tree(id)) => ("tree", "040000", id.hex()),
+    };
+    format!("{kind} {mode} {}", short_id(&id))
 }
 
 impl Repo {
@@ -825,6 +1151,60 @@ impl Repo {
         let ancestor = self.commit(ancestor.as_str())?;
         let descendant = self.commit(descendant.as_str())?;
         self.backend_is_ancestor(ancestor.id(), descendant.id())
+    }
+
+    /// [`Self::is_ancestor`] of two commits this repository holds, each named
+    /// by the full id [`Self::resolve_commit`] gave: the index answers by id,
+    /// with no symbol lookup and no store read. A caller that compares many
+    /// held commits pair by pair asks this, where each lookup and read of
+    /// [`Self::is_ancestor`] would miss the store's cache of commits.
+    pub fn is_resolved_ancestor(
+        &self,
+        ancestor: &CommitId,
+        descendant: &CommitId,
+    ) -> Result<bool, JjError> {
+        let id = |commit: &CommitId| {
+            JjCommitId::try_from_hex(commit.as_str()).ok_or_else(|| JjError::Revision {
+                revision: commit.as_str().to_owned(),
+                detail: "not a hex commit id".to_owned(),
+            })
+        };
+        self.backend_is_ancestor(&id(ancestor)?, &id(descendant)?)
+    }
+
+    /// Whether each of `commits` is in `tip`'s history, `tip` itself
+    /// included, in their order: `false` for one this repository does not
+    /// hold, which is in no history it can read. One revset evaluation
+    /// answers for all of them, where [`Self::is_ancestor`] of each would walk
+    /// back from `tip` once per commit ([`Self::revset_ids`]). `tip` is read
+    /// only where one of `commits` is held.
+    pub fn in_history_of(
+        &self,
+        commits: &[&CommitId],
+        tip: &CommitId,
+    ) -> Result<Vec<bool>, JjError> {
+        let held: Vec<Option<JjCommitId>> = commits
+            .iter()
+            .map(|commit| {
+                self.commit(commit.as_str())
+                    .ok()
+                    .map(|held| held.id().clone())
+            })
+            .collect();
+        let ids: Vec<JjCommitId> = held.iter().flatten().cloned().collect();
+        if ids.is_empty() {
+            return Ok(vec![false; commits.len()]);
+        }
+        let tip_id = self.commit(tip.as_str())?.id().clone();
+        let ancestors = self.revset_ids(
+            ResolvedRevsetExpression::commits(ids)
+                .intersection(&ResolvedRevsetExpression::commit(tip_id).ancestors()),
+            tip.as_str(),
+        )?;
+        Ok(held
+            .iter()
+            .map(|id| id.as_ref().is_some_and(|id| ancestors.contains(id)))
+            .collect())
     }
 
     /// What holds `commit` immutable for jj, so that knives does not rewrite
@@ -1571,6 +1951,211 @@ impl Repo {
             block_on(tree.path_value(path)).map_err(|error| store_error(&error))
         };
         Ok(value(first)? == value(second)?)
+    }
+
+    /// Whether `subject` carries at `path` (repository-internal,
+    /// `/`-separated), off the two fast paths, the file of a fix by hand
+    /// whose reference is `reference`, a recorded write, read with
+    /// `members`, the members of the release being checked, each with its
+    /// name, and `adopt`, the adopt's commit with the baseline its fix is
+    /// measured against ([`Self::hold_of`]).
+    pub fn reference_hold(
+        &self,
+        subject: &CommitId,
+        (reference, members): (&CommitId, &[(String, CommitId)]),
+        (path, adopt): (&str, (&CommitId, ResolutionBaseline<'_>)),
+    ) -> Result<ReferenceHold, JjError> {
+        let path = internal_path(path)?;
+        let held = path_value_at(&self.commit(subject.as_str())?.tree(), path)?;
+        self.hold_of(&held, (reference, members), (path, adopt))
+    }
+
+    /// Whether `held`, a subject's value at `path`, carries there the file
+    /// of a fix by hand whose reference is `reference`, by the order rule:
+    /// the caller has read the two fast paths, the replay of the adopt's
+    /// change and the reference's exact file, and neither carries it.
+    ///
+    /// The members that change the path are those of `members` whose tip
+    /// `reference`'s history does not hold and whose base and tip differ
+    /// there ([`Self::file_changes`]). Where none does, or one is a commit
+    /// this repository does not hold, whose change is not read, the file is
+    /// lacked. Where more than [`MAX_ORDERED_MEMBERS`] change it, it is
+    /// undecided ([`Undecided::Bound`]). Otherwise their changes are applied
+    /// one at a time from the reference's value, never as one flattened
+    /// merge, in every order in which each comes after every other such
+    /// member that is an ancestor of it, and members with no such relation
+    /// in any order ([`OrderWalk`]): a step that leaves a conflict ends its
+    /// order, and a member whose base cannot be read leaves no order clean.
+    /// Where the clean complete orders give one value, the file is carried
+    /// where `held` is that value, and lacked otherwise; where they give
+    /// several, it is undecided ([`Undecided::Ambiguous`], [`order_results`]).
+    /// Where no order is clean, it is lacked where the fix is shown undone
+    /// from a baseline file of `adopt`, the adopt's commit with the baseline
+    /// its fix is measured against ([`OrderWalk::fix_undone`]), and
+    /// undecided otherwise ([`Undecided::NoCleanOrder`]).
+    fn hold_of(
+        &self,
+        held: &MergedTreeValue,
+        (reference, members): (&CommitId, &[(String, CommitId)]),
+        (path, adopt): (&RepoPath, (&CommitId, ResolutionBaseline<'_>)),
+    ) -> Result<ReferenceHold, JjError> {
+        let reference = self.commit(reference.as_str())?;
+        let changes = match self.file_changes((&reference, members), path)? {
+            Some(changes) if !changes.is_empty() => changes,
+            _ => return Ok(ReferenceHold::Lacked),
+        };
+        let names = || -> Vec<String> {
+            changes
+                .iter()
+                .map(|change| change.name.to_owned())
+                .collect()
+        };
+        if changes.len() > MAX_ORDERED_MEMBERS {
+            return Ok(ReferenceHold::Undecided(Undecided::Bound(names())));
+        }
+        let Some(steps) = changes
+            .iter()
+            .map(|change| Some(Diff::new(change.base.clone()?, change.at_tip.clone())))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(ReferenceHold::Undecided(Undecided::NoCleanOrder(names())));
+        };
+        let after = built_on_masks(&changes);
+        let mut walk = OrderWalk {
+            repo: self,
+            path,
+            steps: &steps,
+            after: &after,
+            memo: HashMap::new(),
+        };
+        let ends = walk.ends(0, path_value_at(&reference.tree(), path)?)?;
+        Ok(match &*ends {
+            [(end, ..)] if held.as_resolved() == Some(end) => ReferenceHold::Carried,
+            [_] => ReferenceHold::Lacked,
+            [] => {
+                if walk.fix_undone(held, adopt)? {
+                    ReferenceHold::Lacked
+                } else {
+                    ReferenceHold::Undecided(Undecided::NoCleanOrder(names()))
+                }
+            }
+            several => {
+                let results = order_results(several, &changes);
+                ReferenceHold::Undecided(Undecided::Ambiguous(results))
+            }
+        })
+    }
+
+    /// The change at `path` of each of `members` (each with its name) whose
+    /// tip `reference`'s history does not hold and whose base and tip differ
+    /// there, a member whose base there cannot be read among them, in the
+    /// order of their names, so that the smallest order by name is the
+    /// smallest by index ([`OrderWalk::ends`]). Each names the other members
+    /// whose tip that history does not hold that it is built on: each one
+    /// whose tip is an ancestor of its own. A member's base is read from the
+    /// heads of its common ancestors with `reference` and of the tips of the
+    /// members it is built on ([`Self::shared_base_value`]). `None` where a
+    /// member is a commit this repository does not hold: its change is not
+    /// read.
+    fn file_changes<'m>(
+        &self,
+        (reference, members): (&jj_lib::commit::Commit, &'m [(String, CommitId)]),
+        path: &RepoPath,
+    ) -> Result<Option<Vec<FileChange<'m>>>, JjError> {
+        let mut unheld: Vec<(&'m str, jj_lib::commit::Commit)> = Vec::new();
+        for (name, member) in members {
+            let Ok(tip) = self.commit(member.as_str()) else {
+                return Ok(None);
+            };
+            if !unheld.iter().any(|(_, known)| known.id() == tip.id())
+                && !self.backend_is_ancestor(tip.id(), reference.id())?
+            {
+                unheld.push((name.as_str(), tip));
+            }
+        }
+        unheld.sort_by(|(first, one), (second, other)| {
+            first
+                .cmp(second)
+                .then_with(|| one.id().as_bytes().cmp(other.id().as_bytes()))
+        });
+        let mut changes = Vec::new();
+        for (member, (name, tip)) in unheld.iter().enumerate() {
+            let (mut built_on, mut below_tips) = (Vec::new(), Vec::new());
+            for (other, (_, below)) in unheld.iter().enumerate() {
+                if other != member && self.backend_is_ancestor(below.id(), tip.id())? {
+                    built_on.push(other);
+                    below_tips.push(below.id());
+                }
+            }
+            let base = self.shared_base_value((tip, reference), &below_tips, path)?;
+            let at_tip = path_value_at(&tip.tree(), path)?;
+            if base.as_ref() != Some(&at_tip) {
+                changes.push(FileChange {
+                    name,
+                    member,
+                    built_on,
+                    base,
+                    at_tip,
+                });
+            }
+        }
+        Ok(Some(changes))
+    }
+
+    /// The base at `path` of `member`'s change against `reference`, read
+    /// from the heads of one set: their common ancestors, and `built_on`,
+    /// the tip of each other member of the release being checked that is an
+    /// ancestor of `member` and that `reference`'s history does not hold, so
+    /// a change that both members hold counts once. With one head, its value
+    /// there; with several that hold one value there, that value; with
+    /// several that hold different values there, their merge read there
+    /// ([`merge_commit_trees`], over their own common base, as Git's
+    /// recursive merge reads it), then resolved ([`resolve_file_values`]),
+    /// so a head that changed nothing there adds nothing. `None` where the
+    /// base cannot be read: there is no head, or that merge leaves a conflict
+    /// there.
+    fn shared_base_value(
+        &self,
+        (member, reference): (&jj_lib::commit::Commit, &jj_lib::commit::Commit),
+        built_on: &[&JjCommitId],
+        path: &RepoPath,
+    ) -> Result<Option<MergedTreeValue>, JjError> {
+        let index = self.repo.index();
+        let unread = |detail: String| JjError::Revision {
+            revision: member.id().hex(),
+            detail,
+        };
+        let (member_id, reference_id) = (
+            std::slice::from_ref(member.id()),
+            std::slice::from_ref(reference.id()),
+        );
+        let ancestors = block_on(index.common_ancestors(member_id, reference_id))
+            .map_err(|error| unread(error.to_string()))?;
+        let mut candidates = ancestors.iter().chain(built_on.iter().copied());
+        let heads =
+            block_on(index.heads(&mut candidates)).map_err(|error| unread(error.to_string()))?;
+        let (mut commits, mut values) = (Vec::new(), Vec::new());
+        for head in &heads {
+            let commit = self
+                .repo
+                .store()
+                .get_commit(head)
+                .map_err(|error| store_error(&error))?;
+            values.push(path_value_at(&commit.tree(), path)?);
+            commits.push(commit);
+        }
+        let Some((first, rest)) = values.split_first() else {
+            return Ok(None);
+        };
+        if rest.iter().all(|value| value == first) {
+            return Ok(Some(first.clone()));
+        }
+        let merged = block_on(merge_commit_trees(self.repo.as_ref(), &commits))
+            .map_err(|error| store_error(&error))?;
+        let value = path_value_at(&merged, path)?;
+        let resolved = block_on(resolve_file_values(self.repo.store(), path, value))
+            .map_err(|error| store_error(&error))?;
+        Ok(resolved.is_resolved().then_some(resolved))
     }
 
     /// Whether `revision` holds a conflict at `path` (repository-internal,
@@ -2608,6 +3193,12 @@ fn stored_value(
     })
 }
 
+/// What `tree` holds at `path`: a file, symlink, directory or conflict, or
+/// nothing.
+fn path_value_at(tree: &MergedTree, path: &RepoPath) -> Result<MergedTreeValue, JjError> {
+    block_on(tree.path_value(path)).map_err(|error| store_error(&error))
+}
+
 /// `path` as a repository-internal path, `/`-separated.
 fn internal_path(path: &str) -> Result<&RepoPath, JjError> {
     RepoPath::from_internal_string(path).map_err(|error| JjError::Revision {
@@ -3413,14 +4004,33 @@ pub enum Measured<'a> {
     /// so what the source resolved over a carrier becomes its own change and
     /// the duplicate keeps it.
     WithoutCarriers(&'a [CommitId]),
+    /// The merge of these commits: every member of a release that holds
+    /// members it does not merge as parents
+    /// ([`crate::release_model::ReleaseReading::measured`]). For a release
+    /// of plain commits they are the members its record keeps, its carrier's
+    /// recorded members, none of them a parent of the source; for a release
+    /// that merges a member onto its carrier, its member parents and the
+    /// members its record keeps through that carrier. The source is first
+    /// written again on them with its own tree, so its own change is what it
+    /// holds over their merge: the plain commits' change over the carrier's
+    /// tree, with what the carrier resolved over its members, or what the
+    /// release resolved over its members; and the duplicate keeps it, as it
+    /// keeps a fix by hand over a carrier. No plain commit and no carrier is
+    /// a parent of what is written.
+    Against(&'a [CommitId]),
 }
 
 impl Measured<'_> {
-    /// `source`'s parents that its own change is measured against
-    /// ([`duplicated_from`]).
-    fn parents(self, source: &jj_lib::commit::Commit) -> Vec<JjCommitId> {
+    /// `source`'s parents, or the commits in `repo` that its own change is
+    /// measured against ([`duplicated_from`]).
+    fn parents(
+        self,
+        repo: &Repo,
+        source: &jj_lib::commit::Commit,
+    ) -> Result<Vec<JjCommitId>, JjError> {
         match self {
-            Self::WithoutCarriers(carriers) => without_carriers(source, carriers),
+            Self::WithoutCarriers(carriers) => Ok(without_carriers(source, carriers)),
+            Self::Against(members) => Ok(resolved_parents(repo, members)?.1),
         }
     }
 }
@@ -3587,7 +4197,7 @@ fn built_release(
         });
     };
     let source = repo.commit(source.as_str())?;
-    let measured = write.measured.parents(&source);
+    let measured = write.measured.parents(repo, &source)?;
     let (written, unions, _) =
         duplicated_from(tx, (&source, write.message), measured, (&parent_ids, None))?;
     Ok(BuiltRelease {
@@ -4096,20 +4706,29 @@ type Duplicated = (
 );
 
 /// [`duplicated_release`] of `source`, its own change measured against the
-/// merge of `measured`: its parents less its carriers ([`without_carriers`]).
+/// merge of `measured` ([`Measured`]): its parents less its carriers
+/// ([`without_carriers`]), or every member of a release that holds members
+/// it does not merge as parents: the members that the record of a release
+/// of plain commits keeps, or the member parents and the members that the
+/// record of a release that merges a member onto its carrier keeps through
+/// it.
 ///
 /// A duplicate replays the source's own change, its tree against the merge
 /// of its parents, onto the new parents. With a carrier among those parents
 /// the merge already holds every resolution the carrier holds, so the
 /// source's own change is empty there and a duplicate onto the members alone
-/// loses them. So a source whose parents are not `measured` is first written
-/// again as an in-between commit on `measured` with its own tree, description
-/// and author, which makes those resolutions its own change; that commit is
+/// loses them; a release of plain commits has its plain commits as parents,
+/// and a duplicate onto its members would lose every plain commit's change
+/// but the last; and a release that keeps members through its carrier holds
+/// what it resolved over them only over that carrier. So a source whose
+/// parents are not `measured` is first written again as an in-between
+/// commit on `measured` with its own tree, description and author, which
+/// makes those resolutions, or that change, its own change; that commit is
 /// duplicated; and it is recorded abandoned in the same transaction, so the
 /// write still leaves one new visible commit. A new commit, never a rewrite
 /// of the source: a rewrite would record the source rewritten and move
-/// everything resting on it, a working copy included. `parents` are the
-/// new parents, as [`duplicated_release`] takes them.
+/// everything resting on it, a working copy included. `parents` are the new
+/// parents, as [`duplicated_release`] takes them.
 fn duplicated_from(
     tx: &mut Transaction,
     (source, message): (&jj_lib::commit::Commit, Option<&str>),
@@ -4589,6 +5208,19 @@ impl Candidate {
             block_on(self.commit.tree().path_value(path)).map_err(|error| store_error(&error))?;
         let wanted = block_on(theirs.path_value(path)).map_err(|error| store_error(&error))?;
         Ok(held == wanted)
+    }
+
+    /// [`Repo::reference_hold`] with the candidate as the subject, read
+    /// from its tree in its scratch transaction.
+    pub fn reference_hold(
+        &self,
+        (reference, members): (&CommitId, &[(String, CommitId)]),
+        (path, adopt): (&str, (&CommitId, ResolutionBaseline<'_>)),
+    ) -> Result<ReferenceHold, JjError> {
+        let path = internal_path(path)?;
+        let held = path_value_at(&self.commit.tree(), path)?;
+        self.repo
+            .hold_of(&held, (reference, members), (path, adopt))
     }
 
     /// Paths whose content differs between `previous` and the candidate.
@@ -5935,6 +6567,10 @@ pub fn forget_workspace(repo: &Path, name: &str) -> Result<(), JjError> {
 pub struct WorkingCopySnapshot {
     pub change: String,
     pub commit: String,
+    /// Whether that commit is empty and has no description: jj abandons such
+    /// a working copy when it forgets its workspace, unless something else
+    /// holds it, and keeps every other one.
+    pub discardable: bool,
 }
 
 impl std::fmt::Display for WorkingCopySnapshot {
@@ -5946,6 +6582,9 @@ impl std::fmt::Display for WorkingCopySnapshot {
 /// Snapshots the working copy at `directory` into its working-copy commit and
 /// names that commit, so a workspace about to be forgotten or removed keeps
 /// every edit made there.
+///
+/// It also reads whether jj may abandon that commit when the workspace is
+/// forgotten ([`WorkingCopySnapshot::discardable`]).
 ///
 /// Errs when jj cannot snapshot (a stale working copy, a lock it cannot take),
 /// and when it says anything is wrong while succeeding: jj reports a snapshot
@@ -5977,15 +6616,22 @@ pub fn snapshot_workspace(directory: &Path) -> Result<WorkingCopySnapshot, JjErr
             "-r",
             "@",
             "-T",
-            r#"change_id.short(12) ++ " " ++ commit_id.short(12)"#,
+            r#"change_id.short(12) ++ " " ++ commit_id.short(12) ++ " "
+                ++ if(empty, if(description, "described", "discardable"), "changed")"#,
         ],
     )?;
-    let (change, commit) = ids.trim().split_once(' ').ok_or_else(|| JjError::Parse {
-        detail: format!("working-copy ids of {shown}: {ids:?}"),
-    })?;
+    let mut words = ids.split_whitespace();
+    let (Some(change), Some(commit), Some(kind), None) =
+        (words.next(), words.next(), words.next(), words.next())
+    else {
+        return Err(JjError::Parse {
+            detail: format!("working-copy ids of {shown}: {ids:?}"),
+        });
+    };
     Ok(WorkingCopySnapshot {
         change: change.to_owned(),
         commit: commit.to_owned(),
+        discardable: kind == "discardable",
     })
 }
 

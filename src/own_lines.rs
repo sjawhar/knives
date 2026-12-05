@@ -746,6 +746,24 @@ fn line_hunks(old: &[u8], new: &[u8]) -> Vec<Hunk> {
         .collect()
 }
 
+/// Whether the change from `start` to `held` touches the change from
+/// `start` to `changed`.
+///
+/// Both are read as line diffs from `start` ([`line_hunks`]): the hunks of
+/// `start` to `changed`, and the hunks of `start` to `held`. Each hunk is
+/// read as a half-open range `[a, b)` of `start`'s lines, an insertion as
+/// the empty range at its place. They touch where a hunk of one meets a
+/// hunk of the other ([`meet`]): their ranges overlap, or meet at an end
+/// (`a1 <= b2 && a2 <= b1`), so an insertion at a place meets any hunk that
+/// starts or ends there, and two adjacent hunks touch, whether either
+/// inserts, removes or replaces lines.
+pub fn touches_change(start: &[u8], changed: &[u8], held: &[u8]) -> bool {
+    let fix_hunks = line_hunks(start, changed);
+    line_hunks(start, held)
+        .iter()
+        .any(|hunk| fix_hunks.iter().any(|fix| meet(&hunk.old, &fix.old)))
+}
+
 /// The byte offset where each line of `text` starts.
 fn line_starts(text: &[u8]) -> Vec<usize> {
     text.split_inclusive(|byte| *byte == b'\n')

@@ -746,3 +746,70 @@ fn a_stale_claim_copy_keeps_the_release_and_finish_removes_it() {
         "{out}"
     );
 }
+
+#[test]
+fn finish_of_a_release_claim_run_inside_its_workspace_sweeps_earlier_writes() {
+    // Given: the fixture of
+    // `finish_abandons_an_earlier_write_the_claims_working_copy_left_behind`:
+    // a hand change on R adopted, then a third member included from the
+    // claim's workspace, which keeps the adopted commit for the claim's
+    // working copy.
+    let (lab, home, claim, adopted) = hand_resolved_release();
+    third_member(&lab, "gamma.txt");
+    let included = release_ran_in(&lab, &home, &claim, &["include", "feat/gamma"]);
+    assert!(
+        included.contains(&kept_by_the_write(&adopted))
+            && included.contains(&format!("the working copy of {CLAIM}")),
+        "{included}"
+    );
+    assert!(is_visible(&lab, &adopted), "{included}");
+
+    // When: `finish` runs with the claim workspace as its current directory.
+    let finished = lab::knives_command(
+        &claim,
+        home.path(),
+        lab.temp_path(),
+        &["--text", "finish", RELEASE, "--repo", "demo"],
+    )
+    .env("KNIVES_OWNER", OWNER)
+    .output()
+    .expect("run knives");
+
+    // Then: it exits 0, prints no "could not sweep" line, prints
+    // `abandoned_by_finish` of the adopted commit, and hides that commit.
+    let out = text(&finished);
+    assert_eq!(finished.status.code(), Some(0), "{out}");
+    assert!(
+        !out.contains("could not sweep"),
+        "the adopted commit is visible after the line: {}\n{out}",
+        is_visible(&lab, &adopted)
+    );
+    assert!(
+        stdout(&finished).contains(&abandoned_by_finish(&adopted)),
+        "{out}"
+    );
+    assert!(!is_visible(&lab, &adopted), "{out}");
+}
+
+#[test]
+fn finish_does_not_say_it_keeps_a_working_copy_jj_abandoned_as_empty() {
+    // Given: R cut and claimed, whose claim workspace's working copy is an
+    // empty, undescribed commit on the root commit.
+    let (lab, home) = cut_release();
+    let started = start(&lab, &home, RELEASE);
+    assert!(started.status.success(), "{}", text(&started));
+    let claim = workspace(&lab, CLAIM);
+    let working_copy = CommitId::new(lab.revision(&claim, "@", "commit_id"));
+    assert!(empty_working_copy(&lab, &claim));
+
+    // When: the claim is finished from the checkout.
+    let finished = finish(&lab, &home);
+
+    // Then: it exits 0, jj abandons the empty working copy when `finish`
+    // forgets the workspace, and `finish` prints no "its working copy is kept
+    // as" line.
+    let out = text(&finished);
+    assert_eq!(finished.status.code(), Some(0), "{out}");
+    assert!(!is_visible(&lab, &working_copy), "{out}");
+    assert!(!out.contains("its working copy is kept as"), "{out}");
+}

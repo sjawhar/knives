@@ -1267,7 +1267,7 @@ impl UnpushedCut {
 /// A fixed release branch cut by knives and pushed; then the branch composed
 /// by hand of the previous cut, `feat/alpha`, `feat/beta` and `feat/gamma`;
 /// then a cut of the three members alone that the publish remote's history
-/// does not hold, as Cut8's dc16713e. A fixed branch's cut now records only
+/// does not hold. A fixed branch's cut now records only
 /// the publish remote's commit, so that cut is made by pushing a composition
 /// afresh of the three members and recording it, then pushing the
 /// composition by hand over it: the remote's history no longer holds it.
@@ -1532,6 +1532,777 @@ fn a_fixed_cut_with_corrects_records_the_newer_of_two_unrecorded_releases_over_t
     assert_eq!(commit_at(lab, "integration"), p9);
 }
 
+/// The commit `revision` resolves to in the checkout `clone`.
+fn commit_in(clone: &std::path::Path, revision: &str) -> knives::ids::CommitId {
+    Repo::open(clone)
+        .expect("open the clone")
+        .resolve_commit(revision)
+        .expect("resolve the revision")
+}
+
+/// Record an edit event of `integration` in `home`'s ledger with knives' own
+/// `Scribe` and `Draft`, in the shape `include` and `adopt` write one, from
+/// `clone`, the checkout that holds `commit`, the write. Its text says
+/// `delta` (`included …`, or `adopted: replaces the recorded …`); its
+/// evidence is the commit, then each of `members` (its branch and commit),
+/// then `carrier`, its fast-forward parent, where it has one, which its
+/// parent set records under the carrier label.
+fn append_edit_event(
+    (clone, home): (&std::path::Path, &tempfile::TempDir),
+    (commit, delta): (&knives::ids::CommitId, &str),
+    (members, carrier): (
+        &[(&str, knives::ids::CommitId)],
+        Option<&knives::ids::CommitId>,
+    ),
+) {
+    let change = Repo::open(clone)
+        .expect("open the clone")
+        .change_id_of(commit.as_str())
+        .expect("change id of the write");
+    let mut provenance: Vec<(String, knives::ids::CommitId)> = members
+        .iter()
+        .map(|(branch, member)| ((*branch).to_owned(), member.clone()))
+        .collect();
+    let mut parents: Vec<knives::ledger::RecordedParent> = members
+        .iter()
+        .map(|(branch, member)| knives::ledger::RecordedParent {
+            commit: member.as_str().to_owned(),
+            branches: vec![(*branch).to_owned()],
+        })
+        .collect();
+    if let Some(carrier) = carrier {
+        let label = knives::release_model::carrier_label("integration");
+        parents.push(knives::ledger::RecordedParent {
+            commit: carrier.as_str().to_owned(),
+            branches: vec![label.clone()],
+        });
+        provenance.push((label, carrier.clone()));
+    }
+    let text = format!(
+        "edited integration as {} (change {}) with {} parent(s): {delta}; parents: {}",
+        commit.short(),
+        change.short(),
+        provenance.len(),
+        knives::release_model::members_event_text(&provenance)
+    );
+    knives::ledger::Scribe::new(
+        knives::ledger::Ledger::at(home.path().join("ledger").join("demo")),
+        knives::ids::UpstreamName::new("demo"),
+        clone.to_owned(),
+        "fixture".to_owned(),
+    )
+    .record(&knives::ledger::Draft {
+        evidence: std::iter::once(commit)
+            .chain(provenance.iter().map(|(_, parent)| parent))
+            .map(|recorded| recorded.as_str().to_owned())
+            .collect(),
+        parents,
+        ..knives::ledger::Draft::event(Some("integration"), text, None)
+    })
+    .expect("append the edit event");
+}
+
+/// The delta of an adopt event that replaces `replaced`, a recorded write
+/// (its kind, `cut` or `edit`, and its commit), and is measured against it,
+/// as `adopt` writes one; `parts` follow its baseline.
+fn adopted_delta((kind, replaced): (&str, &knives::ids::CommitId), parts: &str) -> String {
+    format!(
+        "adopted: replaces the recorded {kind} {0}; measured against the recorded {kind} {0}; \
+         {parts}",
+        replaced.short()
+    )
+}
+
+/// A fixed release branch whose newest recorded write ends a chain of writes
+/// that its publish remote never held ([`adopt_chain_lab`]).
+struct AdoptChain {
+    lab: Lab,
+    home: tempfile::TempDir,
+    /// The first cut, which the publish remote's history holds.
+    cut: knives::ids::CommitId,
+    /// The publish remote's commit of the branch, which no event records.
+    published: knives::ids::CommitId,
+    /// The chain, newest first: the adopt this clone holds and nothing keeps
+    /// visible, then each write it replaces, directly or through another
+    /// adopt, which only the other clone holds.
+    chain: Vec<knives::ids::CommitId>,
+}
+
+/// `release-candidate`, in the lab's second clone, made a fast-forward of
+/// `published` (its `members`, then `published`, one more parent) and
+/// pushed, the working copy off it. Returns its commit.
+fn fast_forward_elsewhere(
+    lab: &Lab,
+    members: &[(&str, knives::ids::CommitId)],
+    published: &knives::ids::CommitId,
+) -> knives::ids::CommitId {
+    lab.jj_at(&lab.second, ["git", "fetch", "--remote", "origin"]);
+    let mut rebase = vec!["rebase", "-r", "release-candidate"];
+    for (_, member) in members {
+        rebase.extend(["-d", member.as_str()]);
+    }
+    rebase.extend(["-d", published.as_str()]);
+    lab::jj_in(&lab.second, &rebase);
+    lab.jj_at(&lab.second, ["new", "-r", "main@origin"]);
+    lab.jj_at(
+        &lab.second,
+        [
+            "git",
+            "push",
+            "--remote",
+            "origin",
+            "--bookmark",
+            "release-candidate",
+        ],
+    );
+    commit_in(&lab.second, "release-candidate")
+}
+
+/// [`first_fixed_cut`] W0; then, in the second clone, as another session's
+/// machine, a chain of writes of `integration` that the publish remote never
+/// held, each recorded in the shape its verb writes it. Where `edit`, E: an
+/// `include` of `feat/delta`, a merge of `feat/alpha`, `feat/beta` and
+/// `feat/delta`, which names no write it replaces. A1: that commit, or with
+/// no edit a merge of W0's members, fixed by hand in place and adopted; it
+/// replaces E, or with no edit W0. Then `integration` published outside
+/// knives as P, a merge of W0 and `feat/gamma` that no event records. A2: A1
+/// made a fast-forward of P and adopted, which replaces A1, pushed as
+/// `release-candidate`. The work checkout fetches A2, forgets
+/// `release-candidate` and abandons A2, so nothing keeps it visible; it
+/// never holds E or A1.
+fn adopt_chain_lab(edit: bool) -> AdoptChain {
+    let (lab, home, cut) = first_fixed_cut();
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    let mut members = vec![
+        ("feat/alpha", commit_at(&lab, "feat/alpha")),
+        ("feat/beta", commit_at(&lab, "feat/beta")),
+    ];
+    if edit {
+        lab.branch("feat/delta", "delta.txt", "delta\n");
+        members.push(("feat/delta", commit_at(&lab, "feat/delta")));
+    }
+    for (branch, _) in &members {
+        lab.push_branch(branch);
+    }
+    let other = (lab.second.as_path(), &home);
+    lab.jj_at(other.0, ["git", "fetch", "--remote", "origin"]);
+    let mut compose = vec!["new"];
+    for (_, member) in &members {
+        compose.extend(["-r", member.as_str()]);
+    }
+    compose.extend(["-m", "integration, written in another clone"]);
+    lab::jj_in(other.0, &compose);
+    lab.jj_at(
+        other.0,
+        ["bookmark", "create", "release-candidate", "-r", "@"],
+    );
+    let mut chain = Vec::new();
+    let replaced = if edit {
+        let edited = commit_in(other.0, "release-candidate");
+        let delta = "included feat/delta (a member to carry)";
+        append_edit_event(other, (&edited, delta), (&members, None));
+        chain.push(edited.clone());
+        ("edit", edited)
+    } else {
+        ("cut", cut.clone())
+    };
+    std::fs::write(other.0.join("fix.txt"), "fixed by hand\n").expect("fix by hand");
+    lab.jj_at(other.0, ["describe", "-m", "integration, fixed by hand"]);
+    let fixed = commit_in(other.0, "release-candidate");
+    let beyond = "changed beyond the baseline's conflicts: fix.txt (why: a fix by hand)";
+    let delta = adopted_delta((replaced.0, &replaced.1), beyond);
+    append_edit_event(other, (&fixed, &delta), (&members, None));
+    chain.push(fixed.clone());
+    compose_integration(&lab, &["integration", "feat/gamma"]);
+    let published = publish_integration(&lab);
+    let newest = fast_forward_elsewhere(&lab, &members, &published);
+    let onto = format!(
+        "why: fast-forward onto the published head {0}; carriers: {0}",
+        published.short()
+    );
+    let delta = adopted_delta(("edit", &fixed), &onto);
+    append_edit_event(other, (&newest, &delta), (&members, Some(&published)));
+    chain.push(newest.clone());
+    chain.reverse();
+    lab.fetch_work();
+    assert_eq!(
+        commit_at(&lab, "release-candidate@origin"),
+        newest,
+        "fixture: this clone fetched the newest adopt"
+    );
+    lab.jj_work([
+        "bookmark",
+        "forget",
+        "--include-remotes",
+        "release-candidate",
+    ]);
+    lab.jj_work(["abandon", newest.as_str()]);
+    let work = Repo::open(lab.work_path()).expect("open the work checkout");
+    assert!(
+        !work.is_visible(&newest).expect("read what is visible"),
+        "fixture: nothing keeps the newest adopt visible"
+    );
+    for earlier in &chain[1..] {
+        assert!(
+            work.resolve_commit(earlier.as_str()).is_err(),
+            "fixture: this clone does not hold {}",
+            earlier.short()
+        );
+    }
+    assert_eq!(
+        newest_integration_event(&home).evidence.first(),
+        Some(&newest.as_str().to_owned()),
+        "fixture: the newest adopt is the newest recorded write"
+    );
+    AdoptChain {
+        lab,
+        home,
+        cut,
+        published,
+        chain,
+    }
+}
+
+/// The fork's ledger entries, read anew.
+fn ledger_entries(home: &tempfile::TempDir) -> Vec<knives::ledger::Entry> {
+    knives::ledger::Ledger::at(home.path().join("ledger").join("demo"))
+        .read()
+        .expect("read ledger")
+        .entries
+}
+
+/// The recorded writes of `integration` that no event withdraws, newest
+/// first, as the fork's ledger holds them when it is read anew.
+fn integration_writes(home: &tempfile::TempDir) -> Vec<knives::ids::CommitId> {
+    knives::release_model::recorded_write_events(&ledger_entries(home), "integration")
+        .map(|(_, write)| write.commit)
+        .collect()
+}
+
+/// Assert that `corrected`, a cut with `--corrects` over a ledger that held
+/// `before` entries, was not refused and recorded `state`'s published
+/// commit after its first cut. A refusal's message gives its output, how
+/// many entries the ledger holds and `integration`'s recorded writes.
+fn assert_chain_corrected(corrected: &std::process::Output, state: &AdoptChain, before: usize) {
+    let out = both_streams(corrected);
+    assert_ne!(
+        corrected.status.code(),
+        Some(3),
+        "{out}\nthe ledger held {before} entries and holds {}; integration's recorded writes, \
+         newest first: {:?}",
+        ledger_len(&state.home),
+        integration_writes(&state.home)
+    );
+    assert!(
+        out.contains(&format!(
+            "demo: recorded published composition integration@origin ({}) as the cut; previous \
+             recorded cut integration was {}",
+            state.published.short(),
+            state.cut.short()
+        )),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_fixed_cut_with_corrects_withdraws_an_adopt_chain_whose_earlier_commits_this_clone_does_not_hold()
+ {
+    // Given: [`adopt_chain_lab`] with its edit: the newest
+    // recorded write is an adopt that replaces an adopt, which replaces an
+    // edit, which names no write it replaces. The publish remote held none
+    // of the three, and this clone holds only the newest, which nothing
+    // keeps visible.
+    let state = adopt_chain_lab(true);
+    let (lab, home, before) = (&state.lab, &state.home, ledger_len(&state.home));
+    let (published, newest) = (&state.published, &state.chain[0]);
+
+    // When: the cut runs with --corrects naming the newest adopt.
+    let corrected = knives_release(lab, home, &["cut", "--corrects", newest.as_str()]);
+
+    // Then: it is not refused for the adopt that the newest one replaced,
+    // which this clone does not hold, and records the published commit.
+    assert_chain_corrected(&corrected, &state, before);
+    // And: its output names each write it withdrew, with `feat/delta`, which
+    // only the chain held and the published commit does not carry.
+    let (out, delta) = (both_streams(&corrected), commit_at(lab, "feat/delta"));
+    for withdrawn in &state.chain {
+        assert!(
+            out.contains(&format!(
+                "demo: withdrew integration's recorded write (an edit) {}: integration@origin \
+                 never held it, and the cut of {p} records the published commit in its place; \
+                 {p} does not carry 1 member(s) of it: feat/delta@{}\n",
+                withdrawn.short(),
+                delta.short(),
+                p = published.short()
+            )),
+            "{out}"
+        );
+    }
+    // And: the ledger holds a withdrawal of each, the newest first, the
+    // write first in its evidence, then the cut.
+    let entries = ledger_entries(home);
+    assert_eq!(entries.len(), before + 4, "{out}");
+    for (entry, withdrawn) in entries[before..].iter().zip(&state.chain) {
+        assert_eq!(
+            entry.evidence,
+            [withdrawn.as_str().to_owned(), published.as_str().to_owned()],
+            "{}",
+            entry.text
+        );
+    }
+    // And: read again, the ledger's recorded writes hold none of the three,
+    // and the newest is the record of the published commit, over the first
+    // cut; the audit finds no drift, and the bookmark stays.
+    let writes = integration_writes(home);
+    for withdrawn in &state.chain {
+        assert!(!writes.contains(withdrawn), "{withdrawn:?}: {writes:?}");
+    }
+    assert_eq!(writes, [published.clone(), state.cut.clone()]);
+    let drifts = release_drifts(lab, home);
+    assert!(drifts.is_empty(), "{drifts:?}");
+    assert_eq!(commit_at(lab, "integration"), *published);
+}
+
+#[test]
+fn a_fixed_cut_with_corrects_stops_its_chain_at_a_write_the_release_branch_holds() {
+    // Given: [`adopt_chain_lab`] with no edit: the newest recorded write is
+    // an adopt that replaces an adopt, which this clone does not hold and
+    // which replaces the first cut, a write the publish remote's history
+    // holds.
+    let state = adopt_chain_lab(false);
+    let (lab, home, before) = (&state.lab, &state.home, ledger_len(&state.home));
+    let (published, cut) = (&state.published, &state.cut);
+    assert_eq!(state.chain.len(), 2, "fixture: two adopts over the cut");
+
+    // When: the cut runs with --corrects naming the newest adopt.
+    let corrected = knives_release(lab, home, &["cut", "--corrects", state.chain[0].as_str()]);
+
+    // Then: it records the published commit, and its output names the two
+    // adopts it withdrew, each of whose members the published commit
+    // carries.
+    assert_chain_corrected(&corrected, &state, before);
+    let out = both_streams(&corrected);
+    for withdrawn in &state.chain {
+        assert!(
+            out.contains(&format!(
+                "demo: withdrew integration's recorded write (an edit) {}: integration@origin \
+                 never held it, and the cut of {p} records the published commit in its place; \
+                 {p} carries every member of it\n",
+                withdrawn.short(),
+                p = published.short()
+            )),
+            "{out}"
+        );
+    }
+    // And: the chain stops at the first cut: no event withdraws it, and it
+    // stays a recorded write, under the record of the published commit.
+    let entries = ledger_entries(home);
+    assert_eq!(entries.len(), before + 3, "{out}");
+    let withdrawals: Vec<knives::ids::CommitId> = entries
+        .iter()
+        .filter_map(|entry| knives::release_model::withdrawn_write(entry, "integration"))
+        .collect();
+    assert_eq!(withdrawals, state.chain, "{out}");
+    assert!(
+        !out.contains(&format!(
+            "withdrew integration's recorded write (a cut) {}",
+            cut.short()
+        )),
+        "{out}"
+    );
+    assert_eq!(integration_writes(home), [published.clone(), cut.clone()]);
+    assert_eq!(commit_at(lab, "integration"), *published);
+}
+
+/// An unpublished adopt on top of [`first_fixed_cut`] W0 that the publish
+/// remote never held, then a release of plain commits P published by hand
+/// as two commits of one parent each on W0 and tagged (the publish head);
+/// the adopt is abandoned so nothing keeps it visible. Returns the lab, its
+/// home, W0, the unpublished adopt and P.
+fn adopt_and_plain_commits_lab() -> (
+    Lab,
+    tempfile::TempDir,
+    knives::ids::CommitId,
+    knives::ids::CommitId,
+    knives::ids::CommitId,
+) {
+    let (lab, home, cut) = first_fixed_cut();
+    let members = vec![
+        ("feat/alpha", commit_at(&lab, "feat/alpha")),
+        ("feat/beta", commit_at(&lab, "feat/beta")),
+    ];
+    for (branch, _) in &members {
+        lab.push_branch(branch);
+    }
+    let other = (lab.second.as_path(), &home);
+    lab.jj_at(other.0, ["git", "fetch", "--remote", "origin"]);
+    let mut compose = vec!["new"];
+    for (_, member) in &members {
+        compose.extend(["-r", member.as_str()]);
+    }
+    compose.extend(["-m", "integration, fixed by hand in another clone"]);
+    lab::jj_in(other.0, &compose);
+    std::fs::write(other.0.join("fix.txt"), "fixed by hand\n").expect("fix by hand");
+    lab.jj_at(
+        other.0,
+        ["bookmark", "create", "release-candidate", "-r", "@"],
+    );
+    lab.jj_at(other.0, ["new", "-r", "main@origin"]);
+    lab.jj_at(
+        other.0,
+        [
+            "git",
+            "push",
+            "--remote",
+            "origin",
+            "--bookmark",
+            "release-candidate",
+        ],
+    );
+    let adopt = commit_in(other.0, "release-candidate");
+    let beyond = "changed beyond the baseline's conflicts: fix.txt (why: a fix by hand)";
+    let delta = adopted_delta(("cut", &cut), beyond);
+    append_edit_event(other, (&adopt, &delta), (&members, None));
+
+    // Publish P as two commits of one parent each on W0, and tag it.
+    lab.jj_work(["new", "-r", cut.as_str(), "-m", "plain fix one"]);
+    std::fs::write(lab.work_path().join("plain-one.txt"), "one\n").expect("write plain-one.txt");
+    lab.jj_work(["new", "-r", "@", "-m", "plain fix two"]);
+    std::fs::write(lab.work_path().join("plain-two.txt"), "two\n").expect("write plain-two.txt");
+    lab.jj_work(["bookmark", "set", "integration", "-r", "@"]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let head = publish_integration(&lab);
+    lab.jj_work(["tag", "set", "v1.0.0-int.1", "-r", head.as_str()]);
+
+    lab.fetch_work();
+    assert_eq!(
+        commit_at(&lab, "release-candidate@origin"),
+        adopt,
+        "fixture: this clone fetched the unpublished adopt"
+    );
+    lab.jj_work([
+        "bookmark",
+        "forget",
+        "--include-remotes",
+        "release-candidate",
+    ]);
+    lab.jj_work(["abandon", adopt.as_str()]);
+    let work = Repo::open(lab.work_path()).expect("open work checkout");
+    assert!(
+        !work.is_visible(&adopt).expect("read visibility"),
+        "fixture: nothing keeps the adopt visible"
+    );
+    assert_eq!(
+        newest_integration_event(&home).evidence.first(),
+        Some(&adopt.as_str().to_owned()),
+        "fixture: the adopt is the newest recorded write"
+    );
+    (lab, home, cut, adopt, head)
+}
+
+#[test]
+fn a_fixed_cut_with_corrects_records_a_published_head_of_plain_commits_in_place_of_the_chain() {
+    // Given: [`adopt_and_plain_commits_lab`]: W0 is cut and pushed; the
+    // newest recorded write is an unpublished adopt that nothing keeps
+    // visible; the published head P is two plain commits on W0, tagged.
+    let (lab, home, cut, adopt, head) = adopt_and_plain_commits_lab();
+    let before = ledger_len(&home);
+
+    // When: `cut --corrects <adopt>` runs.
+    let corrected = knives_release(&lab, &home, &["cut", "--corrects", adopt.as_str()]);
+    let out = both_streams(&corrected);
+
+    // Then: it withdraws the adopt and records the head as a cut of plain
+    // commits: one withdrawal event and one cut event at `head`, whose
+    // carrier is W0; after the ledger is opened again,
+    // `recorded_write_events` no longer holds the adopt.
+    assert_ne!(corrected.status.code(), Some(3), "{out}");
+    let entries = ledger_entries(&home);
+    assert_eq!(entries.len(), before + 2, "{out}");
+    assert_eq!(
+        knives::release_model::withdrawn_write(&entries[before], "integration"),
+        Some(adopt.clone()),
+        "{:?}",
+        entries[before]
+    );
+    let recorded = &entries[before + 1];
+    assert!(
+        recorded.text.starts_with("cut integration as "),
+        "{recorded:?}"
+    );
+    assert_eq!(
+        recorded.evidence.first(),
+        Some(&head.as_str().to_owned()),
+        "{recorded:?}"
+    );
+    assert!(records_carrier(recorded, &cut), "{recorded:?}");
+    let writes = integration_writes(&home);
+    assert!(!writes.contains(&adopt), "{writes:?}");
+    assert_eq!(writes, [head.clone(), cut]);
+    assert_eq!(commit_at(&lab, "integration"), head);
+}
+
+/// [`adopt_and_plain_commits_lab`] with one more member and a lost line: W0,
+/// a cut of `feat/alpha` (`alpha one`, `alpha two`) and `feat/beta`, pushed;
+/// then an adopt of W0's members and `feat/gamma` made in another clone,
+/// which the publish remote never held, abandoned here; then P, published
+/// by hand as two commits of one parent each on W0 and tagged, the second
+/// of which drops `alpha two`. Returns the lab, its home, the adopt, P and
+/// `feat/gamma`.
+fn adopt_of_one_more_member_and_plain_commits_lab() -> (
+    Lab,
+    tempfile::TempDir,
+    knives::ids::CommitId,
+    knives::ids::CommitId,
+    knives::ids::CommitId,
+) {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let home = fixed_release_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "{}", both_streams(&first));
+    let cut = publish_integration(&lab);
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    let gamma = commit_at(&lab, "feat/gamma");
+    let members = vec![
+        ("feat/alpha", commit_at(&lab, "feat/alpha")),
+        ("feat/beta", commit_at(&lab, "feat/beta")),
+        ("feat/gamma", gamma.clone()),
+    ];
+    for (branch, _) in &members {
+        lab.push_branch(branch);
+    }
+    let other = (lab.second.as_path(), &home);
+    lab.jj_at(other.0, ["git", "fetch", "--remote", "origin"]);
+    let mut compose = vec!["new"];
+    for (_, member) in &members {
+        compose.extend(["-r", member.as_str()]);
+    }
+    compose.extend(["-m", "integration, fixed by hand in another clone"]);
+    lab::jj_in(other.0, &compose);
+    std::fs::write(other.0.join("fix.txt"), "fixed by hand\n").expect("fix by hand");
+    lab.jj_at(
+        other.0,
+        ["bookmark", "create", "release-candidate", "-r", "@"],
+    );
+    lab.jj_at(other.0, ["new", "-r", "main@origin"]);
+    lab.jj_at(
+        other.0,
+        [
+            "git",
+            "push",
+            "--remote",
+            "origin",
+            "--bookmark",
+            "release-candidate",
+        ],
+    );
+    let adopt = commit_in(other.0, "release-candidate");
+    let beyond = "changed beyond the baseline's conflicts: fix.txt (why: a fix by hand)";
+    let delta = adopted_delta(("cut", &cut), beyond);
+    append_edit_event(other, (&adopt, &delta), (&members, None));
+
+    // Publish P as two commits of one parent each on W0, the second
+    // dropping `alpha two`, and tag it.
+    lab.jj_work(["new", "-r", cut.as_str(), "-m", "plain fix one"]);
+    std::fs::write(lab.work_path().join("plain-one.txt"), "one\n").expect("write plain-one.txt");
+    lab.jj_work(["new", "-r", "@", "-m", "plain fix two"]);
+    std::fs::write(lab.work_path().join("plain-two.txt"), "two\n").expect("write plain-two.txt");
+    std::fs::write(lab.work_path().join("alpha.txt"), "alpha one\n").expect("drop alpha two");
+    lab.jj_work(["bookmark", "set", "integration", "-r", "@"]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let head = publish_integration(&lab);
+    lab.jj_work(["tag", "set", "v1.0.0-int.1", "-r", head.as_str()]);
+
+    lab.fetch_work();
+    assert_eq!(
+        commit_at(&lab, "release-candidate@origin"),
+        adopt,
+        "fixture: this clone fetched the unpublished adopt"
+    );
+    lab.jj_work([
+        "bookmark",
+        "forget",
+        "--include-remotes",
+        "release-candidate",
+    ]);
+    lab.jj_work(["abandon", adopt.as_str()]);
+    let work = Repo::open(lab.work_path()).expect("open work checkout");
+    assert!(
+        !work.is_visible(&adopt).expect("read visibility"),
+        "fixture: nothing keeps the adopt visible"
+    );
+    (lab, home, adopt, head, gamma)
+}
+
+#[test]
+fn a_fixed_cut_with_corrects_over_a_release_of_plain_commits_names_only_the_members_it_lacks() {
+    // Given: [`adopt_of_one_more_member_and_plain_commits_lab`]: the newest
+    // recorded write is an unpublished adopt of W0's members and
+    // `feat/gamma`; the published head P is two plain commits on W0, the
+    // second dropping `alpha two`.
+    let (lab, home, adopt, head, gamma) = adopt_of_one_more_member_and_plain_commits_lab();
+    let before = ledger_len(&home);
+
+    // When: `cut --corrects <adopt>` runs, stating the loss of `alpha two`.
+    let corrected = knives_release(
+        &lab,
+        &home,
+        &[
+            "cut",
+            "--corrects",
+            adopt.as_str(),
+            "--allow-loss",
+            "review: alpha two left out",
+        ],
+    );
+    let out = both_streams(&corrected);
+
+    // Then: it withdraws the adopt and records P; the withdrawal names
+    // `feat/gamma` alone as a member of the adopt that P does not carry. P
+    // carries W0's members through its plain commits, as its record reads
+    // them, whatever line of theirs it lost, so neither `feat/alpha` nor
+    // `feat/beta` is named.
+    assert_ne!(corrected.status.code(), Some(3), "{out}");
+    let entries = ledger_entries(&home);
+    assert_eq!(entries.len(), before + 2, "{out}");
+    let withdrawal = &entries[before];
+    assert_eq!(
+        knives::release_model::withdrawn_write(withdrawal, "integration"),
+        Some(adopt),
+        "{withdrawal:?}"
+    );
+    let lacks = format!(
+        "{p} does not carry 1 member(s) of it: feat/gamma@{}",
+        gamma.short(),
+        p = head.short()
+    );
+    assert!(withdrawal.text.ends_with(&lacks), "{withdrawal:?}");
+    assert!(out.contains(&format!("{lacks}\n")), "{out}");
+    assert_eq!(
+        entries[before + 1].evidence.first(),
+        Some(&head.as_str().to_owned()),
+        "{:?}",
+        entries[before + 1]
+    );
+}
+
+#[test]
+fn a_fixed_cut_with_corrects_at_records_an_older_release_in_place_of_the_chain() {
+    // Given: [`adopt_and_plain_commits_lab`] (W0 cut, unpublished adopt,
+    // older release P of plain commits on W0, tagged); then a later release
+    // Q published as a merge of P and `feat/gamma` and tagged, then a third
+    // release R published as a merge of Q and `feat/delta` (the published
+    // head). `publish_integration` fetches `origin` (which holds
+    // `release-candidate`), so hide the unpublished adopt again after the
+    // pushes, as in a clone where nothing keeps it visible.
+    let (lab, home, cut, adopt, older) = adopt_and_plain_commits_lab();
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    let middle = compose_integration(&lab, &[older.as_str(), "feat/gamma"]);
+    assert_eq!(
+        publish_integration(&lab),
+        middle,
+        "fixture: middle release is published"
+    );
+    lab.jj_work(["tag", "set", "v1.0.0-int.2", "-r", middle.as_str()]);
+    lab.branch("feat/delta", "delta.txt", "delta\n");
+    let head = compose_integration(&lab, &[middle.as_str(), "feat/delta"]);
+    assert_eq!(
+        publish_integration(&lab),
+        head,
+        "fixture: head release is published"
+    );
+    lab.jj_work(["tag", "set", "v1.0.0-int.3", "-r", head.as_str()]);
+    lab.jj_work([
+        "bookmark",
+        "forget",
+        "--include-remotes",
+        "release-candidate",
+    ]);
+    lab.jj_work(["abandon", adopt.as_str()]);
+    let work = Repo::open(lab.work_path()).expect("open work checkout");
+    assert!(
+        !work.is_visible(&adopt).expect("read visibility"),
+        "fixture: nothing keeps the adopt visible"
+    );
+    let before = ledger_len(&home);
+
+    // When: `cut --corrects <adopt> --at <older>` withdraws the adopt and
+    // records the older release in its place.
+    let at_older = knives_release(
+        &lab,
+        &home,
+        &["cut", "--corrects", adopt.as_str(), "--at", older.as_str()],
+    );
+    let older_out = both_streams(&at_older);
+
+    // Then: one withdrawal of `adopt` and one cut event at `older` whose
+    // carrier is W0, and `recorded_write_events` no longer holds `adopt`.
+    assert_ne!(at_older.status.code(), Some(3), "{older_out}");
+    let entries_after_older = ledger_entries(&home);
+    assert_eq!(entries_after_older.len(), before + 2, "{older_out}");
+    assert_eq!(
+        knives::release_model::withdrawn_write(&entries_after_older[before], "integration"),
+        Some(adopt.clone()),
+        "{:?}",
+        entries_after_older[before]
+    );
+    let older_event = &entries_after_older[before + 1];
+    assert!(
+        older_event.text.starts_with("cut integration as "),
+        "{older_event:?}"
+    );
+    assert_eq!(
+        older_event.evidence.first(),
+        Some(&older.as_str().to_owned()),
+        "{older_event:?}"
+    );
+    assert!(records_carrier(older_event, &cut), "{older_event:?}");
+    assert!(!integration_writes(&home).contains(&adopt));
+
+    // When: the newer releases are recorded oldest first: `--at` for the
+    // middle release, then a plain cut for the head.
+    let at_middle = knives_release(&lab, &home, &["cut", "--at", middle.as_str()]);
+    let middle_out = both_streams(&at_middle);
+    assert_ne!(at_middle.status.code(), Some(3), "{middle_out}");
+    let plain_head = knives_release(&lab, &home, &["cut"]);
+    let head_out = both_streams(&plain_head);
+    assert_ne!(plain_head.status.code(), Some(3), "{head_out}");
+
+    // Then: each is a cut event at its commit, in order, and the adopt is
+    // absent from `recorded_write_events`.
+    let entries = ledger_entries(&home);
+    assert_eq!(entries.len(), before + 4, "{head_out}");
+    let middle_event = &entries[before + 2];
+    assert!(
+        middle_event.text.starts_with("cut integration as "),
+        "{middle_event:?}"
+    );
+    assert_eq!(
+        middle_event.evidence.first(),
+        Some(&middle.as_str().to_owned()),
+        "{middle_event:?}"
+    );
+    assert!(records_carrier(middle_event, &older), "{middle_event:?}");
+    let head_event = &entries[before + 3];
+    assert!(
+        head_event.text.starts_with("cut integration as "),
+        "{head_event:?}"
+    );
+    assert_eq!(
+        head_event.evidence.first(),
+        Some(&head.as_str().to_owned()),
+        "{head_event:?}"
+    );
+    assert!(records_carrier(head_event, &middle), "{head_event:?}");
+    assert_eq!(
+        integration_writes(&home),
+        [head.clone(), middle, older, cut]
+    );
+    assert_eq!(commit_at(&lab, "integration"), head);
+}
+
 /// A bookmark `name` at a merge of `parents`, the working copy off it.
 /// Returns its commit.
 fn merge_branch(lab: &Lab, name: &str, parents: &[&str]) -> knives::ids::CommitId {
@@ -1718,7 +2489,7 @@ fn a_fixed_cut_records_a_member_merged_into_the_previous_cut_as_a_member() {
 #[test]
 fn a_fixed_cut_records_members_built_on_releases_beside_the_unrecorded_release_they_follow() {
     // Given: [`first_fixed_cut`] W1; P8 composed by hand of W1 and
-    // `feat/gamma`, pushed and not recorded; then P9, oh-my-pi's Cut9 shape:
+    // `feat/gamma`, pushed and not recorded; then P9:
     // a merge of P8, `feat/d1`, a merge of `feat/y` into P8, and `fix/d2`, a
     // commit on W1; pushed. Every parent of P9 descends from W1.
     let (lab, home, w1) = first_fixed_cut();
@@ -1921,8 +2692,8 @@ fn cut_dropping(lab: &Lab, home: &tempfile::TempDir, drops: &[String]) -> std::p
 fn a_fixed_cut_lacking_a_fix_past_its_newest_write_records_it_then_names_a_fix_forward() {
     // Given: a fixed release branch cut of `feat/alpha` and `feat/beta`,
     // fixed by hand in place and adopted, the newest recorded write, and
-    // pushed; then the branch published outside knives on that adopt, as
-    // oh-my-pi's Cut9 is on its Cut7: a merge of the adopt and `feat/gamma`
+    // pushed; then the branch published outside knives on that adopt: a
+    // merge of the adopt and `feat/gamma`
     // whose own tree changes the fixed file, pushed.
     let lab = Lab::new();
     lab.branch("feat/alpha", "alpha.txt", "alpha\n");
@@ -1961,9 +2732,10 @@ fn a_fixed_cut_lacking_a_fix_past_its_newest_write_records_it_then_names_a_fix_f
     assert_eq!(output.status.code(), Some(3), "{out}");
     assert!(
         out.contains(&format!(
-            "demo: refusing to cut: this cut does not carry the fix by hand of integration's \
-             adopt {}, in 1 file(s): fix.txt\n  nothing was recorded; {}\n  name each drop: \
-             --allow-drop fix.txt\n",
+            "demo: refusing to cut: this cut of {} does not carry the fix by hand of \
+             integration's adopt {}, in 1 file(s): fix.txt\n  nothing was recorded; {}\n  name \
+             each drop: --allow-drop fix.txt\n",
+            published.short(),
             adopt.short(),
             record_then_fix_forward(&published, &adopt)
         )),
@@ -3539,8 +4311,9 @@ fn a_fixed_record_without_a_member_only_an_unpushed_edit_holds_says_to_move_the_
     assert_eq!(output.status.code(), Some(3), "{out}");
     assert!(
         out.contains(&format!(
-            "demo: refusing to cut: this cut does not carry 1 member(s) which integration's \
-             newest recorded write (an edit) holds:\n    feat/gamma@{}\n",
+            "demo: refusing to cut: this cut of {} does not carry 1 member(s) which \
+             integration's newest recorded write (an edit) holds:\n    feat/gamma@{}\n",
+            published.short(),
             commit_at(&lab, "feat/gamma").short()
         )),
         "{out}"
@@ -3698,9 +4471,10 @@ fn a_fixed_record_without_a_member_a_pushed_drop_removed_names_include_for_it() 
     assert!(
         out.contains(&format!(
             "demo: refusing to cut: the previous cut integration recorded 1 member(s) this cut \
-             does not carry:\n    feat/gamma@{}\n  nothing was recorded; `knives release include \
-             <branch>` restores a member the previous cut recorded, or re-run with --allow-drop \
-             to state the drop is intended\n",
+             of {} does not carry:\n    feat/gamma@{}\n  nothing was recorded; `knives release \
+             include <branch>` restores a member the previous cut recorded, or re-run with \
+             --allow-drop to state the drop is intended\n",
+            commit_at(&lab, "integration").short(),
             commit_at(&lab, "feat/gamma").short()
         )),
         "{out}"
@@ -4137,4 +4911,84 @@ fn a_cut_after_an_advance_to_a_member_rebased_in_another_clone_goes_ahead() {
         release_parents(&lab, "release/2026-08-05").contains(&rebased),
         "{out}"
     );
+}
+
+/// Whether `event`'s text names `commit` among the members it records as
+/// dropped (`dropped: …` or `dropped from …: …`).
+fn records_dropped(event: &knives::ledger::Entry, commit: &knives::ids::CommitId) -> bool {
+    event
+        .text
+        .split("; ")
+        .any(|part| part.starts_with("dropped") && part.contains(commit.short()))
+}
+
+#[test]
+fn a_member_dropped_before_a_fast_forward_is_a_drop_on_the_candidate_path() {
+    // Given: [`first_fixed_cut`] W0 (`feat/alpha`, `feat/beta`), pushed;
+    // `drop feat/beta`, an edit; then the fork recipe's fast-forward, which
+    // gives the release the parents `feat/alpha` and W0, the carrier, whose
+    // history holds `feat/beta`, adopted and not pushed: the cut composes a
+    // candidate of the request's parents, `feat/alpha` alone, W0 left out.
+    let (lab, home, w0) = first_fixed_cut();
+    let (alpha, beta) = (commit_at(&lab, "feat/alpha"), commit_at(&lab, "feat/beta"));
+    let dropped = knives_release(&lab, &home, &["drop", "feat/beta", "--why", "withdrawn"]);
+    assert!(
+        dropped.status.success(),
+        "fixture: {}",
+        both_streams(&dropped)
+    );
+    lab::fast_forward(&lab, "integration");
+    let adopted = knives_release(
+        &lab,
+        &home,
+        &["adopt", "integration", "--why", "fast-forward onto W0"],
+    );
+    assert!(
+        adopted.status.success(),
+        "fixture: {}",
+        both_streams(&adopted)
+    );
+    let parents = release_parents(&lab, "integration");
+    assert!(
+        parents.len() == 2 && parents.contains(&alpha) && parents.contains(&w0),
+        "fixture: the adopt's parents are `feat/alpha` and W0: {parents:?}"
+    );
+    assert_eq!(
+        commit_at(&lab, "integration@origin"),
+        w0,
+        "fixture: the adopt is not pushed"
+    );
+    let before = ledger_len(&home);
+
+    // When: a plain cut runs.
+    let refused = knives_release(&lab, &home, &["cut"]);
+    let out = both_streams(&refused);
+
+    // Then: refused, naming `feat/beta` a drop that `--allow-drop` states,
+    // never a member whose lines the candidate lost: its own parents do not
+    // hold it. Nothing is written.
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(!out.contains("--allow-loss"), "{out}");
+    assert!(
+        out.contains(&format!("--allow-drop {}", beta.short())),
+        "{out}"
+    );
+    assert_eq!(ledger_len(&home), before, "{out}");
+
+    // When: the cut with `--allow-drop <feat/beta>`.
+    let cut = knives_release(&lab, &home, &["cut", "--allow-drop", beta.short()]);
+    let out = both_streams(&cut);
+
+    // Then: the candidate of `feat/alpha` is cut, and its event names
+    // `feat/beta` dropped and no line of it lost.
+    assert_ne!(cut.status.code(), Some(3), "{out}");
+    assert_eq!(release_parents(&lab, "integration"), [alpha], "{out}");
+    let event = newest_integration_event(&home);
+    assert_eq!(
+        event.evidence.first(),
+        Some(&commit_at(&lab, "integration").as_str().to_owned()),
+        "{out}"
+    );
+    assert!(records_dropped(&event, &beta), "{event:?}");
+    assert!(!event.text.contains("; lost: "), "{event:?}");
 }

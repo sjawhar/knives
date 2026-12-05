@@ -49,7 +49,7 @@ pub(crate) fn run_release_members(
     let forge = CliForge;
     let cache_root = knives::forge_cache::cache_root();
     let heads = knives::consumer_pins::ConsumerHeadMemo::default();
-    let (entries, pull_problems) = if reference.is_none() {
+    let (mut entries, pull_problems) = if reference.is_none() {
         release::pulled_ledger(fork, registry)?
     } else {
         (
@@ -57,6 +57,10 @@ pub(crate) fn run_release_members(
             Vec::new(),
         )
     };
+    // A fixed branch's writes are read in the order of their history, so the
+    // record of a release that a newer write descends from is never the
+    // newest write.
+    knives::release_model::order_writes_by_history(&opened, &entry.release_scheme(), &mut entries)?;
     let reference = if let Some(reference) = reference {
         std::borrow::Cow::Borrowed(reference)
     } else {
