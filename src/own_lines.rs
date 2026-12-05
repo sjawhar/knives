@@ -752,24 +752,16 @@ fn line_hunks(old: &[u8], new: &[u8]) -> Vec<Hunk> {
 /// Both are read as line diffs from `start` ([`line_hunks`]): the hunks of
 /// `start` to `changed`, and the hunks of `start` to `held`. Each hunk is
 /// read as a half-open range `[a, b)` of `start`'s lines, an insertion as
-/// the empty range at its place. They touch where a hunk of one touches a
-/// hunk of the other ([`touch`]).
+/// the empty range at its place. They touch where a hunk of one meets a
+/// hunk of the other ([`meet`]): their ranges overlap, or meet at an end
+/// (`a1 <= b2 && a2 <= b1`), so an insertion at a place meets any hunk that
+/// starts or ends there, and two adjacent hunks touch, whether either
+/// inserts, removes or replaces lines.
 pub fn touches_change(start: &[u8], changed: &[u8], held: &[u8]) -> bool {
     let fix_hunks = line_hunks(start, changed);
     line_hunks(start, held)
         .iter()
-        .any(|hunk| fix_hunks.iter().any(|fix| touch(&hunk.old, &fix.old)))
-}
-
-/// Whether two hunks touch, each read as a half-open range `[a, b)` of the
-/// old side's lines, an insertion as the empty range at its place: their
-/// ranges overlap (`a1 < b2 && a2 < b1`), which takes in an insertion at a
-/// place strictly inside the other's range (`a < p < b`), or both are
-/// insertions at the same place. Hunks that only meet at an end do not
-/// touch, unlike runs that [`meet`].
-const fn touch(one: &Range<usize>, other: &Range<usize>) -> bool {
-    (one.start < other.end && other.start < one.end)
-        || (one.start == one.end && other.start == other.end && one.start == other.start)
+        .any(|hunk| fix_hunks.iter().any(|fix| meet(&hunk.old, &fix.old)))
 }
 
 /// The byte offset where each line of `text` starts.

@@ -323,9 +323,9 @@ impl OrderWalk<'_> {
     /// clean orders give, touches a hunk of the line diff from the start's
     /// file to the adopt's file, the fix's hunks. Each hunk is a half-open
     /// range of the start's lines, an insertion the empty range at its
-    /// place, and two touch where they overlap, where both insert at one
-    /// place, or where one inserts strictly inside the other; hunks that
-    /// only meet at an end do not touch. Then the fix's lines in the subject
+    /// place, and two touch where they overlap or meet at an end, so an
+    /// insertion at a place touches any hunk that starts or ends there and
+    /// two adjacent hunks touch. Then the fix's lines in the subject
     /// are the baseline's own, reverted whole. Where `held` equals the start
     /// verbatim, no net member change touched anything, so the fix is
     /// reverted whole. Otherwise, where any of the start, the adopt or
