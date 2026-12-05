@@ -5185,33 +5185,24 @@ impl CutSubject<'_> {
         }
     }
 
-    /// Whether the subject holds what `other` holds at `path`, a
-    /// repository-internal path: the same file, symlink, directory or
-    /// conflict, or nothing at either.
-    fn same_path_value(&self, repo: &Repo, other: &CommitId, path: &str) -> anyhow::Result<bool> {
-        match self {
-            Self::Candidate(candidate) => Ok(candidate.same_path_value(other, path)?),
-            Self::Committed(cut) => Ok(repo.same_path_value(cut, other, path)?),
-        }
-    }
-
-    /// Whether the subject holds at `path`, a repository-internal path, what
-    /// one merge there gives: `reference`'s value with the change there of
-    /// each of `members` whose tip `reference`'s history does not hold, from
-    /// the member's base to its tip, resolved with no conflict
-    /// ([`jj::Repo::holds_reference_merge`]).
-    fn holds_reference_merge(
+    /// Whether the subject carries at `path`, a repository-internal path,
+    /// the file of a fix by hand whose reference is the recorded write
+    /// `reference`, read with `members`, the members of the release being
+    /// checked, each with its name: carried, lacked, or undecided with why
+    /// ([`jj::Repo::reference_hold`]). `replayed` says whether the adopt's
+    /// change replays empty onto the subject there.
+    fn reference_hold(
         &self,
         repo: &Repo,
-        (reference, members): (&CommitId, &[CommitId]),
-        path: &str,
-    ) -> anyhow::Result<bool> {
+        (reference, members): (&CommitId, &[(String, CommitId)]),
+        (path, replayed): (&str, bool),
+    ) -> anyhow::Result<jj::ReferenceHold> {
         match self {
             Self::Candidate(candidate) => {
-                Ok(candidate.holds_reference_merge((reference, members), path)?)
+                Ok(candidate.reference_hold((reference, members), (path, replayed))?)
             }
             Self::Committed(cut) => {
-                Ok(repo.holds_reference_merge(cut, (reference, members), path)?)
+                Ok(repo.reference_hold(cut, (reference, members), (path, replayed))?)
             }
         }
     }
@@ -5809,6 +5800,15 @@ pub struct CompositionCheck {
     /// conflict for the person to resolve in place and `adopt`; the write
     /// it makes is no reference of those files, so the fix stays held.
     pub inconclusive_fixes: Vec<LackedFix>,
+    /// The fixes by hand that the series holds at a file whose carriage
+    /// nothing here reads, each with those files and why
+    /// ([`jj::Undecided`], [`fix_lacks`]): no order of the changes there of
+    /// the members of the release being checked is clean, their clean
+    /// orders give different files, or more members than knives orders
+    /// change it. The subject may hold the fix, so none is a drop: it
+    /// refuses the subject whatever `--allow-drop` names or `--allow-loss`
+    /// gives, and nothing states or records it.
+    pub undecided_fixes: Vec<UndecidedFix>,
     /// Each `adopt` of a release of the series whose commit this repository
     /// does not hold ([`CompositionDelta::absent`]): nothing here can tell
     /// what its fix by hand changed, so it holds nothing and refuses
@@ -5833,8 +5833,9 @@ impl CompositionCheck {
     /// this repository does not hold, unless `--allow-drop` names each
     /// drop; a line of a member it merges, unless `--allow-loss` gives the
     /// reason ([`Self::lost`]); or a member read against a write that this
-    /// repository does not hold, or whose drop nothing here proves, which
-    /// nothing waives.
+    /// repository does not hold, a member whose drop nothing here proves,
+    /// or a fix by hand whose carriage nothing here reads at a file
+    /// ([`Self::undecided_fixes`]), which nothing waives.
     pub const fn refuses(&self) -> bool {
         !self.dropped.is_empty()
             || !self.lost.is_empty()
@@ -5842,6 +5843,7 @@ impl CompositionCheck {
             || !self.dropped_fixes.is_empty()
             || !self.unread.is_empty()
             || !self.unproven.is_empty()
+            || !self.undecided_fixes.is_empty()
     }
 
     /// Whether the check could not answer for a member or a fix by hand,
@@ -5882,6 +5884,31 @@ pub struct LackedFix {
     /// The files of the fix that the subject does not carry
     /// ([`fix_lacks`]), each with the write it was held against.
     pub files: Vec<HeldFile>,
+}
+
+/// A fix by hand that the series holds and whose carriage the cut subject
+/// leaves undecided at the files it names
+/// ([`CompositionCheck::undecided_fixes`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndecidedFix {
+    /// The release the adopt recorded.
+    pub name: String,
+    /// The adopt's commit.
+    pub commit: CommitId,
+    /// The files of the fix whose carriage nothing here reads
+    /// ([`fix_lacks`]).
+    pub files: Vec<UndecidedFile>,
+}
+
+/// A file of a fix by hand whose carriage nothing here reads, and why
+/// ([`UndecidedFix`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndecidedFile {
+    /// The file, a repository path.
+    pub path: String,
+    /// Why, with the members that change the file, each by its name
+    /// ([`release_member_name`]).
+    pub why: jj::Undecided,
 }
 
 /// An `adopt` of a release of the series whose commit this repository does
@@ -6352,9 +6379,11 @@ pub struct CompositionDelta<'a> {
     /// stands for as a rewrite or holds in its history is no drop, and it is
     /// then read line by line, so a carrier's ancestry alone cancels no drop
     /// and excuses no lost line. The fix check reads them too: a fix by hand
-    /// is carried at a file where the reference's file, with the change
-    /// there of each of them that the reference's history does not hold,
-    /// gives the subject's file ([`fix_lacks`]).
+    /// is carried at a file where the changes there of each of them that
+    /// the reference's history does not hold, applied one at a time to the
+    /// reference's file in every order their stacking allows, give the
+    /// subject's file in each clean order, and undecided there where no such
+    /// order is clean or two give different files ([`fix_lacks`]).
     pub members: &'a [CommitId],
     /// The audit's base: what every current member forks from, the one base
     /// that every reader of the members reads ([`members_base`]). A recorded
@@ -6440,6 +6469,7 @@ pub struct CompositionDelta<'a> {
 /// Each fix by hand that the series holds ([`CompositionDelta::fixes`]) is
 /// held file by file, each file against its reference and the members of
 /// the release being checked ([`CompositionDelta::members`], [`fix_lacks`]),
+/// each named as its local bookmark names it ([`release_member_name`]),
 /// whatever the subject's ancestry. A fix the subject lacks at a file is
 /// named by its adopt, with each file it lacks
 /// ([`CompositionCheck::dropped_fixes`]); at a file that the subject leaves
@@ -6448,9 +6478,10 @@ pub struct CompositionDelta<'a> {
 /// and refuses nothing ([`CompositionCheck::inconclusive_fixes`]), so the
 /// cut goes ahead with the conflict for the person to resolve in place and
 /// `adopt`. A file the subject leaves conflicted where the newest write is
-/// not, as on a bookmark left behind a later adopt, is lacked. Each adopt
-/// this repository does not hold is named, and holds nothing
-/// ([`CompositionCheck::absent_adopts`]).
+/// not, as on a bookmark left behind a later adopt, is lacked. A file whose
+/// carriage nothing here reads is undecided
+/// ([`CompositionCheck::undecided_fixes`]). Each adopt this repository does
+/// not hold is named, and holds nothing ([`CompositionCheck::absent_adopts`]).
 pub fn uncarried_recorded_members(
     repo: &Repo,
     path: &Path,
@@ -6461,12 +6492,17 @@ pub fn uncarried_recorded_members(
     let conflicted = subject.conflicted_files(path)?;
     if let Some(write) = &delta.baseline.newest_write {
         check.absent_write = repo.resolve_commit(write.commit.as_str()).is_err();
+        let named: Vec<(String, CommitId)> = delta
+            .members
+            .iter()
+            .map(|member| (release_member_name(member, delta.tips), member.clone()))
+            .collect();
         // The series holds no fix where this repository does not hold that
         // write ([`adopted_fixes`]).
         for fix in &delta.fixes.fixes {
             fix_findings(
                 (repo, &mut *subject),
-                (fix, delta.members),
+                (fix, named.as_slice()),
                 (&write.commit, &conflicted),
                 &mut check,
             )?;
@@ -6824,21 +6860,24 @@ fn excusing_twin(
 
 /// Record what the subject lacks of `fix`, one of the fixes by hand that the
 /// series holds, read with `members`, the members of the release being
-/// checked ([`CompositionDelta::members`], [`fix_lacks`]), in `check`: a
-/// file that the subject leaves conflicted, of `conflicted`, where `newest`,
-/// the newest recorded write, holds that conflict too, as inconclusive
-/// ([`CompositionCheck::inconclusive_fixes`]): the conflict came from a
-/// recorded write, and the person resolves it in place. Every other file
-/// it lacks as dropped ([`CompositionCheck::dropped_fixes`]), refused with
-/// the move to the newest write.
+/// checked, each with its name ([`CompositionDelta::members`],
+/// [`fix_lacks`]), in `check`: a file that the subject leaves conflicted, of
+/// `conflicted`, where `newest`, the newest recorded write, holds that
+/// conflict too, as inconclusive ([`CompositionCheck::inconclusive_fixes`]):
+/// the conflict came from a recorded write, and the person resolves it in
+/// place. Every other file it lacks as dropped
+/// ([`CompositionCheck::dropped_fixes`]), refused with the move to the
+/// newest write. Each file whose carriage nothing here reads as undecided
+/// ([`CompositionCheck::undecided_fixes`]), refused whatever the waivers.
 fn fix_findings(
     (repo, subject): (&Repo, &mut CutSubject<'_>),
-    (fix, members): (&AdoptedFix, &[CommitId]),
+    (fix, members): (&AdoptedFix, &[(String, CommitId)]),
     (newest, conflicted): (&CommitId, &[String]),
     check: &mut CompositionCheck,
 ) -> anyhow::Result<()> {
+    let (lacks, undecided) = fix_lacks(repo, subject, (fix, members))?;
     let (mut open, mut lacked) = (Vec::new(), Vec::new());
-    for file in fix_lacks(repo, subject, (fix, members))? {
+    for file in lacks {
         if conflicted.contains(&file.path) && repo.conflicted_at(newest, &file.path)? {
             open.push(file);
         } else {
@@ -6857,42 +6896,57 @@ fn fix_findings(
             });
         }
     }
+    if !undecided.is_empty() {
+        check.undecided_fixes.push(UndecidedFix {
+            name: fix.name.clone(),
+            commit: fix.commit.clone(),
+            files: undecided,
+        });
+    }
     Ok(())
 }
 
-/// The files of `fix`, one of the fixes by hand that the series holds
-/// ([`AdoptedFix`]), that the cut subject does not carry, each judged on its
-/// own against its reference ([`HeldFile::reference`]) and `members`, the
-/// members of the release being checked ([`CompositionDelta::members`]).
+/// What the cut subject makes of the files of `fix`, one of the fixes by
+/// hand that the series holds ([`AdoptedFix`]): the files it does not
+/// carry, then the files whose carriage nothing here reads, each judged on
+/// its own against its reference ([`HeldFile::reference`]) and `members`,
+/// the members of the release being checked, each with its name
+/// ([`CompositionDelta::members`]).
 ///
-/// The subject carries a file that the adopt's change changes where that
-/// change replays empty onto it there ([`HeldFile::replayed`]): a member
-/// that changes other lines of a file whose lines the fix changed leaves
-/// the fix there. Otherwise it carries a file where it holds exactly what
-/// the file's reference holds there, nothing at both included: a later
-/// write may change a file of the fix, a later adopt that refines it or an
-/// `include` of a member that touches it, and the replay then conflicts,
-/// as it does for any other content at a file the fix added. Failing both,
-/// where the reference is a write ([`FixReference::Write`]), it carries the
-/// file where one merge at that path resolves with no conflict to the
-/// subject's value there: the reference's value, with the change there of
-/// each of `members` whose tip the reference's history does not hold, from
-/// that member's base to its tip ([`CutSubject::holds_reference_merge`]).
-/// The reference's file is the one that counts, not the adopt's own, as
-/// later writes may have changed the file beside the fix: so a member that
-/// adds a line beside the fix's lines, those of a conflict resolved by hand
-/// included, leaves the fix there, and a member whose change does not merge
-/// cleanly onto the reference's file there, or a subject whose file is
-/// another than the merge gives, lacks it. A member's base at the file is
-/// read from the heads of its common ancestors with the reference: where
-/// they hold different values there, the merge is not read, and the file is
-/// not carried by it. A file with no reference here
-/// ([`FixReference::Unread`], [`FixReference::Conflicted`]) is held by the
-/// replay alone. So a subject that holds a file that the fix deleted lacks
-/// the fix there, unless a member that the reference's history does not
-/// hold adds that file again, and so does one that leaves the file
-/// conflicted; the caller reports that file as inconclusive where the newest
-/// recorded write is conflicted there too ([`fix_findings`]).
+/// Where the reference is a write ([`FixReference::Write`]), the
+/// reference's file is the one that counts, not the adopt's own, as later
+/// writes may have changed the file beside the fix
+/// ([`CutSubject::reference_hold`]). The members that change the file are
+/// those whose tip the reference's history does not hold and whose base and
+/// tip differ there. A member's base is read from the heads of its common
+/// ancestors with the reference and of the tips of the other such members
+/// that it is built on, so a change that both hold counts once; where those
+/// heads hold different files there, from their clean merge, and where
+/// that merge is not clean, it cannot be read. Where no member changes the
+/// file, the subject carries it where the adopt's change replays empty onto
+/// it there ([`HeldFile::replayed`]), so a member that changes other lines
+/// of a file whose lines the fix changed leaves the fix there, or where it
+/// holds exactly what the reference holds there, nothing at both included:
+/// a later write may change a file of the fix, a later adopt that refines
+/// it or an `include` of a member that touches it, and the replay then
+/// conflicts, as it does for any other content at a file the fix added.
+/// Where members change it, their changes are applied one at a time to the
+/// reference's file, in every order their stacking allows: where the clean
+/// orders all give one file, the subject carries it where it holds that
+/// file, so a member that adds a line beside the fix's lines, those of a
+/// conflict resolved by hand included, leaves the fix there, and lacks it
+/// otherwise. Where no order is clean, where two clean orders give
+/// different files, or where more than [`jj::MAX_ORDERED_MEMBERS`] members
+/// change it, the file is undecided on every path, the two above included:
+/// the subject may hold the fix, and nothing here reads whether it does.
+///
+/// A file with no reference here ([`FixReference::Unread`],
+/// [`FixReference::Conflicted`]) is held by the replay alone. So a subject
+/// that holds a file that the fix deleted lacks the fix there, unless a
+/// member that the reference's history does not hold adds that file again,
+/// and so does one that leaves the file conflicted; the caller reports that
+/// file as inconclusive where the newest recorded write is conflicted there
+/// too ([`fix_findings`]).
 ///
 /// Only the subject's own tree counts: the candidate a cut builds, or the
 /// commit a record names. A subject with the adopt on its first-parent line
@@ -6900,30 +6954,33 @@ fn fix_findings(
 fn fix_lacks(
     repo: &Repo,
     subject: &mut CutSubject<'_>,
-    (fix, members): (&AdoptedFix, &[CommitId]),
-) -> anyhow::Result<Vec<HeldFile>> {
+    (fix, members): (&AdoptedFix, &[(String, CommitId)]),
+) -> anyhow::Result<(Vec<HeldFile>, Vec<UndecidedFile>)> {
     let uncarried = if fix.files.iter().any(|file| file.replayed) {
         subject.uncarried_resolution_paths(repo, fix.measure.baseline(), &fix.commit)?
     } else {
         Vec::new()
     };
-    let mut lacked = Vec::new();
+    let (mut lacked, mut undecided) = (Vec::new(), Vec::new());
     for file in &fix.files {
-        if file.replayed && !uncarried.contains(&file.path) {
-            continue;
-        }
-        let held = match &file.reference {
+        let replayed = file.replayed && !uncarried.contains(&file.path);
+        let hold = match &file.reference {
             FixReference::Write(reference) => {
-                subject.same_path_value(repo, reference, &file.path)?
-                    || subject.holds_reference_merge(repo, (reference, members), &file.path)?
+                subject.reference_hold(repo, (reference, members), (&file.path, replayed))?
             }
-            FixReference::Unread { .. } | FixReference::Conflicted => false,
+            FixReference::Unread { .. } | FixReference::Conflicted if replayed => continue,
+            FixReference::Unread { .. } | FixReference::Conflicted => jj::ReferenceHold::Lacked,
         };
-        if !held {
-            lacked.push(file.clone());
+        match hold {
+            jj::ReferenceHold::Carried => {}
+            jj::ReferenceHold::Lacked => lacked.push(file.clone()),
+            jj::ReferenceHold::Undecided(why) => {
+                let path = file.path.clone();
+                undecided.push(UndecidedFile { path, why });
+            }
         }
     }
-    Ok(lacked)
+    Ok((lacked, undecided))
 }
 
 /// `commit` as the gate names it ([`recorded_member_name`]).
@@ -6950,14 +7007,25 @@ fn reaches_any(
 /// `feat/gamma@a9a6c3e8ad93` when a local bookmark still holds the commit,
 /// otherwise the commit alone.
 fn recorded_member_name(commit: &CommitId, tips: &BookmarkTips) -> String {
-    let named = tips.iter().find_map(|(reference, tip)| match reference {
-        BookmarkRef::Local(branch) if tip == commit => Some(branch.to_string()),
-        BookmarkRef::Local(_) | BookmarkRef::Remote { .. } => None,
-    });
-    named.map_or_else(
+    local_bookmark(commit, tips).map_or_else(
         || commit.short().to_owned(),
         |branch| format!("{branch}@{}", commit.short()),
     )
+}
+
+/// A member of the release being checked as an undecided fix by hand names
+/// it ([`UndecidedFile::why`]): `feat/gamma` when a local bookmark holds
+/// the commit, otherwise the commit alone, short.
+fn release_member_name(commit: &CommitId, tips: &BookmarkTips) -> String {
+    local_bookmark(commit, tips).unwrap_or_else(|| commit.short().to_owned())
+}
+
+/// The first local bookmark that holds `commit`, if one does.
+fn local_bookmark(commit: &CommitId, tips: &BookmarkTips) -> Option<String> {
+    tips.iter().find_map(|(reference, tip)| match reference {
+        BookmarkRef::Local(branch) if tip == commit => Some(branch.to_string()),
+        BookmarkRef::Local(_) | BookmarkRef::Remote { .. } => None,
+    })
 }
 
 #[cfg(test)]

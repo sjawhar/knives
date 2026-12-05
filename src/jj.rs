@@ -152,6 +152,195 @@ pub enum TakenIn {
     OnTrunkLine,
 }
 
+/// The most members that change one file whose orders knives reads
+/// ([`Repo::reference_hold`]).
+///
+/// That is at most 8! = 40,320 orders before the states repeat. Where more
+/// members change a file, it is undecided ([`Undecided::Bound`]), never
+/// carried.
+pub const MAX_ORDERED_MEMBERS: usize = 8;
+
+/// Whether a subject carries a file of a fix by hand whose reference is a
+/// recorded write ([`Repo::reference_hold`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReferenceHold {
+    /// The subject holds the fix there.
+    Carried,
+    /// Not carried: a lacked fix, which `--allow-drop` states.
+    Lacked,
+    /// Nothing here reads whether the subject carries it, and why: no
+    /// waiver states it.
+    Undecided(Undecided),
+}
+
+/// Why knives cannot read whether a subject carries a file of a fix by hand
+/// ([`ReferenceHold::Undecided`]).
+///
+/// Each member is named as the caller named it, and the members are given
+/// in the order of their names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Undecided {
+    /// The clean orders of the members' changes give different files: each
+    /// file once, in ascending order of its text.
+    Ambiguous(Vec<OrderResult>),
+    /// No order of the members' changes is clean at every step: the members
+    /// that change the file.
+    NoCleanOrder(Vec<String>),
+    /// More than [`MAX_ORDERED_MEMBERS`] members change the file: those
+    /// members.
+    Bound(Vec<String>),
+}
+
+/// A file that clean complete orders of the members' changes give
+/// ([`Undecided::Ambiguous`]), ordered by the text of its value first.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OrderResult {
+    /// The file: `absent`, or `<kind> <mode> <id>` ([`value_text`]).
+    pub value: String,
+    /// How many clean complete orders give it.
+    pub orders: u64,
+    /// The smallest of those orders, compared member by member by name: the
+    /// members' names in the order applied.
+    pub first: Vec<String>,
+}
+
+/// What the members' changes at a path make of a reference's value there
+/// ([`Repo::reference_orders`]).
+enum ReferenceOrders {
+    /// No member changes the path, or one is a commit this repository does
+    /// not hold, whose change is not read: the reference's value. The two
+    /// fast paths answer ([`Repo::hold_of`]).
+    Unchanged(MergedTreeValue),
+    /// Every clean complete order gives this value.
+    Settled(MergedTreeValue),
+    Undecided(Undecided),
+}
+
+/// One member's change at a path ([`Repo::file_changes`]).
+struct FileChange<'a> {
+    name: &'a str,
+    /// Its index among the members whose tip the reference's history does
+    /// not hold.
+    member: usize,
+    /// The indices there of the members that it is built on: those whose
+    /// tip is an ancestor of its own.
+    built_on: Vec<usize>,
+    /// Its base there, `None` where it cannot be read
+    /// ([`Repo::shared_base_value`]).
+    base: Option<MergedTreeValue>,
+    at_tip: MergedTreeValue,
+}
+
+/// A file a clean complete order gives from a state of an [`OrderWalk`]:
+/// the file, how many such orders give it, and the smallest of them by
+/// name, the indices of its changes in the order applied.
+type OrderEnd = (Option<TreeValue>, u64, Vec<usize>);
+
+/// The depth-first walk of the orders of the members' changes at one path
+/// ([`Repo::reference_orders`]), memoised on each state, the changes
+/// applied and the value after them, so no state is explored twice and the
+/// counts stay exact.
+struct OrderWalk<'r> {
+    repo: &'r Repo,
+    path: &'r RepoPath,
+    /// Each change, from its member's base to its tip, in the order of the
+    /// members' names.
+    steps: &'r [Diff<MergedTreeValue>],
+    /// For each change, by bit, the changes of the members that it is built
+    /// on: it comes after each of them.
+    after: &'r [u32],
+    memo: HashMap<(u32, MergedTreeValue), std::rc::Rc<[OrderEnd]>>,
+}
+
+impl OrderWalk<'_> {
+    /// The files that the clean complete orders give from `value`, after
+    /// the changes `applied` (by bit), each once with the count of those
+    /// orders and the smallest of the rest of them. The changes are tried in
+    /// the order of the members' names, so the first that reaches a file
+    /// starts its smallest order.
+    fn ends(
+        &mut self,
+        applied: u32,
+        value: MergedTreeValue,
+    ) -> Result<std::rc::Rc<[OrderEnd]>, JjError> {
+        if applied == (1 << self.steps.len()) - 1 {
+            // Every step resolved, so the value is a file, or nothing.
+            let ends: Vec<OrderEnd> = value
+                .into_resolved()
+                .map_or_else(|_| Vec::new(), |end| vec![(end, 1, Vec::new())]);
+            return Ok(ends.into());
+        }
+        let key = (applied, value);
+        if let Some(ends) = self.memo.get(&key) {
+            return Ok(std::rc::Rc::clone(ends));
+        }
+        let mut ends: Vec<OrderEnd> = Vec::new();
+        let (steps, after) = (self.steps, self.after);
+        for (next, (step, built_on)) in steps.iter().zip(after).enumerate() {
+            let bit = 1 << next;
+            if applied & bit != 0 || built_on & !applied != 0 {
+                continue;
+            }
+            let Some(stepped) = self.step(&key.1, step)? else {
+                continue;
+            };
+            for (end, orders, rest) in self.ends(applied | bit, stepped)?.iter() {
+                match ends.iter_mut().find(|(known, ..)| known == end) {
+                    Some((_, total, _)) => *total += orders,
+                    None => ends.push((
+                        end.clone(),
+                        *orders,
+                        std::iter::once(next).chain(rest.iter().copied()).collect(),
+                    )),
+                }
+            }
+        }
+        let ends: std::rc::Rc<[OrderEnd]> = ends.into();
+        self.memo.insert(key, std::rc::Rc::clone(&ends));
+        Ok(ends)
+    }
+
+    /// `value` with `step`, one member's change, merged in: one `Merge` with
+    /// `value` and the member's tip as sides and its base as the base,
+    /// resolved as jj-lib resolves a file conflict, the trivial merge and
+    /// then the line merge of the contents ([`resolve_file_values`]), the
+    /// line merge that `git merge-file` reads. `None` where a conflict
+    /// remains: the order ends there.
+    fn step(
+        &self,
+        value: &MergedTreeValue,
+        step: &Diff<MergedTreeValue>,
+    ) -> Result<Option<MergedTreeValue>, JjError> {
+        let merged = Merge::from_diffs(value.clone(), [step.clone()]).flatten();
+        let resolved = block_on(resolve_file_values(
+            self.repo.repo.store(),
+            self.path,
+            merged,
+        ))
+        .map_err(|error| store_error(&error))?;
+        Ok(resolved.is_resolved().then_some(resolved))
+    }
+}
+
+/// A file that a clean order gives, as an undecided refusal names it
+/// ([`OrderResult::value`]): `absent`, or `<kind> <mode> <id>`, its kind
+/// (`file`, `symlink`, `submodule` or `tree`), its git mode, and 12 hex
+/// characters of its object id.
+fn value_text(value: Option<&TreeValue>) -> String {
+    let (kind, mode, id) = match value {
+        None => return "absent".to_owned(),
+        Some(TreeValue::File { id, executable, .. }) => (
+            "file",
+            if *executable { "100755" } else { "100644" },
+            id.hex(),
+        ),
+        Some(TreeValue::Symlink(id)) => ("symlink", "120000", id.hex()),
+        Some(TreeValue::GitSubmodule(id)) => ("submodule", "160000", id.hex()),
+        Some(TreeValue::Tree(id)) => ("tree", "040000", id.hex()),
+    };
+    format!("{kind} {mode} {}", short_id(&id))
+}
+
 impl Repo {
     /// Whether this workspace's working copy is stale in the sense `jj` itself
     /// refuses to run: its checked-out tree no longer matches what the repository
@@ -1628,101 +1817,249 @@ impl Repo {
         Ok(value(first)? == value(second)?)
     }
 
-    /// Whether `subject` holds at `path` (repository-internal, `/`-separated)
-    /// what one merge there gives ([`Self::reference_merge`]): `reference`'s
-    /// value with the change there of each of `members` whose tip
-    /// `reference`'s history does not hold. Where that merge is not read at
-    /// `path`, or a conflict remains, the subject does not hold it.
-    pub fn holds_reference_merge(
+    /// Whether `subject` carries at `path` (repository-internal,
+    /// `/`-separated) the file of a fix by hand whose reference is
+    /// `reference`, a recorded write, read with `members`, the members of
+    /// the release being checked, each with its name ([`Self::hold_of`]).
+    /// `replayed` says whether the adopt's change replays empty onto the
+    /// subject there.
+    pub fn reference_hold(
         &self,
         subject: &CommitId,
-        (reference, members): (&CommitId, &[CommitId]),
-        path: &str,
-    ) -> Result<bool, JjError> {
+        (reference, members): (&CommitId, &[(String, CommitId)]),
+        (path, replayed): (&str, bool),
+    ) -> Result<ReferenceHold, JjError> {
         let path = internal_path(path)?;
-        let Some(merged) = self.reference_merge((reference, members), path)? else {
-            return Ok(false);
-        };
-        Ok(path_value_at(&self.commit(subject.as_str())?.tree(), path)? == merged)
+        let held = path_value_at(&self.commit(subject.as_str())?.tree(), path)?;
+        self.hold_of(&held, (reference, members), (path, replayed))
     }
 
-    /// One jj-lib merge of the values at `path` of `reference` and of each of
-    /// `members` whose tip `reference`'s history does not hold: `reference`'s
-    /// value and each such tip's value as its sides, and each such member's
-    /// base there as a base, so each member adds its change there from its
-    /// base to its tip. It is resolved as jj-lib resolves a file conflict,
-    /// the trivial merge and then the line merge of the contents
-    /// ([`resolve_file_values`]), so it reads the line merge that `git
-    /// merge-file` reads for one member. A member whose base and tip hold
-    /// the same value there adds nothing. A member's base is read from the
-    /// heads of its common ancestors with `reference`
-    /// ([`Self::shared_base_value`]).
-    ///
-    /// `None` where the merge is not read at `path`: a member this repository
-    /// does not hold, or whose base there cannot be read; and where the
-    /// merge leaves a conflict.
-    fn reference_merge(
+    /// Whether `held`, a subject's value at `path`, carries the file of a
+    /// fix by hand there whose reference is `reference`, by what the changes
+    /// there of `members` make of the reference's value
+    /// ([`Self::reference_orders`]). Where no member changes the file, it is
+    /// carried where `replayed` (the adopt's change replays empty onto the
+    /// subject there) or where `held` is the reference's exact value, the two
+    /// fast paths, and lacked otherwise. Where the clean orders of their
+    /// changes give one value, it is carried where `held` is that value, and
+    /// lacked otherwise. Else it is undecided, on every path, fast or not:
+    /// no order is clean, the clean orders give different values, or more
+    /// than [`MAX_ORDERED_MEMBERS`] members change it.
+    fn hold_of(
         &self,
-        (reference, members): (&CommitId, &[CommitId]),
+        held: &MergedTreeValue,
+        (reference, members): (&CommitId, &[(String, CommitId)]),
+        (path, replayed): (&RepoPath, bool),
+    ) -> Result<ReferenceHold, JjError> {
+        let carried = match self.reference_orders((reference, members), path)? {
+            ReferenceOrders::Unchanged(referenced) => replayed || *held == referenced,
+            ReferenceOrders::Settled(value) => *held == value,
+            ReferenceOrders::Undecided(why) => return Ok(ReferenceHold::Undecided(why)),
+        };
+        Ok(if carried {
+            ReferenceHold::Carried
+        } else {
+            ReferenceHold::Lacked
+        })
+    }
+
+    /// What the changes at `path` of `members`, each with its name, make of
+    /// `reference`'s value there.
+    ///
+    /// The members that change the path are those whose tip `reference`'s
+    /// history does not hold and whose base and tip differ there
+    /// ([`Self::file_changes`]). Where none does, or one is a commit this
+    /// repository does not hold, whose change is not read, the reference's
+    /// value stands ([`ReferenceOrders::Unchanged`]). Where more than
+    /// [`MAX_ORDERED_MEMBERS`] change it, it is undecided
+    /// ([`Undecided::Bound`]). Otherwise their changes are applied one at a
+    /// time from the reference's value, never as one flattened merge, in
+    /// every order in which each comes after every other such member that is
+    /// an ancestor of it, and members with no such relation in any order
+    /// ([`OrderWalk`]): a step that leaves a conflict ends its order, and a
+    /// member whose base cannot be read leaves no order clean. Where no order
+    /// is clean at every step, it is undecided ([`Undecided::NoCleanOrder`]);
+    /// where the clean complete orders give one value, that value
+    /// ([`ReferenceOrders::Settled`]); where they give several, it is
+    /// undecided ([`Undecided::Ambiguous`]), each value with the count of the
+    /// clean orders that give it and the smallest of them by name.
+    fn reference_orders(
+        &self,
+        (reference, members): (&CommitId, &[(String, CommitId)]),
         path: &RepoPath,
-    ) -> Result<Option<MergedTreeValue>, JjError> {
+    ) -> Result<ReferenceOrders, JjError> {
         let reference = self.commit(reference.as_str())?;
-        let mut changes = Vec::new();
-        for member in members {
+        let referenced = path_value_at(&reference.tree(), path)?;
+        let changes = match self.file_changes((&reference, members), path)? {
+            Some(changes) if !changes.is_empty() => changes,
+            _ => return Ok(ReferenceOrders::Unchanged(referenced)),
+        };
+        let names = || -> Vec<String> {
+            changes
+                .iter()
+                .map(|change| change.name.to_owned())
+                .collect()
+        };
+        if changes.len() > MAX_ORDERED_MEMBERS {
+            return Ok(ReferenceOrders::Undecided(Undecided::Bound(names())));
+        }
+        let Some(steps) = changes
+            .iter()
+            .map(|change| Some(Diff::new(change.base.clone()?, change.at_tip.clone())))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(ReferenceOrders::Undecided(Undecided::NoCleanOrder(names())));
+        };
+        let after: Vec<u32> = changes
+            .iter()
+            .map(|change| {
+                changes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, below)| change.built_on.contains(&below.member))
+                    .fold(0, |mask, (index, _)| mask | (1 << index))
+            })
+            .collect();
+        let mut walk = OrderWalk {
+            repo: self,
+            path,
+            steps: &steps,
+            after: &after,
+            memo: HashMap::new(),
+        };
+        let ends = walk.ends(0, referenced)?;
+        Ok(match &*ends {
+            [] => ReferenceOrders::Undecided(Undecided::NoCleanOrder(names())),
+            [(end, ..)] => ReferenceOrders::Settled(Merge::resolved(end.clone())),
+            several => {
+                let mut results: Vec<OrderResult> = several
+                    .iter()
+                    .map(|(end, orders, first)| OrderResult {
+                        value: value_text(end.as_ref()),
+                        orders: *orders,
+                        first: first
+                            .iter()
+                            .filter_map(|&index| changes.get(index))
+                            .map(|change| change.name.to_owned())
+                            .collect(),
+                    })
+                    .collect();
+                results.sort_unstable();
+                ReferenceOrders::Undecided(Undecided::Ambiguous(results))
+            }
+        })
+    }
+
+    /// The change at `path` of each of `members` (each with its name) whose
+    /// tip `reference`'s history does not hold and whose base and tip differ
+    /// there, a member whose base there cannot be read among them, in the
+    /// order of their names, so that the smallest order by name is the
+    /// smallest by index ([`OrderWalk::ends`]). Each names the other members
+    /// whose tip that history does not hold that it is built on: each one
+    /// whose tip is an ancestor of its own. A member's base is read from the
+    /// heads of its common ancestors with `reference` and of the tips of the
+    /// members it is built on ([`Self::shared_base_value`]). `None` where a
+    /// member is a commit this repository does not hold: its change is not
+    /// read.
+    fn file_changes<'m>(
+        &self,
+        (reference, members): (&jj_lib::commit::Commit, &'m [(String, CommitId)]),
+        path: &RepoPath,
+    ) -> Result<Option<Vec<FileChange<'m>>>, JjError> {
+        let mut unheld: Vec<(&'m str, jj_lib::commit::Commit)> = Vec::new();
+        for (name, member) in members {
             let Ok(tip) = self.commit(member.as_str()) else {
                 return Ok(None);
             };
-            if self.backend_is_ancestor(tip.id(), reference.id())? {
-                continue;
-            }
-            let Some(base) = self.shared_base_value((&tip, &reference), path)? else {
-                return Ok(None);
-            };
-            let at_tip = path_value_at(&tip.tree(), path)?;
-            if base != at_tip {
-                changes.push(Diff::new(base, at_tip));
+            if !unheld.iter().any(|(_, known)| known.id() == tip.id())
+                && !self.backend_is_ancestor(tip.id(), reference.id())?
+            {
+                unheld.push((name.as_str(), tip));
             }
         }
-        let referenced = path_value_at(&reference.tree(), path)?;
-        let merged = Merge::from_diffs(referenced, changes).flatten();
-        let resolved = block_on(resolve_file_values(self.repo.store(), path, merged))
-            .map_err(|error| store_error(&error))?;
-        Ok(resolved.is_resolved().then_some(resolved))
+        unheld.sort_by(|(first, one), (second, other)| {
+            first
+                .cmp(second)
+                .then_with(|| one.id().as_bytes().cmp(other.id().as_bytes()))
+        });
+        let mut changes = Vec::new();
+        for (member, (name, tip)) in unheld.iter().enumerate() {
+            let (mut built_on, mut below_tips) = (Vec::new(), Vec::new());
+            for (other, (_, below)) in unheld.iter().enumerate() {
+                if other != member && self.backend_is_ancestor(below.id(), tip.id())? {
+                    built_on.push(other);
+                    below_tips.push(below.id());
+                }
+            }
+            let base = self.shared_base_value((tip, reference), &below_tips, path)?;
+            let at_tip = path_value_at(&tip.tree(), path)?;
+            if base.as_ref() != Some(&at_tip) {
+                changes.push(FileChange {
+                    name,
+                    member,
+                    built_on,
+                    base,
+                    at_tip,
+                });
+            }
+        }
+        Ok(Some(changes))
     }
 
     /// The base at `path` of `member`'s change against `reference`, read
-    /// from the heads of their common ancestors, their best common
-    /// ancestors: with one, its value there; with several, their value
-    /// there where every one of them holds the same value. `None` where they
-    /// hold different values there, or there is none.
+    /// from the heads of one set: their common ancestors, and `built_on`,
+    /// the tip of each other member of the release being checked that is an
+    /// ancestor of `member` and that `reference`'s history does not hold, so
+    /// a change that both members hold counts once. With one head, its value
+    /// there; with several that hold one value there, that value; with
+    /// several that hold different values there, their merge read there
+    /// ([`merge_commit_trees`], over their own common base, as Git's
+    /// recursive merge reads it), then resolved ([`resolve_file_values`]),
+    /// so a head that changed nothing there adds nothing. `None` where the
+    /// base cannot be read: there is no head, or that merge leaves a conflict
+    /// there.
     fn shared_base_value(
         &self,
         (member, reference): (&jj_lib::commit::Commit, &jj_lib::commit::Commit),
+        built_on: &[&JjCommitId],
         path: &RepoPath,
     ) -> Result<Option<MergedTreeValue>, JjError> {
+        let index = self.repo.index();
+        let unread = |detail: String| JjError::Revision {
+            revision: member.id().hex(),
+            detail,
+        };
         let (member_id, reference_id) = (
             std::slice::from_ref(member.id()),
             std::slice::from_ref(reference.id()),
         );
-        let ancestors = self.repo.index().common_ancestors(member_id, reference_id);
-        let heads = block_on(ancestors).map_err(|error| JjError::Revision {
-            revision: member.id().hex(),
-            detail: error.to_string(),
-        })?;
-        let mut base: Option<MergedTreeValue> = None;
+        let ancestors = block_on(index.common_ancestors(member_id, reference_id))
+            .map_err(|error| unread(error.to_string()))?;
+        let mut candidates = ancestors.iter().chain(built_on.iter().copied());
+        let heads =
+            block_on(index.heads(&mut candidates)).map_err(|error| unread(error.to_string()))?;
+        let (mut commits, mut values) = (Vec::new(), Vec::new());
         for head in &heads {
-            let head = self
+            let commit = self
                 .repo
                 .store()
                 .get_commit(head)
                 .map_err(|error| store_error(&error))?;
-            let value = path_value_at(&head.tree(), path)?;
-            if base.as_ref().is_some_and(|shared| *shared != value) {
-                return Ok(None);
-            }
-            base = Some(value);
+            values.push(path_value_at(&commit.tree(), path)?);
+            commits.push(commit);
         }
-        Ok(base)
+        let Some((first, rest)) = values.split_first() else {
+            return Ok(None);
+        };
+        if rest.iter().all(|value| value == first) {
+            return Ok(Some(first.clone()));
+        }
+        let merged = block_on(merge_commit_trees(self.repo.as_ref(), &commits))
+            .map_err(|error| store_error(&error))?;
+        let value = path_value_at(&merged, path)?;
+        let resolved = block_on(resolve_file_values(self.repo.store(), path, value))
+            .map_err(|error| store_error(&error))?;
+        Ok(resolved.is_resolved().then_some(resolved))
     }
 
     /// Whether `revision` holds a conflict at `path` (repository-internal,
@@ -4765,30 +5102,17 @@ impl Candidate {
         uncarried_change(&mut self.tx, (base, &resolution), &self.commit)
     }
 
-    /// Whether the candidate holds the same value as `other` at `path`
-    /// (repository-internal, `/`-separated): the same file, symlink,
-    /// directory or conflict, or nothing at either.
-    pub fn same_path_value(&self, other: &CommitId, path: &str) -> Result<bool, JjError> {
-        let path = internal_path(path)?;
-        let theirs = self.repo.commit(other.as_str())?.tree();
-        let held =
-            block_on(self.commit.tree().path_value(path)).map_err(|error| store_error(&error))?;
-        let wanted = block_on(theirs.path_value(path)).map_err(|error| store_error(&error))?;
-        Ok(held == wanted)
-    }
-
-    /// [`Repo::holds_reference_merge`] with the candidate as the subject,
-    /// read from its tree in its scratch transaction.
-    pub fn holds_reference_merge(
+    /// [`Repo::reference_hold`] with the candidate as the subject, read
+    /// from its tree in its scratch transaction.
+    pub fn reference_hold(
         &self,
-        (reference, members): (&CommitId, &[CommitId]),
-        path: &str,
-    ) -> Result<bool, JjError> {
+        (reference, members): (&CommitId, &[(String, CommitId)]),
+        (path, replayed): (&str, bool),
+    ) -> Result<ReferenceHold, JjError> {
         let path = internal_path(path)?;
-        let Some(merged) = self.repo.reference_merge((reference, members), path)? else {
-            return Ok(false);
-        };
-        Ok(path_value_at(&self.commit.tree(), path)? == merged)
+        let held = path_value_at(&self.commit.tree(), path)?;
+        self.repo
+            .hold_of(&held, (reference, members), (path, replayed))
     }
 
     /// Paths whose content differs between `previous` and the candidate.

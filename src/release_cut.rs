@@ -150,13 +150,19 @@ impl AllowDrop {
     /// ([`release::CompositionCheck::unread`]), nor is a member whose drop
     /// needs a member parent of a later write that this repository does not
     /// hold ([`release::CompositionCheck::unproven`]): no value names either,
-    /// and the fetch of that commit is the way on. Nor is a member whose
-    /// lines the subject lost
+    /// and the fetch of that commit is the way on. Nor is a file of a fix by
+    /// hand whose carriage nothing here reads
+    /// ([`release::CompositionCheck::undecided_fixes`]): the subject may
+    /// hold that fix, so no value names it, a value that names its path
+    /// included, and `--allow-loss` does not let it through either. Nor is
+    /// a member whose lines the subject lost
     /// ([`release::CompositionCheck::lost`]): each value that names one is
     /// marked ([`Self::mark_merged`]), and the write goes ahead over it only
     /// where `--allow-loss` gives the reason.
     fn names_every(&self, held: HeldRecords<'_>, check: &release::CompositionCheck) -> bool {
-        let mut every = check.unread.is_empty() && check.unproven.is_empty();
+        let mut every = check.unread.is_empty()
+            && check.unproven.is_empty()
+            && check.undecided_fixes.is_empty();
         for member in &check.dropped {
             every &= self.commit(&member.commit);
         }
@@ -3006,10 +3012,12 @@ fn uncarried_cut_lines(
 /// member the subject lacks with the record that names it
 /// ([`dropped_lines`]), each member it merges whose lines it lacks
 /// ([`merged_loss_lines`]), the newest write that this repository does not
-/// hold, and each adopt whose fix the subject lacks ([`fix_lines`]); under
+/// hold, each adopt whose fix the subject lacks ([`fix_lines`]), and each
+/// adopt whose fix it leaves undecided ([`undecided_lines`]); under
 /// `--allow-drop` and `--allow-loss` each as a statement, else as a refusal
 /// with its remedy; after them, in both cases, what each member they name
-/// lacks ([`lacking_lines`]).
+/// lacks ([`lacking_lines`]). An undecided fix is never stated: no waiver
+/// lets the subject go ahead over it.
 fn refusal_lines(
     repo: &RepoName,
     held: HeldRecords<'_>,
@@ -3050,6 +3058,7 @@ fn refusal_lines(
     lines.extend(unread_lines(repo, held, &check.unread));
     lines.extend(unproven_lines(repo, held, &check.unproven));
     lines.extend(fix_lines(repo, held, &check.dropped_fixes, allowed));
+    lines.extend(undecided_lines(repo, held, &check.undecided_fixes));
     if !allowed {
         let drops = drop_names(held, check);
         lines.push(refusal_remedy(
@@ -3342,7 +3351,103 @@ fn fix_title((name, commit): (&str, &CommitId), render: fn(&str) -> String) -> S
 /// and the cut event keeps them raw.
 fn fix_files(files: &[release::HeldFile], render: fn(&str) -> String) -> String {
     let shown: Vec<String> = files.iter().map(|file| render(&file.path)).collect();
+    in_files(&shown)
+}
+
+/// `, in N file(s): F, G`, the files `shown`, each as given
+/// ([`fix_files`], [`undecided_lines`]).
+fn in_files(shown: &[String]) -> String {
     format!(", in {} file(s): {}", shown.len(), shown.join(", "))
+}
+
+/// The lines of [`refusal_lines`] that name each adopt of `fixes`, whose
+/// fix nothing here reads whether the subject carries at the files it
+/// names ([`release::CompositionCheck::undecided_fixes`]): one line that
+/// names the adopt and those files, `<repo>: refusing to cut: this cut of
+/// <commit> leaves undecided the fix by hand of <release>'s adopt <commit>,
+/// in <n> file(s): <files>` ([`HeldRecords::refusing`], [`fix_title`],
+/// [`in_files`]), then a line for each file that says why
+/// ([`undecided_line`]). No waiver states one, so there is no statement to
+/// give. The adopt's release and commit and each path are escaped
+/// ([`inline_human_text`]).
+fn undecided_lines(
+    repo: &RepoName,
+    held: HeldRecords<'_>,
+    fixes: &[release::UndecidedFix],
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for fix in fixes {
+        let title = fix_title((&fix.name, &fix.commit), inline_human_text);
+        let paths: Vec<String> = fix
+            .files
+            .iter()
+            .map(|file| inline_human_text(&file.path))
+            .collect();
+        lines.push(format!(
+            "{} leaves undecided {title}{}",
+            held.refusing(repo),
+            in_files(&paths)
+        ));
+        for (file, path) in fix.files.iter().zip(&paths) {
+            lines.push(undecided_line(repo, (path, &title), &file.why));
+        }
+    }
+    lines
+}
+
+/// The line of [`undecided_lines`] for one file, `path`, of the fix by hand
+/// that `title` names ([`fix_title`]), both escaped: `<repo>: <path>:`, why
+/// nothing here reads whether the release carries that fix there, with the
+/// files that the clean orders of the members' changes give (each `<value>
+/// from <n> clean order(s), such as <order>`, joined by `; `), or the
+/// members that change the file, then that `--allow-drop` does not settle
+/// it. Each member's name, a bookmark read from the repository, is escaped
+/// ([`inline_human_text`]).
+fn undecided_line(
+    repo: &RepoName,
+    (path, title): (&str, &str),
+    why: &knives::jj::Undecided,
+) -> String {
+    let names = |named: &[String]| -> String {
+        let shown: Vec<String> = named.iter().map(|name| inline_human_text(name)).collect();
+        shown.join(", ")
+    };
+    let (reason, found) = match why {
+        knives::jj::Undecided::Ambiguous(results) => {
+            let shown: Vec<String> = results
+                .iter()
+                .map(|result| {
+                    format!(
+                        "{} from {} clean order(s), such as {}",
+                        result.value,
+                        result.orders,
+                        names(&result.first)
+                    )
+                })
+                .collect();
+            (
+                "its members' changes applied in different clean orders give different files"
+                    .to_owned(),
+                shown.join("; "),
+            )
+        }
+        knives::jj::Undecided::NoCleanOrder(members) => (
+            "its members' changes conflict in every order".to_owned(),
+            names(members),
+        ),
+        knives::jj::Undecided::Bound(members) => (
+            format!(
+                "{} members change it, more than the {} whose orders knives reads",
+                members.len(),
+                knives::jj::MAX_ORDERED_MEMBERS
+            ),
+            names(members),
+        ),
+    };
+    format!(
+        "{repo}: {path}: {reason}, so knives cannot read whether this release carries {title}: \
+         {found}; --allow-drop does not settle this, since the release may hold that fix"
+    )
 }
 
 /// The line that closes a refusal of [`uncarried_cut_lines`]: what each
@@ -3549,8 +3654,10 @@ fn fix_remedy<'r>(fix: &'r release::LackedFix, remotes: &'r Remotes<'_>) -> FixR
 /// that states each drop, given on the line after it
 /// ([`drop_flags_line`]), where the refusal names a drop (`drops`), and the
 /// `--allow-loss` that records each lost line of a member the subject
-/// merges, where it names such a line (`losses`). Where a remote could not
-/// be read for a fetch, `unread` names it.
+/// merges, where it names such a line (`losses`). Where it names neither
+/// and asks for nothing, as for a fix by hand whose carriage nothing here
+/// reads ([`undecided_lines`]), which no waiver states, the outcome stands
+/// alone. Where a remote could not be read for a fetch, `unread` names it.
 fn closing_line(
     outcome: &str,
     remedies: &[String],
@@ -3570,7 +3677,8 @@ fn closing_line(
         (_, false) => ALLOW.to_owned(),
     };
     match (remedies.is_empty(), drops || losses) {
-        (true, _) => format!("  {outcome}; {allow}{unread}"),
+        (true, true) => format!("  {outcome}; {allow}{unread}"),
+        (true, false) => format!("  {outcome}{unread}"),
         (false, true) => format!("  {outcome}; {}, or {allow}{unread}", remedies.join("; ")),
         (false, false) => format!("  {outcome}; {}{unread}", remedies.join("; ")),
     }
