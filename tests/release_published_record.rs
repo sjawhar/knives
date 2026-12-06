@@ -2203,6 +2203,8 @@ fn a_cut_whose_members_listing_write_this_clone_lacks_is_refused_naming_its_fetc
     // the pushed edit or P2).
     let (lab, home, p1, _p2, _alpha) = member_absent_in_previous_cut_then_edit(|_| {});
     lab.push_branch("feat/alpha");
+    // P1 was recorded before knives published its writes: origin keeps no ref of it.
+    lab::unpublish(&lab, &p1);
     let clone = fresh_clone(&lab, "without-p1");
     let clone_repo = knives::jj::Repo::open(&clone).expect("open second clone");
     assert!(
@@ -2227,6 +2229,63 @@ fn a_cut_whose_members_listing_write_this_clone_lacks_is_refused_naming_its_fetc
 }
 
 #[test]
+fn a_cut_reads_a_members_listing_write_that_knives_fetch_took_as_held() {
+    // Given: as the row above, but P1, the cut that lists `feat/alpha`, is
+    // published as its recording published it, `refs/knives/cuts/<P1>` on
+    // origin, and so is the drop's edit after it; and a second clone made
+    // now with its own object store, which lacks P1 and fetches only
+    // through knives.
+    let (lab, home, p1, p2, alpha) = member_absent_in_previous_cut_then_edit(|_| {});
+    lab.push_branch("feat/alpha");
+    let clone = lab::own_store_clone(&lab, "knives-fetched");
+    assert!(
+        knives::jj::Repo::open(&clone)
+            .expect("open second clone")
+            .resolve_commit(p1.as_str())
+            .is_err(),
+        "fixture: second clone must not hold P1 before knives fetches"
+    );
+    let seen = lab::visible_commits_and_bookmarks(&clone);
+    let before = entries(&home).len();
+
+    // When: knives' own fetch runs in the second clone, then a plain cut.
+    let sync = lab::knives_sync(&lab, &home, &clone);
+    let fetched = lab::visible_commits_and_bookmarks(&clone);
+    let cut = release_in(&lab, &home, &clone, &["cut"]);
+    let out = both(&cut);
+
+    // Then: the cut reads `feat/alpha` against P1, held, so nothing is
+    // unread and the cut is not held against a write this clone lacks; it
+    // goes ahead as in the first clone, with `feat/alpha` kept as a member.
+    // The fetch kept P1 under its local root and made it readable, with no
+    // new visible commit and no new bookmark.
+    assert!(sync.status.success(), "{}", both(&sync));
+    assert!(
+        !out.contains("this repository does not hold")
+            && !out.contains("unread")
+            && !out.contains(&format!("fetch {}", p1.short())),
+        "{out}"
+    );
+    assert_ne!(cut.status.code(), Some(3), "{out}");
+    assert_eq!(entries(&home).len(), before + 1, "{out}");
+    let event = newest_event(&home);
+    assert_eq!(event.evidence.first(), Some(&p2.as_str().to_owned()));
+    assert!(records_member(&event, &alpha), "{event:?}");
+    let root = format!("refs/knives/cuts/{}", p1.as_str());
+    assert_eq!(
+        lab::git_output(&clone, ["rev-parse", root.as_str()]),
+        p1.as_str()
+    );
+    let opened = knives::jj::Repo::open(&clone).expect("open second clone");
+    assert!(opened.resolve_commit(p1.as_str()).is_ok(), "P1 is unread");
+    assert!(!opened.is_visible(&p1).expect("read P1's visibility"));
+    assert_eq!(
+        fetched, seen,
+        "knives' fetch made a commit visible or a bookmark"
+    );
+}
+
+#[test]
 fn a_published_parent_read_against_a_listing_write_this_clone_lacks_is_refused_naming_it() {
     // Given: W1 cut of `feat/alpha` (`alpha one`, `alpha two`) and
     // `feat/delta`, a branch on `feat/alpha`, pushed; P1 published by hand
@@ -2244,6 +2303,8 @@ fn a_published_parent_read_against_a_listing_write_this_clone_lacks_is_refused_n
     });
     publish(&lab);
     lab.push_branch("feat/alpha");
+    // P1 was recorded before knives published its writes: origin keeps no ref of it.
+    lab::unpublish(&lab, &p1);
     let clone = fresh_clone(&lab, "parent-without-p1");
     let clone_repo = knives::jj::Repo::open(&clone).expect("open second clone");
     assert!(
@@ -2452,6 +2513,8 @@ fn absent_cut_lab(without_fix: bool) -> AbsentCutLab {
     legacy_advance_event(&home, &advance);
     publish_dated(&lab, &home, ABSENT_RELEASE);
     lab.push_branch("feat/alpha");
+    // W was recorded before knives published its writes: origin keeps no ref of it.
+    lab::unpublish(&lab, &listing);
     let clone = fresh_clone(&lab, "absent-cut-evidence");
     let repo = knives::jj::Repo::open(&clone).expect("open evidence clone");
     assert!(
@@ -2707,6 +2770,8 @@ fn a_dated_cut_against_an_absent_newest_write_is_refused() {
     // The publication note arrives after the edit, naming the older commit
     // that the remote holds, not the unpublished newest write.
     record_publication(&lab, &home, (EVIDENCE_RELEASE, &published));
+    // The newest write predates knives publishing writes: origin keeps no ref of it.
+    lab::unpublish(&lab, &newest);
     let clone = fresh_clone(&lab, "absent-newest");
     assert!(
         knives::jj::Repo::open(&clone)
@@ -2755,6 +2820,8 @@ fn an_absent_cut_of_a_fixed_release_branch_stays_unread() {
     legacy_advance_event(&home, &commit_at(&lab, "integration"));
     publish(&lab);
     lab.push_branch("feat/alpha");
+    // W was recorded before knives published its writes: origin keeps no ref of it.
+    lab::unpublish(&lab, &listing);
     let clone = fresh_clone(&lab, "fixed-absent-listing");
     assert!(
         knives::jj::Repo::open(&clone)

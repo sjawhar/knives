@@ -55,10 +55,12 @@ Across branches: divergent bookmarks, release parents that are no longer their b
 workspaces holding the same change, two branches changing the same file, commits carried into
 somebody else's branch, and cross-fork dependencies that have not merged yet.
 
-`knives sync` fetches every remote, discovers tracked pull requests from the forge snapshot,
+`knives sync` fetches every remote, and the release writes the publish remote keeps (see "What it
+remembers"), discovers tracked pull requests from the forge snapshot,
 then classifies each as new, unchanged, advanced, merged, closed, or reopened and reports comment activity
-since the last run. When another fetch of the same clone wins a ref update, the remote fetch and
-each carried foreign pull-request fetch are retried up to four more times after short jittered waits
+since the last run. When another fetch of the same clone wins a ref update, the remote fetch, the
+fetch of the published release writes and each carried foreign pull-request fetch are retried up to
+four more times after short jittered waits
 (under 1.5 s in all). git reports every ref-lock failure the same way, so one that is no race (a lock
 file a crashed git left behind, a ref directory it may not write) also costs those retries before its
 error returns.
@@ -117,8 +119,7 @@ name, never forced, so no write the ledger records lives in one clone only.
 Every write a command records is published this way: a cut, a `cut --at`
 record, a fixed branch's record of its publish remote's commit, `include`,
 `drop`, `advance`, `rebase` and the drop of landed members after it, and
-`adopt`; a withdrawal names no new commit and publishes nothing. Another clone
-fetches a write with `git fetch <publish-remote> 'refs/knives/*:refs/knives/*'`.
+`adopt`; a withdrawal names no new commit and publishes nothing.
 A remote that already holds the ref at that commit is a success. A failed ref
 write or a refused push records nothing: the error names the commit, the
 remote, the ref and git's answer, and every bookmark is where it was before the
@@ -127,6 +128,21 @@ back its own operations), so the same command runs again once the remote
 takes the push. An existing local ref at another commit or a symbolic ref,
 including a dangling one, is not replaced. Release edits and reaping keep these
 refs, so Git garbage collection cannot prune those recorded commits.
+
+knives' own fetch of a fork — `knives sync`, `knives start`, and
+`knives release adopt` where it fetches — brings these refs back from the publish remote, so
+another clone reads each write the ledger records. It fetches them into a
+staging namespace, `refs/knives-fetched/<remote>/`, never into `refs/knives/`,
+and makes each local root from its copy, create-only: a local root at another
+commit than the remote's is reported in one line naming the ref, both commits
+and the remote, and is kept, and a remote's ref that is not at the commit its
+name names is reported and not taken. It then indexes the commit of each local
+root as a hidden commit,
+as jj keeps an abandoned one, in one operation, so knives resolves, reads the
+ancestry of and reads the lines of a write another clone recorded, with no new
+visible commit, no new bookmark and the working copy untouched. A remote that
+keeps no such ref is no error, and a checkout with no remote of the publish
+remote's name fetches none.
 
 After upgrading, run `knives ledger retain --repo <name>` in each checkout to
 backfill its older recorded cuts, edits and adopts, including shared-ledger

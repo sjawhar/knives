@@ -288,6 +288,39 @@ fn a_cut_whose_push_is_refused_records_nothing_and_records_the_cut_once_the_push
 }
 
 #[test]
+fn knives_fetch_reports_a_local_root_at_another_commit_than_the_publish_remotes_and_keeps_it() {
+    // Given: a recorded cut, published as `refs/knives/cuts/<cut>`; and a
+    // second clone with its own object store, whose local root of that cut
+    // is at another commit, the trunk's.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = release_test_home(&lab);
+    let cut = knives_release(&lab, &home, &["cut", RELEASE]);
+    assert!(cut.status.success(), "{}", text(&cut));
+    let created = commit_at(&lab, RELEASE);
+    let clone = lab::own_store_clone(&lab, "second-with-another-root");
+    let root = format!("refs/knives/cuts/{}", created.as_str());
+    let other = git_output(&clone, ["rev-parse", "refs/remotes/origin/main"]);
+    git_output(&clone, ["update-ref", root.as_str(), other.as_str()]);
+
+    // When: knives' own fetch runs in the second clone.
+    let sync = lab::knives_sync(&lab, &home, &clone);
+
+    // Then: one line names the root, the commit it is at here and the cut
+    // it is at on origin; the root keeps its value, and the fetch is no
+    // failure.
+    let out = text(&sync);
+    assert!(sync.status.success(), "{out}");
+    let here = format!("at {other} here");
+    let remote = format!("at {} on origin", created.as_str());
+    let names_both =
+        |line: &str| line.contains(&root) && line.contains(&here) && line.contains(&remote);
+    assert!(out.lines().any(names_both), "{out}");
+    assert_eq!(git_output(&clone, ["rev-parse", root.as_str()]), other);
+}
+
+#[test]
 fn a_rebase_whose_push_is_refused_puts_back_every_bookmark_it_moved_and_keeps_another_operation() {
     // Given: a recorded cut of alpha and beta, an advanced upstream, and a
     // publish remote whose pre-receive hook refuses every `refs/knives/*`

@@ -41,7 +41,7 @@ pub use claims::{
 };
 
 pub(crate) use run::run;
-use run::{invocation, output_error, run_with_input, succeeded, transport, transport_transcript};
+use run::{invocation, output_error, publication_transcript, run_with_input, succeeded, transport};
 use tree::{
     Mode, ObjectId, TreeItem, batch_blobs, check_entry, commit_tree, hash_objects, references,
     tree_items, write_tree,
@@ -683,13 +683,15 @@ fn record_sent(
 /// it held it already, as git answers `Everything up-to-date`; otherwise
 /// what git said, in its own words, or that the push was ended.
 ///
-/// The push runs as a ledger push runs: bounded in time
-/// ([`transport_transcript`]), with no terminal prompt, and with the
-/// configuration a session hands git ([`carries_session_config`]), so it acts
-/// on the forge as the session does. It runs in the checkout (`git -C`), with
-/// none of the variables that would point git at another repository
-/// ([`crate::bind::git`]). The push carries the commit's ancestors that
-/// `remote` lacks, so the write's parents reach it with the write.
+/// The push runs as a ledger push runs, with no terminal prompt, and with
+/// the configuration a session hands git ([`carries_session_config`]), so it
+/// acts on the forge as the session does, but bounded in time by a deadline
+/// of its own ([`publication_transcript`]): it carries every commit of the
+/// write that `remote` lacks, and the user's pre-push hooks run inside it.
+/// It runs in the checkout (`git -C`), with none of the variables that
+/// would point git at another repository ([`crate::bind::git`]). The push
+/// carries the commit's ancestors that `remote` lacks, so the write's
+/// parents reach it with the write.
 pub(crate) fn push_ref(directory: &Path, remote: &str, reference: &str) -> Result<(), String> {
     let mut command = crate::bind::git(directory);
     for (name, value) in std::env::vars_os() {
@@ -701,7 +703,7 @@ pub(crate) fn push_ref(directory: &Path, remote: &str, reference: &str) -> Resul
         .env("GIT_TERMINAL_PROMPT", "0")
         .args(["push", "--no-follow-tags", remote])
         .arg(format!("{reference}:{reference}"));
-    let transcript = transport_transcript(&mut command).map_err(|error| error.to_string())?;
+    let transcript = publication_transcript(&mut command).map_err(|error| error.to_string())?;
     match transcript.status {
         Some(status) if status.success() => Ok(()),
         Some(status) => {

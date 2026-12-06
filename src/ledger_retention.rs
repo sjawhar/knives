@@ -11,6 +11,13 @@
 //! notes under a ref namespace of its own that the tool pushes on purpose;
 //! the ledger's own repository maps `refs/knives/*` to machine refs, and no
 //! clone of the fork fetches from it.
+//!
+//! knives' own fetch of the fork takes those refs back from the publish
+//! remote ([`crate::jj::fetch_all`]): into a staging namespace of their own
+//! ([`published_refspecs`]), never into `refs/knives/` itself, and then each
+//! local root is made from its staged copy with the create-only update a
+//! write's own root is made with ([`take_published`]), so a local root at
+//! another commit is reported and kept, never overwritten.
 
 use std::collections::BTreeSet;
 use std::io::Write as _;
@@ -49,6 +56,16 @@ pub enum Namespace {
 }
 
 impl Namespace {
+    /// Every namespace, in the order a fetch takes them ([`published_refspecs`]).
+    const ALL: [Self; 3] = [Self::Cuts, Self::Edits, Self::Adopts];
+
+    /// The namespace whose component of the ref is `component`, if any.
+    fn named(component: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|namespace| namespace.as_str() == component)
+    }
+
     /// The namespace's component of the ref: `cuts`, `edits` or `adopts`.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -278,6 +295,146 @@ pub(crate) fn before_record(checkout: &Path, remote: &str, entry: &Entry) -> Res
     Ok(())
 }
 
+/// Where knives' fetch stages the writes `remote`, the fork's publish remote,
+/// keeps: `refs/knives-fetched/<remote>/<namespace>/<full commit id>`. git
+/// takes any update of a ref outside `refs/heads` and `refs/tags`, by a
+/// refspec without `+` too (git-fetch(1), "Refspec"), so a fetch straight
+/// into `refs/knives/` would overwrite a local root at another commit; each
+/// local root is made from its staged copy instead ([`take_published`]). jj
+/// imports no ref under it: it imports `refs/heads`, `refs/tags` and the
+/// remote-tracking refs.
+fn staging(remote: &str) -> String {
+    format!("refs/knives-fetched/{remote}/")
+}
+
+/// The refspecs with which knives' fetch takes the writes `remote` keeps:
+/// each namespace's refs into its staged copy ([`staging`]), forced, since a
+/// staged copy only mirrors the remote.
+pub(crate) fn published_refspecs(remote: &str) -> Vec<String> {
+    let staging = staging(remote);
+    Namespace::ALL
+        .iter()
+        .map(|namespace| {
+            let namespace = namespace.as_str();
+            format!("+refs/knives/{namespace}/*:{staging}{namespace}/*")
+        })
+        .collect()
+}
+
+/// What knives' fetch took of the writes a publish remote keeps
+/// ([`take_published`]).
+#[derive(Debug)]
+pub(crate) struct Taken {
+    /// The commit of each local root, `refs/knives/{cuts,edits,adopts}/*`,
+    /// that the checkout holds now, each once: what knives makes readable
+    /// ([`crate::jj::fetch_all`]).
+    pub(crate) roots: Vec<CommitId>,
+    /// One line for each staged write that was not taken: a local root at
+    /// another commit than the remote's, which is kept, never overwritten,
+    /// named with both commits and the remote; or a ref of the remote that
+    /// is not at the commit its name names.
+    pub(crate) reports: Vec<String>,
+}
+
+/// Make the local root of each write staged from `remote` ([`staging`]),
+/// with the create-only update that makes a write's own root ([`retain`],
+/// [`create_root`]): a root already at the remote's commit stays as it is,
+/// and one at another commit is kept and reported. A staged ref is taken
+/// only where it is at the commit its name names, as each recording command
+/// publishes one ([`Publication::publish`]); any other is reported and left.
+/// Then the commit of every local root, made now or before, is listed for
+/// knives to read.
+pub(crate) fn take_published(checkout: &Path, remote: &str) -> Result<Taken, String> {
+    let staging = staging(remote);
+    let mut reports = Vec::new();
+    for staged in listed_refs(checkout, &[&staging])? {
+        let Some((namespace, anchor)) = staged
+            .name
+            .strip_prefix(&staging)
+            .and_then(|name| name.split_once('/'))
+            .and_then(|(component, anchor)| Some((Namespace::named(component)?, anchor)))
+        else {
+            continue;
+        };
+        let reference = reference(namespace, anchor);
+        let commit = staged.id.as_str();
+        if staged.kind != "commit" || anchor != commit {
+            reports.push(format!(
+                "{remote}'s {reference} is at {commit}, not at the commit its name names, so it \
+                 was not taken"
+            ));
+            continue;
+        }
+        match create_root(checkout, &reference, anchor)
+            .map_err(|why| format!("cannot take {remote}'s {reference}: {why}"))?
+        {
+            Root::Holds => {}
+            Root::Kept { at: Some(at), .. } => reports.push(format!(
+                "{reference} is at {at} here and at {commit} on {remote}: the local root was \
+                 kept, not overwritten"
+            )),
+            Root::Kept { at: None, answer } => {
+                return Err(format!("cannot take {remote}'s {reference}: {answer}"));
+            }
+        }
+    }
+    let namespaces = Namespace::ALL.map(|namespace| reference(namespace, ""));
+    let patterns: Vec<&str> = namespaces.iter().map(String::as_str).collect();
+    let roots: BTreeSet<String> = listed_refs(checkout, &patterns)?
+        .into_iter()
+        .filter(|root| root.kind == "commit")
+        .map(|root| root.id)
+        .collect();
+    Ok(Taken {
+        roots: roots.into_iter().map(CommitId::new).collect(),
+        reports,
+    })
+}
+
+/// One ref as `git for-each-ref` lists it ([`listed_refs`]).
+struct Listed {
+    name: String,
+    /// The type of the object it names: `commit` for a write's root.
+    kind: String,
+    /// The full id of that object.
+    id: String,
+}
+
+/// Every ref of the checkout under `patterns`, as `git for-each-ref` lists
+/// them. A ref name holds no tab, which git forbids with every other control
+/// character, so the fields split on it.
+fn listed_refs(checkout: &Path, patterns: &[&str]) -> Result<Vec<Listed>, String> {
+    let shown = patterns.join(" ");
+    let listed = bind::git(checkout)
+        .args([
+            "for-each-ref",
+            "--format=%(refname)%09%(objecttype)%09%(objectname)",
+        ])
+        .args(patterns)
+        .output()
+        .map_err(|error| format!("cannot list {shown}: {error}"))?;
+    if !listed.status.success() {
+        return Err(format!(
+            "cannot list {shown}: {}",
+            String::from_utf8_lossy(&listed.stderr).trim()
+        ));
+    }
+    String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .map(|line| {
+            let mut fields = line.splitn(3, '\t');
+            match (fields.next(), fields.next(), fields.next()) {
+                (Some(name), Some(kind), Some(id)) => Ok(Listed {
+                    name: name.to_owned(),
+                    kind: kind.to_owned(),
+                    id: id.to_owned(),
+                }),
+                _ => Err(format!("cannot read git's listing of {shown}: {line:?}")),
+            }
+        })
+        .collect()
+}
+
 /// Backfill every distinct cut, edit and adopt anchor, without changing
 /// entries, release refs, Jujutsu visibility, or the cut's preservation
 /// decisions. It keeps local roots only, and pushes nothing.
@@ -300,8 +457,9 @@ pub fn backfill(checkout: &Path, ledger: &Ledger) -> Result<Report, crate::ledge
     Ok(report)
 }
 
-/// Create only: another value in this namespace is an error, never overwritten.
-/// Concurrent creators of the same root are harmless; no GC setting is changed.
+/// Create only: another value in this namespace is an error, never overwritten
+/// ([`create_root`]). Concurrent creators of the same root are harmless; no
+/// GC setting is changed.
 fn retain(checkout: &Path, namespace: Namespace, anchor: &str) -> Result<bool, String> {
     if !matches!(anchor.len(), 40 | 64) || !anchor.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(format!(
@@ -345,44 +503,66 @@ fn retain(checkout: &Path, namespace: Namespace, anchor: &str) -> Result<bool, S
         ));
     }
     let reference = reference(namespace, anchor);
+    match create_root(checkout, &reference, anchor) {
+        Ok(Root::Holds) => Ok(true),
+        Ok(Root::Kept { answer: why, .. }) | Err(why) => {
+            Err(format!("cannot retain release anchor {anchor}: {why}"))
+        }
+    }
+}
+
+/// Where a create-only update left a local root ([`create_root`]).
+enum Root {
+    /// It holds the commit: made now, or already there.
+    Holds,
+    /// It was there at another value, which it keeps: the commit it holds,
+    /// where it is a plain ref that git names one for, and git's answer to
+    /// the update.
+    Kept { at: Option<String>, answer: String },
+}
+
+/// Create `reference` at `commit`, create only (`git update-ref --no-deref
+/// <ref> <commit> ""`): a ref already at another value is kept, never
+/// overwritten. Concurrent creators of the same root are harmless; no GC
+/// setting is changed. `Err` where `reference` is symbolic, a dangling
+/// symref included, or cannot be read.
+fn create_root(checkout: &Path, reference: &str, commit: &str) -> Result<Root, String> {
     // Git's must-not-exist old value follows a dangling symref, even with
     // --no-deref. Reject that existing ref before attempting create-only CAS.
     let symbolic = bind::git(checkout)
-        .args(["symbolic-ref", "--quiet", &reference])
+        .args(["symbolic-ref", "--quiet", reference])
         .output()
         .map_err(|error| format!("cannot read {reference}: {error}"))?;
     if symbolic.status.code() != Some(1) {
-        return Err(format!(
-            "cannot retain release anchor {anchor}: {reference} is symbolic or unreadable"
-        ));
+        return Err(format!("{reference} is symbolic or unreadable"));
     }
     let created = bind::git(checkout)
-        .args(["update-ref", "--no-deref", &reference, anchor, ""])
+        .args(["update-ref", "--no-deref", reference, commit, ""])
         .output()
-        .map_err(|error| format!("cannot retain release anchor {anchor}: {error}"))?;
+        .map_err(|error| error.to_string())?;
     if created.status.success() {
-        return Ok(true);
+        return Ok(Root::Holds);
     }
     let existing = bind::git(checkout)
         .args([
             "for-each-ref",
             "--format=%(objectname)%09%(symref)%09%(refname)",
-            &reference,
+            reference,
         ])
         .output()
         .map_err(|error| format!("cannot read {reference}: {error}"))?;
     let existing_text = String::from_utf8_lossy(&existing.stdout);
     let mut fields = existing_text.trim_end_matches('\n').split('\t');
-    if existing.status.success()
-        && fields.next() == Some(anchor)
-        && fields.next() == Some("")
-        && fields.next() == Some(reference.as_str())
-        && fields.next().is_none()
-    {
-        return Ok(true);
+    let (at, symref, name) = (fields.next(), fields.next(), fields.next());
+    let plain = existing.status.success()
+        && symref == Some("")
+        && name == Some(reference)
+        && fields.next().is_none();
+    if plain && at == Some(commit) {
+        return Ok(Root::Holds);
     }
-    Err(format!(
-        "cannot retain release anchor {anchor}: {}",
-        String::from_utf8_lossy(&created.stderr).trim()
-    ))
+    Ok(Root::Kept {
+        at: at.filter(|_| plain).map(str::to_owned),
+        answer: String::from_utf8_lossy(&created.stderr).trim().to_owned(),
+    })
 }

@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use super::GitError;
 
-/// How long one fetch or push may run, start to finish, before it is ended.
+/// How long one fetch or push of the ledger may run, start to finish, before
+/// it is ended.
 ///
 /// git waits with no limit of its own on a remote that takes the connection
 /// and sends nothing, a connect that never completes, or an ssh session gone
@@ -17,6 +18,18 @@ use super::GitError;
 /// the ledger's lock. Each machine's ref is a small tree of small files, so
 /// a minute is many times what a healthy fetch or push takes.
 const TRANSPORT_DEADLINE: Duration = Duration::from_secs(60);
+/// How long the push that publishes a release write may run, start to
+/// finish, before it is ended ([`publication_transcript`],
+/// [`super::push_ref`]).
+///
+/// A publication carries every commit of the write that the publish remote
+/// lacks, which on a release line of a large fork can be many commits, and
+/// the user's pre-push hooks run inside the push: a hook that scans each
+/// commit the push sends took over three minutes for one advance of a real
+/// line, where the push itself took under a second. So a minute is no bound
+/// for it. Half an hour still ends a push to a remote that stopped
+/// answering; the ledger's own fetch and push keep [`TRANSPORT_DEADLINE`].
+const PUBLICATION_DEADLINE: Duration = Duration::from_secs(30 * 60);
 /// git abandons an HTTP transfer that runs below [`LOW_SPEED_BYTES`] bytes a
 /// second for [`LOW_SPEED_SECONDS`] seconds, so a remote that stops answering
 /// mid-transfer fails well before [`TRANSPORT_DEADLINE`].
@@ -54,9 +67,21 @@ pub(super) fn transport(command: &mut Command) -> Result<Vec<u8>, GitError> {
 /// git runs with `LC_ALL=C`, so the messages that reading looks for are
 /// git's own English ones whatever language the session speaks.
 pub(super) fn transport_transcript(command: &mut Command) -> Result<Transcript, GitError> {
+    transcript_until(command, TRANSPORT_DEADLINE)
+}
+
+/// [`transport_transcript`] for the push that publishes a release write,
+/// ended at [`PUBLICATION_DEADLINE`] rather than [`TRANSPORT_DEADLINE`].
+pub(super) fn publication_transcript(command: &mut Command) -> Result<Transcript, GitError> {
+    transcript_until(command, PUBLICATION_DEADLINE)
+}
+
+/// `command` run with the low-speed limit and `LC_ALL=C`, in a process group
+/// of its own, until it exits or has run for `deadline` ([`run_until`]).
+fn transcript_until(command: &mut Command, deadline: Duration) -> Result<Transcript, GitError> {
     limit_speed(command);
     command.env("LC_ALL", "C");
-    run_until(command, TRANSPORT_DEADLINE)
+    run_until(command, deadline)
 }
 
 fn limit_speed(command: &mut Command) {

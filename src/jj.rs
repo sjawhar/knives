@@ -105,6 +105,10 @@ pub enum JjError {
     /// ([`crate::ledger_retention::Publication::publish`]).
     #[error(transparent)]
     Unpublished(crate::ledger_retention::PublishError),
+    /// knives' fetch could not take the release writes the publish remote
+    /// keeps ([`crate::ledger_retention::take_published`]).
+    #[error("could not take the release writes {remote} keeps: {detail}")]
+    Published { remote: String, detail: String },
 }
 
 /// Bound the passive operation walk so status stays proportional to current work.
@@ -2891,11 +2895,25 @@ impl Repo {
     }
 }
 
-/// Fetches every configured remote through jj porcelain because fetch updates git-backed remote state.
+/// knives' own fetch of the fork: every remote, then the release writes its
+/// publish remote keeps.
+///
+/// Every configured remote is fetched through jj porcelain, because fetch
+/// updates git-backed remote state ([`fetch_remotes`]); then the release
+/// writes `publish_remote` keeps ([`fetch_published`]), where the checkout
+/// declares that remote ([`crate::bind::Fork::declared_publish_remote`]).
+/// Returns one line for each published write it did not take, such as a
+/// local root at another commit than the remote's, which is kept.
 ///
 /// Concurrent fetches of one shared clone can lose a ref-update race. Those
 /// failures are retried by [`fetch_command`]; every other failure returns at once.
-pub fn fetch_all(repo: &Path) -> Result<(), JjError> {
+pub fn fetch_all(repo: &Path, publish_remote: Option<&str>) -> Result<Vec<String>, JjError> {
+    fetch_remotes(repo)?;
+    publish_remote.map_or_else(|| Ok(Vec::new()), |remote| fetch_published(repo, remote))
+}
+
+/// Fetch every configured remote with `jj git fetch --all-remotes`.
+fn fetch_remotes(repo: &Path) -> Result<(), JjError> {
     let repo = path(repo);
     // `--ignore-working-copy` is not an optimisation here, it is what makes the
     // command usable at all in a shared repository. Without it, jj refuses with
@@ -2915,6 +2933,97 @@ pub fn fetch_all(repo: &Path) -> Result<(), JjError> {
         ],
     )?;
     Ok(())
+}
+
+/// Fetch the release writes `remote`, the fork's publish remote, keeps as
+/// `refs/knives/{cuts,edits,adopts}/<full commit id>`, as each recording
+/// command publishes them ([`crate::ledger_retention::Publication`]), and
+/// make each one readable here. A remote that keeps none is no error.
+///
+/// git takes any update of a ref outside `refs/heads` and `refs/tags`, so
+/// the refs are fetched into a staging namespace, never into `refs/knives/`
+/// itself ([`crate::ledger_retention::published_refspecs`]), pruned of a ref
+/// the remote no longer keeps, and each local root is then made from its
+/// staged copy, create-only ([`crate::ledger_retention::take_published`]):
+/// one at another commit is reported and kept. jj imports no ref outside
+/// `refs/heads`, `refs/tags` and the remote-tracking refs, and resolves a
+/// commit id only through its index, so the commit of every local root is
+/// indexed as a hidden commit ([`index_hidden`]): knives resolves it, reads
+/// its ancestry and its lines, and no commit becomes visible and no
+/// bookmark is made. The working copy is not touched.
+fn fetch_published(repo: &Path, remote: &str) -> Result<Vec<String>, JjError> {
+    let checkout = path(repo);
+    let refspecs = crate::ledger_retention::published_refspecs(remote);
+    let mut args = vec![
+        "-C",
+        checkout.as_str(),
+        "fetch",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--prune",
+        remote,
+    ];
+    args.extend(refspecs.iter().map(String::as_str));
+    let _ = fetch_command("git", &args)?;
+    let taken = crate::ledger_retention::take_published(repo, remote).map_err(|detail| {
+        JjError::Published {
+            remote: remote.to_owned(),
+            detail,
+        }
+    })?;
+    let _ = index_hidden(repo, &taken.roots)?;
+    Ok(taken.reports)
+}
+
+/// Index each of `commits` that jj's index lacks, with each ancestor of it
+/// that the index lacks, as a hidden commit, as jj keeps an abandoned one:
+/// in the index, so that its full id resolves ([`Repo::commit`]) and
+/// ancestry and revsets read it, and not among the view's heads, so that no
+/// commit becomes visible, no bookmark is made, and a commit already
+/// indexed, visible or not, is left as it is
+/// ([`MutableRepo::index_commits`]). Where any is new, one operation,
+/// described for the operation log, records them; the working copy is not
+/// touched. Each commit must be one the store holds. Returns how many
+/// commits were indexed.
+fn index_hidden(repo: &Path, commits: &[CommitId]) -> Result<usize, JjError> {
+    if commits.is_empty() {
+        return Ok(0);
+    }
+    let opened = Repo::open_to_write(repo)?;
+    let index = opened.repo.index();
+    let mut unindexed = Vec::new();
+    for commit in commits {
+        let unread = |detail: String| JjError::Revision {
+            revision: commit.as_str().to_owned(),
+            detail,
+        };
+        let id = JjCommitId::try_from_hex(commit.as_str())
+            .ok_or_else(|| unread("not a hex commit id".to_owned()))?;
+        if !block_on(index.has_id(&id)).map_err(|error| unread(error.to_string()))? {
+            unindexed.push(
+                opened
+                    .repo
+                    .store()
+                    .get_commit(&id)
+                    .map_err(|error| store_error(&error))?,
+            );
+        }
+    }
+    if unindexed.is_empty() {
+        return Ok(0);
+    }
+    let mut tx = opened.repo.start_transaction();
+    let indexed =
+        block_on(tx.repo_mut().index_commits(&unindexed)).map_err(|error| store_error(&error))?;
+    commit_mutation(
+        &opened,
+        tx,
+        &format!(
+            "knives: index {} published release write(s) as hidden commits",
+            unindexed.len()
+        ),
+    )?;
+    Ok(indexed.len())
 }
 
 /// Reads pull refs directly from the git transport because jj-lib intentionally has no forge-ref API.
@@ -6986,12 +7095,14 @@ esac
         (result, attempts)
     }
 
+    /// [`fetch_all`] of a checkout that declares no publish remote, so only
+    /// its fetch of every remote runs ([`super::fetch_remotes`]).
     fn fetch_all_against_fake_jj(
         stderr: &str,
         successful_attempt: u8,
-    ) -> (Result<(), JjError>, u8) {
+    ) -> (Result<Vec<String>, JjError>, u8) {
         fetch_against_fake_programs(stderr, successful_attempt, |_| {
-            fetch_all(Path::new("/not/a/repository"))
+            fetch_all(Path::new("/not/a/repository"), None)
         })
     }
 

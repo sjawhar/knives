@@ -247,7 +247,17 @@ pub enum Command {
         #[arg(long)]
         no_github: bool,
     },
-    /// Fetch every remote and tracked pull ref, and classify each pull request.
+    /// Fetch every remote, the release writes the publish remote keeps, and
+    /// tracked pull refs, and classify each pull request.
+    ///
+    /// The release writes are `refs/knives/{cuts,edits,adopts}/*` on the
+    /// publish remote (`release`, else `origin`), which each recording command
+    /// pushes. They are fetched into `refs/knives-fetched/<remote>/`, each
+    /// local root is made create-only, and each root's commit is indexed as a
+    /// hidden commit, so a later release command reads a write another clone
+    /// recorded, with no new visible commit and no new bookmark. A local root
+    /// at another commit than the remote's is kept, and a note names the ref,
+    /// both commits and the remote.
     ///
     /// Each tracked pull request gets one transition since the last sync: `new`
     /// (nothing recorded about it yet, in any forge state, so a `new` pull request

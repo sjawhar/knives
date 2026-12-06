@@ -1959,3 +1959,102 @@ pub fn refuse_knives_refs(remote: &Path, before_refusing: &str) -> PathBuf {
         .expect("make the hook executable");
     hook
 }
+
+/// Delete from the lab's bare publish remote, `origin`, each ref under
+/// `refs/knives/` that keeps `commit`, as each recording command publishes
+/// a write: what that remote holds of a write recorded before knives
+/// published its writes. Its objects stay, but no ref reaches them, so no
+/// clone or fetch brings them. At least one such ref must be there.
+pub fn unpublish(lab: &Lab, commit: &knives::ids::CommitId) {
+    let origin = lab.temp_origin();
+    let suffix = format!("/{}", commit.as_str());
+    let listed = git_output(
+        &origin,
+        ["for-each-ref", "--format=%(refname)", "refs/knives/"],
+    );
+    let published: Vec<&str> = listed
+        .lines()
+        .filter(|reference| reference.ends_with(&suffix))
+        .collect();
+    assert!(
+        !published.is_empty(),
+        "fixture: origin keeps no published ref of {}: {listed}",
+        commit.as_str()
+    );
+    for reference in published {
+        git_output(&origin, ["update-ref", "-d", reference]);
+    }
+}
+
+/// A clone of the lab's fork made now with `jj git clone` of its bare
+/// publish remote, `origin`, which shares no object store with any other
+/// clone: no `--shared` and no alternates, which it asserts. It is given the
+/// `upstream` remote, which binds it as the `demo` fork, and fetches that
+/// remote alone, which keeps no write: from then on only knives' own fetch
+/// brings it anything ([`knives_sync`]).
+pub fn own_store_clone(lab: &Lab, name: &str) -> PathBuf {
+    let clone = lab.temp_path().join(name);
+    jj(
+        lab.temp_path(),
+        [
+            "git",
+            "clone",
+            lab.temp_origin().to_str().expect("utf-8 path"),
+            clone.to_str().expect("utf-8 path"),
+        ],
+    );
+    let alternates = git_output(
+        &clone,
+        ["rev-parse", "--git-path", "objects/info/alternates"],
+    );
+    assert!(
+        !clone.join(&alternates).exists(),
+        "the clone shares objects through {alternates}"
+    );
+    configure_jj_repo_identity(&clone);
+    let upstream = lab.upstream.display().to_string();
+    jj(
+        &clone,
+        ["git", "remote", "add", "upstream", upstream.as_str()],
+    );
+    jj(&clone, ["git", "fetch", "--remote", "upstream"]);
+    clone
+}
+
+/// `knives --text sync demo --no-github` from `directory`: knives' own fetch
+/// of the fork, every remote and the release writes its publish remote
+/// keeps, with no forge asked.
+pub fn knives_sync(lab: &Lab, home: &TempDir, directory: &Path) -> Output {
+    knives_command(
+        directory,
+        home.path(),
+        lab.temp_path(),
+        &["--text", "sync", "demo", "--no-github"],
+    )
+    .output()
+    .expect("run knives sync")
+}
+
+/// Every visible commit of the jj repository at `directory`, `jj log -r
+/// 'all()'`, and every bookmark, local and remote, `jj bookmark list
+/// --all`, as jj prints them.
+pub fn visible_commits_and_bookmarks(directory: &Path) -> (String, String) {
+    (
+        jj_output(
+            directory,
+            [
+                "--ignore-working-copy",
+                "log",
+                "--no-graph",
+                "-r",
+                "all()",
+                "-T",
+                "commit_id ++ \"\\n\"",
+            ],
+        ),
+        jj_output(
+            directory,
+            ["--ignore-working-copy", "bookmark", "list", "--all"],
+        ),
+    )
+}

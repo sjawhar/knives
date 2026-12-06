@@ -114,11 +114,14 @@ pub(crate) fn run_release_adopt(
     adopt(fork, (&held, &ledger), why, bound)
 }
 
-/// Fetch every remote, before the fork's lock, when the release to adopt has
-/// no local bookmark here: `reference`'s, or else the newest release's. A
-/// release somebody else published is held here only as the publish remote's
-/// ref, which is as old as the last fetch. Whether it fetched: not where the
-/// release has a local bookmark, is divergent, or does not exist.
+/// Fetch every remote, and the release writes the publish remote keeps,
+/// before the fork's lock, when the release to adopt has no local bookmark
+/// here: `reference`'s, or else the newest release's
+/// ([`knives::jj::fetch_all`]). A release somebody else published is held
+/// here only as the publish remote's ref, which is as old as the last fetch.
+/// Each published write the fetch did not take is said. Whether it fetched:
+/// not where the release has a local bookmark, is divergent, or does not
+/// exist.
 fn fetch_unheld(fork: &Fork<'_>, reference: Option<&str>) -> anyhow::Result<bool> {
     let path = &fork.checkout.path;
     let opened = Repo::open(path)?;
@@ -143,7 +146,9 @@ fn fetch_unheld(fork: &Fork<'_>, reference: Option<&str>) -> anyhow::Result<bool
     {
         return Ok(false);
     }
-    knives::jj::fetch_all(path)?;
+    for line in knives::jj::fetch_all(path, fork.declared_publish_remote())? {
+        println!("{}: {}", fork.name, inline_human_text(&line));
+    }
     Ok(true)
 }
 

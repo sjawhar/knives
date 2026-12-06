@@ -27,6 +27,14 @@ Every write a release command records — a cut, a `cut --at` record, a fixed br
 - Make the remote take the push, then run the same command again; it makes and records the write. Never `adopt` such a write, and never force the ref.
 - A rebase and its drop of landed members are made and published before either event is appended: a refused push of either puts the whole rebase back, and the same `knives release rebase` makes both again.
 
+## When a refusal names a write this clone does not hold
+
+knives' own fetch — `knives sync`, `knives start`, and `knives release adopt` where it fetches — brings every write the publish remote keeps under `refs/knives/{cuts,edits,adopts}/`. It stages them under `refs/knives-fetched/<remote>/`, makes each local root create-only, and indexes each root's commit as a hidden commit, so the gate reads the write as held, with no new visible commit and no new bookmark.
+
+- Run `knives sync`, then the refused command again.
+- A line `<ref> is at <commit> here and at <commit> on <remote>: the local root was kept, not overwritten` means this clone's root of that write holds another commit than the remote's. knives never replaces a local root, and does not take the remote's commit under it.
+- A write recorded before knives published its writes is on no remote. The stand-in below, or the fetch from where it lives, is the only way to read it.
+
 ## An absent listing cut
 
 A member is normally read against the newest recorded write that lists it. An absent cut W has a held stand-in H only when all seven conditions hold:
