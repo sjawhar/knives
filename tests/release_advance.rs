@@ -659,7 +659,11 @@ fn an_advance_records_its_old_tips_lost_lines_so_a_cut_charges_none_and_a_later_
         "{recorded:?}"
     );
     assert!(!recorded.text.contains("; lost: "), "{recorded:?}");
-    assert_eq!(release_parents(&lab, "release/2026-08-05"), parents, "{out}");
+    assert_eq!(
+        release_parents(&lab, "release/2026-08-05"),
+        parents,
+        "{out}"
+    );
 
     // When: `feat/alpha` moves on again, rewriting `alpha one`, a line of the
     // old tip that its new tip still holds, and is advanced with no

@@ -35,6 +35,13 @@ knives' own fetch — `knives sync`, `knives start`, and `knives release adopt` 
 - A line `<ref> is at <commit> here and at <commit> on <remote>: the local root was kept, not overwritten` means this clone's root of that write holds another commit than the remote's. knives never replaces a local root, and does not take the remote's commit under it.
 - A write recorded before knives published its writes is on no remote. The stand-in below, or the fetch from where it lives, is the only way to read it.
 
+## When a correction names a hidden write
+
+On a fixed release branch, `cut --corrects WRITE` withdraws only a write that this repository's operation history proves was visible before it became hidden. A fetched published write is indexed as hidden without ever becoming visible here. That import is not evidence of abandonment.
+
+- Abandon the write in the clone that made it, and run the correction there. A fetch into another clone never makes the write abandoned there.
+- A bounded history that ends or meets an operation merge before proving the transition refuses the correction. It never guesses that a hidden write was abandoned.
+
 ## An absent listing cut
 
 A member is normally read against the newest recorded write that lists it. An absent cut W has a held stand-in H only when all seven conditions hold:
@@ -78,7 +85,7 @@ What it keeps and why: `knives release reap --help`.
 
 ## Publishing
 
-Release commands never push, and knives cannot tell at `cut` whether a later push signs (`git.sign-on-push`; jj's docs say what it signs: <https://docs.jj-vcs.dev/v0.45.1/config/#automatically-signing-commits>).
+Release commands never push a release name or a member branch: each command that records a write pushes only that write's own ref, `refs/knives/{cuts,edits,adopts}/<id>`, to the publish remote, before it records it. knives cannot tell at `cut` whether a later push signs (`git.sign-on-push`; jj's docs say what it signs: <https://docs.jj-vcs.dev/v0.45.1/config/#automatically-signing-commits>).
 
 - Where the repository signs on push, publish in this order, so that the published release's parent lines name its signed members. Take `R` as `(remote_bookmarks(remote=<publish-remote>)..<name>) & mutable() & author_email(exact:"<user.email>") & ~signed() & ~<name>`, where `<user.email>` is what `jj config get user.email` prints, written exactly.
   1. Where `jj log -r '<R>'` lists a commit, `jj sign -r '<R>'`.

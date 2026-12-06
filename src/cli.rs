@@ -927,10 +927,13 @@ pub enum ReleaseAction {
         /// `--at` below a newer published head, that older release is
         /// recorded in place of the chain; record the later ones after it,
         /// the oldest first. The composition in hand must be that commit,
-        /// and the publish remote must not hold WRITE. With WRITE it
-        /// withdraws each earlier write that WRITE
-        /// replaces, directly or through another adopt, and that the publish
-        /// remote never held, also where this repository does not hold that
+        /// and the publish remote must not hold WRITE. This repository's
+        /// operation history must show WRITE visible before it became hidden.
+        /// A fetched hidden write alone is not abandoned here. An incomplete
+        /// history refuses the correction. With WRITE it withdraws each
+        /// earlier write that WRITE replaces, directly or through another
+        /// adopt, and that the publish remote never held, also where this
+        /// repository does not hold that
         /// write's commit; a write the publish remote holds ends the chain
         /// and stays recorded. The ledger keeps every event: no reader takes
         /// a withdrawn write for a write of the branch again.

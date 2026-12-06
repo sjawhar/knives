@@ -16,6 +16,7 @@ use knives::commands::release;
 use knives::config::Role;
 use knives::forge::github::CliForge;
 use knives::ids::{BookmarkRef, BranchName, CommitId, ReleaseScheme, RemoteName, RepoName};
+use knives::jj::LocalAbandonment;
 use knives::ledger::{Draft, Kind, Ledger, inline_human_text, problem_human_text, shell_word};
 use knives::ledger_retention::{Namespace, Publication};
 use knives::own_lines::{Lost, MemberLines};
@@ -620,10 +621,6 @@ pub(crate) fn run_release(
         let gate = CompositionGate {
             baseline,
             record: None,
-            // On every scheme the composition in hand, with the release a
-            // release that lost a line is looked for under: the fixed branch,
-            // or the release in hand of a dated line or a series
-            // ([`sort_out_losses`]).
             in_hand: previous.as_ref().map(|(reference, commit)| {
                 let release = if fixed_branch {
                     name.as_str()
@@ -788,30 +785,40 @@ pub(crate) fn run_release(
                     );
                     return Ok(Exit::Incomplete);
                 }
-                // An abandoned write the publish remote never held is one
-                // that `--corrects` withdraws; a visible one is still to be
-                // pushed, and the gate below says to move the release to it.
+                // Only a visible-to-hidden transition in this repository's
+                // operation history permits a correction. A fetched write
+                // indexed as hidden was never abandoned here.
                 let remote_commit = remote_tip.unwrap_or(published);
                 if let Some(unpushed) =
                     unpushed_newest_write(&opened, (&ledger, &name), remote_commit)?
-                    && !opened.is_visible(&unpushed.commit)?
                 {
-                    let at = if at.is_some() {
-                        format!(" --at {}", published.short())
-                    } else {
-                        String::new()
-                    };
-                    println!(
-                        "{repo}: refusing to cut {name}: its newest write, {}, is abandoned and \
-                         not in {shown_previous}@{publish_remote} ({})'s history, so the publish \
-                         remote never held it; `knives release cut --corrects {}{at}` withdraws \
-                         it and records {} in its place; nothing was written",
-                        inline_human_text(&release::described_write(&unpushed)),
-                        remote_commit.short(),
-                        shell_word(unpushed.commit.short()),
-                        published.short()
-                    );
-                    return Ok(Exit::Incomplete);
+                    let evidence = opened.local_abandonment(&unpushed.commit)?;
+                    if let Some(why) = unproven_abandonment(evidence) {
+                        println!(
+                            "{repo}: refusing to cut {name}: its newest write, {}, cannot be \
+                             withdrawn: {why}; nothing was written",
+                            inline_human_text(&release::described_write(&unpushed))
+                        );
+                        return Ok(Exit::Incomplete);
+                    }
+                    if evidence == LocalAbandonment::Abandoned {
+                        let at = if at.is_some() {
+                            format!(" --at {}", published.short())
+                        } else {
+                            String::new()
+                        };
+                        println!(
+                            "{repo}: refusing to cut {name}: its newest write, {}, is abandoned and \
+                             not in {shown_previous}@{publish_remote} ({})'s history, so the publish \
+                             remote never held it; `knives release cut --corrects {}{at}` withdraws \
+                             it and records {} in its place; nothing was written",
+                            inline_human_text(&release::described_write(&unpushed)),
+                            remote_commit.short(),
+                            shell_word(unpushed.commit.short()),
+                            published.short()
+                        );
+                        return Ok(Exit::Incomplete);
+                    }
                 }
                 let parents = opened.parent_commits(published.as_str())?;
                 // A release of plain commits carries the write they are on,
@@ -1328,7 +1335,6 @@ impl Withdrawal {
             // No write follows the withdrawn one.
             composes_afresh: Vec::new(),
             // Only the write's own members are asked, each listed by it.
-            loss_references: Vec::new(),
             events: Vec::new(),
             scheme: gate.entry.release_scheme(),
         };
@@ -1376,8 +1382,9 @@ impl Withdrawal {
 /// which the publish remote holds ([`fixed_record_at`]); the publish
 /// remote's commit must be neither the write, nor a rewrite that stands for
 /// it, nor a descendant of either, as a write it holds was published
-/// ([`unpushed_newest_write`]); and the write must be abandoned: a visible
-/// one is still to be pushed, and nothing here says its members may go.
+/// ([`unpushed_newest_write`]); and this repository's operation history must
+/// show the exact write visible before it became hidden
+/// ([`knives::jj::Repo::local_abandonment`]). A hidden import proves nothing.
 ///
 /// With WRITE it withdraws each earlier write that WRITE replaces, directly
 /// or through another adopt, and that the publish remote never held
@@ -1450,7 +1457,11 @@ fn correction(
             published.short()
         ));
     }
-    if opened.is_visible(&newest.commit)? {
+    let evidence = opened.local_abandonment(&newest.commit)?;
+    if let Some(why) = unproven_abandonment(evidence) {
+        return refuse(why.to_owned());
+    }
+    if evidence == LocalAbandonment::Visible {
         let write = newest.commit.short();
         if moves_behind_published(opened, (ledger, name), (published, &newest.commit))? {
             return refuse(format!(
@@ -1487,6 +1498,25 @@ fn correction(
         })
         .collect();
     Ok(Ok(withdrawals))
+}
+
+/// Why a hidden write cannot be withdrawn without local abandonment
+/// evidence. A complete history distinguishes a never-visible import from
+/// an incomplete search, but neither authorizes a correction.
+const fn unproven_abandonment(evidence: LocalAbandonment) -> Option<&'static str> {
+    match evidence {
+        LocalAbandonment::NeverVisible => Some(
+            "this clone never held the write visibly. It holds it only as another clone's \
+             published write, and only the clone that made it can abandon it. To correct it, \
+             abandon it in that clone and run the correction there",
+        ),
+        LocalAbandonment::Unknown => Some(
+            "this clone cannot establish that the write was visible here before it became \
+             hidden. The bounded operation history ended or met a merge without that evidence. \
+             Run the correction in the clone that made the write",
+        ),
+        LocalAbandonment::Visible | LocalAbandonment::Abandoned => None,
+    }
 }
 
 /// The recorded writes of `name`, a fixed branch, that its newest recorded
@@ -3195,13 +3225,13 @@ fn unread_lines(
             let shown: Vec<String> = names.iter().map(|name| inline_human_text(name)).collect();
             format!(
                 "{} lacks lines of {} member(s) that {} of {} lists, the newest recorded write \
-                 that lists each: {}; this repository does not hold that commit, so it cannot \
-                 tell whether that write already lacked them, and no older write stands in for it",
+                 that lists each: {}; {}",
                 held.refusing(repo),
                 shown.len(),
                 inline_human_text(&release::described_write(&first.write)),
                 inline_human_text(&first.release),
-                shown.join(", ")
+                shown.join(", "),
+                release::UNREAD_REFERENCE
             )
         })
         .collect()

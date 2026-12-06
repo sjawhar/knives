@@ -1975,18 +1975,26 @@ pub fn unpublish(lab: &Lab, commit: &knives::ids::CommitId) {
         &origin,
         ["for-each-ref", "--format=%(refname)", "refs/knives/"],
     );
-    for reference in listed.lines().filter(|reference| reference.ends_with(&suffix)) {
+    for reference in listed
+        .lines()
+        .filter(|reference| reference.ends_with(&suffix))
+    {
         git_output(&origin, ["update-ref", "-d", reference]);
     }
 }
 
-/// A clone of the lab's fork made now with `jj git clone` of its bare
-/// publish remote, `origin`, which shares no object store with any other
-/// clone: no `--shared` and no alternates, which it asserts. It is given the
-/// `upstream` remote, which binds it as the `demo` fork, and fetches that
-/// remote alone, which keeps no write: from then on only knives' own fetch
-/// brings it anything ([`knives_sync`]).
-pub fn own_store_clone(lab: &Lab, name: &str) -> PathBuf {
+/// The fork's ledger entries, read anew.
+pub fn ledger_entries(home: &TempDir) -> Vec<knives::ledger::Entry> {
+    knives::ledger::Ledger::at(home.path().join("ledger").join("demo"))
+        .read()
+        .expect("read ledger")
+        .entries
+}
+
+/// Clone the lab's bare publish remote into its own object store, without
+/// adding a remote or setting an identity. Each caller keeps its own
+/// configuration, fetch order and checks of the clone.
+pub fn clone_publish_remote(lab: &Lab, name: &str) -> PathBuf {
     let clone = lab.temp_path().join(name);
     jj(
         lab.temp_path(),
@@ -1997,6 +2005,17 @@ pub fn own_store_clone(lab: &Lab, name: &str) -> PathBuf {
             clone.to_str().expect("utf-8 path"),
         ],
     );
+    clone
+}
+
+/// A clone of the lab's fork made now with `jj git clone` of its bare
+/// publish remote, `origin`, which shares no object store with any other
+/// clone: no `--shared` and no alternates, which it asserts. It is given the
+/// `upstream` remote, which binds it as the `demo` fork, and fetches that
+/// remote alone, which keeps no write: from then on only knives' own fetch
+/// brings it anything ([`knives_sync`]).
+pub fn own_store_clone(lab: &Lab, name: &str) -> PathBuf {
+    let clone = clone_publish_remote(lab, name);
     let alternates = git_output(
         &clone,
         ["rev-parse", "--git-path", "objects/info/alternates"],

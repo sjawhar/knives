@@ -46,6 +46,7 @@ use crate::ids::{
     BookmarkRef, BranchName, ChangeId, CommitId, ReleaseScheme, RemoteName, WorkspaceName,
     is_our_release, pull_number_from_bookmark, short_id,
 };
+use crate::ledger_retention::Publication;
 use crate::own_lines::{self, MemberLines, PathValues};
 
 pub use edit::{Brought, EditCandidate, EditLoss, EditMember, edit_candidate};
@@ -132,6 +133,21 @@ pub struct WorkspaceActivity {
     /// consumed. A bounded walk must carry this witness so callers never call
     /// an unsearched past "never".
     pub horizon: Option<jiff::Timestamp>,
+}
+
+/// Local evidence for whether an exact commit was abandoned, read from
+/// operation views rather than operation descriptions or git refs
+/// ([`Repo::local_abandonment`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalAbandonment {
+    /// The current view still keeps the commit visible.
+    Visible,
+    /// An earlier view kept it visible and the current view hides it.
+    Abandoned,
+    /// The complete, unmerged operation history never kept it visible.
+    NeverVisible,
+    /// The bounded walk ended, or met a merge, before finding evidence.
+    Unknown,
 }
 
 /// Where a revision's own change starts (spec R6), before the release is
@@ -573,6 +589,47 @@ impl Repo {
             }
         }
         Ok(false)
+    }
+
+    /// Whether this repository kept `commit` visible before hiding it.
+    /// A hidden import alone proves no abandonment: only an earlier view
+    /// with the exact commit under one of its heads does.
+    ///
+    /// Walk backward from the loaded head, at most [`MAX_ACTIVITY_OPS`]
+    /// operations so a correction cannot scan an unbounded history. A merge
+    /// or the bound without an answer leaves the evidence unknown. No
+    /// operation description, bookmark or local retention ref is evidence.
+    pub fn local_abandonment(&self, commit: &CommitId) -> Result<LocalAbandonment, JjError> {
+        let id = self.commit(commit.as_str())?.id().clone();
+        let unread = |error: jj_lib::op_store::OpStoreError| JjError::Parse {
+            detail: error.to_string(),
+        };
+        let mut operation = self.repo.operation().clone();
+        for at in 0..MAX_ACTIVITY_OPS {
+            let view = block_on(operation.view()).map_err(unread)?;
+            for head in view.heads() {
+                if self.backend_is_ancestor(&id, head)? {
+                    return Ok(if at == 0 {
+                        LocalAbandonment::Visible
+                    } else {
+                        LocalAbandonment::Abandoned
+                    });
+                }
+            }
+            match operation.parent_ids().len() {
+                0 => return Ok(LocalAbandonment::NeverVisible),
+                1 => {}
+                _ => return Ok(LocalAbandonment::Unknown),
+            }
+            if at + 1 == MAX_ACTIVITY_OPS {
+                break;
+            }
+            let mut parents = block_on(operation.parents()).map_err(unread)?;
+            operation = parents.pop().ok_or_else(|| JjError::Parse {
+                detail: "single-parent operation loaded without a parent".to_owned(),
+            })?;
+        }
+        Ok(LocalAbandonment::Unknown)
     }
 
     /// Open the repository at its head operation for a transaction that will
@@ -1534,6 +1591,21 @@ impl Repo {
                     .line_base(revision, parents)?
                     .unwrap_or_else(|| commit_id(self.repo.store().root_commit_id())),
             },
+        })
+    }
+
+    /// The base of a member's own lines against `trunk` in a release with
+    /// `parents`: determine its change base, then apply [`Self::release_base`].
+    /// The gate and an advance's replaced-tip reading use the same rule.
+    pub fn member_base(
+        &self,
+        revision: &CommitId,
+        trunk: &CommitId,
+        parents: &[CommitId],
+    ) -> Result<CommitId, JjError> {
+        let base = self.change_base(revision, trunk)?;
+        self.release_base((revision, &base), parents, || {
+            self.taken_in(revision, trunk)
         })
     }
 
@@ -2971,7 +3043,7 @@ fn fetch_published(repo: &Path, remote: &str) -> Result<Vec<String>, JjError> {
             detail,
         }
     })?;
-    let _ = index_hidden(repo, &taken.roots)?;
+    index_hidden(repo, &taken.roots)?;
     Ok(taken.reports)
 }
 
@@ -2983,11 +3055,10 @@ fn fetch_published(repo: &Path, remote: &str) -> Result<Vec<String>, JjError> {
 /// indexed, visible or not, is left as it is
 /// ([`MutableRepo::index_commits`]). Where any is new, one operation,
 /// described for the operation log, records them; the working copy is not
-/// touched. Each commit must be one the store holds. Returns how many
-/// commits were indexed.
-fn index_hidden(repo: &Path, commits: &[CommitId]) -> Result<usize, JjError> {
+/// touched. Each commit must be one the store holds.
+fn index_hidden(repo: &Path, commits: &[CommitId]) -> Result<(), JjError> {
     if commits.is_empty() {
-        return Ok(0);
+        return Ok(());
     }
     let opened = Repo::open_to_write(repo)?;
     let index = opened.repo.index();
@@ -3010,10 +3081,10 @@ fn index_hidden(repo: &Path, commits: &[CommitId]) -> Result<usize, JjError> {
         }
     }
     if unindexed.is_empty() {
-        return Ok(0);
+        return Ok(());
     }
     let mut tx = opened.repo.start_transaction();
-    let indexed =
+    let _ =
         block_on(tx.repo_mut().index_commits(&unindexed)).map_err(|error| store_error(&error))?;
     commit_mutation(
         &opened,
@@ -3023,7 +3094,7 @@ fn index_hidden(repo: &Path, commits: &[CommitId]) -> Result<usize, JjError> {
             unindexed.len()
         ),
     )?;
-    Ok(indexed.len())
+    Ok(())
 }
 
 /// Reads pull refs directly from the git transport because jj-lib intentionally has no forge-ref API.
@@ -4110,7 +4181,7 @@ pub struct ReleaseWrite<'a> {
     /// nothing, so every bookmark stays where it was
     /// ([`JjError::Unpublished`]). `None` for a write no event records, such
     /// as the one a rebase makes before it moves the release.
-    pub publication: Option<crate::ledger_retention::Publication<'a>>,
+    pub publication: Option<Publication<'a>>,
 }
 
 /// What a release write's source is measured against: the merge its own
@@ -4328,6 +4399,15 @@ fn built_release(
     })
 }
 
+/// Publish a recorded write before its operation commits. An unrecorded
+/// write has no publication and makes no remote change.
+fn publish_if_recorded(publication: Option<Publication<'_>>, id: &CommitId) -> Result<(), JjError> {
+    if let Some(publication) = publication {
+        publication.publish(id).map_err(JjError::Unpublished)?;
+    }
+    Ok(())
+}
+
 /// Name `built`, the commit [`built_release`] or an edit ([`edit`]) wrote
 /// into `tx`, as `write` says, and commit `tx` as one operation: the
 /// bookmark moved, a replaced source abandoned unless something rests on
@@ -4407,14 +4487,11 @@ fn finished_release(
             conflicted: written.has_conflict(),
         },
     )?;
-    if let Some(publication) = write.publication {
-        publication
-            .publish(&commit_id(written.id()))
-            .map_err(JjError::Unpublished)?;
-    }
+    let written_id = commit_id(written.id());
+    publish_if_recorded(write.publication, &written_id)?;
     commit_mutation(repo, tx, write.operation)?;
     Ok(ReleaseWritten {
-        commit: commit_id(written.id()),
+        commit: written_id,
         change: ChangeId::new(written.change_id().to_string()),
         replaced,
         abandoned_earlier,
@@ -5380,7 +5457,7 @@ impl Candidate {
         self,
         (bookmark, motion): (&str, BookmarkMotion),
         (earlier, publish_remote): (&[CommitId], Option<&str>),
-        (operation, publication): (&str, Option<crate::ledger_retention::Publication<'_>>),
+        (operation, publication): (&str, Option<Publication<'_>>),
     ) -> Result<PublishedCut, JjError> {
         let Self {
             repo,
@@ -5419,14 +5496,11 @@ impl Candidate {
                 conflicted: written.has_conflict(),
             },
         )?;
-        if let Some(publication) = publication {
-            publication
-                .publish(&commit_id(written.id()))
-                .map_err(JjError::Unpublished)?;
-        }
+        let written_id = commit_id(written.id());
+        publish_if_recorded(publication, &written_id)?;
         commit_mutation(&repo, tx, operation)?;
         Ok(PublishedCut {
-            commit: commit_id(written.id()),
+            commit: written_id,
             hidden,
         })
     }
@@ -5971,7 +6045,7 @@ pub fn describe_release(
     repo: &Path,
     (commit, before): (&CommitId, &CommitId),
     (message, operation): (&str, &str),
-    publication: Option<crate::ledger_retention::Publication<'_>>,
+    publication: Option<Publication<'_>>,
 ) -> Result<(CommitId, Vec<UnionedFile>), JjError> {
     let repo = Repo::open_to_write(repo)?;
     let target = repo.commit(commit.as_str())?;
@@ -6013,7 +6087,7 @@ pub fn describe_commit(
     repo: &Path,
     commit: &CommitId,
     (message, operation): (&str, &str),
-    publication: Option<crate::ledger_retention::Publication<'_>>,
+    publication: Option<Publication<'_>>,
 ) -> Result<CommitId, JjError> {
     let repo = Repo::open_to_write(repo)?;
     let target = repo.commit(commit.as_str())?;
@@ -6044,7 +6118,7 @@ fn rewrite_description(
     repo: &Repo,
     target: &jj_lib::commit::Commit,
     (message, tree): (&str, Option<MergedTree>),
-    (operation, publication): (&str, Option<crate::ledger_retention::Publication<'_>>),
+    (operation, publication): (&str, Option<Publication<'_>>),
 ) -> Result<CommitId, JjError> {
     let mut tx = repo.repo.start_transaction();
     let mut rewrite = tx
@@ -6056,11 +6130,7 @@ fn rewrite_description(
     }
     let rewritten = block_on(rewrite.write()).map_err(|error| store_error(&error))?;
     let rewritten = commit_id(rewritten.id());
-    if let Some(publication) = publication {
-        publication
-            .publish(&rewritten)
-            .map_err(JjError::Unpublished)?;
-    }
+    publish_if_recorded(publication, &rewritten)?;
     commit_mutation(repo, tx, operation)?;
     Ok(rewritten)
 }

@@ -19,7 +19,7 @@
 //! write's own root is made with ([`take_published`]), so a local root at
 //! another commit is reported and kept, never overwritten.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -121,15 +121,33 @@ fn release_anchor(entry: &Entry) -> Option<(Namespace, &str)> {
     Some((namespace, anchor))
 }
 
-/// Every write this process published ([`Publication::publish`]): its
-/// checkout, the remote and the ref. A ref names its full commit id, so
-/// one entry is one write at one commit.
-static PUBLISHED: Mutex<BTreeSet<(PathBuf, String, String)>> = Mutex::new(BTreeSet::new());
+/// One published write at one checkout and remote. The ref names its full
+/// commit id, so one key identifies one write at one commit.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PublishedWrite {
+    checkout: PathBuf,
+    remote: String,
+    reference: String,
+}
+
+impl PublishedWrite {
+    /// The key shared by the publication and the recording check.
+    fn new(checkout: &Path, remote: &str, namespace: Namespace, anchor: &str) -> Self {
+        Self {
+            checkout: checkout.to_path_buf(),
+            remote: remote.to_owned(),
+            reference: reference(namespace, anchor),
+        }
+    }
+}
+
+/// Every write this process published ([`Publication::publish`]).
+static PUBLISHED: Mutex<BTreeSet<PublishedWrite>> = Mutex::new(BTreeSet::new());
 
 /// [`PUBLISHED`], held. A writer that panicked holding it left a whole set
 /// behind, since each change is one insertion, so a poisoned lock is taken
 /// as it is.
-fn published() -> MutexGuard<'static, BTreeSet<(PathBuf, String, String)>> {
+fn published() -> MutexGuard<'static, BTreeSet<PublishedWrite>> {
     PUBLISHED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -179,26 +197,21 @@ impl<'a> Publication<'a> {
     /// so a refusal leaves every bookmark where it was.
     pub fn publish(&self, commit: &CommitId) -> Result<(), PublishError> {
         let anchor = commit.as_str();
-        let reference = reference(self.namespace, anchor);
-        let key = (
-            self.checkout.to_path_buf(),
-            self.remote.to_owned(),
-            reference,
-        );
+        let key = PublishedWrite::new(self.checkout, self.remote, self.namespace, anchor);
         if published().contains(&key) {
             return Ok(());
         }
         if !retain(self.checkout, self.namespace, anchor).map_err(PublishError::Retain)? {
             return Err(PublishError::Retain(absent(anchor)));
         }
-        crate::ledger_git::push_ref(self.checkout, self.remote, &key.2).map_err(|answer| {
-            PublishError::Refused {
+        crate::ledger_git::push_ref(self.checkout, self.remote, &key.reference).map_err(
+            |answer| PublishError::Refused {
                 commit: commit.clone(),
                 remote: self.remote.to_owned(),
-                reference: key.2.clone(),
+                reference: key.reference.clone(),
                 answer,
-            }
-        })?;
+            },
+        )?;
         published().insert(key);
         Ok(())
     }
@@ -283,13 +296,12 @@ pub(crate) fn before_record(checkout: &Path, remote: &str, entry: &Entry) -> Res
     if !retain(checkout, namespace, anchor)? {
         return Err(absent(anchor));
     }
-    let reference = reference(namespace, anchor);
-    let key = (checkout.to_path_buf(), remote.to_owned(), reference);
+    let key = PublishedWrite::new(checkout, remote, namespace, anchor);
     if !published().contains(&key) {
         return Err(format!(
             "cannot record the write {anchor}: it was not published to {remote} as {} before \
              its event, as every recording command publishes its write; nothing was appended",
-            key.2
+            key.reference
         ));
     }
     Ok(())
@@ -342,12 +354,30 @@ pub(crate) struct Taken {
 /// and one at another commit is kept and reported. A staged ref is taken
 /// only where it is at the commit its name names, as each recording command
 /// publishes one ([`Publication::publish`]); any other is reported and left.
-/// Then the commit of every local root, made now or before, is listed for
-/// knives to read.
+/// Staged refs and local roots are read in one listing. A plain root needs
+/// no update process when it already exists. Missing or symbolic roots
+/// still use the create-only check, which never overwrites a concurrent
+/// creator or a dangling symref. The listed roots and those made now give
+/// the commits knives reads.
 pub(crate) fn take_published(checkout: &Path, remote: &str) -> Result<Taken, String> {
     let staging = staging(remote);
+    let namespaces = Namespace::ALL.map(|namespace| reference(namespace, ""));
+    let patterns: Vec<&str> = std::iter::once(staging.as_str())
+        .chain(namespaces.iter().map(String::as_str))
+        .collect();
+    let listed = listed_refs(checkout, &patterns, &staging)?;
+    let local: BTreeMap<&str, &Listed> = listed
+        .iter()
+        .filter(|root| !root.name.starts_with(&staging))
+        .map(|root| (root.name.as_str(), root))
+        .collect();
+    let mut roots: BTreeSet<String> = local
+        .values()
+        .filter(|root| root.kind == "commit")
+        .map(|root| root.id.clone())
+        .collect();
     let mut reports = Vec::new();
-    for staged in listed_refs(checkout, &[&staging])? {
+    for staged in listed.iter().filter(|root| root.name.starts_with(&staging)) {
         let Some((namespace, anchor)) = staged
             .name
             .strip_prefix(&staging)
@@ -365,10 +395,19 @@ pub(crate) fn take_published(checkout: &Path, remote: &str) -> Result<Taken, Str
             ));
             continue;
         }
-        match create_root(checkout, &reference, anchor)
-            .map_err(|why| format!("cannot take {remote}'s {reference}: {why}"))?
-        {
-            Root::Holds => {}
+        let held = match local.get(reference.as_str()) {
+            Some(root) if root.symref.is_empty() && root.id == anchor => continue,
+            Some(root) if root.symref.is_empty() => Root::Kept {
+                at: Some(root.id.clone()),
+                answer: String::new(),
+            },
+            _ => create_root(checkout, &reference, anchor)
+                .map_err(|why| format!("cannot take {remote}'s {reference}: {why}"))?,
+        };
+        match held {
+            Root::Holds => {
+                roots.insert(anchor.to_owned());
+            }
             Root::Kept { at: Some(at), .. } => reports.push(format!(
                 "{reference} is at {at} here and at {commit} on {remote}: the local root was \
                  kept, not overwritten"
@@ -378,13 +417,6 @@ pub(crate) fn take_published(checkout: &Path, remote: &str) -> Result<Taken, Str
             }
         }
     }
-    let namespaces = Namespace::ALL.map(|namespace| reference(namespace, ""));
-    let patterns: Vec<&str> = namespaces.iter().map(String::as_str).collect();
-    let roots: BTreeSet<String> = listed_refs(checkout, &patterns)?
-        .into_iter()
-        .filter(|root| root.kind == "commit")
-        .map(|root| root.id)
-        .collect();
     Ok(Taken {
         roots: roots.into_iter().map(CommitId::new).collect(),
         reports,
@@ -398,17 +430,19 @@ struct Listed {
     kind: String,
     /// The full id of that object.
     id: String,
+    /// Its symbolic target, empty for a plain ref. A symbolic local root
+    /// must still pass through [`create_root`], which refuses it.
+    symref: String,
 }
 
 /// Every ref of the checkout under `patterns`, as `git for-each-ref` lists
 /// them. A ref name holds no tab, which git forbids with every other control
 /// character, so the fields split on it.
-fn listed_refs(checkout: &Path, patterns: &[&str]) -> Result<Vec<Listed>, String> {
-    let shown = patterns.join(" ");
+fn listed_refs(checkout: &Path, patterns: &[&str], shown: &str) -> Result<Vec<Listed>, String> {
     let listed = bind::git(checkout)
         .args([
             "for-each-ref",
-            "--format=%(refname)%09%(objecttype)%09%(objectname)",
+            "--format=%(refname)%09%(objecttype)%09%(objectname)%09%(symref)",
         ])
         .args(patterns)
         .output()
@@ -422,12 +456,13 @@ fn listed_refs(checkout: &Path, patterns: &[&str]) -> Result<Vec<Listed>, String
     String::from_utf8_lossy(&listed.stdout)
         .lines()
         .map(|line| {
-            let mut fields = line.splitn(3, '\t');
-            match (fields.next(), fields.next(), fields.next()) {
-                (Some(name), Some(kind), Some(id)) => Ok(Listed {
+            let mut fields = line.splitn(4, '\t');
+            match (fields.next(), fields.next(), fields.next(), fields.next()) {
+                (Some(name), Some(kind), Some(id), Some(symref)) => Ok(Listed {
                     name: name.to_owned(),
                     kind: kind.to_owned(),
                     id: id.to_owned(),
+                    symref: symref.to_owned(),
                 }),
                 _ => Err(format!("cannot read git's listing of {shown}: {line:?}")),
             }

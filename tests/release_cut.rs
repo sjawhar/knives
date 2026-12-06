@@ -23,8 +23,9 @@ use knives::config::RepoEntry;
 use knives::ids::ReleaseScheme;
 use knives::jj::Repo;
 use lab::{
-    Lab, ReleaseOutput, commit_at, knives, knives_release, newest_operation_description,
-    operation_ids, release_command, release_parents, release_test_home, release_test_home_pinned,
+    Lab, ReleaseOutput, commit_at, knives, knives_release, ledger_entries,
+    newest_operation_description, operation_ids, release_command, release_parents,
+    release_test_home, release_test_home_pinned,
 };
 
 #[test]
@@ -1824,14 +1825,6 @@ fn adopt_chain_lab(edit: bool) -> AdoptChain {
     }
 }
 
-/// The fork's ledger entries, read anew.
-fn ledger_entries(home: &tempfile::TempDir) -> Vec<knives::ledger::Entry> {
-    knives::ledger::Ledger::at(home.path().join("ledger").join("demo"))
-        .read()
-        .expect("read ledger")
-        .entries
-}
-
 /// The recorded writes of `integration` that no event withdraws, newest
 /// first, as the fork's ledger holds them when it is read anew.
 fn integration_writes(home: &tempfile::TempDir) -> Vec<knives::ids::CommitId> {
@@ -2642,6 +2635,61 @@ fn visible_unpushed_edit_lab() -> (
     );
     let gamma = commit_at(&lab, "feat/gamma");
     (lab, home, published, unpushed, gamma)
+}
+
+#[test]
+fn a_fixed_cut_with_corrects_refuses_another_clones_never_visible_published_write() {
+    // Given: a visible edit not pushed to the release branch, and a second
+    // clone with its own object store that fetches the edit through knives.
+    let (lab, home, _, unpushed, _) = visible_unpushed_edit_lab();
+    let clone = lab::own_store_clone(&lab, "correction-reader");
+    let fetched = lab::knives_sync(&lab, &home, &clone);
+    assert_ne!(fetched.status.code(), Some(3), "{}", both_streams(&fetched));
+    let opened = Repo::open(&clone).expect("open the second clone");
+    assert_eq!(
+        opened
+            .resolve_commit(unpushed.as_str())
+            .expect("knives indexed the published edit"),
+        unpushed
+    );
+    assert!(
+        !opened.is_visible(&unpushed).expect("read visibility"),
+        "the imported edit must stay hidden"
+    );
+    assert!(
+        lab::is_visible(&lab, &unpushed),
+        "the clone that made the edit still keeps it visible"
+    );
+    let before = ledger_entries(&home).len();
+
+    // When: that second clone cuts, then tries to withdraw the imported edit.
+    let plain = release_command(&lab, &home, ReleaseOutput::Text, &["cut"])
+        .current_dir(&clone)
+        .output()
+        .expect("cut in the second clone");
+    let corrected = release_command(
+        &lab,
+        &home,
+        ReleaseOutput::Text,
+        &["cut", "--corrects", unpushed.as_str()],
+    )
+    .current_dir(&clone)
+    .output()
+    .expect("correct in the second clone");
+
+    // Then: neither cut calls the edit abandoned or withdraws it. Only the
+    // clone that made it can supply evidence of its abandonment.
+    let out = both_streams(&corrected);
+    assert_eq!(corrected.status.code(), Some(3), "{out}");
+    assert_eq!(plain.status.code(), Some(3), "{}", both_streams(&plain));
+    assert!(!both_streams(&plain).contains("is abandoned"), "{plain:?}");
+    assert!(
+        out.contains("this clone never held the write visibly")
+            && out.contains("only the clone that made it can abandon it")
+            && out.contains("abandon it in that clone and run the correction there"),
+        "{out}"
+    );
+    assert_eq!(ledger_entries(&home).len(), before, "{out}");
 }
 
 #[test]

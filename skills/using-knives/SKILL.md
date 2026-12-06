@@ -38,7 +38,7 @@ Run `knives ledger migrate` once on each machine. Read [references/ledger.md](re
 ## What changes state
 
 - Which commands write: each command's `--help`.
-- Release commands never push. Publish as [references/releases.md](references/releases.md#publishing) says.
+- Release commands never push a release name or a member branch. Each command that records a write pushes only that write's own ref, `refs/knives/{cuts,edits,adopts}/<id>`, to the publish remote before it records it. Publish as [references/releases.md](references/releases.md#publishing) says.
 - `knives hook claude-code|opencode` is harness plumbing. Do not run it.
 
 ## Is this content carried?

@@ -20,21 +20,13 @@ mod lab;
 use std::path::{Path, PathBuf};
 
 use knives::ids::{BookmarkRef, CommitId};
-use knives::ledger::{Entry, Ledger};
+use knives::ledger::Entry;
 use lab::{
     Lab, REFUSED_BY_HOOK, commit_at, git_output, home_after_first_cut, knives_release,
-    refuse_knives_refs, release_parents, release_test_home, text,
+    ledger_entries as entries, refuse_knives_refs, release_parents, release_test_home, text,
 };
 
 const RELEASE: &str = "release/2026-08-04";
-
-/// The `demo` fork's ledger entries in `home`, oldest first.
-fn entries(home: &tempfile::TempDir) -> Vec<Entry> {
-    Ledger::at(home.path().join("ledger/demo"))
-        .read()
-        .expect("read the ledger")
-        .entries
-}
 
 /// The newest entry of the `demo` fork's ledger in `home`.
 fn newest_event(home: &tempfile::TempDir) -> Entry {
@@ -56,16 +48,7 @@ fn local_bookmarks(lab: &Lab) -> Vec<(BookmarkRef, CommitId)> {
 /// clone`, which shares no object store: no `--shared` and no alternates,
 /// which it asserts.
 fn second_clone(lab: &Lab, name: &str) -> PathBuf {
-    let clone = lab.temp_path().join(name);
-    lab::jj(
-        lab.temp_path(),
-        [
-            "git",
-            "clone",
-            lab.temp_origin().to_str().expect("utf-8 path"),
-            clone.to_str().expect("utf-8 path"),
-        ],
-    );
+    let clone = lab::clone_publish_remote(lab, name);
     let alternates = git_output(
         &clone,
         ["rev-parse", "--git-path", "objects/info/alternates"],
@@ -318,6 +301,89 @@ fn knives_fetch_reports_a_local_root_at_another_commit_than_the_publish_remotes_
         |line: &str| line.contains(&root) && line.contains(&here) && line.contains(&remote);
     assert!(out.lines().any(names_both), "{out}");
     assert_eq!(git_output(&clone, ["rev-parse", root.as_str()]), other);
+}
+
+#[test]
+fn knives_fetch_reads_existing_roots_in_one_listing_without_trying_to_create_them() {
+    // Given: a second clone whose first knives fetch already kept the
+    // published cut under its local root.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = release_test_home(&lab);
+    let cut = knives_release(&lab, &home, &["cut", RELEASE]);
+    assert!(cut.status.success(), "{}", text(&cut));
+    let created = commit_at(&lab, RELEASE);
+    let clone = lab::own_store_clone(&lab, "second-with-existing-root");
+    let first = lab::knives_sync(&lab, &home, &clone);
+    assert!(first.status.success(), "{}", text(&first));
+    let trace = lab.temp_path().join("existing-root-git.trace");
+
+    // When: a second knives fetch reads the same publication, tracing git.
+    let fetched = lab::knives_command(
+        &clone,
+        home.path(),
+        lab.temp_path(),
+        &["--text", "sync", "demo", "--no-github"],
+    )
+    .env("GIT_TRACE", &trace)
+    .output()
+    .expect("fetch with git tracing");
+
+    // Then: the existing root stays, with one listing of the staged refs
+    // and roots and no per-root creation or symbolic-ref probe.
+    let out = text(&fetched);
+    assert!(fetched.status.success(), "{out}");
+    let traced = std::fs::read_to_string(trace).expect("read git trace");
+    assert_eq!(
+        traced
+            .lines()
+            .filter(|line| {
+                line.contains("for-each-ref") && line.contains("refs/knives-fetched/origin/")
+            })
+            .count(),
+        1,
+        "{traced}"
+    );
+    assert!(
+        !traced.contains("symbolic-ref --quiet refs/knives/")
+            && !traced.contains("update-ref --no-deref refs/knives/"),
+        "{traced}"
+    );
+    let root = format!("refs/knives/cuts/{}", created.as_str());
+    assert_eq!(git_output(&clone, ["rev-parse", &root]), created.as_str());
+}
+
+#[test]
+fn knives_fetch_refuses_a_symbolic_local_root_without_overwriting_it() {
+    // Given: a second clone whose root for the published cut is symbolic.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = release_test_home(&lab);
+    let cut = knives_release(&lab, &home, &["cut", RELEASE]);
+    assert!(cut.status.success(), "{}", text(&cut));
+    let created = commit_at(&lab, RELEASE);
+    let clone = lab::own_store_clone(&lab, "second-with-symbolic-root");
+    let root = format!("refs/knives/cuts/{}", created.as_str());
+    let target = "refs/remotes/origin/main";
+    git_output(&clone, ["symbolic-ref", &root, target]);
+    let before = entries(&home).len();
+
+    // When: knives fetches that cut from the publish remote.
+    let fetched = lab::knives_sync(&lab, &home, &clone);
+
+    // Then: it reports the symbolic root, keeps it, and appends no event.
+    let out = text(&fetched);
+    assert_eq!(fetched.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains(&format!(
+            "cannot take origin's {root}: {root} is symbolic or unreadable"
+        )),
+        "{out}"
+    );
+    assert_eq!(git_output(&clone, ["symbolic-ref", &root]), target);
+    assert_eq!(entries(&home).len(), before);
 }
 
 #[test]

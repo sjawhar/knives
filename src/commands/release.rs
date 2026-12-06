@@ -6587,10 +6587,7 @@ pub fn uncarried_recorded_members(
         // base is its fork point with the trunk, and a member of the release
         // being checked that the trunk took in after the base, whose base is
         // where the trunk took it in ([`Repo::release_base`]).
-        let change_base = repo.change_base(member, delta.trunk)?;
-        let base = repo.release_base((member, &change_base), delta.parents, || {
-            repo.taken_in(member, delta.trunk)
-        })?;
+        let base = repo.member_base(member, delta.trunk, delta.parents)?;
         let recorded = recorded_member(member, delta.tips);
         let lines = subject.member_lines(repo, &recorded.name, (&base, member))?;
         let (recorded, lines) = if lines.reading == Reading::Missing {
@@ -6658,10 +6655,7 @@ fn read_lacking_member(
             check.unproven.push(UnprovenDrop {
                 member: recorded,
                 release: write.name.clone(),
-                write: RecordedWrite {
-                    kind: write.kind,
-                    commit: write.commit.clone(),
-                },
+                write: write.as_write(),
                 parent: parent.clone(),
             });
             check.members.push(lines);
@@ -6673,10 +6667,7 @@ fn read_lacking_member(
             check.unread.push(UnreadMember {
                 member: recorded,
                 release: write.name.clone(),
-                write: RecordedWrite {
-                    kind: write.kind,
-                    commit: write.commit.clone(),
-                },
+                write: write.as_write(),
             });
             check.members.push(lines);
             return Ok(None);
@@ -6883,6 +6874,11 @@ pub fn read_against_reference<'b>(
         MemberReference::CarriesNothing => ReferenceReading::Nothing,
     })
 }
+
+/// Why a missing listing write leaves a member's lines unread. The gate
+/// and an advance's old-tip refusal give the same explanation.
+pub const UNREAD_REFERENCE: &str = "this repository does not hold that commit, so it cannot \
+    tell whether that write already lacked them, and no older write stands in for it";
 
 /// One short evidence line for the cut's and advance's reading. All ids
 /// come from the ledger or repository, so they are escaped as human text.

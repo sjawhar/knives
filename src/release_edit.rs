@@ -16,10 +16,9 @@ use knives::ledger_retention::{Namespace, Publication};
 use knives::own_lines::{Lost, LostKind, MemberLines};
 use knives::release_model::{
     CompositionBaseline, EarlierWrites, MemberEvidence, MemberHistory, MemberLookup,
-    MemberSuccession, RecordedCut, RecordedPlainRelease, RecordedWrite, SeriesFit,
-    StackedHistoryContext, carried_from_tips, carrier_label, carries_member_line,
-    last_recorded_parents, member_history, member_parents, members_event_text,
-    read_release_in_hand, series_fit, trunk_positions_in,
+    MemberSuccession, RecordedCut, RecordedPlainRelease, SeriesFit, StackedHistoryContext,
+    carried_from_tips, carrier_label, carries_member_line, last_recorded_parents, member_history,
+    member_parents, members_event_text, read_release_in_hand, series_fit, trunk_positions_in,
 };
 use knives::store::ForkLock;
 
@@ -1316,10 +1315,7 @@ fn replaced_tip_losses(
             || old.short().to_owned(),
             |(source, _)| format!("{source}@{}", old.short()),
         );
-        let change_base = opened.change_base(old, &trunk)?;
-        let base = opened.release_base((old, &change_base), &done.parents, || {
-            opened.taken_in(old, &trunk)
-        })?;
+        let base = opened.member_base(old, &trunk, &done.parents)?;
         let mut lines = candidate.member_lines(&label, (&base, old))?;
         if !lines.lost.iter().any(lost_by_write) {
             continue;
@@ -1398,10 +1394,7 @@ fn unread_tip_lines(
     lines: &MemberLines,
 ) -> Vec<String> {
     let repo = context.repo;
-    let described = release::described_write(&RecordedWrite {
-        kind: write.kind,
-        commit: write.commit.clone(),
-    });
+    let described = release::described_write(&write.as_write());
     let open: Vec<Lost> = lines
         .lost
         .iter()
@@ -1410,13 +1403,12 @@ fn unread_tip_lines(
         .collect();
     let mut refusal = vec![format!(
         "{repo}: refusing to write {}: it lacks lines of {}, the old tip of a member it \
-         replaces, that {} of {} lists, the newest recorded write that lists it; this repository \
-         does not hold that commit, so it cannot tell whether that write already lacked them, \
-         and no older write stands in for it; nothing written",
+         replaces, that {} of {} lists, the newest recorded write that lists it; {}; nothing written",
         context.release.shown_name(),
         inline_human_text(label),
         inline_human_text(&described),
-        inline_human_text(&write.name)
+        inline_human_text(&write.name),
+        release::UNREAD_REFERENCE
     )];
     refusal.extend(release::lost_lines(
         (&open, &lines.word_step_skipped),

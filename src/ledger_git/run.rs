@@ -117,15 +117,20 @@ impl Transcript {
         }
     }
 
-    /// What went wrong, as one message: how the command ended, then its
-    /// stdout and its stderr, each trimmed.
-    pub(super) fn account(&self, command: &Command) -> String {
-        let said = [&self.stdout, &self.stderr]
+    /// Its stdout and stderr, each trimmed, with empty streams omitted.
+    pub(super) fn said(&self) -> String {
+        [&self.stdout, &self.stderr]
             .into_iter()
             .map(|bytes| String::from_utf8_lossy(bytes).trim().to_owned())
             .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()
-            .join("\n");
+            .join("\n")
+    }
+
+    /// What went wrong, as one message: how the command ended, then its
+    /// stdout and its stderr, each trimmed.
+    pub(super) fn account(&self, command: &Command) -> String {
+        let said = self.said();
         match self.status {
             None if said.is_empty() => self.ended(command).to_string(),
             None => format!("{}; it had printed: {said}", self.ended(command)),

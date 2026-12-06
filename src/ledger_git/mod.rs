@@ -263,11 +263,7 @@ impl Repository {
     /// prompt would hold the ledger's lock until someone noticed.
     fn git(&self) -> Command {
         let mut command = crate::bind::git_command();
-        for (name, value) in std::env::vars_os() {
-            if carries_session_config(name.as_encoded_bytes()) {
-                command.env(name, value);
-            }
-        }
+        with_session_config(&mut command);
         command
             .arg("--git-dir")
             .arg(&self.git_dir)
@@ -275,6 +271,16 @@ impl Repository {
             .arg(&self.work_tree)
             .env("GIT_TERMINAL_PROMPT", "0");
         command
+    }
+}
+
+/// Restore only the numbered git configuration that the session supplied.
+/// Both ledger transport and release publication must use that identity.
+fn with_session_config(command: &mut Command) {
+    for (name, value) in std::env::vars_os() {
+        if carries_session_config(name.as_encoded_bytes()) {
+            command.env(name, value);
+        }
     }
 }
 
@@ -694,11 +700,7 @@ fn record_sent(
 /// parents reach it with the write.
 pub(crate) fn push_ref(directory: &Path, remote: &str, reference: &str) -> Result<(), String> {
     let mut command = crate::bind::git(directory);
-    for (name, value) in std::env::vars_os() {
-        if carries_session_config(name.as_encoded_bytes()) {
-            command.env(name, value);
-        }
-    }
+    with_session_config(&mut command);
     command
         .env("GIT_TERMINAL_PROMPT", "0")
         .args(["push", "--no-follow-tags", remote])
@@ -707,15 +709,11 @@ pub(crate) fn push_ref(directory: &Path, remote: &str, reference: &str) -> Resul
     match transcript.status {
         Some(status) if status.success() => Ok(()),
         Some(status) => {
-            let said: Vec<String> = [&transcript.stdout, &transcript.stderr]
-                .into_iter()
-                .map(|bytes| String::from_utf8_lossy(bytes).trim().to_owned())
-                .filter(|text| !text.is_empty())
-                .collect();
+            let said = transcript.said();
             Err(if said.is_empty() {
                 format!("git exited with {status} and said nothing")
             } else {
-                said.join("\n")
+                said
             })
         }
         None => Err(transcript.account(&command)),

@@ -1029,6 +1029,14 @@ pub struct RecordedCut {
 }
 
 impl RecordedCut {
+    /// The write's kind and commit, without its composition or release name.
+    pub fn as_write(&self) -> RecordedWrite {
+        RecordedWrite {
+            kind: self.kind,
+            commit: self.commit.clone(),
+        }
+    }
+
     /// The member parents the event records: each of [`Self::parents`] that
     /// it records as a member too ([`Self::members`]). A parent that the
     /// event labels as a carrier ([`carrier_label`]) is none of them; one it
@@ -2654,20 +2662,11 @@ pub struct CompositionBaseline<'a> {
     /// it a drop ([`Self::left_out`]). A write past the end of the list
     /// composes nothing afresh.
     pub composes_afresh: Vec<bool>,
-    /// For each of [`Self::writes`], in its order, the superseded tips its
-    /// event keeps as loss references ([`Entry::loss_references`]): recorded
-    /// members whose lines that write records as lost, that are no member
-    /// parent of it, and that a member parent of it holds. None of them is a
-    /// member of the write, so neither [`Self::members`], nor the drop rule
-    /// ([`Self::left_out`], [`RecordedCut::lists`]), nor any reader of the
-    /// members of a release reads them: only [`Self::listing_write`] takes
-    /// the write as one that lists each, so its lines are read against the
-    /// write that recorded them lost. A write past the end of the list keeps
-    /// none.
-    pub loss_references: Vec<Vec<CommitId>>,
     /// The events of [`Self::writes`], in the same order, borrowed rather
     /// than copied: the stand-in rule reads their exact text and parent
     /// labels, including records made before loss references existed.
+    /// Only [`Self::listing_write`] reads their superseded tips
+    /// ([`Entry::loss_references`]), never the members or drop rules.
     pub events: Vec<&'a Entry>,
     /// The selected release scheme: a fixed branch never has a stand-in.
     pub scheme: ReleaseScheme,
@@ -2681,18 +2680,10 @@ impl<'a> CompositionBaseline<'a> {
         let scheme = entry.release_scheme();
         let mut writes = Vec::new();
         let mut afresh = Vec::new();
-        let mut loss_references = Vec::new();
         let mut events = Vec::new();
         for (name, event, write) in series_write_events(entries, &scheme, except) {
             events.push(event);
             afresh.push(write.kind == RecordedWriteKind::Edit && composes_afresh(event));
-            loss_references.push(
-                event
-                    .loss_references
-                    .iter()
-                    .map(|tip| CommitId::new(tip.as_str()))
-                    .collect(),
-            );
             writes.push(RecordedCut {
                 kind: write.kind,
                 name: name.to_owned(),
@@ -2707,7 +2698,6 @@ impl<'a> CompositionBaseline<'a> {
             writes,
             read_against: None,
             composes_afresh: afresh,
-            loss_references,
             events,
             scheme,
         }
@@ -2731,7 +2721,7 @@ impl<'a> CompositionBaseline<'a> {
     /// The newest recorded write that lists `member`: the first of
     /// [`Self::writes`] that [`Self::read_against`] keeps whose event
     /// records it as a member, or keeps it as a loss reference
-    /// ([`Self::loss_references`]), whether or not this repository holds its
+    /// ([`Entry::loss_references`]), whether or not this repository holds its
     /// commit. It is what the member is read against: a line of it that this
     /// write already lacked is that write's, carried forward, and never
     /// charged to a later release again, and a line it held is still the
@@ -2745,10 +2735,12 @@ impl<'a> CompositionBaseline<'a> {
             .enumerate()
             .find(|(at, write)| {
                 (write.members.contains(member)
-                    || self
-                        .loss_references
-                        .get(*at)
-                        .is_some_and(|tips| tips.contains(member)))
+                    || self.events.get(*at).is_some_and(|event| {
+                        event
+                            .loss_references
+                            .iter()
+                            .any(|tip| tip == member.as_str())
+                    }))
                     && self
                         .read_against
                         .as_ref()
