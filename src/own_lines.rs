@@ -189,7 +189,7 @@ pub struct Lost {
 }
 
 /// Why a line or a path of a member's change counts as lost.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LostKind {
     /// A non-blank line that the member added, which the release does not
@@ -350,15 +350,10 @@ impl MemberLines {
     /// member adds that `previous` changed too is carried forward only where
     /// both hold the same non-blank lines: its entry's text is their digest.
     pub fn carry_forward(&mut self, previous: &Self) {
+        let keys: HashSet<_> = previous.lost.iter().map(carry_key).collect();
         for lost in &mut self.lost {
             lost.carried_forward = lost.carried_forward
-                || lost.kind != LostKind::Conflict
-                    && previous.lost.iter().any(|before| {
-                        before.kind == lost.kind
-                            && before.path == lost.path
-                            && before.line == lost.line
-                            && (lost.kind != LostKind::AddedFileChanged || before.text == lost.text)
-                    });
+                || lost.kind != LostKind::Conflict && keys.contains(&carry_key(lost));
         }
         self.reading = self.settled();
     }
@@ -414,6 +409,33 @@ impl MemberLines {
             Reading::CarriedForward
         }
     }
+}
+
+/// The key that [`remove_lost_in`] matches a lost entry by: its kind, path
+/// and line. The scans look these keys up in a hash set rather than compare
+/// every pair of entries, so a reading with many lost lines is matched in
+/// linear time.
+const fn line_key(lost: &Lost) -> (LostKind, &str, Option<u32>) {
+    (lost.kind, lost.path.as_str(), lost.line)
+}
+
+/// The key that [`MemberLines::carry_forward`] matches a lost entry by: its
+/// [`line_key`], and, for a [`LostKind::AddedFileChanged`] entry, its text,
+/// the digest of the release file's non-blank lines.
+fn carry_key(lost: &Lost) -> ((LostKind, &str, Option<u32>), Option<&str>) {
+    let text = if lost.kind == LostKind::AddedFileChanged {
+        lost.text.as_deref()
+    } else {
+        None
+    };
+    (line_key(lost), text)
+}
+
+/// Removes from `entries` each one that an entry of `other` shares its kind,
+/// path and line with, whatever their texts; the rest keep their order.
+pub(crate) fn remove_lost_in(entries: &mut Vec<Lost>, other: &[Lost]) {
+    let keys: HashSet<_> = other.iter().map(line_key).collect();
+    entries.retain(|lost| !keys.contains(&line_key(lost)));
 }
 
 /// Where a reading puts what it finds: each lost entry, each line held only
@@ -1079,6 +1101,10 @@ mod tests {
         reason = "indexing a reading in a test is the assertion; a panic is the failure"
     )]
 
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::thread;
+    use std::time::Duration;
+
     use super::*;
 
     /// A file that is not executable, holding `content`.
@@ -1104,6 +1130,14 @@ mod tests {
             CommitId::new("tip"),
             CommitId::new("fork"),
         )
+    }
+
+    /// A member's reading whose lost entries are `entries`, read again.
+    fn member_with(entries: Vec<Lost>) -> MemberLines {
+        let mut lines = member();
+        lines.lost = entries;
+        lines.reading = lines.settled();
+        lines
     }
 
     /// The reading of a member whose change touches only `path`, which its
@@ -2138,5 +2172,169 @@ mod tests {
         assert_eq!(json["reading"], "inconclusive");
         assert_eq!(json["lost"][0]["kind"], "added-file-changed");
         assert_eq!(json["lost"][0]["text"], non_blank_digest(b"a\nb\nc\n"));
+    }
+
+    #[test]
+    fn the_key_set_scans_keep_and_mark_what_a_scan_of_every_pair_does() {
+        // Given: a reading's lost entries, and another reading's to scan them
+        // against, in another order: lines added and removed, a removed line
+        // with the same key and another text, paths read whole, a file added
+        // and changed with the same key and another text, and with the same
+        // text, a conflict both lists hold, a key repeated in both lists and
+        // one repeated in the first alone, and entries already carried
+        // forward
+        let line = |path: &str, kind, number, text: &str| {
+            entry(path, kind, Some(number), Some(text.to_owned()))
+        };
+        let whole = |path: &str, kind, text: &str| entry(path, kind, None, Some(text.to_owned()));
+        let marked = |mut lost: Lost| {
+            lost.carried_forward = true;
+            lost
+        };
+        let entries = vec![
+            line("a.rs", LostKind::Added, 1, "in both"),
+            line("a.rs", LostKind::Added, 2, "here alone"),
+            line("a.rs", LostKind::Removed, 3, "removed"),
+            line("b.rs", LostKind::Removed, 3, "removed"),
+            whole("c.bin", LostKind::File, BINARY_FILE),
+            whole("d.bin", LostKind::File, "deleted"),
+            whole("e.txt", LostKind::AddedFileChanged, "digest one"),
+            whole("f.txt", LostKind::AddedFileChanged, "digest one"),
+            conflict_entry("g.txt", ConflictAt::Tip),
+            line("h.rs", LostKind::Added, 7, "repeated"),
+            line("h.rs", LostKind::Added, 7, "repeated"),
+            line("i.rs", LostKind::Added, 9, "repeated here"),
+            line("i.rs", LostKind::Added, 9, "repeated here"),
+            marked(line("j.rs", LostKind::Added, 4, "marked")),
+            marked(conflict_entry("k.txt", ConflictAt::Release)),
+            marked(line("h.rs", LostKind::Added, 7, "repeated")),
+        ];
+        let other = vec![
+            line("h.rs", LostKind::Added, 7, "repeated"),
+            conflict_entry("g.txt", ConflictAt::Tip),
+            whole("f.txt", LostKind::AddedFileChanged, "digest one"),
+            whole("e.txt", LostKind::AddedFileChanged, "digest two"),
+            line("b.rs", LostKind::Added, 3, "removed"),
+            line("a.rs", LostKind::Removed, 3, "removed, edited"),
+            whole("c.bin", LostKind::File, BINARY_FILE),
+            line("a.rs", LostKind::Added, 1, "in both"),
+            line("h.rs", LostKind::Added, 7, "repeated"),
+            line("z.rs", LostKind::Added, 1, "there alone"),
+        ];
+
+        // When: the entries lose what the other reading lost too, by the key
+        // set and by a scan of every pair of entries
+        let mut by_keys = entries.clone();
+        remove_lost_in(&mut by_keys, &other);
+        let mut pairwise = entries.clone();
+        pairwise.retain(|lost| {
+            !other.iter().any(|before| {
+                before.kind == lost.kind && before.path == lost.path && before.line == lost.line
+            })
+        });
+        // Then: both keep the same entries, in the same order, whatever the
+        // texts of the same key
+        assert_eq!(by_keys, pairwise);
+        let kept: Vec<(&str, Option<u32>)> = by_keys
+            .iter()
+            .map(|lost| (lost.path.as_str(), lost.line))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                ("a.rs", Some(2)),
+                ("b.rs", Some(3)),
+                ("d.bin", None),
+                ("i.rs", Some(9)),
+                ("i.rs", Some(9)),
+                ("j.rs", Some(4)),
+                ("k.txt", None),
+            ]
+        );
+
+        // When: a reading of the entries carries forward what a reading of
+        // the other entries lacks, by the key set and by a scan of every pair
+        // of entries
+        let mut by_keys = member_with(entries.clone());
+        by_keys.carry_forward(&member_with(other.clone()));
+        let mut pairwise = entries;
+        for lost in &mut pairwise {
+            lost.carried_forward = lost.carried_forward
+                || lost.kind != LostKind::Conflict
+                    && other.iter().any(|before| {
+                        before.kind == lost.kind
+                            && before.path == lost.path
+                            && before.line == lost.line
+                            && (lost.kind != LostKind::AddedFileChanged || before.text == lost.text)
+                    });
+        }
+        // Then: both mark the same entries, and read the same: a conflict is
+        // never carried forward, and a file added and changed only with the
+        // same text
+        assert_eq!(by_keys, member_with(pairwise));
+        let forward: Vec<bool> = by_keys
+            .lost
+            .iter()
+            .map(|lost| lost.carried_forward)
+            .collect();
+        assert_eq!(
+            forward,
+            [
+                true, false, true, false, true, false, false, true, false, true, true, false,
+                false, true, true, true,
+            ]
+        );
+    }
+
+    /// What `scan` returns, run in a thread of its own; a panic that names
+    /// the scan, `name`, where it does not return within ten seconds.
+    fn within_ten_seconds<T: Send + 'static>(
+        name: &str,
+        scan: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = sender.send(scan());
+        });
+        match receiver.recv_timeout(Duration::from_secs(10)) {
+            Ok(value) => value,
+            Err(RecvTimeoutError::Timeout) => {
+                panic!("`{name}` did not return within ten seconds")
+            }
+            Err(RecvTimeoutError::Disconnected) => panic!("`{name}` panicked"),
+        }
+    }
+
+    #[test]
+    fn the_key_set_scans_read_100000_lost_lines_within_ten_seconds() {
+        // Given: two readings of 100,000 distinct lost lines each, the last
+        // half of the first's keys the first half of the second's
+        let added = |number: u32| {
+            let (path, text) = (format!("f{number}.rs"), format!("line {number}"));
+            entry(&path, LostKind::Added, Some(number), Some(text))
+        };
+        let entries: Vec<Lost> = (0..100_000).map(added).collect();
+        let other: Vec<Lost> = (50_000..150_000).map(added).collect();
+        let (mut carried, previous) = (member_with(entries.clone()), member_with(other.clone()));
+
+        // When: each scan runs in a thread of its own
+        let forward = within_ten_seconds("carry_forward", move || {
+            carried.carry_forward(&previous);
+            carried
+                .lost
+                .iter()
+                .filter(|lost| lost.carried_forward)
+                .count()
+        });
+        let kept = within_ten_seconds("remove_lost_in", move || {
+            let mut entries = entries;
+            remove_lost_in(&mut entries, &other);
+            entries.len()
+        });
+
+        // Then: each returns within ten seconds, the shared half carried
+        // forward and the other half kept
+        assert_eq!(forward, 50_000);
+        assert_eq!(kept, 50_000);
     }
 }
