@@ -5506,11 +5506,7 @@ fn read_overlaps(
         changed.lost.retain(|lost| lost.kind != LostKind::File);
         if !stacked {
             let unshared = opened.member_lines_at(&label, (base, tip), (&shared, &paths))?;
-            changed.lost.retain(|lost| {
-                !unshared.lost.iter().any(|before| {
-                    before.kind == lost.kind && before.path == lost.path && before.line == lost.line
-                })
-            });
+            crate::own_lines::remove_lost_in(&mut changed.lost, &unshared.lost);
         }
         let carried = lines
             .lost
