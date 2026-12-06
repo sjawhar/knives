@@ -43,7 +43,7 @@ use knives::commands::claim::Bound;
 use knives::commands::release;
 use knives::forge::github::CliForge;
 use knives::ids::{BookmarkRef, BranchName, ChangeId, CommitId, RemoteName, RepoName};
-use knives::jj::{Repo, ResolutionBaseline, ResolutionChanges};
+use knives::jj::{JjError, Repo, ResolutionBaseline, ResolutionChanges};
 use knives::ledger::{
     Draft, Entry, FixChange, FixFile, RecordedParent, inline_human_text, shell_word,
 };
@@ -955,7 +955,7 @@ fn superseded_tip_losses(
                 (&base, tip),
                 (&replaced.write.commit, baseline),
                 &mut lines,
-            );
+            )?;
         }
         losses.extend(tip_losses(&label, &lines));
     }
@@ -967,19 +967,25 @@ fn superseded_tip_losses(
 /// listing write before W, held here, lacks it too, and W's merged content
 /// outside its conflict regions and every side a region adds lack it.
 /// Bases never count. If that earlier write or the conflict cannot be
-/// read, nothing is carried forward at that path.
+/// read, nothing is carried forward at that path, and where W cannot be
+/// read, nothing is carried forward at all. A commit cannot be read where
+/// this repository does not hold it ([`JjError::Revision`]); every other
+/// error of the store is returned, never read as a commit that lacks
+/// nothing.
 fn carry_tip_losses(
     opened: &Repo,
     (base, tip): (&CommitId, &CommitId),
     (write, baseline): (&CommitId, &CompositionBaseline<'_>),
     lines: &mut MemberLines,
-) {
-    let Ok(written) = opened.member_lines(&lines.label, (base, tip), write) else {
-        return;
+) -> Result<(), JjError> {
+    let written = match opened.member_lines(&lines.label, (base, tip), write) {
+        Ok(written) => written,
+        Err(JjError::Revision { .. }) => return Ok(()),
+        Err(error) => return Err(error),
     };
     lines.carry_forward(&written);
     let Some(earlier) = baseline.listing_write_before(tip, write) else {
-        return;
+        return Ok(());
     };
     for conflict in written.lost.iter().filter(|lost| {
         lost.kind == LostKind::Conflict && lost.conflict == Some(ConflictAt::Release)
@@ -991,20 +997,24 @@ fn carry_tip_losses(
         {
             continue;
         }
-        let Ok(before) = opened.member_lines_at(
+        let before = match opened.member_lines_at(
             &lines.label,
             (base, tip),
             (&earlier.commit, std::slice::from_ref(&conflict.path)),
-        ) else {
-            continue;
+        ) {
+            Ok(before) => before,
+            Err(JjError::Revision { .. }) => continue,
+            Err(error) => return Err(error),
         };
-        let Ok(Some(sides)) =
-            opened.member_lines_by_side(&lines.label, (base, tip), (write, &conflict.path))
-        else {
-            continue;
-        };
+        let sides =
+            match opened.member_lines_by_side(&lines.label, (base, tip), (write, &conflict.path)) {
+                Ok(Some(sides)) => sides,
+                Ok(None) | Err(JjError::Revision { .. }) => continue,
+                Err(error) => return Err(error),
+            };
         lines.carry_forward_where_each(&before, &sides);
     }
+    Ok(())
 }
 
 /// An adopt's refusal for the superseded tips' lines its tree loses: each

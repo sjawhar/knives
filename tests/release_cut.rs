@@ -1487,10 +1487,7 @@ fn a_fixed_cut_with_corrects_whose_push_is_refused_appends_no_withdrawal_and_rec
     // commit, whose cut ref the publish remote now holds.
     let corrected_out = both_streams(&corrected);
     assert_ne!(corrected.status.code(), Some(3), "{corrected_out}");
-    let entries = knives::ledger::Ledger::at(home.path().join("ledger").join("demo"))
-        .read()
-        .expect("read ledger")
-        .entries;
+    let entries = ledger_entries(home);
     assert_eq!(entries.len(), before + 2, "{corrected_out}");
     assert_eq!(
         entries[entries.len() - 2].evidence,
@@ -3231,19 +3228,19 @@ fn a_fixed_cut_in_a_clone_without_the_newest_write_says_to_fetch_and_cut_again_n
     .output()
     .expect("run knives in the second clone");
 
-    // Then: it is refused, naming the edit it cannot hold, with the fetch
-    // and the cut again, never the move of `integration` to the edit; and
-    // nothing is written.
+    // Then: it is refused, naming the edit it cannot hold, with `knives
+    // sync` and the cut again, never the move of `integration` to the edit;
+    // and nothing is written.
     let out = both_streams(&output);
     assert_eq!(output.status.code(), Some(3), "{out}");
     assert!(
         out.contains(&format!(
-            "  nothing was recorded; fetch, then cut again: this repository does not hold {u}, \
-             integration's newest recorded write, so it cannot tell whether that write holds \
-             integration@origin ({p}), and knives never moves integration behind its publish \
-             remote; if the fetch does not bring {u}, `knives release adopt integration` records \
-             the commit this repository holds as integration's newest write, or re-run with \
-             --allow-drop to state the drop is intended\n",
+            "  nothing was recorded; run `knives sync`, then cut again: this repository does not \
+             hold {u}, integration's newest recorded write, so it cannot tell whether that write \
+             holds integration@origin ({p}), and knives never moves integration behind its \
+             publish remote; if `knives sync` does not bring {u}, `knives release adopt \
+             integration` records the commit this repository holds as integration's newest \
+             write, or re-run with --allow-drop to state the drop is intended\n",
             u = unpushed.short(),
             p = published.short()
         )),
@@ -4578,9 +4575,9 @@ fn a_cut_without_a_member_only_the_newest_write_holds_says_to_move_the_release_t
     assert_eq!(output.status.code(), Some(3), "{out}");
     assert!(
         out.contains(&format!(
-            "  the candidate was discarded; fetch, then move release/2026-08-04 to {}, its newest \
-             recorded write: `jj bookmark set release/2026-08-04 -r {} --allow-backwards`, or \
-             re-run with --allow-drop to state the drop is intended\n",
+            "  the candidate was discarded; run `knives sync`, then move release/2026-08-04 to \
+             {}, its newest recorded write: `jj bookmark set release/2026-08-04 -r {} \
+             --allow-backwards`, or re-run with --allow-drop to state the drop is intended\n",
             edit.short(),
             edit.short()
         )),
@@ -4670,9 +4667,9 @@ fn a_fixed_record_without_a_member_only_an_unpushed_edit_holds_says_to_move_the_
     );
     assert!(
         out.contains(&format!(
-            "  nothing was recorded; fetch, then move integration to {}, its newest recorded \
-             write: `jj bookmark set integration -r {} --allow-backwards`, or re-run with \
-             --allow-drop to state the drop is intended\n",
+            "  nothing was recorded; run `knives sync`, then move integration to {}, its newest \
+             recorded write: `jj bookmark set integration -r {} --allow-backwards`, or re-run \
+             with --allow-drop to state the drop is intended\n",
             newest.short(),
             newest.short()
         )),
@@ -4739,10 +4736,10 @@ fn a_cut_names_include_for_a_previous_cut_member_and_the_newest_write_for_one_on
     );
     assert!(
         out.contains(&format!(
-            "  the candidate was discarded; fetch, then move release/2026-08-04 to {}, its newest \
-             recorded write: `jj bookmark set release/2026-08-04 -r {} --allow-backwards`; \
-             `knives release include <branch>` restores a member the previous cut recorded, or \
-             re-run with --allow-drop to state the drop is intended\n",
+            "  the candidate was discarded; run `knives sync`, then move release/2026-08-04 to \
+             {}, its newest recorded write: `jj bookmark set release/2026-08-04 -r {} \
+             --allow-backwards`; `knives release include <branch>` restores a member the \
+             previous cut recorded, or re-run with --allow-drop to state the drop is intended\n",
             newest.short(),
             newest.short()
         )),
@@ -5104,11 +5101,11 @@ fn a_cut_without_a_conflict_an_adopt_resolved_says_to_move_the_release_to_it_and
     );
     assert!(
         out.contains(&format!(
-            "  the candidate was discarded; fetch, then move release/2026-08-04 to {}, its newest \
-             recorded write: `jj bookmark set release/2026-08-04 -r {} --allow-backwards`; to \
-             keep the new content of those files, edit release/2026-08-04 by hand to hold it and \
-             run `knives release adopt release/2026-08-04`, or re-run with --allow-drop to state \
-             the drop is intended\n",
+            "  the candidate was discarded; run `knives sync`, then move release/2026-08-04 to \
+             {}, its newest recorded write: `jj bookmark set release/2026-08-04 -r {} \
+             --allow-backwards`; to keep the new content of those files, edit \
+             release/2026-08-04 by hand to hold it and run `knives release adopt \
+             release/2026-08-04`, or re-run with --allow-drop to state the drop is intended\n",
             adopt.short(),
             adopt.short()
         )),

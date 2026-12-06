@@ -5352,7 +5352,7 @@ pub fn audit_cut(
                     unread = Some(write.commit.clone());
                     None
                 }
-                Some(MemberReference::CarriesNothing) => None,
+                Some(MemberReference::AbsentNewest(_) | MemberReference::Unlisted) => None,
             };
             if let Some(from) = from
                 && opened.is_ancestor(tip, from)?
@@ -5405,7 +5405,7 @@ pub fn audit_cut(
 }
 
 /// Where the own change of the member at `tip` starts in a subject with
-/// `parents`: its base by spec R6 ([`Repo::release_base`]), moved up in two
+/// `parents`: its base by spec R6 ([`Repo::member_base`]), moved up in two
 /// cases. A member new to the subject that was built on the release it
 /// follows shares that history with it: what it brings starts where it
 /// meets that release, so that release's lines, which it judged, are not
@@ -5419,11 +5419,7 @@ fn member_base(
     tip: &CommitId,
     (parents, context): (&[CommitId], &AuditContext<'_>),
 ) -> anyhow::Result<CommitId> {
-    let mut base = opened.release_base(
-        (tip, &opened.change_base(tip, context.upstream_trunk)?),
-        parents,
-        || opened.taken_in(tip, context.upstream_trunk),
-    )?;
+    let mut base = opened.member_base(tip, context.upstream_trunk, parents)?;
     let Some(previous) = context.previous else {
         return Ok(base);
     };
@@ -6824,7 +6820,7 @@ fn read_lacking_member(
         }
     }
     match read_against_reference(repo, baseline, (member, base), &mut lines)? {
-        ReferenceReading::Unread(write) => {
+        MemberReference::Absent(write) => {
             check.unread.push(UnreadMember {
                 member: recorded,
                 release: write.name.clone(),
@@ -6833,10 +6829,13 @@ fn read_lacking_member(
             check.members.push(lines);
             return Ok(None);
         }
-        ReferenceReading::StandIn(stand_in) => {
+        MemberReference::StandIn(stand_in) => {
             check.stand_ins.push(stand_in_line(member, stand_in));
         }
-        ReferenceReading::Read | ReferenceReading::Nothing => {}
+        // The gate refuses an absent newest write on its own
+        // (`CompositionCheck::absent_write`), so nothing is read here.
+        MemberReference::Held(_) | MemberReference::AbsentNewest(_) | MemberReference::Unlisted => {
+        }
     }
     Ok(Some((recorded, lines)))
 }
@@ -6931,24 +6930,31 @@ fn ledger_drop<'b>(
 }
 
 /// What a recorded member's lost lines are read against
-/// ([`member_reference`]).
-enum MemberReference<'b> {
+/// ([`member_reference`]), as [`read_against_reference`] read them.
+#[derive(Debug)]
+pub enum MemberReference<'b> {
     /// The newest recorded write that lists the member, which this
     /// repository holds: a line of the member that it already lacked is
     /// carried forward.
     Held(&'b RecordedCut),
     /// The absent listing write's composition proved from its event and a
-    /// held write by the one seven-condition rule.
+    /// held write by the one seven-condition rule: a line of the member
+    /// that the held write already lacked is carried forward, and the
+    /// evidence is for the caller's report.
     StandIn(crate::release_model::StandIn<'b>),
     /// That write, which this repository does not hold, and which is not the
     /// newest write: nothing here can tell which of the member's lines it
-    /// lacked, and no older write stands in for it.
+    /// lacked, and no older write stands in for it, so the member is unread
+    /// and its reader refuses, naming that write.
     Absent(&'b RecordedCut),
-    /// No recorded write lists the member, or the one that does is the
-    /// newest write and this repository does not hold it, which the gate
-    /// refuses on its own ([`CompositionCheck::absent_write`]): nothing is
-    /// carried forward.
-    CarriesNothing,
+    /// That write, the newest recorded write
+    /// ([`CompositionBaseline::newest_write`]), which this repository does
+    /// not hold: nothing is carried forward. The gate refuses it on its own
+    /// ([`CompositionCheck::absent_write`]), so it reads nothing more of the
+    /// member; an `advance` reads the member as unread and names that write.
+    AbsentNewest(&'b RecordedCut),
+    /// No recorded write lists the member: nothing is carried forward.
+    Unlisted,
 }
 
 /// What the recorded member at `member` is read against: the newest
@@ -6963,7 +6969,7 @@ fn member_reference<'b>(
     member: &CommitId,
 ) -> Result<MemberReference<'b>, jj::JjError> {
     let Some(write) = baseline.listing_write(member) else {
-        return Ok(MemberReference::CarriesNothing);
+        return Ok(MemberReference::Unlisted);
     };
     Ok(if repo.resolve_commit(write.commit.as_str()).is_ok() {
         MemberReference::Held(write)
@@ -6972,7 +6978,7 @@ fn member_reference<'b>(
         .as_ref()
         .is_some_and(|newest| newest.commit == write.commit)
     {
-        MemberReference::CarriesNothing
+        MemberReference::AbsentNewest(write)
     } else if let Some(stand_in) = baseline.stand_in(repo, write)? {
         MemberReference::StandIn(stand_in)
     } else {
@@ -6980,60 +6986,37 @@ fn member_reference<'b>(
     })
 }
 
-/// How [`read_against_reference`] read a recorded member's lines against
-/// its reference ([`member_reference`]).
-#[derive(Debug)]
-pub enum ReferenceReading<'b> {
-    /// Read against the newest recorded write that lists the member, which
-    /// this repository holds: each line of the member that the write already
-    /// lacked is carried forward in the reading.
-    Read,
-    /// Read against the held write whose composition the absent listing
-    /// cut's event proves, with its evidence for the caller's report.
-    StandIn(crate::release_model::StandIn<'b>),
-    /// That write, which this repository does not hold, and which is not
-    /// the newest write: nothing here can tell which of the member's lines
-    /// it lacked, and no older write stands in for it, so the member is
-    /// unread and its reader refuses, naming the write's fetch.
-    Unread(&'b RecordedCut),
-    /// No recorded write lists the member, or the one that does is the
-    /// newest write and this repository does not hold it, which the gate
-    /// refuses on its own ([`CompositionCheck::absent_write`]): nothing is
-    /// carried forward.
-    Nothing,
-}
-
 /// Carry forward in `lines`, the reading of the recorded member at
 /// `member` from `base` against a subject, each line that the member's
-/// reference already lacked.
+/// reference already lacked, and return that reference.
 ///
 /// The reference is the newest recorded write of `baseline` that lists the
 /// member, read from the same base ([`member_reference`],
-/// [`MemberLines::carry_forward`]). The one reading of a recorded member
-/// against its reference: the composition gate reads each member that a
-/// subject lacks a line of by it ([`read_lacking_member`]), and an
-/// `advance` reads the old tip of each member that it replaces with a tip
-/// built on it by it, so both are held to the same write.
+/// [`MemberLines::carry_forward`]): a held write, or the held write that
+/// stands in for it, carries lines forward, and every other reference
+/// carries none. The one reading of a recorded member against its
+/// reference: the composition gate reads each member that a subject lacks
+/// a line of by it ([`read_lacking_member`]), and an `advance` reads the
+/// old tip of each member that it replaces with a tip built on it by it, so
+/// both are held to the same write.
 pub fn read_against_reference<'b>(
     repo: &Repo,
     baseline: &'b CompositionBaseline<'_>,
     (member, base): (&CommitId, &CommitId),
     lines: &mut MemberLines,
-) -> Result<ReferenceReading<'b>, jj::JjError> {
-    Ok(match member_reference(repo, baseline, member)? {
-        MemberReference::Held(write) => {
-            let held = repo.member_lines(&lines.label, (base, member), &write.commit)?;
-            lines.carry_forward(&held);
-            ReferenceReading::Read
-        }
-        MemberReference::StandIn(stand_in) => {
-            let held = repo.member_lines(&lines.label, (base, member), &stand_in.held.commit)?;
-            lines.carry_forward(&held);
-            ReferenceReading::StandIn(stand_in)
-        }
-        MemberReference::Absent(write) => ReferenceReading::Unread(write),
-        MemberReference::CarriesNothing => ReferenceReading::Nothing,
-    })
+) -> Result<MemberReference<'b>, jj::JjError> {
+    let reference = member_reference(repo, baseline, member)?;
+    let held = match &reference {
+        MemberReference::Held(write) => Some(&write.commit),
+        MemberReference::StandIn(stand_in) => Some(&stand_in.held.commit),
+        MemberReference::Absent(_)
+        | MemberReference::AbsentNewest(_)
+        | MemberReference::Unlisted => None,
+    };
+    if let Some(held) = held {
+        lines.carry_forward(&repo.member_lines(&lines.label, (base, member), held)?);
+    }
+    Ok(reference)
 }
 
 /// Why a missing listing write leaves a member's lines unread. The gate

@@ -1330,15 +1330,13 @@ fn replaced_tip_losses(
         let baseline = baseline.get_or_insert_with(&read_baseline);
         let read = release::read_against_reference(opened, baseline, (old, &base), &mut lines)?;
         let unread = match read {
-            release::ReferenceReading::Read => None,
-            release::ReferenceReading::StandIn(stand_in) => {
+            release::MemberReference::Held(_) | release::MemberReference::Unlisted => None,
+            release::MemberReference::StandIn(stand_in) => {
                 tips.readings.push(release::stand_in_line(old, stand_in));
                 None
             }
-            release::ReferenceReading::Unread(write) => Some(write),
-            // A write that lists the tip, with nothing read against it, is
-            // the newest write, which this repository does not hold.
-            release::ReferenceReading::Nothing => baseline.listing_write(old),
+            release::MemberReference::Absent(write)
+            | release::MemberReference::AbsentNewest(write) => Some(write),
         };
         if let Some(write) = unread {
             return Ok(Err(unread_tip_lines(context, (&label, write), &lines)));
@@ -1387,10 +1385,11 @@ pub(crate) fn tip_losses(label: &str, lines: &MemberLines) -> Vec<knives::jj::Ed
 /// candidate, `lines`, where this repository does not hold `write`, the
 /// newest recorded write that lists the tip ([`replaced_tip_losses`]): as
 /// the composition gate names an unread member, the write, that no older
-/// write stands in for it, and its fetch, with each line the candidate
-/// lacks between. The release, the write's release and commit, and the
-/// tip's label and lines are read from the repository and the ledger, so
-/// each is escaped.
+/// write stands in for it, and its fetch by `knives sync`, knives' own
+/// fetch, which also brings the writes the publish remote keeps, with each
+/// line the candidate lacks between. The release, the write's release and
+/// commit, and the tip's label and lines are read from the repository and
+/// the ledger, so each is escaped.
 fn unread_tip_lines(
     context: &EditContext<'_>,
     (label, write): (&str, &RecordedCut),
@@ -1418,7 +1417,7 @@ fn unread_tip_lines(
         release::LOST_LINE_INDENT,
     ));
     refusal.push(format!(
-        "{repo}: fetch {}, then run the advance again",
+        "{repo}: fetch {} with `knives sync`, then run the advance again",
         inline_human_text(write.commit.short())
     ));
     refusal
@@ -1789,15 +1788,20 @@ pub(crate) fn edit_event_text(
 }
 
 /// `; union: CHANGELOG.md, RELEASE_NOTES.md` for the release logs a write
-/// unioned, or nothing when it unioned none. A cut or edit event ends with
-/// it, because every reader of those events parses only how the text starts
-/// (`recorded_writes`, `last_recorded_cut`).
+/// unioned, or nothing when it unioned none, after the one mark that the
+/// stand-in reads too ([`knives::release_model::UNION_DELIMITER`]). A cut
+/// or edit event ends with it, because every reader of those events parses
+/// only how the text starts (`recorded_writes`, `last_recorded_cut`).
 pub(crate) fn union_event_text(unions: &[knives::jj::UnionedFile]) -> String {
     if unions.is_empty() {
         return String::new();
     }
     let paths: Vec<&str> = unions.iter().map(|union| union.path.as_str()).collect();
-    format!("; union: {}", paths.join(", "))
+    format!(
+        "{}{}",
+        knives::release_model::UNION_DELIMITER,
+        paths.join(", ")
+    )
 }
 
 /// Each parent with every branch at it now, for a cut or edit event's record.

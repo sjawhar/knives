@@ -25,8 +25,8 @@ use knives::ids::CommitId;
 use knives::jj::Repo;
 use lab::{
     Lab, Resolution, adopt, adopted_release, commit_at, conflicts_of, edit_by_hand, extend_branch,
-    f_with, file_at_revision, home_after_first_cut, knives_release, operation_ids, release_parents,
-    release_test_home, text, trunk_with,
+    f_with, file_at_revision, home_after_first_cut, knives_release, ledger_entries as entries,
+    operation_ids, release_parents, release_test_home, text, trunk_with,
 };
 
 #[test]
@@ -526,14 +526,6 @@ fn advance_refuses_the_trunk_and_the_release_by_name() {
 /// The dated release every test below starts from.
 const RELEASE: &str = "release/2026-08-04";
 
-/// The fork's ledger entries, read anew.
-fn entries(home: &tempfile::TempDir) -> Vec<knives::ledger::Entry> {
-    knives::ledger::Ledger::at(home.path().join("ledger").join("demo"))
-        .read()
-        .expect("read ledger")
-        .entries
-}
-
 /// The newest entry of the fork's ledger.
 fn newest_event(home: &tempfile::TempDir) -> knives::ledger::Entry {
     entries(home).pop().expect("a ledger entry")
@@ -755,7 +747,8 @@ fn an_advance_whose_old_tips_reference_this_clone_lacks_is_refused_naming_its_fe
     );
 
     // Then: refused whatever `--allow-loss` gives, naming the old tip, the
-    // absent write, `alpha two` and the fetch; nothing is written.
+    // absent write, `alpha two` and its fetch by `knives sync`; nothing is
+    // written.
     let out = text(&output);
     let named = format!(
         "it lacks lines of feat/alpha@{}, the old tip of a member it replaces, that the recorded \
@@ -763,7 +756,10 @@ fn an_advance_whose_old_tips_reference_this_clone_lacks_is_refused_naming_its_fe
         old.short(),
         absent.short()
     );
-    let fetch = format!("fetch {}, then run the advance again", absent.short());
+    let fetch = format!(
+        "fetch {} with `knives sync`, then run the advance again",
+        absent.short()
+    );
     assert_eq!(output.status.code(), Some(3), "{out}");
     assert!(out.contains(&named), "{out}");
     assert!(out.contains("alpha two"), "{out}");

@@ -2304,7 +2304,10 @@ fn a_published_parent_read_against_a_listing_write_this_clone_lacks_is_refused_n
                  not hold",
                 p1.short()
             ))
-            && line.contains(&format!("fetch {}, then cut again", p1.short()))
+            && line.contains(&format!(
+                "fetch {} with `knives sync`, then cut again",
+                p1.short()
+            ))
     };
 
     // When: a plain cut runs in the second clone, then the same cut with
@@ -2389,8 +2392,8 @@ fn change_evidence_event(
         .expect("write replacement fixture event");
 }
 
-/// Restore only the replaced-tip loss fields of this fixture's advance
-/// to the shape knives 6.1.19 and earlier wrote, preserving its other fields and text.
+/// Restore only the replaced-tip loss fields of this fixture's advance to
+/// the shape an older knives wrote, preserving its other fields and text.
 fn legacy_advance_event(home: &tempfile::TempDir, advance: &CommitId) {
     change_evidence_event(home, advance, |event| {
         event.loss_references.clear();
@@ -2492,9 +2495,8 @@ fn absent_cut_lab(without_fix: bool) -> AbsentCutLab {
     );
     assert!(advanced.status.success(), "fixture: {}", both(&advanced));
     let advance = commit_at(&lab, ABSENT_RELEASE);
-    // Mirror d4b434f5's cut event (20261205T195745.097947303Z-3bcd.md)
-    // and 5d4c961b's legacy advance (...195805...-74dc.md): remove only
-    // the new loss-reference field and the replaced-tip loss text.
+    // Remove only the loss-reference field and the replaced-tip loss text
+    // of the advance's event.
     legacy_advance_event(&home, &advance);
     publish_dated(&lab, &home, ABSENT_RELEASE);
     lab.push_branch("feat/alpha");
@@ -2770,7 +2772,7 @@ fn a_dated_cut_against_an_absent_newest_write_is_refused() {
     // Then: absent_write refuses it and nothing is recorded.
     assert_eq!(cut.status.code(), Some(3), "{out}");
     assert!(
-        out.contains(newest.short()) && out.contains("fetch"),
+        out.contains(newest.short()) && out.contains("run `knives sync`"),
         "{out}"
     );
     assert_eq!(entries(&home).len(), before);

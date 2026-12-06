@@ -1640,7 +1640,8 @@ impl Repo {
 
     /// The base of a member's own lines against `trunk` in a release with
     /// `parents`: determine its change base, then apply [`Self::release_base`].
-    /// The gate and an advance's replaced-tip reading use the same rule.
+    /// The gate, the audit, and the readings of a replaced tip by `advance`
+    /// and by `adopt` use the same rule.
     pub fn member_base(
         &self,
         revision: &CommitId,

@@ -854,7 +854,7 @@ pub enum ReleaseAction {
     /// deletion is content: a REV that holds a file the fix deleted lacks
     /// the fix. An adopt whose commit this repository does not hold holds
     /// nothing: the command names it and goes on. A repository that does not
-    /// hold the newest write is refused and told to fetch it. No reap runs,
+    /// hold the newest write is refused and told to fetch it with `knives sync`. No reap runs,
     /// and the release is not signed or pushed; its commit is published
     /// under `refs/knives/cuts/` and its ledger event pushed as a cut's are.
     Cut {

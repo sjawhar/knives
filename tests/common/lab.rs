@@ -2044,10 +2044,10 @@ pub fn refuse_knives_refs(remote: &Path, before_refusing: &str) -> PathBuf {
 /// `refs/knives/` that keeps `commit`, as each recording command publishes
 /// a write: what that remote holds of a write recorded before knives
 /// published its writes. Its objects stay, but no ref reaches them, so no
-/// clone or fetch brings them. Where there is none, as knives 6.1.19 and
-/// earlier published no write, there is nothing to delete: the caller's
-/// own check that its second clone lacks the commit is what holds the
-/// fixture, and the publication itself is held by the tests of it.
+/// clone or fetch brings them. Where there is none, there is nothing to
+/// delete: the caller's own check that its second clone lacks the commit is
+/// what holds the fixture, and the publication itself is held by the tests
+/// of it.
 pub fn unpublish(lab: &Lab, commit: &knives::ids::CommitId) {
     let origin = lab.temp_origin();
     let suffix = format!("/{}", commit.as_str());
@@ -2071,8 +2071,9 @@ pub fn ledger_entries(home: &TempDir) -> Vec<knives::ledger::Entry> {
         .entries
 }
 
-/// Clone the lab's bare publish remote into its own object store, without
-/// adding a remote or setting an identity. Each caller keeps its own
+/// Clone the lab's bare publish remote, `origin`, with `jj git clone`, into
+/// its own object store: no `--shared` and no alternates, which it asserts.
+/// It adds no remote and sets no identity: each caller keeps its own
 /// configuration, fetch order and checks of the clone.
 pub fn clone_publish_remote(lab: &Lab, name: &str) -> PathBuf {
     let clone = lab.temp_path().join(name);
@@ -2085,17 +2086,6 @@ pub fn clone_publish_remote(lab: &Lab, name: &str) -> PathBuf {
             clone.to_str().expect("utf-8 path"),
         ],
     );
-    clone
-}
-
-/// A clone of the lab's fork made now with `jj git clone` of its bare
-/// publish remote, `origin`, which shares no object store with any other
-/// clone: no `--shared` and no alternates, which it asserts. It is given the
-/// `upstream` remote, which binds it as the `demo` fork, and fetches that
-/// remote alone, which keeps no write: from then on only knives' own fetch
-/// brings it anything ([`knives_sync`]).
-pub fn own_store_clone(lab: &Lab, name: &str) -> PathBuf {
-    let clone = clone_publish_remote(lab, name);
     let alternates = git_output(
         &clone,
         ["rev-parse", "--git-path", "objects/info/alternates"],
@@ -2104,6 +2094,17 @@ pub fn own_store_clone(lab: &Lab, name: &str) -> PathBuf {
         !clone.join(&alternates).exists(),
         "the clone shares objects through {alternates}"
     );
+    clone
+}
+
+/// A clone of the lab's fork made now with `jj git clone` of its bare
+/// publish remote, `origin`, which shares no object store with any other
+/// clone ([`clone_publish_remote`]). It is given the `upstream` remote,
+/// which binds it as the `demo` fork, and fetches that remote alone, which
+/// keeps no write: from then on only knives' own fetch brings it anything
+/// ([`knives_sync`]).
+pub fn own_store_clone(lab: &Lab, name: &str) -> PathBuf {
+    let clone = clone_publish_remote(lab, name);
     configure_jj_repo_identity(&clone);
     let upstream = lab.upstream.display().to_string();
     jj(

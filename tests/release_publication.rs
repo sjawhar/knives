@@ -17,7 +17,7 @@
 #[path = "common/lab.rs"]
 mod lab;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use knives::ids::{BookmarkRef, CommitId};
 use knives::ledger::Entry;
@@ -44,22 +44,6 @@ fn local_bookmarks(lab: &Lab) -> Vec<(BookmarkRef, CommitId)> {
         .collect()
 }
 
-/// A clone of the lab's bare publish remote, `origin`, made now with `jj git
-/// clone`, which shares no object store: no `--shared` and no alternates,
-/// which it asserts.
-fn second_clone(lab: &Lab, name: &str) -> PathBuf {
-    let clone = lab::clone_publish_remote(lab, name);
-    let alternates = git_output(
-        &clone,
-        ["rev-parse", "--git-path", "objects/info/alternates"],
-    );
-    assert!(
-        !clone.join(&alternates).exists(),
-        "the second clone shares objects through {alternates}"
-    );
-    clone
-}
-
 /// Whether the repository at `clone` holds `commit`: `git cat-file -t`.
 fn holds(clone: &Path, commit: &CommitId) -> bool {
     std::process::Command::new("git")
@@ -71,12 +55,13 @@ fn holds(clone: &Path, commit: &CommitId) -> bool {
         .success()
 }
 
-/// A second clone of the publish remote ([`second_clone`]) lacks `commit`
-/// until it fetches the published refs with a plain `git fetch origin
+/// A second clone of the publish remote, with its own object store
+/// ([`lab::clone_publish_remote`]), lacks `commit` until it fetches the
+/// published refs with a plain `git fetch origin
 /// 'refs/knives/*:refs/knives/*'`; then it resolves the commit, under
 /// `reference`.
 fn assert_a_second_clone_resolves(lab: &Lab, (name, commit, reference): (&str, &CommitId, &str)) {
-    let clone = second_clone(lab, name);
+    let clone = lab::clone_publish_remote(lab, name);
     assert!(
         !holds(&clone, commit),
         "the second clone holds {commit} before it fetches the published refs"

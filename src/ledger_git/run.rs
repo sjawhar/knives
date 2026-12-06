@@ -24,11 +24,10 @@ const TRANSPORT_DEADLINE: Duration = Duration::from_secs(60);
 ///
 /// A publication carries every commit of the write that the publish remote
 /// lacks, which on a release line of a large fork can be many commits, and
-/// the user's pre-push hooks run inside the push: a hook that scans each
-/// commit the push sends took over three minutes for one advance of a real
-/// line, where the push itself took under a second. So a minute is no bound
-/// for it. Half an hour still ends a push to a remote that stopped
-/// answering; the ledger's own fetch and push keep [`TRANSPORT_DEADLINE`].
+/// the user's pre-push hooks run inside the push, where a hook can scan
+/// each commit that the push sends. So a minute is no bound for it. Half an
+/// hour still ends a push to a remote that stopped answering; the ledger's
+/// own fetch and push keep [`TRANSPORT_DEADLINE`].
 const PUBLICATION_DEADLINE: Duration = Duration::from_secs(30 * 60);
 /// git abandons an HTTP transfer that runs below [`LOW_SPEED_BYTES`] bytes a
 /// second for [`LOW_SPEED_SECONDS`] seconds, so a remote that stops answering

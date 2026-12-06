@@ -1867,6 +1867,95 @@ pub fn unchecked_mark(entry: &Entry) -> Option<&'static str> {
     })
 }
 
+/// What a cut or edit event's text puts before the release logs a write
+/// unioned.
+///
+/// `; union: CHANGELOG.md, RELEASE_NOTES.md` closes the text of a write that
+/// unioned any (`release_edit::union_event_text` writes it). The stand-in
+/// reads it ([`CompositionBaseline::stand_in`]): a union changed the write's
+/// tree.
+pub const UNION_DELIMITER: &str = "; union: ";
+
+/// What the event of a cut composed outside knives says after it restates
+/// the records it was held against.
+///
+/// `cut NAME --at` recorded it, and knives wrote no commit
+/// (`release_cut::record_cut_event` writes it for
+/// `release_cut::record_hand_cut`). The stand-in reads it
+/// ([`CompositionBaseline::stand_in`]): such a commit is no duplicate of a
+/// write.
+pub const RECORDED_OUTSIDE: &str = "; recorded: composed outside knives";
+
+/// `the fix by hand of NAME's adopt COMMIT`, the adopt's release and commit
+/// each given by `render`.
+///
+/// They are a ledger entry's subject and first evidence string, so a
+/// message escapes them ([`crate::ledger::inline_human_text`]) and a cut
+/// event keeps them raw (`release_cut::restated_delta` writes it in
+/// `; without …` and `; unverified: …`). The stand-in reads the raw text
+/// ([`CompositionBaseline::stand_in`]): a cut whose event names the fix of
+/// the adopt that stands in went without it, or left it unread.
+pub fn fix_title((name, commit): (&str, &CommitId), render: fn(&str) -> String) -> String {
+    format!(
+        "the fix by hand of {}'s adopt {}",
+        render(name),
+        render(commit.short())
+    )
+}
+
+/// How a part of a cut event's text that names a record the cut was not
+/// held against starts, after the `; ` that opens each part
+/// ([`not_held_against_write`], [`not_held_against_adopts`]).
+pub const NOT_HELD_AGAINST: &str = "not held against ";
+
+/// What follows the count in the part of a cut event's text that names the
+/// adopts the cut was not held against ([`not_held_against_adopts`]), before
+/// their commits.
+pub const ADOPTS_NOT_HELD: &str = " adopt(s) this repository does not hold: ";
+
+/// `; not held against WRITE, which this repository does not hold`.
+///
+/// What a cut event says of the newest write, `write` as the event names
+/// it, that `--allow-drop` let the cut go ahead without
+/// (`release_cut::restated_delta`). The stand-in reads every such part
+/// ([`CompositionBaseline::stand_in`]).
+pub fn not_held_against_write(write: &str) -> String {
+    format!("; {NOT_HELD_AGAINST}{write}, which this repository does not hold")
+}
+
+/// `; not held against N adopt(s) this repository does not hold: C, D`.
+///
+/// What a cut event says of the adopts, by `commits`, whose fixes held
+/// nothing for it (`release_cut::restated_delta`). The stand-in reads the
+/// commits of such a part ([`CompositionBaseline::stand_in`]).
+pub fn not_held_against_adopts(commits: &[&str]) -> String {
+    format!(
+        "; {NOT_HELD_AGAINST}{}{ADOPTS_NOT_HELD}{}",
+        commits.len(),
+        commits.join(", ")
+    )
+}
+
+/// Whether `text`, a cut event's text, has a part that starts as the parts
+/// of [`not_held_against_write`] and [`not_held_against_adopts`] start
+/// ([`NOT_HELD_AGAINST`]), other than one of the second kind whose commits
+/// do not name `adopt`, by its full commit or a prefix of it. The stand-in
+/// reads it ([`CompositionBaseline::stand_in`]): such a cut went ahead
+/// without the newest write, or without the fix of `adopt`.
+fn not_held_against(text: &str, adopt: &CommitId) -> bool {
+    text.split("; ").any(|part| {
+        let Some(rest) = part.strip_prefix(NOT_HELD_AGAINST) else {
+            return false;
+        };
+        let Some((_, commits)) = rest.split_once(ADOPTS_NOT_HELD) else {
+            return true;
+        };
+        commits
+            .split(", ")
+            .any(|commit| adopt.as_str().starts_with(commit) || commit.starts_with(adopt.short()))
+    })
+}
+
 /// The change id a cut or edit event of `release` records for its commit.
 ///
 /// Both texts carry it: `cut <release> as <commit> (change <id>) …` and
@@ -2814,18 +2903,15 @@ impl<'a> CompositionBaseline<'a> {
             return Ok(None);
         };
         // A carrier parent, of any release's label, is a parent the event
-        // records as no member: W must record none.
+        // records as no member: W must record none. Each mark is the one
+        // its writer writes, read without a space it ends with.
         if listing.kind != RecordedWriteKind::Cut
             || event.parents.is_empty()
             || listing.member_parents().count() != listing.parents.len()
             || event.parents.len() != listing.parents.len()
-            || [
-                "; unchecked:",
-                "; union:",
-                "; recorded: composed outside knives",
-            ]
-            .iter()
-            .any(|mark| event.text.contains(mark))
+            || [UNCHECKED_DELIMITER, UNION_DELIMITER, RECORDED_OUTSIDE]
+                .iter()
+                .any(|mark| event.text.contains(mark.trim_end()))
             || !event
                 .parents
                 .iter()
@@ -2844,8 +2930,12 @@ impl<'a> CompositionBaseline<'a> {
         if !older {
             return Ok(None);
         }
-        let Ok(parents) = repo.parent_commits(held.commit.as_str()) else {
-            return Ok(None);
+        // Only a commit this repository does not hold proves nothing; every
+        // other error of the store is the caller's.
+        let parents = match repo.parent_commits(held.commit.as_str()) {
+            Ok(parents) => parents,
+            Err(jj::JjError::Revision { .. }) => return Ok(None),
+            Err(error) => return Err(error),
         };
         if parents != listing.parents {
             return Ok(None);
@@ -2872,25 +2962,8 @@ impl<'a> CompositionBaseline<'a> {
                 {
                     return Ok(None);
                 }
-                let fix = format!(
-                    "the fix by hand of {}'s adopt {}",
-                    held.name,
-                    held.commit.short()
-                );
-                if event.text.contains(&fix)
-                    || event.text.split("; ").any(|part| {
-                        part.starts_with("not held against ")
-                            && (!part.contains(" adopt(s) this repository does not hold: ")
-                                || part
-                                    .split_once("does not hold: ")
-                                    .is_none_or(|(_, commits)| {
-                                        commits.split(", ").any(|commit| {
-                                            held.commit.as_str().starts_with(commit)
-                                                || commit.starts_with(held.commit.short())
-                                        })
-                                    }))
-                    })
-                {
+                let fix = fix_title((&held.name, &held.commit), str::to_owned);
+                if event.text.contains(&fix) || not_held_against(&event.text, &held.commit) {
                     return Ok(None);
                 }
                 fix_checked = true;
@@ -2914,8 +2987,10 @@ impl<'a> CompositionBaseline<'a> {
             }
             let mut foreign = false;
             for parent in other.member_parents() {
-                let Ok(change) = repo.change_id_of(parent.as_str()) else {
-                    continue;
+                let change = match repo.change_id_of(parent.as_str()) {
+                    Ok(change) => change,
+                    Err(jj::JjError::Revision { .. }) => continue,
+                    Err(error) => return Err(error),
                 };
                 if !changes.contains(&change) {
                     foreign = true;

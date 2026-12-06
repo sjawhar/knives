@@ -21,10 +21,11 @@ use knives::ledger::{Draft, Kind, Ledger, inline_human_text, problem_human_text,
 use knives::ledger_retention::{Namespace, Publication};
 use knives::own_lines::{Lost, MemberLines};
 use knives::release_model::{
-    CompositionBaseline, EarlierWrites, RecordedCut, RecordedWriteKind, StackedHistoryContext,
-    carried_branches, members_event_text, previous_release_for_cut, previous_release_for_record,
-    read_release, read_release_in_hand, series_members, trunk_positions, trunk_positions_in,
-    trunk_reaches,
+    CompositionBaseline, EarlierWrites, RECORDED_OUTSIDE, RecordedCut, RecordedWriteKind,
+    StackedHistoryContext, carried_branches, fix_title, members_event_text,
+    not_held_against_adopts, not_held_against_write, previous_release_for_cut,
+    previous_release_for_record, read_release, read_release_in_hand, series_members,
+    trunk_positions, trunk_positions_in, trunk_reaches,
 };
 use knives::store::{BranchLock, ForkLock};
 
@@ -1472,7 +1473,7 @@ fn correction(
     if opened.resolve_commit(newest.commit.as_str()).is_err() {
         return refuse(format!(
             "this repository does not hold {}, so nothing here can tell that the publish remote \
-             never held it; fetch it first",
+             never held it; fetch it with `knives sync` first",
             inline_human_text(newest.commit.short())
         ));
     }
@@ -2348,7 +2349,7 @@ fn report_cut_audit(
         println!(
             "  !! {}: the cut tree lacks a line of it, and the newest recorded write that lists \
              it, {}, is a commit this repository does not hold, so it cannot tell whether that \
-             write already lacked the line; fetch {}, then cut again",
+             write already lacked the line; fetch {} with `knives sync`, then cut again",
             inline_human_text(name),
             inline_human_text(write.short()),
             inline_human_text(write.short())
@@ -2773,9 +2774,9 @@ impl PublishedPast<'_> {
     /// what it lacks past it ([`fix_forward`]), so every step is recorded and
     /// nothing the remote holds is rewritten or left behind. After the record
     /// of an older REV no merge is made onto it: the later releases are
-    /// recorded in order. Where it does not: the fetch and the cut again,
-    /// which reads the write then. The release and the write are a ledger
-    /// entry's subject and first evidence string: shown escaped.
+    /// recorded in order. Where it does not: the fetch by `knives sync` and
+    /// the cut again, which reads the write then. The release and the write
+    /// are a ledger entry's subject and first evidence string: shown escaped.
     fn remedy(
         self,
         (write, subject): (&RecordedCut, &str),
@@ -2808,7 +2809,7 @@ impl PublishedPast<'_> {
             );
         }
         let fetch = if unread.is_empty() {
-            "fetch, then "
+            "run `knives sync`, then "
         } else {
             unread
         };
@@ -3237,7 +3238,7 @@ fn uncarried_cut_lines(
     for adopt in &check.absent_adopts {
         lines.push(format!(
             "{repo}: {} holds nothing here: this repository does not hold {}, so nothing here \
-             can tell what it changed; fetch it to hold {} against it",
+             can tell what it changed; fetch it with `knives sync` to hold {} against it",
             fix_title((&adopt.name, &adopt.commit), inline_human_text),
             inline_human_text(adopt.commit.short()),
             held.subject()
@@ -3421,8 +3422,9 @@ fn unproven_lines(
 /// `unproven` names ([`unproven_lines`]), once and each on its own, from
 /// the remote and the branch or tag that has it now where one of `remotes`
 /// has one at it (`fetch REMOTE's REF, which holds COMMIT`), else by its
-/// commit (`fetch COMMIT`), then the cut again. `None` where there is no
-/// such commit.
+/// commit with knives' own fetch, which also brings the writes the publish
+/// remote keeps and their ancestors (``fetch COMMIT with `knives sync` ``),
+/// then the cut again. `None` where there is no such commit.
 fn unread_fetch_remedy(
     (unread, unproven): (&[release::UnreadMember], &[release::UnprovenDrop]),
     remotes: &Remotes<'_>,
@@ -3442,11 +3444,15 @@ fn unread_fetch_remedy(
     let fetches: Vec<String> = commits
         .into_iter()
         .map(|commit| {
-            let fetch = remotes.at(commit).map_or_else(
-                || inline_human_text(commit.short()),
-                |(remote, reference)| fetch_at(remote, reference, commit),
-            );
-            format!("fetch {fetch}")
+            remotes.at(commit).map_or_else(
+                || {
+                    format!(
+                        "fetch {} with `knives sync`",
+                        inline_human_text(commit.short())
+                    )
+                },
+                |(remote, reference)| format!("fetch {}", fetch_at(remote, reference, commit)),
+            )
         })
         .collect();
     Some(format!("{}, then cut again", fetches.join(", and ")))
@@ -3573,18 +3579,6 @@ fn fix_lines(
             }
         })
         .collect()
-}
-
-/// `the fix by hand of NAME's adopt COMMIT`, the
-/// adopt's release and commit each given by `render`. They are a ledger
-/// entry's subject and first evidence string, so a message escapes them
-/// ([`inline_human_text`]) and the cut event keeps them raw.
-fn fix_title((name, commit): (&str, &CommitId), render: fn(&str) -> String) -> String {
-    format!(
-        "the fix by hand of {}'s adopt {}",
-        render(name),
-        render(commit.short())
-    )
 }
 
 /// What follows [`fix_title`]: `, in N file(s): F, G`, the files of the fix
@@ -3732,7 +3726,7 @@ fn undecided_line(
 /// cut records ([`HeldRecords::committed`]), or of the published commit for
 /// a candidate, each drop named, then, where that commit is the published
 /// one, the fix-forward past it, takes its place, or, where this repository
-/// does not hold the write, the fetch and the cut again
+/// does not hold the write, its fetch by `knives sync` and the cut again
 /// ([`PublishedPast::remedy`]); and the edit by hand is not named, as it
 /// would rewrite the commit the remote holds.
 fn refusal_remedy(
@@ -3769,9 +3763,9 @@ fn refusal_remedy(
         }
     };
     // `include` follows the move to the newest write, and the `adopt` that
-    // takes the move's place where the fetch does not bring that write: the
-    // release here is older than that write, and an `include` on it would
-    // write a second, divergent write.
+    // takes the move's place where `knives sync` does not bring that write:
+    // the release here is older than that write, and an `include` on it
+    // would write a second, divergent write.
     let restore = sources
         .iter()
         .any(|source| matches!(source, HeldRecord::PreviousCut(_)))
@@ -3793,7 +3787,7 @@ fn refusal_remedy(
         remedies.push(held.past.map_or_else(
             || {
                 let fetch = if unread.is_empty() {
-                    "fetch, then "
+                    "run `knives sync`, then "
                 } else {
                     unread.as_str()
                 };
@@ -3939,7 +3933,7 @@ fn record_remedy(
     let holdable = asks.iter().filter(|ask| ask.commit).count();
     let remedy = match absent {
         Some(write) => format!(
-            "fetch, then record a commit that carries what {} carries; {}",
+            "run `knives sync`, then record a commit that carries what {} carries; {}",
             inline_human_text(write.recorded().commit.short()),
             adopt_remedy(write)
         ),
@@ -4105,17 +4099,17 @@ fn fix_adopt_remedy(write: HeldRecord<'_>) -> String {
 }
 
 /// What a refusal over `write`, a newest write this repository does not
-/// hold, says after its fetch: where the fetch does not bring that commit,
-/// as when git refused the push of a write that `adopt` had recorded, that
-/// `knives release adopt <release>` records the commit this repository
-/// holds as the release's newest write. The release and the commit are a
-/// ledger entry's subject and first evidence string: shown escaped, and
-/// the release quoted for the shell inside the command.
+/// hold, says after its fetch by `knives sync`: where that fetch does not
+/// bring that commit, as when git refused the push of a write that `adopt`
+/// had recorded, that `knives release adopt <release>` records the commit
+/// this repository holds as the release's newest write. The release and the
+/// commit are a ledger entry's subject and first evidence string: shown
+/// escaped, and the release quoted for the shell inside the command.
 fn adopt_remedy(write: HeldRecord<'_>) -> String {
     let recorded = write.recorded();
     let (name, commit) = (&recorded.name, recorded.commit.short());
     format!(
-        "if the fetch does not bring {}, `knives release adopt {}` records the commit this \
+        "if `knives sync` does not bring {}, `knives release adopt {}` records the commit this \
          repository holds as {}'s newest write",
         inline_human_text(commit),
         shell_word(name),
@@ -4275,11 +4269,6 @@ impl CompletedCut<'_> {
         }
     }
 }
-
-/// What the event of a cut composed outside knives says after it restates
-/// the records it was held against ([`restated_delta`]): `cut NAME --at`
-/// recorded it, knives wrote no commit.
-const RECORDED_OUTSIDE: &str = "; recorded: composed outside knives";
 
 /// Record which branches and commits became a published release cut.
 ///
@@ -4594,12 +4583,7 @@ fn restated_delta(held: Option<HeldRecords<'_>>, check: &release::CompositionChe
     let absent = held
         .newest_write()
         .filter(|_| check.absent_write)
-        .map(|write| {
-            format!(
-                "; not held against {}, which this repository does not hold",
-                write.with_commit(str::to_owned)
-            )
-        })
+        .map(|write| not_held_against_write(&write.with_commit(str::to_owned)))
         .unwrap_or_default();
     let fixes: Vec<String> = check
         .dropped_fixes
@@ -4621,11 +4605,7 @@ fn restated_delta(held: Option<HeldRecords<'_>>, check: &release::CompositionChe
             .iter()
             .map(|adopt| adopt.commit.short())
             .collect();
-        format!(
-            "; not held against {} adopt(s) this repository does not hold: {}",
-            shorts.len(),
-            shorts.join(", ")
-        )
+        not_held_against_adopts(&shorts)
     };
     let unverified: Vec<String> = check
         .inconclusive
@@ -6514,12 +6494,14 @@ mod tests {
                 flags("abab"),
             ),
             (
-                Some(format!("{discarded}; fetch, then {moved}; {keep}, {allow}")),
+                Some(format!(
+                    "{discarded}; run `knives sync`, then {moved}; {keep}, {allow}"
+                )),
                 flags("abab"),
             ),
             (
                 Some(format!(
-                    "{discarded}; fetch, then {moved}; {include}; {keep}, {allow}"
+                    "{discarded}; run `knives sync`, then {moved}; {include}; {keep}, {allow}"
                 )),
                 flags("cdcd"),
             ),
@@ -6586,8 +6568,8 @@ mod tests {
         assert_eq!(
             closing(&lines).map(String::as_str),
             Some(
-                "  the candidate was discarded; fetch, then move release/2026-08-04 to eeee, its \
-                 newest recorded write: `jj bookmark set release/2026-08-04 -r eeee \
+                "  the candidate was discarded; run `knives sync`, then move release/2026-08-04 \
+                 to eeee, its newest recorded write: `jj bookmark set release/2026-08-04 -r eeee \
                  --allow-backwards`; `knives release include <branch>` restores a member the \
                  previous cut recorded, or re-run with --allow-drop to state the drop is intended"
             )
@@ -6639,18 +6621,18 @@ mod tests {
             (DropDisposition::RefuseDiscardingCandidate, &no_remote()),
         );
 
-        // Then: its remedy moves the release to the newest write after a
-        // fetch, names the `adopt` that takes the move's place where the
-        // fetch does not bring that write, and only then the `include` that
-        // restores the previous cut's member. Where the move fails, an
-        // `include` on the older release here would write a second write,
-        // divergent from the one this repository does not hold.
+        // Then: its remedy moves the release to the newest write after
+        // `knives sync`, names the `adopt` that takes the move's place where
+        // `knives sync` does not bring that write, and only then the
+        // `include` that restores the previous cut's member. Where the move
+        // fails, an `include` on the older release here would write a second
+        // write, divergent from the one this repository does not hold.
         assert_eq!(
             closing(&lines).map(String::as_str),
             Some(
-                "  the candidate was discarded; fetch, then move release/2026-08-04 to eeee, its \
-                 newest recorded write: `jj bookmark set release/2026-08-04 -r eeee \
-                 --allow-backwards`; if the fetch does not bring eeee, `knives release adopt \
+                "  the candidate was discarded; run `knives sync`, then move release/2026-08-04 \
+                 to eeee, its newest recorded write: `jj bookmark set release/2026-08-04 -r eeee \
+                 --allow-backwards`; if `knives sync` does not bring eeee, `knives release adopt \
                  release/2026-08-04` records the commit this repository holds as \
                  release/2026-08-04's newest write; `knives release include <branch>` restores a \
                  member the previous cut recorded, or re-run with --allow-drop to state the drop \
@@ -6716,7 +6698,7 @@ mod tests {
         // of the published commit as it is, each drop named, then the
         // fix-forward: a merge of the published commit and a branch that
         // carries the fix, pushed, then the cut again; it gives no second
-        // `--allow-drop` clause. Where it is not, the fetch and the cut
+        // `--allow-drop` clause. Where it is not, `knives sync` and the cut
         // again. The control names both.
         let allow = "or re-run with --allow-drop to state the drop is intended";
         assert_eq!(
@@ -6733,12 +6715,12 @@ mod tests {
         assert_eq!(
             lacks,
             format!(
-                "  nothing was recorded; fetch, then cut again: this repository does not hold \
-                 bbbb, integration's newest recorded write, so it cannot tell whether that write \
-                 holds integration@origin (9999), and knives never moves integration behind its \
-                 publish remote; if the fetch does not bring bbbb, `knives release adopt \
-                 integration` records the commit this repository holds as integration's newest \
-                 write, {allow}"
+                "  nothing was recorded; run `knives sync`, then cut again: this repository does \
+                 not hold bbbb, integration's newest recorded write, so it cannot tell whether \
+                 that write holds integration@origin (9999), and knives never moves integration \
+                 behind its publish remote; if `knives sync` does not bring bbbb, `knives release \
+                 adopt integration` records the commit this repository holds as integration's \
+                 newest write, {allow}"
             )
         );
         for moved in ["--allow-backwards", "edit integration by hand"] {
@@ -7129,12 +7111,12 @@ mod tests {
 
         // Then: each write is named once, in the order the check met it, each
         // in its own fetch: by the remote's ref that holds it, else by its
-        // commit.
+        // commit through `knives sync`, knives' own fetch.
         assert_eq!(
             remedy.as_deref(),
             Some(
                 "fetch origin's refs/heads/integration, which holds bbbbbbbbbbbb, and fetch \
-                 dddddddddddd, then cut again"
+                 dddddddddddd with `knives sync`, then cut again"
             )
         );
         assert_eq!(unread_fetch_remedy((&[], &[]), &origin), None);
