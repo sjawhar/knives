@@ -478,3 +478,73 @@ fn a_rebase_whose_push_is_refused_puts_back_every_bookmark_it_moved_and_keeps_an
         written.as_str()
     );
 }
+
+#[test]
+fn a_rebase_whose_push_is_refused_past_a_merge_operation_puts_back_every_bookmark_it_moved() {
+    // Given: a recorded cut of alpha and beta, an advanced upstream, and a
+    // publish remote whose pre-receive hook refuses every `refs/knives/*`
+    // ref after it makes, once, an operation of its own in the work
+    // checkout: a bookmark `elsewhere` at the trunk, made with `jj
+    // --at-operation` on the operation that checkout was at before the
+    // rebase, as a session that loaded the repository then would make it.
+    // The next load of the checkout reconciles it with the rebase's own
+    // operations into an operation that merges both.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = home_after_first_cut(&lab);
+    lab.advance_upstream("upstream advance\n");
+    let trunk = commit_at(&lab, "main@origin");
+    let loaded = lab::operation_ids(lab.work_path())
+        .into_iter()
+        .next()
+        .expect("the op log has a head");
+    let marker = lab.temp_path().join("hook-made-its-operation");
+    refuse_knives_refs(
+        &lab.temp_origin(),
+        &format!(
+            "  if [ ! -e '{marker}' ]; then\n    touch '{marker}'\n    ( unset GIT_DIR \
+             GIT_QUARANTINE_PATH GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES; jj \
+             --repository '{work}' --ignore-working-copy --at-operation {loaded} bookmark create \
+             elsewhere -r {trunk} >/dev/null 2>&1 )\n  fi",
+            marker = marker.display(),
+            work = lab.work_path().display(),
+            trunk = trunk.as_str(),
+        ),
+    );
+    let bookmarks = local_bookmarks(&lab);
+    let recorded = entries(&home).len();
+    let merges = lab::merge_operations(lab.work_path());
+
+    // When: the release is rebased onto the advanced upstream.
+    let refused = knives_release(&lab, &home, &["rebase", "main@upstream"]);
+
+    // Then: it exits 3 and appends no event; the op log holds an operation
+    // that merges the hook's with the rebase's own; and the rebase is put
+    // back past it: every bookmark it moved, the release's and its
+    // members', is where it was before it, no change is divergent, and the
+    // bookmark the other operation made is kept.
+    let out = text(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(marker.exists(), "the hook made no operation: {out}");
+    assert!(
+        lab::merge_operations(lab.work_path()) > merges,
+        "no operation merges the hook's: {out}"
+    );
+    assert_eq!(entries(&home).len(), recorded, "{out}");
+    assert!(
+        out.contains("is put back, so every bookmark it moved is where it was before it"),
+        "{out}"
+    );
+    let mut after = local_bookmarks(&lab);
+    let elsewhere = BookmarkRef::Local(knives::ids::BranchName::new("elsewhere"));
+    let kept = after
+        .iter()
+        .position(|(reference, _)| *reference == elsewhere)
+        .unwrap_or_else(|| panic!("the other operation's bookmark is gone: {after:?}\n{out}"));
+    assert_eq!(after.remove(kept).1, trunk, "{out}");
+    assert_eq!(after, bookmarks, "{out}");
+    let divergent = knives::jj::commits_matching(lab.work_path(), "divergent()")
+        .expect("read divergent commits");
+    assert!(divergent.is_empty(), "{divergent:?}\n{out}");
+}

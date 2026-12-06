@@ -2684,12 +2684,253 @@ fn a_fixed_cut_with_corrects_refuses_another_clones_never_visible_published_writ
     assert_eq!(plain.status.code(), Some(3), "{}", both_streams(&plain));
     assert!(!both_streams(&plain).contains("is abandoned"), "{plain:?}");
     assert!(
-        out.contains("this clone never held the write visibly")
-            && out.contains("only the clone that made it can abandon it")
-            && out.contains("abandon it in that clone and run the correction there"),
+        out.contains(
+            "is another clone's write: this clone holds it only as an import that it never kept \
+             visible, and a correction withdraws only a write that this clone made and then \
+             abandoned"
+        ),
         "{out}"
     );
     assert_eq!(ledger_entries(&home).len(), before, "{out}");
+}
+
+/// What [`imported_drop_lab`] makes.
+struct ImportedDrop {
+    lab: Lab,
+    home: tempfile::TempDir,
+    /// A clone with its own object store that holds the drop only as a
+    /// hidden import.
+    clone: std::path::PathBuf,
+    /// The publish remote's commit of `integration`: the `include`.
+    published: knives::ids::CommitId,
+    /// The `drop`, the newest recorded write, which the publish remote's
+    /// commit does not hold.
+    drop: knives::ids::CommitId,
+}
+
+/// A fixed release branch cut of `feat/alpha` and pushed; `feat/beta`
+/// included and pushed; then `feat/beta` dropped and not pushed, so the
+/// work checkout, which made that edit, keeps it visible; then the
+/// release's bookmark moved back to the pushed edit. The drop lists no
+/// member that the pushed edit lacks. Then a second clone with its own
+/// object store fetches the drop through knives, so it holds it only as a
+/// hidden import.
+fn imported_drop_lab() -> ImportedDrop {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let home = fixed_release_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "{}", both_streams(&first));
+    publish_integration(&lab);
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let included = knives_release(&lab, &home, &["include", "feat/beta"]);
+    assert!(included.status.success(), "{}", both_streams(&included));
+    let published = publish_integration(&lab);
+    let dropped = knives_release(
+        &lab,
+        &home,
+        &["drop", "feat/beta", "--why", "not this time"],
+    );
+    assert!(dropped.status.success(), "{}", both_streams(&dropped));
+    let drop = commit_at(&lab, "integration");
+    lab.jj_work([
+        "bookmark",
+        "set",
+        "integration",
+        "-r",
+        published.as_str(),
+        "--allow-backwards",
+    ]);
+    assert!(
+        lab::is_visible(&lab, &drop),
+        "fixture: the work checkout keeps the drop visible"
+    );
+    let clone = lab::own_store_clone(&lab, "import-reader");
+    let fetched = lab::knives_sync(&lab, &home, &clone);
+    assert_ne!(fetched.status.code(), Some(3), "{}", both_streams(&fetched));
+    let opened = Repo::open(&clone).expect("open the second clone");
+    assert_eq!(
+        opened
+            .resolve_commit(drop.as_str())
+            .expect("knives indexed the published drop"),
+        drop
+    );
+    assert!(
+        !opened.is_visible(&drop).expect("read visibility"),
+        "fixture: the imported drop stays hidden"
+    );
+    ImportedDrop {
+        lab,
+        home,
+        clone,
+        published,
+        drop,
+    }
+}
+
+/// `knives --text release <args>` run in the second clone of `state`.
+fn release_in_clone(state: &ImportedDrop, args: &[&str]) -> std::process::Output {
+    release_command(&state.lab, &state.home, ReleaseOutput::Text, args)
+        .current_dir(&state.clone)
+        .output()
+        .expect("run knives release in the second clone")
+}
+
+#[test]
+fn a_fixed_cut_holding_another_clones_unpushed_write_only_as_an_import_reads_it_as_not_held() {
+    // Given: [`imported_drop_lab`].
+    let state = imported_drop_lab();
+    let (published, drop) = (&state.published, &state.drop);
+    let before = ledger_len(&state.home);
+
+    // When: a plain cut runs in the clone that holds the drop only as an
+    // import.
+    let refused = release_in_clone(&state, &["cut"]);
+
+    // Then: the gate refuses it as held against a newest write this clone
+    // does not hold, as in a clone without the drop, naming how to keep the
+    // drop and its `--allow-drop`; nothing is written.
+    let out = both_streams(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    for expected in [
+        format!(
+            "demo: refusing to cut: this cut of {} cannot be held against integration's newest \
+             recorded write (an edit) {}: this repository does not hold that commit, so it \
+             cannot tell what that write carries",
+            published.short(),
+            drop.short()
+        ),
+        format!(
+            "move integration to {d}, its newest recorded write: `jj bookmark set integration -r \
+             {d} --allow-backwards`",
+            d = drop.short()
+        ),
+        format!("  name each drop: --allow-drop {}\n", drop.short()),
+    ] {
+        assert!(out.contains(&expected), "{expected}\n{out}");
+    }
+    assert!(!out.contains("cannot be withdrawn"), "{out}");
+    assert_eq!(ledger_len(&state.home), before, "{out}");
+
+    // When: it runs again with the drop's `--allow-drop`.
+    let recorded = release_in_clone(&state, &["cut", "--allow-drop", drop.short()]);
+
+    // Then: it records the publish remote's commit, not held against the
+    // drop, in the words a clone without the drop records.
+    let out = both_streams(&recorded);
+    assert_ne!(recorded.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains(&format!(
+            "demo: recorded published composition integration@origin ({}) as the cut",
+            published.short()
+        )),
+        "{out}"
+    );
+    let entries = ledger_entries(&state.home);
+    assert_eq!(entries.len(), before + 1, "{out}");
+    let cut = &entries[entries.len() - 1];
+    assert_eq!(
+        cut.evidence.first(),
+        Some(&published.as_str().to_owned()),
+        "{cut:?}"
+    );
+    assert!(
+        cut.text.contains(&format!(
+            "; not held against integration's newest recorded write (an edit) {}, which this \
+             repository does not hold",
+            drop.short()
+        )),
+        "{}",
+        cut.text
+    );
+}
+
+#[test]
+fn a_fixed_cut_with_corrects_of_another_clones_import_names_keeping_it_and_cutting_without_it() {
+    // Given: [`imported_drop_lab`].
+    let state = imported_drop_lab();
+    let (published, drop) = (&state.published, &state.drop);
+    let before = ledger_len(&state.home);
+
+    // When: the clone that holds the drop only as an import runs the
+    // correction of it.
+    let refused = release_in_clone(&state, &["cut", "--corrects", drop.as_str()]);
+
+    // Then: it is refused, as only the clone that made the drop withdraws
+    // it, and names the two other ways, each a command of this clone: keep
+    // the drop, or record the published commit without it.
+    let out = both_streams(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains(&format!(
+            "demo: refusing to cut integration --corrects {}: the recorded edit {d} is another \
+             clone's write: this clone holds it only as an import that it never kept visible, \
+             and a correction withdraws only a write that this clone made and then abandoned. To \
+             keep it, move integration to it (`jj bookmark set integration -r {d} \
+             --allow-backwards`) and push it; to record {p} without it, run `knives release cut \
+             --allow-drop {d}`, which records {p} not held against it; nothing was written",
+            drop.as_str(),
+            d = drop.short(),
+            p = published.short()
+        )),
+        "{out}"
+    );
+    assert_eq!(ledger_len(&state.home), before, "{out}");
+}
+
+#[test]
+fn a_fixed_cut_with_corrects_withdraws_this_clones_abandoned_write_past_a_merge_operation() {
+    // Given: [`unpushed_cut_lab`], whose work checkout made the cut never
+    // pushed and abandoned it; then an operation that merges two others in
+    // that checkout's op log, after the abandon.
+    let state = unpushed_cut_lab();
+    let (lab, home, before) = (&state.lab, &state.home, state.events());
+    lab::merge_two_operations(lab.work_path());
+
+    // When: the cut runs with --corrects naming the abandoned cut.
+    let corrected = knives_release(lab, home, &["cut", "--corrects", state.wrong.as_str()]);
+
+    // Then: the walk past the merge finds the view that kept the cut
+    // visible, so the cut is withdrawn and the published commit recorded.
+    let out = both_streams(&corrected);
+    assert_ne!(corrected.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains(&format!(
+            "demo: withdrew integration's recorded write (a cut) {}: integration@origin never \
+             held it",
+            state.wrong.short()
+        )),
+        "{out}"
+    );
+    assert_eq!(state.events(), before + 2, "{out}");
+}
+
+#[test]
+fn local_abandonment_reads_every_parent_of_a_merge_operation() {
+    // Given: [`unpushed_cut_lab`], whose work checkout abandoned the cut
+    // never pushed, and [`imported_drop_lab`], whose second clone holds the
+    // drop only as an import; then, in each op log, an operation that
+    // merges two others.
+    let state = unpushed_cut_lab();
+    lab::merge_two_operations(state.lab.work_path());
+    let imported = imported_drop_lab();
+    lab::merge_two_operations(&imported.clone);
+
+    // When: each reads its write's abandonment.
+    let abandoned = Repo::open(state.lab.work_path())
+        .expect("open the work checkout")
+        .local_abandonment(&state.wrong)
+        .expect("read the abandonment");
+    let never = Repo::open(&imported.clone)
+        .expect("open the second clone")
+        .local_abandonment(&imported.drop)
+        .expect("read the abandonment");
+
+    // Then: the walk past each merge reads the view that kept the cut
+    // visible, and every view of the clone's history down to the root, none
+    // of which kept the drop visible.
+    assert_eq!(abandoned, knives::jj::LocalAbandonment::Abandoned);
+    assert_eq!(never, knives::jj::LocalAbandonment::NeverVisible);
 }
 
 #[test]

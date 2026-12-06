@@ -2820,6 +2820,7 @@ pub fn gather_members(
                         drift_from: follows
                             .as_ref()
                             .map(|previous| (previous, DriftBase::PreviousRelease)),
+                        concealed: None,
                     },
                 )
             })
@@ -5009,6 +5010,11 @@ pub struct AuditContext<'a> {
     /// The commits knives knows as releases of the series ([`known_releases`]),
     /// which a member may be built on ([`member_base`]).
     pub releases: &'a [CommitId],
+    /// A hidden commit that the audited cut reads as one this repository
+    /// does not hold ([`Repo::concealing`]): the audit's reading takes it so
+    /// too, as the gate's does, so no member is read against it. `None` for
+    /// every other audit.
+    pub concealed: Option<&'a CommitId>,
 }
 
 /// The commits knives knows as releases of `entry`'s series.
@@ -5277,7 +5283,9 @@ impl CutSubject<'_> {
 /// `context.drift_trunk`, its members' fork point with the trunk. With no
 /// `drift_from` there is no drift check, as for a first cut. A caller that
 /// holds fixes by hand after the audit leaves their files out of the drift
-/// ([`CutAudit::leave_fixes_to_gate`]).
+/// ([`CutAudit::leave_fixes_to_gate`]). Where the cut reads a hidden commit
+/// as one this repository does not hold (`context.concealed`), the audit
+/// reads it so too ([`Repo::concealing`]).
 ///
 /// Auditing a [`CutSubject::Candidate`] reads a merge that no other observer
 /// can see and that a failure simply drops — nothing to compensate, nothing
@@ -5289,6 +5297,10 @@ pub fn audit_cut(
     context: AuditContext<'_>,
 ) -> anyhow::Result<CutAudit> {
     let opened = Repo::open(repo)?;
+    let opened = match context.concealed {
+        Some(commit) => opened.concealing(commit)?,
+        None => opened,
+    };
     let parents = subject.parents(&opened)?;
     let mut audit = CutAudit::default();
     let read = members.iter().map(|member| (member, None)).chain(
@@ -5665,6 +5677,7 @@ mod read_overlaps_tests {
             drift_trunk: &trunk,
             drift_from: None,
             releases: &[],
+            concealed: None,
         };
         let audit = || {
             audit_cut(

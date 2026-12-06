@@ -869,7 +869,10 @@ pub enum ReleaseAction {
         /// no member of the cut holds in its history, or that the drop rule
         /// above makes a drop), a commit
         /// the orphan gate names, or the newest recorded write's commit where
-        /// this repository does not hold it, each by at least its first 12
+        /// this repository does not hold it (on a fixed release branch's
+        /// plain cut, also where it holds it only as another clone's write
+        /// that it never kept visible and the publish remote does not hold),
+        /// each by at least its first 12
         /// characters; or a file of a fix by hand by its path, or
         /// `ADOPT:PATH` for one adopt's fix alone. The refusal lists each drop
         /// and gives its `--allow-drop`. A drop that no DROP names still

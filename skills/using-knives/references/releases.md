@@ -33,7 +33,7 @@ Every write a release command records — a cut, a `cut --at` record, a fixed br
 
 ## When a refusal names a write this clone does not hold
 
-knives' own fetch — `knives sync`, `knives start`, and `knives release adopt` where it fetches — brings every write the publish remote keeps under `refs/knives/{cuts,edits,adopts}/`. It stages them under `refs/knives-fetched/<remote>/`, makes each local root create-only, and indexes each root's commit as a hidden commit, so the gate reads the write as held, with no new visible commit and no new bookmark.
+knives' own fetch — `knives sync`, `knives start`, and `knives release adopt` where it fetches — brings every write the publish remote keeps under `refs/knives/{cuts,edits,adopts}/`. It stages them under `refs/knives-fetched/<remote>/`, makes each local root create-only, and indexes each root's commit as a hidden commit, so the gate reads the write as held, with no new visible commit and no new bookmark. A fixed branch's plain cut is the one exception: below.
 
 - Run `knives sync`, then the refused command again.
 - A line `<ref> is at <commit> here and at <commit> on <remote>: the local root was kept, not overwritten` means this clone's root of that write holds another commit than the remote's. knives never replaces a local root, and does not take the remote's commit under it.
@@ -41,10 +41,11 @@ knives' own fetch — `knives sync`, `knives start`, and `knives release adopt` 
 
 ## When a correction names a hidden write
 
-On a fixed release branch, `cut --corrects WRITE` withdraws only a write that this repository's operation history proves was visible before it became hidden. A fetched published write is indexed as hidden without ever becoming visible here. That import is not evidence of abandonment.
+On a fixed release branch, `cut --corrects WRITE` withdraws only a write that this clone made and then abandoned: this repository's operation history must show it visible before it became hidden. The walk follows every parent of an operation that merges others, up to 10000 operations. A write that knives' own fetch brought from another clone is indexed as hidden without ever becoming visible here. That import is not evidence of abandonment, and one clone never withdraws another clone's live write.
 
-- Abandon the write in the clone that made it, and run the correction there. A fetch into another clone never makes the write abandoned there.
-- A bounded history that ends or meets an operation merge before proving the transition refuses the correction. It never guesses that a hidden write was abandoned.
+- A plain `cut` reads such an import, where the publish remote does not hold it, as a newest write this clone does not hold, as a clone that never fetched it does: the gate refuses the cut, and `knives release cut --allow-drop <commit>` records the publish remote's commit, not held against the write. A newest write still visible here, or one whose history the walk could not read to its end, is held, and the gate's remedies apply.
+- `cut --corrects` refuses an import and names the two other ways. Keep the write: move the branch to it and push it, or, where the publish remote's commit holds commits that the write lacks, record that commit and fix forward, as knives never moves the branch behind its publish remote. Or cut the publish remote's commit with `knives release cut --allow-drop <commit>`.
+- Where the walk ends at its bound before it proves the transition, the refusal names keeping the write and running the correction in the clone that made it. It never guesses that a hidden write was abandoned.
 
 ## An absent listing cut
 

@@ -361,6 +361,30 @@ pub(crate) fn run_release(
             return Ok(exit);
         }
         let tips = opened.bookmark_tips()?;
+        // A fixed branch's newest recorded write that its publish remote's
+        // commit does not hold, with how this clone's operation log holds
+        // it ([`unpushed_newest`]). Where this clone holds it only as
+        // another clone's import that it never kept visible, the cut reads
+        // it as a write this clone does not hold, as a clone without it
+        // reads it: the gate refuses the cut as held against an absent
+        // newest write ([`release::CompositionCheck::absent_write`]), and
+        // `--allow-drop` naming it records the cut not held against it.
+        // Every read of the cut below, its audit's among them, takes it so
+        // ([`knives::jj::Repo::concealing`]); no other command does. A
+        // correction reads that write itself ([`correction`]).
+        let newest_unpushed = if fixed_branch && corrects.is_none() {
+            unpushed_newest(&opened, (&ledger, &name), (entry, &tips))?
+        } else {
+            None
+        };
+        let concealed = newest_unpushed
+            .as_ref()
+            .filter(|(_, evidence)| *evidence == LocalAbandonment::NeverVisible)
+            .map(|(write, _)| &write.commit);
+        let opened = match concealed {
+            Some(commit) => opened.concealing(commit)?,
+            None => opened,
+        };
         // A fixed branch's `--at REV` records REV, a commit its publish
         // remote holds, as the composition in hand: the block below records
         // it as it records the publish remote's own commit.
@@ -687,6 +711,7 @@ pub(crate) fn run_release(
                 .as_ref()
                 .map(|previous| (previous, release::DriftBase::PreviousRelease)),
             releases: &releases,
+            concealed,
         };
         // A cut names a composition consumers can pin. When the publish remote
         // already holds the previous cut with exactly this tree on exactly these
@@ -785,22 +810,22 @@ pub(crate) fn run_release(
                     );
                     return Ok(Exit::Incomplete);
                 }
-                // Only a visible-to-hidden transition in this repository's
-                // operation history permits a correction. A fetched write
-                // indexed as hidden was never abandoned here.
+                // A newest write that the publish remote never held and that
+                // this clone abandoned is one that `--corrects` withdraws. One
+                // that this clone holds only as an import it never kept
+                // visible is read above as a write it does not hold, which
+                // the gate below refuses; a visible one, or one whose
+                // history the walk could not read to its end, is held, and
+                // the gate below says to move the release to it.
                 let remote_commit = remote_tip.unwrap_or(published);
                 if let Some(unpushed) =
                     unpushed_newest_write(&opened, (&ledger, &name), remote_commit)?
                 {
-                    let evidence = opened.local_abandonment(&unpushed.commit)?;
-                    if let Some(why) = unproven_abandonment(evidence) {
-                        println!(
-                            "{repo}: refusing to cut {name}: its newest write, {}, cannot be \
-                             withdrawn: {why}; nothing was written",
-                            inline_human_text(&release::described_write(&unpushed))
-                        );
-                        return Ok(Exit::Incomplete);
-                    }
+                    // The read above answers for that same write.
+                    let evidence = match &newest_unpushed {
+                        Some((read, evidence)) if read.commit == unpushed.commit => *evidence,
+                        _ => opened.local_abandonment(&unpushed.commit)?,
+                    };
                     if evidence == LocalAbandonment::Abandoned {
                         let at = if at.is_some() {
                             format!(" --at {}", published.short())
@@ -1384,7 +1409,9 @@ impl Withdrawal {
 /// it, nor a descendant of either, as a write it holds was published
 /// ([`unpushed_newest_write`]); and this repository's operation history must
 /// show the exact write visible before it became hidden
-/// ([`knives::jj::Repo::local_abandonment`]). A hidden import proves nothing.
+/// ([`knives::jj::Repo::local_abandonment`]): a correction withdraws only a
+/// write that this clone made and then abandoned. A hidden import proves
+/// nothing, and one clone never withdraws another clone's live write.
 ///
 /// With WRITE it withdraws each earlier write that WRITE replaces, directly
 /// or through another adopt, and that the publish remote never held
@@ -1393,11 +1420,9 @@ impl Withdrawal {
 /// commit that an adopt replaced and nobody pushed, so no cut there could
 /// be held against it, and the record would be refused.
 ///
-/// Its refusal of a visible write says to keep it by the move of the branch
-/// to it only where that move leaves nothing the publish remote holds
-/// behind ([`moves_behind_published`]); else to abandon it and run the
-/// correction again, which records the published commit, then to carry
-/// what the write held past that commit ([`fix_forward`]).
+/// Each refusal of a write that this clone did not abandon says how to
+/// keep it, and the way on without it, each by a command that works in
+/// this clone ([`unwithdrawable`]).
 fn correction(
     (repo, opened, entry, tips): (
         &RepoName,
@@ -1458,31 +1483,13 @@ fn correction(
         ));
     }
     let evidence = opened.local_abandonment(&newest.commit)?;
-    if let Some(why) = unproven_abandonment(evidence) {
-        return refuse(why.to_owned());
-    }
-    if evidence == LocalAbandonment::Visible {
-        let write = newest.commit.short();
-        if moves_behind_published(opened, (ledger, name), (published, &newest.commit))? {
-            return refuse(format!(
-                "{} is visible, so it is not abandoned, and a correction withdraws only a write \
-                 nothing keeps; {shown}@{remote} ({p}) holds commits that it lacks, and knives \
-                 never moves {shown} behind its publish remote: abandon it (`jj abandon {write}`) \
-                 and run this again, which records {p} and names each member of it that {p} \
-                 lacks; then, {}",
-                inline_human_text(&release::described_write(&newest)),
-                fix_forward(name, published, ("what it held", "")),
-                p = published.short()
-            ));
-        }
-        return refuse(format!(
-            "{} is visible, so it is not abandoned, and a correction withdraws only a write \
-             nothing keeps: to keep it, move {shown} to it (`jj bookmark set {} -r {write} \
-             --allow-backwards`) and push it; to withdraw it, abandon it first (`jj abandon \
-             {write}`)",
-            inline_human_text(&release::described_write(&newest)),
-            shell_word(name)
-        ));
+    if let Some(why) = unwithdrawable(
+        opened,
+        (ledger, name, remote),
+        (&newest, published, recorded, at),
+        evidence,
+    )? {
+        return refuse(why);
     }
     let replaced = replaced_writes(opened, (ledger, name), published)?;
     let withdrawals = std::iter::once((event, newest))
@@ -1500,23 +1507,138 @@ fn correction(
     Ok(Ok(withdrawals))
 }
 
-/// Why a hidden write cannot be withdrawn without local abandonment
-/// evidence. A complete history distinguishes a never-visible import from
-/// an incomplete search, but neither authorizes a correction.
-const fn unproven_abandonment(evidence: LocalAbandonment) -> Option<&'static str> {
-    match evidence {
-        LocalAbandonment::NeverVisible => Some(
-            "this clone never held the write visibly. It holds it only as another clone's \
-             published write, and only the clone that made it can abandon it. To correct it, \
-             abandon it in that clone and run the correction there",
+/// Why `cut --corrects` refuses `newest`, the newest recorded write of the
+/// fixed branch `name`, which `published`, the commit of `remote`, the
+/// publish remote, does not hold, where `evidence` shows no abandonment of
+/// it in this clone ([`knives::jj::Repo::local_abandonment`]), with how to
+/// keep it and the way on without it; `None` where this clone abandoned it,
+/// the one write a correction withdraws. `recorded` is the commit the
+/// correction records, which `--at` names where `at` says so. Each command
+/// it names works in this clone.
+///
+/// A write is kept by the move of the branch to it, pushed, only where that
+/// move leaves nothing the publish remote holds behind
+/// ([`moves_behind_published`]); otherwise by the record of `recorded` as
+/// it is, then the carry of what the write held past `published`
+/// ([`fix_forward`]), since knives never moves the branch behind its publish
+/// remote. The way on without it:
+///
+/// - A visible write is still to be pushed: it is abandoned, then the
+///   correction runs again, which records `recorded`; past the published
+///   commit, that abandon and correction are the record that keeping it
+///   takes.
+/// - An import that this clone never kept visible is another clone's write:
+///   the plain cut with `--allow-drop` naming it records `recorded` not held
+///   against it, as a clone without it would ([`run_release`]); past the
+///   published commit, that cut is the record that keeping it takes.
+/// - A write whose history the walk read only to its bound
+///   ([`knives::jj::MAX_HISTORY_OPS`]) may still be this clone's own: the
+///   correction runs in the clone that made it. Past the published commit,
+///   the plain cut, which holds it as a write this clone holds, records
+///   `recorded` with each drop that it names stated.
+fn unwithdrawable(
+    opened: &knives::jj::Repo,
+    (ledger, name, remote): (&[knives::ledger::Entry], &str, &str),
+    (newest, published, recorded, at): (
+        &knives::release_model::RecordedWrite,
+        &CommitId,
+        &CommitId,
+        bool,
+    ),
+    evidence: LocalAbandonment,
+) -> anyhow::Result<Option<String>> {
+    let behind = || moves_behind_published(opened, (ledger, name), (published, &newest.commit));
+    let (write, p, r) = (newest.commit.short(), published.short(), recorded.short());
+    let described = || inline_human_text(&release::described_write(newest));
+    let keep = || {
+        format!(
+            "move {} to it (`jj bookmark set {} -r {write} --allow-backwards`) and push it",
+            inline_human_text(name),
+            shell_word(name)
+        )
+    };
+    let past = || {
+        format!(
+            "{shown}@{remote} ({p}) holds commits that it lacks, and knives never moves {shown} \
+             behind its publish remote",
+            shown = inline_human_text(name)
+        )
+    };
+    let forward = || fix_forward(name, published, ("what it held", ""));
+    let at_rev = || {
+        if at {
+            format!(" --at {r}")
+        } else {
+            String::new()
+        }
+    };
+    let without = || {
+        format!(
+            "run `knives release cut --allow-drop {}{}`, which records {r} not held against it",
+            shell_word(write),
+            at_rev()
+        )
+    };
+    let import = || {
+        format!(
+            "{} is another clone's write: this clone holds it only as an import that it never \
+             kept visible, and a correction withdraws only a write that this clone made and then \
+             abandoned",
+            described()
+        )
+    };
+    let unproven = || {
+        format!(
+            "this clone's operation log shows {} visible in none of the {} operations read back \
+             from its head, and holds more, so nothing here proves that this clone made it and \
+             then abandoned it, the only write a correction withdraws",
+            described(),
+            knives::jj::MAX_HISTORY_OPS
+        )
+    };
+    let elsewhere = "to withdraw it, run this correction in the clone that made it";
+    Ok(Some(match evidence {
+        LocalAbandonment::Abandoned => return Ok(None),
+        LocalAbandonment::Visible if behind()? => format!(
+            "{} is visible, so it is not abandoned, and a correction withdraws only a write \
+             nothing keeps; {}: abandon it (`jj abandon {write}`) and run this again, which \
+             records {p} and names each member of it that {p} lacks; then, {}",
+            described(),
+            past(),
+            forward()
         ),
-        LocalAbandonment::Unknown => Some(
-            "this clone cannot establish that the write was visible here before it became \
-             hidden. The bounded operation history ended or met a merge without that evidence. \
-             Run the correction in the clone that made the write",
+        LocalAbandonment::Visible => format!(
+            "{} is visible, so it is not abandoned, and a correction withdraws only a write \
+             nothing keeps: to keep it, {}; to withdraw it, abandon it first (`jj abandon \
+             {write}`)",
+            described(),
+            keep()
         ),
-        LocalAbandonment::Visible | LocalAbandonment::Abandoned => None,
-    }
+        LocalAbandonment::NeverVisible if behind()? => {
+            format!(
+                "{}. {}: {}; then, {}",
+                import(),
+                past(),
+                without(),
+                forward()
+            )
+        }
+        LocalAbandonment::NeverVisible => format!(
+            "{}. To keep it, {}; to record {r} without it, {}",
+            import(),
+            keep(),
+            without()
+        ),
+        LocalAbandonment::Unknown if behind()? => format!(
+            "{}. {}: to keep it, record {r} as it is with `knives release cut{}`, naming with \
+             --allow-drop each drop that it names; then, {}; {elsewhere}",
+            unproven(),
+            past(),
+            at_rev(),
+            forward()
+        ),
+        LocalAbandonment::Unknown => format!("{}. To keep it, {}; {elsewhere}", unproven(), keep()),
+    }))
 }
 
 /// The recorded writes of `name`, a fixed branch, that its newest recorded
@@ -1623,6 +1745,29 @@ fn unpushed_newest_write(
         return Ok(None);
     }
     Ok(Some(newest))
+}
+
+/// The newest recorded write of `name`, a fixed branch, that the publish
+/// remote's commit of the branch, which `tips` read, does not hold
+/// ([`unpushed_newest_write`]), with how this clone's operation log holds it
+/// ([`knives::jj::Repo::local_abandonment`]); `None` where the publish
+/// remote names no commit of the branch, or where there is no such write.
+fn unpushed_newest(
+    opened: &knives::jj::Repo,
+    (ledger, name): (&[knives::ledger::Entry], &str),
+    (entry, tips): (&knives::config::RepoEntry, &knives::detect::BookmarkTips),
+) -> anyhow::Result<Option<(knives::release_model::RecordedWrite, LocalAbandonment)>> {
+    let Some(published) = tips.get(&BookmarkRef::Remote {
+        branch: BranchName::new(name),
+        remote: RemoteName::new(entry.publish_remote()),
+    }) else {
+        return Ok(None);
+    };
+    let Some(write) = unpushed_newest_write(opened, (ledger, name), published)? else {
+        return Ok(None);
+    };
+    let evidence = opened.local_abandonment(&write.commit)?;
+    Ok(Some((write, evidence)))
 }
 
 /// Whether a move of the release `name` to `write`, its newest recorded
@@ -4776,6 +4921,7 @@ fn record_hand_cut(
             drift_trunk: &composed.base,
             drift_from: Some(composed.drift_from(follows.as_ref().map(|(_, previous)| previous))),
             releases: &[],
+            concealed: None,
         },
         carried_from: release::CarriedFrom::Unledgered,
     };

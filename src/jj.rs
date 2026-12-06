@@ -1,7 +1,9 @@
 mod edit;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::convert::Infallible;
 use std::future::Future;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -24,7 +26,7 @@ use jj_lib::merged_tree::MergedTree;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::object_id::{HexPrefix, ObjectId as _, PrefixResolution};
 use jj_lib::op_heads_store;
-use jj_lib::op_store::{RefTarget, RemoteRef};
+use jj_lib::op_store::{OperationId, RefTarget, RemoteRef};
 use jj_lib::operation::Operation;
 use jj_lib::ref_name::{RefName as JjRefName, RemoteName as JjRemoteName};
 use jj_lib::repo::{MutableRepo, ReadonlyRepo, Repo as _, RepoLoader, RepoLoaderError};
@@ -115,10 +117,35 @@ pub enum JjError {
 /// Bound the passive operation walk so status stays proportional to current work.
 pub const MAX_ACTIVITY_OPS: usize = 200;
 
+/// Bound the walks of this clone's operation log that read its own history.
+///
+/// The one such walk ([`walk_operations`]) reads whether this clone kept a
+/// commit visible before it hid it ([`Repo::local_abandonment`]), and which
+/// operations of a command it puts back ([`revert_operations_after`]). It
+/// reads back from an abandon to the correction that follows it, and from a
+/// command's first write to its put-back, not the recent work that
+/// [`MAX_ACTIVITY_OPS`] bounds: in a checkout that several sessions share,
+/// every jj command of each session and every snapshot of its working copy
+/// is an operation, so a few hundred can run in that time, and a walk
+/// bounded at a few hundred would leave the correction of a write abandoned
+/// the day before unproven. Ten thousand leaves room for days of that work.
+/// Each operation read costs a read of its record, and for the abandonment a
+/// read of its view, whose heads are read once each across the walk, so the
+/// walk stays a bounded read where an unbounded one would read the whole
+/// history of a long-lived clone.
+pub const MAX_HISTORY_OPS: usize = 10_000;
+
 #[derive(Debug)]
+#[allow(
+    clippy::struct_field_names,
+    reason = "`repo` is the jj-lib repository this reading wraps, as every method names it"
+)]
 pub struct Repo {
     repo: Arc<ReadonlyRepo>,
     path: PathBuf,
+    /// The hidden commit this reading takes for one the repository does not
+    /// hold ([`Self::concealing`]); `None` for every other reading.
+    concealed: Option<JjCommitId>,
 }
 
 /// Working-copy moves for the requested workspaces and the walk's coverage.
@@ -144,9 +171,11 @@ pub enum LocalAbandonment {
     Visible,
     /// An earlier view kept it visible and the current view hides it.
     Abandoned,
-    /// The complete, unmerged operation history never kept it visible.
+    /// No view of the whole operation history, read back to the root
+    /// operation through every parent of each merge, kept it visible.
     NeverVisible,
-    /// The bounded walk ended, or met a merge, before finding evidence.
+    /// The walk read [`MAX_HISTORY_OPS`] operations before it found a view
+    /// that kept the commit visible or read every operation.
     Unknown,
 }
 
@@ -578,6 +607,21 @@ impl Repo {
         &self.path
     }
 
+    /// This reading, which takes `commit`, a hidden commit, for one the
+    /// repository does not hold: every lookup of it, by its id or by a prefix
+    /// of it, fails as the lookup of a commit the repository does not hold
+    /// fails ([`JjError::Revision`]), so every reader of this reading reads
+    /// it as such a commit. No view keeps a hidden commit visible, so no
+    /// head's history reaches it, and only a lookup of its id can. Nothing
+    /// else of the reading changes, and no other reading takes it so.
+    pub fn concealing(self, commit: &CommitId) -> Result<Self, JjError> {
+        let concealed = self.commit(commit.as_str())?.id().clone();
+        Ok(Self {
+            concealed: Some(concealed),
+            ..self
+        })
+    }
+
     /// Whether `commit` is visible: an ancestor of one of the view's heads. A
     /// hidden (abandoned) commit still resolves by id, so resolving says
     /// nothing about this.
@@ -595,41 +639,40 @@ impl Repo {
     /// A hidden import alone proves no abandonment: only an earlier view
     /// with the exact commit under one of its heads does.
     ///
-    /// Walk backward from the loaded head, at most [`MAX_ACTIVITY_OPS`]
-    /// operations so a correction cannot scan an unbounded history. A merge
-    /// or the bound without an answer leaves the evidence unknown. No
-    /// operation description, bookmark or local retention ref is evidence.
+    /// The walk reads back from the loaded head through every parent of
+    /// each operation, an operation that merges others included, each
+    /// operation once and at most [`MAX_HISTORY_OPS`] of them
+    /// ([`walk_operations`]): a view that kept the commit visible is
+    /// evidence on whichever path the walk reaches it. The commit is visible
+    /// where the head's view keeps it under one of its heads, abandoned
+    /// where the view of another operation the walk reads does, never
+    /// visible where the walk reads every operation back to the root
+    /// operation without one, and unknown only where the bound ends the walk
+    /// first. No operation description, bookmark or local retention ref is
+    /// evidence.
     pub fn local_abandonment(&self, commit: &CommitId) -> Result<LocalAbandonment, JjError> {
         let id = self.commit(commit.as_str())?.id().clone();
-        let unread = |error: jj_lib::op_store::OpStoreError| JjError::Parse {
-            detail: error.to_string(),
-        };
-        let mut operation = self.repo.operation().clone();
-        for at in 0..MAX_ACTIVITY_OPS {
-            let view = block_on(operation.view()).map_err(unread)?;
-            for head in view.heads() {
-                if self.backend_is_ancestor(&id, head)? {
-                    return Ok(if at == 0 {
-                        LocalAbandonment::Visible
-                    } else {
-                        LocalAbandonment::Abandoned
-                    });
+        let head = self.repo.operation();
+        // Whether a head's history holds the commit is one answer in every
+        // view that has that head, so each head is read once in the walk.
+        let mut read: HashSet<JjCommitId> = HashSet::new();
+        let walk = walk_operations(head, None, |operation| {
+            let view = block_on(operation.view()).map_err(|error| JjError::Parse {
+                detail: error.to_string(),
+            })?;
+            for kept in view.heads() {
+                if read.insert(kept.clone()) && self.backend_is_ancestor(&id, kept)? {
+                    return Ok(ControlFlow::Break(operation.id() == head.id()));
                 }
             }
-            match operation.parent_ids().len() {
-                0 => return Ok(LocalAbandonment::NeverVisible),
-                1 => {}
-                _ => return Ok(LocalAbandonment::Unknown),
-            }
-            if at + 1 == MAX_ACTIVITY_OPS {
-                break;
-            }
-            let mut parents = block_on(operation.parents()).map_err(unread)?;
-            operation = parents.pop().ok_or_else(|| JjError::Parse {
-                detail: "single-parent operation loaded without a parent".to_owned(),
-            })?;
-        }
-        Ok(LocalAbandonment::Unknown)
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(match walk {
+            OperationWalk::Ended(true) => LocalAbandonment::Visible,
+            OperationWalk::Ended(false) => LocalAbandonment::Abandoned,
+            OperationWalk::Complete { .. } => LocalAbandonment::NeverVisible,
+            OperationWalk::Bounded => LocalAbandonment::Unknown,
+        })
     }
 
     /// Open the repository at its head operation for a transaction that will
@@ -660,6 +703,7 @@ impl Repo {
         Ok(Self {
             repo,
             path: path.to_owned(),
+            concealed: None,
         })
     }
 
@@ -3000,15 +3044,16 @@ impl Repo {
                 remote: RemoteName::new(remote),
             };
             if let Some(commit) = self.bookmark_tips()?.get(&wanted) {
+                let id =
+                    JjCommitId::try_from_hex(commit.as_str()).ok_or_else(|| JjError::Revision {
+                        revision: revision.to_owned(),
+                        detail: "remote ref is not a hex commit id".to_owned(),
+                    })?;
+                self.unconcealed(revision, &id)?;
                 return self
                     .repo
                     .store()
-                    .get_commit(&JjCommitId::try_from_hex(commit.as_str()).ok_or_else(|| {
-                        JjError::Revision {
-                            revision: revision.to_owned(),
-                            detail: "remote ref is not a hex commit id".to_owned(),
-                        }
-                    })?)
+                    .get_commit(&id)
                     .map_err(|error| JjError::Revision {
                         revision: revision.to_owned(),
                         detail: error.to_string(),
@@ -3022,6 +3067,7 @@ impl Repo {
                 revision: revision.to_owned(),
                 detail: error.to_string(),
             })?;
+        self.unconcealed(revision, &id)?;
         self.repo
             .store()
             .get_commit(&id)
@@ -3029,6 +3075,20 @@ impl Repo {
                 revision: revision.to_owned(),
                 detail: error.to_string(),
             })
+    }
+
+    /// `Ok` unless `id`, the commit `revision` names, is the one this
+    /// reading takes for a commit the repository does not hold
+    /// ([`Self::concealing`]).
+    fn unconcealed(&self, revision: &str, id: &JjCommitId) -> Result<(), JjError> {
+        if self.concealed.as_ref() == Some(id) {
+            return Err(JjError::Revision {
+                revision: revision.to_owned(),
+                detail: "this reading takes it for a commit the repository does not hold"
+                    .to_owned(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -6549,6 +6609,83 @@ pub fn head_operation(repo: &Path) -> Result<String, JjError> {
     Ok(Repo::open(repo)?.repo.op_id().hex())
 }
 
+/// How a walk of this clone's operation log ended ([`walk_operations`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OperationWalk<B> {
+    /// A visit ended it, with what that visit found.
+    Ended(B),
+    /// It read every operation it had to: each path back from the head
+    /// ended at the root operation, or, with an operation to walk back to,
+    /// in that operation's history. `reached`: the walk met that operation,
+    /// as the head or as a parent of an operation it visited.
+    Complete { reached: bool },
+    /// It read [`MAX_HISTORY_OPS`] operations first.
+    Bounded,
+}
+
+/// Walk this clone's operation log back from `head` and visit each
+/// operation once, `head` first and each operation after every operation
+/// that has it for a parent: jj's own walk of an operation's ancestors
+/// ([`jj_lib::op_walk::walk_ancestors`]), which follows every parent of an
+/// operation that merges others and keeps the set of the operations it
+/// has read, so no operation is read twice. It is the one walk of this
+/// clone's own history, for [`Repo::local_abandonment`] and
+/// [`revert_operations_after`].
+///
+/// With `since`, the walk visits only the operations that are neither
+/// `since` nor in its history: the operations after it, on any path. An
+/// operation is in that history where `since`, or an operation of that
+/// history, has it for a parent: the walk reads such an operation only to
+/// tell where the other paths meet that history, and ends as soon as every
+/// path it has not read to its end goes on there. Each path meets it at the
+/// latest at the root operation, which every operation's history holds.
+///
+/// `visit` ends the walk with what it found ([`ControlFlow::Break`]). The
+/// walk reads at most [`MAX_HISTORY_OPS`] operations, the ones of `since`'s
+/// history among them.
+fn walk_operations<B>(
+    head: &Operation,
+    since: Option<&OperationId>,
+    mut visit: impl FnMut(&Operation) -> Result<ControlFlow<B>, JjError>,
+) -> Result<OperationWalk<B>, JjError> {
+    let unread = |error: jj_lib::op_store::OpStoreError| JjError::Parse {
+        detail: error.to_string(),
+    };
+    // `since` and each operation of its history that the walk has met, and
+    // each operation it has met as a parent and not read yet.
+    let mut before: HashSet<OperationId> = since.into_iter().cloned().collect();
+    let mut unread_parents: HashSet<OperationId> = HashSet::new();
+    let mut reached = since == Some(head.id());
+    let mut read = 0;
+    let mut stream = std::pin::pin!(jj_lib::op_walk::walk_ancestors(std::slice::from_ref(head)));
+    while let Some(operation) = block_on(std::future::poll_fn(|context| {
+        stream.as_mut().poll_next(context)
+    }))
+    .transpose()
+    .map_err(unread)?
+    {
+        if read == MAX_HISTORY_OPS {
+            return Ok(OperationWalk::Bounded);
+        }
+        read += 1;
+        let parents = operation.parent_ids();
+        if before.contains(operation.id()) {
+            before.extend(parents.iter().cloned());
+        } else {
+            reached |= since.is_some_and(|since| parents.contains(since));
+            if let ControlFlow::Break(found) = visit(&operation)? {
+                return Ok(OperationWalk::Ended(found));
+            }
+        }
+        unread_parents.remove(operation.id());
+        unread_parents.extend(parents.iter().cloned());
+        if unread_parents.iter().all(|parent| before.contains(parent)) {
+            break;
+        }
+    }
+    Ok(OperationWalk::Complete { reached })
+}
+
 /// Put back every operation after `since` that `ours` takes for one of the
 /// caller's own, newest first, each with `jj op revert <id>`; returns how
 /// many.
@@ -6566,10 +6703,21 @@ pub fn head_operation(repo: &Path) -> Result<String, JjError> {
 /// (its `args` attribute), where it has one. With none to put back, nothing
 /// runs.
 ///
-/// It walks back from the head one parent at a time, at most
-/// [`MAX_ACTIVITY_OPS`] operations, and refuses, reverting nothing, where
-/// that walk meets an operation that merges others, or does not reach
-/// `since`: what to put back is then not known.
+/// The operations after `since` are those of the head's history that are
+/// neither `since` nor in its history. The walk back from the head follows
+/// every parent of each operation, an operation that merges others
+/// included, and reads each operation once ([`walk_operations`]), so each
+/// of the caller's operations is found on whichever path leads to it, an
+/// operation that merged it with another session's among them. Newest first
+/// is the walk's order: each operation before every operation it has for a
+/// parent, so each is put back before the ones it was made on. It requires
+/// `since` in the head's history, and that the walk, within
+/// [`MAX_HISTORY_OPS`] operations read, reads every operation after `since`
+/// and as much of `since`'s history as tells that every other path, such as
+/// one through another session's operation made on an operation before
+/// `since`, goes on there. Where the head's history does not hold `since`,
+/// or the bound ends the walk first, it refuses, reverting nothing: what to
+/// put back is then not known.
 pub fn revert_operations_after(
     repo: &Path,
     since: &str,
@@ -6580,22 +6728,10 @@ pub fn revert_operations_after(
         revision: format!("operation {since}"),
         detail,
     };
+    let after = OperationId::try_from_hex(since)
+        .ok_or_else(|| unknown("it is not an operation id".to_owned()))?;
     let mut reverted: Vec<String> = Vec::new();
-    let mut operation = opened.repo.operation().clone();
-    let mut reached = false;
-    for _ in 0..MAX_ACTIVITY_OPS {
-        if operation.id().hex() == since {
-            reached = true;
-            break;
-        }
-        let parents = block_on(operation.parents()).map_err(|error| unknown(error.to_string()))?;
-        let [parent]: [Operation; 1] = parents.try_into().map_err(|parents: Vec<Operation>| {
-            unknown(format!(
-                "operation {} merges {} operations, so what to put back is not known",
-                operation.id().hex(),
-                parents.len()
-            ))
-        })?;
+    let walk = walk_operations(opened.repo.operation(), Some(&after), |operation| {
         let metadata = operation.metadata();
         if !metadata.is_snapshot
             && ours(
@@ -6605,13 +6741,22 @@ pub fn revert_operations_after(
         {
             reverted.push(operation.id().hex());
         }
-        operation = parent;
-    }
-    if !reached {
-        return Err(unknown(format!(
-            "the {MAX_ACTIVITY_OPS} operations before the head do not reach it, so what to put \
-             back is not known"
-        )));
+        Ok(ControlFlow::<Infallible>::Continue(()))
+    })?;
+    match walk {
+        OperationWalk::Complete { reached: true } => {}
+        OperationWalk::Complete { reached: false } => {
+            return Err(unknown(
+                "the head's history does not hold it, so what to put back is not known".to_owned(),
+            ));
+        }
+        OperationWalk::Bounded => {
+            return Err(unknown(format!(
+                "the {MAX_HISTORY_OPS} operations read back from the head do not end every path \
+                 at it or in its history, so what to put back is not known"
+            )));
+        }
+        OperationWalk::Ended(never) => match never {},
     }
     let repo_path = path(repo);
     for id in &reverted {

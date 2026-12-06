@@ -690,6 +690,86 @@ pub fn operation_ids(repo: &std::path::Path) -> Vec<String> {
         .map(ToOwned::to_owned)
         .collect()
 }
+
+/// How many operations of the op log at `repo` merge others: jj makes one
+/// where two operations were made on the same operation and a later jj
+/// command, or knives' own load, reconciles them.
+pub fn merge_operations(repo: &Path) -> usize {
+    let output = Command::new("jj")
+        .args([
+            "--ignore-working-copy",
+            "op",
+            "log",
+            "--no-graph",
+            "-T",
+            "parents.len() ++ \"\\n\"",
+        ])
+        .current_dir(repo)
+        .output()
+        .expect("read op log");
+    assert!(output.status.success(), "read op log");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| {
+            line.trim()
+                .parse::<usize>()
+                .is_ok_and(|parents| parents > 1)
+        })
+        .count()
+}
+
+/// Make the op log at `repo` hold an operation that merges two others: one
+/// operation made on its head, and one more made with `jj --at-operation`
+/// on that same head, as two sessions committing at once make them; the
+/// next jj command reconciles them into a merge operation, which it asserts.
+/// Each makes a bookmark at the trunk, and that next command deletes both,
+/// so the bookmarks are as they were.
+pub fn merge_two_operations(repo: &Path) {
+    let head = operation_ids(repo)
+        .into_iter()
+        .next()
+        .expect("the op log has a head");
+    let before = merge_operations(repo);
+    jj(
+        repo,
+        [
+            "--ignore-working-copy",
+            "bookmark",
+            "create",
+            "merged-one",
+            "-r",
+            "trunk()",
+        ],
+    );
+    jj(
+        repo,
+        [
+            "--ignore-working-copy",
+            "--at-operation",
+            head.as_str(),
+            "bookmark",
+            "create",
+            "merged-two",
+            "-r",
+            "trunk()",
+        ],
+    );
+    jj(
+        repo,
+        [
+            "--ignore-working-copy",
+            "bookmark",
+            "delete",
+            "merged-one",
+            "merged-two",
+        ],
+    );
+    assert_eq!(
+        merge_operations(repo),
+        before + 1,
+        "fixture: the op log holds one more merge operation"
+    );
+}
 #[derive(Clone, Copy)]
 pub enum ReleaseOutput {
     Text,
