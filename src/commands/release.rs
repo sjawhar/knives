@@ -5719,10 +5719,12 @@ pub struct UnprovenDrop {
 /// A member whose lines the subject lacks and whose commit it merges.
 ///
 /// It merges the member as a parent, or through a carrier or another member
-/// ([`CompositionCheck::lost`]). Its lines are lost, not the member: a fixed
-/// release branch's cut records each line with the release that lost it
-/// where `--allow-loss` gives the reason, keeps the member, and names no
-/// drop.
+/// ([`CompositionCheck::lost`]). Its lines are lost, not the member: a cut
+/// records each line with the release that lost it where `--allow-loss`
+/// gives the reason, keeps the member, and names no drop. A fixed release
+/// branch's cut keeps it in its evidence; a dated or series cut, whose
+/// member parents never are such a member, keeps it as a loss reference
+/// ([`crate::ledger::Entry::loss_references`]).
 #[derive(Debug, PartialEq, Eq)]
 pub struct LostMember {
     /// The member, as a refusal and the cut event name it.
@@ -5752,9 +5754,10 @@ pub struct LostLine {
 /// against.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct CompositionCheck {
-    /// Recorded members whose own lines the candidate does not carry. A
-    /// fixed release branch's cut moves each one that it merges to
-    /// [`Self::lost`], except a drop ([`Self::removed`]).
+    /// Recorded members whose own lines the candidate does not carry. A cut,
+    /// of a fixed release branch, a dated release or a series, moves each
+    /// one that it merges to [`Self::lost`], except a drop
+    /// ([`Self::removed`]).
     pub dropped: Vec<RecordedMember>,
     /// The members of [`Self::dropped`] that are drops for the release being
     /// checked: a recorded member of the previous cut or of the newest
@@ -5768,8 +5771,9 @@ pub struct CompositionCheck {
     /// ([`LostMember`]), each with its lost lines and the release that lost
     /// each: no drop, so no `--allow-drop` names one. They refuse the
     /// subject unless `--allow-loss` gives the reason, and the cut event
-    /// then records each line as lost and keeps the member. Only a fixed
-    /// release branch's cut sorts them out of [`Self::dropped`].
+    /// then records each line as lost and keeps the member. Every cut, and
+    /// every record of a commit that `cut --at` records, sorts them out of
+    /// [`Self::dropped`] on every scheme.
     pub lost: Vec<LostMember>,
     /// Recorded members whose own path holds an unresolved conflict, in the
     /// candidate or at the member's tip, and which lack nothing else:
@@ -6646,24 +6650,19 @@ fn read_lacking_member(
             return Ok(None);
         }
     }
-    match member_reference(repo, baseline, member) {
-        MemberReference::Held(write) => {
-            let held = repo.member_lines(&recorded.name, (base, member), &write.commit)?;
-            lines.carry_forward(&held);
-        }
-        MemberReference::Absent(write) => {
-            check.unread.push(UnreadMember {
-                member: recorded,
-                release: write.name.clone(),
-                write: RecordedWrite {
-                    kind: write.kind,
-                    commit: write.commit.clone(),
-                },
-            });
-            check.members.push(lines);
-            return Ok(None);
-        }
-        MemberReference::CarriesNothing => {}
+    if let ReferenceReading::Unread(write) =
+        read_against_reference(repo, baseline, (member, base), &mut lines)?
+    {
+        check.unread.push(UnreadMember {
+            member: recorded,
+            release: write.name.clone(),
+            write: RecordedWrite {
+                kind: write.kind,
+                commit: write.commit.clone(),
+            },
+        });
+        check.members.push(lines);
+        return Ok(None);
     }
     Ok(Some((recorded, lines)))
 }
@@ -6800,6 +6799,54 @@ fn member_reference<'b>(
     } else {
         MemberReference::Absent(write)
     }
+}
+
+/// How [`read_against_reference`] read a recorded member's lines against
+/// its reference ([`member_reference`]).
+#[derive(Debug)]
+pub enum ReferenceReading<'b> {
+    /// Read against the newest recorded write that lists the member, which
+    /// this repository holds: each line of the member that the write already
+    /// lacked is carried forward in the reading.
+    Read,
+    /// That write, which this repository does not hold, and which is not
+    /// the newest write: nothing here can tell which of the member's lines
+    /// it lacked, and no older write stands in for it, so the member is
+    /// unread and its reader refuses, naming the write's fetch.
+    Unread(&'b RecordedCut),
+    /// No recorded write lists the member, or the one that does is the
+    /// newest write and this repository does not hold it, which the gate
+    /// refuses on its own ([`CompositionCheck::absent_write`]): nothing is
+    /// carried forward.
+    Nothing,
+}
+
+/// Carry forward in `lines`, the reading of the recorded member at
+/// `member` from `base` against a subject, each line that the member's
+/// reference already lacked.
+///
+/// The reference is the newest recorded write of `baseline` that lists the
+/// member, read from the same base ([`member_reference`],
+/// [`MemberLines::carry_forward`]). The one reading of a recorded member
+/// against its reference: the composition gate reads each member that a
+/// subject lacks a line of by it ([`read_lacking_member`]), and an
+/// `advance` reads the old tip of each member that it replaces with a tip
+/// built on it by it, so both are held to the same write.
+pub fn read_against_reference<'b>(
+    repo: &Repo,
+    baseline: &'b CompositionBaseline,
+    (member, base): (&CommitId, &CommitId),
+    lines: &mut MemberLines,
+) -> Result<ReferenceReading<'b>, jj::JjError> {
+    Ok(match member_reference(repo, baseline, member) {
+        MemberReference::Held(write) => {
+            let held = repo.member_lines(&lines.label, (base, member), &write.commit)?;
+            lines.carry_forward(&held);
+            ReferenceReading::Read
+        }
+        MemberReference::Absent(write) => ReferenceReading::Unread(write),
+        MemberReference::CarriesNothing => ReferenceReading::Nothing,
+    })
 }
 
 /// What carries a recorded member that is neither a parent nor reached by
@@ -7151,6 +7198,7 @@ mod cut_tests {
             pr: None,
             parents: Vec::new(),
             fix_files: Vec::new(),
+            loss_references: Vec::new(),
             claim_change: None,
             claim_change_why: None,
             previous_owner: None,

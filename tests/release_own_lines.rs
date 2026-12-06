@@ -3321,7 +3321,13 @@ fn recut_with_a_twin_under_a_parent(exact: bool, also: impl FnOnce(&Path)) -> St
         "alpha.txt",
         "alpha one\nalpha two\nmore\n",
     );
-    let advanced = knives_release(&lab, &home, &["advance", "feat/alpha2"]);
+    // The commit on top rewrites `alpha other`, a line of the recreated
+    // tip's own, where it is not exact: the advance records it as lost.
+    let mut advance = vec!["advance", "feat/alpha2"];
+    if !exact {
+        advance.extend(["--allow-loss", "the commit on top rewrites alpha other"]);
+    }
+    let advanced = knives_release(&lab, &home, &advance);
     assert_eq!(advanced.status.code(), Some(0), "{}", text(&advanced));
     let next = hand_release(&lab, NEXT, &["feat/alpha2", "feat/beta"], also);
     text(&record(&lab, &home, NEXT, &next))

@@ -299,6 +299,23 @@ impl EditCandidate<'_> {
         }))
     }
 
+    /// [`Repo::member_lines`] with the candidate as the release, read from
+    /// its tree in its scratch transaction, as [`super::Candidate::member_lines`]
+    /// reads a cut's candidate: what an `advance` reads the old tip of a
+    /// member it replaces against, as the composition gate reads a recorded
+    /// member. `label` names the member in the reading.
+    pub fn member_lines(
+        &self,
+        label: &str,
+        (fork_point, tip): (&CommitId, &CommitId),
+    ) -> Result<own_lines::MemberLines, JjError> {
+        self.repo.member_lines_in(
+            label,
+            (fork_point, tip),
+            (&self.built.written.tree(), &EverythingMatcher),
+        )
+    }
+
     /// Rebuild the checked edit in a fresh transaction and write it as
     /// [`super::write_release`] writes a release, as ONE operation, with the
     /// files spec R11's rule wrote as the plain merge of the new parents.

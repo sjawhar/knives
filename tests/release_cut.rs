@@ -4992,3 +4992,95 @@ fn a_member_dropped_before_a_fast_forward_is_a_drop_on_the_candidate_path() {
     assert!(records_dropped(&event, &beta), "{event:?}");
     assert!(!event.text.contains("; lost: "), "{event:?}");
 }
+
+/// Whether `release/2026-08-05` is not cut: no ref of it resolves here.
+fn not_cut(lab: &Lab) -> bool {
+    Repo::open(&lab.work)
+        .expect("open work checkout")
+        .resolve_commit("release/2026-08-05")
+        .is_err()
+}
+
+#[test]
+fn a_dated_cut_records_lost_lines_of_a_member_another_member_holds_as_a_loss_reference() {
+    // Given: release/2026-08-04, a cut of `feat/alpha` (`alpha one`, `alpha
+    // two`) and `feat/beta`; `drop feat/alpha`; then `feat/alpha` moved to a
+    // commit on its old tip that rewrites `alpha two`, and `include
+    // feat/alpha`. The previous cut lists the old tip, and the newest write
+    // the new one, which holds the old one in its history.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = release_test_home(&lab);
+    let first = knives_release(&lab, &home, &["cut", "release/2026-08-04"]);
+    assert!(first.status.success(), "{}", both_streams(&first));
+    let old = commit_at(&lab, "feat/alpha");
+    let dropped = knives_release(&lab, &home, &["drop", "feat/alpha", "--why", "reworked"]);
+    assert!(dropped.status.success(), "{}", both_streams(&dropped));
+    lab::extend_branch(&lab, "feat/alpha", "alpha.txt", "alpha one\nalpha TWO\n");
+    let new = commit_at(&lab, "feat/alpha");
+    let included = knives_release(&lab, &home, &["include", "feat/alpha"]);
+    assert!(included.status.success(), "{}", both_streams(&included));
+    let before = ledger_len(&home);
+
+    // When: the next release is cut with no flag.
+    let refused = knives_release(&lab, &home, &["cut", "release/2026-08-05"]);
+    let out = both_streams(&refused);
+
+    // Then: refused, naming `alpha two` and the old tip, offering
+    // `--allow-loss`, never `--allow-drop` or `dropped`; nothing is cut or
+    // recorded.
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(out.contains("alpha two"), "{out}");
+    assert!(out.contains(old.short()), "{out}");
+    assert!(out.contains("--allow-loss"), "{out}");
+    assert!(!out.contains("--allow-drop"), "{out}");
+    assert!(!out.contains("dropped"), "{out}");
+    assert!(not_cut(&lab), "{out}");
+    assert_eq!(ledger_len(&home), before, "{out}");
+
+    // When: the cut with `--allow-drop` naming the old tip.
+    let stated = knives_release(
+        &lab,
+        &home,
+        &["cut", "release/2026-08-05", "--allow-drop", old.short()],
+    );
+    let out = both_streams(&stated);
+
+    // Then: still refused, as the old tip is no drop, naming `--allow-loss`;
+    // nothing is cut or recorded.
+    assert_eq!(stated.status.code(), Some(3), "{out}");
+    assert!(out.contains("--allow-loss"), "{out}");
+    assert!(not_cut(&lab), "{out}");
+    assert_eq!(ledger_len(&home), before, "{out}");
+
+    // When: the cut with `--allow-loss <reason>`.
+    let reason = "review: feat/alpha rewrote alpha two";
+    let cut = knives_release(
+        &lab,
+        &home,
+        &["cut", "release/2026-08-05", "--allow-loss", reason],
+    );
+    let out = both_streams(&cut);
+
+    // Then: cut, merging the new tip; its event records `alpha.txt:2` lost
+    // for the old tip, with the reason, names nothing dropped, and keeps the
+    // old tip as a loss reference, not in its evidence.
+    assert!(cut.status.success(), "{out}");
+    assert!(
+        release_parents(&lab, "release/2026-08-05").contains(&new),
+        "{out}"
+    );
+    let event = ledger_entries(&home).pop().expect("the cut's event");
+    let lost = format!("; lost: alpha.txt:2 ({}: 1 line(s), lost in ", old.short());
+    let why = format!("; why lost: {reason}");
+    assert!(
+        event.text.starts_with("cut release/2026-08-05 as "),
+        "{event:?}"
+    );
+    assert!(event.text.contains(&lost), "{event:?}");
+    assert!(event.text.contains(&why), "{event:?}");
+    assert!(!event.text.contains("dropped"), "{event:?}");
+    assert_eq!(event.loss_references, [old.as_str()], "{event:?}");
+    assert!(!records_member(&event, &old), "{event:?}");
+}

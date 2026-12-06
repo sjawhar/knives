@@ -49,7 +49,7 @@ pub(crate) enum ReleaseInvocation {
 
 /// The drops that `--allow-drop` names: each one a cut or a record may go
 /// ahead without, and only those; and the reason `--allow-loss` gives for
-/// the lines a fixed release branch's cut lacks of a member that it merges.
+/// the lines a cut lacks of a member that it merges, on every scheme.
 ///
 /// A value names a member, a commit of the orphan gate, or the newest
 /// recorded write where this repository does not hold it, by its commit (at
@@ -98,9 +98,10 @@ impl AllowDrop {
         }
     }
 
-    /// The reason `--allow-loss` gave, with which a fixed release branch's
-    /// cut goes ahead without the lines it lacks of a member that it merges,
-    /// recording each as lost; `None` refuses such a cut.
+    /// The reason `--allow-loss` gave, with which a cut, of a fixed release
+    /// branch, a dated release or a series, goes ahead without the lines it
+    /// lacks of a member that it merges, recording each as lost; `None`
+    /// refuses such a cut.
     fn loss(&self) -> Option<&str> {
         self.loss.as_deref()
     }
@@ -618,10 +619,18 @@ pub(crate) fn run_release(
         let gate = CompositionGate {
             baseline,
             record: None,
-            in_hand: previous_commit
-                .as_ref()
-                .filter(|_| fixed_branch)
-                .map(|commit| (name.as_str(), commit)),
+            // On every scheme the composition in hand, with the release a
+            // release that lost a line is looked for under: the fixed branch,
+            // or the release in hand of a dated line or a series
+            // ([`sort_out_losses`]).
+            in_hand: previous.as_ref().map(|(reference, commit)| {
+                let release = if fixed_branch {
+                    name.as_str()
+                } else {
+                    reference.branch().as_str()
+                };
+                (release, commit)
+            }),
             opened: &opened,
             entry,
             lock: &lock,
@@ -877,6 +886,9 @@ pub(crate) fn run_release(
                     lost: &checked.lost,
                     loss: allow_drop.loss(),
                     kept_members: &kept,
+                    // A fixed branch's record keeps a lost member in its
+                    // evidence, never as a loss reference.
+                    loss_references: &[],
                     // Recorded as published, not written: knives unioned nothing.
                     unions: &[],
                     unchecked: &unchecked,
@@ -1043,6 +1055,20 @@ pub(crate) fn run_release(
         } else {
             Vec::new()
         };
+        // A dated or series cut keeps each member whose lines it records as
+        // lost, which no member parent of it is and one holds in its
+        // history, as a loss reference, never as a member
+        // ([`knives::release_model::superseded_tips`]); a fixed branch's cut
+        // keeps it in its evidence ([`kept_members`]).
+        let loss_references = if fixed_branch {
+            Vec::new()
+        } else {
+            knives::release_model::superseded_tips(
+                &opened,
+                check.lost.iter().map(|lost| &lost.member.commit),
+                &request.parents,
+            )?
+        };
         // The publish is the cut's write, read as soon as it is done: its
         // repeated headings print with its report, or once after a step
         // before the report that fails.
@@ -1068,6 +1094,7 @@ pub(crate) fn run_release(
                 lost: &[],
                 loss: allow_drop.loss(),
                 kept_members: &kept,
+                loss_references: &loss_references,
                 unions: &unions,
                 unchecked: &unchecked,
                 composition: None,
@@ -1239,6 +1266,7 @@ impl Withdrawal {
             pr: None,
             parents: Vec::new(),
             fix_files: Vec::new(),
+            loss_references: Vec::new(),
             claim_change: None,
             claim_change_why: None,
             previous_owner: None,
@@ -1292,6 +1320,8 @@ impl Withdrawal {
             read_against: None,
             // No write follows the withdrawn one.
             composes_afresh: Vec::new(),
+            // Only the write's own members are asked, each listed by it.
+            loss_references: Vec::new(),
         };
         let check = release::uncarried_recorded_members(
             gate.opened,
@@ -2213,14 +2243,17 @@ struct CompositionGate<'a> {
     /// the commit it is recorded at. `None` for a cut knives writes, and for
     /// the fixed branch's published composition that a cut records.
     record: Option<(&'a str, &'a CommitId)>,
-    /// On a fixed release branch, its name and the composition in hand. The
-    /// subject's own history, the published commit's that a cut records or
-    /// a candidate's parents', says which recorded member the subject
-    /// merges: a member it merges whose lines it lacks is lost, not dropped,
-    /// unless it is a drop ([`sort_out_losses`]); the
-    /// composition in hand's history is where a release that lost such a
-    /// line is found. `None` for a dated or series release, whose every
-    /// member a subject lacks a line of is a drop.
+    /// The name whose `record: published` notes say which release lost a
+    /// line ([`LossPass`]), and the commit whose history it is looked for in:
+    /// on a fixed release branch, the branch and its composition in hand; on
+    /// a dated line or a series, the release in hand and its commit; for the
+    /// record of a release cut outside knives, NAME and the commit it is
+    /// recorded at ([`Self::record`]). The subject's own history, the commit
+    /// that a record records or a candidate's parents', says which recorded
+    /// member the subject merges: a member it merges whose lines it lacks is
+    /// lost, not dropped, unless it is a drop ([`sort_out_losses`]), on every
+    /// scheme alike. `None` for a first cut, which has no composition in
+    /// hand, so every member it lacks a line of is a drop.
     in_hand: Option<(&'a str, &'a CommitId)>,
     opened: &'a knives::jj::Repo,
     /// The fork's registry entry, whose remotes a refusal reads for the
@@ -2604,9 +2637,10 @@ impl PublishedPast<'_> {
 /// member the previous cut's event or the newest write records.
 ///
 /// `Err` is the refusal, already reported. `Ok` carries what the check
-/// found, for the cut event to restate. On a fixed release branch, a member
-/// the subject merges whose lines it lacks is lost, not dropped, unless it
-/// is a drop ([`sort_out_losses`]). `merged` are the
+/// found, for the cut event to restate. On every scheme, a member the
+/// subject merges whose lines it lacks is lost, not dropped, unless it is a
+/// drop ([`sort_out_losses`]), where the gate has a composition in hand
+/// ([`CompositionGate::in_hand`]). `merged` are the
 /// parents of a fixed branch's published commit whose lines the audit read
 /// lost and no reason let through ([`checked_committed_cut`]): they join the
 /// check's lost members, first, so its one refusal names every lost line,
@@ -2691,9 +2725,10 @@ fn recorded_composition_check(
 /// parent or through a carrier or another member, and whose lines the check
 /// read: it is lost, not dropped ([`release::CompositionCheck::lost`]), each
 /// line with the release that lost it ([`LossPass::lost_member`]). `name` is
-/// the fixed release branch, and `merged_by`, a commit of it, is only where
-/// a release that lost a line is looked for: the published commit a record
-/// records, or the composition in hand for a candidate
+/// the fixed release branch, or the release in hand of a dated line or a
+/// series, and `merged_by`, a commit of it, is only where a release that
+/// lost a line is looked for: the published commit a record records, or the
+/// composition in hand for a candidate
 /// ([`CompositionGate::in_hand`]). `subject` is that published commit, or
 /// `None` for a candidate, which is no commit yet. The subject merges a
 /// member that its own history holds: the published commit's, or a
@@ -2759,7 +2794,8 @@ fn history_holds(
 }
 
 /// One pass of [`sort_out_losses`] or [`lost_parents`] over the members
-/// whose lines `merged_by`, a commit of the fixed release branch `name`,
+/// whose lines `merged_by`, a commit of the release `name` (a fixed release
+/// branch, or a dated or series release in hand),
 /// lost ([`Self::lost_member`]), with what every member's reading shares,
 /// each read once in the pass: the branch's `record: published` notes, and
 /// the merges in the history of `merged_by` past the trunk and each write a
@@ -2843,7 +2879,7 @@ impl<'a> LossPass<'a> {
     /// `after`'s, other than `merged_by`, that descends from `after` and
     /// holds the member, read oldest first. It is published only where a tag
     /// names its commit or a `record: published` note of `name`, the fixed
-    /// release branch, names it
+    /// release branch or the release in hand, names it
     /// ([`release::PublishedNotes::tag_or_note_publishes`]): a write the
     /// ledger records that nothing publishes is none. Its tree lacks a line
     /// where the member's reading against it, from the same base and at the
@@ -3997,6 +4033,16 @@ struct CompletedCut<'a> {
     /// in its evidence, so the next record is held to it as the gate held
     /// this one, and a later loss of its lines is named.
     kept_members: &'a [CommitId],
+    /// The superseded tips of a dated or series cut: each recorded member
+    /// whose lines it records as lost, which no member parent of the cut is
+    /// and one holds in its history
+    /// ([`knives::release_model::superseded_tips`]). The event keeps each
+    /// as a loss reference ([`knives::ledger::Entry::loss_references`]),
+    /// never in its evidence, so no reader takes it for a member, and the
+    /// next reading of it is held to this cut, which lacks those lines.
+    /// Empty for a fixed branch's cut, which keeps such a member in its
+    /// evidence ([`Self::kept_members`]).
+    loss_references: &'a [CommitId],
     scheme: &'a ReleaseScheme,
     /// The records the cut was held against ([`CompositionGate::held`]), for
     /// its event to restate.
@@ -4136,6 +4182,11 @@ fn record_cut_event(
         evidence,
         parents: recorded,
         fix_files: cut.plain.map_or_else(Vec::new, |plain| plain.fix.clone()),
+        loss_references: cut
+            .loss_references
+            .iter()
+            .map(|tip| tip.as_str().to_owned())
+            .collect(),
         ..Draft::event(
             Some(cut.name),
             format!(
@@ -4452,7 +4503,9 @@ struct CheckedCut {
 /// and gives `--allow-loss` once: a person judges every line before giving
 /// the reason, never one line under a reason that then records more. Only
 /// where the gate holds no record does the audit refuse them itself. A
-/// release cut outside knives is refused instead, to be made again.
+/// release cut outside knives ([`CompositionGate::record`]) is refused over
+/// such a parent instead, to be made again; the gate sorts out the losses of
+/// its recorded members all the same ([`sort_out_losses`]).
 ///
 /// The cut writes no commit, so a commit every gate let through is recorded
 /// as it is: each false line of its parent block, read against all of its
@@ -4472,8 +4525,10 @@ fn checked_committed_cut(
     )?;
     audit.leave_fixes_to_gate(&gate.fixes);
     let mut lost = match gate.in_hand {
-        Some((name, _)) => lost_parents(repo, &mut audit, (gate, name, cut.commit), allow_drop)?,
-        None => Vec::new(),
+        Some((name, _)) if gate.record.is_none() => {
+            lost_parents(repo, &mut audit, (gate, name, cut.commit), allow_drop)?
+        }
+        _ => Vec::new(),
     };
     // `lost_parents` finds lines only where every member the audit read
     // missing is such a parent, and the audit found nothing else.
@@ -4591,7 +4646,11 @@ fn lost_parents(
 /// named. The drift check leaves those files to the gate. This repository
 /// must hold the newest write, or the record is refused and told to fetch
 /// it ([`release::CompositionCheck::absent_write`]). A drop goes ahead only
-/// where `--allow-drop` names it ([`AllowDrop`]). Each refusal writes
+/// where `--allow-drop` names it ([`AllowDrop`]). A recorded member that the
+/// commit's history holds and whose lines it lacks is lost, not dropped
+/// ([`sort_out_losses`]): it goes ahead only where `--allow-loss` gives the
+/// reason, and the event records its lines and keeps it as a loss reference
+/// ([`hand_cut_loss_references`]). Each refusal writes
 /// nothing. Only then is the local bookmark made, where no ref of the name
 /// exists, and the event recorded, which the process sends to a shared
 /// ledger before it exits; the commit's repeated headings print once after
@@ -4637,8 +4696,11 @@ fn record_hand_cut(
         baseline,
         record,
         // A release cut outside knives is a dated or series release's: a
-        // member it lacks a line of is a drop.
-        in_hand: None,
+        // recorded member that the commit's history holds and whose lines it
+        // lacks is lost, as on every cut ([`sort_out_losses`]); a member
+        // parent that lacks its own lines is refused, to be made again
+        // ([`checked_committed_cut`]).
+        in_hand: Some((name, commit)),
         opened,
         entry,
         lock,
@@ -4676,6 +4738,7 @@ fn record_hand_cut(
         Ok(checked) => checked,
         Err(exit) => return Ok(Err(exit)),
     };
+    let loss_references = hand_cut_loss_references(opened, &checked.check, &composed.members)?;
     // The event records the members, never a parent the trunk holds.
     let cut = CompletedCut {
         name,
@@ -4687,11 +4750,12 @@ fn record_hand_cut(
         held: gate.held(),
         check: &checked.check,
         stated_drop: None,
-        // No member of a release cut outside knives is lost: one it lacks a
-        // line of is refused, or dropped.
+        // A recorded member whose lines the commit lost is recorded with
+        // `--allow-loss`, and kept as a loss reference, never as a member.
         lost: &[],
-        loss: None,
+        loss: allow_drop.loss(),
         kept_members: &[],
+        loss_references: &loss_references,
         // Recorded, not written: knives unioned nothing.
         unions: &[],
         unchecked: "",
@@ -4703,6 +4767,25 @@ fn record_hand_cut(
         write_hand_cut(fork, &cut, (held.named, unpushed), (bound, last))
     })
     .map(Ok)
+}
+
+/// The superseded tips of the record of a release cut outside knives: each
+/// recorded member whose lines the gate found the commit lost
+/// ([`release::CompositionCheck::lost`]), which no member of the record, of
+/// `members`, is and one of them holds in its history
+/// ([`knives::release_model::superseded_tips`]): its event keeps each as a
+/// loss reference.
+fn hand_cut_loss_references(
+    opened: &knives::jj::Repo,
+    check: &release::CompositionCheck,
+    members: &[(String, CommitId)],
+) -> anyhow::Result<Vec<CommitId>> {
+    let parents: Vec<CommitId> = members.iter().map(|(_, member)| member.clone()).collect();
+    Ok(knives::release_model::superseded_tips(
+        opened,
+        check.lost.iter().map(|lost| &lost.member.commit),
+        &parents,
+    )?)
 }
 
 /// The writes of `cut NAME --at REV` once every gate passed: the local

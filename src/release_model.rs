@@ -2654,6 +2654,17 @@ pub struct CompositionBaseline {
     /// it a drop ([`Self::left_out`]). A write past the end of the list
     /// composes nothing afresh.
     pub composes_afresh: Vec<bool>,
+    /// For each of [`Self::writes`], in its order, the superseded tips its
+    /// event keeps as loss references ([`Entry::loss_references`]): recorded
+    /// members whose lines that write records as lost, that are no member
+    /// parent of it, and that a member parent of it holds. None of them is a
+    /// member of the write, so neither [`Self::members`], nor the drop rule
+    /// ([`Self::left_out`], [`RecordedCut::lists`]), nor any reader of the
+    /// members of a release reads them: only [`Self::listing_write`] takes
+    /// the write as one that lists each, so its lines are read against the
+    /// write that recorded them lost. A write past the end of the list keeps
+    /// none.
+    pub loss_references: Vec<Vec<CommitId>>,
 }
 
 impl CompositionBaseline {
@@ -2664,8 +2675,16 @@ impl CompositionBaseline {
         let scheme = entry.release_scheme();
         let mut writes = Vec::new();
         let mut afresh = Vec::new();
+        let mut loss_references = Vec::new();
         for (name, event, write) in series_write_events(entries, &scheme, except) {
             afresh.push(write.kind == RecordedWriteKind::Edit && composes_afresh(event));
+            loss_references.push(
+                event
+                    .loss_references
+                    .iter()
+                    .map(|tip| CommitId::new(tip.as_str()))
+                    .collect(),
+            );
             writes.push(RecordedCut {
                 kind: write.kind,
                 name: name.to_owned(),
@@ -2680,6 +2699,7 @@ impl CompositionBaseline {
             writes,
             read_against: None,
             composes_afresh: afresh,
+            loss_references,
         }
     }
 
@@ -2700,19 +2720,25 @@ impl CompositionBaseline {
 
     /// The newest recorded write that lists `member`: the first of
     /// [`Self::writes`] that [`Self::read_against`] keeps whose event
-    /// records it as a member, whether or not this repository holds its
+    /// records it as a member, or keeps it as a loss reference
+    /// ([`Self::loss_references`]), whether or not this repository holds its
     /// commit. It is what the member is read against: a line of it that this
     /// write already lacked is that write's, carried forward, and never
     /// charged to a later release again, and a line it held is still the
     /// member's. So an edit that stopped listing the member, as an edit event
     /// lists only its parents, does not make the member's older losses new
-    /// ones. `None` where no such write lists it.
+    /// ones, and a write that recorded the lines of a superseded tip as lost
+    /// is not charged for them again. `None` where no such write lists it.
     pub fn listing_write(&self, member: &CommitId) -> Option<&RecordedCut> {
         self.writes
             .iter()
             .enumerate()
             .find(|(at, write)| {
-                write.members.contains(member)
+                (write.members.contains(member)
+                    || self
+                        .loss_references
+                        .get(*at)
+                        .is_some_and(|tips| tips.contains(member)))
                     && self
                         .read_against
                         .as_ref()
@@ -2826,6 +2852,34 @@ pub enum LeftOut<'a> {
         write: &'a RecordedCut,
         parent: &'a CommitId,
     },
+}
+
+/// The superseded tips among `lost`, the recorded members whose lines a
+/// write records as lost.
+///
+/// Each is a member that is no member parent of the write, of `parents`,
+/// and that one of `parents` holds in its history, each once, in the order
+/// of `lost`. The write keeps each as a loss reference
+/// ([`Entry::loss_references`], [`CompositionBaseline::loss_references`]),
+/// never as a member: a later write's reading of the tip is then read
+/// against this write, which lacks the lines it recorded lost. A lost member
+/// that a member parent is, or that no member parent holds, is no
+/// superseded tip. Each commit is one this repository holds.
+pub fn superseded_tips<'c>(
+    repo: &Repo,
+    lost: impl IntoIterator<Item = &'c CommitId>,
+    parents: &[CommitId],
+) -> Result<Vec<CommitId>, jj::JjError> {
+    let mut tips: Vec<CommitId> = Vec::new();
+    for member in lost {
+        if parents.contains(member) || tips.contains(member) {
+            continue;
+        }
+        if repo.reached_by(member, parents)? {
+            tips.push(member.clone());
+        }
+    }
+    Ok(tips)
 }
 
 /// How one release reads: its members and its carriers ([`read_release`]).
@@ -3143,6 +3197,7 @@ mod carrier_tests {
                 branches: vec!["feat/member".to_owned()],
             }],
             fix_files: Vec::new(),
+            loss_references: Vec::new(),
             claim_change: None,
             claim_change_why: None,
             previous_owner: None,

@@ -2279,6 +2279,85 @@ fn a_published_parent_read_against_a_listing_write_this_clone_lacks_is_refused_n
     }
 }
 
+#[test]
+fn an_advance_recording_old_tip_lines_spares_the_next_cut_and_the_gate_refuses_a_later_loss() {
+    // Given: W0, a cut of `feat/alpha` (`alpha one`, `alpha two`) and
+    // `feat/beta`, pushed; then a commit on `feat/alpha` that rewrites
+    // `alpha two`.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let old = commit_at(&lab, "feat/alpha");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "fixture: {}", both(&first));
+    publish(&lab);
+    let rewrite = [("alpha.txt", "alpha one\nalpha TWO\n")];
+    commit_files(&lab, "feat/alpha", old.as_str(), &rewrite);
+    let before = entries(&home).len();
+
+    // When: `feat/alpha` is advanced with no `--allow-loss`.
+    let refused = knives_release(&lab, &home, &["advance", "feat/alpha"]);
+
+    // Then: refused, naming `alpha two` and `--allow-loss`; nothing is
+    // written.
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(out.contains("alpha two"), "{out}");
+    assert!(out.contains("--allow-loss"), "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+
+    // When: advanced with `--allow-loss <reason>` and pushed, then cut.
+    let reason = "review: feat/alpha rewrote alpha two";
+    let advanced = knives_release(
+        &lab,
+        &home,
+        &["advance", "feat/alpha", "--allow-loss", reason],
+    );
+    assert_eq!(advanced.status.code(), Some(0), "{}", both(&advanced));
+    let edit = newest_event(&home);
+    let written = publish(&lab);
+    let cut = knives_release(&lab, &home, &["cut"]);
+    let out = both(&cut);
+
+    // Then: the advance's event records `alpha.txt` lost for the old tip and
+    // keeps it as a loss reference, never as a member; the cut records the
+    // published advance with no flag, and charges no line of the old tip
+    // again.
+    let lost = format!("; lost: alpha.txt (feat/alpha@{}: 1 line(s))", old.short());
+    assert!(edit.text.contains(&lost), "{edit:?}");
+    assert_eq!(edit.loss_references, [old.as_str()], "{edit:?}");
+    assert!(!records_member(&edit, &old), "{edit:?}");
+    assert!(went_ahead(&cut), "{out}");
+    assert!(!out.contains("alpha two"), "{out}");
+    let recorded = newest_event(&home);
+    assert_eq!(
+        recorded.evidence.first(),
+        Some(&written.as_str().to_owned()),
+        "{out}"
+    );
+    assert!(!recorded.text.contains("; lost: "), "{recorded:?}");
+
+    // When: `integration` published by hand as a merge of that write and
+    // `feat/gamma` that loses `alpha one`, a line of the old tip that its new
+    // tip still holds; then a plain cut.
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    compose(&lab, &[written.as_str(), "feat/gamma"], |work| {
+        std::fs::write(work.join("alpha.txt"), "alpha TWO\n").expect("write alpha.txt");
+    });
+    publish(&lab);
+    let before = entries(&home).len();
+    let later = knives_release(&lab, &home, &["cut"]);
+
+    // Then: the gate refuses it, naming `alpha one`, never `alpha two`, which
+    // the advance recorded; nothing is written.
+    let out = both(&later);
+    assert_eq!(later.status.code(), Some(3), "{out}");
+    assert!(out.contains("alpha one"), "{out}");
+    assert!(!out.contains("alpha two"), "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+}
+
 // ---------------------------------------------------------------------------
 // Lost lines
 // ---------------------------------------------------------------------------
@@ -11148,7 +11227,16 @@ fn unrelated_members_cancelling_a_touch() -> (Lab, tempfile::TempDir, [CommitId;
         "notes.txt",
         "1\nTWO\n3\n4\n5\n6\n7\n8\n9\n",
     );
-    let advanced = knives_release(&lab, &home, &["advance", "feat/delta"]);
+    let advanced = knives_release(
+        &lab,
+        &home,
+        &[
+            "advance",
+            "feat/delta",
+            "--allow-loss",
+            "fixture: feat/delta's own commit rewrites two as TWO",
+        ],
+    );
     assert!(
         went_ahead(&advanced),
         "fixture: advance feat/delta: {}",

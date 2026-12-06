@@ -1138,6 +1138,7 @@ fn drop_landed_members_in(
             provenance: &provenance,
             unions: &written.unions,
             unchecked,
+            loss_references: &[],
         },
         bound,
     )?;
@@ -1342,6 +1343,7 @@ fn report_rebased_release<'w>(
             provenance: &provenance,
             unions: &unions,
             unchecked: rebased.unchecked,
+            loss_references: &[],
         },
         bound,
     );

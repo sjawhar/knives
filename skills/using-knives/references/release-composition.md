@@ -18,4 +18,6 @@ The release model, the verbs and the release-log conflict union: `knives release
 
 The refusal names the remedy. Before you run an edit again with `--allow-loss`, read the lines it named.
 
+An `advance` over a rewrite of the member's own lines is refused for each line of the old tip that the release would lose. A dated or series cut is refused for each line of a recorded member that a member of the cut holds, such as an old tip under its new one. `--allow-loss <reason>` records those lines and keeps the old tip as a loss reference, so the next cut charges none of them; `--allow-drop` does not state them. A refusal that names a write this repository does not hold, and its fetch, takes the fetch, never a waiver.
+
 `--allow-loss` and the cut's `--allow-drop` differ (`knives release include --help`, `knives release cut --help`). Each needs a stated intent; neither is a way past a refusal you have not read. Keep the reason and its dependency effects.

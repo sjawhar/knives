@@ -8,6 +8,7 @@ Where the ledger lives and how an entry is stored: [README.md, "What it remember
 
 - Record events and decisions. Do not copy what a detector computes.
 - A release write records each parent's full commit and all its bookmarks, and the commit and change id it wrote. Find a lost member from that record, not from current bookmark names.
+- A release write that records a superseded tip's lines as lost keeps that tip in `loss_references`, not in its evidence or parents: the tip is no member. Never add it to a later write's members.
 
 ## Upgrading from an older knives
 

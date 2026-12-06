@@ -714,6 +714,16 @@ pub enum ReleaseAction {
     /// On a fork that shares its ledger, the cut's ledger event is pushed
     /// there before the command exits.
     ///
+    /// On a dated or series release, a recorded member of the previous cut
+    /// or of the newest recorded write that a member of the cut holds in its
+    /// history, such as a member's old tip under its new one, and that lacks
+    /// lines against the newest recorded write that lists it, has lost those
+    /// lines, as on a fixed release branch: it is no drop, the cut is refused
+    /// naming each line, and `--allow-loss` records them. The event keeps
+    /// such a member, which no member parent of the cut is, as a loss
+    /// reference (`loss_references`), not as a member, so a later cut is not
+    /// charged for those lines again.
+    ///
     /// On a fixed release branch with a previous release, the cut records the
     /// publish remote's commit and never makes another of a composition no
     /// knives write measured: one that is neither that commit nor a write the
@@ -826,25 +836,29 @@ pub enum ReleaseAction {
         name: Option<String>,
         /// Proceed without one drop the refusal names, and only that one;
         /// repeat it for each. DROP is a member's commit (one the gate names
-        /// as a drop: on a fixed release branch, as above; on a dated
-        /// release, each recorded member the commit does not carry), a commit
+        /// as a drop: on a fixed release branch, as above; on a dated or
+        /// series release, each recorded member the cut does not carry that
+        /// no member of the cut holds in its history, or that the drop rule
+        /// above makes a drop), a commit
         /// the orphan gate names, or the newest recorded write's commit where
         /// this repository does not hold it, each by at least its first 12
         /// characters; or a file of a fix by hand by its path, or
         /// `ADOPT:PATH` for one adopt's fix alone. The refusal lists each drop
         /// and gives its `--allow-drop`. A drop that no DROP names still
         /// refuses, and so does a DROP that names no drop, such as a member
-        /// whose lines a fixed release branch's commit lost, which
-        /// `--allow-loss` records.
+        /// whose lines the cut lost, which `--allow-loss` records.
         #[arg(long, value_name = "DROP")]
         allow_drop: Vec<String>,
-        /// On a fixed release branch, record the commit even though it lacks
-        /// lines of a member that it merges (a parent, or one held through a
-        /// carrier or another member), other than a drop (`--allow-drop`).
-        /// The member stays a
-        /// member, never named dropped. Without it the cut is refused, and
-        /// its one refusal names every such line. The cut event names each
-        /// lost line as
+        /// Cut even though the cut lacks lines of a member that it merges,
+        /// other than a drop (`--allow-drop`): on a fixed release branch, a
+        /// parent of the commit it records, or one held through a carrier or
+        /// another member; on a dated or series release, a recorded member
+        /// that a member of the cut holds in its history, or under `--at`
+        /// that REV's history holds. The member stays a
+        /// member, never named dropped: a fixed release branch's event keeps
+        /// it in its evidence, a dated or series cut's as a loss reference.
+        /// Without it the cut is refused, and its one refusal names every
+        /// such line. The cut event names each lost line as
         /// `; lost: <path>:<line> (<member>, <member>: <n> line(s), lost in
         /// <release>)` for each path and release, naming together the
         /// members that lost exactly those lines there, then
@@ -1015,7 +1029,13 @@ pub enum ReleaseAction {
     /// commit it replaces. `--from` names that old commit directly, for exactly
     /// one branch, so the caller asserts the mapping instead of losing the
     /// release's recorded conflict resolution to a `drop` + `include`. The
-    /// write is checked as `include`'s is.
+    /// write is checked as `include`'s is. Each line of a member's old tip
+    /// that the advance replaces with a tip built on it, which the written
+    /// release lacks, is lost too: the old tip is read from its own base
+    /// against the newest recorded write that lists it, so a line that write
+    /// already lacked is not lost again, and where this repository does not
+    /// hold that write the advance is refused, names its fetch and writes
+    /// nothing, whatever `--allow-loss` gives.
     Advance {
         /// Branches to advance. Empty means every member that has advanced.
         branches: Vec<String>,
@@ -1024,7 +1044,10 @@ pub enum ReleaseAction {
         #[arg(long)]
         from: Option<String>,
         /// Write the advance even though it loses the named lines of a
-        /// remaining member, as `include --allow-loss` does.
+        /// remaining member, or of a member's old tip that it replaces, as
+        /// `include --allow-loss` does. The event keeps each such old tip as
+        /// a loss reference (`loss_references`), not as a member, so a later
+        /// cut is not charged for its lines again.
         #[arg(long, value_name = "REASON", value_parser = reason_text)]
         allow_loss: Option<String>,
     },
