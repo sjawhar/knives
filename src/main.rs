@@ -667,14 +667,19 @@ fn dispatch_release(
 /// directory is `bound` to.
 ///
 /// The owner is resolved exactly as a claim's is, so one agent's events and its
-/// claims carry the same name and a reader can join them.
+/// claims carry the same name and a reader can join them. The writer publishes
+/// to the fork's publish remote ([`knives::config::RepoEntry::publish_remote`]):
+/// a recording command publishes each release write there before it records it
+/// ([`knives::ledger_retention::Publication`]), and the writer appends no event
+/// of a write that was not published.
 fn scribe_for(fork: &Fork<'_>, bound: Bound<'_>) -> anyhow::Result<Scribe> {
     Ok(Scribe::new(
         Ledger::for_fork(fork),
         fork.upstream.clone(),
         fork.checkout.path.clone(),
         current_identity(bound)?.owner,
-    ))
+    )
+    .publishing_to(fork.entry.publish_remote()))
 }
 
 /// The store a many-fork report reads: one fork's unreadable ledger is that

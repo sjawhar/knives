@@ -100,6 +100,11 @@ pub enum JjError {
         commit: String,
         workspaces: Vec<String>,
     },
+    /// The publish remote did not take a write, so the operation that would
+    /// have named it was never committed
+    /// ([`crate::ledger_retention::Publication::publish`]).
+    #[error(transparent)]
+    Unpublished(crate::ledger_retention::PublishError),
 }
 
 /// Bound the passive operation walk so status stays proportional to current work.
@@ -3990,6 +3995,13 @@ pub struct ReleaseWrite<'a> {
     pub earlier: &'a [CommitId],
     /// The operation-log description, `knives: …` by convention.
     pub operation: &'a str,
+    /// Where the write is published before the operation that names it is
+    /// committed, for a write a command records
+    /// ([`crate::ledger_retention::Publication::publish`]): a refusal commits
+    /// nothing, so every bookmark stays where it was
+    /// ([`JjError::Unpublished`]). `None` for a write no event records, such
+    /// as the one a rebase makes before it moves the release.
+    pub publication: Option<crate::ledger_retention::Publication<'a>>,
 }
 
 /// What a release write's source is measured against: the merge its own
@@ -4286,6 +4298,11 @@ fn finished_release(
             conflicted: written.has_conflict(),
         },
     )?;
+    if let Some(publication) = write.publication {
+        publication
+            .publish(&commit_id(written.id()))
+            .map_err(JjError::Unpublished)?;
+    }
     commit_mutation(repo, tx, write.operation)?;
     Ok(ReleaseWritten {
         commit: commit_id(written.id()),
@@ -5246,11 +5263,15 @@ impl Candidate {
     /// `publish_remote` where `bookmark` publishes: what the cut leaves a head
     /// nothing holds is hidden in the same operation when it is one of them or
     /// superseded ([`hide_exposed`]), unless the cut carries conflicts.
+    /// `publication`, for a cut a command records, is where the rebuilt
+    /// commit is published before the operation is committed
+    /// ([`crate::ledger_retention::Publication::publish`]): a refusal commits
+    /// nothing, so no bookmark is made or moved ([`JjError::Unpublished`]).
     pub fn publish(
         self,
         (bookmark, motion): (&str, BookmarkMotion),
         (earlier, publish_remote): (&[CommitId], Option<&str>),
-        operation: &str,
+        (operation, publication): (&str, Option<crate::ledger_retention::Publication<'_>>),
     ) -> Result<PublishedCut, JjError> {
         let Self {
             repo,
@@ -5289,6 +5310,11 @@ impl Candidate {
                 conflicted: written.has_conflict(),
             },
         )?;
+        if let Some(publication) = publication {
+            publication
+                .publish(&commit_id(written.id()))
+                .map_err(JjError::Unpublished)?;
+        }
         commit_mutation(&repo, tx, operation)?;
         Ok(PublishedCut {
             commit: commit_id(written.id()),
@@ -5829,19 +5855,26 @@ pub fn rebase_branch_onto(
 /// ([`union_release_logs`]). `before` is the release as it was before
 /// whatever moved it — a rebase — and its content of a log goes under the
 /// blocks the move brought in. Descendants and bookmarks follow the rewrite,
-/// as they do under `jj describe`; immutable commits refuse.
+/// as they do under `jj describe`; immutable commits refuse. `publication`,
+/// for a rewrite a command records, is where the rewrite is published before
+/// the operation is committed ([`rewrite_description`]).
 pub fn describe_release(
     repo: &Path,
     (commit, before): (&CommitId, &CommitId),
-    message: &str,
-    operation: &str,
+    (message, operation): (&str, &str),
+    publication: Option<crate::ledger_retention::Publication<'_>>,
 ) -> Result<(CommitId, Vec<UnionedFile>), JjError> {
     let repo = Repo::open_to_write(repo)?;
     let target = repo.commit(commit.as_str())?;
     let before = repo.commit(before.as_str())?;
     assert_mutable(repo.repo.as_ref(), std::slice::from_ref(&target))?;
     let (tree, unions) = union_release_logs(target.tree(), Some(&before.tree()))?;
-    let rewritten = rewrite_description(&repo, &target, (message, Some(tree)), operation)?;
+    let rewritten = rewrite_description(
+        &repo,
+        &target,
+        (message, Some(tree)),
+        (operation, publication),
+    )?;
     Ok((rewritten, unions))
 }
 
@@ -5854,8 +5887,10 @@ pub fn describe_release(
 /// writing nothing, an immutable commit ([`assert_mutable`]), and a commit a
 /// workspace's working copy rests on a descendant of
 /// ([`JjError::WorkingCopyAbove`]): the rewrite would move that working copy.
-/// The guard reads the same view the rewrite starts from. Returns the new
-/// commit's id.
+/// The guard reads the same view the rewrite starts from. `publication`,
+/// for a rewrite a command records, is where the new commit is published
+/// before the operation is committed ([`rewrite_description`]). Returns the
+/// new commit's id.
 ///
 /// `tests/jj_repo.rs`'s
 /// `describing_a_commit_rewrites_its_message_and_nothing_else` runs each of
@@ -5868,8 +5903,8 @@ pub fn describe_release(
 pub fn describe_commit(
     repo: &Path,
     commit: &CommitId,
-    message: &str,
-    operation: &str,
+    (message, operation): (&str, &str),
+    publication: Option<crate::ledger_retention::Publication<'_>>,
 ) -> Result<CommitId, JjError> {
     let repo = Repo::open_to_write(repo)?;
     let target = repo.commit(commit.as_str())?;
@@ -5886,18 +5921,21 @@ pub fn describe_commit(
             workspaces,
         });
     }
-    rewrite_description(&repo, &target, (message, None), operation)
+    rewrite_description(&repo, &target, (message, None), (operation, publication))
 }
 
 /// Rewrite `target`'s message, and its tree where `tree` names one, as ONE
 /// described operation in `repo`; the caller checked that `target` is
-/// mutable. Descendants and bookmarks follow, as under `jj describe`.
-/// Returns the new commit's id.
+/// mutable. Descendants and bookmarks follow, as under `jj describe`. Where
+/// `publication` is given, the new commit is published before the operation
+/// is committed ([`crate::ledger_retention::Publication::publish`]): a
+/// refusal commits nothing, so every bookmark stays where it was
+/// ([`JjError::Unpublished`]). Returns the new commit's id.
 fn rewrite_description(
     repo: &Repo,
     target: &jj_lib::commit::Commit,
     (message, tree): (&str, Option<MergedTree>),
-    operation: &str,
+    (operation, publication): (&str, Option<crate::ledger_retention::Publication<'_>>),
 ) -> Result<CommitId, JjError> {
     let mut tx = repo.repo.start_transaction();
     let mut rewrite = tx
@@ -5908,8 +5946,14 @@ fn rewrite_description(
         rewrite = rewrite.set_tree(tree);
     }
     let rewritten = block_on(rewrite.write()).map_err(|error| store_error(&error))?;
+    let rewritten = commit_id(rewritten.id());
+    if let Some(publication) = publication {
+        publication
+            .publish(&rewritten)
+            .map_err(JjError::Unpublished)?;
+    }
     commit_mutation(repo, tx, operation)?;
-    Ok(commit_id(rewritten.id()))
+    Ok(rewritten)
 }
 
 /// Point `name` at `revision` as ONE described operation, refusing backwards
@@ -6252,6 +6296,84 @@ pub fn restore_local_bookmarks(
         .into_iter()
         .map(|(name, commit)| (name, commit_id(commit.id())))
         .collect())
+}
+
+/// The id of the operation the repository at `repo` is at now, in hex: what
+/// a command that may have to put back its own writes reads before the
+/// first of them ([`revert_operations_after`]).
+pub fn head_operation(repo: &Path) -> Result<String, JjError> {
+    Ok(Repo::open(repo)?.repo.op_id().hex())
+}
+
+/// Put back every operation after `since` that `ours` takes for one of the
+/// caller's own, newest first, each with `jj op revert <id>`; returns how
+/// many.
+///
+/// `since` is an id [`head_operation`] read. `jj op revert` puts one
+/// operation back as a new operation: the view at it is merged into the head
+/// with the view before it as the other side, so each bookmark it moved goes
+/// back where it was, each commit it wrote is hidden, and each commit it hid
+/// is visible again. An operation of another session after `since`, and a
+/// working-copy snapshot, are never reverted and keep what they did; no
+/// operation log is restored. Run in the checkout, as the caller's own
+/// `jj rebase` ran, jj also checks the invoking workspace's working copy out
+/// at what the revert leaves, so the workspace is not left stale. `ours`
+/// reads an operation's description and the command line jj recorded for it
+/// (its `args` attribute), where it has one. With none to put back, nothing
+/// runs.
+///
+/// It walks back from the head one parent at a time, at most
+/// [`MAX_ACTIVITY_OPS`] operations, and refuses, reverting nothing, where
+/// that walk meets an operation that merges others, or does not reach
+/// `since`: what to put back is then not known.
+pub fn revert_operations_after(
+    repo: &Path,
+    since: &str,
+    ours: &dyn Fn(&str, Option<&str>) -> bool,
+) -> Result<usize, JjError> {
+    let opened = Repo::open(repo)?;
+    let unknown = |detail: String| JjError::Revision {
+        revision: format!("operation {since}"),
+        detail,
+    };
+    let mut reverted: Vec<String> = Vec::new();
+    let mut operation = opened.repo.operation().clone();
+    let mut reached = false;
+    for _ in 0..MAX_ACTIVITY_OPS {
+        if operation.id().hex() == since {
+            reached = true;
+            break;
+        }
+        let parents = block_on(operation.parents()).map_err(|error| unknown(error.to_string()))?;
+        let [parent]: [Operation; 1] = parents.try_into().map_err(|parents: Vec<Operation>| {
+            unknown(format!(
+                "operation {} merges {} operations, so what to put back is not known",
+                operation.id().hex(),
+                parents.len()
+            ))
+        })?;
+        let metadata = operation.metadata();
+        if !metadata.is_snapshot
+            && ours(
+                &metadata.description,
+                metadata.attributes.get("args").map(String::as_str),
+            )
+        {
+            reverted.push(operation.id().hex());
+        }
+        operation = parent;
+    }
+    if !reached {
+        return Err(unknown(format!(
+            "the {MAX_ACTIVITY_OPS} operations before the head do not reach it, so what to put \
+             back is not known"
+        )));
+    }
+    let repo_path = path(repo);
+    for id in &reverted {
+        let _ = command_output("jj", &["--repository", &repo_path, "op", "revert", id])?;
+    }
+    Ok(reverted.len())
 }
 
 /// The release a rebase moved, as the cleanup of the copies it made reads

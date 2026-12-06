@@ -5077,7 +5077,8 @@ pub fn workspaces_to_clean(
 /// The parent-count guard catches a silent failure: a cut that dropped a parent
 /// looks exactly like one that did not, until work goes missing downstream.
 ///
-/// Nothing is published until [`publish_cut`], and nothing ever pushes.
+/// Nothing is published until [`publish_cut`], which pushes nothing but the
+/// ref of a cut a command records, to the fork's publish remote.
 pub fn candidate_cut(
     repo: &Path,
     request: &Cut,
@@ -5110,12 +5111,14 @@ pub fn candidate_cut(
 /// name, which may already exist on the remote. `earlier` are the earlier
 /// writes of the release the cut duplicates and `publish_remote` where the
 /// name publishes, for what the cut leaves a head nothing holds
-/// ([`jj::Candidate::publish`]).
+/// ([`jj::Candidate::publish`]). `publication`, for a cut a command records,
+/// is where the cut's commit is published before the operation that names it
+/// is committed: a refusal makes and moves no bookmark.
 pub fn publish_cut(
     candidate: jj::Candidate,
-    name: &str,
-    scheme: &ReleaseScheme,
+    (name, scheme): (&str, &ReleaseScheme),
     (earlier, publish_remote): (&[CommitId], Option<&str>),
+    publication: Option<crate::ledger_retention::Publication<'_>>,
 ) -> anyhow::Result<jj::PublishedCut> {
     let motion = match scheme {
         ReleaseScheme::Dated | ReleaseScheme::Series(_) => jj::BookmarkMotion::ForwardOnly,
@@ -5124,7 +5127,7 @@ pub fn publish_cut(
     Ok(candidate.publish(
         (name, motion),
         (earlier, publish_remote),
-        &format!("knives: cut {name}"),
+        (&format!("knives: cut {name}"), publication),
     )?)
 }
 
@@ -5675,10 +5678,11 @@ pub fn labelled_words_lines(lines: &MemberLines) -> Vec<String> {
 }
 
 /// Create and name a fresh cut for direct callers that do not need an audit.
-/// A fresh merge replaces nothing, so it has no earlier write to hide.
+/// A fresh merge replaces nothing, so it has no earlier write to hide, and no
+/// event records it, so it is published nowhere.
 pub fn cut(repo: &Path, request: &Cut, scheme: &ReleaseScheme) -> anyhow::Result<CommitId> {
     let candidate = candidate_cut(repo, request, None)?;
-    Ok(publish_cut(candidate, &request.name, scheme, (&[], None))?.commit)
+    Ok(publish_cut(candidate, (&request.name, scheme), (&[], None), None)?.commit)
 }
 
 /// A member the composition gate's baseline records, as the gate names it.

@@ -1447,6 +1447,67 @@ fn a_fixed_cut_with_corrects_withdraws_the_write_never_pushed_and_records_the_pu
 }
 
 #[test]
+fn a_fixed_cut_with_corrects_whose_push_is_refused_appends_no_withdrawal_and_records_both_later() {
+    // Given: [`unpushed_cut_lab`], and a publish remote whose pre-receive
+    // hook refuses every `refs/knives/*` ref.
+    let state = unpushed_cut_lab();
+    let (lab, home, before) = (&state.lab, &state.home, state.events());
+    let (wrong, published) = (&state.wrong, &state.published);
+    let hook = lab::refuse_knives_refs(&lab.temp_origin(), "");
+
+    // When: the cut runs with --corrects naming the unpushed cut.
+    let refused = knives_release(lab, home, &["cut", "--corrects", wrong.as_str()]);
+
+    // Then: it exits 3, appends neither the withdrawal nor the cut event,
+    // leaves the branch where it was, and names the published commit, the
+    // remote, the cut ref and git's answer.
+    let out = both_streams(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert_eq!(state.events(), before, "{out}");
+    assert_eq!(commit_at(lab, "integration"), *published, "{out}");
+    let reference = format!("refs/knives/cuts/{}", published.as_str());
+    for expected in [
+        format!(
+            "the write {} was not published to origin",
+            published.as_str()
+        ),
+        format!("`git push origin {reference}:{reference}`"),
+        lab::REFUSED_BY_HOOK.to_owned(),
+        "no event was appended".to_owned(),
+    ] {
+        assert!(out.contains(&expected), "{expected}\n{out}");
+    }
+
+    // When: the hook is removed and the same command runs again.
+    std::fs::remove_file(&hook).expect("remove the hook");
+    let corrected = knives_release(lab, home, &["cut", "--corrects", wrong.as_str()]);
+
+    // Then: it withdraws the unpushed cut, then records the published
+    // commit, whose cut ref the publish remote now holds.
+    let corrected_out = both_streams(&corrected);
+    assert_ne!(corrected.status.code(), Some(3), "{corrected_out}");
+    let entries = knives::ledger::Ledger::at(home.path().join("ledger").join("demo"))
+        .read()
+        .expect("read ledger")
+        .entries;
+    assert_eq!(entries.len(), before + 2, "{corrected_out}");
+    assert_eq!(
+        entries[entries.len() - 2].evidence,
+        [wrong.as_str().to_owned(), published.as_str().to_owned()],
+        "{corrected_out}"
+    );
+    assert_eq!(
+        entries[entries.len() - 1].evidence.first(),
+        Some(&published.as_str().to_owned()),
+        "{corrected_out}"
+    );
+    assert_eq!(
+        lab::git_output(&lab.temp_origin(), ["rev-parse", "--verify", &reference]),
+        published.as_str()
+    );
+}
+
+#[test]
 fn a_fixed_cut_with_corrects_records_the_newer_of_two_unrecorded_releases_over_the_older() {
     // Given: [`unpushed_cut_lab`], whose published release P8 the ledger does
     // not record; then `feat/delta` added and the branch composed by hand

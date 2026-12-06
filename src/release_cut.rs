@@ -17,6 +17,7 @@ use knives::config::Role;
 use knives::forge::github::CliForge;
 use knives::ids::{BookmarkRef, BranchName, CommitId, ReleaseScheme, RemoteName, RepoName};
 use knives::ledger::{Draft, Kind, Ledger, inline_human_text, problem_human_text, shell_word};
+use knives::ledger_retention::{Namespace, Publication};
 use knives::own_lines::{Lost, MemberLines};
 use knives::release_model::{
     CompositionBaseline, EarlierWrites, RecordedCut, RecordedWriteKind, StackedHistoryContext,
@@ -922,6 +923,10 @@ pub(crate) fn run_release(
                 for withdrawal in &withdrawals {
                     withdrawn.push(withdrawal.drops(&gate, (parents, members))?);
                 }
+                // The commit the cut records is published before any event
+                // is appended, a withdrawal's among them: a refused push
+                // leaves the ledger as it was. This record moves no bookmark.
+                Publication::of(fork, Namespace::Cuts).publish(published)?;
                 for (withdrawal, drops) in withdrawals.iter().zip(&withdrawn) {
                     withdrawal.record((fork, bound), drops)?;
                 }
@@ -1073,11 +1078,13 @@ pub(crate) fn run_release(
         // repeated headings print with its report, or once after a step
         // before the report that fails.
         worst = release::with_last_write_headings(|last| {
+            // The cut's commit is published before the operation that makes
+            // its name is committed: a refused push makes no bookmark.
             let published = release::publish_cut(
                 candidate,
-                &request.name,
-                &scheme,
+                (&request.name, &scheme),
                 (previous_writes.commits(), Some(entry.publish_remote())),
+                Some(Publication::of(fork, Namespace::Cuts)),
             )?;
             let created = published.commit;
             *last = Some(release::ReportedWrite::read(path, created.clone()));
@@ -4796,13 +4803,15 @@ fn hand_cut_loss_references(
     )?)
 }
 
-/// The writes of `cut NAME --at REV` once every gate passed: the local
+/// The writes of `cut NAME --at REV` once every gate passed: the commit
+/// published to the fork's publish remote under its cut ref, then the local
 /// bookmark at the commit where no ref of the name exists (`named` false),
 /// then the event; then the line that says so, with the push where the
-/// publish remote does not hold the name (`unpushed`). The first of those
-/// writes is read into `last` as soon as it is done
-/// ([`release::ReportedWrite`]), so the commit's repeated headings print
-/// once after the steps, even where the record after the bookmark fails.
+/// publish remote does not hold the name (`unpushed`). A refused publication
+/// makes no bookmark and records nothing. The bookmark, or else the event,
+/// is read into `last` as soon as it is done ([`release::ReportedWrite`]),
+/// so the commit's repeated headings print once after the steps, even where
+/// the record after the bookmark fails.
 fn write_hand_cut(
     fork: &Fork<'_>,
     cut: &CompletedCut<'_>,
@@ -4811,6 +4820,7 @@ fn write_hand_cut(
 ) -> anyhow::Result<Exit> {
     let path = &fork.checkout.path;
     let reported = || release::ReportedWrite::read(path, cut.created.clone());
+    Publication::of(fork, Namespace::Cuts).publish(cut.created)?;
     if !named {
         knives::jj::set_bookmark(path, cut.name, cut.created.as_str())?;
         *last = Some(reported());

@@ -1932,3 +1932,30 @@ pub fn record_integration_edit_event(
     })
     .expect("append the edit event");
 }
+
+/// What the pre-receive hook of [`refuse_knives_refs`] says when it refuses.
+pub const REFUSED_BY_HOOK: &str = "refs/knives/* is not taken here";
+
+/// Make the bare remote at `remote` refuse every push that holds a
+/// `refs/knives/*` ref, with a pre-receive hook that says
+/// [`REFUSED_BY_HOOK`] on stderr and exits 1; it runs `before_refusing`,
+/// shell commands, first on each push it refuses. Every other push is taken.
+/// Returns the hook's path: removing it lets the pushes through.
+pub fn refuse_knives_refs(remote: &Path, before_refusing: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let hook = remote.join("hooks").join("pre-receive");
+    std::fs::create_dir_all(hook.parent().expect("a hook has a directory"))
+        .expect("create the remote's hooks directory");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nrefused=0\nwhile read old new ref; do\n  case \"$ref\" in\n    \
+             refs/knives/*) refused=1 ;;\n  esac\ndone\nif [ \"$refused\" = 1 ]; then\n\
+             {before_refusing}\n  echo '{REFUSED_BY_HOOK}' >&2\n  exit 1\nfi\nexit 0\n"
+        ),
+    )
+    .expect("write the pre-receive hook");
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
+        .expect("make the hook executable");
+    hook
+}

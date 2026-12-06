@@ -20,6 +20,13 @@ The line the write prints names the case and its remedy.
 - `knives release adopt <name>` ends the `; unchecked:` mark.
 - Never rewrite a commit the publish remote holds (`--ignore-immutable`), and never move a release behind it.
 
+## When a write's push is refused
+
+Every write a release command records — a cut, a `cut --at` record, a fixed branch's record, `include`, `drop`, `advance`, `rebase` and its drop of landed members, `adopt` — pushes its commit to the publish remote as `refs/knives/{cuts,edits,adopts}/<full commit id>` before it records it. Where the push is refused, the error names the commit, the remote, the ref and git's answer, no event is appended, and every bookmark is where it was before the command (a rebase puts back its own operations).
+
+- Make the remote take the push, then run the same command again; it makes and records the write. Never `adopt` such a write, and never force the ref.
+- A rebase and its drop of landed members are made and published before either event is appended: a refused push of either puts the whole rebase back, and the same `knives release rebase` makes both again.
+
 ## An absent listing cut
 
 A member is normally read against the newest recorded write that lists it. An absent cut W has a held stand-in H only when all seven conditions hold:

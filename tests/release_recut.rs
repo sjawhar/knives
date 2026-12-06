@@ -825,6 +825,7 @@ fn a_foreign_pull_request_can_be_fetched_and_carried_as_a_release_parent() {
             publish_remote: None,
             earlier: &[],
             operation: "knives: cut with a foreign PR",
+            publication: None,
         },
     )
     .expect("merge")

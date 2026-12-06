@@ -1382,9 +1382,19 @@ pub struct Scribe {
     /// The writer's `git config user.email`, asked once, at the first entry:
     /// a command that writes nothing never asks.
     email: std::sync::OnceLock<Option<String>>,
+    /// The fork's publish remote, for a recording command's writer
+    /// ([`Scribe::publishing_to`]): each release write it records is
+    /// published there before its event is appended
+    /// ([`crate::ledger_retention::Publication`]), and it appends no event of
+    /// a write that was not ([`crate::ledger_retention::before_record`]).
+    /// `None` for a writer that records no release write of its own, such as
+    /// a claim's or a note's: its entries touch no ref.
+    publish_remote: Option<String>,
 }
 
 impl Scribe {
+    /// A writer that publishes nothing: a recording command's writer is
+    /// [`Scribe::publishing_to`] the fork's publish remote.
     pub const fn new(ledger: Ledger, repo: UpstreamName, path: PathBuf, owner: String) -> Self {
         Self {
             ledger,
@@ -1392,6 +1402,7 @@ impl Scribe {
             checkout: Some(path),
             owner,
             email: std::sync::OnceLock::new(),
+            publish_remote: None,
         }
     }
 
@@ -1404,6 +1415,21 @@ impl Scribe {
             checkout: None,
             owner,
             email: std::sync::OnceLock::new(),
+            publish_remote: None,
+        }
+    }
+
+    /// This writer, recording each release write only once this process
+    /// published it to `remote`, the fork's publish remote
+    /// ([`crate::config::RepoEntry::publish_remote`]): the writer every
+    /// recording command records with. The command publishes each write
+    /// before the write moves a bookmark
+    /// ([`crate::ledger_retention::Publication::publish`]).
+    #[must_use]
+    pub fn publishing_to(self, remote: &str) -> Self {
+        Self {
+            publish_remote: Some(remote.to_owned()),
+            ..self
         }
     }
 
@@ -1494,10 +1520,14 @@ impl Scribe {
     }
 
     /// Write `entry` as one file and list it among what this process
-    /// appended ([`appended`]).
+    /// appended ([`appended`]). A writer [`Scribe::publishing_to`] the
+    /// fork's publish remote appends an event that records a release write
+    /// only once this process published the write there, and its local root
+    /// holds ([`crate::ledger_retention::before_record`]).
     fn write(&self, entry: &Entry) -> Result<PathBuf, LedgerError> {
-        if let Some(checkout) = &self.checkout {
-            crate::ledger_retention::before_record(checkout, entry).map_err(LedgerError::Retain)?;
+        if let (Some(checkout), Some(remote)) = (&self.checkout, &self.publish_remote) {
+            crate::ledger_retention::before_record(checkout, remote, entry)
+                .map_err(LedgerError::Retain)?;
         }
         let path = self.ledger.append(entry)?;
         appended_list().push(Appended {

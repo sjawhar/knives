@@ -649,6 +649,7 @@ fn committed_cut_fixture(
             publish_remote: None,
             earlier: &[],
             operation: &format!("knives: cut {} (fixture)", request.name),
+            publication: None,
         },
     )
     .map(|written| written.commit)

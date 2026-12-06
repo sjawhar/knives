@@ -12,6 +12,7 @@ use knives::commands::release;
 use knives::forge::github::CliForge;
 use knives::ids::{BranchName, CommitId, ReleaseScheme, RepoName};
 use knives::ledger::{Draft, Ledger, inline_human_text, shell_word};
+use knives::ledger_retention::{Namespace, Publication};
 use knives::own_lines::{Lost, LostKind, MemberLines};
 use knives::release_model::{
     CompositionBaseline, EarlierWrites, MemberEvidence, MemberHistory, MemberLookup,
@@ -911,6 +912,10 @@ fn edit_release(
 /// repeated headings print once after the command's steps, whether the
 /// record after the write fails or not
 /// ([`release::with_last_write_headings`]).
+#[allow(
+    clippy::too_many_lines,
+    reason = "an edit's candidate, its checks, its publication, its write and its report are one ordered transaction"
+)]
 fn apply_edit(
     context: &EditContext<'_>,
     fork: &Fork<'_>,
@@ -938,6 +943,9 @@ fn apply_edit(
         publish_remote: Some(entry.publish_remote()),
         earlier: release.writes.commits(),
         operation: &operation,
+        // The edit's commit is published before the operation that moves
+        // the release to it is committed: a refused push moves nothing.
+        publication: Some(Publication::of(fork, Namespace::Edits)),
     };
     let candidate = knives::jj::edit_candidate(&fork.checkout.path, &write)?;
     let (mut losses, mut bases) = edit_losses(context, &candidate, (&provenance, &done.brought))?;

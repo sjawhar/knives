@@ -41,7 +41,7 @@ pub use claims::{
 };
 
 pub(crate) use run::run;
-use run::{invocation, output_error, run_with_input, succeeded, transport};
+use run::{invocation, output_error, run_with_input, succeeded, transport, transport_transcript};
 use tree::{
     Mode, ObjectId, TreeItem, batch_blobs, check_entry, commit_tree, hash_objects, references,
     tree_items, write_tree,
@@ -674,6 +674,50 @@ fn record_sent(
         commit.as_str(),
     ]))?;
     Ok(())
+}
+
+/// Push `reference` of the checkout at `directory` to the same name on
+/// `remote`, never forced: how a recording command publishes each release
+/// write it records ([`crate::ledger_retention::Publication::publish`]).
+/// `Ok` once `remote` holds the ref at the commit it names here, also where
+/// it held it already, as git answers `Everything up-to-date`; otherwise
+/// what git said, in its own words, or that the push was ended.
+///
+/// The push runs as a ledger push runs: bounded in time
+/// ([`transport_transcript`]), with no terminal prompt, and with the
+/// configuration a session hands git ([`carries_session_config`]), so it acts
+/// on the forge as the session does. It runs in the checkout (`git -C`), with
+/// none of the variables that would point git at another repository
+/// ([`crate::bind::git`]). The push carries the commit's ancestors that
+/// `remote` lacks, so the write's parents reach it with the write.
+pub(crate) fn push_ref(directory: &Path, remote: &str, reference: &str) -> Result<(), String> {
+    let mut command = crate::bind::git(directory);
+    for (name, value) in std::env::vars_os() {
+        if carries_session_config(name.as_encoded_bytes()) {
+            command.env(name, value);
+        }
+    }
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["push", "--no-follow-tags", remote])
+        .arg(format!("{reference}:{reference}"));
+    let transcript = transport_transcript(&mut command).map_err(|error| error.to_string())?;
+    match transcript.status {
+        Some(status) if status.success() => Ok(()),
+        Some(status) => {
+            let said: Vec<String> = [&transcript.stdout, &transcript.stderr]
+                .into_iter()
+                .map(|bytes| String::from_utf8_lossy(bytes).trim().to_owned())
+                .filter(|text| !text.is_empty())
+                .collect();
+            Err(if said.is_empty() {
+                format!("git exited with {status} and said nothing")
+            } else {
+                said.join("\n")
+            })
+        }
+        None => Err(transcript.account(&command)),
+    }
 }
 
 /// Take up `machine`'s ref from `remote` into `repository`, a git directory

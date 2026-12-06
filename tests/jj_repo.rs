@@ -840,6 +840,7 @@ fn cutting_a_release_does_not_move_another_agents_working_copy() {
             publish_remote: None,
             earlier: &[],
             operation: "knives: cut release: test",
+            publication: None,
         },
     )
     .expect("merge");
@@ -877,6 +878,7 @@ fn a_release_write_with_no_parents_is_refused_rather_than_done_in_place() {
             publish_remote: None,
             earlier: &[],
             operation: "knives: an empty edit",
+            publication: None,
         },
     )
     .expect_err("must refuse");
@@ -918,8 +920,9 @@ fn describing_a_commit_rewrites_its_message_and_nothing_else() {
     assert_eq!(conflicted, ["CHANGELOG.md"], "the fixture must conflict");
 
     // When: its message is rewritten.
-    let new = knives::jj::describe_commit(&lab.work, &old, "release: merge\n\nby hand", "test")
-        .expect("describe");
+    let new =
+        knives::jj::describe_commit(&lab.work, &old, ("release: merge\n\nby hand", "test"), None)
+            .expect("describe");
 
     // Then: a new commit with the message, and the old one's tree byte for
     // byte, its conflict unresolved, its parents and its change id.
@@ -954,7 +957,7 @@ fn describing_a_commit_rewrites_its_message_and_nothing_else() {
     // And when: the working copy rests on its child, the rewrite refuses,
     // names the workspace, and moves nothing.
     lab.jj_work(["new", "child"]);
-    let refused = knives::jj::describe_commit(&lab.work, &new, "release: other", "test");
+    let refused = knives::jj::describe_commit(&lab.work, &new, ("release: other", "test"), None);
     assert!(
         matches!(
             &refused,
@@ -974,7 +977,7 @@ fn describing_a_commit_rewrites_its_message_and_nothing_else() {
 
     // And when: a tag pins it, the rewrite refuses and moves nothing.
     lab.jj_work(["tag", "set", "pinned", "-r", "merge"]);
-    let refused = knives::jj::describe_commit(&lab.work, &new, "release: other", "test");
+    let refused = knives::jj::describe_commit(&lab.work, &new, ("release: other", "test"), None);
     assert!(
         matches!(refused, Err(knives::jj::JjError::Immutable { .. })),
         "{refused:?}"

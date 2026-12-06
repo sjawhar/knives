@@ -661,7 +661,10 @@ pub enum HookHarness {
 
 #[derive(Debug, Subcommand)]
 pub enum LedgerAction {
-    /// Keep locally available cut and adopt anchors reachable through Git refs.
+    /// Keep locally available cut, edit and adopt anchors reachable through Git refs.
+    ///
+    /// Each local root is `refs/knives/{cuts,edits,adopts}/<full commit id>`,
+    /// made create-only; nothing is pushed or fetched.
     Retain {
         /// A registered repository; defaults to the current checkout.
         #[arg(long)]
@@ -709,7 +712,19 @@ pub enum LedgerAction {
 
 #[derive(Debug, Subcommand)]
 pub enum ReleaseAction {
-    /// Name a new cut of the composition in hand, verbatim. Never pushes the release.
+    /// Name a new cut of the composition in hand, verbatim. Never pushes the release branch.
+    ///
+    /// Before the cut's ledger event is appended, and before its name is
+    /// made, the cut's commit is kept as `refs/knives/cuts/<full commit id>`
+    /// and that ref is pushed to the publish remote (`release`, else
+    /// `origin`), never forced, so every clone of the fork can fetch it. A
+    /// remote that already holds the ref at that commit is a success. Where
+    /// the push is refused, no event is appended and no bookmark is made or
+    /// moved: the error names the commit, the remote, the ref and git's
+    /// answer, and the same command runs again once the remote takes the
+    /// push. A `cut --at` record and a fixed branch's record of its publish
+    /// remote's commit publish that commit the same way; `--corrects`
+    /// publishes it before it records any withdrawal.
     ///
     /// On a fork that shares its ledger, the cut's ledger event is pushed
     /// there before the command exits.
@@ -830,8 +845,8 @@ pub enum ReleaseAction {
     /// the fix. An adopt whose commit this repository does not hold holds
     /// nothing: the command names it and goes on. A repository that does not
     /// hold the newest write is refused and told to fetch it. No reap runs,
-    /// and the release is not signed or pushed; its ledger event is pushed as
-    /// a cut's is.
+    /// and the release is not signed or pushed; its commit is published
+    /// under `refs/knives/cuts/` and its ledger event pushed as a cut's are.
     Cut {
         /// The dated release name, `release/[<series>/]YYYY-MM-DD[.N|-<label>]`.
         /// It must sort after the newest release of the series. Omit it for a
@@ -948,6 +963,18 @@ pub enum ReleaseAction {
     /// member holds a conflict. A conflicted release with no conflicted
     /// member still exits 0. A landed drop that refuses exits 3, also when a
     /// moved member is conflicted.
+    ///
+    /// The rebased release, written again with its new provenance, is the
+    /// write the rebase records, and the drop of landed members after it is
+    /// another: each one's commit is pushed to the publish remote as
+    /// `refs/knives/edits/<full commit id>`, never forced, before the
+    /// operation that moves the release to it is committed, and the two
+    /// ledger events are appended, in that order, only once both writes are
+    /// made and published. Where a push is refused, every operation of the
+    /// rebase is put back, as `jj op revert` puts one back, so every bookmark
+    /// it moved, its members' among them, is where it was, no event is
+    /// appended, and the same command rebases again once the remote takes the
+    /// push. An operation another process made meanwhile is kept.
     Rebase {
         /// The rebase target. Bare, the first upstream trunk commit containing
         /// every merged pull request; required when nothing has merged.
@@ -967,6 +994,13 @@ pub enum ReleaseAction {
     /// with its path and member, and exits 3. A line at a conflict that the
     /// edit leaves is not counted. The edit's conflict report names the file
     /// of that conflict.
+    ///
+    /// Each edit (`include`, `drop`, `advance`) pushes its commit to the
+    /// publish remote as `refs/knives/edits/<full commit id>`, never forced,
+    /// before it moves the release and before its ledger event is appended.
+    /// Where the push is refused, the release stays where it was, no event is
+    /// appended, and the error names the commit, the remote, the ref and
+    /// git's answer; the same command runs again once the remote takes it.
     ///
     /// The members of the release in hand, which `include`, `drop`, `advance`
     /// and `rebase` read alike, are its member parents and each member that
@@ -1075,7 +1109,11 @@ pub enum ReleaseAction {
     /// and a file changed outside the conflicts needs `--why`. The record is
     /// a ledger event, and earlier writes of the name that nothing rests on
     /// are abandoned. It writes no commit and moves no bookmark, unless the
-    /// commit's parent lines are to be written again (below). A name the
+    /// commit's parent lines are to be written again (below). Before anything
+    /// is written, the commit it records is pushed to the publish remote as
+    /// `refs/knives/adopts/<full commit id>`, never forced; where the push is
+    /// refused, nothing is written or recorded and the same command runs
+    /// again once the remote takes it. A name the
     /// ledger records no cut of, a release cut outside knives, is recorded
     /// first with `knives release cut NAME --at <commit>`. On a fixed release
     /// branch, so is a publish remote's commit that no event records: until

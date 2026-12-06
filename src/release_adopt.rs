@@ -42,6 +42,7 @@ use knives::forge::github::CliForge;
 use knives::ids::{BookmarkRef, BranchName, ChangeId, CommitId, RemoteName, RepoName};
 use knives::jj::{Repo, ResolutionBaseline, ResolutionChanges};
 use knives::ledger::{Draft, Entry, FixChange, FixFile, RecordedParent, inline_human_text};
+use knives::ledger_retention::{Namespace, Publication};
 use knives::release_model::{
     ADOPTED_BEYOND, ADOPTED_RESOLVED, EarlierWrites, RecordedWrite, carrier_label, matched_write,
     newest_release, recorded_members, recorded_write_events,
@@ -736,16 +737,18 @@ fn refuse_checked_out(
 
 /// Write `lines`, the held commit's message with a true parent block, as
 /// the message of a copy of it with its tree, parents and change
-/// ([`knives::jj::describe_commit`]); the copy, or `None` after refusing,
-/// writing nothing, where a workspace's working copy rests on a descendant
-/// of the held commit, which the rewrite would move
+/// ([`knives::jj::describe_commit`]), the copy published by `publication`
+/// before the operation that writes it is committed, so a refused push
+/// moves no bookmark; the copy, or `None` after refusing, writing nothing,
+/// where a workspace's working copy rests on a descendant of the held
+/// commit, which the rewrite would move
 /// ([`knives::jj::JjError::WorkingCopyAbove`]). The refusal is read in the
 /// view the rewrite starts from, so no working copy that moved there since
 /// adopt opened the repository escapes it.
 fn write_parent_lines(
     fork: &Fork<'_>,
     held: &Held,
-    lines: &release::RewrittenParentBlock,
+    (lines, publication): (&release::RewrittenParentBlock, Publication<'_>),
 ) -> anyhow::Result<Option<CommitId>> {
     let operation = format!(
         "knives: {}: write the parent lines of {} again",
@@ -755,8 +758,8 @@ fn write_parent_lines(
     match knives::jj::describe_commit(
         &fork.checkout.path,
         &held.commit,
-        &lines.message,
-        &operation,
+        (&lines.message, &operation),
+        Some(publication),
     ) {
         Ok(commit) => Ok(Some(commit)),
         Err(knives::jj::JjError::WorkingCopyAbove { workspaces, .. }) => {
@@ -1113,11 +1116,14 @@ fn blocks_dropped(
     held && !blocks.iter().any(|block| block_appears(block, resolution))
 }
 
-/// Adopt the commit `held` holds: write its parent lines again where its
-/// parent block is not true and nothing keeps it as it is
-/// ([`kept_as_it_is`]: published, or held immutable by jj's default rule),
-/// abandon the earlier writes nothing rests on, record the event, report.
-/// Every refusal comes first, so a refused adopt writes nothing at all.
+/// Adopt the commit `held` holds: publish the commit it records, writing its
+/// parent lines again where its parent block is not true and nothing keeps
+/// it as it is ([`kept_as_it_is`]: published, or held immutable by jj's
+/// default rule), abandon the earlier writes nothing rests on, record the
+/// event, report. Every refusal comes first, so a refused adopt writes
+/// nothing at all, and the commit is published to the fork's publish remote
+/// before anything moves, so a refused push moves no bookmark and records
+/// nothing ([`Publication::publish`]).
 /// `ledger` is the ledger the plan read, a fixed branch's writes in the order
 /// of their history ([`release::Fetched::plan`]), so the write an adopt
 /// replaces, and the newest write it checks, is never the record of a release
@@ -1187,9 +1193,13 @@ fn adopt(
         return Ok(Exit::Incomplete);
     };
     let rewrite = adopting.parent_block_rewrite(&adoption)?;
+    let publication = Publication::of(fork, Namespace::Adopts);
     let recorded = match &rewrite {
-        None => held.commit.clone(),
-        Some(lines) => match write_parent_lines(fork, held, lines)? {
+        None => {
+            publication.publish(&held.commit)?;
+            held.commit.clone()
+        }
+        Some(lines) => match write_parent_lines(fork, held, (lines, publication))? {
             Some(written) => written,
             None => return Ok(Exit::Incomplete),
         },

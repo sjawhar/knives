@@ -16,6 +16,7 @@ use knives::forge::PullRequest;
 use knives::forge::github::CliForge;
 use knives::ids::{ReleaseScheme, RepoName};
 use knives::ledger::inline_human_text;
+use knives::ledger_retention::{Namespace, Publication};
 use knives::release_model::{
     BranchSuccessions, EarlierWrites, ReleaseReading, carried_from_tips, carrier_label,
     read_release_in_hand, trunk_positions,
@@ -219,6 +220,11 @@ pub(crate) fn run_rebase(
     // Only the re-describe and the drop print a conflict report; the
     // re-describe reports the shed write's unions.
     release::with_last_write_headings(|last| {
+        // The operation the repository is at before the rebase's first
+        // write: a refused publication of the write the rebase records puts
+        // back every operation of the rebase after it
+        // ([`put_back_if_unpublished`]).
+        let before = knives::jj::head_operation(path)?;
         let shed_write = shed_stale_bases(
             (fork, &opened, &mut *last),
             (&release_name, &release_commit),
@@ -329,26 +335,28 @@ pub(crate) fn run_rebase(
                 inline_human_text(name)
             );
         }
-        let (rebased_commit, rebased, recorded, conflicted) = report_rebased_release(
-            fork,
-            RebasedRelease {
-                name: &release_name,
-                reference: &reference,
-                onto: &onto,
-                members: &members,
-                shed,
-                before: &before_rebase,
-                shed_unions,
-                unchecked: &unchecked,
-            },
-            bound,
-            last,
+        let (rebased_commit, rebased, rebase_event, conflicted) = put_back_if_unpublished(
+            (fork, &before),
+            (&release_name, &onto),
+            report_rebased_release(
+                fork,
+                RebasedRelease {
+                    name: &release_name,
+                    reference: &reference,
+                    onto: &onto,
+                    members: &members,
+                    shed,
+                    before: &before_rebase,
+                    shed_unions,
+                },
+                last,
+            ),
         )?;
         // After the re-describe, so a failed cleanup cannot leave the rebased
-        // release described with its pre-rebase parents. The cleanup runs
-        // even when the record of the re-describe's event failed; that error
-        // is returned after it, before the drop, with the cleanup's error
-        // added when the cleanup fails too.
+        // release described with its pre-rebase parents. The rebase's event
+        // is appended only once every write the command records is made and
+        // published: after the cleanup, and after the drop of landed members
+        // where there is one.
         let mut originals = tagged;
         for commit in restored
             .iter()
@@ -390,13 +398,17 @@ pub(crate) fn run_rebase(
         let cleaned = match cleaned {
             Ok(cleaned) => cleaned,
             Err(cleanup) => {
-                return Err(match recorded {
-                    Ok(()) => cleanup,
-                    Err(recorded) => recorded.context(format!(
-                        "could not clean up the rebase's copies: {cleanup:#}; before that, \
-                         could not record the rebase"
-                    )),
-                });
+                // The rebase's write is made and published, and nothing is
+                // dropped after a failed cleanup: its event is appended.
+                return Err(
+                    match rebase_event.record(fork, (&release_name, &unchecked), bound) {
+                        Ok(()) => cleanup,
+                        Err(recorded) => recorded.context(format!(
+                            "could not clean up the rebase's copies: {cleanup:#}; then could \
+                             not record the rebase"
+                        )),
+                    },
+                );
             }
         };
         report_tagged_copies(
@@ -406,20 +418,84 @@ pub(crate) fn run_rebase(
             &release_name,
         );
         report_hidden(repo, &release_name, &cleaned.hidden);
-        recorded?;
-        if no_drop {
-            return Ok(members_exit(&conflicted));
-        }
         // What it drops next is dropped from the rebase's own write, so its
-        // event carries the same mark as the rebase's. The members the move
-        // left conflicted go with it: when the drop writes, its report ends
-        // the command and names them.
-        drop_landed_members(
+        // event carries the same mark as the rebase's. The drop's write is
+        // made and published before either event is appended, so a refused
+        // push puts the whole rebase back and records nothing. The members
+        // the move left conflicted go with it: when the drop writes, its
+        // report ends the command and names them.
+        let drop = if no_drop {
+            LandedDrop::Nothing
+        } else {
+            put_back_if_unpublished(
+                (fork, &before),
+                (&release_name, &onto),
+                landed_drop_after_rebase(fork, (&release_name, &destination), last),
+            )?
+        };
+        rebase_event.record(fork, (&release_name, &unchecked), bound)?;
+        finish_landed_drop(
             fork,
-            (&release_name, &destination, &conflicted),
-            (bound, &unchecked, last),
+            (&release_name, drop),
+            (bound, &unchecked, &conflicted),
+            last.as_ref(),
         )
     })
+}
+
+/// `result`, a write the rebase records, the re-describe of the moved
+/// release ([`report_rebased_release`]) or the drop of landed members after
+/// it ([`landed_drop_after_rebase`]), as it is, except where the publish
+/// remote refused that write ([`knives::jj::JjError::Unpublished`]): its
+/// operation was then never committed, no event of the rebase is appended
+/// yet, and every other operation of this rebase after `before`, the
+/// operation the repository was at before its first write, is put back
+/// ([`knives::jj::revert_operations_after`]). Those are the write before the
+/// move, the restore of the pushed release names, the re-describe and the
+/// cleanup of the rebase's copies, each described `knives: <release>: …`,
+/// and the `jj rebase` onto `onto`, which moved the members. So every
+/// bookmark the rebase moved, each member's among them, is where it was
+/// before it, no event records it, and the same command rebases again once
+/// the publish remote takes the push. An operation of another session, and
+/// a working-copy snapshot, are kept. Where the put-back fails, the error
+/// says so: the bookmarks the rebase moved are then not where they were.
+fn put_back_if_unpublished<T>(
+    (fork, before): (&Fork<'_>, &str),
+    (release_name, onto): (&str, &knives::ids::CommitId),
+    result: anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let error = match result {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    let Some(knives::jj::JjError::Unpublished(refused)) =
+        error.downcast_ref::<knives::jj::JjError>()
+    else {
+        return Err(error);
+    };
+    let own = format!("knives: {release_name}: ");
+    let ours = |description: &str, args: Option<&str>| {
+        description.starts_with(&own)
+            || (description.starts_with("rebase ")
+                && args.is_some_and(|args| args.contains(onto.as_str())))
+    };
+    // The release is a name read from the repository.
+    let shown = inline_human_text(release_name);
+    match knives::jj::revert_operations_after(&fork.checkout.path, before, &ours) {
+        Ok(_) => Err(error.context(format!(
+            "{}: the rebase of {shown} onto {} is put back, so every bookmark it moved is where \
+             it was before it",
+            fork.name,
+            onto.short()
+        ))),
+        Err(put_back) => Err(anyhow::anyhow!(
+            "{}: {}; putting the rebase of {shown} onto {} back failed too ({put_back}), so the \
+             bookmarks it moved are not where they were before it, and no event records it",
+            fork.name,
+            refused.facts(),
+            onto.short()
+        )),
+    }
 }
 
 fn frozen_rebase_exit(
@@ -546,6 +622,9 @@ fn shed_stale_bases(
             publish_remote: Some(fork.entry.publish_remote()),
             earlier,
             operation: &format!("knives: {release_name}: {delta}"),
+            // No event records this write: the rebase records the release
+            // it moves, after the move.
+            publication: None,
         },
     )?;
     *last = Some(release::ReportedWrite::read(
@@ -980,22 +1059,84 @@ fn all_landed(
     Ok(true)
 }
 
-/// [`drop_landed_members_in`] over the repository as it is now, opened here.
+/// What the drop of landed members found and did ([`write_landed_drop`]).
+enum LandedDrop {
+    /// No landed member to drop: nothing is written.
+    Nothing,
+    /// The drop refused and wrote nothing ([`keep_the_target`]).
+    Refused,
+    /// The drop's write, made and published, whose event is still to be
+    /// appended ([`finish_landed_drop`]).
+    Written(Box<DroppedWrite>),
+}
+
+/// The drop's write, as [`finish_landed_drop`] records and reports it.
+struct DroppedWrite {
+    pending: PendingEdit,
+    written: knives::jj::ReleaseWritten,
+    /// How many parents the written release has.
+    kept: usize,
+}
+
+/// A write the rebase command made and published, whose edit event is
+/// appended only once every write the command records is made and
+/// published ([`knives::ledger_retention::Publication`]), in the order made.
+struct PendingEdit {
+    /// The repository as the write read it: the event records the bookmarks
+    /// on each parent from it ([`record_edit_event`]).
+    opened: knives::jj::Repo,
+    delta: String,
+    created: knives::ids::CommitId,
+    change: knives::ids::ChangeId,
+    provenance: Vec<(String, knives::ids::CommitId)>,
+    unions: Vec<knives::jj::UnionedFile>,
+}
+
+impl PendingEdit {
+    /// Append the write's edit event of `release`, which ends with
+    /// `unchecked` ([`release::unchecked_suffix`]).
+    fn record(
+        &self,
+        fork: &Fork<'_>,
+        (release, unchecked): (&str, &str),
+        bound: Bound<'_>,
+    ) -> anyhow::Result<()> {
+        record_edit_event(
+            fork,
+            &self.opened,
+            &EditRecord {
+                release,
+                delta: &self.delta,
+                created: &self.created,
+                change: &self.change,
+                provenance: &self.provenance,
+                unions: &self.unions,
+                unchecked,
+                loss_references: &[],
+            },
+            bound,
+        )
+    }
+}
+
+/// [`write_landed_drop`] over the repository as it is now, opened here,
+/// after the rebase moved and re-described the release and before the
+/// rebase's event is appended, so the ledger it reads does not hold that
+/// event yet. The drop does not need it: the write before the move leaves
+/// out every carrier and plain commit of the release ([`shed_stale_bases`]),
+/// so the rebased release reads its members from its parents alone with or
+/// without its event ([`read_release_in_hand`]), and it is the drop's source,
+/// never one of the earlier writes the drop sweeps.
 ///
 /// With no landed tip a parent of the release there is nothing to drop, so
-/// the release's earlier writes are not read, and the rebase's own report
-/// ends the command: the exit is [`members_exit`] of `conflicted`.
-fn drop_landed_members(
+/// the release's earlier writes are not read.
+fn landed_drop_after_rebase(
     fork: &Fork<'_>,
-    (release_name, destination, conflicted): (
-        &str,
-        &RebaseDestination,
-        &[release::ConflictedMember],
-    ),
-    (bound, unchecked, last): (Bound<'_>, &str, &mut Option<release::ReportedWrite>),
-) -> anyhow::Result<Exit> {
+    (release_name, destination): (&str, &RebaseDestination),
+    last: &mut Option<release::ReportedWrite>,
+) -> anyhow::Result<LandedDrop> {
     if destination.landed.is_empty() {
-        return Ok(members_exit(conflicted));
+        return Ok(LandedDrop::Nothing);
     }
     let opened = knives::jj::Repo::open(&fork.checkout.path)?;
     let release_parents = opened.parent_commits(release_name)?;
@@ -1004,18 +1145,46 @@ fn drop_landed_members(
             .local_bookmark_tip(&pull.head_ref_name)
             .is_some_and(|tip| release_parents.contains(&tip))
     }) {
-        return Ok(members_exit(conflicted));
+        return Ok(LandedDrop::Nothing);
     }
     let (ledger, writes) = ledger_and_release_writes(fork, &opened, release_name)?;
-    drop_landed_members_in(
+    write_landed_drop(
         fork,
         (&opened, &ledger, &writes),
-        (release_name, destination, conflicted),
-        (bound, unchecked, last),
+        (release_name, destination),
+        last,
     )
 }
 
-/// Drop the members whose pull requests landed at or before the rebase target.
+/// The drop of landed members as a command's one write
+/// ([`write_landed_drop`]), its event appended as soon as it is made
+/// ([`finish_landed_drop`]).
+fn drop_landed_members_in(
+    fork: &Fork<'_>,
+    (opened, ledger, writes): (&knives::jj::Repo, &[knives::ledger::Entry], &EarlierWrites),
+    (release_name, destination, conflicted): (
+        &str,
+        &RebaseDestination,
+        &[release::ConflictedMember],
+    ),
+    (bound, unchecked, last): (Bound<'_>, &str, &mut Option<release::ReportedWrite>),
+) -> anyhow::Result<Exit> {
+    let drop = write_landed_drop(
+        fork,
+        (opened, ledger, writes),
+        (release_name, destination),
+        last,
+    )?;
+    finish_landed_drop(
+        fork,
+        (release_name, drop),
+        (bound, unchecked, conflicted),
+        last.as_ref(),
+    )
+}
+
+/// Write the drop of the members whose pull requests landed at or before
+/// the rebase target; its event is left to [`finish_landed_drop`].
 ///
 /// Only a member carrying nothing past the target is dropped: a branch with
 /// commits beyond its merged pull request still holds undelivered work, and
@@ -1038,25 +1207,18 @@ fn drop_landed_members(
 /// its member parents and those, and the write keeps its own change over
 /// them ([`ReleaseReading::measured`]). `opened` is the repository as it is
 /// now, `ledger` this repository's ledger, and `writes` the release's
-/// earlier writes read from it. `unchecked` is the mark its event ends with
-/// ([`release::unchecked_suffix`]). The release it writes is read through
-/// one opening as soon as the write is done ([`release::ReportedWrite`]) and
-/// left in `last`, the command's last write, so a step after the write that
-/// fails still leaves it there.
-/// `conflicted` are the members the rebase before it moved and left
-/// conflicted, read once after the move; where the drop writes, its report
-/// ends the command and names them. It gives the exit: [`Exit::Incomplete`]
-/// where it refuses, else [`members_exit`] of `conflicted`.
-fn drop_landed_members_in(
+/// earlier writes read from it. The write's commit is published before the
+/// operation that moves the release to it is committed, so a refused push
+/// moves nothing ([`knives::jj::JjError::Unpublished`]). The release it
+/// writes is read through one opening as soon as the write is done
+/// ([`release::ReportedWrite`]) and left in `last`, the command's last write,
+/// so a step after the write that fails still leaves it there.
+fn write_landed_drop(
     fork: &Fork<'_>,
     (opened, ledger, writes): (&knives::jj::Repo, &[knives::ledger::Entry], &EarlierWrites),
-    (release_name, destination, conflicted): (
-        &str,
-        &RebaseDestination,
-        &[release::ConflictedMember],
-    ),
-    (bound, unchecked, last): (Bound<'_>, &str, &mut Option<release::ReportedWrite>),
-) -> anyhow::Result<Exit> {
+    (release_name, destination): (&str, &RebaseDestination),
+    last: &mut Option<release::ReportedWrite>,
+) -> anyhow::Result<LandedDrop> {
     let repo = &fork.name;
     let entry = fork.entry;
     let path = &fork.checkout.path;
@@ -1096,7 +1258,7 @@ fn drop_landed_members_in(
         dropped.push((tip, pull));
     }
     if dropped.is_empty() {
-        return Ok(members_exit(conflicted));
+        return Ok(LandedDrop::Nothing);
     }
     let shown_release = inline_human_text(release_name);
     let Some((kept, delta)) = keep_the_target(
@@ -1106,13 +1268,16 @@ fn drop_landed_members_in(
         dropped,
     )?
     else {
-        return Ok(Exit::Incomplete);
+        return Ok(LandedDrop::Refused);
     };
     if delta.is_empty() {
-        return Ok(members_exit(conflicted));
+        return Ok(LandedDrop::Nothing);
     }
     let provenance = release::parent_sources(opened, entry, &entry.release_scheme(), &kept)?;
     let message = release::composition_message(release_name, &provenance, &delta);
+    // The repository as the write reads it, whose bookmarks on each parent
+    // the drop's event records.
+    let read = knives::jj::Repo::open(path)?;
     let written = knives::jj::write_release(
         path,
         &knives::jj::ReleaseWrite {
@@ -1124,37 +1289,59 @@ fn drop_landed_members_in(
             publish_remote: Some(entry.publish_remote()),
             earlier: writes.commits(),
             operation: &format!("knives: {release_name}: {delta}"),
+            publication: Some(Publication::of(fork, Namespace::Edits)),
         },
     )?;
-    let dropped = &*last.insert(release::ReportedWrite::read(path, written.commit.clone()));
-    record_edit_event(
-        fork,
-        opened,
-        &EditRecord {
-            release: release_name,
-            delta: &delta,
-            created: &written.commit,
-            change: &written.change,
-            provenance: &provenance,
-            unions: &written.unions,
-            unchecked,
-            loss_references: &[],
+    *last = Some(release::ReportedWrite::read(path, written.commit.clone()));
+    Ok(LandedDrop::Written(Box::new(DroppedWrite {
+        pending: PendingEdit {
+            opened: read,
+            delta,
+            created: written.commit.clone(),
+            change: written.change.clone(),
+            provenance,
+            unions: written.unions.clone(),
         },
-        bound,
-    )?;
+        written,
+        kept: kept.len(),
+    })))
+}
+
+/// Append the event of the drop's write, where it wrote one, and report it:
+/// the release's parents, the commit it replaced, and its conflict report,
+/// which names `conflicted`, the members a move before it left conflicted.
+/// `last` is the command's last write, the drop's where it wrote. It gives
+/// the exit: [`Exit::Incomplete`] where the drop refused, else
+/// [`members_exit`] of `conflicted`.
+fn finish_landed_drop(
+    fork: &Fork<'_>,
+    (release_name, drop): (&str, LandedDrop),
+    (bound, unchecked, conflicted): (Bound<'_>, &str, &[release::ConflictedMember]),
+    last: Option<&release::ReportedWrite>,
+) -> anyhow::Result<Exit> {
+    let dropped = match drop {
+        LandedDrop::Nothing => return Ok(members_exit(conflicted)),
+        LandedDrop::Refused => return Ok(Exit::Incomplete),
+        LandedDrop::Written(dropped) => dropped,
+    };
+    let repo = &fork.name;
+    dropped
+        .pending
+        .record(fork, (release_name, unchecked), bound)?;
     // The delta names the forge's head branches; the ledger keeps it raw.
     println!(
-        "{repo}: {shown_release} now has {} parent(s): {}",
-        kept.len(),
-        inline_human_text(&delta)
+        "{repo}: {} now has {} parent(s): {}",
+        inline_human_text(release_name),
+        dropped.kept,
+        inline_human_text(&dropped.pending.delta)
     );
-    report_replaced(repo, release_name, &written);
+    report_replaced(repo, release_name, &dropped.written);
     println!(
         "{}",
         release::rebase_conflict_report(
             (repo, release_name),
-            dropped.conflicts(),
-            &written.unions,
+            last.map_or(Ok(&[][..]), release::ReportedWrite::conflicts),
+            &dropped.pending.unions,
             conflicted
         )
     );
@@ -1277,30 +1464,27 @@ struct RebasedRelease<'a> {
     before: &'a knives::ids::CommitId,
     /// The release logs the shed write unioned before the rebase.
     shed_unions: Vec<knives::jj::UnionedFile>,
-    /// The mark the rebase's event ends with ([`release::unchecked_suffix`]).
-    unchecked: &'a str,
 }
 
 /// Re-describe the rebased release so the recorded provenance names the
 /// rewritten parents, writing in the same operation the union of each release
-/// log the rebase left conflicted, record its event, and report what moved.
-/// The release it writes is read through one opening as soon as the write is
-/// done ([`release::ReportedWrite`]) and left in `last`, the command's last
-/// write, so a step after the write that fails still leaves it there; it
-/// gives that write's commit, its reading, the record's result, and the
-/// members the move left conflicted ([`conflicted_moved_members`]), which
-/// its report names. A failed record stops neither the report nor the
-/// caller's cleanup of the rebase's copies: the caller returns its error
-/// after that cleanup.
+/// log the rebase left conflicted, and report what moved. The re-describe is
+/// published before its operation is committed; its event is the caller's to
+/// append once every write of the command is made and published. The release
+/// it writes is read through one opening as soon as the write is done
+/// ([`release::ReportedWrite`]) and left in `last`, the command's last write,
+/// so a step after the write that fails still leaves it there; it gives that
+/// write's commit, its reading, its event still to append, and the members
+/// the move left conflicted ([`conflicted_moved_members`]), which its report
+/// names.
 fn report_rebased_release<'w>(
     fork: &Fork<'_>,
     rebased: RebasedRelease<'_>,
-    bound: Bound<'_>,
     last: &'w mut Option<release::ReportedWrite>,
 ) -> anyhow::Result<(
     knives::ids::CommitId,
     &'w release::ReportedWrite,
-    anyhow::Result<()>,
+    PendingEdit,
     Vec<release::ConflictedMember>,
 )> {
     let repo = &fork.name;
@@ -1314,11 +1498,17 @@ fn report_rebased_release<'w>(
     let conflicted = conflicted_moved_members(&reopened, &provenance, rebased.members)?;
     let delta = format!("rebased onto {}", rebased.reference);
     let message = release::composition_message(rebased.name, &provenance, &delta);
+    // The re-describe is the write the rebase records: it is published
+    // before its operation is committed, and a refusal puts the rebase back
+    // ([`put_back_if_unpublished`]).
     let (described, described_unions) = knives::jj::describe_release(
         path,
         (&created, rebased.before),
-        &message,
-        &format!("knives: {}: record rebased provenance", rebased.name),
+        (
+            &message,
+            &format!("knives: {}: record rebased provenance", rebased.name),
+        ),
+        Some(Publication::of(fork, Namespace::Edits)),
     )?;
     let written = &*last.insert(release::ReportedWrite::read(path, described.clone()));
     let unions = rebase_unions(
@@ -1332,21 +1522,6 @@ fn report_rebased_release<'w>(
     // branch from a stranger.
     // `describe` keeps the change id the rebased release already had.
     let change = reopened.change_id_of(created.as_str())?;
-    let recorded = record_edit_event(
-        fork,
-        &reopened,
-        &EditRecord {
-            release: rebased.name,
-            delta: &delta,
-            created: &described,
-            change: &change,
-            provenance: &provenance,
-            unions: &unions,
-            unchecked: rebased.unchecked,
-            loss_references: &[],
-        },
-        bound,
-    );
     let stale_bases = if rebased.shed > 0 {
         format!(", {} stale base parent(s) shed", rebased.shed)
     } else {
@@ -1370,7 +1545,15 @@ fn report_rebased_release<'w>(
             &conflicted
         )
     );
-    Ok((described, written, recorded, conflicted))
+    let pending = PendingEdit {
+        opened: reopened,
+        delta,
+        created: described.clone(),
+        change,
+        provenance,
+        unions,
+    };
+    Ok((described, written, pending, conflicted))
 }
 
 /// Each member the move rebased whose new tip holds a conflict, with that
