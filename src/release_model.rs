@@ -2623,7 +2623,7 @@ pub fn last_series_cut(entries: &[Entry], entry: &RepoEntry) -> Option<RecordedC
 /// the write that left it out ([`Self::left_out`],
 /// [`crate::commands::release::uncarried_recorded_members`]).
 #[derive(Debug)]
-pub struct CompositionBaseline {
+pub struct CompositionBaseline<'a> {
     pub previous_cut: Option<RecordedCut>,
     /// The newest recorded write of the newest release that the ledger
     /// records in the series, `except` aside: the first of [`Self::writes`].
@@ -2665,18 +2665,26 @@ pub struct CompositionBaseline {
     /// write that recorded them lost. A write past the end of the list keeps
     /// none.
     pub loss_references: Vec<Vec<CommitId>>,
+    /// The events of [`Self::writes`], in the same order, borrowed rather
+    /// than copied: the stand-in rule reads their exact text and parent
+    /// labels, including records made before loss references existed.
+    pub events: Vec<&'a Entry>,
+    /// The selected release scheme: a fixed branch never has a stand-in.
+    pub scheme: ReleaseScheme,
 }
 
-impl CompositionBaseline {
+impl<'a> CompositionBaseline<'a> {
     /// The baseline of a cut of the series `entry` selects. `except` is the
     /// name that `cut NAME --at` records: no write of it is its own
     /// baseline.
-    pub fn read(entries: &[Entry], entry: &RepoEntry, except: Option<&str>) -> Self {
+    pub fn read(entries: &'a [Entry], entry: &RepoEntry, except: Option<&str>) -> Self {
         let scheme = entry.release_scheme();
         let mut writes = Vec::new();
         let mut afresh = Vec::new();
         let mut loss_references = Vec::new();
+        let mut events = Vec::new();
         for (name, event, write) in series_write_events(entries, &scheme, except) {
+            events.push(event);
             afresh.push(write.kind == RecordedWriteKind::Edit && composes_afresh(event));
             loss_references.push(
                 event
@@ -2700,6 +2708,8 @@ impl CompositionBaseline {
             read_against: None,
             composes_afresh: afresh,
             loss_references,
+            events,
+            scheme,
         }
     }
 
@@ -2745,6 +2755,156 @@ impl CompositionBaseline {
                         .is_none_or(|kept| kept.get(*at) == Some(&true))
             })
             .map(|(_, write)| write)
+    }
+
+    /// The held write that proves the absent cut `listing`'s composition,
+    /// only when all seven stand-in conditions hold.
+    ///
+    /// The ledger must identify a clean cut on a dated or named series,
+    /// with at least one unbookmarked parent (not a first cut), and the
+    /// immediately preceding write of an older release must be held with
+    /// exactly those parents in order. Any other exact-parent write must be
+    /// the write that this adopt both replaces and measures its fix against;
+    /// the cut must have been held to that recorded fix. Every other older
+    /// write must be ruled out as a rebased release by the same unordered
+    /// member matching as [`parents_match`]. Missing or ambiguous evidence
+    /// proves nothing. This is the one stand-in decision for all readers.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one function must decide all seven stand-in conditions together"
+    )]
+    pub fn stand_in<'b>(
+        &'b self,
+        repo: &Repo,
+        listing: &'b RecordedCut,
+    ) -> Result<Option<StandIn<'b>>, jj::JjError> {
+        if matches!(self.scheme, ReleaseScheme::Fixed(_)) {
+            return Ok(None);
+        }
+        let Some(at) = self.writes.iter().position(|write| write == listing) else {
+            return Ok(None);
+        };
+        let Some(event) = self.events.get(at) else {
+            return Ok(None);
+        };
+        // A carrier parent, of any release's label, is a parent the event
+        // records as no member: W must record none.
+        if listing.kind != RecordedWriteKind::Cut
+            || event.parents.is_empty()
+            || listing.member_parents().count() != listing.parents.len()
+            || event.parents.len() != listing.parents.len()
+            || [
+                "; unchecked:",
+                "; union:",
+                "; recorded: composed outside knives",
+            ]
+            .iter()
+            .any(|mark| event.text.contains(mark))
+            || !event
+                .parents
+                .iter()
+                .any(|parent| parent.branches.is_empty())
+        {
+            return Ok(None);
+        }
+        let Some(held) = self.writes.get(at + 1) else {
+            return Ok(None);
+        };
+        let older = self
+            .scheme
+            .cut_key(&held.name)
+            .zip(self.scheme.cut_key(&listing.name))
+            .is_some_and(|(held, listing)| held < listing);
+        if !older {
+            return Ok(None);
+        }
+        let Ok(parents) = repo.parent_commits(held.commit.as_str()) else {
+            return Ok(None);
+        };
+        if parents != listing.parents {
+            return Ok(None);
+        }
+        let Some(adopt) = self.events.get(at + 1) else {
+            return Ok(None);
+        };
+        let mut fix_checked = false;
+        let mut changes = Vec::new();
+        for other in self.writes.iter().skip(at + 2) {
+            if other.parents == listing.parents {
+                let Some(replaced) = adopt_replaced_text(adopt, &held.name) else {
+                    return Ok(None);
+                };
+                let Some((replaced, measured)) = replaced.split_once("; measured against ") else {
+                    return Ok(None);
+                };
+                let expected = format!("the recorded {} {}", other.kind, other.commit.short());
+                if replaced != other.commit.short()
+                    || !measured
+                        .strip_prefix(&expected)
+                        .is_some_and(|rest| rest.starts_with("; "))
+                    || adopt.fix_files.is_empty()
+                {
+                    return Ok(None);
+                }
+                let fix = format!(
+                    "the fix by hand of {}'s adopt {}",
+                    held.name,
+                    held.commit.short()
+                );
+                if event.text.contains(&fix)
+                    || event.text.split("; ").any(|part| {
+                        part.starts_with("not held against ")
+                            && (!part.contains(" adopt(s) this repository does not hold: ")
+                                || part
+                                    .split_once("does not hold: ")
+                                    .is_none_or(|(_, commits)| {
+                                        commits.split(", ").any(|commit| {
+                                            held.commit.as_str().starts_with(commit)
+                                                || commit.starts_with(held.commit.short())
+                                        })
+                                    }))
+                    })
+                {
+                    return Ok(None);
+                }
+                fix_checked = true;
+                continue;
+            }
+            if other.member_parents().count() != parents.len() {
+                continue;
+            }
+            // Like parents_match, compare change ids without regard to
+            // order. Unlike its ordinary reading, absent parents prove
+            // nothing: only a held foreign change rules this write out.
+            if changes.is_empty() {
+                for parent in &parents {
+                    let change = match repo.change_id_of(parent.as_str()) {
+                        Ok(change) => change,
+                        Err(jj::JjError::Revision { .. }) => return Ok(None),
+                        Err(error) => return Err(error),
+                    };
+                    changes.push(change);
+                }
+            }
+            let mut foreign = false;
+            for parent in other.member_parents() {
+                let Ok(change) = repo.change_id_of(parent.as_str()) else {
+                    continue;
+                };
+                if !changes.contains(&change) {
+                    foreign = true;
+                    break;
+                }
+            }
+            if !foreign {
+                return Ok(None);
+            }
+        }
+        Ok(Some(StandIn {
+            listing,
+            held,
+            fix_checked,
+        }))
     }
 
     /// The write that left `member`, a commit this repository holds, out of
@@ -2827,6 +2987,18 @@ impl CompositionBaseline {
         self.read_against = Some(repo.in_history_of(&commits, commit)?);
         Ok(())
     }
+}
+
+/// The two writes and the fix evidence proved by
+/// [`CompositionBaseline::stand_in`]; never a waiver of a member's lines.
+#[derive(Debug, Clone, Copy)]
+pub struct StandIn<'a> {
+    /// The absent listing cut whose event supplies the ordered parents.
+    pub listing: &'a RecordedCut,
+    /// The held write with those same parents and the proven composition.
+    pub held: &'a RecordedCut,
+    /// Whether another exact-parent write required the recorded fix check.
+    pub fix_checked: bool,
 }
 
 /// Which recorded write left a recorded member out of the writes of a series

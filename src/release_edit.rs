@@ -887,8 +887,9 @@ fn edit_release(
 /// tip built on it is checked for each line of the old tip that the
 /// candidate lacks too, read against the newest recorded write that lists
 /// that tip ([`replaced_tip_losses`]); where this repository does not hold
-/// that write, the advance names its fetch, writes nothing and exits 3,
-/// whatever `--allow-loss` gives. Where the checks count a line that the
+/// that write and no stand-in proves its composition, the advance names
+/// its fetch, writes nothing and exits 3, whatever `--allow-loss` gives.
+/// Where the checks count a line that the
 /// write would lose, the edit names each path, member and line and
 /// the remedy, writes nothing, and exits 3 ([`refusal_lines`]). With
 /// `--allow-loss` it writes the candidate, names the same lines as lost
@@ -939,12 +940,13 @@ fn apply_edit(
         operation: &operation,
     };
     let candidate = knives::jj::edit_candidate(&fork.checkout.path, &write)?;
-    let (mut losses, bases) = edit_losses(context, &candidate, (&provenance, &done.brought))?;
+    let (mut losses, mut bases) = edit_losses(context, &candidate, (&provenance, &done.brought))?;
     // An advance loses the lines of each old tip that it replaces with a tip
     // built on it that the candidate lacks, beside R11's count of the new
     // tip: they join its losses, and the tips become loss references.
     let references = match replaced_tip_losses(context, &candidate, (&provenance, done))? {
         Ok(tips) => {
+            bases.extend(tips.readings);
             losses.extend(tips.losses);
             tips.references
         }
@@ -1250,6 +1252,8 @@ struct ReplacedTips {
     /// write is and one holds in its history: its loss references
     /// ([`knives::release_model::superseded_tips`]).
     references: Vec<CommitId>,
+    /// Evidence lines of old tips read through the shared stand-in rule.
+    readings: Vec<String>,
 }
 
 /// Each line of an old tip O of a member that `done`, an `advance`,
@@ -1269,8 +1273,9 @@ struct ReplacedTips {
 /// reference of the write. A tip that no new tip holds in its history, as
 /// one that `--from` names for a branch rebuilt with `jj duplicate`, is not
 /// read: no member of the write carries it. `Err` is the refusal where this
-/// repository does not hold O's reference: it names that write and its
-/// fetch, as the gate names an unread member, and no `--allow-loss` lets
+/// repository does not hold O's reference and no stand-in proves its
+/// composition: it names that write and its fetch, as the gate names an
+/// unread member, and no `--allow-loss` lets
 /// the write through ([`unread_tip_lines`]).
 fn replaced_tip_losses(
     context: &EditContext<'_>,
@@ -1281,6 +1286,7 @@ fn replaced_tip_losses(
     let mut tips = ReplacedTips {
         losses: Vec::new(),
         references: Vec::new(),
+        readings: Vec::new(),
     };
     let replaced: Vec<(&CommitId, &CommitId)> = done
         .brought
@@ -1310,10 +1316,14 @@ fn replaced_tip_losses(
         if !lines.lost.iter().any(lost_by_write) {
             continue;
         }
-        let baseline: &CompositionBaseline = baseline.get_or_insert_with(&read_baseline);
+        let baseline = baseline.get_or_insert_with(&read_baseline);
         let read = release::read_against_reference(opened, baseline, (old, &base), &mut lines)?;
         let unread = match read {
             release::ReferenceReading::Read => None,
+            release::ReferenceReading::StandIn(stand_in) => {
+                tips.readings.push(release::stand_in_line(old, stand_in));
+                None
+            }
             release::ReferenceReading::Unread(write) => Some(write),
             // A write that lists the tip, with nothing read against it, is
             // the newest write, which this repository does not hold.

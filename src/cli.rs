@@ -763,7 +763,10 @@ pub enum ReleaseAction {
     /// whichever write the commit follows, never against the commit itself:
     /// a line that write already lacked is carried forward, and a line it
     /// held that the commit lacks is the member's. Where this repository
-    /// does not hold that write, the cut is refused and names its fetch. A
+    /// does not hold that write, the cut is refused and names its fetch,
+    /// unless the dated or series cut's ledger evidence proves a held
+    /// stand-in with the same composition (releases.md, "An absent listing
+    /// cut"). A descendant-only listing never stands in. A
     /// member of the previous cut or of the newest recorded write (a member
     /// parent of that write, or a member that its record keeps through its
     /// carrier: one its carrier holds and the release's base does not, as
@@ -1033,9 +1036,10 @@ pub enum ReleaseAction {
     /// that the advance replaces with a tip built on it, which the written
     /// release lacks, is lost too: the old tip is read from its own base
     /// against the newest recorded write that lists it, so a line that write
-    /// already lacked is not lost again, and where this repository does not
-    /// hold that write the advance is refused, names its fetch and writes
-    /// nothing, whatever `--allow-loss` gives.
+    /// already lacked is not lost again. Where this repository does not
+    /// hold that write and the same seven-condition rule as the cut's
+    /// proves no stand-in, the advance is refused, names its fetch and
+    /// writes nothing, whatever `--allow-loss` gives.
     Advance {
         /// Branches to advance. Empty means every member that has advanced.
         branches: Vec<String>,

@@ -28,7 +28,7 @@ use crate::ids::{
     is_our_dated_cut, is_our_release, is_release_name,
 };
 use crate::jj::{self, Repo};
-use crate::ledger::{Entry, Kind, Ledger, RecordedParent};
+use crate::ledger::{Entry, Kind, Ledger, RecordedParent, inline_human_text};
 use crate::own_lines::{Lost, LostKind, MemberLines, Reading, SkippedRange};
 use crate::pins::{Pin, PinKind};
 use crate::release_model::{
@@ -4887,6 +4887,9 @@ pub struct CutAudit {
     /// `--allow-drop` lets it through.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unread: Vec<(String, CommitId)>,
+    /// Evidence lines for members read through a proven stand-in.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stand_ins: Vec<String>,
     /// Each member's own lines against the cut, carried or not, each from its
     /// fork point with the upstream trunk ([`audit_cut`]): what the cut
     /// lacks of them, and the lines it holds only by their words.
@@ -4973,11 +4976,12 @@ pub struct AuditContext<'a> {
     /// release in hand that no knives write measured, read their members
     /// against. A member that no write lists carries nothing forward, as for
     /// a record of a release cut outside knives; one whose write this
-    /// repository does not hold is unread where it lacks a line
-    /// ([`CutAudit::unread`]). `None`: every member's are carried forward
+    /// repository does not hold is unread where it lacks a line and the
+    /// stand-in rule proves no held reference ([`CutAudit::unread`]).
+    /// `None`: every member's are carried forward
     /// from `previous`, as for a cut, whose members all come from the
     /// release it duplicates.
-    pub forward_members: Option<&'a CompositionBaseline>,
+    pub forward_members: Option<&'a CompositionBaseline<'a>>,
     /// The upstream trunk's tip. Each member's own change is the diff from
     /// its base against it ([`Repo::change_base`], [`Repo::release_base`])
     /// to its tip (spec R6), so the trunk's commits after the member's fork
@@ -5254,9 +5258,10 @@ impl CutSubject<'_> {
 /// write instead, the newest recorded write that lists it
 /// ([`member_reference`]); a member that no write lists carries nothing
 /// forward, and one that lacks a line where this repository does not hold
-/// that write is unread ([`CutAudit::unread`]), never read against an older
-/// write. A member whose every lost line is otherwise carried forward reads
-/// unresolved. Each parent the trunk holds (`context.trunk_parents`) is read
+/// that write is unread ([`CutAudit::unread`]) unless the single stand-in
+/// rule proves a held write's composition. A member whose every lost line
+/// is otherwise carried forward reads unresolved. Each parent the trunk
+/// holds (`context.trunk_parents`) is read
 /// beside the members, from `context.trunk_parent_base`.
 ///
 /// The drift is what changed since `context.drift_from`, the release the
@@ -5313,16 +5318,21 @@ pub fn audit_cut(
         // instead (`context.forward_members`): the newest recorded write
         // that lists it, so a line that write already lacked is carried
         // forward whichever write the subject follows. Where this repository
-        // does not hold that write, nothing older stands in for it: a member
-        // that lacks a line is unread.
+        // does not hold that write, only the seven-condition stand-in rule
+        // can prove a held reference; otherwise a lacking member is unread.
         let mut unread = None;
         if matches!(lines.reading, Reading::Missing | Reading::Inconclusive) {
             let reference = context
                 .forward_members
-                .map(|baseline| member_reference(&opened, baseline, tip));
+                .map(|baseline| member_reference(&opened, baseline, tip))
+                .transpose()?;
             let from = match reference {
                 None => context.previous,
                 Some(MemberReference::Held(write)) => Some(&write.commit),
+                Some(MemberReference::StandIn(stand_in)) => {
+                    audit.stand_ins.push(stand_in_line(tip, stand_in));
+                    Some(&stand_in.held.commit)
+                }
                 Some(MemberReference::Absent(write)) => {
                     unread = Some(write.commit.clone());
                     None
@@ -5684,6 +5694,8 @@ pub struct RecordedMember {
 /// A recorded member that the subject lacks a line of, read against the
 /// newest recorded write that lists it, which this repository does not
 /// hold and which is not the newest write ([`member_reference`]).
+///
+/// No stand-in proves that write's composition.
 #[derive(Debug, PartialEq, Eq)]
 pub struct UnreadMember {
     pub member: RecordedMember,
@@ -5795,6 +5807,8 @@ pub struct CompositionCheck {
     /// subject is refused, naming each such write and its fetch. No
     /// `--allow-drop` names one: none is a drop.
     pub unread: Vec<UnreadMember>,
+    /// Evidence lines for members read through a proven stand-in.
+    pub stand_ins: Vec<String>,
     /// The recorded members that the subject lacks a line of, that no member
     /// of the release being checked is, stands for or holds, and whose drop
     /// nothing here proves, as whether a write left each out needs a member
@@ -6378,7 +6392,7 @@ fn fix_baseline(
 /// its baseline records, the previous cut's and the newest write's.
 #[derive(Debug)]
 pub struct CompositionDelta<'a> {
-    pub baseline: &'a CompositionBaseline,
+    pub baseline: &'a CompositionBaseline<'a>,
     /// The cut's parents, for identity, rewrite and same-tree fast paths.
     pub parents: &'a [CommitId],
     /// Every member of the release being checked, by the rule of the
@@ -6470,8 +6484,8 @@ pub struct CompositionDelta<'a> {
 /// its drop without carrying any of its lines.
 /// A member that lacks a line where this repository does not hold that
 /// write, and that write is not the newest one, is unread
-/// ([`CompositionCheck::unread`]): nothing older stands in for it. A
-/// recorded commit this repository cannot resolve counts as dropped:
+/// ([`CompositionCheck::unread`]) unless the stand-in rule proves its
+/// composition. A recorded commit this repository cannot resolve counts as dropped:
 /// unverifiable must not read as carried. So does the newest write itself:
 /// a subject held against a write this repository does not hold is refused
 /// ([`CompositionCheck::absent_write`]), never held to less.
@@ -6618,7 +6632,7 @@ pub fn uncarried_recorded_members(
 /// forward, as the audit carries it ([`audit_cut`]): a subject is held to
 /// the members the writes recorded, never to more than the write
 /// that last listed each held of it. Where this repository does not hold
-/// that write, nothing older stands in for it: the member is unread
+/// that write and no stand-in proves its composition, the member is unread
 /// ([`member_reference`]). `None` where `check` holds the member now;
 /// otherwise the member and its reading, to be judged by that reading.
 fn read_lacking_member(
@@ -6650,19 +6664,23 @@ fn read_lacking_member(
             return Ok(None);
         }
     }
-    if let ReferenceReading::Unread(write) =
-        read_against_reference(repo, baseline, (member, base), &mut lines)?
-    {
-        check.unread.push(UnreadMember {
-            member: recorded,
-            release: write.name.clone(),
-            write: RecordedWrite {
-                kind: write.kind,
-                commit: write.commit.clone(),
-            },
-        });
-        check.members.push(lines);
-        return Ok(None);
+    match read_against_reference(repo, baseline, (member, base), &mut lines)? {
+        ReferenceReading::Unread(write) => {
+            check.unread.push(UnreadMember {
+                member: recorded,
+                release: write.name.clone(),
+                write: RecordedWrite {
+                    kind: write.kind,
+                    commit: write.commit.clone(),
+                },
+            });
+            check.members.push(lines);
+            return Ok(None);
+        }
+        ReferenceReading::StandIn(stand_in) => {
+            check.stand_ins.push(stand_in_line(member, stand_in));
+        }
+        ReferenceReading::Read | ReferenceReading::Nothing => {}
     }
     Ok(Some((recorded, lines)))
 }
@@ -6727,7 +6745,7 @@ fn ledger_drop<'b>(
     delta: &CompositionDelta<'b>,
     member: &CommitId,
 ) -> Result<LedgerDrop<'b>, jj::JjError> {
-    let baseline: &'b CompositionBaseline = delta.baseline;
+    let baseline = delta.baseline;
     let mut listed = false;
     for write in baseline.previous_cut.iter().chain(&baseline.newest_write) {
         if write.lists(repo, Some(delta.base), member)? {
@@ -6763,6 +6781,9 @@ enum MemberReference<'b> {
     /// repository holds: a line of the member that it already lacked is
     /// carried forward.
     Held(&'b RecordedCut),
+    /// The absent listing write's composition proved from its event and a
+    /// held write by the one seven-condition rule.
+    StandIn(crate::release_model::StandIn<'b>),
     /// That write, which this repository does not hold, and which is not the
     /// newest write: nothing here can tell which of the member's lines it
     /// lacked, and no older write stands in for it.
@@ -6778,17 +6799,17 @@ enum MemberReference<'b> {
 /// recorded write of `baseline` that lists it
 /// ([`CompositionBaseline::listing_write`]), chosen among every recorded
 /// write of the series whether or not this repository holds its commit, so
-/// a member is never read against an older write where the clone lacks
-/// that one ([`MemberReference`]).
+/// a member is read against an older write only where the single stand-in
+/// rule proves that it names the absent cut's composition ([`MemberReference`]).
 fn member_reference<'b>(
     repo: &Repo,
-    baseline: &'b CompositionBaseline,
+    baseline: &'b CompositionBaseline<'_>,
     member: &CommitId,
-) -> MemberReference<'b> {
+) -> Result<MemberReference<'b>, jj::JjError> {
     let Some(write) = baseline.listing_write(member) else {
-        return MemberReference::CarriesNothing;
+        return Ok(MemberReference::CarriesNothing);
     };
-    if repo.resolve_commit(write.commit.as_str()).is_ok() {
+    Ok(if repo.resolve_commit(write.commit.as_str()).is_ok() {
         MemberReference::Held(write)
     } else if baseline
         .newest_write
@@ -6796,9 +6817,11 @@ fn member_reference<'b>(
         .is_some_and(|newest| newest.commit == write.commit)
     {
         MemberReference::CarriesNothing
+    } else if let Some(stand_in) = baseline.stand_in(repo, write)? {
+        MemberReference::StandIn(stand_in)
     } else {
         MemberReference::Absent(write)
-    }
+    })
 }
 
 /// How [`read_against_reference`] read a recorded member's lines against
@@ -6809,6 +6832,9 @@ pub enum ReferenceReading<'b> {
     /// this repository holds: each line of the member that the write already
     /// lacked is carried forward in the reading.
     Read,
+    /// Read against the held write whose composition the absent listing
+    /// cut's event proves, with its evidence for the caller's report.
+    StandIn(crate::release_model::StandIn<'b>),
     /// That write, which this repository does not hold, and which is not
     /// the newest write: nothing here can tell which of the member's lines
     /// it lacked, and no older write stands in for it, so the member is
@@ -6834,19 +6860,41 @@ pub enum ReferenceReading<'b> {
 /// built on it by it, so both are held to the same write.
 pub fn read_against_reference<'b>(
     repo: &Repo,
-    baseline: &'b CompositionBaseline,
+    baseline: &'b CompositionBaseline<'_>,
     (member, base): (&CommitId, &CommitId),
     lines: &mut MemberLines,
 ) -> Result<ReferenceReading<'b>, jj::JjError> {
-    Ok(match member_reference(repo, baseline, member) {
+    Ok(match member_reference(repo, baseline, member)? {
         MemberReference::Held(write) => {
             let held = repo.member_lines(&lines.label, (base, member), &write.commit)?;
             lines.carry_forward(&held);
             ReferenceReading::Read
         }
+        MemberReference::StandIn(stand_in) => {
+            let held = repo.member_lines(&lines.label, (base, member), &stand_in.held.commit)?;
+            lines.carry_forward(&held);
+            ReferenceReading::StandIn(stand_in)
+        }
         MemberReference::Absent(write) => ReferenceReading::Unread(write),
         MemberReference::CarriesNothing => ReferenceReading::Nothing,
     })
+}
+
+/// One short evidence line for the cut's and advance's reading. All ids
+/// come from the ledger or repository, so they are escaped as human text.
+pub fn stand_in_line(member: &CommitId, stand_in: crate::release_model::StandIn<'_>) -> String {
+    let fix = if stand_in.fix_checked {
+        "recorded fix checked, no waiver"
+    } else {
+        "no replaced write needs a fix check"
+    };
+    format!(
+        "  {} read against {} for absent listing cut {}: the cut's recorded parents equal \
+         the held write's parents in order; {fix}",
+        inline_human_text(member.short()),
+        inline_human_text(stand_in.held.commit.short()),
+        inline_human_text(stand_in.listing.commit.short()),
+    )
 }
 
 /// What carries a recorded member that is neither a parent nor reached by
@@ -8024,6 +8072,7 @@ mod members_tests {
             members: Vec::new(),
             unresolved: Vec::new(),
             unread: Vec::new(),
+            stand_ins: Vec::new(),
         };
 
         let rendered = render_members(&report(Some(audit)));
@@ -8120,6 +8169,7 @@ mod members_tests {
                 members: Vec::new(),
                 unresolved: Vec::new(),
                 unread: Vec::new(),
+                stand_ins: Vec::new(),
             }),
             false_parent_lines: Vec::new(),
             notes: Vec::new(),

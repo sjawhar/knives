@@ -1322,6 +1322,8 @@ impl Withdrawal {
             composes_afresh: Vec::new(),
             // Only the write's own members are asked, each listed by it.
             loss_references: Vec::new(),
+            events: Vec::new(),
+            scheme: gate.entry.release_scheme(),
         };
         let check = release::uncarried_recorded_members(
             gate.opened,
@@ -2125,6 +2127,9 @@ fn report_cut_audit(
     ),
     lost: &[release::LostMember],
 ) -> Option<Exit> {
+    for line in &audit.stand_ins {
+        println!("{line}");
+    }
     for name in &audit.carried {
         println!("{}", release::carried_row(name, carried_from));
     }
@@ -2238,7 +2243,7 @@ impl CutLock {
 struct CompositionGate<'a> {
     /// What the cut subject is held against, read from the fork's ledger
     /// ([`Self::read_baseline`]).
-    baseline: CompositionBaseline,
+    baseline: CompositionBaseline<'a>,
     /// The release cut outside knives that `cut NAME --at` records: NAME and
     /// the commit it is recorded at. `None` for a cut knives writes, and for
     /// the fixed branch's published composition that a cut records.
@@ -2298,11 +2303,11 @@ impl CompositionGate<'_> {
     /// the series holds ([`release::adopted_fixes`]), held against the
     /// series' writes ([`knives::release_model::series_writes`]), read in
     /// `opened` with `tips`.
-    fn read_baseline(
+    fn read_baseline<'a>(
         (opened, entry): (&knives::jj::Repo, &knives::config::RepoEntry),
-        (ledger, tips): (&[knives::ledger::Entry], &knives::detect::BookmarkTips),
+        (ledger, tips): (&'a [knives::ledger::Entry], &knives::detect::BookmarkTips),
         record: Option<(&str, &CommitId)>,
-    ) -> anyhow::Result<(CompositionBaseline, release::SeriesFixes)> {
+    ) -> anyhow::Result<(CompositionBaseline<'a>, release::SeriesFixes)> {
         let except = record.map(|(name, _)| name);
         let baseline = CompositionBaseline::read(ledger, entry, except);
         let writes = knives::release_model::series_writes(ledger, &entry.release_scheme(), except);
@@ -2681,6 +2686,9 @@ fn recorded_composition_check(
             fixes: &gate.fixes,
         },
     )?;
+    for line in &check.stand_ins {
+        println!("{line}");
+    }
     if let Some((name, in_hand)) = gate.in_hand {
         sort_out_losses(
             gate,

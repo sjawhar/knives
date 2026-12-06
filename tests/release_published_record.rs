@@ -2279,6 +2279,636 @@ fn a_published_parent_read_against_a_listing_write_this_clone_lacks_is_refused_n
     }
 }
 
+/// Dated releases used by the absent-cut evidence fixtures.
+const EVIDENCE_RELEASE: &str = "release/2026-08-04";
+/// The cut whose commit the second clone must never hold.
+const ABSENT_RELEASE: &str = "release/2026-08-05";
+/// The name the second clone tries to cut.
+const EVIDENCE_NEXT: &str = "release/2026-08-06";
+
+/// Push a dated release and record its publication, so a new dated name
+/// may duplicate it rather than editing an already published composition.
+fn publish_dated(lab: &Lab, home: &tempfile::TempDir, release: &str) -> CommitId {
+    lab.push_branch(release);
+    let commit = commit_at(lab, release);
+    record_publication(lab, home, (release, &commit));
+    commit
+}
+
+/// Record the published commit, which can precede an unpublished edit of
+/// the same name, as the second clone's ledger knows it.
+fn record_publication(lab: &Lab, home: &tempfile::TempDir, (release, commit): (&str, &CommitId)) {
+    let noted = lab::knives(
+        lab,
+        home,
+        &[
+            "notch",
+            release,
+            "-m",
+            "record: published as a fixture release",
+            "--evidence",
+            commit.as_str(),
+            "--repo",
+            "demo",
+        ],
+    );
+    assert!(noted.status.success(), "fixture: {}", both(&noted));
+}
+
+/// Replace one event in this fixture's private ledger. Knives commands
+/// cannot write legacy or deliberately ambiguous evidence, so tests that
+/// need it change the event file by hand through the ledger's own encoder.
+fn change_evidence_event(
+    home: &tempfile::TempDir,
+    commit: &CommitId,
+    change: impl FnOnce(&mut knives::ledger::Entry),
+) {
+    let ledger = knives::ledger::Ledger::at(home.path().join("ledger").join("demo"));
+    let (path, mut event) = ledger
+        .entry_reads()
+        .expect("read fixture event files")
+        .into_iter()
+        .map(|(path, event)| (path, event.expect("parse fixture event")))
+        .find(|(_, event)| {
+            event
+                .evidence
+                .first()
+                .is_some_and(|id| id == commit.as_str())
+        })
+        .expect("find fixture write");
+    change(&mut event);
+    std::fs::remove_file(path).expect("remove original fixture event");
+    ledger
+        .append(&event)
+        .expect("write replacement fixture event");
+}
+
+/// Restore only the replaced-tip loss fields of this fixture's advance
+/// to the legacy event shape, preserving its other fields and text.
+fn legacy_advance_event(home: &tempfile::TempDir, advance: &CommitId) {
+    change_evidence_event(home, advance, |event| {
+        event.loss_references.clear();
+        let (delta, parents) = event.text.split_once("; parents: ").expect("edit parents");
+        let delta = delta
+            .split_once("; lost: ")
+            .map_or(delta, |(delta, _)| delta);
+        event.text = format!("{delta}; parents: {parents}");
+    });
+}
+
+/// A published adopt H, its unpublished duplicate cut W, then a published
+/// advance that rewrites a member's old lines. The advance's event is
+/// written in the legacy shape, before `loss_references` existed: this is
+/// precisely the historical record for which a stand-in is needed.
+struct AbsentCutLab {
+    lab: Lab,
+    home: tempfile::TempDir,
+    clone: std::path::PathBuf,
+    listing: CommitId,
+    held: CommitId,
+    old: CommitId,
+}
+
+/// Build [`AbsentCutLab`] using real cuts, an adopt and an advance. Only
+/// the advance's legacy event needs a hand-written fixture. `without_fix`
+/// cuts W from the edit behind H and states the missing fix with --allow-drop.
+fn absent_cut_lab(without_fix: bool) -> AbsentCutLab {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = release_test_home(&lab);
+    let first = knives_release(&lab, &home, &["cut", EVIDENCE_RELEASE]);
+    assert!(first.status.success(), "fixture: {}", both(&first));
+    let old = commit_at(&lab, "feat/alpha");
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    let edit = knives_release(&lab, &home, &["include", "feat/gamma"]);
+    assert!(edit.status.success(), "fixture: {}", both(&edit));
+    let replaced = commit_at(&lab, EVIDENCE_RELEASE);
+    lab.push_branch("feat/beta");
+    lab.push_branch("feat/gamma");
+    lab::edit_by_hand(&lab, EVIDENCE_RELEASE, &[("fix.txt", "fixed by hand\n")]);
+    let adopt = knives_release(
+        &lab,
+        &home,
+        &["adopt", EVIDENCE_RELEASE, "--why", "preserve the hand fix"],
+    );
+    assert!(adopt.status.success(), "fixture: {}", both(&adopt));
+    let held = publish_dated(&lab, &home, EVIDENCE_RELEASE);
+    if without_fix {
+        lab.jj_work([
+            "bookmark",
+            "set",
+            EVIDENCE_RELEASE,
+            "-r",
+            replaced.as_str(),
+            "--allow-backwards",
+        ]);
+    }
+    // Moving the branch before W leaves its old parent unbookmarked:
+    // condition 7 can distinguish W from a first cut's fresh merge.
+    lab::extend_branch(&lab, "feat/alpha", "alpha.txt", "alpha one\nalpha TWO\n");
+    let mut cut_args = vec!["cut", ABSENT_RELEASE];
+    if without_fix {
+        cut_args.extend(["--allow-drop", "fix.txt"]);
+    }
+    let cut = knives_release(&lab, &home, &cut_args);
+    // An advanced branch is a finding after this cut, not a refusal.
+    // Check the event as well as the command's exit.
+    assert!(
+        matches!(cut.status.code(), Some(0 | 1)),
+        "fixture: {}",
+        both(&cut)
+    );
+    let event = entries(&home).pop().expect("fixture cut event");
+    assert!(
+        event.text.starts_with(&format!("cut {ABSENT_RELEASE} as ")),
+        "{event:?}"
+    );
+    if without_fix {
+        assert!(
+            event.text.contains(&format!(
+                "; without the fix by hand of {EVIDENCE_RELEASE}'s adopt {}",
+                held.short()
+            )),
+            "{event:?}"
+        );
+    }
+    let listing = commit_at(&lab, ABSENT_RELEASE);
+    let advanced = knives_release(
+        &lab,
+        &home,
+        &[
+            "advance",
+            "feat/alpha",
+            "--allow-loss",
+            "alpha two rewritten",
+        ],
+    );
+    assert!(advanced.status.success(), "fixture: {}", both(&advanced));
+    let advance = commit_at(&lab, ABSENT_RELEASE);
+    // Mirror d4b434f5's cut event (20261205T195745.097947303Z-3bcd.md)
+    // and 5d4c961b's legacy advance (...195805...-74dc.md): remove only
+    // the new loss-reference field and the replaced-tip loss text.
+    legacy_advance_event(&home, &advance);
+    publish_dated(&lab, &home, ABSENT_RELEASE);
+    lab.push_branch("feat/alpha");
+    let clone = fresh_clone(&lab, "absent-cut-evidence");
+    let repo = knives::jj::Repo::open(&clone).expect("open evidence clone");
+    assert!(
+        repo.resolve_commit(listing.as_str()).is_err(),
+        "fixture: W is absent"
+    );
+    assert!(
+        repo.resolve_commit(held.as_str()).is_ok(),
+        "fixture: H is held"
+    );
+    AbsentCutLab {
+        lab,
+        home,
+        clone,
+        listing,
+        held,
+        old,
+    }
+}
+
+/// The stand-in line names the member, W, H, ordered parents and the fix
+/// check together, rather than accepting a newer descendant-only listing.
+fn asserts_stand_in(out: &str, fixture: &AbsentCutLab) {
+    assert!(
+        out.lines().any(|line| {
+            line.contains(fixture.old.short())
+                && line.contains(fixture.listing.short())
+                && line.contains(fixture.held.short())
+                && line.contains("parents in order")
+                && line.contains("fix checked")
+        }),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_dated_cut_reads_an_absent_cut_against_its_proven_adopt_and_records_losses() {
+    // Given: the legacy R1 record in a second clone that never held W.
+    // At v6.1.19 the allowed cut below instead refuses W's fetch:
+    // "no older write stands in for it".
+    let fixture = absent_cut_lab(false);
+    let AbsentCutLab {
+        lab,
+        home,
+        clone,
+        old,
+        ..
+    } = &fixture;
+    let before = entries(home).len();
+    let mut parents = release_parents(lab, ABSENT_RELEASE);
+
+    // When: a cut with no loss reason is tried first.
+    let refused = release_in(lab, home, clone, &["cut", EVIDENCE_NEXT]);
+    let refusal = both(&refused);
+
+    assert_eq!(entries(home).len(), before, "{refusal}");
+
+    // When: the cut is given a reason, then the member advances again with
+    // another reason. No --allow-drop states either loss.
+    let cut = release_in(
+        lab,
+        home,
+        clone,
+        &[
+            "cut",
+            EVIDENCE_NEXT,
+            "--allow-loss",
+            "the old advance rewrote alpha two",
+        ],
+    );
+    let out = both(&cut);
+    assert!(cut.status.success(), "{out}");
+    // Then: the allowed cut succeeds. Keep this assertion before the
+    // refusal's evidence assertions so the negative control shows the
+    // --allow-loss cut itself refused for W's fetch, not just absent prose.
+    assert_eq!(refused.status.code(), Some(3), "{refusal}");
+    asserts_stand_in(&refusal, &fixture);
+    assert!(
+        refusal.contains("alpha two") && refusal.contains("--allow-loss"),
+        "{refusal}"
+    );
+    assert!(
+        !refusal.contains("fetch ") && !refusal.contains("unread"),
+        "{refusal}"
+    );
+    asserts_stand_in(&out, &fixture);
+    assert_eq!(
+        knives::jj::Repo::open(clone)
+            .expect("open after cut")
+            .parent_commits(EVIDENCE_NEXT)
+            .expect("cut parents"),
+        parents,
+        "{out}"
+    );
+    let cut_event = entries(home).pop().expect("second clone cut event");
+    assert!(
+        cut_event.text.contains("; lost: ") && cut_event.text.contains("; why lost: "),
+        "{cut_event:?}"
+    );
+    assert!(!cut_event.text.contains("dropped"), "{cut_event:?}");
+    assert_eq!(cut_event.loss_references, [old.as_str()], "{cut_event:?}");
+    let middle = commit_at(lab, "feat/alpha");
+    lab::extend_branch(lab, "feat/alpha", "alpha.txt", "alpha ONE\nalpha TWO\n");
+    let newest = commit_at(lab, "feat/alpha");
+    for parent in &mut parents {
+        if *parent == middle {
+            parent.clone_from(&newest);
+        }
+    }
+    lab.push_branch("feat/alpha");
+    lab.jj_at(clone, ["bookmark", "track", "feat/alpha@origin"]);
+    lab.jj_at(clone, ["git", "fetch", "--all-remotes"]);
+    let advance = release_in(
+        lab,
+        home,
+        clone,
+        &[
+            "advance",
+            "feat/alpha",
+            "--allow-loss",
+            "the next advance rewrote alpha one",
+        ],
+    );
+    let out = both(&advance);
+    assert!(advance.status.success(), "{out}");
+    assert!(
+        !out.contains("read against") && !out.contains("unread"),
+        "{out}"
+    );
+    assert_eq!(
+        knives::jj::Repo::open(clone)
+            .expect("open after advance")
+            .parent_commits(EVIDENCE_NEXT)
+            .expect("advance parents"),
+        parents,
+        "{out}"
+    );
+    let event = entries(home).pop().expect("second clone advance event");
+    assert!(
+        event.text.contains("; lost: ") && event.text.contains("; why lost: "),
+        "{event:?}"
+    );
+    assert!(!event.text.contains("dropped"), "{event:?}");
+    assert_eq!(event.loss_references, [middle.as_str()], "{event:?}");
+    let next = release_in(lab, home, clone, &["cut", "release/2026-08-07"]);
+    assert!(next.status.success(), "{}", both(&next));
+    assert!(!both(&next).contains("--allow-loss"), "{}", both(&next));
+    let event = entries(home).pop().expect("cut after advance");
+    assert!(!event.text.contains("; lost:"), "{event:?}");
+}
+
+/// Every deliberately uncovered event stays unread, even with a reason for
+/// every lost line, and the newer held write lists only a descendant.
+fn assert_uncovered_cut(fixture: &AbsentCutLab) {
+    let before = entries(&fixture.home).len();
+    let cut = release_in(
+        &fixture.lab,
+        &fixture.home,
+        &fixture.clone,
+        &[
+            "cut",
+            EVIDENCE_NEXT,
+            "--allow-loss",
+            "a reason is not evidence",
+        ],
+    );
+    let out = both(&cut);
+    assert_eq!(cut.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains(fixture.listing.short()) && out.contains("fetch"),
+        "{out}"
+    );
+    assert!(!out.contains("read against"), "{out}");
+    assert_eq!(entries(&fixture.home).len(), before, "{out}");
+}
+
+#[test]
+fn a_dated_cut_refuses_a_lost_line_against_an_evidence_covered_reference() {
+    // Given: R2 case 4, W absent but its held stand-in H proves its tree.
+    let fixture = absent_cut_lab(false);
+    let before = entries(&fixture.home).len();
+    // When: no --allow-loss reason states the line lost after H.
+    let cut = release_in(
+        &fixture.lab,
+        &fixture.home,
+        &fixture.clone,
+        &["cut", EVIDENCE_NEXT],
+    );
+    let out = both(&cut);
+    // Then: the member is read, and its lost line still refuses the cut.
+    assert_eq!(cut.status.code(), Some(3), "{out}");
+    asserts_stand_in(&out, &fixture);
+    assert!(
+        out.contains("alpha two") && out.contains("--allow-loss"),
+        "{out}"
+    );
+    assert!(!out.contains("fetch ") && !out.contains("unread"), "{out}");
+    assert_eq!(entries(&fixture.home).len(), before);
+}
+
+#[test]
+fn a_dated_cut_still_refuses_a_lost_line_against_a_held_listing_write() {
+    // Given: R2 case 1, the same legacy record but W is available through
+    // an explicitly pushed fixture bookmark in a new independent clone.
+    let fixture = absent_cut_lab(false);
+    fixture.lab.jj_work([
+        "bookmark",
+        "create",
+        "keep/listing",
+        "-r",
+        fixture.listing.as_str(),
+    ]);
+    fixture.lab.push_branch("keep/listing");
+    let clone = fresh_clone(&fixture.lab, "held-listing");
+    assert!(
+        knives::jj::Repo::open(&clone)
+            .expect("open clone")
+            .resolve_commit(fixture.listing.as_str())
+            .is_ok()
+    );
+    let before = entries(&fixture.home).len();
+    // When: no reason records the line lost after W.
+    let cut = release_in(&fixture.lab, &fixture.home, &clone, &["cut", EVIDENCE_NEXT]);
+    let out = both(&cut);
+    // Then: held evidence is no waiver either.
+    assert_eq!(cut.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains("alpha two") && out.contains("--allow-loss"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("fetch ") && !out.contains("read against"),
+        "{out}"
+    );
+    assert_eq!(entries(&fixture.home).len(), before);
+}
+
+#[test]
+fn a_dated_cut_against_an_absent_newest_write_is_refused() {
+    // Given: R2 case 2, a published cut, then an unpublished include:
+    // the second clone holds the subject but not the newest ledger write.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let (home, _consumer) = release_test_home(&lab);
+    let first = knives_release(&lab, &home, &["cut", EVIDENCE_RELEASE]);
+    assert!(first.status.success(), "fixture: {}", both(&first));
+    lab.push_branch(EVIDENCE_RELEASE);
+    let published = commit_at(&lab, EVIDENCE_RELEASE);
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    let include = knives_release(&lab, &home, &["include", "feat/gamma"]);
+    assert!(include.status.success(), "fixture: {}", both(&include));
+    let newest = commit_at(&lab, EVIDENCE_RELEASE);
+    // The publication note arrives after the edit, naming the older commit
+    // that the remote holds, not the unpublished newest write.
+    record_publication(&lab, &home, (EVIDENCE_RELEASE, &published));
+    let clone = fresh_clone(&lab, "absent-newest");
+    assert!(
+        knives::jj::Repo::open(&clone)
+            .expect("open clone")
+            .resolve_commit(newest.as_str())
+            .is_err(),
+        "fixture: newest is absent"
+    );
+    let before = entries(&home).len();
+    // When: a cut tries to follow the held older subject.
+    let cut = release_in(&lab, &home, &clone, &["cut", ABSENT_RELEASE]);
+    let out = both(&cut);
+    // Then: absent_write refuses it and nothing is recorded.
+    assert_eq!(cut.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains(newest.short()) && out.contains("fetch"),
+        "{out}"
+    );
+    assert_eq!(entries(&home).len(), before);
+}
+
+#[test]
+fn an_absent_cut_of_a_fixed_release_branch_stays_unread() {
+    // Given: an unpublished cut W of a fixed branch, then a published
+    // advance in the legacy shape. The second clone holds only the advance,
+    // which lists a descendant, not the old tip W listed.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "fixture: {}", both(&first));
+    let listing = commit_at(&lab, "integration");
+    lab::extend_branch(&lab, "feat/alpha", "alpha.txt", "alpha one\nalpha TWO\n");
+    let advance = knives_release(
+        &lab,
+        &home,
+        &[
+            "advance",
+            "feat/alpha",
+            "--allow-loss",
+            "alpha two rewritten",
+        ],
+    );
+    assert!(advance.status.success(), "fixture: {}", both(&advance));
+    legacy_advance_event(&home, &commit_at(&lab, "integration"));
+    publish(&lab);
+    lab.push_branch("feat/alpha");
+    let clone = fresh_clone(&lab, "fixed-absent-listing");
+    assert!(
+        knives::jj::Repo::open(&clone)
+            .expect("open fixed clone")
+            .resolve_commit(listing.as_str())
+            .is_err(),
+        "fixture: W is absent"
+    );
+    let before = entries(&home).len();
+
+    // When: the published advance is recorded with a loss reason.
+    let cut = release_in(
+        &lab,
+        &home,
+        &clone,
+        &["cut", "--allow-loss", "a reason is not evidence"],
+    );
+    let out = both(&cut);
+
+    // Then: condition 1 refuses the absent listing, with no stand-in.
+    assert_eq!(cut.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains(listing.short()) && out.contains("fetch"),
+        "{out}"
+    );
+    assert!(!out.contains("read against"), "{out}");
+    assert_eq!(entries(&home).len(), before);
+}
+
+#[test]
+fn a_dated_cut_with_uncovered_absent_listing_is_refused_despite_a_descendant_only_write() {
+    // Given: R2's uncovered W, with an explicit unchecked mark.
+    let fixture = absent_cut_lab(false);
+    change_evidence_event(&fixture.home, &fixture.listing, |event| {
+        event.text.push_str("; unchecked: no match");
+    });
+    // When/Then: the newer descendant does not stand in; W stays unread.
+    assert_uncovered_cut(&fixture);
+}
+
+#[test]
+fn an_absent_cut_that_went_without_the_adopts_fix_stays_unread() {
+    // Given: W is cut from the bookmark set behind H, with --allow-drop
+    // naming the missing fix. Knives itself records the waived fix.
+    let fixture = absent_cut_lab(true);
+    // When/Then: condition 5 fails, even with --allow-loss.
+    assert_uncovered_cut(&fixture);
+}
+
+#[test]
+fn an_absent_cut_with_an_adopt_measured_against_an_automerge_stays_unread() {
+    // Given: a historical automerge baseline, written by hand since the
+    // fixture's actual held write measures against its recorded cut.
+    let fixture = absent_cut_lab(false);
+    change_evidence_event(&fixture.home, &fixture.held, |event| {
+        let (before, measured) = event
+            .text
+            .split_once("; measured against ")
+            .expect("adopt baseline");
+        let (_, after) = measured.split_once("; ").expect("adopt fix");
+        event.text = format!("{before}; measured against an automerge of the parents; {after}");
+    });
+    // When/Then: condition 4 fails.
+    assert_uncovered_cut(&fixture);
+}
+
+#[test]
+fn an_absent_cut_with_an_unreplaced_exact_parent_write_stays_unread() {
+    // Given: another older write with W's exact parents, which H does not
+    // replace. An intentionally ambiguous history is written by hand.
+    let fixture = absent_cut_lab(false);
+    let mut other = entries(&fixture.home)
+        .into_iter()
+        .find(|entry| {
+            entry
+                .evidence
+                .first()
+                .is_some_and(|id| id == fixture.listing.as_str())
+        })
+        .expect("W's event");
+    other.subject = Some("release/2026-08-03".to_owned());
+    other.text = "cut release/2026-08-03 as ffffffffffff".to_owned();
+    other.evidence[0] = "f".repeat(40);
+    knives::ledger::Ledger::at(fixture.home.path().join("ledger").join("demo"))
+        .append(&other)
+        .expect("write older exact-parent event");
+    // When/Then: condition 4 fails.
+    assert_uncovered_cut(&fixture);
+}
+
+#[test]
+fn an_absent_cut_with_an_older_reordered_rebased_parent_write_stays_unread() {
+    // Given: an older release's write with the same member change ids in
+    // reverse order. The ledger-only ambiguity is written by hand.
+    let fixture = absent_cut_lab(false);
+    let mut other = entries(&fixture.home)
+        .into_iter()
+        .find(|entry| {
+            entry
+                .evidence
+                .first()
+                .is_some_and(|id| id == fixture.listing.as_str())
+        })
+        .expect("W's event");
+    other.subject = Some("release/2026-08-03".to_owned());
+    other.text = "cut release/2026-08-03 as ffffffffffff".to_owned();
+    other.evidence[0] = "f".repeat(40);
+    other.parents.reverse();
+    knives::ledger::Ledger::at(fixture.home.path().join("ledger").join("demo"))
+        .append(&other)
+        .expect("write older reordered event");
+    // When/Then: ordered equality is not enough: condition 6 fails.
+    assert_uncovered_cut(&fixture);
+}
+
+#[test]
+fn an_absent_first_cut_with_a_bookmark_on_every_parent_stays_unread() {
+    // Given: W's event in the shape of a first cut, whose parents all
+    // come from bookmarks. Written by hand so all other evidence stays
+    // identical to the positive case.
+    let fixture = absent_cut_lab(false);
+    change_evidence_event(&fixture.home, &fixture.listing, |event| {
+        for (index, parent) in event.parents.iter_mut().enumerate() {
+            parent.branches = vec![format!("feat/first-cut-parent-{index}")];
+        }
+    });
+    // When/Then: condition 7 excludes a fresh merge.
+    assert_uncovered_cut(&fixture);
+}
+
+#[test]
+fn a_first_dated_cut_records_the_carried_branch_of_each_parent() {
+    // Given: two carried branches, both at their own tips.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = release_test_home(&lab);
+    // When: the first cut records its parents through recorded_parents.
+    let cut = knives_release(&lab, &home, &["cut", EVIDENCE_RELEASE]);
+    assert!(cut.status.success(), "{}", both(&cut));
+    // Then: each parent records its carried bookmark, never empty branches.
+    let event = entries(&home).pop().expect("first cut event");
+    assert_eq!(event.parents.len(), 2, "{event:?}");
+    for branch in ["feat/alpha", "feat/beta"] {
+        let tip = commit_at(&lab, branch);
+        assert!(
+            event.parents.iter().any(|parent| {
+                parent.commit == tip.as_str() && parent.branches.iter().any(|name| name == branch)
+            }),
+            "{event:?}"
+        );
+    }
+}
+
 #[test]
 fn an_advance_recording_old_tip_lines_spares_the_next_cut_and_the_gate_refuses_a_later_loss() {
     // Given: W0, a cut of `feat/alpha` (`alpha one`, `alpha two`) and
