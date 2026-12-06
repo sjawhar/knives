@@ -1964,7 +1964,10 @@ pub fn refuse_knives_refs(remote: &Path, before_refusing: &str) -> PathBuf {
 /// `refs/knives/` that keeps `commit`, as each recording command publishes
 /// a write: what that remote holds of a write recorded before knives
 /// published its writes. Its objects stay, but no ref reaches them, so no
-/// clone or fetch brings them. At least one such ref must be there.
+/// clone or fetch brings them. Where there is none, as knives 6.1.19 and
+/// earlier published no write, there is nothing to delete: the caller's
+/// own check that its second clone lacks the commit is what holds the
+/// fixture, and the publication itself is held by the tests of it.
 pub fn unpublish(lab: &Lab, commit: &knives::ids::CommitId) {
     let origin = lab.temp_origin();
     let suffix = format!("/{}", commit.as_str());
@@ -1972,16 +1975,7 @@ pub fn unpublish(lab: &Lab, commit: &knives::ids::CommitId) {
         &origin,
         ["for-each-ref", "--format=%(refname)", "refs/knives/"],
     );
-    let published: Vec<&str> = listed
-        .lines()
-        .filter(|reference| reference.ends_with(&suffix))
-        .collect();
-    assert!(
-        !published.is_empty(),
-        "fixture: origin keeps no published ref of {}: {listed}",
-        commit.as_str()
-    );
-    for reference in published {
+    for reference in listed.lines().filter(|reference| reference.ends_with(&suffix)) {
         git_output(&origin, ["update-ref", "-d", reference]);
     }
 }

@@ -24,8 +24,8 @@ mod lab;
 use knives::ids::CommitId;
 use knives::jj::Repo;
 use lab::{
-    Lab, commit_at, extend_branch, file_at_revision, home_after_first_cut, knives_release,
-    release_parents, release_test_home, text,
+    Lab, commit_at, edit_by_hand, extend_branch, file_at_revision, home_after_first_cut,
+    knives_release, release_parents, release_test_home, text,
 };
 
 #[test]
@@ -613,6 +613,37 @@ fn an_advance_records_its_old_tips_lost_lines_so_a_cut_charges_none_and_a_later_
         "{edit:?}"
     );
 
+    // When: a fix by hand changes no member parent and is adopted.
+    let advanced_commit = commit_at(&lab, RELEASE);
+    let parents = release_parents(&lab, RELEASE);
+    edit_by_hand(&lab, RELEASE, &[("fix.txt", "a fix by hand\n")]);
+    let repaired = commit_at(&lab, RELEASE);
+    let adopted = knives_release(
+        &lab,
+        &home,
+        &["adopt", RELEASE, "--why", "review: unrelated fix"],
+    );
+
+    // Then: the adopt records that commit, replacing the advance, and the
+    // old tip stays outside the member parents.
+    let out = text(&adopted);
+    assert_eq!(adopted.status.code(), Some(0), "{out}");
+    let adoption = newest_event(&home);
+    assert_eq!(
+        adoption.evidence.first().map(String::as_str),
+        Some(repaired.as_str()),
+        "{adoption:?}"
+    );
+    assert!(
+        adoption.text.contains(&format!(
+            "adopted: replaces the recorded edit {}",
+            advanced_commit.short()
+        )),
+        "{adoption:?}"
+    );
+    assert_eq!(release_parents(&lab, RELEASE), parents, "{out}");
+    assert!(!parents.contains(&old), "{parents:?}");
+
     // When: the next release is cut, with no flag.
     let cut = knives_release(&lab, &home, &["cut", "release/2026-08-05"]);
 
@@ -628,6 +659,7 @@ fn an_advance_records_its_old_tips_lost_lines_so_a_cut_charges_none_and_a_later_
         "{recorded:?}"
     );
     assert!(!recorded.text.contains("; lost: "), "{recorded:?}");
+    assert_eq!(release_parents(&lab, "release/2026-08-05"), parents, "{out}");
 
     // When: `feat/alpha` moves on again, rewriting `alpha one`, a line of the
     // old tip that its new tip still holds, and is advanced with no
