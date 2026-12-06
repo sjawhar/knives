@@ -22,6 +22,7 @@ use knives::release_model::{
     read_release_in_hand, trunk_positions,
 };
 use knives::store::ForkLock;
+use knives::{say as println, say_err as eprintln};
 
 use super::release_edit::{
     EditRecord, ledger_and_release_writes, record_edit_event, refuse_edit_in_hand,
@@ -316,7 +317,7 @@ pub(crate) fn run_rebase(
         // between the move and the restore of the pushed release names.
         *last = Some(release::ReportedWrite::read_moved(path, &release_change));
         let restored = knives::jj::restore_local_bookmarks(
-            path,
+            knives::jj::Writing::Now(path),
             &kept_releases,
             &format!("knives: {release_name}: keep every pushed release where it was"),
         )?;
@@ -381,7 +382,7 @@ pub(crate) fn run_rebase(
                     plan.published.as_ref(),
                 )?;
                 Ok(knives::jj::abandon_tagged_copies(
-                    path,
+                    knives::jj::Writing::Now(path),
                     &originals,
                     (
                         &onto,
@@ -612,7 +613,7 @@ fn shed_stale_bases(
         release::parent_sources(opened, fork.entry, &fork.entry.release_scheme(), members)?;
     let message = release::composition_message(release_name, &provenance, &delta);
     let written = knives::jj::write_release(
-        &fork.checkout.path,
+        knives::jj::Writing::Now(&fork.checkout.path),
         &knives::jj::ReleaseWrite {
             source: Some(release_commit),
             parents: members,
@@ -1279,7 +1280,7 @@ fn write_landed_drop(
     // the drop's event records.
     let read = knives::jj::Repo::open(path)?;
     let written = knives::jj::write_release(
-        path,
+        knives::jj::Writing::Now(path),
         &knives::jj::ReleaseWrite {
             source: Some(&release),
             parents: &kept,
@@ -1502,7 +1503,7 @@ fn report_rebased_release<'w>(
     // before its operation is committed, and a refusal puts the rebase back
     // ([`put_back_if_unpublished`]).
     let (described, described_unions) = knives::jj::describe_release(
-        path,
+        knives::jj::Writing::Now(path),
         (&created, rebased.before),
         (
             &message,

@@ -2022,22 +2022,110 @@ pub const REFUSED_BY_HOOK: &str = "refs/knives/* is not taken here";
 /// shell commands, first on each push it refuses. Every other push is taken.
 /// Returns the hook's path: removing it lets the pushes through.
 pub fn refuse_knives_refs(remote: &Path, before_refusing: &str) -> PathBuf {
+    knives_refs_hook(remote, before_refusing, true)
+}
+
+/// Take a push of a `refs/knives/*` ref after running `first` in the hook.
+pub fn take_knives_refs_after(remote: &Path, first: &str) -> PathBuf {
+    knives_refs_hook(remote, first, false)
+}
+
+/// Install the shared publication hook, optionally refusing after `first`.
+fn knives_refs_hook(remote: &Path, first: &str, refuse: bool) -> PathBuf {
     use std::os::unix::fs::PermissionsExt as _;
     let hook = remote.join("hooks").join("pre-receive");
     std::fs::create_dir_all(hook.parent().expect("a hook has a directory"))
         .expect("create the remote's hooks directory");
+    let answer = if refuse {
+        format!("echo '{REFUSED_BY_HOOK}' >&2\n  exit 1")
+    } else {
+        String::new()
+    };
     std::fs::write(
         &hook,
         format!(
-            "#!/bin/sh\nrefused=0\nwhile read old new ref; do\n  case \"$ref\" in\n    \
-             refs/knives/*) refused=1 ;;\n  esac\ndone\nif [ \"$refused\" = 1 ]; then\n\
-             {before_refusing}\n  echo '{REFUSED_BY_HOOK}' >&2\n  exit 1\nfi\nexit 0\n"
+            "#!/bin/sh\nmatched=0\nwhile read old new ref; do\n  case \"$ref\" in\n    \
+             refs/knives/*) matched=1 ;;\n  esac\ndone\nif [ \"$matched\" = 1 ]; then\n\
+             {first}\n  {answer}\nfi\nexit 0\n"
         ),
     )
     .expect("write the pre-receive hook");
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
         .expect("make the hook executable");
     hook
+}
+
+/// Shell commands that run jj once from a receive hook, outside its git
+/// quarantine and repository environment. A failed jj command fails the push.
+pub fn jj_once_from_hook(work: &Path, marker: &Path, args: &str) -> String {
+    format!(
+        "  if [ ! -e '{marker}' ]; then\n    touch '{marker}'\n    ( unset GIT_DIR \
+         GIT_QUARANTINE_PATH GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES; jj \
+         --repository '{work}' --ignore-working-copy {args} ) || exit 1\n  fi",
+        marker = marker.display(),
+        work = work.display(),
+    )
+}
+
+/// A publication held in the remote's pre-receive hook until its gate opens.
+pub struct HeldPush {
+    root: TempDir,
+    hook: PathBuf,
+}
+
+impl HeldPush {
+    /// Hold each publication to `remote`, then take it once the gate opens.
+    pub fn new(remote: &Path) -> Self {
+        let root = tempfile::tempdir().expect("holding directory");
+        let gate = root.path().join("gate");
+        let hook = take_knives_refs_after(
+            remote,
+            &format!(
+                "  : > '{gate}.waiting'\n  n=0\n  while [ ! -e '{gate}' ]; do\n    \
+                 sleep 0.02\n    n=$((n + 1))\n    [ \"$n\" -lt 12000 ] || exit 1\n  done",
+                gate = gate.display(),
+            ),
+        );
+        Self { root, hook }
+    }
+
+    /// Spawn `command`, returning once the remote holds its publication.
+    pub fn hold(&self, command: &mut Command) -> Result<std::process::Child, Output> {
+        let mut child = command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn the held command");
+        for _ in 0..12_000 {
+            if self.root.path().join("gate.waiting").exists() {
+                return Ok(child);
+            }
+            if child.try_wait().expect("poll the held command").is_some() {
+                return Err(child.wait_with_output().expect("collect the held command"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        panic!("the held push neither reached its gate nor exited in four minutes");
+    }
+
+    /// Let the remote take the held push and every later one.
+    pub fn open(&self) {
+        std::fs::write(self.root.path().join("gate"), "").expect("open the push gate");
+    }
+
+    /// Open the gate and collect the recording command's output.
+    pub fn release(&self, child: std::process::Child) -> Output {
+        self.open();
+        child.wait_with_output().expect("collect the held command")
+    }
+}
+
+impl Drop for HeldPush {
+    fn drop(&mut self) {
+        self.open();
+        std::fs::remove_file(&self.hook).expect("remove the holding hook");
+    }
 }
 
 /// Delete from the lab's bare publish remote, `origin`, each ref under

@@ -11,6 +11,11 @@
 //! notes under a ref namespace of its own that the tool pushes on purpose;
 //! the ledger's own repository maps `refs/knives/*` to machine refs, and no
 //! clone of the fork fetches from it.
+//! Membership edits split this into a local [`Publication::root`] under the
+//! fork lock and a [`Publication::push`] without it. Their second locked pass
+//! rechecks the write before any bookmark moves or event is appended. The
+//! immediate [`Publication::publish`] keeps both steps together for recording
+//! paths that still publish inside their transaction.
 //!
 //! knives' own fetch of the fork takes those refs back from the publish
 //! remote ([`crate::jj::fetch_all`]): into a staging namespace of their own
@@ -196,13 +201,27 @@ impl<'a> Publication<'a> {
     /// a write before the operation that moves a bookmark to it is committed,
     /// so a refusal leaves every bookmark where it was.
     pub fn publish(&self, commit: &CommitId) -> Result<(), PublishError> {
+        self.root(commit)?;
+        self.push(commit)
+    }
+
+    /// Make a write's create-only local root under the fork's lock. This
+    /// needs only the stored object, not a visible commit or a published op.
+    pub fn root(&self, commit: &CommitId) -> Result<(), PublishError> {
+        let anchor = commit.as_str();
+        if !retain(self.checkout, self.namespace, anchor).map_err(PublishError::Retain)? {
+            return Err(PublishError::Retain(absent(anchor)));
+        }
+        Ok(())
+    }
+
+    /// Push a rooted write with no fork lock held, then authorize its event.
+    /// A remote already holding this ref at this commit is a success.
+    pub fn push(&self, commit: &CommitId) -> Result<(), PublishError> {
         let anchor = commit.as_str();
         let key = PublishedWrite::new(self.checkout, self.remote, self.namespace, anchor);
         if published().contains(&key) {
             return Ok(());
-        }
-        if !retain(self.checkout, self.namespace, anchor).map_err(PublishError::Retain)? {
-            return Err(PublishError::Retain(absent(anchor)));
         }
         crate::ledger_git::push_ref(self.checkout, self.remote, &key.reference).map_err(
             |answer| PublishError::Refused {

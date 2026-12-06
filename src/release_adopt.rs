@@ -35,6 +35,7 @@
 //! adopt, as without the block, and names each false line on stderr with
 //! the reason.
 
+use knives::{say as println, say_err as eprintln};
 use std::collections::BTreeMap;
 
 use knives::bind::Fork;
@@ -777,7 +778,7 @@ fn write_parent_lines(
         held.commit.short()
     );
     match knives::jj::describe_commit(
-        &fork.checkout.path,
+        knives::jj::Writing::Now(&fork.checkout.path),
         &held.commit,
         (&lines.message, &operation),
         Some(publication),

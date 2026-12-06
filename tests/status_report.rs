@@ -26,6 +26,7 @@ use forge_shim::{
 use knives::commands::status;
 use knives::config::RepoEntry;
 use knives::ids::BranchName;
+use knives::jj::{Writing, set_bookmark_anywhere};
 use knives::store::Store;
 use lab::{
     Lab, commit_at, home_after_first_cut, knives_release, lab_entry, release_test_home,
@@ -223,7 +224,7 @@ fn status_and_plan_report_a_double_cut() {
     let (home, _consumer) = home_after_first_cut(&lab);
     lab.push_branch("release/2026-08-04");
     lab.branch("feat/beta", "beta.txt", "beta\n");
-    knives::jj::set_bookmark_anywhere(&lab.work, "release/2026-08-04", "feat/beta")
+    set_bookmark_anywhere(Writing::Now(&lab.work), "release/2026-08-04", "feat/beta")
         .expect("move local release sideways");
     lab.jj_work(["workspace", "update-stale"]);
 
@@ -285,8 +286,12 @@ fn status_and_plan_report_a_double_cut() {
                 .is_empty()
         })
         .expect("find the duplicated release");
-    knives::jj::set_bookmark_anywhere(&rebuilt.work, "release/2026-08-04", duplicated.as_str())
-        .expect("point local release at duplicated cut");
+    set_bookmark_anywhere(
+        Writing::Now(&rebuilt.work),
+        "release/2026-08-04",
+        duplicated.as_str(),
+    )
+    .expect("point local release at duplicated cut");
     rebuilt.jj_work(["workspace", "update-stale"]);
 
     // When: the same two commands compare the rebuilt cut to its published copy.

@@ -4,6 +4,13 @@
 //! with a renderer, so the decision lives beside the write. Membership is the
 //! parent set; a branch joins or moves only through a verb here, and every
 //! write records the parent set it left behind.
+//!
+//! A write is checked and staged under the fork lock, pushed without it, then
+//! checked again under it before its compare-and-swap, event append and report
+//! ([`super::release_recording::record_in_two_passes`]). A refused or stale
+//! publication leaves no new visible commit and moves no bookmark.
+
+use std::borrow::Cow;
 
 use knives::bind::Fork;
 use knives::cli::Exit;
@@ -11,8 +18,8 @@ use knives::commands::claim::Bound;
 use knives::commands::release;
 use knives::forge::github::CliForge;
 use knives::ids::{BranchName, CommitId, ReleaseScheme, RepoName};
-use knives::ledger::{Draft, Ledger, inline_human_text, shell_word};
-use knives::ledger_retention::{Namespace, Publication};
+use knives::ledger::{EventDraft, Ledger, inline_human_text, shell_word};
+use knives::ledger_retention::Namespace;
 use knives::own_lines::{Lost, LostKind, MemberLines};
 use knives::release_model::{
     CompositionBaseline, EarlierWrites, MemberEvidence, MemberHistory, MemberLookup,
@@ -20,9 +27,19 @@ use knives::release_model::{
     carried_from_tips, carrier_label, carries_member_line, last_recorded_parents, member_history,
     member_parents, members_event_text, read_release_in_hand, series_fit, trunk_positions_in,
 };
-use knives::store::ForkLock;
+// Keep every check and report in the confirming pass inside its output hold.
+use knives::say as println;
 
+use super::release_recording::{Pass, Prepared, Recording, Verdict, record_in_two_passes};
 use super::scribe_for;
+
+/// The built edit and its event, kept until its publication has been confirmed.
+struct PendingEdit {
+    written: knives::jj::ReleaseWritten,
+    plain_merged: Vec<knives::jj::PlainMergedFile>,
+    facts: knives::jj::WriteFacts,
+    event: EventDraft,
+}
 
 /// One deliberate change to the release in hand.
 pub(crate) enum ReleaseEdit {
@@ -767,7 +784,6 @@ fn edit_release(
     heads: &knives::consumer_pins::ConsumerHeadMemo,
     bound: Bound<'_>,
 ) -> anyhow::Result<Exit> {
-    let repo = &fork.name;
     let entry = fork.entry;
     let consumers = release::ConsumerInputs {
         slugs: &entry.consumers,
@@ -777,17 +793,39 @@ fn edit_release(
         heads,
     };
     let fetched = release::fetch(fork, bound.registry, &consumers);
-    // The fork's lock is taken once the network has answered, and the
-    // repository and the ledger the edit decides from are read under it: a
-    // write of this fork that landed while this one asked is in what it reads
-    // ([`release::Fetched::plan`]).
-    let _fork = ForkLock::acquire(&fork.upstream)?;
+    record_in_two_passes(fork, change.verb(), |recording| {
+        edit_release_pass(
+            fork,
+            &fetched,
+            &consumers,
+            (change, allow_loss),
+            bound,
+            recording,
+        )
+    })
+}
+
+/// Re-read the plan, ledger and repository under either pass's fork lock.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "both passes reuse the fork, fetched answers, consumer inputs, edit request and author binding with their recording state"
+)]
+fn edit_release_pass(
+    fork: &Fork<'_>,
+    fetched: &release::Fetched,
+    consumers: &release::ConsumerInputs<'_>,
+    (change, allow_loss): (&ReleaseEdit, Option<&str>),
+    bound: Bound<'_>,
+    recording: &mut Recording<'_, PendingEdit>,
+) -> anyhow::Result<Exit> {
+    let repo = &fork.name;
+    let entry = fork.entry;
     let opened = knives::jj::Repo::open(&fork.checkout.path)?;
     // The ledger the plan read, a fixed branch's writes in the order of
     // their history, so the record of a release that a newer write descends
     // from is never the newest write, or the parent set a member is matched
     // by ([`release::Fetched::plan`]).
-    let (plan, ledger) = fetched.plan(fork, &consumers)?;
+    let (plan, ledger) = fetched.plan(fork, consumers)?;
     if refuse_plan_problems(repo, &plan, change.verb()) {
         return Ok(Exit::Incomplete);
     }
@@ -866,7 +904,16 @@ fn edit_release(
         EditOutcome::Settled(exit) => return Ok(exit),
         EditOutcome::Done(done) => done,
     };
-    release::with_last_write_headings(|last| apply_edit(&context, fork, &done, last))
+    release::with_last_write_headings(|last| {
+        apply_edit(
+            &context,
+            fork,
+            &done,
+            plan.published.as_ref(),
+            recording,
+            last,
+        )
+    })
 }
 
 /// Write the edited release — duplicated onto its new parent set by spec
@@ -914,12 +961,15 @@ fn edit_release(
 /// ([`release::with_last_write_headings`]).
 #[allow(
     clippy::too_many_lines,
+    clippy::too_many_arguments,
     reason = "an edit's candidate, its checks, its publication, its write and its report are one ordered transaction"
 )]
 fn apply_edit(
     context: &EditContext<'_>,
     fork: &Fork<'_>,
     done: &EditDone,
+    published: Option<&CommitId>,
+    recording: &mut Recording<'_, PendingEdit>,
     last: &mut Option<release::ReportedWrite>,
 ) -> anyhow::Result<Exit> {
     let (repo, opened, release) = (context.repo, context.opened, context.release);
@@ -943,9 +993,7 @@ fn apply_edit(
         publish_remote: Some(entry.publish_remote()),
         earlier: release.writes.commits(),
         operation: &operation,
-        // The edit's commit is published before the operation that moves
-        // the release to it is committed: a refused push moves nothing.
-        publication: Some(Publication::of(fork, Namespace::Edits)),
+        publication: None,
     };
     let candidate = knives::jj::edit_candidate(&fork.checkout.path, &write)?;
     let (mut losses, mut bases) = edit_losses(context, &candidate, (&provenance, &done.brought))?;
@@ -974,26 +1022,93 @@ fn apply_edit(
         }
         return Ok(Exit::Incomplete);
     }
-    let (written, plain_merged) = candidate.publish()?;
-    let reported = &*last.insert(release::ReportedWrite::read(
-        &fork.checkout.path,
-        written.commit.clone(),
-    ));
-    record_edit_event(
-        fork,
+    let verdict = Verdict::default()
+        .write(&candidate.facts())
+        .fact("the edit's plain-merge files", &candidate.plain_merged());
+    let checked_unions = candidate.unions().to_vec();
+    let (written, plain_merged, facts, staged) = match recording.pass() {
+        Pass::Build => {
+            let mut stage = knives::jj::Stage::new(&fork.checkout.path);
+            let (written, plain_merged, facts) = candidate.stage(&mut stage)?;
+            (
+                Cow::Owned(written),
+                Cow::Owned(plain_merged),
+                Cow::Owned(facts),
+                stage.finish(),
+            )
+        }
+        Pass::Confirm(prepared) => (
+            Cow::Borrowed(&prepared.carried.written),
+            Cow::Borrowed(&prepared.carried.plain_merged),
+            Cow::Borrowed(&prepared.carried.facts),
+            None,
+        ),
+    };
+    let event = edit_event(
+        entry,
         opened,
         &EditRecord {
             release: &release.name,
             delta: &format!("{delta}{}", loss_event_text(&losses, context.allow_loss)),
-            created: &written.commit,
-            change: &written.change,
+            created: &facts.commit,
+            change: &facts.change,
             provenance: &provenance,
-            unions: &written.unions,
+            unions: &checked_unions,
             unchecked: context.unchecked,
             loss_references: &references,
         },
-        context.bound,
     )?;
+    let held = opened.write_facts(&release.commit)?;
+    let verdict = verdict
+        .fact(
+            "the release in hand",
+            &(
+                &release.name,
+                held.change,
+                held.parents,
+                held.tree,
+                held.description,
+            ),
+        )
+        .fact("its publish remote's commit", &published)
+        .fact("the edit losses", &losses)
+        .fact("the member baselines", &bases)
+        .fact("the edit event", &event);
+    match recording.pass() {
+        Pass::Build => {
+            recording.prepare(Prepared {
+                writes: vec![(Namespace::Edits, written.commit.clone())],
+                staged,
+                verdict,
+                report: Vec::new(),
+                carried: PendingEdit {
+                    written: written.into_owned(),
+                    plain_merged: plain_merged.into_owned(),
+                    facts: facts.into_owned(),
+                    event,
+                },
+            });
+            return Ok(Exit::Ok);
+        }
+        Pass::Confirm(_) => {}
+    }
+    drop((written, plain_merged, facts));
+    let Some(confirmed) = recording.confirm(&verdict, &operation)? else {
+        return Ok(Exit::Incomplete);
+    };
+    knives::output::emit(confirmed.report);
+    let _ = confirmed.landed;
+    let PendingEdit {
+        written,
+        plain_merged,
+        event,
+        ..
+    } = confirmed.carried;
+    let reported = &*last.insert(release::ReportedWrite::read(
+        &fork.checkout.path,
+        written.commit.clone(),
+    ));
+    scribe_for(fork, context.bound)?.record(&event.draft())?;
     if let Some(target) = &done.uncarried {
         let shown_target = inline_human_text(target);
         if written.same_tree_as_source {
@@ -1725,19 +1840,32 @@ pub(crate) fn record_edit_event(
     record: &EditRecord<'_>,
     bound: Bound<'_>,
 ) -> anyhow::Result<()> {
+    let event = edit_event(fork.entry, opened, record)?;
+    scribe_for(fork, bound)?.record(&event.draft())?;
+    Ok(())
+}
+
+/// Build an edit event before its write is visible, so the confirming pass
+/// compares the whole event before moving any bookmark or appending anything.
+fn edit_event(
+    entry: &knives::config::RepoEntry,
+    opened: &knives::jj::Repo,
+    record: &EditRecord<'_>,
+) -> anyhow::Result<EventDraft> {
     let parents: Vec<CommitId> = record
         .provenance
         .iter()
         .map(|(_, commit)| commit.clone())
         .collect();
     let label = carrier_label(record.release);
-    let mut recorded = recorded_parents(opened, fork.entry, &parents)?;
+    let mut recorded = recorded_parents(opened, entry, &parents)?;
     for (parent, (source, _)) in recorded.iter_mut().zip(record.provenance) {
         if *source == label {
             parent.branches = vec![label.clone()];
         }
     }
-    scribe_for(fork, bound)?.record(&Draft {
+    Ok(EventDraft {
+        subject: Some(record.release.to_owned()),
         evidence: std::iter::once(record.created.as_str().to_owned())
             .chain(parents.iter().map(|commit| commit.as_str().to_owned()))
             .collect(),
@@ -1747,23 +1875,19 @@ pub(crate) fn record_edit_event(
             .iter()
             .map(|tip| tip.as_str().to_owned())
             .collect(),
-        ..Draft::event(
-            Some(record.release),
-            format!(
-                "{}{}{}",
-                edit_event_text(
-                    record.release,
-                    (record.created, record.change),
-                    record.provenance,
-                    record.delta
-                ),
-                union_event_text(record.unions),
-                record.unchecked
+        fix_files: Vec::new(),
+        text: format!(
+            "{}{}{}",
+            edit_event_text(
+                record.release,
+                (record.created, record.change),
+                record.provenance,
+                record.delta
             ),
-            None,
-        )
-    })?;
-    Ok(())
+            union_event_text(record.unions),
+            record.unchecked
+        ),
+    })
 }
 
 /// An edit event's text through its parents: `edited <release> as <commit>

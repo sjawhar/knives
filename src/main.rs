@@ -22,6 +22,7 @@ mod release_carries;
 mod release_cut;
 mod release_edit;
 mod release_rebase;
+mod release_recording;
 
 use std::process::ExitCode;
 
@@ -549,6 +550,8 @@ fn run_audit(
 /// pull of the ledger and the consumers' pins
 /// ([`knives::commands::release::fetch`]), and what `adopt` fetches and
 /// `rebase` asks the forge. A reap asks nothing, so it takes the lock here.
+/// Membership edits release it for the write's ref push, then repeat their
+/// checks under it before moving bookmarks or appending their event.
 /// A plan and `members` write nothing and take no lock.
 #[allow(
     clippy::too_many_arguments,

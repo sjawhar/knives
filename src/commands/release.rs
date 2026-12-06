@@ -87,6 +87,8 @@ pub fn pulled_ledger(
 /// stalls keeps no other writer of the fork waiting. Neither answer is the
 /// fork's lock's to guard: another machine's entries come in by a pull
 /// whichever lock is held here, and a consumer's pins are the consumer's.
+/// Membership edits also release that lock for the write's ref push, then call
+/// [`Fetched::plan`] again under it. Both plans reuse these network answers.
 #[derive(Debug)]
 pub struct Fetched {
     /// What the pull could not bring.
@@ -126,7 +128,7 @@ impl Fetched {
     /// consulted: the drop guard checks a member against the newest recorded
     /// cut, and a stale ledger would check it against the wrong one.
     pub fn plan(
-        self,
+        &self,
         fork: &Fork<'_>,
         consumers: &ConsumerInputs<'_>,
     ) -> anyhow::Result<(Plan, Vec<Entry>)> {
@@ -142,8 +144,8 @@ impl Fetched {
             &fork.entry.release_scheme(),
             &mut ledger,
         )?;
-        let mut plan = plan_scanned(fork, consumers, (&repo, &ledger), Some(self.scans))?;
-        plan.problems.extend(self.pulled);
+        let mut plan = plan_scanned(fork, consumers, (&repo, &ledger), Some(self.scans.clone()))?;
+        plan.problems.extend(self.pulled.iter().cloned());
         plan.problems.extend(read.problems);
         Ok((plan, ledger))
     }
@@ -7777,7 +7779,7 @@ impl ReportedWrite {
     /// the same opening.
     fn report_headings(&self) {
         for line in self.heading_lines() {
-            println!("{line}");
+            crate::say!("{line}");
         }
     }
 
@@ -7877,7 +7879,7 @@ pub fn rebase_conflict_report(
 /// for it: a person joins the lists before the release is pushed.
 pub fn report_repeated_headings(path: &Path, commit: &CommitId) {
     for line in heading_report(jj::repeated_headings(path, commit.as_str()).as_deref()) {
-        println!("{line}");
+        crate::say!("{line}");
     }
 }
 

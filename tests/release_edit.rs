@@ -976,8 +976,12 @@ fn a_release_moved_by_hand_after_a_drop_is_still_drift() {
     let (lab, home, _consumer) = two_branch_cut();
     drop_beta(&lab, &home);
     let edited = commit_at(&lab, "release/2026-08-04");
-    knives::jj::set_bookmark_anywhere(&lab.work, "release/2026-08-04", "feat/alpha")
-        .expect("move the release sideways");
+    knives::jj::set_bookmark_anywhere(
+        knives::jj::Writing::Now(&lab.work),
+        "release/2026-08-04",
+        "feat/alpha",
+    )
+    .expect("move the release sideways");
     lab.jj_work(["workspace", "update-stale"]);
 
     // When: the fork is audited.

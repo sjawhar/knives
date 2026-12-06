@@ -533,3 +533,109 @@ fn a_rebase_whose_push_is_refused_past_a_merge_operation_puts_back_every_bookmar
         .expect("read divergent commits");
     assert!(divergent.is_empty(), "{divergent:?}\n{out}");
 }
+
+#[test]
+fn an_include_whose_release_another_writer_moves_during_its_push_moves_nothing_and_appends_nothing()
+{
+    // Given: a release and a hook that changes only its commit metadata.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = home_after_first_cut(&lab);
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    let before = commit_at(&lab, RELEASE);
+    let events = entries(&home);
+    let marker = lab.temp_path().join("hook-reworded-release");
+    let hook = lab::take_knives_refs_after(
+        &lab.temp_origin(),
+        &lab::jj_once_from_hook(
+            lab.work_path(),
+            &marker,
+            &format!("metaedit --force-rewrite --ignore-immutable -r {RELEASE}"),
+        ),
+    );
+
+    // When: the edit's publication succeeds after the other writer moves R.
+    let refused = knives_release(&lab, &home, &["include", "feat/gamma"]);
+
+    // Then: only the other writer's change remains; the published write is hidden.
+    let out = text(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    let after = commit_at(&lab, RELEASE);
+    assert_ne!(after, before);
+    assert_eq!(entries(&home), events, "{out}");
+    assert!(!release_parents(&lab, RELEASE).contains(&commit_at(&lab, "feat/gamma")));
+    let reference = git_output(
+        &lab.temp_origin(),
+        ["for-each-ref", "--format=%(refname)", "refs/knives/edits/"],
+    );
+    let written = CommitId::new(
+        reference
+            .strip_prefix("refs/knives/edits/")
+            .expect("the edit was published"),
+    );
+    assert!(!lab::is_visible(&lab, &written));
+    assert_eq!(
+        git_output(&lab.temp_origin(), ["rev-parse", "--verify", &reference]),
+        written.as_str()
+    );
+    for expected in [
+        format!(
+            "{RELEASE} names {} now, where it named {} before the push",
+            after.short(),
+            before.short()
+        ),
+        "moved no bookmark and appended no event".to_owned(),
+        "the same command can run again".to_owned(),
+    ] {
+        assert!(out.contains(&expected), "{expected}\n{out}");
+    }
+
+    // When: the hook is gone, the same include writes and records a new edit.
+    std::fs::remove_file(hook).expect("remove the hook");
+    let included = knives_release(&lab, &home, &["include", "feat/gamma"]);
+    assert!(included.status.success(), "{}", text(&included));
+    assert_ne!(
+        newest_event(&home).evidence.first(),
+        Some(&written.to_string())
+    );
+    assert!(release_parents(&lab, RELEASE).contains(&commit_at(&lab, "feat/gamma")));
+}
+
+#[test]
+fn an_include_whose_replaced_release_gains_a_bookmark_during_its_push_keeps_it_and_records_nothing()
+{
+    // Given: a release and a hook that keeps its replaced commit by another name.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = home_after_first_cut(&lab);
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    let before = commit_at(&lab, RELEASE);
+    let events = entries(&home);
+    let marker = lab.temp_path().join("hook-kept-release");
+    let _hook = lab::take_knives_refs_after(
+        &lab.temp_origin(),
+        &lab::jj_once_from_hook(
+            lab.work_path(),
+            &marker,
+            &format!("bookmark create keep/cut -r {before}"),
+        ),
+    );
+
+    // When: the remote accepts the write after the new keeper was created.
+    let refused = knives_release(&lab, &home, &["include", "feat/gamma"]);
+
+    // Then: the command moves neither name and appends no event.
+    let out = text(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert_eq!(commit_at(&lab, RELEASE), before, "{out}");
+    assert_eq!(commit_at(&lab, "keep/cut"), before, "{out}");
+    assert_eq!(entries(&home), events, "{out}");
+    assert!(out.contains("the fork changed"), "{out}");
+    assert!(
+        out.contains("moved no bookmark and appended no event"),
+        "{out}"
+    );
+    assert!(out.contains("the same command can run again"), "{out}");
+}

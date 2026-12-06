@@ -45,6 +45,7 @@ pub mod ledger_retention;
 pub mod ledger_sweep;
 pub mod liveness;
 pub mod lock;
+pub mod output;
 pub mod own_lines;
 pub mod pins;
 pub mod release_model;

@@ -30,6 +30,13 @@ Every write a release command records — a cut, a `cut --at` record, a fixed br
 
 - Make the remote take the push, then run the same command again; it makes and records the write. Never `adopt` such a write, and never force the ref.
 - A rebase and its drop of landed members are made and published before either event is appended: a refused push of either puts the whole rebase back, and the same `knives release rebase` makes both again.
+- `include`, `drop` and `advance` release the fork's lock while pushing. If the
+  fork changes during that push, the command checks it again under the lock and
+  may refuse with `the fork changed while … was pushed`. It names the changed
+  check, bookmark, workspace or reason to keep a commit. It moves no bookmark
+  and appends no event; the other writer's changes stay. The remote keeps that
+  write's ref, but no reader treats it as a recorded write without an event.
+  Run the same command again against the fork as it is now.
 
 ## When a refusal names a write this clone does not hold
 

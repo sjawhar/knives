@@ -1254,6 +1254,32 @@ fn escape_human_text(text: &str, preserve_line_feeds: bool) -> String {
         .collect()
 }
 
+/// An owned release event, built before a write lands and compared again
+/// before its append. Automatic author, time and anchor fields are still
+/// supplied by [`Scribe`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventDraft {
+    pub subject: Option<String>,
+    pub text: String,
+    pub evidence: Vec<String>,
+    pub parents: Vec<RecordedParent>,
+    pub fix_files: Vec<FixFile>,
+    pub loss_references: Vec<String>,
+}
+
+impl EventDraft {
+    /// Borrow the subject while supplying the event fields to the scribe.
+    pub fn draft(&self) -> Draft<'_> {
+        Draft {
+            evidence: self.evidence.clone(),
+            parents: self.parents.clone(),
+            fix_files: self.fix_files.clone(),
+            loss_references: self.loss_references.clone(),
+            ..Draft::event(self.subject.as_deref(), self.text.clone(), None)
+        }
+    }
+}
+
 /// An entry before its automatic fields are stamped.
 #[derive(Debug)]
 pub struct Draft<'a> {

@@ -60,21 +60,24 @@ struct Witnessed {
     held: Output,
 }
 
-/// Hold `command` at `holding`'s gate, run `other` to its end, then open the
-/// gate.
+/// Hold `command` at the supplied gate, run `other` to its end, then open it.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the two gate operations, held command, config home and competing writer are independent fixture inputs"
+)]
 fn witness(
-    holding: &Holding,
+    start: impl FnOnce(&mut std::process::Command) -> Result<std::process::Child, Output>,
+    release: impl FnOnce(std::process::Child) -> Output,
     command: &mut std::process::Command,
     home: &tempfile::TempDir,
     other: impl FnOnce() -> Output,
 ) -> Witnessed {
-    let mut held = holding
-        .hold(command)
+    let mut held = start(command)
         .unwrap_or_else(|output| panic!("the command never reached its gate: {}", text(&output)));
     let other = other();
     let still_held = held.try_wait().expect("poll the held command").is_none();
     let fork_lock_free = lab::lock_is_free(&fork_lock(home));
-    let held = holding.release(held);
+    let held = release(held);
     Witnessed {
         other,
         still_held,
@@ -128,7 +131,8 @@ fn an_include_held_on_the_forge_keeps_no_release_write_waiting_and_keeps_what_it
 
     // When: delta is included, to its end, while gamma's include is held.
     let seen = witness(
-        &holding,
+        |command| holding.hold(command),
+        |child| holding.release(child),
         &mut release(&["include", "feat/gamma"]),
         &home,
         || {
@@ -167,9 +171,13 @@ fn a_bare_rebase_held_on_the_forge_keeps_no_writer_of_its_fork_waiting() {
     rebase.env("XDG_CACHE_HOME", shim.path().join("cache"));
 
     // When: a statement about a branch of the fork is written, to its end.
-    let seen = witness(&holding, &mut rebase, &home, || {
-        track(&lab, &home, "feat/alpha")
-    });
+    let seen = witness(
+        |command| holding.hold(command),
+        |child| holding.release(child),
+        &mut rebase,
+        &home,
+        || track(&lab, &home, "feat/alpha"),
+    );
 
     // Then: it was written while the rebase was held; the rebase then found
     // nothing merged, as the forge said.
@@ -197,9 +205,13 @@ fn an_adopt_held_at_its_fetch_keeps_no_writer_of_its_fork_waiting() {
     let mut adopt = release_command(&lab, &home, ReleaseOutput::Text, &["adopt", RELEASE]);
 
     // When: a statement about a branch of the fork is written, to its end.
-    let seen = witness(&holding, &mut adopt, &home, || {
-        track(&lab, &home, "feat/alpha")
-    });
+    let seen = witness(
+        |command| holding.hold(command),
+        |child| holding.release(child),
+        &mut adopt,
+        &home,
+        || track(&lab, &home, "feat/alpha"),
+    );
 
     // Then: it was written while the adopt was held; the adopt then read the
     // publish remote's commit, which is the cut's own write.
@@ -291,4 +303,47 @@ fn a_reap_keeps_a_release_whose_start_runs_and_its_cut_waits_for_none() {
     assert!(kept, "a reap forgot {RELEASE} while its start ran");
     assert!(still_held, "the start was not held: {}", text(&started));
     assert!(started.status.success(), "{}", text(&started));
+}
+
+#[test]
+fn an_include_whose_push_is_held_keeps_no_writer_of_its_fork_waiting_and_records_after_it() {
+    // Given: a release, gamma to include, and a publication held at origin.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = home_after_first_cut(&lab);
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    let holding = lab::HeldPush::new(&lab.temp_origin());
+    let mut command = release_command(&lab, &home, ReleaseOutput::Text, &["include", "feat/gamma"]);
+
+    // When: another writer finishes while the publication is held.
+    let seen = witness(
+        |command| holding.hold(command),
+        |child| holding.release(child),
+        &mut command,
+        &home,
+        || track(&lab, &home, "feat/alpha"),
+    );
+
+    // Then: no writer waited for the push, and the edit follows its statement.
+    seen.assert_no_wait();
+    assert!(seen.held.status.success(), "{}", text(&seen.held));
+    assert!(release_parents(&lab, RELEASE).contains(&commit_at(&lab, "feat/gamma")));
+    let entries = lab::ledger_entries(&home);
+    let statement = entries
+        .iter()
+        .rposition(|entry| entry.statement.is_some())
+        .expect("track stated the pull");
+    let edit = entries
+        .iter()
+        .rposition(|entry| entry.text.starts_with(&format!("edited {RELEASE} as ")))
+        .expect("include recorded the edit");
+    assert!(edit > statement, "{entries:?}");
+    let written = commit_at(&lab, RELEASE);
+    let reference = format!("refs/knives/edits/{written}");
+    assert_eq!(
+        lab::git_output(&lab.temp_origin(), ["rev-parse", "--verify", &reference]),
+        written.as_str()
+    );
+    assert!(!text(&seen.held).contains("the fork changed"));
 }

@@ -640,7 +640,7 @@ fn committed_cut_fixture(
     previous: Option<&CommitId>,
 ) -> Result<CommitId, knives::jj::JjError> {
     knives::jj::write_release(
-        &lab.work,
+        knives::jj::Writing::Now(&lab.work),
         &knives::jj::ReleaseWrite {
             source: previous,
             parents: &request.parents,

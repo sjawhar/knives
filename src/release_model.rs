@@ -15,7 +15,7 @@ use crate::jj::{self, Repo};
 use crate::ledger::{Entry, FixFile, Kind, RecordedParent};
 use crate::pins::{Pin, scan};
 /// Scan evidence for one consumer's fetched pin texts.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ConsumerScan {
     pub pins: Vec<Pin>,
     pub notes: Vec<String>,

@@ -830,7 +830,7 @@ fn cutting_a_release_does_not_move_another_agents_working_copy() {
         knives::ids::CommitId::new(lab.revision(&lab.work, "feat/alpha", "commit_id").trim());
     let beta = knives::ids::CommitId::new(lab.revision(&lab.work, "feat/beta", "commit_id").trim());
     let _ = knives::jj::write_release(
-        &lab.work,
+        knives::jj::Writing::Now(&lab.work),
         &knives::jj::ReleaseWrite {
             source: None,
             parents: &[alpha, beta],
@@ -868,7 +868,7 @@ fn a_release_write_with_no_parents_is_refused_rather_than_done_in_place() {
         .expect("resolve alpha");
 
     let error = knives::jj::write_release(
-        &lab.work,
+        knives::jj::Writing::Now(&lab.work),
         &knives::jj::ReleaseWrite {
             source: Some(&source),
             parents: &[],
@@ -920,9 +920,13 @@ fn describing_a_commit_rewrites_its_message_and_nothing_else() {
     assert_eq!(conflicted, ["CHANGELOG.md"], "the fixture must conflict");
 
     // When: its message is rewritten.
-    let new =
-        knives::jj::describe_commit(&lab.work, &old, ("release: merge\n\nby hand", "test"), None)
-            .expect("describe");
+    let new = knives::jj::describe_commit(
+        knives::jj::Writing::Now(&lab.work),
+        &old,
+        ("release: merge\n\nby hand", "test"),
+        None,
+    )
+    .expect("describe");
 
     // Then: a new commit with the message, and the old one's tree byte for
     // byte, its conflict unresolved, its parents and its change id.
@@ -957,7 +961,12 @@ fn describing_a_commit_rewrites_its_message_and_nothing_else() {
     // And when: the working copy rests on its child, the rewrite refuses,
     // names the workspace, and moves nothing.
     lab.jj_work(["new", "child"]);
-    let refused = knives::jj::describe_commit(&lab.work, &new, ("release: other", "test"), None);
+    let refused = knives::jj::describe_commit(
+        knives::jj::Writing::Now(&lab.work),
+        &new,
+        ("release: other", "test"),
+        None,
+    );
     assert!(
         matches!(
             &refused,
@@ -977,7 +986,12 @@ fn describing_a_commit_rewrites_its_message_and_nothing_else() {
 
     // And when: a tag pins it, the rewrite refuses and moves nothing.
     lab.jj_work(["tag", "set", "pinned", "-r", "merge"]);
-    let refused = knives::jj::describe_commit(&lab.work, &new, ("release: other", "test"), None);
+    let refused = knives::jj::describe_commit(
+        knives::jj::Writing::Now(&lab.work),
+        &new,
+        ("release: other", "test"),
+        None,
+    );
     assert!(
         matches!(refused, Err(knives::jj::JjError::Immutable { .. })),
         "{refused:?}"
@@ -989,4 +1003,163 @@ fn describing_a_commit_rewrites_its_message_and_nothing_else() {
             .expect("the merge"),
         new
     );
+}
+
+/// Stage a fresh release of alpha and beta, without publishing an operation.
+fn staged_release(lab: &Lab) -> (knives::jj::Staged, CommitId) {
+    let parents = [
+        lab::commit_at(lab, "feat/alpha"),
+        lab::commit_at(lab, "feat/beta"),
+    ];
+    let mut stage = knives::jj::Stage::new(&lab.work);
+    let written = knives::jj::write_release(
+        knives::jj::Writing::Staged(&mut stage),
+        &knives::jj::ReleaseWrite {
+            source: None,
+            parents: &parents,
+            measured: knives::jj::Measured::WithoutCarriers(&[]),
+            message: Some("release: staged"),
+            bookmark: Some("release/staged"),
+            publish_remote: None,
+            earlier: &[],
+            operation: "knives: stage a release",
+            publication: None,
+        },
+    )
+    .expect("stage the release");
+    (
+        stage.finish().expect("one staged operation"),
+        written.commit,
+    )
+}
+
+#[test]
+fn a_staged_write_leaves_operation_heads_and_bookmarks_unchanged_and_resolves_only_in_its_stage() {
+    // Given: two member branches and the head's operation ids.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let before = operation_ids(&lab.work);
+
+    // When: a release is built as an unpublished operation.
+    let (staged, written) = staged_release(&lab);
+
+    // Then: its own view resolves it, but the head and git still name nothing.
+    assert_eq!(operation_ids(&lab.work), before);
+    let head = Repo::open(&lab.work).expect("open the head");
+    assert!(head.resolve_commit(written.as_str()).is_err());
+    assert!(head.local_bookmark_tip("release/staged").is_none());
+    assert_eq!(
+        lab::git_output(
+            &lab.work,
+            [
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/heads/release/staged"
+            ]
+        ),
+        ""
+    );
+    assert_eq!(
+        staged
+            .opened()
+            .expect("open the stage")
+            .resolve_commit("release/staged")
+            .expect("staged bookmark"),
+        written
+    );
+}
+
+#[test]
+fn landing_a_staged_release_adds_one_operation_and_keeps_an_unrelated_writers_bookmark() {
+    // Given: a staged write, followed by an unrelated writer's bookmark.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (staged, written) = staged_release(&lab);
+    lab.jj_work(["bookmark", "create", "elsewhere", "-r", "main"]);
+    let elsewhere = lab::commit_at(&lab, "elsewhere");
+    let before = operation_ids(&lab.work);
+
+    // When: the publication's write is landed.
+    let landed = staged
+        .land("knives: land the release")
+        .expect("compare and swap")
+        .expect("unchanged preimages");
+
+    // Then: replay adds exactly one operation, with both writers' bookmarks.
+    assert!(!landed.own_working_copy_moved);
+    assert_eq!(operation_ids(&lab.work).len(), before.len() + 1);
+    assert_eq!(lab::commit_at(&lab, "release/staged"), written);
+    assert_eq!(lab::commit_at(&lab, "elsewhere"), elsewhere);
+}
+
+#[test]
+fn landing_a_staged_release_refuses_a_bookmark_moved_since_its_base() {
+    // Given: the release name was absent at B, but another writer made it.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (staged, written) = staged_release(&lab);
+    lab.jj_work(["bookmark", "create", "release/staged", "-r", "feat/alpha"]);
+    let other = lab::commit_at(&lab, "release/staged");
+    let before = operation_ids(&lab.work);
+
+    // When: the staged write tries to land.
+    let moved = staged
+        .land("knives: do not land")
+        .expect("compare and swap")
+        .expect_err("the bookmark changed");
+
+    // Then: no operation or bookmark changed and the write is still hidden.
+    assert!(moved.iter().any(|moved| matches!(moved,
+        knives::jj::Moved::Bookmark { name, .. } if name == "release/staged")));
+    assert_eq!(operation_ids(&lab.work), before);
+    assert_eq!(lab::commit_at(&lab, "release/staged"), other);
+    assert!(
+        Repo::open(&lab.work)
+            .expect("open")
+            .resolve_commit(written.as_str())
+            .is_err()
+    );
+}
+
+#[test]
+fn a_staged_release_can_expose_a_parent_that_was_already_hidden_at_its_base() {
+    // Given: alpha is indexed but hidden before the release is staged.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let alpha = lab::commit_at(&lab, "feat/alpha");
+    lab.jj_work(["new", "main"]);
+    lab.jj_work(["bookmark", "delete", "feat/alpha"]);
+    lab.jj_work(["abandon", alpha.as_str()]);
+    assert!(!lab::is_visible(&lab, &alpha));
+    let mut stage = knives::jj::Stage::new(&lab.work);
+
+    // When: an explicit hidden parent is part of the staged write.
+    let written = knives::jj::write_release(
+        knives::jj::Writing::Staged(&mut stage),
+        &knives::jj::ReleaseWrite {
+            source: None,
+            parents: std::slice::from_ref(&alpha),
+            measured: knives::jj::Measured::WithoutCarriers(&[]),
+            message: Some("release: explicit hidden parent"),
+            bookmark: Some("release/staged"),
+            publish_remote: None,
+            earlier: &[],
+            operation: "knives: expose the parent",
+            publication: None,
+        },
+    )
+    .expect("stage the release");
+    let staged = stage.finish().expect("staged operation");
+
+    // Then: landing accepts it; an already-hidden parent is no new refusal.
+    staged
+        .land("knives: land with hidden parent")
+        .expect("compare and swap")
+        .expect("valid hidden parent");
+    assert_eq!(lab::commit_at(&lab, "release/staged"), written.commit);
+    assert!(lab::is_visible(&lab, &alpha));
 }

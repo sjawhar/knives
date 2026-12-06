@@ -28,6 +28,7 @@ use knives::release_model::{
     trunk_positions, trunk_positions_in, trunk_reaches,
 };
 use knives::store::{BranchLock, ForkLock};
+use knives::{say as println, say_err as eprintln};
 
 use super::release_edit::{announce_unchecked, recorded_parents, report_hidden, union_event_text};
 use super::scribe_for;
@@ -330,7 +331,7 @@ pub(crate) fn run_release(
     // their history, so a release recorded after a newer write that
     // descends from it is never read as the newest write or the previous
     // cut ([`release::Fetched::plan`]).
-    let (mut worst, pins, mut ledger) = release_plan_exit(fork, fetched, &consumers, &opened)?;
+    let (mut worst, pins, mut ledger) = release_plan_exit(fork, &fetched, &consumers, &opened)?;
     if worst == Exit::Incomplete {
         return Ok(worst);
     }
@@ -2225,7 +2226,7 @@ fn fix_forward(name: &str, published: &CommitId, (what, fetch): (&str, &str)) ->
 /// identical-composition refusal must stand down for it.
 fn release_plan_exit(
     fork: &Fork<'_>,
-    fetched: release::Fetched,
+    fetched: &release::Fetched,
     consumers: &release::ConsumerInputs<'_>,
     opened: &knives::jj::Repo,
 ) -> anyhow::Result<(Exit, Vec<knives::pins::Pin>, Vec<knives::ledger::Entry>)> {
@@ -2404,22 +2405,8 @@ fn missing_rows(audit: &release::CutAudit, lost: &[release::LostMember]) -> Vec<
     rows
 }
 
-/// The fork's lock a cut holds, which a refusal lets go of before it asks the
-/// remotes where a commit that this repository lacks can be fetched
-/// ([`Remotes`]): a refusal writes nothing after it, so no other writer of
-/// the fork waits on those remotes.
-struct CutLock(std::cell::RefCell<Option<ForkLock>>);
-
-impl CutLock {
-    const fn of(held: Option<ForkLock>) -> Self {
-        Self(std::cell::RefCell::new(held))
-    }
-
-    /// Let the lock go, where it is still held.
-    fn release(&self) {
-        drop(self.0.borrow_mut().take());
-    }
-}
+/// The shared releasable fork lock, also used by the two-pass recording driver.
+use super::release_recording::ForkHold as CutLock;
 
 /// The composition gate's inputs: everything the recorded-member check reads
 /// beside the cut subject.
@@ -4978,7 +4965,11 @@ fn write_hand_cut(
     let reported = || release::ReportedWrite::read(path, cut.created.clone());
     Publication::of(fork, Namespace::Cuts).publish(cut.created)?;
     if !named {
-        knives::jj::set_bookmark(path, cut.name, cut.created.as_str())?;
+        knives::jj::set_bookmark(
+            knives::jj::Writing::Now(path),
+            cut.name,
+            cut.created.as_str(),
+        )?;
         *last = Some(reported());
     }
     record_cut_event(fork, cut, bound)?;
