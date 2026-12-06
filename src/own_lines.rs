@@ -350,17 +350,36 @@ impl MemberLines {
     /// member adds that `previous` changed too is carried forward only where
     /// both hold the same non-blank lines: its entry's text is their digest.
     pub fn carry_forward(&mut self, previous: &Self) {
+        self.carry_forward_where_each(previous, &[]);
+    }
+
+    /// [`Self::carry_forward`], also requiring every one of `others` to
+    /// lack the same entry. Each reading is of the same member, from the
+    /// same fork point and tip, against another version. An `adopt` reads a
+    /// superseded tip at a path the replaced write leaves conflicted so:
+    /// `previous` is its earlier listing write, and `others` reads each
+    /// added side of the conflict with the merged content outside it.
+    pub fn carry_forward_where_each(&mut self, previous: &Self, others: &[Self]) {
         for lost in &mut self.lost {
             lost.carried_forward = lost.carried_forward
                 || lost.kind != LostKind::Conflict
-                    && previous.lost.iter().any(|before| {
-                        before.kind == lost.kind
-                            && before.path == lost.path
-                            && before.line == lost.line
-                            && (lost.kind != LostKind::AddedFileChanged || before.text == lost.text)
-                    });
+                    && previous.lacks_too(lost)
+                    && others.iter().all(|reading| reading.lacks_too(lost));
         }
         self.reading = self.settled();
+    }
+
+    /// Whether this reading lost an entry of the same path, kind and line as
+    /// `lost`, and, for a file the member adds that another change changed
+    /// ([`LostKind::AddedFileChanged`]), of the same text, the digest of the
+    /// non-blank lines held there ([`Self::carry_forward`]).
+    fn lacks_too(&self, lost: &Lost) -> bool {
+        self.lost.iter().any(|before| {
+            before.kind == lost.kind
+                && before.path == lost.path
+                && before.line == lost.line
+                && (lost.kind != LostKind::AddedFileChanged || before.text == lost.text)
+        })
     }
 
     /// Whether every path the member cannot be read at holds its unresolved

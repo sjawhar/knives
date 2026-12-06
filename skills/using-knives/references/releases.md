@@ -13,6 +13,10 @@ What it records and refuses: `knives release adopt --help`. Run it after any han
 
 - After a hand `jj restore --from <commit> --into <name> <path>...`, adopt with `--why`, then cut.
 
+After an advance, `adopt` reads each superseded tip the replaced write keeps as a loss reference. A line that write already lacks is not charged again. At a path it leaves conflicted, carry a line forward only where the tip's newest listing write before it, held here, lacks it too, and neither the merged content outside the conflict regions nor any side a region adds holds it. Bases do not count. Unreadable regions or an unreadable earlier write carry nothing forward there.
+
+Without `--allow-loss`, a lost line refuses the adopt (exit `3`, nothing written), naming each line. Review them, then put them back or use `adopt --allow-loss <reason>` to record the losses as `include --allow-loss` does. The reason must not be empty or only whitespace. It is separate from `--why`, which explains changes beyond the conflicts. The adopt keeps each tip in its own `loss_references`, also through another adopt, so the next cut charges none of the recorded lines again. A loss reference is no member; `--allow-drop` does not state these lines.
+
 ## When knives cannot check the release in hand
 
 The line the write prints names the case and its remedy.

@@ -1653,6 +1653,71 @@ impl Repo {
         self.member_lines_in(label, (fork_point, tip), (&release, &matcher))
     }
 
+    /// [`Self::member_lines`] at `path` alone (repository-internal,
+    /// `/`-separated) against each side of the conflict that `release`
+    /// leaves there, as jj materializes the file: each text is the file's
+    /// merged content outside its conflict regions, with each region's
+    /// added side of one term in its place ([`jj_lib::files::merge`], the
+    /// split of hunks jj writes its markers by). A region's bases are no
+    /// side. So a line that any text holds is a line that the merged content
+    /// or a side that a region adds holds. `None` where `release` holds no
+    /// conflict at the path, or one that jj does not write as text (a
+    /// symlink, directory or submodule conflict, or a value the store
+    /// refuses to read), or one whose executable bit is in conflict: no side
+    /// is read there.
+    pub fn member_lines_by_side(
+        &self,
+        label: &str,
+        (fork_point, tip): (&CommitId, &CommitId),
+        (release, path): (&CommitId, &str),
+    ) -> Result<Option<Vec<MemberLines>>, JjError> {
+        let path = internal_path(path)?;
+        let store = self.repo.store();
+        let value = path_value_at(&self.commit(release.as_str())?.tree(), path)?;
+        if value.is_resolved() {
+            return Ok(None);
+        }
+        let jj_lib::conflicts::MaterializedTreeValue::FileConflict(file) =
+            edit::materialized(store, path, value)?
+        else {
+            return Ok(None);
+        };
+        let Some(executable) = file.executable else {
+            return Ok(None);
+        };
+        let value_at = |commit: &CommitId| -> Result<own_lines::Value, JjError> {
+            own_value(
+                store,
+                path,
+                &path_value_at(&self.commit(commit.as_str())?.tree(), path)?,
+            )
+        };
+        let (fork, tip_value) = (value_at(fork_point)?, value_at(tip)?);
+        let sides = jj_lib::files::merge(&file.contents, store.merge_options());
+        let mut values = PathValues {
+            path: path.as_internal_file_string().to_owned(),
+            fork,
+            tip: tip_value,
+            release: own_lines::Value::Absent,
+        };
+        Ok(Some(
+            sides
+                .into_removes_adds()
+                .1
+                .map(|side| {
+                    values.release = own_lines::Value::File {
+                        executable,
+                        content: Vec::from(side),
+                    };
+                    let mut lines =
+                        MemberLines::new(label.to_owned(), tip.clone(), fork_point.clone());
+                    lines.read_path(&values);
+                    lines
+                })
+                .collect(),
+        ))
+    }
+
     /// Whether the trees of `left` and `right` hold different values at any
     /// of `paths` (repository-internal, `/`-separated).
     pub fn differs_at(

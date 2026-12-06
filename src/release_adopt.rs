@@ -8,6 +8,9 @@
 //! that make it that release finished: its members are a recorded write's
 //! (beside any earlier write of the name a fast-forward push added), no
 //! conflicts, and a reason for any change beyond the conflicts the write left.
+//! The superseded tips the replaced write keeps as loss references are read
+//! against the adopted tree too: each new loss refuses the adopt unless
+//! `--allow-loss` states its reason, and each tip stays a loss reference.
 //!
 //! A release re-signed or metaedited after a knives write (by `jj describe`,
 //! `jj sign`, `jj metaedit` or a push that signs) holds the write's change,
@@ -41,27 +44,32 @@ use knives::commands::release;
 use knives::forge::github::CliForge;
 use knives::ids::{BookmarkRef, BranchName, ChangeId, CommitId, RemoteName, RepoName};
 use knives::jj::{Repo, ResolutionBaseline, ResolutionChanges};
-use knives::ledger::{Draft, Entry, FixChange, FixFile, RecordedParent, inline_human_text};
+use knives::ledger::{
+    Draft, Entry, FixChange, FixFile, RecordedParent, inline_human_text, shell_word,
+};
 use knives::ledger_retention::{Namespace, Publication};
+use knives::own_lines::{ConflictAt, LostKind, MemberLines};
 use knives::release_model::{
-    ADOPTED_BEYOND, ADOPTED_RESOLVED, EarlierWrites, RecordedWrite, carrier_label, matched_write,
-    newest_release, recorded_members, recorded_write_events,
+    ADOPTED_BEYOND, ADOPTED_RESOLVED, CompositionBaseline, EarlierWrites, RecordedWrite,
+    carrier_label, matched_write, newest_release, recorded_members, recorded_write_events,
 };
 use knives::store::ForkLock;
 
 use super::release_edit::{
-    HeldBase, edit_event_text, recorded_parents, refuse_plan_problems, refuse_unresolved_trunk,
-    report_abandoned_earlier, report_hidden,
+    HeldBase, allowed_loss_lines, edit_event_text, loss_event_text, loss_lines, recorded_parents,
+    refuse_plan_problems, refuse_unresolved_trunk, report_abandoned_earlier, report_hidden,
+    tip_losses,
 };
 use super::scribe_for;
 
 /// Adopt the commit `reference` holds, or the release in hand when there is
 /// no reference, as the name's newest write. `why` is the reason for a change
-/// beyond the conflicts the replaced write left.
+/// beyond the conflicts the replaced write left; `allow_loss` states the
+/// reason for lines lost from the superseded tips that write keeps.
 pub(crate) fn run_release_adopt(
     fork: &Fork<'_>,
     extra_consumers: &[&std::path::Path],
-    (reference, why): (Option<&str>, Option<&str>),
+    (reference, why, allow_loss): (Option<&str>, Option<&str>, Option<&str>),
     bound: Bound<'_>,
 ) -> anyhow::Result<Exit> {
     let repo = &fork.name;
@@ -111,7 +119,7 @@ pub(crate) fn run_release_adopt(
     let Some(held) = Held::read(fork, opened, name, fetched_first)? else {
         return Ok(Exit::Incomplete);
     };
-    adopt(fork, (&held, &ledger), why, bound)
+    adopt(fork, (&held, &ledger), (why, allow_loss), bound)
 }
 
 /// Fetch every remote, and the release writes the publish remote keeps,
@@ -325,6 +333,9 @@ struct Replaced {
     /// parent with every branch at it then, which `include` and `advance`
     /// match a member by once its bookmark has moved on.
     parents: Vec<RecordedParent>,
+    /// Each superseded tip its event keeps as a loss reference, read against
+    /// the adopted tree and kept by this adopt too ([`superseded_tip_losses`]).
+    loss_references: Vec<CommitId>,
 }
 
 impl Replaced {
@@ -375,6 +386,11 @@ impl Replaced {
             equal,
             composed,
             parents,
+            loss_references: event
+                .loss_references
+                .iter()
+                .map(|tip| CommitId::new(tip.as_str()))
+                .collect(),
         }))
     }
 
@@ -803,6 +819,11 @@ struct Adoption<'a> {
     /// The counts, one per member and changed file the baseline holds lines
     /// of it added.
     lost: Vec<LostLines>,
+    /// The lines of the replaced write's superseded tips the adopted tree
+    /// loses, not already lost by that write ([`superseded_tip_losses`]).
+    tip_losses: Vec<knives::jj::EditLoss>,
+    /// The reason that states those losses, where there are any.
+    allow_loss: Option<&'a str>,
     /// The line for each member that the trunk holds on its first-parent
     /// line: the base it was read from, or that none of its lines was read
     /// ([`HeldBase::line`]).
@@ -825,11 +846,12 @@ impl Adoption<'_> {
 }
 
 /// Measure the commit against its baseline, or `None` after refusing a change
-/// beyond the baseline's conflicts that has no reason.
+/// beyond the baseline's conflicts without `--why`, or a superseded tip's
+/// lost lines without `--allow-loss`.
 fn measure<'a>(
     adopting: &Adopting<'_, '_>,
     (carriers, members): (Vec<CommitId>, Vec<CommitId>),
-    why: Option<&'a str>,
+    (why, allow_loss): (Option<&'a str>, Option<&'a str>),
 ) -> anyhow::Result<Option<Adoption<'a>>> {
     let (fork, held, replaced) = (adopting.fork, adopting.held, adopting.replaced);
     let entry = fork.entry;
@@ -876,6 +898,13 @@ fn measure<'a>(
         }
     }
     let lost = lost_lines(&held.opened, &forked, (&held.commit, &changes))?;
+    let tip_losses = superseded_tip_losses(adopting, (&provenance, &trunk))?;
+    if !tip_losses.is_empty() && allow_loss.is_none() {
+        for line in tip_loss_refusal(&fork.name, &held.name, &tip_losses) {
+            println!("{line}");
+        }
+        return Ok(None);
+    }
     Ok(Some(Adoption {
         change: held.opened.change_id_of(held.commit.as_str())?,
         carriers,
@@ -884,9 +913,120 @@ fn measure<'a>(
         changes,
         why,
         lost,
+        tip_losses,
+        allow_loss,
         bases,
         against_write: replaced.is_baseline(),
     }))
+}
+
+/// The lines of each superseded tip O that the write W this adopt replaces
+/// keeps as a loss reference, that the adopted tree loses. O is read from
+/// its own base as the gate reads a recorded member. W's already-lost lines
+/// are carried forward; at its conflicted paths [`carry_tip_losses`]
+/// requires the earlier listing write and every added side to lack them.
+fn superseded_tip_losses(
+    adopting: &Adopting<'_, '_>,
+    (provenance, trunk): (&[(String, CommitId)], &CommitId),
+) -> anyhow::Result<Vec<knives::jj::EditLoss>> {
+    let (held, replaced) = (adopting.held, adopting.replaced);
+    let mut losses = Vec::new();
+    if replaced.loss_references.is_empty() {
+        return Ok(losses);
+    }
+    let opened = &held.opened;
+    let mut baseline = None;
+    for tip in &replaced.loss_references {
+        let mut label = tip.short().to_owned();
+        for (source, parent) in provenance {
+            if opened.is_ancestor(tip, parent)? {
+                label = format!("{source}@{}", tip.short());
+                break;
+            }
+        }
+        let base = opened.member_base(tip, trunk, &held.parents)?;
+        let mut lines = opened.member_lines(&label, (&base, tip), &held.commit)?;
+        if !lines.lost.is_empty() {
+            let baseline = baseline.get_or_insert_with(|| {
+                CompositionBaseline::read(adopting.ledger, adopting.fork.entry, None)
+            });
+            carry_tip_losses(
+                opened,
+                (&base, tip),
+                (&replaced.write.commit, baseline),
+                &mut lines,
+            );
+        }
+        losses.extend(tip_losses(&label, &lines));
+    }
+    Ok(losses)
+}
+
+/// Carry forward O's lines that W already lacks. At a path W leaves
+/// conflicted, W alone proves nothing: carry a line only if O's newest
+/// listing write before W, held here, lacks it too, and W's merged content
+/// outside its conflict regions and every side a region adds lack it.
+/// Bases never count. If that earlier write or the conflict cannot be
+/// read, nothing is carried forward at that path.
+fn carry_tip_losses(
+    opened: &Repo,
+    (base, tip): (&CommitId, &CommitId),
+    (write, baseline): (&CommitId, &CompositionBaseline<'_>),
+    lines: &mut MemberLines,
+) {
+    let Ok(written) = opened.member_lines(&lines.label, (base, tip), write) else {
+        return;
+    };
+    lines.carry_forward(&written);
+    let Some(earlier) = baseline.listing_write_before(tip, write) else {
+        return;
+    };
+    for conflict in written.lost.iter().filter(|lost| {
+        lost.kind == LostKind::Conflict && lost.conflict == Some(ConflictAt::Release)
+    }) {
+        if !lines
+            .lost
+            .iter()
+            .any(|lost| !lost.carried_forward && lost.path == conflict.path)
+        {
+            continue;
+        }
+        let Ok(before) = opened.member_lines_at(
+            &lines.label,
+            (base, tip),
+            (&earlier.commit, std::slice::from_ref(&conflict.path)),
+        ) else {
+            continue;
+        };
+        let Ok(Some(sides)) =
+            opened.member_lines_by_side(&lines.label, (base, tip), (write, &conflict.path))
+        else {
+            continue;
+        };
+        lines.carry_forward_where_each(&before, &sides);
+    }
+}
+
+/// An adopt's refusal for the superseded tips' lines its tree loses: each
+/// path, tip and line, as an advance names them, then the remedy. The
+/// release's name and every loss are repository text, so each is escaped.
+fn tip_loss_refusal(
+    repo: &RepoName,
+    release: &str,
+    losses: &[knives::jj::EditLoss],
+) -> Vec<String> {
+    let shown = inline_human_text(release);
+    let mut lines = loss_lines(losses, |path, member| {
+        format!(
+            "{repo}: refusing to adopt {shown}: {path} would lose {member}'s lines; nothing written"
+        )
+    });
+    lines.push(format!(
+        "{repo}: put the named lines back by hand, or run `knives release adopt {} \
+         --allow-loss <reason>` to record their loss",
+        shell_word(release)
+    ));
+    lines
 }
 
 /// One member's added lines of one changed file that the baseline holds,
@@ -1136,7 +1276,7 @@ fn blocks_dropped(
 fn adopt(
     fork: &Fork<'_>,
     (held, ledger): (&Held, &[Entry]),
-    why: Option<&str>,
+    reasons: (Option<&str>, Option<&str>),
     bound: Bound<'_>,
 ) -> anyhow::Result<Exit> {
     let repo = &fork.name;
@@ -1194,7 +1334,7 @@ fn adopt(
     if adopting.refuse_unfinished()? {
         return Ok(Exit::Incomplete);
     }
-    let Some(adoption) = measure(&adopting, (carriers, members), why)? else {
+    let Some(adoption) = measure(&adopting, (carriers, members), reasons)? else {
         return Ok(Exit::Incomplete);
     };
     let rewrite = adopting.parent_block_rewrite(&adoption)?;
@@ -1260,13 +1400,23 @@ fn record(
             .collect(),
         parents,
         fix_files: fix_files(&adoption.changes),
+        loss_references: adopting
+            .replaced
+            .loss_references
+            .iter()
+            .map(|tip| tip.as_str().to_owned())
+            .collect(),
         ..Draft::event(
             Some(&held.name),
             edit_event_text(
                 &held.name,
                 (recorded, &adoption.change),
                 &adoption.provenance,
-                &format!("adopted: {}", adopted_text(adopting.replaced, adoption)),
+                &format!(
+                    "adopted: {}{}",
+                    adopted_text(adopting.replaced, adoption),
+                    loss_event_text(&adoption.tip_losses, adoption.allow_loss)
+                ),
             ),
             None,
         )
@@ -1412,6 +1562,9 @@ fn report(
         } else {
             println!("  !! {line}: a file the baseline left without a conflict");
         }
+    }
+    for line in allowed_loss_lines(repo, &held.name, &adoption.tip_losses) {
+        println!("{line}");
     }
     for line in &adoption.bases {
         println!("{line}");

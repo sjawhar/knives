@@ -894,9 +894,10 @@ fn edit_release(
 /// the remedy, writes nothing, and exits 3 ([`refusal_lines`]). With
 /// `--allow-loss` it writes the candidate, names the same lines as lost
 /// ([`allowed_loss_lines`]), and records the loss in its ledger event
-/// ([`loss_event_text`]), with each old tip that lost a line as a loss
-/// reference ([`EditRecord::loss_references`]). Where the checks count
-/// nothing, the flag changes nothing. After the check's own lines, in both
+/// ([`loss_event_text`]). Each old tip its pass reads is kept as a loss
+/// reference ([`EditRecord::loss_references`]), whether or not it lost a
+/// line. Where the checks count nothing, the flag changes nothing. After
+/// the check's own lines, in both
 /// cases, the edit names the base it read each member from that the trunk
 /// holds on its first-parent line, or that it read no line of it
 /// ([`HeldBase::line`]).
@@ -1255,9 +1256,10 @@ struct ReplacedTips {
     /// The lines of each old tip that the write loses, by path, as R11's
     /// count names a member's ([`knives::jj::EditLoss`]).
     losses: Vec<knives::jj::EditLoss>,
-    /// The old tips whose lines it loses, which no member parent of the
-    /// write is and one holds in its history: its loss references
-    /// ([`knives::release_model::superseded_tips`]).
+    /// The old tips its pass reads, each that its new tip holds in its
+    /// history, whether or not the write loses a line of it; which no
+    /// member parent of the write is and one holds in its history: its loss
+    /// references ([`knives::release_model::superseded_tips`]).
     references: Vec<CommitId>,
     /// Evidence lines of old tips read through the shared stand-in rule.
     readings: Vec<String>,
@@ -1276,10 +1278,14 @@ struct ReplacedTips {
 /// reading cannot read, at a conflict, is a person's ([`lost_by_write`]).
 /// Each lost line is named by path under `<branch>@<O>`, as R11's count
 /// names a member's, so the edit refuses it, or records it as `include
-/// --allow-loss` records a loss; and each O that lost a line is a loss
-/// reference of the write. A tip that no new tip holds in its history, as
-/// one that `--from` names for a branch rebuilt with `jj duplicate`, is not
-/// read: no member of the write carries it. `Err` is the refusal where this
+/// --allow-loss` records a loss. Each O read is a loss reference of the
+/// write, whether or not it lost a line: at a path the write leaves
+/// conflicted the reading charges nothing, and the `adopt` that records
+/// the person's resolution there reads O against it
+/// ([`super::release_adopt`]). A tip that no new tip holds in its history,
+/// as one that `--from` names for a branch rebuilt with `jj duplicate`, is
+/// not read and is no loss reference: no member of the write carries it.
+/// `Err` is the refusal where this
 /// repository does not hold O's reference and no stand-in proves its
 /// composition: it names that write and its fetch, as the gate names an
 /// unread member, and no `--allow-loss` lets
@@ -1306,11 +1312,12 @@ fn replaced_tip_losses(
     let trunk = opened.resolve_commit(&context.entry.trunk_ref())?;
     let read_baseline = || CompositionBaseline::read(context.ledger, context.entry, None);
     let mut baseline = None;
-    let mut lost_tips = Vec::new();
+    let mut read_tips = Vec::new();
     for (new, old) in replaced {
         if !opened.is_ancestor(old, new)? {
             continue;
         }
+        read_tips.push(old);
         let label = provenance.iter().find(|(_, tip)| tip == new).map_or_else(
             || old.short().to_owned(),
             |(source, _)| format!("{source}@{}", old.short()),
@@ -1336,13 +1343,9 @@ fn replaced_tip_losses(
         if let Some(write) = unread {
             return Ok(Err(unread_tip_lines(context, (&label, write), &lines)));
         }
-        let lost = tip_losses(&label, &lines);
-        if !lost.is_empty() {
-            tips.losses.extend(lost);
-            lost_tips.push(old);
-        }
+        tips.losses.extend(tip_losses(&label, &lines));
     }
-    tips.references = knives::release_model::superseded_tips(opened, lost_tips, &done.parents)?;
+    tips.references = knives::release_model::superseded_tips(opened, read_tips, &done.parents)?;
     Ok(Ok(tips))
 }
 
@@ -1359,7 +1362,7 @@ const fn lost_by_write(lost: &Lost) -> bool {
 /// replaces, that the write loses ([`lost_by_write`]), by path in the
 /// reading's order, each named `label`, as R11's count names the lines it
 /// counts of a member at a path ([`knives::jj::EditLoss`]).
-fn tip_losses(label: &str, lines: &MemberLines) -> Vec<knives::jj::EditLoss> {
+pub(crate) fn tip_losses(label: &str, lines: &MemberLines) -> Vec<knives::jj::EditLoss> {
     let mut losses: Vec<knives::jj::EditLoss> = Vec::new();
     for lost in lines.lost.iter().filter(|lost| lost_by_write(lost)) {
         match losses.iter_mut().find(|loss| loss.path == lost.path) {
@@ -1446,7 +1449,7 @@ fn refusal_lines(repo: &RepoName, release: &str, losses: &[knives::jj::EditLoss]
 /// for each path and member, that they are lost by this write, then each
 /// line; then how to put them back. Nothing where it lost none. Each text
 /// is read from the repository, so it is escaped.
-fn allowed_loss_lines(
+pub(crate) fn allowed_loss_lines(
     repo: &RepoName,
     release: &str,
     losses: &[knives::jj::EditLoss],
@@ -1468,7 +1471,7 @@ fn allowed_loss_lines(
 /// For each path and member of `losses`, the line `header` makes of the
 /// path and the member's label, each escaped, then each of the member's
 /// lines lost there ([`release::lost_lines`]).
-fn loss_lines(
+pub(crate) fn loss_lines(
     losses: &[knives::jj::EditLoss],
     header: impl Fn(&str, &str) -> String,
 ) -> Vec<String> {
@@ -1491,7 +1494,7 @@ fn loss_lines(
 /// where it lost none, or where no reason allowed a loss. An edit's event
 /// holds it after its delta and before its parents ([`record_edit_event`]).
 /// The ledger keeps each text raw.
-fn loss_event_text(losses: &[knives::jj::EditLoss], reason: Option<&str>) -> String {
+pub(crate) fn loss_event_text(losses: &[knives::jj::EditLoss], reason: Option<&str>) -> String {
     use std::fmt::Write as _;
     let Some(reason) = reason.filter(|_| !losses.is_empty()) else {
         return String::new();
@@ -1684,8 +1687,8 @@ pub(crate) fn ledger_and_release_writes(
 /// `--allow-loss` write recorded after it ([`loss_event_text`]), the new
 /// merge with its change id, its parent set with the branch each parent came
 /// from, the release logs it unioned, the mark of a release in hand knives
-/// could not check ([`release::unchecked_suffix`]), and the old tips whose
-/// lines it records as lost that it keeps as loss references.
+/// could not check ([`release::unchecked_suffix`]), and the old tips its
+/// pass reads that it keeps as loss references.
 pub(crate) struct EditRecord<'a> {
     pub(crate) release: &'a str,
     /// The delta, then `; lost: …` and `; why lost: …` where an
@@ -1697,8 +1700,8 @@ pub(crate) struct EditRecord<'a> {
     pub(crate) unions: &'a [knives::jj::UnionedFile],
     pub(crate) unchecked: &'a str,
     /// The old tips of members that an `advance` replaced with tips built
-    /// on them, whose lines it records as lost ([`replaced_tip_losses`]):
-    /// the event keeps each as a loss reference
+    /// on them, each its pass reads ([`replaced_tip_losses`]), whether or
+    /// not it records a lost line: the event keeps each as a loss reference
     /// ([`knives::ledger::Entry::loss_references`]), never as a member or
     /// evidence. Empty for every other edit.
     pub(crate) loss_references: &'a [knives::ids::CommitId],
@@ -1711,7 +1714,7 @@ pub(crate) struct EditRecord<'a> {
 /// evidence: it is the position `audit` holds the release against. The release
 /// logs the edit unioned close the text ([`union_event_text`]). The loss an
 /// `--allow-loss` write recorded ends the delta, before the parents, and
-/// each old tip whose lines it records as lost is kept as a loss reference
+/// each old tip its pass read is kept as a loss reference
 /// ([`EditRecord::loss_references`]). A parent
 /// the provenance names as an earlier write of the release, a kept release
 /// of plain commits ([`apply_edit`]), is recorded under that carrier label

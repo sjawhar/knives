@@ -1087,6 +1087,11 @@ pub enum ReleaseAction {
     /// hold that write and the same seven-condition rule as the cut's
     /// proves no stand-in, the advance is refused, names its fetch and
     /// writes nothing, whatever `--allow-loss` gives.
+    /// The event keeps every old tip this pass reads as a loss reference,
+    /// whether or not it records a lost line. A conflicted path is left for
+    /// a person; `adopt` reads those tips against the resolution. A tip the
+    /// pass does not read, as under `--from` with a new tip that does not
+    /// hold it, gets no loss reference.
     Advance {
         /// Branches to advance. Empty means every member that has advanced.
         branches: Vec<String>,
@@ -1096,9 +1101,8 @@ pub enum ReleaseAction {
         from: Option<String>,
         /// Write the advance even though it loses the named lines of a
         /// remaining member, or of a member's old tip that it replaces, as
-        /// `include --allow-loss` does. The event keeps each such old tip as
-        /// a loss reference (`loss_references`), not as a member, so a later
-        /// cut is not charged for its lines again.
+        /// `include --allow-loss` does. The event's loss references are not
+        /// members; a later cut reads their lines against that write.
         #[arg(long, value_name = "REASON", value_parser = reason_text)]
         allow_loss: Option<String>,
     },
@@ -1132,6 +1136,20 @@ pub enum ReleaseAction {
     /// branch, so is a publish remote's commit that no event records: until
     /// `knives release cut --at <commit>` records it, `adopt` and every edit
     /// refuse.
+    ///
+    /// For each superseded tip the replaced write keeps as a loss reference,
+    /// adopt also reads its own lines from its base against the adopted
+    /// tree. A line that write already lacks is not charged again. At a path
+    /// it leaves conflicted, carry a line forward only where the newest
+    /// listing write before it, held here, lacks it too, and neither its
+    /// merged content outside the conflict regions nor any side a region
+    /// adds holds it. A region's bases do not count. Where the regions or
+    /// that earlier write cannot be read, carry nothing forward there.
+    /// Without `--allow-loss`, each remaining lost line refuses the adopt
+    /// (exit 3, nothing written), naming the line. With the flag, its event
+    /// records the loss as `include --allow-loss` does. The event keeps each
+    /// such tip as a loss reference, not a member, also through a chain of
+    /// adopts, so the next cut reads it against the adopt.
     ///
     /// A knives write that `jj describe`, `jj sign`, `jj metaedit` or a push
     /// that signs rewrote has a new commit id, with the same change, parents
@@ -1194,6 +1212,15 @@ pub enum ReleaseAction {
         /// whitespace-only value is refused.
         #[arg(long, value_parser = reason_text)]
         why: Option<String>,
+        /// Record the named lines lost from superseded tips that the replaced
+        /// write keeps as loss references, as `include --allow-loss` records
+        /// a loss: `; lost: <path> (<member>: <n> line(s))` for each path
+        /// and member, then `; why lost: <reason>`. The reason must not be
+        /// empty or only whitespace. Where none are lost, the flag changes
+        /// nothing. It is separate from `--why`, which explains changes
+        /// beyond the baseline's conflicts.
+        #[arg(long, value_name = "REASON", value_parser = reason_text)]
+        allow_loss: Option<String>,
     },
     /// The release's parents, or whether a revision's content is carried.
     ///

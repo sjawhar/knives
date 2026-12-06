@@ -654,10 +654,14 @@ fn dispatch_release(
             );
             run_release_edit(fork, extra_consumers, edit, bound)
         }
-        Some(ReleaseAction::Adopt { reference, why }) => run_release_adopt(
+        Some(ReleaseAction::Adopt {
+            reference,
+            why,
+            allow_loss,
+        }) => run_release_adopt(
             fork,
             extra_consumers,
-            (reference.as_deref(), why.as_deref()),
+            (reference.as_deref(), why.as_deref(), allow_loss.as_deref()),
             bound,
         ),
     }

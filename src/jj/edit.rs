@@ -3,9 +3,10 @@
 //! [`ruled_tree`]), and R11's check of that candidate before anything is
 //! written ([`EditCandidate::lost_lines`]).
 //!
-//! It is reached only through [`edit_candidate`] and
-//! [`super::duplicated_release`], and it stays in [`super`], the one module
-//! that opens a repository.
+//! The edit is reached through [`edit_candidate`] and
+//! [`super::duplicated_release`]. The module also supplies [`materialized`]
+//! for member-line reads against conflict sides. It stays in [`super`],
+//! the one module that opens a repository.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -490,7 +491,7 @@ fn placing(
 
 /// `value`, one tree's value at `path`, as jj materializes it
 /// ([`materialize_tree_value`]).
-fn materialized(
+pub(super) fn materialized(
     store: &jj_lib::store::Store,
     path: &RepoPath,
     value: MergedTreeValue,

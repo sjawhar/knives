@@ -340,21 +340,21 @@ pub struct Entry {
     /// knives wrote: a reader then reads the files from the text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fix_files: Vec<FixFile>,
-    /// The superseded tips of a release write: each recorded member whose
-    /// lines the write records as lost (`; lost: …` in its text), that is no
-    /// member parent of the write, and that a member parent of it holds in
-    /// its history, as an `advance` from a member's old tip to a tip built
-    /// on it, or a dated or series cut that lost lines of a member that the
-    /// previous cut listed and a member of the cut holds, records it. Each is
-    /// a full commit id. It is no member of the write: no reader of the
-    /// members of a release reads it, and it is in neither the evidence nor
-    /// the parents. Its one reader takes the write as one that lists the tip
-    /// ([`crate::release_model::CompositionBaseline::listing_write`]), so the
-    /// tip's lines are read against this write, which lacks the lost lines,
-    /// and a later write is not charged for them again. Empty on every other
-    /// entry, on a fixed release branch's cut, which keeps such a member in
-    /// its evidence, and on every entry an older knives wrote, which ignores
-    /// the field.
+    /// The superseded tips a release write keeps as loss references. A
+    /// dated or series cut keeps each member whose lines it records as lost
+    /// (`; lost: …` in its text) that is no member parent of the cut but
+    /// that a member parent holds in its history. An `advance` keeps each
+    /// old tip its pass reads because the new tip holds it, whether or not
+    /// it records a lost line. An `adopt` reads the tips the write it
+    /// replaces keeps against the adopted tree and keeps each here too.
+    /// Each is a full commit id, never a member of the write: no reader of
+    /// the members of a release reads it, and it is in neither the evidence
+    /// nor the parents. The listing-write rule takes this write as one that
+    /// lists the tip ([`crate::release_model::CompositionBaseline::listing_write`]),
+    /// so a later write is not charged again for lines this write already
+    /// lacked. Empty on every other entry, on a fixed release branch's cut,
+    /// which keeps such a member in its evidence, and on every entry an
+    /// older knives wrote. An older knives ignores the field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub loss_references: Vec<String>,
     /// What happened to the claim on the subject, as [`ClaimChange`] words it;
