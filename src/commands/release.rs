@@ -11,7 +11,7 @@
 //! of them writes the release locally only, and none of them pushes it.
 // allow: SIZE_OK: 5774 lines - the release lifecycle's plan, members, cut, edit, adopt refusals and remedies, audit, reap, and rebase operations, and the pull every one of them plans from, are one domain seam.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::bind::Fork;
@@ -5481,7 +5481,10 @@ fn built_on_release(
 /// the release changed, [`LostKind::AddedFileChanged`]) is not unresolved:
 /// its lost lines stay missing, named. Only the paths of lines still lost
 /// are read, and another member not at all where it holds what the shared
-/// commit holds there.
+/// commit holds there. Within the call, the member's reading against a
+/// shared commit is made once for that commit, since it is the same for each
+/// other member that branches from it; its reading against another member's
+/// tip is made each time, as it never repeats.
 fn read_overlaps(
     opened: &Repo,
     (tip, base): (&CommitId, &CommitId),
@@ -5501,6 +5504,7 @@ fn read_overlaps(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
+    let mut unshared_at: HashMap<CommitId, Vec<Lost>> = HashMap::new();
     let mut by = Vec::new();
     for (other, other_tip) in members {
         if other_tip == tip {
@@ -5518,12 +5522,22 @@ fn read_overlaps(
         let mut changed = opened.member_lines_at(&label, (base, tip), (other_tip, &paths))?;
         changed.lost.retain(|lost| lost.kind != LostKind::File);
         if !stacked {
-            let unshared = opened.member_lines_at(&label, (base, tip), (&shared, &paths))?;
-            changed.lost.retain(|lost| {
-                !unshared.lost.iter().any(|before| {
-                    before.kind == lost.kind && before.path == lost.path && before.line == lost.line
-                })
-            });
+            #[cfg(test)]
+            if KEEP_NO_UNSHARED.get() {
+                unshared_at.clear();
+            }
+            let unshared = match unshared_at.entry(shared) {
+                std::collections::hash_map::Entry::Occupied(kept) => kept.into_mut(),
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    let lost = opened
+                        .member_lines_at(&label, (base, tip), (slot.key(), &paths))?
+                        .lost;
+                    #[cfg(test)]
+                    UNSHARED_MADE.set(UNSHARED_MADE.get() + 1);
+                    slot.insert(lost)
+                }
+            };
+            crate::own_lines::remove_lost_in(&mut changed.lost, unshared);
         }
         let carried = lines
             .lost
@@ -5553,6 +5567,140 @@ fn read_overlaps(
     let unchanged = MemberLines::new(label, lines.commit.clone(), lines.fork_point.clone());
     lines.carry_forward(&unchanged);
     Ok(Vec::new())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether [`read_overlaps`] on this thread keeps no reading against a
+    /// shared commit, so each is made again: what a test compares an audit
+    /// that keeps them against.
+    static KEEP_NO_UNSHARED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many readings against a shared commit [`read_overlaps`] made on
+    /// this thread ([`unshared_made`]). Tests run on threads of their own,
+    /// so each test reads its own.
+    static UNSHARED_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many readings against a shared commit [`read_overlaps`] made on this
+/// thread since the last call, which takes them.
+#[cfg(test)]
+fn unshared_made() -> usize {
+    UNSHARED_MADE.take()
+}
+
+#[cfg(test)]
+mod read_overlaps_tests {
+    #![allow(
+        clippy::indexing_slicing,
+        reason = "indexing a fixture's lines in a test is the edit; a panic is the failure"
+    )]
+    use super::*;
+    use crate::config::test_support::run_jj;
+
+    /// The trunk's `f.txt`, twenty numbered lines, as `edit` leaves them:
+    /// lines four apart merge cleanly when two members each change one.
+    fn f_txt(edit: impl FnOnce(&mut Vec<String>)) -> String {
+        let mut lines: Vec<String> = (1..=20).map(|line| line.to_string()).collect();
+        edit(&mut lines);
+        lines.join("\n") + "\n"
+    }
+
+    /// The commit `revision` names in the repository at `repository`.
+    fn at(repository: &Path, revision: &str) -> CommitId {
+        Repo::open(repository)
+            .expect("open test repository")
+            .resolve_commit(revision)
+            .expect("resolve a fixture commit")
+    }
+
+    /// A commit on `base` whose `f.txt` holds `content`, with the bookmark
+    /// `name` on it. Its commit.
+    fn commit_on(repository: &Path, base: &str, name: &str, content: &str) -> CommitId {
+        run_jj(repository, &["new", "-r", base, "-m", name]);
+        std::fs::write(repository.join("f.txt"), content).expect("write f.txt");
+        run_jj(repository, &["bookmark", "create", name, "-r", "@"]);
+        at(repository, name)
+    }
+
+    #[test]
+    fn a_reading_against_the_fork_point_members_share_is_made_once_and_the_audit_reads_the_same() {
+        // Given: on a trunk whose `f.txt` holds twenty numbered lines,
+        // `feat/a` to `feat/d` each rewrite a line of their own, `feat/m`
+        // adds a line, `feat/s`, stacked on `feat/m`, rewrites that line,
+        // and a release merges the six, holding `feat/s`'s line. All but
+        // `feat/s` branch from the trunk.
+        let _environment = crate::config::test_support::environment_lock();
+        let directory = tempfile::tempdir().expect("create test repository");
+        let repository = directory.path().join("repo");
+        run_jj(
+            directory.path(),
+            &["git", "init", &repository.display().to_string()],
+        );
+        let trunk = commit_on(&repository, "root()", "trunk", &f_txt(|_| {}));
+        let mut members = Vec::new();
+        for (name, line) in [("feat/a", 1), ("feat/b", 5), ("feat/c", 9), ("feat/d", 13)] {
+            let content = f_txt(|lines| lines[line] = name.to_owned());
+            let tip = commit_on(&repository, "trunk", name, &content);
+            members.push((name.to_owned(), tip));
+        }
+        for (name, base, added) in [("feat/m", "trunk", "m"), ("feat/s", "feat/m", "s")] {
+            let content = f_txt(|lines| lines.push(added.to_owned()));
+            let tip = commit_on(&repository, base, name, &content);
+            members.push((name.to_owned(), tip));
+        }
+        let mut merge = vec!["new"];
+        for (name, _) in &members {
+            merge.extend(["-r", name.as_str()]);
+        }
+        merge.extend(["-m", "release"]);
+        run_jj(&repository, &merge);
+        run_jj(&repository, &["bookmark", "create", "release", "-r", "@"]);
+        let release = at(&repository, "release");
+        let context = AuditContext {
+            previous: None,
+            forward_members: None,
+            upstream_trunk: &trunk,
+            trunk_parents: &[],
+            trunk_parent_base: None,
+            drift_trunk: &trunk,
+            drift_from: None,
+            releases: &[],
+        };
+        let audit = || {
+            audit_cut(
+                &repository,
+                &members,
+                CutSubject::Committed(&release),
+                context,
+            )
+            .expect("audit the release")
+        };
+
+        // When: the release is audited keeping no reading against a shared
+        // commit, then keeping them.
+        unshared_made();
+        KEEP_NO_UNSHARED.set(true);
+        let without = audit();
+        let made_without = unshared_made();
+        KEEP_NO_UNSHARED.set(false);
+        let with = audit();
+        let made_with = unshared_made();
+
+        // Then: `feat/m` reads unresolved by `feat/s`, read after the four
+        // others, and the two audits are the same.
+        assert_eq!(
+            with.unresolved,
+            [("feat/m".to_owned(), "feat/s".to_owned())],
+            "{with:?}"
+        );
+        assert_eq!(format!("{with:?}"), format!("{without:?}"));
+        // And: each count is of the readings of `feat/m` against the trunk,
+        // the fork point it shares with each of the four; its readings
+        // against the other members' tips are not counted. Keeping none,
+        // that reading is made once for each of the four: 4. Keeping them,
+        // it is made once: 1.
+        assert_eq!((made_without, made_with), (4, 1));
+    }
 }
 
 /// How far each line that names what a member lacks is indented under the
