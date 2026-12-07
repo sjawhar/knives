@@ -80,8 +80,9 @@ jobs:
             echo 'could not read the jj-lib version from Cargo.toml' >&2
             exit 1
           fi
-          # The release list runs past one page. The first match is taken in the shell:
-          # head or grep -m1 after the paginated call would cut the pipe under pipefail.
+          # Read every page: the release list grows with each fork build.
+          # Take the first match in the shell, not with head or grep -m1: either can close
+          # the pipe while gh still writes, and pipefail then fails the step.
           tags=$(gh api --paginate 'repos/sjawhar/jj/releases?per_page=100' \
             --jq ".[].tag_name | select(startswith(\"v${jj_version}-sami.\"))")
           tag=${tags%%$'\n'*}
