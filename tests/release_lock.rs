@@ -292,3 +292,56 @@ fn a_reap_keeps_a_release_whose_start_runs_and_its_cut_waits_for_none() {
     assert!(still_held, "the start was not held: {}", text(&started));
     assert!(started.status.success(), "{}", text(&started));
 }
+
+#[test]
+fn a_cut_whose_fork_lock_cannot_be_opened_names_the_lock_file_and_its_cause_once() {
+    use std::os::unix::fs::PermissionsExt as _;
+    // Given: the fork's lock file, which this user may neither read nor
+    // write, so the cut cannot open it when it takes the fork's lock.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = release_test_home(&lab);
+    let lock = fork_lock(&home);
+    std::fs::create_dir_all(lock.parent().expect("a lock file has a directory"))
+        .expect("create the directory of the fork locks");
+    std::fs::write(&lock, "").expect("create the fork's lock file");
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o000))
+        .expect("take away the lock file's permissions");
+    if std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock)
+        .is_ok()
+    {
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644))
+            .expect("restore the lock file's permissions");
+        panic!(
+            "{} still opens with no permission, as it does for root, so the cut cannot fail \
+             to open it",
+            lock.display()
+        );
+    }
+
+    // When: the release is cut.
+    let output = lab::knives_release(&lab, &home, &["cut", RELEASE]);
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644))
+        .expect("restore the lock file's permissions");
+
+    // Then: its error line names the lock file and says why once.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let line = stderr
+        .lines()
+        .find(|line| line.starts_with("knives: "))
+        .unwrap_or_else(|| panic!("no `knives: ` error line: {}", text(&output)));
+    assert!(
+        line.contains(&lock.display().to_string()),
+        "the error line does not name the lock file {}: {line}",
+        lock.display()
+    );
+    assert_eq!(
+        line.matches("Permission denied").count(),
+        1,
+        "the error line does not say its cause exactly once: {line}"
+    );
+}
