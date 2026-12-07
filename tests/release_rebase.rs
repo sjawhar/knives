@@ -1774,6 +1774,116 @@ fn a_drop_alone_whose_landed_branch_another_writer_deletes_during_its_push_names
     assert!(!out.contains("a check gave another answer"), "{out}");
 }
 
+#[test]
+fn a_drop_alone_whose_release_another_writer_restores_to_its_cut_during_its_push_names_that_path() {
+    // Given: a recorded cut of alpha and beta; alpha merged upstream by a
+    // merge commit and beta still open; the release rebased onto the merge
+    // commit with --no-drop, which moves beta onto it, so a bare rebase
+    // finds that it already contains its target and drops alpha alone; the
+    // working copy on the trunk, off the release; and a publish remote whose
+    // hook, before it takes the drop's write, puts beta and the release back
+    // on their commits of the cut, as an undo of that rebase would. The cut
+    // is a recorded write, which the gate of the release in hand accepts,
+    // and it does not contain the target: the drop's second pass then
+    // reaches the rebase's move, a path that no check names.
+    let lab = Lab::new();
+    let release = "release/2026-08-04";
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = lab::home_after_first_cut(&lab);
+    let (cut, beta) = (commit_at(&lab, release), commit_at(&lab, "feat/beta"));
+    lab.publish_pull("feat/alpha", 7);
+    lab.merge_pull_with_merge_commit(7);
+    let merged_at = commit_at(&lab, "main@upstream");
+    let pulls = format!(
+        "[{},{}]",
+        pull_record(7, "MERGED", "feat/alpha", Some(merged_at.as_str())),
+        pull_record(8, "OPEN", "feat/beta", None)
+    );
+    let kept = knives_release_with_forge(&lab, &home, &pulls, &["rebase", "--no-drop"]);
+    assert!(kept.status.success(), "fixture: {}", both(&kept));
+    lab.jj_work(["new", "main@origin"]);
+    let beta_marker = lab.temp_path().join("hook-restored-beta");
+    let release_marker = lab.temp_path().join("hook-restored-the-release");
+    let restore_beta = lab::jj_once_from_hook(
+        lab.work_path(),
+        &beta_marker,
+        &format!("bookmark set feat/beta -r {beta} --allow-backwards"),
+    );
+    let restore_release = lab::jj_once_from_hook(
+        lab.work_path(),
+        &release_marker,
+        &format!("bookmark set {release} -r {cut} --allow-backwards"),
+    );
+    let _hook = lab::take_knives_refs_after(
+        &lab.temp_origin(),
+        &format!("{restore_beta}\n{restore_release}"),
+    );
+    let before = Untouched::read(&lab, &home);
+
+    // When: the bare rebase runs again.
+    let output = knives_release_with_forge(&lab, &home, &pulls, &["rebase"]);
+
+    // Then: it exits 3 and writes nothing: every event is as it was, and so
+    // is every bookmark but beta and the release, which are where the other
+    // writer put them; the visible commits are those visible before and the
+    // two the other writer put back, so the drop's write that it pushed is
+    // no visible commit. It names the path that the change made it take,
+    // and names no check's answer as changed, since no check gave one:
+    // neither the target nor its publish remote's commit changed.
+    let out = both(&output);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(
+        beta_marker.exists() && release_marker.exists(),
+        "the hook restored nothing: {out}"
+    );
+    let after = Untouched::read(&lab, &home);
+    let written = after
+        .published_edits
+        .lines()
+        .find(|line| !before.published_edits.contains(line))
+        .and_then(|line| line.split_whitespace().nth(1))
+        .map_or_else(
+            || panic!("origin holds no edit the drop pushed: {out}"),
+            knives::ids::CommitId::new,
+        );
+    assert_eq!(after.events, before.events, "{out}");
+    let bookmarks: Vec<_> = before
+        .bookmarks
+        .iter()
+        .map(|(reference, commit)| match reference.branch().as_str() {
+            "feat/beta" => (reference.clone(), beta.clone()),
+            name if name == release => (reference.clone(), cut.clone()),
+            _ => (reference.clone(), commit.clone()),
+        })
+        .collect();
+    assert_eq!(after.bookmarks, bookmarks, "{out}");
+    let visible: std::collections::BTreeSet<_> =
+        before.visible.iter().chain([&cut, &beta]).collect();
+    let now: std::collections::BTreeSet<_> = after.visible.iter().collect();
+    assert_eq!(now, visible, "{out}");
+    assert!(
+        out.contains(&format!(
+            "demo: rebase wrote nothing: the fork changed while {} was pushed to origin as \
+             refs/knives/edits/{written}: the first pass dropped landed members from {release}, \
+             which already contained {}, and now {release} does not contain it; this command \
+             moved no bookmark and appended no event",
+            written.short(),
+            merged_at.short()
+        )),
+        "{out}"
+    );
+    // The driver names each changed answer as `<label> changed;`.
+    for named in [
+        " changed;",
+        "the target changed",
+        "its publish remote's commit changed",
+    ] {
+        assert!(!out.contains(named), "{named}\n{out}");
+    }
+    assert!(!out.contains("a check gave another answer"), "{out}");
+}
+
 /// A home whose registry names `integration` the fixed release branch, with
 /// no local consumer.
 fn fixed_home(lab: &Lab) -> tempfile::TempDir {

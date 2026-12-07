@@ -350,7 +350,22 @@ fn rebase_pass(
                 }
             }
         }
-        Pass::Confirm(_) => {
+        Pass::Confirm(prepared) => {
+            // The first pass found that the release already contained the
+            // target and staged the drop of landed members alone; this one
+            // finds that it does not, as where another writer put back an
+            // earlier write of it during the push. The first pass's answers
+            // are the drop's, so comparing them with the move's would name
+            // every answer as changed, even one that stayed the same: the
+            // refusal names the path instead, as [`existing_rebase_exit`]
+            // does the other way.
+            if prepared.carried.rebase.is_none() {
+                let change = format!(
+                    "the first pass dropped landed members from {shown_release}, which already \
+                     contained {reference}, and now {shown_release} does not contain it"
+                );
+                return Ok(recording.changed_path(change));
+            }
             // The snapshot the first pass took, taken again: an edit made in
             // the working copy during the push is then one the landing's
             // compare-and-swap reads.
@@ -1029,7 +1044,10 @@ struct ExistingRebaseInput<'a> {
 /// rebase goes on to its move. A second pass that finds it there after a
 /// first pass that staged a rebase, as where another writer rebased the
 /// release onto the target during the push, refuses and names that path
-/// ([`Recording::changed_path`]): nothing it would check says so.
+/// ([`Recording::changed_path`]): nothing it would check says so. A second
+/// pass that does not find it there after a first pass that staged the drop
+/// alone goes on to the move, and refuses the same way where the move would
+/// be confirmed ([`rebase_pass`]).
 fn existing_rebase_exit(
     input: ExistingRebaseInput<'_>,
     recording: &mut Recording<'_, RebaseWrites>,
