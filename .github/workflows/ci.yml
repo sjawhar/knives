@@ -80,7 +80,11 @@ jobs:
             echo 'could not read the jj-lib version from Cargo.toml' >&2
             exit 1
           fi
-          tag=$(gh api repos/sjawhar/jj/releases --jq '.[].tag_name' | grep -m1 "^v${jj_version}-sami\.")
+          # The release list runs past one page. The first match is taken in the shell:
+          # head or grep -m1 after the paginated call would cut the pipe under pipefail.
+          tags=$(gh api --paginate 'repos/sjawhar/jj/releases?per_page=100' \
+            --jq ".[].tag_name | select(startswith(\"v${jj_version}-sami.\"))")
+          tag=${tags%%$'\n'*}
           if [ -z "$tag" ]; then
             echo "no sjawhar/jj release for jj ${jj_version}" >&2
             exit 1
