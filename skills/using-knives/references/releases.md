@@ -49,7 +49,10 @@ What it keeps and why: `knives release reap --help`.
 
 ## Publishing
 
-Release commands never push, and knives cannot tell at `cut` whether a later push signs (`git.sign-on-push`; jj's docs say what it signs: <https://docs.jj-vcs.dev/v0.45.1/config/#automatically-signing-commits>).
+Release commands never push a release name, tag or branch.
+Each write pushes its commit and every member commit the publish remote lacks.
+The remote keeps the write under `refs/knives-kept/`, which consumers do not read, even if a later write drops a member.
+knives cannot tell at `cut` whether a later push signs (`git.sign-on-push`; jj's docs say what it signs: <https://docs.jj-vcs.dev/v0.45.1/config/#automatically-signing-commits>).
 
 - Where the repository signs on push, publish in this order, so that the published release's parent lines name its signed members. Take `R` as `(remote_bookmarks(remote=<publish-remote>)..<name>) & mutable() & author_email(exact:"<user.email>") & ~signed() & ~<name>`, where `<user.email>` is what `jj config get user.email` prints, written exactly.
   1. Where `jj log -r '<R>'` lists a commit, `jj sign -r '<R>'`.
