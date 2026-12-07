@@ -803,6 +803,11 @@ pub enum JjError {
 
     #[error("could not resolve revision `{revision}`: {detail}")]
     Revision { revision: String, detail: String },
+    /// A read that failed in a repository that opened: what it read, and
+    /// why it could not. Never a revision that does not resolve
+    /// ([`Repo::held_commit`]).
+    #[error("could not read {what}: {detail}")]
+    Read { what: String, detail: String },
     #[error("reference `{name}` is absent or conflicted")]
     RefTarget { name: String },
     #[error("command `{program}` failed ({status}): {stderr}")]
@@ -2764,6 +2769,44 @@ impl Repo {
 
     pub fn resolve_commit(&self, revision: &str) -> Result<CommitId, JjError> {
         Ok(commit_id(&self.commit(revision)?.id().clone()))
+    }
+
+    /// The commit whose full hex id is `id`, read from the store, or `None`
+    /// where this repository's index does not hold it: a commit made
+    /// elsewhere that nothing has brought here yet. A hidden commit the index
+    /// holds is held, as [`Self::resolve_commit`] resolves one.
+    ///
+    /// Only absence answers `None`. An index that cannot be read, a store
+    /// that cannot read an object the index holds, and an `id` that is not a
+    /// full hex commit id each fail as a read that failed ([`JjError::Read`]),
+    /// never as a revision that does not resolve, so a caller deciding what
+    /// this repository lacks never takes a read that failed for a commit it
+    /// lacks. [`Self::resolve_commit`] answers both with one error. A failed
+    /// read of the index or the store names only that read: the caller's
+    /// context names the commit.
+    pub fn held_commit(&self, id: &str) -> Result<Option<CommitId>, JjError> {
+        let wanted = JjCommitId::try_from_hex(id)
+            .filter(|wanted| wanted.as_bytes().len() == self.repo.store().commit_id_length())
+            .ok_or_else(|| JjError::Read {
+                what: format!("commit `{id}`"),
+                detail: "it is not a full hex commit id".to_owned(),
+            })?;
+        let held = block_on(self.repo.index().has_id(&wanted)).map_err(|error| JjError::Read {
+            what: "the commit index".to_owned(),
+            detail: error.to_string(),
+        })?;
+        if !held {
+            return Ok(None);
+        }
+        let commit = self
+            .repo
+            .store()
+            .get_commit(&wanted)
+            .map_err(|error| JjError::Read {
+                what: "its object from the commit store".to_owned(),
+                detail: error.to_string(),
+            })?;
+        Ok(Some(commit_id(commit.id())))
     }
 
     /// The stable change id of a commit: what still names a release after a

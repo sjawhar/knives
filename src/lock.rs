@@ -64,10 +64,17 @@ pub struct LockHolder {
 
 #[derive(Debug, thiserror::Error)]
 pub enum LockError {
-    #[error("{path}: {source}")]
+    /// The lock file at `path`, or the directory made for it, could not be
+    /// created, opened, locked or read. The reason rides in the message
+    /// rather than in the error chain, as
+    /// [`LedgerError::Read`](crate::ledger::LedgerError::Read)'s does and for
+    /// the same reason: `main` prints an error with its chain (`{error:#}`)
+    /// and several readers print a lock error's text alone, so a `source`
+    /// field would read twice in the one and be missing from the other.
+    #[error("{path}: {reason}")]
     Io {
         path: PathBuf,
-        source: std::io::Error,
+        reason: std::io::Error,
     },
     #[error("{}", held_message(path, holder))]
     Held { path: PathBuf, holder: LockHolder },
@@ -161,9 +168,9 @@ impl FileLock {
                 Err(TryLockError::WouldBlock) => {
                     let elapsed = started.elapsed();
                     if elapsed >= wait.deadline {
-                        let holder = read_holder(&path).map_err(|source| LockError::Io {
+                        let holder = read_holder(&path).map_err(|reason| LockError::Io {
                             path: path.clone(),
-                            source,
+                            reason,
                         })?;
                         return Err(LockError::Held { path, holder });
                     }
@@ -171,8 +178,8 @@ impl FileLock {
                     std::thread::sleep(pause(attempt, wait, random_u64()).min(remaining));
                     attempt += 1;
                 }
-                Err(TryLockError::Error(source)) => {
-                    return Err(LockError::Io { path, source });
+                Err(TryLockError::Error(reason)) => {
+                    return Err(LockError::Io { path, reason });
                 }
             }
         }
@@ -187,7 +194,7 @@ impl FileLock {
         match file.try_lock() {
             Ok(()) => Ok(Some(Self::held(file))),
             Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(source)) => Err(LockError::Io { path, source }),
+            Err(TryLockError::Error(reason)) => Err(LockError::Io { path, reason }),
         }
     }
 
@@ -202,7 +209,7 @@ impl FileLock {
             return Ok((lock, None));
         }
         let path = target.with_extension("lock");
-        let holder = read_holder(&path).map_err(|source| LockError::Io { path, source })?;
+        let holder = read_holder(&path).map_err(|reason| LockError::Io { path, reason })?;
         Ok((Self::acquire(target, wait)?, Some(holder)))
     }
 
@@ -220,9 +227,9 @@ impl FileLock {
 fn open(target: &Path) -> Result<(PathBuf, File), LockError> {
     let path = target.with_extension("lock");
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| LockError::Io {
+        std::fs::create_dir_all(parent).map_err(|reason| LockError::Io {
             path: parent.to_owned(),
-            source,
+            reason,
         })?;
     }
     let file = std::fs::OpenOptions::new()
@@ -231,9 +238,9 @@ fn open(target: &Path) -> Result<(PathBuf, File), LockError> {
         .create(true)
         .truncate(false)
         .open(&path)
-        .map_err(|source| LockError::Io {
+        .map_err(|reason| LockError::Io {
             path: path.clone(),
-            source,
+            reason,
         })?;
     Ok((path, file))
 }

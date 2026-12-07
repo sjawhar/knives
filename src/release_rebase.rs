@@ -1212,12 +1212,25 @@ fn merged_rebase_target(
         let mut placed: Vec<(u64, knives::ids::CommitId)> = Vec::new();
         let mut unplaced: Vec<u64> = Vec::new();
         for pull in landed {
-            let oid = pull.merge_commit.as_ref().map(|merge| merge.oid.clone());
+            let oid = pull.merge_commit.as_ref().map(|merge| merge.oid.as_str());
             let number = pull.number;
-            // Unrecorded, unresolvable and out-of-trunk merge commits are one fact
-            // here: the local trunk does not carry that landing yet.
-            match oid.and_then(|oid| opened.resolve_commit(&oid).ok()) {
-                Some(commit) if opened.is_ancestor(&commit, &tip)? => placed.push((number, commit)),
+            // A merge commit the forge did not name, one this repository does
+            // not hold, and one held off the trunk are one fact here: the local
+            // trunk does not carry that landing yet. A read that fails (the
+            // index or the store failing, or a forge answer that is no full
+            // commit id) is no such fact, so the rebase fails with what failed.
+            let held = match oid {
+                Some(oid) => opened.held_commit(oid).map_err(|error| {
+                    anyhow::Error::new(error).context(format!(
+                        "{repo}: could not read the merge commit {oid} of #{number}"
+                    ))
+                })?,
+                None => None,
+            };
+            match held {
+                Some(commit) if opened.is_resolved_ancestor(&commit, &tip)? => {
+                    placed.push((number, commit));
+                }
                 _ => unplaced.push(number),
             }
         }

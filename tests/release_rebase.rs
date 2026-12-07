@@ -610,6 +610,66 @@ fn a_bare_rebase_refuses_merged_work_missing_from_the_local_trunk() {
 }
 
 #[test]
+fn a_bare_rebase_fails_with_the_read_error_when_a_held_merge_commit_cannot_be_read() {
+    // Given: the forge says alpha merged by a merge commit that the local
+    // repository holds in its index, below the trunk's tip, but whose object
+    // is gone from the git store, so reading it fails though the trunk holds
+    // that landing.
+    let lab = Lab::new();
+    let release = "release/2026-08-04";
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    lab.octopus(release, "feat/alpha", "feat/beta");
+    let (home, _consumer) = release_test_home(&lab);
+    lab.publish_pull("feat/alpha", 7);
+    lab.merge_pull_with_merge_commit(7);
+    let merged_at = commit_at(&lab, "main@upstream");
+    lab.advance_upstream("beyond the merge\n");
+    let before = commit_at(&lab, release);
+    let pulls = format!(
+        "[{}]",
+        pull_record(7, "MERGED", "feat/alpha", Some(merged_at.as_str()))
+    );
+    let git_dir = lab.jj_work_output(["git", "root"]);
+    let (fan_out, rest) = merged_at.as_str().split_at(2);
+    let object = std::path::Path::new(git_dir.trim())
+        .join("objects")
+        .join(fan_out)
+        .join(rest);
+    assert!(
+        object.is_file(),
+        "the merge commit {merged_at} is packed, so deleting {} cannot make its read fail",
+        object.display()
+    );
+    std::fs::remove_file(&object).expect("delete the merge commit's object");
+
+    // When: the bare rebase tries to place that merge on the local trunk.
+    let output = knives_release_with_forge(&lab, &home, &pulls, &["rebase"]);
+
+    // Then: it fails with the read's error, naming the pull request and the
+    // merge commit, rather than saying the trunk lacks that landing, and
+    // moves nothing.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let text = format!("stdout: {stdout}\nstderr: {stderr}");
+    assert!(
+        !text.contains("not in the local"),
+        "a merge commit the repository holds but cannot read was called missing: {text}"
+    );
+    let failed_read = stderr.lines().any(|line| {
+        line.starts_with("knives: ")
+            && line.contains("#7")
+            && line.contains(merged_at.as_str())
+            && line.contains("not found")
+    });
+    assert!(
+        failed_read,
+        "no error line names #7, its merge commit and the failed read: {text}"
+    );
+    assert_eq!(before, commit_at(&lab, release), "the release moved anyway");
+}
+
+#[test]
 fn a_bare_rebase_drops_a_member_whose_pull_request_landed() {
     // Given: alpha merged upstream by a merge commit and beta still open.
     let lab = Lab::new();
