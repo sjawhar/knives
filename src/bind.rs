@@ -80,6 +80,53 @@ impl Fork<'_> {
         })
         .collect()
     }
+
+    /// Why no release write may start from this checkout, where one may not:
+    /// it lacks the fork's publish remote, or that remote is another repository.
+    ///
+    /// The publish remote is [`RepoEntry::publish_remote`], and the
+    /// registry's URL for it is `release`, or `origin` where the entry has no
+    /// `release` of its own ([`Role::Release`]). Every release write pushes
+    /// its commit to that remote under `refs/knives-kept/` before its event
+    /// is appended (`ledger_retention`), once it has moved its name, so a
+    /// checkout that cannot push there is refused before anything is
+    /// written: a push that failed then would leave the name moved with no
+    /// event, and one to another repository would keep the commit where no
+    /// clone of the fork looks. Both URLs must name a forge repository for
+    /// them to differ. A remote spelled as a filesystem path or a `file://`
+    /// URL names none ([`crate::remote_url::remote_host`]), as a bare
+    /// repository on disk, a mirror's or a test's, does: nothing here can
+    /// tell which repository it is a copy of, so it is never refused, and
+    /// [`Self::remote_notes`] still says that it differs. The refusal names
+    /// the remote and the command that sets it to the registry's repository.
+    /// Both URLs are shown without userinfo, which may hold a secret
+    /// ([`crate::remote_url::without_userinfo`]).
+    pub fn publish_remote_refusal(&self) -> Option<String> {
+        let remote = self.entry.publish_remote();
+        let expected = self.entry.remote(Role::Release);
+        let shown_expected = crate::remote_url::without_userinfo(expected);
+        let path = self.checkout.path.display();
+        let Some(actual) = self.checkout.remotes.get(remote) else {
+            return Some(format!(
+                "this checkout has no {remote} remote, the fork's publish remote, where every \
+                 release write keeps its commit under refs/knives-kept/ before it is recorded, \
+                 so nothing was written: run `git -C {path} remote add {remote} {shown_expected}`"
+            ));
+        };
+        let names_repository = |url: &str| crate::remote_url::remote_host(url).is_some();
+        (names_repository(actual) && names_repository(expected) && !same_remote(actual, expected))
+            .then(|| {
+                format!(
+                    "this checkout's {remote} remote is {}, but repos.toml says {}'s {remote} \
+                     is {shown_expected}; every release write keeps its commit on the fork's publish \
+                     remote under refs/knives-kept/ before it is recorded, never in another \
+                     repository, so nothing was written: run `git -C {path} remote set-url \
+                     {remote} {shown_expected}`",
+                    crate::remote_url::without_userinfo(actual),
+                    self.name,
+                )
+            })
+    }
 }
 
 #[cfg(test)]
@@ -1034,6 +1081,78 @@ mod tests {
         assert_eq!(
             fork.remote_notes(),
             vec!["origin remote absent; registry says https://forge.example/ours/tool".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_release_write_is_refused_where_the_publish_remote_is_absent_or_another_repository() {
+        /// A fork of `entry` whose checkout declares `remotes`.
+        fn fork<'a>(entry: &'a RepoEntry, remotes: &[(&str, &str)]) -> Fork<'a> {
+            Fork {
+                name: RepoName::new("tool"),
+                upstream: entry.upstream_name("tool"),
+                entry,
+                checkout: Checkout {
+                    path: PathBuf::from("/checkout"),
+                    remotes: remotes
+                        .iter()
+                        .map(|(name, url)| ((*name).to_owned(), (*url).to_owned()))
+                        .collect(),
+                },
+            }
+        }
+        let split = entry(
+            "https://forge.example/org/tool",
+            "https://forge.example/ours/tool",
+            Some("https://forge.example/company/tool"),
+        );
+        // The publish remote of an entry with a `release` of its own is
+        // `release`, so a checkout without one is refused, whatever its
+        // `origin` is.
+        assert_eq!(
+            fork(&split, &[("origin", "https://forge.example/stranger/tool")])
+                .publish_remote_refusal()
+                .as_deref(),
+            Some(
+                "this checkout has no release remote, the fork's publish remote, where every \
+                 release write keeps its commit under refs/knives-kept/ before it is recorded, so \
+                 nothing was written: run `git -C /checkout remote add release \
+                 https://forge.example/company/tool`"
+            )
+        );
+        // One that names another forge repository is refused, its user part
+        // left out; another spelling of the same one is not.
+        assert_eq!(
+            fork(
+                &split,
+                &[("release", "https://token@forge.example/stranger/tool")]
+            )
+            .publish_remote_refusal()
+            .as_deref(),
+            Some(
+                "this checkout's release remote is https://forge.example/stranger/tool, but \
+                 repos.toml says tool's release is https://forge.example/company/tool; every \
+                 release write keeps its commit on the fork's publish remote under \
+                 refs/knives-kept/ before it is recorded, never in another repository, so \
+                 nothing was written: run `git -C /checkout remote set-url release \
+                 https://forge.example/company/tool`"
+            )
+        );
+        assert_eq!(
+            fork(&split, &[("release", "git@forge.example:company/tool.git")])
+                .publish_remote_refusal(),
+            None
+        );
+        // A path names no forge repository, so nothing tells it apart from
+        // the registry's: it is never refused.
+        let plain = entry(
+            "https://forge.example/org/tool",
+            "https://forge.example/ours/tool",
+            None,
+        );
+        assert_eq!(
+            fork(&plain, &[("origin", "/srv/mirrors/tool.git")]).publish_remote_refusal(),
+            None
         );
     }
 

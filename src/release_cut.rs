@@ -312,6 +312,16 @@ pub(crate) fn run_release(
         heads: &heads,
     };
     let fetched = release::fetch(fork, bound.registry, &consumers);
+    // A cut's composition gate reads every recorded write of the series, so
+    // each one this repository does not hold is fetched first from where
+    // the command that recorded it kept its commit, before the plan reads
+    // the repository ([`release::hold_recorded_writes`]); one that no
+    // remote keeps stays absent, and the gate holds it as it always has.
+    if cut_name.is_some() {
+        for line in release::hold_recorded_writes(fork)? {
+            println!("{repo}: {}", inline_human_text(&line));
+        }
+    }
     // A cut writes, so it takes its fork's lock here, once the network has
     // answered, and reads the repository and the ledger it decides from
     // under it ([`release::Fetched::plan`]); a plan writes nothing.
@@ -913,7 +923,7 @@ pub(crate) fn run_release(
                 for (withdrawal, drops) in withdrawals.iter().zip(&withdrawn) {
                     withdrawal.record((fork, bound), drops)?;
                 }
-                record_cut_event(fork, &completed, bound)?;
+                record_cut_event(fork, &completed, (bound, None))?;
                 println!(
                     "{}",
                     recorded_published_line(
@@ -1073,7 +1083,7 @@ pub(crate) fn run_release(
                 composition: None,
                 plain: None,
             };
-            record_cut_event(fork, &completed, bound)?;
+            record_cut_event(fork, &completed, (bound, published.kept.as_ref()))?;
             let exit = worst.worst(report_completed_cut(
                 fork,
                 &opened,
@@ -1290,8 +1300,10 @@ impl Withdrawal {
             writes: vec![write.clone()],
             newest_write: Some(write),
             read_against: None,
-            // No write follows the withdrawn one.
+            // No write follows the withdrawn one, so none composes afresh or
+            // advanced past one of its members.
             composes_afresh: Vec::new(),
+            advanced: Vec::new(),
         };
         let check = release::uncarried_recorded_members(
             gate.opened,
@@ -4070,7 +4082,7 @@ const RECORDED_OUTSIDE: &str = "; recorded: composed outside knives";
 fn record_cut_event(
     fork: &Fork<'_>,
     cut: &CompletedCut<'_>,
-    bound: Bound<'_>,
+    (bound, kept): (Bound<'_>, Option<&knives::ledger_retention::KeptWrite>),
 ) -> anyhow::Result<()> {
     let entry = fork.entry;
     let opened = knives::jj::Repo::open(&fork.checkout.path)?;
@@ -4132,7 +4144,7 @@ fn record_cut_event(
         cut.lost.iter().chain(&cut.check.lost),
         (cut.loss, cut.created),
     );
-    scribe_for(fork, bound)?.record(&Draft {
+    let draft = Draft {
         evidence,
         parents: recorded,
         fix_files: cut.plain.map_or_else(Vec::new, |plain| plain.fix.clone()),
@@ -4155,7 +4167,8 @@ fn record_cut_event(
             ),
             None,
         )
-    })?;
+    };
+    scribe_for(fork, bound)?.record_kept(&draft, kept)?;
     Ok(())
 }
 
@@ -4724,7 +4737,7 @@ fn write_hand_cut(
         knives::jj::set_bookmark(path, cut.name, cut.created.as_str())?;
         *last = Some(reported());
     }
-    record_cut_event(fork, cut, bound)?;
+    record_cut_event(fork, cut, (bound, None))?;
     // Where a ref of the name was there already, the record is the write.
     if last.is_none() {
         *last = Some(reported());

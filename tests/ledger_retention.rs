@@ -372,6 +372,174 @@ fn a_cut_record_fails_before_append_if_its_retention_ref_is_blocked() {
 }
 
 #[test]
+fn a_cut_record_fails_before_append_if_its_commit_cannot_be_kept_on_the_publish_remote() {
+    // Given: a writer that keeps each recorded write's commit on `release`,
+    // a remote the checkout does not declare, as for a registry entry whose
+    // `release` the checkout never added.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let anchor = commit_at(&lab, "feat/alpha");
+    let (home, _consumer) = release_test_home(&lab);
+    let ledger = Ledger::at(home.path().join("ledger/demo"));
+    let writer = knives::ledger::Scribe::new(
+        ledger.clone(),
+        knives::ids::UpstreamName::new("demo"),
+        lab.work.clone(),
+        "test".to_owned(),
+    )
+    .keeping_writes_on("release");
+    let cut = knives::ledger::Draft {
+        evidence: vec![anchor.as_str().to_owned()],
+        ..knives::ledger::Draft::event(
+            Some(RELEASE),
+            format!(
+                "cut {RELEASE} as {} with 1 parent(s): feat/alpha",
+                anchor.short()
+            ),
+            None,
+        )
+    };
+
+    // When: the cut is recorded.
+    let result = writer.record(&cut);
+
+    // Then: it is refused before the append, naming the remote, the ref and
+    // the push git ran; the commit stays kept here, as its local ref was
+    // written first.
+    let cause = match result {
+        Err(knives::ledger::LedgerError::Retain(cause)) => cause,
+        other => panic!("{other:?}"),
+    };
+    let kept = format!("refs/knives-kept/cuts/{}", anchor.as_str());
+    assert!(
+        cause.contains(&format!("on release as {kept}")) && cause.contains(" push "),
+        "{cause}"
+    );
+    assert_eq!(ledger.read().expect("ledger").entries.len(), 0);
+    assert_eq!(
+        git_output(
+            &lab.work,
+            [
+                "rev-parse",
+                "--verify",
+                &format!("refs/knives/cuts/{}", anchor.as_str())
+            ]
+        ),
+        anchor.as_str()
+    );
+}
+
+/// A writer for the `demo` ledger under `home` that keeps each recorded
+/// write's commit on the work checkout's `origin`, and a cut event of
+/// [`RELEASE`] at `anchor` for it to record.
+fn origin_keeping_writer(
+    lab: &Lab,
+    home: &tempfile::TempDir,
+    anchor: &knives::ids::CommitId,
+) -> (
+    Ledger,
+    knives::ledger::Scribe,
+    knives::ledger::Draft<'static>,
+) {
+    let ledger = Ledger::at(home.path().join("ledger/demo"));
+    let writer = knives::ledger::Scribe::new(
+        ledger.clone(),
+        knives::ids::UpstreamName::new("demo"),
+        lab.work.clone(),
+        "test".to_owned(),
+    )
+    .keeping_writes_on("origin");
+    let cut = knives::ledger::Draft {
+        evidence: vec![anchor.as_str().to_owned()],
+        ..knives::ledger::Draft::event(
+            Some(RELEASE),
+            format!(
+                "cut {RELEASE} as {} with 1 parent(s): feat/alpha",
+                anchor.short()
+            ),
+            None,
+        )
+    };
+    (ledger, writer, cut)
+}
+
+#[test]
+fn a_cut_record_fails_before_append_if_the_publish_remote_keeps_its_ref_at_another_commit() {
+    // Given: origin keeps `refs/knives-kept/cuts/<anchor>` at another commit,
+    // an ancestor of the anchor, so only the create-only lease stops a push.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let anchor = commit_at(&lab, "feat/alpha");
+    let other = commit_at(&lab, "main@origin");
+    let kept = format!("refs/knives-kept/cuts/{}", anchor.as_str());
+    git_output(
+        &lab.work,
+        [
+            "push",
+            "--quiet",
+            "origin",
+            &format!("{}:{kept}", other.as_str()),
+        ],
+    );
+    let (home, _consumer) = release_test_home(&lab);
+    let (ledger, writer, cut) = origin_keeping_writer(&lab, &home, &anchor);
+
+    // When: the cut is recorded.
+    let result = writer.record(&cut);
+
+    // Then: it is refused before the append, naming the ref, the release's
+    // commit and the `adopt` that records it once the push works; origin's
+    // ref still names the other commit.
+    let cause = match result {
+        Err(knives::ledger::LedgerError::Retain(cause)) => cause,
+        other => panic!("{other:?}"),
+    };
+    assert!(cause.contains(&format!("on origin as {kept}")), "{cause}");
+    assert!(
+        cause.contains(&format!("{RELEASE} already names {}", anchor.as_str()))
+            && cause.contains(&format!("`knives release adopt {RELEASE}` records it")),
+        "{cause}"
+    );
+    assert_eq!(ledger.read().expect("ledger").entries.len(), 0);
+    assert_eq!(
+        git_output(&lab.temp_origin(), ["rev-parse", "--verify", &kept]),
+        other.as_str()
+    );
+}
+
+#[test]
+fn a_cut_record_counts_its_commit_kept_where_the_publish_remote_already_keeps_it() {
+    // Given: origin already keeps the cut's commit under its kept ref, as
+    // another clone that recorded a write of the same commit pushed it.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let anchor = commit_at(&lab, "feat/alpha");
+    let kept = format!("refs/knives-kept/cuts/{}", anchor.as_str());
+    git_output(
+        &lab.work,
+        [
+            "push",
+            "--quiet",
+            "origin",
+            &format!("{}:{kept}", anchor.as_str()),
+        ],
+    );
+    let (home, _consumer) = release_test_home(&lab);
+    let (ledger, writer, cut) = origin_keeping_writer(&lab, &home, &anchor);
+
+    // When: the cut is recorded.
+    let result = writer.record(&cut);
+
+    // Then: it is recorded, and origin's ref is as it was.
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(ledger.read().expect("ledger").entries.len(), 1);
+    assert_eq!(
+        git_output(&lab.temp_origin(), ["rev-parse", "--verify", &kept]),
+        anchor.as_str()
+    );
+}
+
+#[test]
 fn backfill_retains_an_older_cut_even_without_a_release_bookmark() {
     let lab = Lab::new();
     let anchor = commit_at(&lab, "main@origin");

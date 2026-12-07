@@ -1353,6 +1353,13 @@ pub struct Scribe {
     /// The checkout whose refs anchor entries; none for a writer acting on the
     /// ledger alone.
     checkout: Option<PathBuf>,
+    /// The checkout's remote that each recorded release write's commit is
+    /// kept on before its event is appended
+    /// ([`crate::ledger_retention::before_record`]): the fork's publish
+    /// remote, for a writer that records release writes
+    /// ([`Self::keeping_writes_on`]); none for every other writer, whose
+    /// recorded writes are kept in the checkout alone.
+    keeps_on: Option<String>,
     owner: String,
     /// The writer's `git config user.email`, asked once, at the first entry:
     /// a command that writes nothing never asks.
@@ -1365,6 +1372,7 @@ impl Scribe {
             ledger,
             repo,
             checkout: Some(path),
+            keeps_on: None,
             owner,
             email: std::sync::OnceLock::new(),
         }
@@ -1377,9 +1385,21 @@ impl Scribe {
             ledger,
             repo,
             checkout: None,
+            keeps_on: None,
             owner,
             email: std::sync::OnceLock::new(),
         }
+    }
+
+    /// This writer, keeping the commit of each release write it records on
+    /// `remote`, a remote of its checkout, as well as in the checkout, before
+    /// the event is appended ([`crate::ledger_retention::before_record`]): so
+    /// a clone of the fork that never made the write can fetch it. A write
+    /// whose commit cannot be kept there is not recorded.
+    #[must_use]
+    pub fn keeping_writes_on(mut self, remote: &str) -> Self {
+        self.keeps_on = Some(remote.to_owned());
+        self
     }
 
     pub const fn repo(&self) -> &UpstreamName {
@@ -1396,18 +1416,33 @@ impl Scribe {
         self.record_to(draft).map(|(entry, _)| entry)
     }
 
+    /// Record a release write whose commit was kept before publication.
+    ///
+    /// A matching receipt avoids another fallible push after the release
+    /// name moved; all stamping, local retention and append checks remain
+    /// the same as [`Self::record`].
+    pub fn record_kept(
+        &self,
+        draft: &Draft<'_>,
+        kept: Option<&crate::ledger_retention::KeptWrite>,
+    ) -> Result<Entry, LedgerError> {
+        let (entry, _) = self.stamped(draft, false);
+        let _ = self.write(&entry, kept)?;
+        Ok(entry)
+    }
+
     /// [`Scribe::record`], with the subject's refs its anchor was chosen
     /// from, for a writer that tells its caller what the anchor misses.
     pub fn record_reading(&self, draft: &Draft<'_>) -> Result<(Entry, Anchoring), LedgerError> {
         let (entry, anchoring) = self.stamped(draft, true);
-        let _ = self.write(&entry)?;
+        let _ = self.write(&entry, None)?;
         Ok((entry, anchoring))
     }
 
     /// [`Scribe::record`], with the path of the file the entry was written to.
     pub fn record_to(&self, draft: &Draft<'_>) -> Result<(Entry, PathBuf), LedgerError> {
         let (entry, _) = self.stamped(draft, false);
-        let path = self.write(&entry)?;
+        let path = self.write(&entry, None)?;
         Ok((entry, path))
     }
 
@@ -1424,7 +1459,7 @@ impl Scribe {
             .map(|draft| self.stamped(draft, false).0)
             .collect();
         for entry in entries.iter().rev() {
-            let _ = self.write(entry)?;
+            let _ = self.write(entry, None)?;
         }
         Ok(entries)
     }
@@ -1469,9 +1504,14 @@ impl Scribe {
 
     /// Write `entry` as one file and list it among what this process
     /// appended ([`appended`]).
-    fn write(&self, entry: &Entry) -> Result<PathBuf, LedgerError> {
+    fn write(
+        &self,
+        entry: &Entry,
+        kept: Option<&crate::ledger_retention::KeptWrite>,
+    ) -> Result<PathBuf, LedgerError> {
         if let Some(checkout) = &self.checkout {
-            crate::ledger_retention::before_record(checkout, entry).map_err(LedgerError::Retain)?;
+            crate::ledger_retention::before_record(checkout, self.keeps_on.as_deref(), entry, kept)
+                .map_err(LedgerError::Retain)?;
         }
         let path = self.ledger.append(entry)?;
         appended_list().push(Appended {

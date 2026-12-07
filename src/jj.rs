@@ -54,6 +54,8 @@ pub use edit::{Brought, EditCandidate, EditLoss, EditMember, edit_candidate};
 pub enum JjError {
     #[error("could not open jj repository at {path}: {detail}")]
     Open { path: String, detail: String },
+    #[error("{0}")]
+    ReleaseRetention(String),
     #[error(
         "workspace {workspace} belongs to repository {actual}, not configured repository {expected}"
     )]
@@ -1163,13 +1165,7 @@ impl Repo {
         ancestor: &CommitId,
         descendant: &CommitId,
     ) -> Result<bool, JjError> {
-        let id = |commit: &CommitId| {
-            JjCommitId::try_from_hex(commit.as_str()).ok_or_else(|| JjError::Revision {
-                revision: commit.as_str().to_owned(),
-                detail: "not a hex commit id".to_owned(),
-            })
-        };
-        self.backend_is_ancestor(&id(ancestor)?, &id(descendant)?)
+        self.backend_is_ancestor(&jj_commit_id(ancestor)?, &jj_commit_id(descendant)?)
     }
 
     /// Whether each of `commits` is in `tip`'s history, `tip` itself
@@ -1530,7 +1526,11 @@ impl Repo {
 
     /// Whether one of `commits` is `revision` or descends from it, asked of
     /// each in order until one is.
-    pub fn reached_by(&self, revision: &CommitId, commits: &[CommitId]) -> Result<bool, JjError> {
+    pub fn reached_by<'c>(
+        &self,
+        revision: &CommitId,
+        commits: impl IntoIterator<Item = &'c CommitId>,
+    ) -> Result<bool, JjError> {
         for commit in commits {
             if self.is_ancestor(revision, commit)? {
                 return Ok(true);
@@ -4054,6 +4054,9 @@ pub struct ReleaseWritten {
     /// Whether the written commit holds its source's tree; `false` for a
     /// fresh merge, which has no source.
     pub same_tree_as_source: bool,
+    /// Proof that the commit was retained before this operation was
+    /// published, where the write named a release with a publish remote.
+    pub kept: Option<crate::ledger_retention::KeptWrite>,
 }
 
 /// A commit a knives write abandoned because the write left it a visible
@@ -4286,15 +4289,28 @@ fn finished_release(
             conflicted: written.has_conflict(),
         },
     )?;
+    let commit = commit_id(written.id());
+    let kept = match (write.bookmark, write.publish_remote) {
+        (Some(name), Some(remote)) => Some(
+            crate::ledger_retention::before_publish(
+                &repo.path,
+                remote,
+                (crate::ledger_retention::EDITS, name, commit.as_str()),
+            )
+            .map_err(JjError::ReleaseRetention)?,
+        ),
+        _ => None,
+    };
     commit_mutation(repo, tx, write.operation)?;
     Ok(ReleaseWritten {
-        commit: commit_id(written.id()),
+        commit,
         change: ChangeId::new(written.change_id().to_string()),
         replaced,
         abandoned_earlier,
         hidden,
         unions,
         same_tree_as_source,
+        kept,
     })
 }
 
@@ -5289,10 +5305,22 @@ impl Candidate {
                 conflicted: written.has_conflict(),
             },
         )?;
+        let commit = commit_id(written.id());
+        let kept = publish_remote
+            .map(|remote| {
+                crate::ledger_retention::before_publish(
+                    &repo.path,
+                    remote,
+                    (crate::ledger_retention::CUTS, bookmark, commit.as_str()),
+                )
+            })
+            .transpose()
+            .map_err(JjError::ReleaseRetention)?;
         commit_mutation(&repo, tx, operation)?;
         Ok(PublishedCut {
-            commit: commit_id(written.id()),
+            commit,
             hidden,
+            kept,
         })
     }
 }
@@ -5304,6 +5332,9 @@ pub struct PublishedCut {
     /// The heads the cut exposed, hidden in the same operation
     /// ([`hide_exposed`]).
     pub hidden: Vec<HiddenHead>,
+    /// Proof that the commit was retained before the operation was
+    /// published, where the cut named a publish remote.
+    pub kept: Option<crate::ledger_retention::KeptWrite>,
 }
 
 /// Drain a jj-lib stream with the same noop-waker loop [`block_on`] uses.
@@ -5429,11 +5460,24 @@ fn commit_mutation(repo: &Repo, tx: Transaction, description: &str) -> Result<()
     {
         eprintln!("knives: could not export {symbol:?} to git: {reason:?}");
     }
+    commit_operation(repo, tx, description)
+}
+
+/// Commit `tx` as ONE operation of `repo`, under `description`.
+fn commit_operation(repo: &Repo, tx: Transaction, description: &str) -> Result<(), JjError> {
     block_on(tx.commit(description)).map_err(|error| JjError::Open {
         path: repo.path.display().to_string(),
         detail: format!("could not commit the operation: {error}"),
     })?;
     Ok(())
+}
+
+/// `commit`, a full hex commit id, as jj-lib names it.
+fn jj_commit_id(commit: &CommitId) -> Result<JjCommitId, JjError> {
+    JjCommitId::try_from_hex(commit.as_str()).ok_or_else(|| JjError::Revision {
+        revision: commit.as_str().to_owned(),
+        detail: "not a hex commit id".to_owned(),
+    })
 }
 
 /// Whether the commits a loaded repository writes are signed.
@@ -6151,6 +6195,52 @@ fn forget_refs(mut_repo: &mut MutableRepo, name: &str) {
             RemoteRef::absent(),
         );
     }
+}
+
+/// Make `commits`, which the backing Git repository holds and jj may never
+/// have read, readable by id here, as ONE described operation that moves
+/// nothing.
+///
+/// jj resolves only the commits it has indexed, and it indexes those its own
+/// operations write and those its import of branches and tags reaches: a
+/// commit fetched under any other ref, such as a recorded write's kept
+/// commit ([`crate::ledger_retention::fetch_kept`]), stays unresolvable,
+/// as a pull request's head does ([`fetch_pull_ref`]). So each commit's
+/// metadata is imported, as jj imports a fetched head's, and it is indexed
+/// with every ancestor jj has not indexed, without being made visible: no
+/// head, bookmark or working copy moves, and each stays hidden, as a write
+/// that another clone's later write replaced is hidden there. A commit jj
+/// has indexed already is left as it is, and where every one is, no
+/// operation is written. A commit the Git repository does not hold is an
+/// error.
+pub fn hold_commits(repo: &Path, commits: &[CommitId], description: &str) -> Result<(), JjError> {
+    if commits.is_empty() {
+        return Ok(());
+    }
+    let repo = Repo::open(repo)?;
+    let ids = commits
+        .iter()
+        .map(jj_commit_id)
+        .collect::<Result<Vec<_>, _>>()?;
+    let store = repo.repo.store();
+    jj_lib::git::get_git_backend(store)
+        .map_err(|error| JjError::Open {
+            path: repo.path.display().to_string(),
+            detail: error.to_string(),
+        })?
+        .import_head_commits(&ids)
+        .map_err(|error| store_error(&error))?;
+    let heads = ids
+        .iter()
+        .map(|id| store.get_commit(id).map_err(|error| store_error(&error)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut tx = repo.repo.start_transaction();
+    let indexed =
+        block_on(tx.repo_mut().index_commits(&heads)).map_err(|error| store_error(&error))?;
+    if indexed.is_empty() {
+        return Ok(());
+    }
+    commit_operation(&repo, tx, description)
 }
 
 /// Abandon commits by explicit id, as ONE described operation.

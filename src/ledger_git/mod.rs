@@ -40,8 +40,8 @@ pub use claims::{
     push_claim, read_claim, restore_machine_ref, write_claim,
 };
 
-pub(crate) use run::run;
 use run::{invocation, output_error, run_with_input, succeeded, transport};
+pub(crate) use run::{run, transport_within};
 use tree::{
     Mode, ObjectId, TreeItem, batch_blobs, check_entry, commit_tree, hash_objects, references,
     tree_items, write_tree,

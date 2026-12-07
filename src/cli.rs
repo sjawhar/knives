@@ -661,7 +661,7 @@ pub enum HookHarness {
 
 #[derive(Debug, Subcommand)]
 pub enum LedgerAction {
-    /// Keep locally available cut and adopt anchors reachable through Git refs.
+    /// Keep locally available cut, edit and adopt anchors reachable through Git refs.
     Retain {
         /// A registered repository; defaults to the current checkout.
         #[arg(long)]
@@ -712,7 +712,21 @@ pub enum ReleaseAction {
     /// Name a new cut of the composition in hand, verbatim. Never pushes the release.
     ///
     /// On a fork that shares its ledger, the cut's ledger event is pushed
-    /// there before the command exits.
+    /// there before the command exits. Before the event is written, the
+    /// cut's commit is kept on the publish remote as
+    /// `refs/knives-kept/cuts/<commit>`, as every edit and `adopt` keeps its
+    /// own under `refs/knives-kept/edits/` and `refs/knives-kept/adopts/`, so
+    /// every clone can read the write; the member commits it merges go with
+    /// it. A missing publish remote, or a fetch URL or effective push
+    /// destination naming another forge repository than the registry's,
+    /// refuses before any write. Git expands every push URL and URL rewrite.
+    /// A newly built cut or membership edit retains its commit before its jj
+    /// operation is published: if the push fails, its release bookmark and
+    /// ledger stay unchanged. Restore pushes, then rerun the same command.
+    /// Recording an existing commit retries that record command instead.
+    /// Before it reads the repository and the ledger it decides from, the
+    /// cut fetches from the publish remote, then origin, each recorded write
+    /// of the series that this repository does not hold and one remote keeps.
     ///
     /// On a fixed release branch with a previous release, the cut records the
     /// publish remote's commit and never makes another of a composition no
@@ -753,7 +767,8 @@ pub enum ReleaseAction {
     /// whichever write the commit follows, never against the commit itself:
     /// a line that write already lacked is carried forward, and a line it
     /// held that the commit lacks is the member's. Where this repository
-    /// does not hold that write, the cut is refused and names its fetch. A
+    /// does not hold that write, and neither the publish remote nor origin
+    /// keeps it, the cut is refused and names its fetch. A
     /// member of the previous cut or of the newest recorded write (a member
     /// parent of that write, or a member that its record keeps through its
     /// carrier: one its carrier holds and the release's base does not, as
@@ -814,11 +829,13 @@ pub enum ReleaseAction {
     /// must carry the adopt's change there, by a replay. A write that leaves
     /// the file conflicted is no reference and does not end the hold. A
     /// deletion is content: a REV that holds a file the fix deleted lacks
-    /// the fix. An adopt whose commit this repository does not hold holds
-    /// nothing: the command names it and goes on. A repository that does not
-    /// hold the newest write is refused and told to fetch it. No reap runs,
-    /// and the release is not signed or pushed; its ledger event is pushed as
-    /// a cut's is.
+    /// the fix. An adopt whose commit this repository does not hold, and
+    /// that neither the publish remote nor origin keeps, holds nothing: the
+    /// command names it and goes on. A repository that does not hold the
+    /// newest write, where neither remote keeps it, is refused and told to
+    /// fetch it. No reap runs, and the release is not signed or pushed; its
+    /// ledger event is pushed as a cut's is, and REV is kept on the publish
+    /// remote as a cut's commit is.
     Cut {
         /// The dated release name, `release/[<series>/]YYYY-MM-DD[.N|-<label>]`.
         /// It must sort after the newest release of the series. Omit it for a

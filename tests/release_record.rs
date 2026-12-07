@@ -2261,6 +2261,10 @@ fn a_record_in_a_clone_without_the_adopts_commit_or_its_fix_is_recorded_naming_t
     for branch in ["feat/alpha", "feat/beta", "release/2026-08-05"] {
         lab.push_branch(branch);
     }
+    // The publish remote keeps none of these writes' commits, as for writes
+    // a knives that kept none recorded, so the second clone cannot fetch the
+    // adopt's commit.
+    lab::forget_kept_writes(&lab.temp_origin());
     let upstream = lab.upstream.to_str().expect("utf-8 path").to_owned();
     lab.jj_at(&lab.second, ["git", "remote", "add", "upstream", &upstream]);
     lab.jj_at(&lab.second, ["git", "fetch", "--all-remotes"]);
@@ -2350,6 +2354,10 @@ fn a_record_in_a_clone_without_the_newest_write_is_refused() {
     for branch in ["feat/alpha", "feat/beta"] {
         lab.push_branch(branch);
     }
+    // The publish remote keeps none of these writes' commits, as for writes
+    // a knives that kept none recorded, so the second clone cannot fetch the
+    // adopt's commit or the next release's.
+    lab::forget_kept_writes(&lab.temp_origin());
     let upstream = lab.upstream.to_str().expect("utf-8 path").to_owned();
     lab.jj_at(&lab.second, ["git", "remote", "add", "upstream", &upstream]);
     lab.jj_at(&lab.second, ["git", "fetch", "--all-remotes"]);
@@ -2468,6 +2476,10 @@ fn adopt_unfetched_lab() -> (Lab, tempfile::TempDir, CommitId, CommitId) {
     for branch in ["feat/alpha", "feat/beta", "release/2026-08-05"] {
         lab.push_branch(branch);
     }
+    // The publish remote keeps none of these writes' commits, as for writes
+    // a knives that kept none recorded, so the second clone cannot fetch the
+    // adopt's commit.
+    lab::forget_kept_writes(&lab.temp_origin());
     fetch_second_clone(&lab);
     assert!(
         !second_clone_holds(&lab, &adopt) && second_clone_holds(&lab, &next),
@@ -2591,6 +2603,10 @@ fn newest_write_unfetched_lab() -> (Lab, tempfile::TempDir, CommitId) {
     let next = knives_release(&lab, &home, &["cut", "release/2026-08-05"]);
     assert!(matches!(next.status.code(), Some(0 | 1)), "{}", text(&next));
     let newest = commit_at(&lab, "release/2026-08-05");
+    // The publish remote keeps none of these writes' commits, as for writes
+    // a knives that kept none recorded, so the second clone cannot fetch the
+    // next release's cut.
+    lab::forget_kept_writes(&lab.temp_origin());
     fetch_second_clone(&lab);
     assert!(
         !second_clone_holds(&lab, &newest),
@@ -2869,6 +2885,10 @@ fn a_record_in_a_clone_without_the_write_an_adopt_replaced_holds_the_file_it_nam
     for branch in ["feat/gamma", RELEASE] {
         lab.push_branch(branch);
     }
+    // The publish remote keeps none of these writes' commits, as for writes
+    // a knives that kept none recorded, so the second clone cannot fetch the
+    // edit the second adopt replaced.
+    lab::forget_kept_writes(&lab.temp_origin());
     lab.jj_at(&lab.second, ["git", "fetch", "--all-remotes"]);
     assert!(
         second_clone_holds(&lab, &first)
@@ -3630,6 +3650,10 @@ fn resolved_changelog_lab() -> (Lab, tempfile::TempDir, CommitId) {
     for branch in ["feat/alpha", "feat/beta", "release/2026-08-05"] {
         lab.push_branch(branch);
     }
+    // The publish remote keeps none of these writes' commits, as for writes
+    // a knives that kept none recorded, so the second clone cannot fetch the
+    // adopt's commit.
+    lab::forget_kept_writes(&lab.temp_origin());
     fetch_second_clone(&lab);
     assert!(
         !second_clone_holds(&lab, &adopt) && second_clone_holds(&lab, &next),
@@ -3880,6 +3904,10 @@ fn unread_adopt_lab(published: bool) -> (Lab, tempfile::TempDir, CommitId, Commi
     if published {
         mark_published(&lab, &home, "release/2026-08-05");
     }
+    // The publish remote keeps none of these writes' commits, as for writes
+    // a knives that kept none recorded, so the second clone cannot fetch the
+    // adopt's commit.
+    lab::forget_kept_writes(&lab.temp_origin());
     fetch_second_clone(&lab);
     assert!(
         !second_clone_holds(&lab, &adopt) && second_clone_holds(&lab, &next),

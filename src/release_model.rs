@@ -2165,23 +2165,65 @@ fn adopt_replaced_text<'a>(entry: &'a Entry, release: &str) -> Option<&'a str> {
         .or_else(|| replaced.strip_prefix("edit "))
 }
 
+/// The delta of `event`, the event of a recorded write, where it is an edit
+/// event: the text after its parent count, `edited <release> as <commit>
+/// (change <id>) with <n> parent(s): <delta>`, which begins with the verb of
+/// the edit (`included `, `dropped `, `advanced `, `rebased `, `adopted:`).
+/// `None` for every other event.
+fn edit_delta(event: &Entry) -> Option<&str> {
+    let (_, delta) = event
+        .text
+        .strip_prefix("edited ")?
+        .split_once(" parent(s): ")?;
+    Some(delta)
+}
+
 /// Whether `event`, the event of a recorded write, records an edit that
 /// composes the release afresh from its members: an `include`, a `drop`
 /// (`rebase`'s drop of landed members among them), an `advance` or a
-/// `rebase`, whose delta begins `included `, `dropped `, `advanced ` or
-/// `rebased `. A cut and an `adopt` compose nothing afresh: a cut records
-/// its parents, and an `adopt` records a commit finished by hand
-/// ([`CompositionBaseline::left_out`]).
+/// `rebase`, whose delta ([`edit_delta`]) begins `included `, `dropped `,
+/// `advanced ` or `rebased `. A cut and an `adopt` compose nothing afresh:
+/// a cut records its parents, and an `adopt` records a commit finished by
+/// hand ([`CompositionBaseline::left_out`]).
 fn composes_afresh(event: &Entry) -> bool {
+    edit_delta(event).is_some_and(|delta| {
+        ["included ", "dropped ", "advanced ", "rebased "]
+            .iter()
+            .any(|verb| delta.starts_with(verb))
+    })
+}
+
+/// The parents that `event`, the event of a recorded write, records under a
+/// branch that its `advance` moved: the edit's delta begins `advanced `
+/// with the branches it moved, `<branch>, <branch>` (`release advance`
+/// writes it so), and each parent of its recorded parent set
+/// ([`Entry::parents`]) that one of those branches named when the event was
+/// written is that branch's tip, the commit the advance made the member.
+/// The verb is read from the edit's delta ([`edit_delta`]), as
+/// [`composes_afresh`] reads it; the parents are the event's own record of
+/// them, never its text. A branch name holds no space, since git takes none
+/// in a ref, so the list ends at the first `; ` (a loss that `--allow-loss`
+/// recorded follows it there). Empty for every other event, and for an
+/// `advance` event an older knives wrote without its parent set.
+fn advanced_parents(event: &Entry) -> Vec<CommitId> {
+    let Some(moved) = edit_delta(event).and_then(|delta| delta.strip_prefix("advanced ")) else {
+        return Vec::new();
+    };
+    let moved = moved
+        .split_once("; ")
+        .map_or(moved, |(branches, _)| branches);
+    let branches: Vec<&str> = moved.split(", ").collect();
     event
-        .text
-        .strip_prefix("edited ")
-        .and_then(|rest| rest.split_once(" parent(s): "))
-        .is_some_and(|(_, delta)| {
-            ["included ", "dropped ", "advanced ", "rebased "]
+        .parents
+        .iter()
+        .filter(|parent| {
+            parent
+                .branches
                 .iter()
-                .any(|verb| delta.starts_with(verb))
+                .any(|branch| branches.contains(&branch.as_str()))
         })
+        .map(|parent| CommitId::new(parent.commit.as_str()))
+        .collect()
 }
 
 /// The replaced write's commit prefix and the parts after the baseline of
@@ -2621,7 +2663,9 @@ pub fn last_series_cut(entries: &[Entry], entry: &RepoEntry) -> Option<RecordedC
 /// ([`Self::writes`]) that [`Self::read_against`] keeps. Whether a member is
 /// a drop is read from the members of the release being checked and from
 /// the write that left it out ([`Self::left_out`],
-/// [`crate::commands::release::uncarried_recorded_members`]).
+/// [`crate::commands::release::uncarried_recorded_members`]), and whether an
+/// `advance` moved it forward along its branch from the write that replaced
+/// the newest write that lists it ([`Self::advanced_past`]).
 #[derive(Debug)]
 pub struct CompositionBaseline {
     pub previous_cut: Option<RecordedCut>,
@@ -2654,6 +2698,12 @@ pub struct CompositionBaseline {
     /// it a drop ([`Self::left_out`]). A write past the end of the list
     /// composes nothing afresh.
     pub composes_afresh: Vec<bool>,
+    /// For each of [`Self::writes`], in its order, the parents its event
+    /// records under a branch that its `advance` moved
+    /// ([`advanced_parents`]): each such branch's tip, which the advance
+    /// made the member. Empty for a write that is no `advance`, and for a
+    /// write past the end of the list.
+    pub advanced: Vec<Vec<CommitId>>,
 }
 
 impl CompositionBaseline {
@@ -2664,8 +2714,10 @@ impl CompositionBaseline {
         let scheme = entry.release_scheme();
         let mut writes = Vec::new();
         let mut afresh = Vec::new();
+        let mut advanced = Vec::new();
         for (name, event, write) in series_write_events(entries, &scheme, except) {
             afresh.push(write.kind == RecordedWriteKind::Edit && composes_afresh(event));
+            advanced.push(advanced_parents(event));
             writes.push(RecordedCut {
                 kind: write.kind,
                 name: name.to_owned(),
@@ -2680,6 +2732,7 @@ impl CompositionBaseline {
             writes,
             read_against: None,
             composes_afresh: afresh,
+            advanced,
         }
     }
 
@@ -2776,6 +2829,39 @@ impl CompositionBaseline {
             }
         }
         Ok(LeftOut::Kept)
+    }
+
+    /// Whether an `advance` moved `member`, a commit this repository holds,
+    /// forward along its branch: the write that replaced the newest recorded
+    /// write whose event lists it, the next write after that one in the
+    /// series' one order of writes ([`Self::writes`]), is an `advance`, and
+    /// a parent that its event records under a branch it advanced
+    /// ([`Self::advanced`]) holds `member` in its history. That parent is
+    /// the branch's tip the advance took, so the advance replaced `member`
+    /// with a later commit of the same line. Every write is read, whatever
+    /// [`Self::read_against`] keeps, as [`Self::left_out`] reads them: the
+    /// question is which event replaced the member, not what it is read
+    /// against. `false` where no write lists it, where the newest write
+    /// does, and where that next write is no `advance` or none of its
+    /// advanced parents that this repository holds descends from `member`,
+    /// such as an `advance --from` onto a branch rebuilt apart from it.
+    pub fn advanced_past(&self, repo: &Repo, member: &CommitId) -> Result<bool, jj::JjError> {
+        let Some(listed) = self
+            .writes
+            .iter()
+            .position(|write| write.members.contains(member))
+        else {
+            return Ok(false);
+        };
+        let Some(replacing) = listed.checked_sub(1) else {
+            return Ok(false);
+        };
+        for tip in self.advanced.get(replacing).map_or(&[][..], Vec::as_slice) {
+            if repo.resolve_commit(tip.as_str()).is_ok() && repo.is_ancestor(member, tip)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Read each member against the writes in `commit`'s history alone

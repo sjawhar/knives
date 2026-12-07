@@ -951,7 +951,7 @@ fn apply_edit(
             unions: &written.unions,
             unchecked: context.unchecked,
         },
-        context.bound,
+        (context.bound, written.kept.as_ref()),
     )?;
     if let Some(target) = &done.uncarried {
         let shown_target = inline_human_text(target);
@@ -1500,7 +1500,7 @@ pub(crate) fn record_edit_event(
     fork: &Fork<'_>,
     opened: &knives::jj::Repo,
     record: &EditRecord<'_>,
-    bound: Bound<'_>,
+    (bound, kept): (Bound<'_>, Option<&knives::ledger_retention::KeptWrite>),
 ) -> anyhow::Result<()> {
     let parents: Vec<CommitId> = record
         .provenance
@@ -1514,7 +1514,7 @@ pub(crate) fn record_edit_event(
             parent.branches = vec![label.clone()];
         }
     }
-    scribe_for(fork, bound)?.record(&Draft {
+    let draft = Draft {
         evidence: std::iter::once(record.created.as_str().to_owned())
             .chain(parents.iter().map(|commit| commit.as_str().to_owned()))
             .collect(),
@@ -1534,7 +1534,8 @@ pub(crate) fn record_edit_event(
             ),
             None,
         )
-    })?;
+    };
+    scribe_for(fork, bound)?.record_kept(&draft, kept)?;
     Ok(())
 }
 
@@ -2201,6 +2202,7 @@ mod tests {
             hidden: Vec::new(),
             unions: Vec::new(),
             same_tree_as_source: false,
+            kept: None,
         };
 
         let lines = replaced_lines(&RepoName::new("demo"), "release/x\u{9b}2J", &written);

@@ -109,6 +109,61 @@ pub fn fetch(fork: &Fork<'_>, registry: &Registry, consumers: &ConsumerInputs<'_
     }
 }
 
+/// Fetch each recorded write of `fork`'s series that this repository does
+/// not hold from where the command that recorded it kept its commit.
+///
+/// The remotes asked are the fork's publish remote, then origin
+/// ([`crate::ledger_retention::fetch_kept`]), each a remote this checkout
+/// declares; each commit brought is then made readable here
+/// ([`jj::hold_commits`]).
+///
+/// What a cut asks before it reads the ledger and the repository it decides
+/// from ([`Fetched::plan`]): its composition gate reads the series' recorded
+/// writes ([`crate::release_model::series_writes`], from the ledger as the
+/// pull left it), and one that another clone made then reads here as it
+/// reads there. A write whose commit no remote keeps, such as one an older
+/// knives recorded, stays absent, and the gate holds it as it always has.
+/// Returns the lines to print: each remote that could not be asked, with
+/// git's words, which stops nothing, since the gate refuses what it cannot
+/// read; then, where it brought any, one line naming them.
+pub fn hold_recorded_writes(fork: &Fork<'_>) -> anyhow::Result<Vec<String>> {
+    let entries = Ledger::for_fork(fork).read()?.entries;
+    let opened = Repo::open(&fork.checkout.path)?;
+    let scheme = fork.entry.release_scheme();
+    let mut absent: Vec<CommitId> = Vec::new();
+    for write in crate::release_model::series_writes(&entries, &scheme, None) {
+        if !absent.contains(&write.commit) && opened.resolve_commit(write.commit.as_str()).is_err()
+        {
+            absent.push(write.commit);
+        }
+    }
+    if absent.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut remotes = vec![fork.entry.publish_remote()];
+    if fork.entry.has_split_release() {
+        remotes.push("origin");
+    }
+    remotes.retain(|remote| fork.checkout.remotes.contains_key(*remote));
+    let fetched = crate::ledger_retention::fetch_kept(&fork.checkout.path, &remotes, &absent);
+    let mut lines = fetched.problems;
+    if !fetched.kept.is_empty() {
+        let count = fetched.kept.len();
+        jj::hold_commits(
+            &fork.checkout.path,
+            &fetched.kept,
+            &format!("knives: hold {count} recorded write(s) fetched from the fork's remotes"),
+        )?;
+        let shown: Vec<&str> = fetched.kept.iter().map(CommitId::short).collect();
+        lines.push(format!(
+            "fetched {count} recorded write(s) this repository did not hold, kept on the fork's \
+             remotes by the command that recorded each: {}",
+            shown.join(", ")
+        ));
+    }
+    Ok(lines)
+}
+
 impl Fetched {
     /// The release plan for `fork`, from its ledger and repository as they
     /// are now, with the consumer pins [`fetch`] read, and the ledger it was
@@ -3081,7 +3136,8 @@ pub fn render(plan: &Plan) -> String {
     lines.push(
         "  planning by default. `knives release cut [name]` names a new cut of this \
            composition verbatim; `include`, `drop` and `advance` edit it. Nothing here \
-           ever pushes."
+           ever pushes a release: each write keeps only its own commit on the publish \
+           remote, under refs/knives-kept/."
             .to_owned(),
     );
     lines.join("\n")
@@ -5073,7 +5129,7 @@ pub fn workspaces_to_clean(
 /// The parent-count guard catches a silent failure: a cut that dropped a parent
 /// looks exactly like one that did not, until work goes missing downstream.
 ///
-/// Nothing is published until [`publish_cut`], and nothing ever pushes.
+/// Nothing is published until [`publish_cut`], and the release is never pushed.
 pub fn candidate_cut(
     repo: &Path,
     request: &Cut,
@@ -6575,11 +6631,26 @@ pub struct CompositionDelta<'a> {
 /// The one exception is the succession the ledger records: a member of the
 /// previous cut whose change id a member of the newest write has is
 /// superseded by that member, as `advance` recorded it, and is not held;
-/// that member is. A member recreated outside jj, or reworded, with exactly
-/// its tree is carried when that twin is a parent ([`Repo::same_tree`]), and
-/// the twin is named. A twin under a parent carries nothing on its own: the
-/// member's lines are read, and the twin then excuses one finding only, the
-/// file the member adds that the subject changed, which no reading can
+/// that member is. So is a member of the previous cut that a member of the
+/// newest write holds in its history, where the write that replaced the
+/// newest write that lists it is an `advance` that moved its branch to a
+/// commit that holds it ([`superseded`],
+/// [`CompositionBaseline::advanced_past`]), and the subject still carries
+/// it: a parent holds it, or a rewrite that stands for it, in its history.
+/// The branch grew past it, and the advance recorded that. Holding the
+/// newer member, as every member of the newest write is held, reads none of
+/// the superseded member's lines, so a member that the subject no longer
+/// holds at all is not superseded, and its lines are read: one abandoned
+/// after the advance, say, whose successor a rebase then left carrying only
+/// its own change. A member that a member of the newest write holds by
+/// any other route, such as a `drop` and then an `include` of its branch
+/// once the branch grew, is not superseded either: ancestry through
+/// another parent carries nothing on its own. A member recreated outside
+/// jj, or reworded, with exactly its tree is carried when that twin is a
+/// parent ([`Repo::same_tree`]), and the twin is named. A twin under a
+/// parent carries nothing on its own: the member's lines are read, and the
+/// twin then excuses one finding only, the file the member adds that the
+/// subject changed, which no reading can
 /// answer ([`Repo::same_tree_between`], [`LostKind::AddedFileChanged`]). A
 /// member that lacks a line, or whose path is conflicted, is never excused.
 /// A member that none of these account for is read by its own
@@ -6665,8 +6736,8 @@ pub fn uncarried_recorded_members(
         }
         check.absent_adopts.clone_from(&delta.fixes.absent);
     }
-    // The newest write's members, by change id where this repository holds
-    // them: what a member of the previous cut is superseded by.
+    // The newest write's members that this repository holds, with their
+    // change ids: what a member of the previous cut is superseded by.
     let newest = delta
         .baseline
         .newest_write
@@ -6675,7 +6746,7 @@ pub fn uncarried_recorded_members(
     let mut successors = Vec::new();
     for member in newest {
         if repo.resolve_commit(member.as_str()).is_ok() {
-            successors.push(repo.change_id_of(member.as_str())?);
+            successors.push((member, repo.change_id_of(member.as_str())?));
         }
     }
     for member in delta.baseline.members() {
@@ -6689,7 +6760,7 @@ pub fn uncarried_recorded_members(
             });
             continue;
         }
-        if !newest.contains(member) && successors.contains(&repo.change_id_of(member.as_str())?) {
+        if !newest.contains(member) && superseded(repo, delta, member, &successors)? {
             continue;
         }
         if reaches_any(repo, member, delta)? {
@@ -6743,6 +6814,55 @@ pub fn uncarried_recorded_members(
         check.members.push(lines);
     }
     Ok(check)
+}
+
+/// Whether the recorded member at `member`, a commit this repository holds
+/// that the newest recorded write does not list, is superseded by a member
+/// of that write, one of `successors`: each member of it that this
+/// repository holds, with its change id.
+///
+/// A successor with `member`'s change id supersedes it, as `advance`
+/// records a member rebased onto a newer base. So does one that holds
+/// `member` in its history, where the write that replaced the newest
+/// recorded write that lists `member` is an `advance` that moved its branch
+/// to a commit that holds it ([`CompositionBaseline::advanced_past`]), and
+/// where the subject carries `member`: one of its parents ([`Repo::reached_by`])
+/// holds `member`, or a rewrite that stands for it
+/// ([`Repo::standing_rewrites_of`]), in its history. The branch grew past
+/// `member`, as a forward `advance` records it, and the subject holds that
+/// growth on top of it. The successor is held as every member of the newest
+/// write is, which may be by a rewrite that carries only the successor's own
+/// change and reads none of `member`'s lines, so the history the successor
+/// was recorded with is never evidence on its own: a `member` that the
+/// subject no longer holds is read. A successor that holds `member` by any
+/// other route, or an `advance` onto a commit apart from it, supersedes
+/// nothing. The event history is read first, since it asks the repository
+/// nothing unless the next write is an `advance`; the ancestry walks run
+/// only where it holds.
+fn superseded(
+    repo: &Repo,
+    delta: &CompositionDelta<'_>,
+    member: &CommitId,
+    successors: &[(&CommitId, ChangeId)],
+) -> Result<bool, jj::JjError> {
+    let change = repo.change_id_of(member.as_str())?;
+    if successors.iter().any(|(_, successor)| *successor == change) {
+        return Ok(true);
+    }
+    if !delta.baseline.advanced_past(repo, member)?
+        || !repo.reached_by(member, successors.iter().map(|(successor, _)| *successor))?
+    {
+        return Ok(false);
+    }
+    if repo.reached_by(member, delta.parents)? {
+        return Ok(true);
+    }
+    for rewrite in &repo.standing_rewrites_of(member)? {
+        if repo.reached_by(rewrite, delta.parents)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Read `recorded`, the recorded member at `member` whose reading `lines`

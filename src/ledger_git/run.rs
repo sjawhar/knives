@@ -42,8 +42,25 @@ pub(crate) fn run(command: &mut Command) -> Result<Vec<u8>, GitError> {
 /// [`run`] for a command that talks to a remote: one whose HTTP transfer
 /// stalls fails, and one still running at [`TRANSPORT_DEADLINE`] is ended.
 pub(super) fn transport(command: &mut Command) -> Result<Vec<u8>, GitError> {
+    transport_within(command, TRANSPORT_DEADLINE)
+}
+
+/// [`transport`] ended at `deadline` rather than [`TRANSPORT_DEADLINE`].
+///
+/// For a fetch or push whose objects are not the ledger's small trees, as a
+/// release write's kept commit is (`ledger_retention`); one whose HTTP
+/// transfer stalls still fails by the low-speed limit.
+#[allow(
+    clippy::redundant_pub_crate,
+    reason = "re-exported through `ledger_git` for the fetch and push of a release write's kept \
+              commit (`ledger_retention`)"
+)]
+pub(crate) fn transport_within(
+    command: &mut Command,
+    deadline: Duration,
+) -> Result<Vec<u8>, GitError> {
     limit_speed(command);
-    run_until(command, TRANSPORT_DEADLINE)?.answer(command)
+    run_until(command, deadline)?.answer(command)
 }
 
 /// [`transport`], keeping everything git said however it ended: its exit

@@ -1860,7 +1860,13 @@ fn release_in(
 
 /// A fresh jj clone of the lab's origin at `name` under `lab.temp_path()`,
 /// with `upstream` added and fetched.
+///
+/// Every caller makes a clone that lacks writes the work checkout recorded,
+/// so the publish remote keeps none of their commits first
+/// ([`lab::forget_kept_writes`]): the writes are as a knives that kept none
+/// recorded them, and no cut in the clone can fetch them.
 fn fresh_clone(lab: &Lab, name: &str) -> std::path::PathBuf {
+    lab::forget_kept_writes(&lab.temp_origin());
     let clone = lab.temp_path().join(name);
     let (origin, path) = (
         lab.temp_origin().display().to_string(),
@@ -3097,6 +3103,9 @@ fn at_records_a_missed_release_while_a_newer_unpublished_write_stands() {
         "fixture: {}",
         both(&unpushed)
     );
+    // Its commit is kept on no remote, as a write whose push never reached
+    // the publish remote, so `clone` cannot fetch it.
+    lab::forget_kept_writes(&lab.temp_origin());
     let newest_unheld = commit_at(&lab, "integration");
     assert!(
         knives::jj::Repo::open(&clone)
@@ -4049,8 +4058,10 @@ fn went_ahead(output: &std::process::Output) -> bool {
 /// work checkout `include feat/x` (E1, which lists M, N and X), `drop
 /// feat/m` (E2, which lists N and X) and, where `drop_x`, `drop feat/x` (E3,
 /// which lists N); then releases.md's fast-forward recipe and its adopt (A),
-/// pushed. No remote holds E1 or E2: edits are never pushed. Where `drop_x`,
-/// A does not merge `feat/x`, so the push does not send its commit either.
+/// pushed. No remote holds E1 or E2: the release is never pushed at them,
+/// and [`fresh_clone`] forgets the commit each kept on origin. Where
+/// `drop_x`, A does not merge `feat/x`, so the push does not send its commit
+/// either.
 /// Returns the lab, its home, [E1, A] and [M, X].
 fn member_dropped_by_an_edit(
     drop_x: bool,

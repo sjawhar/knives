@@ -1139,7 +1139,7 @@ fn drop_landed_members_in(
             unions: &written.unions,
             unchecked,
         },
-        bound,
+        (bound, written.kept.as_ref()),
     )?;
     // The delta names the forge's head branches; the ledger keeps it raw.
     println!(
@@ -1343,7 +1343,7 @@ fn report_rebased_release<'w>(
             unions: &unions,
             unchecked: rebased.unchecked,
         },
-        bound,
+        (bound, None),
     );
     let stale_bases = if rebased.shed > 0 {
         format!(", {} stale base parent(s) shed", rebased.shed)

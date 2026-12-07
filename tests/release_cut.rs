@@ -2863,6 +2863,10 @@ fn a_fixed_cut_in_a_clone_without_the_newest_write_says_to_fetch_and_cut_again_n
     // the edit holds the published merge.
     let (lab, home, published, unpushed) = published_beside_the_newest_write_lab();
     lab.push_branch("feat/gamma");
+    // The publish remote keeps none of the recorded writes' commits, as for
+    // writes a knives that kept none recorded, so the second clone cannot
+    // fetch the edit.
+    lab::forget_kept_writes(&lab.temp_origin());
     let upstream = lab.upstream.display().to_string();
     lab.jj_at(
         &lab.second,

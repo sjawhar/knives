@@ -550,6 +550,12 @@ fn run_audit(
 /// ([`knives::commands::release::fetch`]), and what `adopt` fetches and
 /// `rebase` asks the forge. A reap asks nothing, so it takes the lock here.
 /// A plan and `members` write nothing and take no lock.
+///
+/// A verb that records a release write (`cut`, `include`, `drop`, `advance`,
+/// `rebase`, `adopt`) is refused before anything else where the checkout
+/// cannot keep the write's commit on the fork's publish remote
+/// ([`knives::ledger_retention::publish_refusal`]), including each effective
+/// push destination after Git expands push URLs and URL rewrites.
 #[allow(
     clippy::too_many_arguments,
     reason = "the fork, the action, the extra consumers, the output format and the cwd binding are independent inputs"
@@ -565,6 +571,24 @@ fn dispatch_release(
     output: Output,
     bound: Bound<'_>,
 ) -> anyhow::Result<Exit> {
+    let records_a_write = matches!(
+        action,
+        Some(
+            ReleaseAction::Cut { .. }
+                | ReleaseAction::Rebase { .. }
+                | ReleaseAction::Include { .. }
+                | ReleaseAction::Drop { .. }
+                | ReleaseAction::Advance { .. }
+                | ReleaseAction::Adopt { .. }
+        )
+    );
+    if records_a_write
+        && let Some(refusal) =
+            knives::ledger_retention::publish_refusal(fork).map_err(anyhow::Error::msg)?
+    {
+        println!("{}: refusing: {refusal}", fork.name);
+        return Ok(Exit::Incomplete);
+    }
     let _lock = matches!(action, Some(ReleaseAction::Reap))
         .then(|| ForkLock::acquire(&fork.upstream))
         .transpose()?;
@@ -667,14 +691,18 @@ fn dispatch_release(
 /// directory is `bound` to.
 ///
 /// The owner is resolved exactly as a claim's is, so one agent's events and its
-/// claims carry the same name and a reader can join them.
+/// claims carry the same name and a reader can join them. Each release write it
+/// records keeps its commit on the fork's publish remote as well as in the
+/// checkout before the event is appended ([`Scribe::keeping_writes_on`]), so
+/// every clone of the fork can fetch it.
 fn scribe_for(fork: &Fork<'_>, bound: Bound<'_>) -> anyhow::Result<Scribe> {
     Ok(Scribe::new(
         Ledger::for_fork(fork),
         fork.upstream.clone(),
         fork.checkout.path.clone(),
         current_identity(bound)?.owner,
-    ))
+    )
+    .keeping_writes_on(fork.entry.publish_remote()))
 }
 
 /// The store a many-fork report reads: one fork's unreadable ledger is that

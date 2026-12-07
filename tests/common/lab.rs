@@ -960,6 +960,20 @@ pub fn git_output<const N: usize>(directory: &Path, args: [&str; N]) -> String {
         .to_owned()
 }
 
+/// Delete every ref under `refs/knives-kept/` from the bare repository at
+/// `remote`: the publish remote of writes an older knives recorded, which
+/// kept no recorded write's commit there, so a clone that did not make a
+/// write cannot fetch it. A remote with no such ref is left as it is.
+pub fn forget_kept_writes(remote: &Path) {
+    let kept = git_output(
+        remote,
+        ["for-each-ref", "--format=%(refname)", "refs/knives-kept/"],
+    );
+    for reference in kept.lines() {
+        git_output(remote, ["update-ref", "-d", reference]);
+    }
+}
+
 /// A colocated jj checkout with the given remotes: what the scan looks for.
 pub fn jj_checkout(root: &Path, remotes: &[(&str, &str)]) {
     std::fs::create_dir_all(root).expect("create checkout");
