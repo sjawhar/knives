@@ -257,7 +257,9 @@ impl BranchMove {
     /// copy. A tag on the release's own ancestry changes neither answer under
     /// a rule that holds no tag, as the rule `knives start` writes for the
     /// rebase holds none, and the move hides that commit as jj's own rebase
-    /// hides it.
+    /// hides it. Nor does a tag on a commit that the stage's base does not
+    /// index, as a fetch during the push brings one with its commit: the move
+    /// never read that commit, so it rewrote nothing there.
     fn check(
         &self,
         (base, head, staged): (&Repo, &Repo, &Repo),
@@ -275,6 +277,9 @@ impl BranchMove {
             head.repo.view().local_tags(),
         ) {
             for id in then.added_ids().chain(now.added_ids()) {
+                if !block_on(base.repo.index().has_id(id)).map_err(|error| staging_error(&error))? {
+                    continue;
+                }
                 let commit = commit_id(id);
                 if base.is_visible(&commit)?
                     && !staged.is_visible(&commit)?

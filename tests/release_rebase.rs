@@ -1001,6 +1001,121 @@ fn a_rebase_whose_move_fails_after_its_shed_write_writes_nothing_and_its_rerun_n
     );
 }
 
+/// Put a `jj` in `shim`, ahead of the real one on `PATH`, that refuses the
+/// read of which roots of a move `::(immutable_heads() | root())` holds once
+/// `marker` exists, and reaches the real `jj` for every other call. The
+/// publish remote's hook makes `marker` as it takes the rebase's write: the
+/// read the move makes before the push is answered, and the one its landing
+/// makes after the push, under the fork's lock again, fails.
+fn install_jj_refusing_the_read_after(shim: &std::path::Path, marker: &std::path::Path) {
+    let jj = shim.join("jj");
+    std::fs::write(
+        &jj,
+        format!(
+            "#!/bin/sh\nif [ -e '{}' ]; then\n  for argument in \"$@\"; do\n    case \
+             \"$argument\" in\n      *'immutable_heads() | root()'*) echo 'planted: the read \
+             after the push fails' >&2; exit 1 ;;\n    esac\n  done\nfi\nexec '{}' \"$@\"\n",
+            marker.display(),
+            lab::on_path("jj").display()
+        ),
+    )
+    .expect("write the jj shim");
+    let mut permissions = std::fs::metadata(&jj)
+        .expect("read the jj shim's permissions")
+        .permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(&jj, permissions).expect("make the jj shim executable");
+}
+
+#[test]
+fn a_rebase_whose_check_after_its_push_fails_fails_with_that_error_and_names_the_pushed_write() {
+    // Given: a recorded cut of alpha and beta, an advanced upstream, a
+    // publish remote whose hook makes a marker as it takes a write, and a
+    // `jj` that refuses the read the rebase's landing makes once that marker
+    // exists: an error in the check after the push, which no change of the
+    // fork explains.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = lab::home_after_first_cut(&lab);
+    lab.advance_upstream("upstream advance\n");
+    let marker = lab.temp_path().join("the-remote-took-the-write");
+    let _hook = lab::take_knives_refs_after(
+        &lab.temp_origin(),
+        &format!("  touch '{}'", marker.display()),
+    );
+    let shim = tempfile::tempdir().expect("create the shim directory");
+    install_jj_refusing_the_read_after(shim.path(), &marker);
+    let before = Untouched::read(&lab, &home);
+    assert_eq!(before.published_edits, "", "fixture: origin holds no edit");
+
+    // When: the release is rebased onto the advanced upstream.
+    let output = release_command(
+        &lab,
+        &home,
+        ReleaseOutput::Text,
+        &["rebase", "main@upstream"],
+    )
+    .env("PATH", path_with_gh_shim(shim.path()))
+    .output()
+    .expect("run knives release rebase");
+
+    // Then: it fails with that error, told on stderr with its chain as
+    // knives tells every error and exits with it (3), never as a changed
+    // fork that the same command can run again. First it names the write
+    // it pushed, which no event records, and says it moved no bookmark and
+    // appended no event: every visible commit, bookmark and event is as it
+    // was.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        marker.exists(),
+        "the remote took no write: {stdout}\n{stderr}"
+    );
+    let failure = stderr
+        .lines()
+        .find(|line| line.starts_with("knives: "))
+        .unwrap_or_else(|| panic!("no error line: {stdout}\n{stderr}"));
+    assert!(
+        failure.contains("planted: the read after the push fails"),
+        "{stderr}"
+    );
+    let after = Untouched::read(&lab, &home);
+    let written = after.published_edits.split_whitespace().nth(1).map_or_else(
+        || panic!("origin holds no pushed edit: {stdout}\n{stderr}"),
+        knives::ids::CommitId::new,
+    );
+    assert!(
+        stdout.contains(&format!(
+            "demo: rebase wrote nothing: it stopped on an error after {} was pushed to origin as \
+             refs/knives/edits/{written}; this command moved no bookmark and appended no event, \
+             and origin keeps refs/knives/edits/{written} as a write that no event records",
+            written.short()
+        )),
+        "{stdout}"
+    );
+    for refusal in [
+        "the fork changed",
+        "a check gave another answer",
+        "the same command can run again",
+    ] {
+        assert!(
+            !stdout.contains(refusal) && !stderr.contains(refusal),
+            "{refusal}\n{stdout}\n{stderr}"
+        );
+    }
+    assert_eq!(
+        (after.visible, after.bookmarks, after.events),
+        (before.visible, before.bookmarks, before.events),
+        "{stdout}"
+    );
+}
+
 /// A release of alpha and beta whose first parent is the trunk, a stale base
 /// the rebase sheds in a write of its own before it moves, its message a
 /// block naming all three parents; an advanced upstream; and a rule a person

@@ -39,13 +39,18 @@ Every write a release command records — a cut, a `cut --at` record, a fixed br
   of the new cut's name, a bookmark made on the commit `adopt` writes again,
   the write `cut --corrects` withdraws made visible again, a release another
   writer moved or tagged during a rebase's push, a commit the rebase moves
-  that a tag made then holds under the checkout's `immutable_heads()`, or a
-  commit the rebase copies that a tag set or deleted then names. It moves no bookmark
+  that a tag made then holds under the checkout's `immutable_heads()`, a
+  commit the rebase copies that a tag set or deleted then names, or a fixed
+  branch's cut that recorded the publish remote's commit before the push and
+  builds a commit of its own after it. It moves no bookmark
   and appends no event, a withdrawal's included; the other writer's changes
   stay. The remote keeps that write's ref. The refusal names any event that
   already records its commit; otherwise, after a locked ledger read, it says
   the write is unrecorded. No reader treats the ref alone as a recorded write.
   Run the same command again against the fork as it is now.
+- An error in that second check is no changed fork: the command names the
+  write it pushed, says it moved no bookmark and appended no event, and fails
+  with that error. Read the error before you run the command again.
 - A `cut --at` whose second pass finds that another writer already recorded
   its same name at its same commit returns the normal already-recorded result,
   with no duplicate event or changed-fork refusal.
@@ -62,7 +67,7 @@ knives' own fetch — `knives sync`, `knives start`, and `knives release adopt` 
 
 On a fixed release branch, `cut --corrects WRITE` withdraws only a write that this clone made and then abandoned: this repository's operation history must show it visible before it became hidden. The walk follows every parent of an operation that merges others, up to 10000 operations. A write that knives' own fetch brought from another clone is indexed as hidden without ever becoming visible here. That import is not evidence of abandonment, and one clone never withdraws another clone's live write.
 
-- A plain `cut` reads such an import, where the publish remote does not hold it, as a newest write this clone does not hold, as a clone that never fetched it does: the gate refuses the cut, and `knives release cut --allow-drop <commit>` records the publish remote's commit, not held against the write. A newest write still visible here, or one whose history the walk could not read to its end, is held, and the gate's remedies apply.
+- A plain `cut` reads such an import, where the publish remote does not hold it, as a newest write this clone does not hold, as a clone that never fetched it does: the gate refuses the cut, and `knives release cut --allow-drop <commit>` records the publish remote's commit, not held against the write. That refusal says how to keep the write as `cut --corrects` says it (below), never `knives sync`, which changes nothing in a clone that already holds it. A newest write still visible here, or one whose history the walk could not read to its end, is held, and the gate's remedies apply.
 - `cut --corrects` refuses an import and names the two other ways. Keep the write: move the branch to it and push it, or, where the publish remote's commit holds commits that the write lacks, record that commit and fix forward, as knives never moves the branch behind its publish remote. Or cut the publish remote's commit with `knives release cut --allow-drop <commit>`.
 - Where the walk ends at its bound before it proves the transition, the refusal names keeping the write and running the correction in the clone that made it. It never guesses that a hidden write was abandoned.
 

@@ -153,6 +153,16 @@ impl<'f, T> Recording<'f, T> {
         true
     }
 
+    /// Refuse a confirming pass that takes another path than the first pass
+    /// took, as one does where the fork changed while the first pass's write
+    /// was pushed: `change` says which path changed, and the driver names it
+    /// among what changed. Nothing is written: the body returns this exit
+    /// before it confirms anything.
+    pub(crate) fn changed_path(&mut self, change: String) -> Exit {
+        self.changed.push(change);
+        Exit::Incomplete
+    }
+
     /// Compare the repeated checks, then compare-and-swap the tentative landing.
     /// No event is appended here. On success only, discard repeated check output
     /// before the body prints its write's report.
@@ -204,12 +214,18 @@ impl<'f, T> Recording<'f, T> {
 /// can finish through [`Recording::complete_if_recorded`] when the same name
 /// at the very commit it prepared is already recorded under the lock. The
 /// driver emits its held lines and returns its own exit without another write.
-/// Every other second-pass outcome without confirmation exits 3.
+/// Every other second-pass outcome without confirmation is a changed fork,
+/// which exits 3 naming what changed; an error is none. A confirming pass
+/// that returns an error, as a failed read or store does, is told as an
+/// error: the driver says which refs it pushed and that nothing moved, then
+/// returns that error with its whole chain, which the command fails with.
+/// A body names a path that the fork's change made it take as a changed
+/// fork ([`Recording::changed_path`]), never as an error.
 ///
-/// A refusal calls a pushed ref unrecorded only if the ledger read under the
-/// second lock holds no event whose first evidence is that commit. Otherwise
-/// it identifies the event. If that locked read is unavailable, the note
-/// leaves the ref's recorded status unknown.
+/// Either note calls a pushed ref unrecorded only if the ledger read under
+/// the second lock holds no event whose first evidence is that commit.
+/// Otherwise it identifies the event. If that locked read is unavailable, the
+/// note leaves the ref's recorded status unknown.
 pub(crate) fn record_in_two_passes<T>(
     fork: &Fork<'_>,
     verb: &str,
@@ -267,23 +283,22 @@ pub(crate) fn record_in_two_passes<T>(
     // A refused check's own lines explain its changed answer; CAS failures
     // already discarded those lines because the checks themselves agreed.
     drop(recording.hold.take());
-    if let Err(error) = result {
-        knives::say!("{}: {error}", fork.name);
+    let ledger = ledger.as_ref().ok().map(|read| read.entries.as_slice());
+    // Only a confirmation takes the prepared write, and it completes the
+    // recording first.
+    let Some(prepared) = &recording.prepared else {
+        return result.map(|_| Exit::Incomplete);
+    };
+    if result.is_err() {
+        stopped_on_error(fork, verb, &prepared.writes, ledger);
+        return result;
     }
     if recording.changed.is_empty() {
         recording
             .changed
             .push("a check gave another answer, as said above".to_owned());
     }
-    if let Some(prepared) = &recording.prepared {
-        changed_fork(
-            fork,
-            verb,
-            &prepared.writes,
-            &recording.changed,
-            ledger.as_ref().ok().map(|read| read.entries.as_slice()),
-        );
-    }
+    changed_fork(fork, verb, &prepared.writes, &recording.changed, ledger);
     Ok(Exit::Incomplete)
 }
 
@@ -299,6 +314,39 @@ fn changed_fork(
     changes: &[String],
     ledger: Option<&[Entry]>,
 ) {
+    let remote = inline_human_text(fork.entry.publish_remote());
+    knives::say!(
+        "{}: {verb} wrote nothing: the fork changed while {}: {}; this command moved no bookmark \
+         and appended no event, and {remote} keeps {}; the same command can run again",
+        fork.name,
+        pushed_as(fork, writes),
+        changes.join("; "),
+        publication_status(writes, ledger),
+    );
+}
+
+/// Explain the pushed refs and the unchanged bookmarks and ledger where the
+/// confirming pass returned an error, which the command then fails with: no
+/// changed fork is claimed, and no run again is promised.
+fn stopped_on_error(
+    fork: &Fork<'_>,
+    verb: &str,
+    writes: &[(Namespace, CommitId)],
+    ledger: Option<&[Entry]>,
+) {
+    let remote = inline_human_text(fork.entry.publish_remote());
+    knives::say!(
+        "{}: {verb} wrote nothing: it stopped on an error after {}; this command moved no \
+         bookmark and appended no event, and {remote} keeps {}",
+        fork.name,
+        pushed_as(fork, writes),
+        publication_status(writes, ledger),
+    );
+}
+
+/// What a note says of the pushed refs: `COMMITS was pushed to REMOTE as
+/// REFS`, each write's short commit and its ref on the publish remote.
+fn pushed_as(fork: &Fork<'_>, writes: &[(Namespace, CommitId)]) -> String {
     let commits = writes
         .iter()
         .map(|(_, commit)| commit.short())
@@ -311,14 +359,7 @@ fn changed_fork(
         .join(", ");
     let remote = inline_human_text(fork.entry.publish_remote());
     let pushed = if writes.len() == 1 { "was" } else { "were" };
-    knives::say!(
-        "{}: {verb} wrote nothing: the fork changed while {commits} {pushed} pushed to {remote} \
-         as {refs}: {}; this command moved no bookmark and appended no event, and {remote} keeps \
-         {}; the same command can run again",
-        fork.name,
-        changes.join("; "),
-        publication_status(writes, ledger),
-    );
+    format!("{commits} {pushed} pushed to {remote} as {refs}")
 }
 
 /// Describe each pushed ref using the ledger read under the second lock.

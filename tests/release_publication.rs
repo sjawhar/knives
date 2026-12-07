@@ -999,3 +999,66 @@ fn a_rebase_whose_copied_commit_is_tagged_during_its_push_moves_nothing_and_appe
         text(&rebased)
     );
 }
+
+#[test]
+fn a_rebase_during_whose_push_a_new_commit_is_tagged_lands_and_records_its_write() {
+    // Given: a recorded cut of alpha and beta, an advanced upstream, and a
+    // hook that, before the publish remote takes the rebase's write, makes a
+    // commit in the work checkout and tags it, as another session's fetch
+    // brings a tag with the commit it names: a commit that the stage the
+    // rebase's move was made in never indexed, so the move never read it.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = home_after_first_cut(&lab);
+    lab.advance_upstream("upstream advance\n");
+    let events = entries(&home).len();
+    let made = lab.temp_path().join("hook-made-a-commit");
+    let tagged = lab.temp_path().join("hook-tagged-it");
+    let _hook = lab::take_knives_refs_after(
+        &lab.temp_origin(),
+        &format!(
+            "{}\n{}",
+            lab::jj_once_from_hook(
+                lab.work_path(),
+                &made,
+                "new --no-edit -r 'root()' -m 'brought by a fetch'",
+            ),
+            lab::jj_once_from_hook(
+                lab.work_path(),
+                &tagged,
+                "tag set fetched-pin -r 'description(substring:\"brought by a fetch\")'",
+            ),
+        ),
+    );
+
+    // When: the release is rebased onto the advanced upstream.
+    let rebased = knives_release(&lab, &home, &["rebase", "main@upstream"]);
+
+    // Then: the tag refuses nothing: the rebase lands, exits 0 and records
+    // its write, published under its edit ref, and the tag still names the
+    // commit it was set on.
+    let out = text(&rebased);
+    assert!(tagged.exists(), "the hook tagged no commit: {out}");
+    assert_eq!(rebased.status.code(), Some(0), "{out}");
+    let written = commit_at(&lab, RELEASE);
+    let event = newest_event(&home);
+    assert_eq!(entries(&home).len(), events + 1, "{out}");
+    assert!(
+        event
+            .text
+            .starts_with(&format!("edited {RELEASE} as {}", written.short()))
+            && event.text.contains("rebased onto main@upstream"),
+        "{event:?}"
+    );
+    let reference = format!("refs/knives/edits/{}", written.as_str());
+    assert_eq!(
+        git_output(&lab.temp_origin(), ["rev-parse", "--verify", &reference]),
+        written.as_str()
+    );
+    assert_eq!(
+        lab.revision(lab.work_path(), "fetched-pin", "description"),
+        "brought by a fetch",
+        "{out}"
+    );
+}

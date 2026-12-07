@@ -681,7 +681,17 @@ writer's operations and ledger entries remain untouched. A `cut --at` whose
 second pass finds its very name and commit already recorded explicitly
 completes without another write: its held lines print and its normal
 already-recorded exit is returned, with no changed-fork note or duplicate
-event. Every other second-pass outcome without confirmation exits `3`.
+event. Every other second-pass outcome without confirmation is a changed
+fork, which exits `3`; an error is none: a second pass that returns an error,
+which no change of the fork explains, names the pushed refs and their recorded
+status as the refusal does, says it moved no bookmark and appended no event,
+and fails the command with that error and its whole chain, as every error
+fails a command (`release_recording::record_in_two_passes`).
+A second pass that takes another path than the first, because the fork
+changed during the push, is a changed fork, never an error: a fixed branch's
+cut whose first pass recorded the publish remote's commit, and so staged no
+commit, and whose second reaches a cut of its own refuses so and names that
+change (`release_recording::Recording::changed_path`).
 The rebase's landing also asks again, at the head, what its move read from
 the repository (`jj::Staged::land`): whether the `immutable_heads()` it ran
 under holds a root it moved, as a tag, a trunk or a remote bookmark made
@@ -690,7 +700,9 @@ it rewrites outside the release's ancestry a tag names, the tagged commits
 whose copies the rebase abandons. Either answer changed refuses it, naming
 the commit. A tag on a member alone changes neither answer under the rule
 `knives start` writes for the rebase, which holds no tag, and the move hides
-that commit with the tag still on it, as `jj rebase` does. Its first-pass
+that commit with the tag still on it, as `jj rebase` does. Nor does a tag on
+a commit that the stage's base does not index, as a fetch during the push
+brings one with its commit: the move never read it. Its first-pass
 report prints after the landing, before its events; the repeated headings of
 its last write print once, after them.
 

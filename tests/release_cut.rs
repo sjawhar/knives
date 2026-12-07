@@ -2835,7 +2835,10 @@ fn a_fixed_cut_holding_another_clones_unpushed_write_only_as_an_import_reads_it_
 
     // Then: the gate refuses it as held against a newest write this clone
     // does not hold, as in a clone without the drop, naming how to keep the
-    // drop and its `--allow-drop`; nothing is written.
+    // drop in the words of `cut --corrects`, the move of `integration` to
+    // it, pushed, which `integration@origin` permits, and its
+    // `--allow-drop`; never `knives sync`, which changes nothing in a clone
+    // that holds the drop already; nothing is written.
     let out = both_streams(&refused);
     assert_eq!(refused.status.code(), Some(3), "{out}");
     for expected in [
@@ -2847,14 +2850,16 @@ fn a_fixed_cut_holding_another_clones_unpushed_write_only_as_an_import_reads_it_
             drop.short()
         ),
         format!(
-            "move integration to {d}, its newest recorded write: `jj bookmark set integration -r \
-             {d} --allow-backwards`",
+            "  nothing was recorded; to keep {d}, move integration to it (`jj bookmark set \
+             integration -r {d} --allow-backwards`) and push it, or re-run with --allow-drop to \
+             state the drop is intended\n",
             d = drop.short()
         ),
         format!("  name each drop: --allow-drop {}\n", drop.short()),
     ] {
         assert!(out.contains(&expected), "{expected}\n{out}");
     }
+    assert!(!out.contains("knives sync"), "{out}");
     assert!(!out.contains("cannot be withdrawn"), "{out}");
     assert_eq!(ledger_len(&state.home), before, "{out}");
 
@@ -3297,6 +3302,114 @@ fn a_fixed_cut_in_a_clone_without_the_newest_write_says_to_fetch_and_cut_again_n
     );
     assert!(!out.contains("--allow-backwards"), "{out}");
     assert_eq!(ledger_len(&home), before, "{out}");
+}
+
+#[test]
+fn a_fixed_cut_past_the_published_commit_of_an_imported_write_names_its_record_and_fix_forward() {
+    // Given: [`published_beside_the_newest_write_lab`], and a clone with its
+    // own object store that fetches the edit not pushed through knives, so
+    // it holds that newest write only as a hidden import; the published
+    // merge holds commits that the edit lacks.
+    let (lab, home, published, unpushed) = published_beside_the_newest_write_lab();
+    let clone = lab::own_store_clone(&lab, "import-past-reader");
+    let fetched = lab::knives_sync(&lab, &home, &clone);
+    assert_ne!(fetched.status.code(), Some(3), "{}", both_streams(&fetched));
+    let opened = Repo::open(&clone).expect("open the clone");
+    assert_eq!(
+        opened
+            .resolve_commit(unpushed.as_str())
+            .expect("knives indexed the published edit"),
+        unpushed
+    );
+    assert!(
+        !opened.is_visible(&unpushed).expect("read visibility"),
+        "fixture: the imported edit stays hidden"
+    );
+    let before = ledger_len(&home);
+
+    // When: a plain cut runs in that clone.
+    let refused = release_command(&lab, &home, ReleaseOutput::Text, &["cut"])
+        .current_dir(&clone)
+        .output()
+        .expect("cut in the clone");
+
+    // Then: it is refused, and names keeping the edit in the words of `cut
+    // --corrects`: the record of the published merge not held against it,
+    // then the fix-forward for what it held; never `knives sync`, which
+    // changes nothing in a clone that holds the edit already, and never the
+    // move of `integration` behind its publish remote. Nothing is written.
+    let out = both_streams(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains(&format!(
+            "  nothing was recorded; integration@origin ({p}) holds commits that it lacks, and \
+             knives never moves integration behind its publish remote: run `knives release cut \
+             --allow-drop {u}`, which records {p} not held against it; then, {}",
+            fix_forward_text(&published, "what it held"),
+            p = published.short(),
+            u = unpushed.short()
+        )),
+        "{out}"
+    );
+    assert!(!out.contains("knives sync"), "{out}");
+    assert!(!out.contains("--allow-backwards"), "{out}");
+    assert_eq!(ledger_len(&home), before, "{out}");
+}
+
+#[test]
+fn a_fixed_cut_whose_release_is_edited_during_its_push_writes_nothing_and_names_the_new_path() {
+    // Given: a fixed release branch cut of `feat/alpha` and pushed, then
+    // `feat/beta` included and pushed: the publish remote's commit is the
+    // include, which a plain cut records, with no commit of its own; then
+    // `feat/gamma`, and that cut's push of its record held at the network.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let home = fixed_release_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "{}", both_streams(&first));
+    publish_integration(&lab);
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let included = knives_release(&lab, &home, &["include", "feat/beta"]);
+    assert!(included.status.success(), "{}", both_streams(&included));
+    let published = publish_integration(&lab);
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    let holding = lab::Holding::git("*\" push \"*refs/knives/cuts/*");
+    let mut cut = release_command(&lab, &home, ReleaseOutput::Text, &["cut"]);
+    let held = holding
+        .hold(&mut cut)
+        .unwrap_or_else(|output| panic!("the cut never pushed: {}", both_streams(&output)));
+
+    // When: while that push is held, another writer includes `feat/gamma`,
+    // a write the publish remote does not hold, so the release in hand is
+    // that write; then the push is taken.
+    let other = knives_release(&lab, &home, &["include", "feat/gamma"]);
+    assert!(other.status.success(), "{}", both_streams(&other));
+    let edit = commit_at(&lab, "integration");
+    let events = ledger_len(&home);
+    let output = holding.release(held);
+
+    // Then: the cut checked again reaches a cut of its own, where it
+    // recorded the publish remote's commit before the push: it refuses that
+    // change of path as a changed fork, names it, and writes nothing, so
+    // `integration` stays at the other writer's edit and no event is
+    // appended; it says the same command can run again, and calls nothing a
+    // bug.
+    let out = both_streams(&output);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert_eq!(commit_at(&lab, "integration"), edit, "{out}");
+    assert_eq!(ledger_len(&home), events, "{out}");
+    for expected in [
+        format!(
+            "the cut of integration builds a commit of its own now, where it recorded the \
+             publish remote's commit {} before the push",
+            published.short()
+        ),
+        "moved no bookmark and appended no event".to_owned(),
+        "the same command can run again".to_owned(),
+    ] {
+        assert!(out.contains(&expected), "{expected}\n{out}");
+    }
+    assert!(!out.contains("this is a bug"), "{out}");
 }
 
 #[test]
