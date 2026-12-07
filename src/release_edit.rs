@@ -1095,8 +1095,6 @@ fn apply_edit(
     let Some(confirmed) = recording.confirm(&verdict, &operation)? else {
         return Ok(Exit::Incomplete);
     };
-    knives::output::emit(confirmed.report);
-    let _ = confirmed.landed;
     let PendingEdit {
         written,
         plain_merged,

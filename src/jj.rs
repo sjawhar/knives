@@ -7833,8 +7833,7 @@ impl std::fmt::Display for WorkingCopySnapshot {
 /// before it lands the move, so the move rewrites what the working copy holds
 /// and the landing's compare-and-swap reads an edit made during the push
 /// ([`Staged::land`]). What jj warns of while it snapshots is jj's own to
-/// say, and is not read here, as it was not for the `jj rebase` this stands
-/// in for.
+/// say, and is not read here.
 pub fn snapshot_checkout(repo: &Path) -> Result<(), JjError> {
     let _ = command_output("jj", &["--repository", &path(repo), "util", "snapshot"])?;
     Ok(())

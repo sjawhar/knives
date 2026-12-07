@@ -13,13 +13,15 @@ use knives::ledger_retention::{Namespace, Publication};
 use knives::output::{self, Hold, Line};
 use knives::store::ForkLock;
 
-/// A fork lock that a command can release before asking the network again.
+/// A fork lock that a command can release before asking the network again,
+/// through the shared reference that the driver and a refusal's read of the
+/// remotes each hold ([`Recording::lock`]); `None` once released.
 pub(crate) struct ForkHold(RefCell<Option<ForkLock>>);
 
 impl ForkHold {
-    /// Wrap an optional lock, including a read-only command's absent lock.
-    pub(crate) const fn of(held: Option<ForkLock>) -> Self {
-        Self(RefCell::new(held))
+    /// Hold `lock` until [`Self::release`] lets it go.
+    pub(crate) const fn of(lock: ForkLock) -> Self {
+        Self(RefCell::new(Some(lock)))
     }
 
     /// Release the lock once, wherever the command's last local write ended.
@@ -231,7 +233,7 @@ pub(crate) fn record_in_two_passes<T>(
     verb: &str,
     body: impl Fn(&mut Recording<'_, T>) -> anyhow::Result<Exit>,
 ) -> anyhow::Result<Exit> {
-    let lock = ForkHold::of(Some(ForkLock::acquire(&fork.upstream)?));
+    let lock = ForkHold::of(ForkLock::acquire(&fork.upstream)?);
     let mut recording = Recording {
         lock: &lock,
         building: true,
@@ -252,7 +254,7 @@ pub(crate) fn record_in_two_passes<T>(
         Publication::of(fork, *namespace).push(commit)?;
     }
     let lock = match ForkLock::acquire(&fork.upstream) {
-        Ok(lock) => ForkHold::of(Some(lock)),
+        Ok(lock) => ForkHold::of(lock),
         Err(error) => {
             changed_fork(
                 fork,

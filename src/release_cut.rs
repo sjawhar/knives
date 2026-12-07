@@ -40,7 +40,9 @@ use knives::store::BranchLock;
 use knives::{say as println, say_err as eprintln};
 
 use super::release_edit::{announce_unchecked, recorded_parents, report_hidden, union_event_text};
-use super::release_recording::{Pass, Prepared, Recording, Verdict, record_in_two_passes};
+use super::release_recording::{
+    ForkHold, Pass, Prepared, Recording, Verdict, record_in_two_passes,
+};
 use super::scribe_for;
 
 pub(crate) enum ReleaseInvocation {
@@ -2607,9 +2609,6 @@ fn missing_rows(audit: &release::CutAudit, lost: &[release::LostMember]) -> Vec<
     rows
 }
 
-/// The shared releasable fork lock, also used by the two-pass recording driver.
-use super::release_recording::ForkHold as CutLock;
-
 /// The composition gate's inputs: everything the recorded-member check reads
 /// beside the cut subject.
 struct CompositionGate<'a> {
@@ -2644,7 +2643,7 @@ struct CompositionGate<'a> {
     /// fetch of a commit this repository does not hold ([`Remotes`]).
     entry: &'a knives::config::RepoEntry,
     /// The cut's lock, which such a refusal lets go of before it reads them.
-    lock: &'a CutLock,
+    lock: &'a ForkHold,
     /// The ledger the baseline was read from, whose recorded writes a
     /// refusal's remedy reads ([`Self::published_past`]).
     ledger: &'a [knives::ledger::Entry],
@@ -4246,19 +4245,19 @@ fn unread_fetch(asks: &[FixRemedy<'_>]) -> String {
 /// remote. Each is read with one `git ls-remote` of its branches and tags
 /// ([`knives::jj::remote_refs`]), so what a remedy names is what the remote
 /// has now, not what this repository last fetched. The cut lets its lock go
-/// before the first read ([`CutLock`]): only a refusal reads them.
+/// before the first read ([`ForkHold`]): only a refusal reads them.
 struct Remotes<'a> {
     /// The remotes to read, each by name with its URL.
     urls: Vec<(&'a str, &'a str)>,
     /// What they have, once read.
     read: OnceCell<Advertised<'a>>,
     /// The cut's lock, let go before the first read; `None` in a test.
-    lock: Option<&'a CutLock>,
+    lock: Option<&'a ForkHold>,
 }
 
 impl<'a> Remotes<'a> {
     /// The remotes of `entry`, not read yet, for a cut that holds `lock`.
-    fn of(entry: &'a knives::config::RepoEntry, lock: &'a CutLock) -> Self {
+    fn of(entry: &'a knives::config::RepoEntry, lock: &'a ForkHold) -> Self {
         let mut urls = vec![("origin", entry.remote(Role::Origin))];
         if entry.has_split_release() {
             urls.push((entry.publish_remote(), entry.remote(Role::Release)));
@@ -5102,7 +5101,7 @@ fn lost_parents(
     reason = "a record's gates, its audit, its staged bookmark and its confirmed event are one ordered pass"
 )]
 fn record_hand_cut(
-    (fork, opened, lock): (&Fork<'_>, &knives::jj::Repo, &CutLock),
+    (fork, opened, lock): (&Fork<'_>, &knives::jj::Repo, &ForkHold),
     (name, at, allow_drop): (&str, &str, &AllowDrop),
     (bound, recording): (Bound<'_>, &mut Recording<'_, Option<StagedCut>>),
 ) -> anyhow::Result<Result<Exit, Exit>> {

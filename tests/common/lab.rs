@@ -1175,16 +1175,30 @@ pub fn lock_is_free(path: &Path) -> bool {
         .is_ok()
 }
 
-/// A program of the name of `real`, first on a `PATH` of its own, that holds
-/// each call whose arguments, spelled ` $* `, match a shell pattern, in a
-/// process whose `LAB_HOLD_GATE` names a gate file: it writes the gate's
-/// name with `.waiting` after it, and waits (up to four minutes, past the
-/// minute a waiter gives a lock) for the gate to exist, then runs `real`. A
-/// process without `LAB_HOLD_GATE` runs `real` at once: a network call that
-/// stalls, for one command.
+/// A command held at one call until a gate opens: the call writes the gate's
+/// name with `.waiting` after it, and waits for the gate to exist. A program
+/// first on a `PATH` of its own holds each call whose arguments match a
+/// shell pattern ([`Self::new`]); a bare remote's pre-receive hook holds each
+/// push of a `refs/knives/*` ref ([`Self::push`]).
 pub struct Holding {
     root: TempDir,
-    path: std::ffi::OsString,
+    held: Held,
+}
+
+/// What a [`Holding`] holds.
+enum Held {
+    /// Each call of a program first on this `PATH` whose arguments, spelled
+    /// ` $* `, match the pattern, in a process whose `LAB_HOLD_GATE` names
+    /// the gate: it waits up to four minutes, past the minute a waiter gives
+    /// a lock, then runs the real program. A process without `LAB_HOLD_GATE`
+    /// runs the real program at once: a network call that stalls, for one
+    /// command.
+    Program(std::ffi::OsString),
+    /// Each push of a `refs/knives/*` ref, at this pre-receive hook of the
+    /// remote: it waits up to four minutes for the gate, then lets the
+    /// remote take the push, or refuses it where the gate never opened. The
+    /// hook goes with the holding.
+    Push(PathBuf),
 }
 
 impl Holding {
@@ -1219,7 +1233,10 @@ impl Holding {
             &std::env::var_os("PATH").expect("PATH"),
         )))
         .expect("join PATH");
-        Self { root, path }
+        Self {
+            root,
+            held: Held::Program(path),
+        }
     }
 
     /// Hold each `git` call whose ` $* ` matches `pattern`.
@@ -1227,9 +1244,37 @@ impl Holding {
         Self::new(&on_path("git"), pattern)
     }
 
-    /// The `PATH` with this program first.
+    /// Hold each push of a `refs/knives/*` ref to the bare remote at
+    /// `remote`, in its pre-receive hook, then let the remote take it once
+    /// the gate opens.
+    pub fn push(remote: &Path) -> Self {
+        let root = tempfile::tempdir().expect("holding directory");
+        let gate = root.path().join("gate");
+        let hook = take_knives_refs_after(
+            remote,
+            &format!(
+                "  : > '{gate}.waiting'\n  n=0\n  while [ ! -e '{gate}' ]; do\n    \
+                 sleep 0.02\n    n=$((n + 1))\n    [ \"$n\" -lt 12000 ] || exit 1\n  done",
+                gate = gate.display(),
+            ),
+        );
+        Self {
+            root,
+            held: Held::Push(hook),
+        }
+    }
+
+    /// The `PATH` with the holding program first, which a command that must
+    /// reach the real program without being held runs with too.
+    ///
+    /// # Panics
+    ///
+    /// For a held push, which puts nothing on `PATH`.
     pub fn path(&self) -> &std::ffi::OsStr {
-        &self.path
+        let Held::Program(path) = &self.held else {
+            panic!("a held push puts nothing on PATH");
+        };
+        path
     }
 
     fn gate(&self) -> PathBuf {
@@ -1240,13 +1285,14 @@ impl Holding {
         self.root.path().join("gate.waiting")
     }
 
-    /// Spawn `command` with this program first on its `PATH` and its calls
-    /// held: the child, once one call waits at the gate, or the child's
-    /// output where it exited first.
+    /// Spawn `command`, with the holding program first on its `PATH` where a
+    /// program holds the call: the child, once one call waits at the gate,
+    /// or the child's output where it exited first.
     pub fn hold(&self, command: &mut Command) -> Result<std::process::Child, std::process::Output> {
+        if let Held::Program(path) = &self.held {
+            command.env("PATH", path).env("LAB_HOLD_GATE", self.gate());
+        }
         let mut child = command
-            .env("PATH", &self.path)
-            .env("LAB_HOLD_GATE", self.gate())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -1273,6 +1319,16 @@ impl Holding {
     pub fn release(&self, child: std::process::Child) -> Output {
         self.open();
         child.wait_with_output().expect("collect the held command")
+    }
+}
+
+impl Drop for Holding {
+    /// Let a held push go on, and take its hook off the remote.
+    fn drop(&mut self) {
+        if let Held::Push(hook) = &self.held {
+            self.open();
+            std::fs::remove_file(hook).expect("remove the holding hook");
+        }
     }
 }
 
@@ -2065,67 +2121,6 @@ pub fn jj_once_from_hook(work: &Path, marker: &Path, args: &str) -> String {
         marker = marker.display(),
         work = work.display(),
     )
-}
-
-/// A publication held in the remote's pre-receive hook until its gate opens.
-pub struct HeldPush {
-    root: TempDir,
-    hook: PathBuf,
-}
-
-impl HeldPush {
-    /// Hold each publication to `remote`, then take it once the gate opens.
-    pub fn new(remote: &Path) -> Self {
-        let root = tempfile::tempdir().expect("holding directory");
-        let gate = root.path().join("gate");
-        let hook = take_knives_refs_after(
-            remote,
-            &format!(
-                "  : > '{gate}.waiting'\n  n=0\n  while [ ! -e '{gate}' ]; do\n    \
-                 sleep 0.02\n    n=$((n + 1))\n    [ \"$n\" -lt 12000 ] || exit 1\n  done",
-                gate = gate.display(),
-            ),
-        );
-        Self { root, hook }
-    }
-
-    /// Spawn `command`, returning once the remote holds its publication.
-    pub fn hold(&self, command: &mut Command) -> Result<std::process::Child, Output> {
-        let mut child = command
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn the held command");
-        for _ in 0..12_000 {
-            if self.root.path().join("gate.waiting").exists() {
-                return Ok(child);
-            }
-            if child.try_wait().expect("poll the held command").is_some() {
-                return Err(child.wait_with_output().expect("collect the held command"));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        let _ = child.kill();
-        panic!("the held push neither reached its gate nor exited in four minutes");
-    }
-
-    /// Let the remote take the held push and every later one.
-    pub fn open(&self) {
-        std::fs::write(self.root.path().join("gate"), "").expect("open the push gate");
-    }
-
-    /// Open the gate and collect the recording command's output.
-    pub fn release(&self, child: std::process::Child) -> Output {
-        self.open();
-        child.wait_with_output().expect("collect the held command")
-    }
-}
-
-impl Drop for HeldPush {
-    fn drop(&mut self) {
-        self.open();
-        std::fs::remove_file(&self.hook).expect("remove the holding hook");
-    }
 }
 
 /// Delete from the lab's bare publish remote, `origin`, each ref under

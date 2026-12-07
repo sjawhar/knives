@@ -334,8 +334,8 @@ fn finish_sweeps_only_once_no_release_write_holds_the_forks_lock() {
     });
 
     // When: a release write of the fork holds the fork's lock, as one does
-    // from its first read of the release's writes until its last write, and
-    // the finish goes on.
+    // in each of its locked passes, from its read of the release's writes to
+    // the last write of that pass, and the finish goes on.
     let write = knives::store::ForkLock::acquire_beside(
         &home.path().join("state.json"),
         &knives::ids::UpstreamName::new("demo"),

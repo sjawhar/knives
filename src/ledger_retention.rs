@@ -235,8 +235,7 @@ impl<'a> Publication<'a> {
 ///
 /// Its text says what the refusal left: no event, and every bookmark where
 /// it was before the command, as each recording command publishes a write
-/// before it moves a bookmark to it; [`Self::facts`] is the text without
-/// that, for a command that says what it left itself.
+/// before it moves a bookmark to it.
 #[derive(Debug)]
 pub enum PublishError {
     /// The write's local root could not be made ([`retain`]).
@@ -254,7 +253,7 @@ pub enum PublishError {
 impl PublishError {
     /// What went wrong: why the local root could not be made, or the write's
     /// commit, the remote, the ref and git's answer.
-    pub fn facts(&self) -> String {
+    fn facts(&self) -> String {
         match self {
             Self::Retain(why) => why.clone(),
             Self::Refused {
