@@ -759,8 +759,8 @@ pub(crate) fn remote_urls(directory: &Path, remote: &str) -> Result<RemoteUrls, 
 pub(crate) struct RemoteUrls {
     /// The URL a fetch of the remote reads: its first `url`.
     pub(crate) fetch: String,
-    /// Every URL a push to the remote writes: each `pushurl`, else each
-    /// `url` as `pushInsteadOf` rewrites it. At least one.
+    /// Every URL a push to the remote writes, as
+    /// `git remote get-url --push --all` prints them. At least one.
     pub(crate) push: Vec<String>,
 }
 
