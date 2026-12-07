@@ -639,3 +639,59 @@ fn an_include_whose_replaced_release_gains_a_bookmark_during_its_push_keeps_it_a
     );
     assert!(out.contains("the same command can run again"), "{out}");
 }
+
+#[test]
+fn a_dated_cut_whose_name_another_writer_makes_during_its_push_writes_nothing() {
+    // Given: two branches, no cut yet, and a hook that, before the publish
+    // remote takes the cut's ref, makes the cut's name at alpha, as another
+    // writer of the fork would.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = release_test_home(&lab);
+    let alpha = commit_at(&lab, "feat/alpha");
+    let events = entries(&home);
+    let marker = lab.temp_path().join("hook-made-the-name");
+    let _hook = lab::take_knives_refs_after(
+        &lab.temp_origin(),
+        &lab::jj_once_from_hook(
+            lab.work_path(),
+            &marker,
+            &format!("bookmark create {RELEASE} -r {alpha}"),
+        ),
+    );
+
+    // When: the cut's push succeeds after the other writer made its name.
+    let refused = knives_release(&lab, &home, &["cut", RELEASE]);
+
+    // Then: the name stays where the other writer made it, no event is
+    // appended, the pushed cut is no visible commit, and the cut's own
+    // check, run again after the push, names the name.
+    let out = text(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert_eq!(commit_at(&lab, RELEASE), alpha, "{out}");
+    assert_eq!(entries(&home), events, "{out}");
+    let reference = git_output(
+        &lab.temp_origin(),
+        ["for-each-ref", "--format=%(refname)", "refs/knives/cuts/"],
+    );
+    let written = CommitId::new(
+        reference
+            .strip_prefix("refs/knives/cuts/")
+            .expect("the cut was published"),
+    );
+    assert_ne!(written, alpha);
+    assert!(!lab::is_visible(&lab, &written), "{out}");
+    for expected in [
+        format!(
+            "refusing to cut {RELEASE}: {RELEASE} is the newest release, so a dated cut takes a \
+             name that sorts after it"
+        ),
+        "the fork changed while".to_owned(),
+        "a check gave another answer".to_owned(),
+        "moved no bookmark and appended no event".to_owned(),
+        "the same command can run again".to_owned(),
+    ] {
+        assert!(out.contains(&expected), "{expected}\n{out}");
+    }
+}

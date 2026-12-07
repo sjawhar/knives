@@ -87,8 +87,10 @@ pub fn pulled_ledger(
 /// stalls keeps no other writer of the fork waiting. Neither answer is the
 /// fork's lock's to guard: another machine's entries come in by a pull
 /// whichever lock is held here, and a consumer's pins are the consumer's.
-/// Membership edits also release that lock for the write's ref push, then call
-/// [`Fetched::plan`] again under it. Both plans reuse these network answers.
+/// Every recording command but the rebase (a cut, `cut --at`, a fixed
+/// branch's record, `cut --corrects`, `adopt` and the membership edits) also
+/// releases that lock for the write's ref push, then calls [`Fetched::plan`]
+/// again under it. Both plans reuse these network answers.
 #[derive(Debug)]
 pub struct Fetched {
     /// What the pull could not bring.
@@ -5085,8 +5087,8 @@ pub fn workspaces_to_clean(
 /// The parent-count guard catches a silent failure: a cut that dropped a parent
 /// looks exactly like one that did not, until work goes missing downstream.
 ///
-/// Nothing is published until [`publish_cut`], which pushes nothing but the
-/// ref of a cut a command records, to the fork's publish remote.
+/// [`stage_cut`] stores the checked write without making it visible. The
+/// recording command pushes its root, repeats the checks, then lands the stage.
 pub fn candidate_cut(
     repo: &Path,
     request: &Cut,
@@ -5112,31 +5114,36 @@ pub fn candidate_cut(
 }
 
 /// Rebuild the audited candidate and point the release name at it, as ONE
-/// published operation.
+/// staged operation that no head shows until [`jj::Staged::land`].
 ///
 /// Dated cuts retain ordinary bookmark-movement protection because each name
 /// records a new release. Fixed cuts deliberately move their existing release
 /// name, which may already exist on the remote. `earlier` are the earlier
 /// writes of the release the cut duplicates and `publish_remote` where the
 /// name publishes, for what the cut leaves a head nothing holds
-/// ([`jj::Candidate::publish`]). `publication`, for a cut a command records,
-/// is where the cut's commit is published before the operation that names it
-/// is committed: a refusal makes and moves no bookmark.
-pub fn publish_cut(
+/// ([`jj::Candidate::stage`]). The operation is described `knives: cut
+/// <name>`, as its landing is.
+pub fn stage_cut(
     candidate: jj::Candidate,
+    stage: &mut jj::Stage,
     (name, scheme): (&str, &ReleaseScheme),
     (earlier, publish_remote): (&[CommitId], Option<&str>),
-    publication: Option<crate::ledger_retention::Publication<'_>>,
-) -> anyhow::Result<jj::PublishedCut> {
+) -> anyhow::Result<jj::StagedCut> {
     let motion = match scheme {
         ReleaseScheme::Dated | ReleaseScheme::Series(_) => jj::BookmarkMotion::ForwardOnly,
         ReleaseScheme::Fixed(_) => jj::BookmarkMotion::Anywhere,
     };
-    Ok(candidate.publish(
+    Ok(candidate.stage(
+        stage,
         (name, motion),
         (earlier, publish_remote),
-        (&format!("knives: cut {name}"), publication),
+        &cut_operation(name),
     )?)
+}
+
+/// The description of a cut's operation, staged and landed alike.
+pub fn cut_operation(name: &str) -> String {
+    format!("knives: cut {name}")
 }
 
 /// The cut being audited: an unpublished candidate in its scratch transaction,
@@ -5837,11 +5844,25 @@ pub fn labelled_words_lines(lines: &MemberLines) -> Vec<String> {
 }
 
 /// Create and name a fresh cut for direct callers that do not need an audit.
+///
 /// A fresh merge replaces nothing, so it has no earlier write to hide, and no
-/// event records it, so it is published nowhere.
+/// event records it, so it is published nowhere: its stage lands at once.
 pub fn cut(repo: &Path, request: &Cut, scheme: &ReleaseScheme) -> anyhow::Result<CommitId> {
     let candidate = candidate_cut(repo, request, None)?;
-    Ok(publish_cut(candidate, (&request.name, scheme), (&[], None), None)?.commit)
+    let mut stage = jj::Stage::new(repo);
+    let staged = stage_cut(candidate, &mut stage, (&request.name, scheme), (&[], None))?;
+    let landing = stage
+        .finish()
+        .ok_or_else(|| anyhow::anyhow!("cut {} staged no operation", request.name))?;
+    if let Err(moved) = landing.land(&cut_operation(&request.name))? {
+        let changes: Vec<String> = moved.iter().map(jj::Moved::line).collect();
+        anyhow::bail!(
+            "cut {} was not made: the repository changed while it was written: {}",
+            request.name,
+            changes.join("; ")
+        );
+    }
+    Ok(staged.facts.commit)
 }
 
 /// A member the composition gate's baseline records, as the gate names it.
@@ -7368,7 +7389,7 @@ mod cut_tests {
     }
 
     /// A cut event of `subject` recording `created` on `members`, as
-    /// `record_cut_event` writes one: its text begins `cut <subject> as`,
+    /// `release_cut::cut_event` builds one: its text begins `cut <subject> as`,
     /// and its evidence is the commit, then the members.
     pub(super) fn cut_event(subject: &str, created: &str, members: &[&str]) -> Entry {
         let mut evidence = vec![created.to_owned()];

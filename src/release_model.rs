@@ -1880,7 +1880,7 @@ pub const UNION_DELIMITER: &str = "; union: ";
 /// the records it was held against.
 ///
 /// `cut NAME --at` recorded it, and knives wrote no commit
-/// (`release_cut::record_cut_event` writes it for
+/// (`release_cut::cut_event` builds it for
 /// `release_cut::record_hand_cut`). The stand-in reads it
 /// ([`CompositionBaseline::stand_in`]): such a commit is no duplicate of a
 /// write.

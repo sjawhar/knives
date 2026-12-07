@@ -1506,6 +1506,55 @@ fn a_fixed_cut_with_corrects_whose_push_is_refused_appends_no_withdrawal_and_rec
 }
 
 #[test]
+fn a_fixed_cut_with_corrects_whose_withdrawn_write_turns_visible_during_its_push_appends_nothing() {
+    // Given: [`unpushed_cut_lab`], and a publish remote whose pre-receive
+    // hook, before it takes the cut's ref, makes the abandoned cut visible
+    // again with a bookmark, as another writer of the fork would.
+    let state = unpushed_cut_lab();
+    let (lab, home, before) = (&state.lab, &state.home, state.events());
+    let (wrong, published) = (&state.wrong, &state.published);
+    let marker = lab.temp_path().join("hook-kept-the-withdrawn-write");
+    let _hook = lab::take_knives_refs_after(
+        &lab.temp_origin(),
+        &lab::jj_once_from_hook(
+            lab.work_path(),
+            &marker,
+            &format!("bookmark create keep-wrong -r {}", wrong.as_str()),
+        ),
+    );
+
+    // When: the cut runs with --corrects naming the abandoned cut.
+    let refused = knives_release(lab, home, &["cut", "--corrects", wrong.as_str()]);
+
+    // Then: it exits 3, appends neither the withdrawal nor the cut event,
+    // and leaves the branch where it was; the publish remote keeps the cut's
+    // ref, which no event records; the withdrawn write is visible; and the
+    // correction's own refusal, run again after the push, names it.
+    let out = both_streams(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert_eq!(state.events(), before, "{out}");
+    assert_eq!(commit_at(lab, "integration"), *published, "{out}");
+    let reference = format!("refs/knives/cuts/{}", published.as_str());
+    assert_eq!(
+        lab::git_output(&lab.temp_origin(), ["rev-parse", "--verify", &reference]),
+        published.as_str()
+    );
+    assert!(lab::is_visible(lab, wrong), "{out}");
+    for expected in [
+        format!(
+            "the recorded cut {} is visible, so it is not abandoned",
+            wrong.short()
+        ),
+        "the fork changed while".to_owned(),
+        "a check gave another answer".to_owned(),
+        "moved no bookmark and appended no event".to_owned(),
+        "the same command can run again".to_owned(),
+    ] {
+        assert!(out.contains(&expected), "{expected}\n{out}");
+    }
+}
+
+#[test]
 fn a_fixed_cut_with_corrects_records_the_newer_of_two_unrecorded_releases_over_the_older() {
     // Given: [`unpushed_cut_lab`], whose published release P8 the ledger does
     // not record; then `feat/delta` added and the branch composed by hand

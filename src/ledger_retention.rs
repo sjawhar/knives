@@ -11,11 +11,13 @@
 //! notes under a ref namespace of its own that the tool pushes on purpose;
 //! the ledger's own repository maps `refs/knives/*` to machine refs, and no
 //! clone of the fork fetches from it.
-//! Membership edits split this into a local [`Publication::root`] under the
-//! fork lock and a [`Publication::push`] without it. Their second locked pass
-//! rechecks the write before any bookmark moves or event is appended. The
-//! immediate [`Publication::publish`] keeps both steps together for recording
-//! paths that still publish inside their transaction.
+//! Every recording command but the rebase splits this into a local
+//! [`Publication::root`] under the fork lock and a [`Publication::push`]
+//! without it: the cuts, `cut --at`, a fixed branch's record, `--corrects`,
+//! `adopt` and the membership edits. Their second locked pass rechecks the
+//! write before any bookmark moves or event is appended. The immediate
+//! [`Publication::publish`] keeps both steps together for the rebase, which
+//! still publishes inside its transaction.
 //!
 //! knives' own fetch of the fork takes those refs back from the publish
 //! remote ([`crate::jj::fetch_all`]): into a staging namespace of their own

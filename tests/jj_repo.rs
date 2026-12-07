@@ -924,7 +924,6 @@ fn describing_a_commit_rewrites_its_message_and_nothing_else() {
         knives::jj::Writing::Now(&lab.work),
         &old,
         ("release: merge\n\nby hand", "test"),
-        None,
     )
     .expect("describe");
 
@@ -965,7 +964,6 @@ fn describing_a_commit_rewrites_its_message_and_nothing_else() {
         knives::jj::Writing::Now(&lab.work),
         &new,
         ("release: other", "test"),
-        None,
     );
     assert!(
         matches!(
@@ -990,7 +988,6 @@ fn describing_a_commit_rewrites_its_message_and_nothing_else() {
         knives::jj::Writing::Now(&lab.work),
         &new,
         ("release: other", "test"),
-        None,
     );
     assert!(
         matches!(refused, Err(knives::jj::JjError::Immutable { .. })),

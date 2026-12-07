@@ -8,7 +8,7 @@ use knives::bind::Fork;
 use knives::cli::Exit;
 use knives::ids::CommitId;
 use knives::jj::{Landed, Staged, WriteFacts};
-use knives::ledger::inline_human_text;
+use knives::ledger::{Entry, Kind, Ledger, inline_human_text};
 use knives::ledger_retention::{Namespace, Publication};
 use knives::output::{self, Hold, Line};
 use knives::store::ForkLock;
@@ -96,13 +96,15 @@ pub(crate) struct Recording<'f, T> {
     building: bool,
     prepared: Option<Prepared<T>>,
     hold: Option<Hold>,
-    confirmed: bool,
+    completed: bool,
     changed: Vec<String>,
 }
 
-impl<T> Recording<'_, T> {
-    /// The lock this body holds; a report that asks the network can release it.
-    pub(crate) const fn lock(&self) -> &ForkHold {
+impl<'f, T> Recording<'f, T> {
+    /// The lock this body holds; a report that asks the network can release
+    /// it. It outlives each borrow of the recording, so a gate can hold it
+    /// while the body prepares or confirms its write.
+    pub(crate) const fn lock(&self) -> &'f ForkHold {
         self.lock
     }
 
@@ -117,6 +119,38 @@ impl<T> Recording<'_, T> {
     /// Save a first pass's result; the driver roots it before releasing the lock.
     pub(crate) fn prepare(&mut self, prepared: Prepared<T>) {
         self.prepared = Some(prepared);
+    }
+
+    /// Finish without another write when its prepared commit is already recorded.
+    ///
+    /// The confirming pass must find the same name at that commit under the
+    /// lock. The caller first checks its normal already-recorded outcome.
+    /// Keep the held lines: the driver emits that outcome and returns the
+    /// body's exit without a changed-fork note or another event.
+    pub(crate) fn complete_if_recorded(
+        &mut self,
+        name: &str,
+        commit: &CommitId,
+        ledger: &[Entry],
+    ) -> bool {
+        let Some(prepared) = &self.prepared else {
+            return false;
+        };
+        if self.building
+            || self.lock.0.borrow().is_none()
+            || prepared.writes.len() != 1
+            || prepared
+                .writes
+                .first()
+                .is_none_or(|(_, written)| written != commit)
+            || !ledger
+                .iter()
+                .any(|event| event.subject.as_deref() == Some(name) && event_records(event, commit))
+        {
+            return false;
+        }
+        self.completed = true;
+        true
     }
 
     /// Compare the repeated checks, then compare-and-swap the tentative landing.
@@ -155,7 +189,7 @@ impl<T> Recording<'_, T> {
         if let Some(hold) = self.hold.take() {
             hold.discard();
         }
-        self.confirmed = true;
+        self.completed = true;
         Ok(self.prepared.take().map(|prepared| Confirmed {
             carried: prepared.carried,
             report: prepared.report,
@@ -165,8 +199,17 @@ impl<T> Recording<'_, T> {
 }
 
 /// Run a recording body twice with the network push strictly between locks.
-/// The first pass may finish without preparing anything, as for an existing
-/// refusal or an edit with nothing to do. A second-pass refusal always exits 3.
+///
+/// The first pass may finish without preparing anything. A confirming pass
+/// can finish through [`Recording::complete_if_recorded`] when the same name
+/// at the very commit it prepared is already recorded under the lock. The
+/// driver emits its held lines and returns its own exit without another write.
+/// Every other second-pass outcome without confirmation exits 3.
+///
+/// A refusal calls a pushed ref unrecorded only if the ledger read under the
+/// second lock holds no event whose first evidence is that commit. Otherwise
+/// it identifies the event. If that locked read is unavailable, the note
+/// leaves the ref's recorded status unknown.
 pub(crate) fn record_in_two_passes<T>(
     fork: &Fork<'_>,
     verb: &str,
@@ -178,7 +221,7 @@ pub(crate) fn record_in_two_passes<T>(
         building: true,
         prepared: None,
         hold: None,
-        confirmed: false,
+        completed: false,
         changed: Vec::new(),
     };
     let first = body(&mut recording)?;
@@ -200,20 +243,25 @@ pub(crate) fn record_in_two_passes<T>(
                 verb,
                 &prepared.writes,
                 &[format!("could not take the fork's lock again: {error}")],
+                None,
             );
             return Ok(Exit::Incomplete);
         }
     };
+    // Capture this under the second lock: a refusing body may release the
+    // lock before looking up a fetch remedy on the network.
+    let ledger = Ledger::for_fork(fork).read();
     let mut recording = Recording {
         lock: &lock,
         building: false,
         prepared: Some(prepared),
         hold: Some(output::hold()),
-        confirmed: false,
+        completed: false,
         changed: Vec::new(),
     };
     let result = body(&mut recording);
-    if recording.confirmed {
+    if recording.completed {
+        drop(recording.hold.take());
         return result;
     }
     // A refused check's own lines explain its changed answer; CAS failures
@@ -228,13 +276,29 @@ pub(crate) fn record_in_two_passes<T>(
             .push("a check gave another answer, as said above".to_owned());
     }
     if let Some(prepared) = &recording.prepared {
-        changed_fork(fork, verb, &prepared.writes, &recording.changed);
+        changed_fork(
+            fork,
+            verb,
+            &prepared.writes,
+            &recording.changed,
+            ledger.as_ref().ok().map(|read| read.entries.as_slice()),
+        );
     }
     Ok(Exit::Incomplete)
 }
 
-/// Explain the orphan publication and the unchanged bookmarks and ledger.
-fn changed_fork(fork: &Fork<'_>, verb: &str, writes: &[(Namespace, CommitId)], changes: &[String]) {
+/// Explain the pushed refs and the unchanged bookmarks and ledger.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the refusal names the command, its writes, changed checks and the ledger read under the second lock"
+)]
+fn changed_fork(
+    fork: &Fork<'_>,
+    verb: &str,
+    writes: &[(Namespace, CommitId)],
+    changes: &[String],
+    ledger: Option<&[Entry]>,
+) {
     let commits = writes
         .iter()
         .map(|(_, commit)| commit.short())
@@ -250,9 +314,124 @@ fn changed_fork(fork: &Fork<'_>, verb: &str, writes: &[(Namespace, CommitId)], c
     knives::say!(
         "{}: {verb} wrote nothing: the fork changed while {commits} {pushed} pushed to {remote} \
          as {refs}: {}; this command moved no bookmark and appended no event, and {remote} keeps \
-         {refs} as a write that no event records, which no reader takes for a recorded write; \
-         the same command can run again",
+         {}; the same command can run again",
         fork.name,
         changes.join("; "),
+        publication_status(writes, ledger),
     );
+}
+
+/// Describe each pushed ref using the ledger read under the second lock.
+/// An unavailable read proves neither that an event exists nor its absence.
+fn publication_status(writes: &[(Namespace, CommitId)], ledger: Option<&[Entry]>) -> String {
+    writes
+        .iter()
+        .map(|(namespace, commit)| {
+            let reference = format!("refs/knives/{}/{commit}", namespace.as_str());
+            let Some(ledger) = ledger else {
+                return format!(
+                    "{reference}; whether an event records this write could not be checked \
+                     under the fork's lock"
+                );
+            };
+            ledger
+                .iter()
+                .rev()
+                .find(|event| event_records(event, commit))
+                .map_or_else(
+                    || {
+                        format!(
+                            "{reference} as a write that no event records, which no reader takes \
+                             for a recorded write"
+                        )
+                    },
+                    |event| {
+                        format!(
+                            "{reference} as the write recorded by the event at {} for {}: {}",
+                            inline_human_text(&event.ts),
+                            inline_human_text(event.subject.as_deref().unwrap_or("this fork")),
+                            inline_human_text(&event.text),
+                        )
+                    },
+                )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Whether an event's first evidence records exactly this commit.
+fn event_records(event: &Entry, commit: &CommitId) -> bool {
+    event.kind == Kind::Event
+        && event
+            .evidence
+            .first()
+            .is_some_and(|sha| sha == commit.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::publication_status;
+    use knives::ids::CommitId;
+    use knives::ledger::Entry;
+    use knives::ledger_retention::Namespace;
+
+    /// A recorded cut, or a note carrying the same evidence.
+    fn entry(commit: &CommitId, kind: &str) -> Entry {
+        serde_json::from_value(serde_json::json!({
+            "ts": "2026-08-04T12:00:00Z",
+            "owner": "recorder",
+            "kind": kind,
+            "subject": "release/2026-08-04",
+            "text": "cut recorded by another writer",
+            "evidence": [commit.as_str()]
+        }))
+        .expect("a ledger entry")
+    }
+
+    #[test]
+    fn a_published_ref_without_a_recording_event_is_reported_as_unrecorded() {
+        // Given: a note mentions this commit, but no event records it.
+        let commit = CommitId::new("0123456789012345678901234567890123456789");
+        let ledger = vec![entry(&commit, "note")];
+        // When: a second-pass refusal describes the publication.
+        let status = publication_status(&[(Namespace::Cuts, commit)], Some(&ledger));
+        // Then: a note is no recording event.
+        assert!(
+            status.contains("as a write that no event records"),
+            "{status}"
+        );
+    }
+
+    #[test]
+    fn a_published_ref_recorded_during_the_push_names_its_event() {
+        // Given: another writer recorded this commit during the push.
+        let commit = CommitId::new("0123456789012345678901234567890123456789");
+        let ledger = vec![entry(&commit, "event")];
+        // When: a second-pass refusal describes the publication.
+        let status = publication_status(&[(Namespace::Cuts, commit)], Some(&ledger));
+        // Then: it names the event rather than claiming the write is unrecorded.
+        assert!(
+            status.contains("event at 2026-08-04T12:00:00Z for release/2026-08-04"),
+            "{status}"
+        );
+        assert!(
+            status.contains("cut recorded by another writer"),
+            "{status}"
+        );
+        assert!(!status.contains("no event records"), "{status}");
+    }
+
+    #[test]
+    fn a_published_ref_without_a_locked_ledger_read_keeps_its_status_unknown() {
+        // Given: the fork's second lock, or its locked ledger read, failed.
+        let commit = CommitId::new("0123456789012345678901234567890123456789");
+        // When: the refusal describes the publication.
+        let status = publication_status(&[(Namespace::Cuts, commit)], None);
+        // Then: no read proved that this write is unrecorded.
+        assert!(
+            status.contains("could not be checked under the fork's lock"),
+            "{status}"
+        );
+        assert!(!status.contains("no event records"), "{status}");
+    }
 }

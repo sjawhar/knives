@@ -30,13 +30,22 @@ Every write a release command records — a cut, a `cut --at` record, a fixed br
 
 - Make the remote take the push, then run the same command again; it makes and records the write. Never `adopt` such a write, and never force the ref.
 - A rebase and its drop of landed members are made and published before either event is appended: a refused push of either puts the whole rebase back, and the same `knives release rebase` makes both again.
-- `include`, `drop` and `advance` release the fork's lock while pushing. If the
-  fork changes during that push, the command checks it again under the lock and
-  may refuse with `the fork changed while … was pushed`. It names the changed
-  check, bookmark, workspace or reason to keep a commit. It moves no bookmark
-  and appends no event; the other writer's changes stay. The remote keeps that
-  write's ref, but no reader treats it as a recorded write without an event.
+- Every recording command but `rebase` (a cut, a `cut --at` record, a fixed
+  branch's record, `cut --corrects`, `adopt`, `include`, `drop`, `advance`)
+  releases the fork's lock while pushing. If the fork changes during that
+  push, the command checks it again under the lock and may refuse with `the
+  fork changed while … was pushed`. It names the changed check, bookmark,
+  workspace or reason to keep a commit: for example another writer's bookmark
+  of the new cut's name, a bookmark made on the commit `adopt` writes again, or
+  the write `cut --corrects` withdraws made visible again. It moves no bookmark
+  and appends no event, a withdrawal's included; the other writer's changes
+  stay. The remote keeps that write's ref. The refusal names any event that
+  already records its commit; otherwise, after a locked ledger read, it says
+  the write is unrecorded. No reader treats the ref alone as a recorded write.
   Run the same command again against the fork as it is now.
+- A `cut --at` whose second pass finds that another writer already recorded
+  its same name at its same commit returns the normal already-recorded result,
+  with no duplicate event or changed-fork refusal.
 
 ## When a refusal names a write this clone does not hold
 

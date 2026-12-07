@@ -800,6 +800,63 @@ fn adopt_after_the_checked_out_refusals_jj_new_writes_the_parent_lines_again() {
 }
 
 #[test]
+fn an_adopt_whose_held_commit_gains_a_bookmark_during_its_push_writes_nothing() {
+    // Given: the cut, alpha rewritten in place, so the release's parent block
+    // is false and adopt writes it again on a copy; and a hook that, before
+    // the publish remote takes the copy's ref, makes a bookmark at the held
+    // commit, as another writer of the fork would.
+    let (lab, home, _consumer) = two_branch_cut();
+    rewrite_alpha_in_place(&lab);
+    lab.jj_work(["new", "trunk()"]);
+    let held = commit_at(&lab, RELEASE);
+    let before = ledger_entries(&home);
+    let marker = lab.temp_path().join("hook-kept-the-held-commit");
+    let _hook = lab::take_knives_refs_after(
+        &lab.temp_origin(),
+        &lab::jj_once_from_hook(
+            lab.work_path(),
+            &marker,
+            &format!("bookmark create keep/held -r {held}"),
+        ),
+    );
+
+    // When: it is adopted, and the copy's push succeeds after that bookmark
+    // was made.
+    let output = adopt(&lab, &home, &[]);
+
+    // Then: neither the release nor the new bookmark moved, no event is
+    // appended, the pushed copy is no visible commit, and the refusal names
+    // the new bookmark.
+    let out = text(&output);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert_eq!(commit_at(&lab, RELEASE), held, "{out}");
+    assert_eq!(commit_at(&lab, "keep/held"), held, "{out}");
+    assert_eq!(ledger_entries(&home), before, "{out}");
+    let reference = lab::git_output(
+        &lab.temp_origin(),
+        ["for-each-ref", "--format=%(refname)", "refs/knives/adopts/"],
+    );
+    let written = CommitId::new(
+        reference
+            .strip_prefix("refs/knives/adopts/")
+            .expect("the copy was published"),
+    );
+    assert_ne!(written, held);
+    assert!(!lab::is_visible(&lab, &written), "{out}");
+    for expected in [
+        format!(
+            "keep/held names {} now, where it named no commit before the push",
+            held.short()
+        ),
+        "the fork changed while".to_owned(),
+        "moved no bookmark and appended no event".to_owned(),
+        "the same command can run again".to_owned(),
+    ] {
+        assert!(out.contains(&expected), "{expected}\n{out}");
+    }
+}
+
+#[test]
 fn adopt_refuses_over_a_published_write_the_publish_remote_does_not_hold() {
     // Given: a pushed cut marked published by a `record: published` note,
     // then repaired by hand and not pushed.

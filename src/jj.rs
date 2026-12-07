@@ -521,14 +521,16 @@ fn changed_retention(then: &ReleaseWritten, now: &ReleaseWritten) -> Vec<Moved> 
         .collect()
 }
 
-/// Show a bookmark's exact comparison target without exposing debug syntax.
+/// Show a bookmark's exact comparison target without exposing debug syntax,
+/// as [`Moved::line`] reads it: `<name> names <shown> now`. A name that is
+/// absent names no commit, and a conflicted one names several.
 fn shown_target(target: &RefTarget) -> String {
     if target.is_absent() {
-        "absent".to_owned()
+        "no commit".to_owned()
     } else if let Some(id) = target.as_normal() {
         short_id(&id.hex()).to_owned()
     } else {
-        "conflict".to_owned()
+        "several commits".to_owned()
     }
 }
 
@@ -640,7 +642,10 @@ pub enum JjError {
     },
     /// The publish remote did not take a write, so the operation that would
     /// have named it was never committed
-    /// ([`crate::ledger_retention::Publication::publish`]).
+    /// ([`crate::ledger_retention::Publication::publish`]). Only the rebase
+    /// still publishes inside its operation; every other recording command
+    /// pushes before its second pass, and a refusal there is the
+    /// [`crate::ledger_retention::PublishError`] itself.
     #[error(transparent)]
     Unpublished(crate::ledger_retention::PublishError),
     /// knives' fetch could not take the release writes the publish remote
@@ -1215,12 +1220,6 @@ impl Repo {
     /// sign them ([`Signing::AsUser`]).
     fn open_to_write(path: &Path) -> Result<Self, JjError> {
         Self::load(path, Signing::AsUser, None)
-    }
-
-    /// This repository at the same operation, opened for a transaction that
-    /// will be committed (see [`Repo::open_to_write`]).
-    fn to_write(&self) -> Result<Self, JjError> {
-        Self::load(&self.path, Signing::AsUser, Some(self.repo.operation()))
     }
 
     fn load(path: &Path, signing: Signing, at: Option<&Operation>) -> Result<Self, JjError> {
@@ -4855,8 +4854,9 @@ pub struct ReleaseWrite<'a> {
     /// nothing, so every bookmark stays where it was
     /// ([`JjError::Unpublished`]). `None` for a write no event records, such
     /// as the one a rebase makes before it moves the release.
-    /// Only [`Writing::Now`] uses this field. A staged recording command roots
-    /// and pushes the write separately, outside any open transaction or lock.
+    /// Only [`Writing::Now`] uses this field, and only the rebase's drop of
+    /// landed members still sets it. A staged recording command roots and
+    /// pushes the write separately, outside any open transaction or lock.
     pub publication: Option<Publication<'a>>,
 }
 
@@ -5994,7 +5994,7 @@ pub struct CutSpec {
 /// between the two operations stranded an anonymous merge. A candidate gives
 /// the audit a real commit to read — conflicts, member lines, tree drift —
 /// inside a transaction that simply evaporates afterwards: a failed audit
-/// writes nothing at all. [`Candidate::publish`] rebuilds the spec in a fresh
+/// writes nothing at all. [`Candidate::stage`] rebuilds the spec in a fresh
 /// transaction and refuses if the rebuilt tree differs from the audited one,
 /// so the verdict provably applies to what ships.
 pub struct Candidate {
@@ -6061,7 +6061,26 @@ impl Candidate {
         WriteFacts::of(&self.commit)
     }
 
-    /// Rebuild and stage an audited cut without publishing an operation.
+    /// Rebuild the audited spec in a fresh transaction with the user's
+    /// signing settings, point `bookmark` at it, and stage the result as ONE
+    /// unpublished operation: creation, audit and naming never exist as
+    /// separate states, and nothing is visible until [`Staged::land`].
+    /// Refuses when the rebuilt tree differs from the audited tree, so the
+    /// audit's verdict provably applies to what ships.
+    ///
+    /// `earlier` are the earlier writes of the release the cut duplicates and
+    /// `publish_remote` where `bookmark` publishes: what the cut leaves a head
+    /// nothing holds is hidden in the same operation when it is one of them or
+    /// superseded ([`hide_exposed`]), unless the cut carries conflicts. The
+    /// stage keeps those decisions, which the landing makes again at the head
+    /// it lands on. A recording command roots and pushes the staged commit
+    /// outside any transaction and its fork's lock
+    /// ([`crate::ledger_retention::Publication::root`],
+    /// [`crate::ledger_retention::Publication::push`]).
+    /// The bookmark-motion guard runs here only, in the first pass: the
+    /// second pass stages no cut, and the landing's compare-and-swap refuses
+    /// any change to the bookmark this stage moves, the one thing that could
+    /// change the guard's answer ([`Staged::land`]).
     #[allow(
         clippy::too_many_arguments,
         reason = "the audited candidate, stage, bookmark motion, retention context and operation description are independent inputs"
@@ -6069,20 +6088,70 @@ impl Candidate {
     pub fn stage(
         self,
         stage: &mut Stage,
-        bookmark: (&str, BookmarkMotion),
-        earlier: (&[CommitId], Option<&str>),
+        (bookmark, motion): (&str, BookmarkMotion),
+        (earlier, publish_remote): (&[CommitId], Option<&str>),
         operation: &str,
     ) -> Result<StagedCut, JjError> {
-        self.finish(
-            Some(stage),
-            bookmark,
-            earlier,
-            (operation, None),
-            |written, commit| StagedCut {
-                facts: WriteFacts::of(commit),
-                hidden: written.hidden,
+        let Self {
+            repo: _,
+            tx,
+            spec,
+            commit: audited,
+            unions: _,
+        } = self;
+        // The audited scratch — candidate and probe leftovers — evaporates
+        // before anything real is written.
+        drop(tx);
+        let repo = stage.opened_to_write()?;
+        let mut tx = repo.repo.start_transaction();
+        // The rebuild unions what the candidate unioned: the tree check below
+        // holds it to that.
+        let (written, _) = spec_commit(&repo, &mut tx, &spec)?;
+        if written.tree_ids() != audited.tree_ids() {
+            return Err(JjError::Revision {
+                revision: commit_id(audited.id()).as_str().to_owned(),
+                detail: "the rebuilt cut's tree differs from the audited candidate".to_owned(),
+            });
+        }
+        guard_bookmark_motion(tx.repo(), (bookmark, written.id()), motion)?;
+        tx.repo_mut().set_local_bookmark_target(
+            JjRefName::new(bookmark),
+            RefTarget::normal(written.id().clone()),
+        );
+        let hidden = hide_exposed(
+            &mut tx,
+            &Exposure {
+                earlier,
+                moved: MovedName {
+                    name: bookmark,
+                    publish_remote,
+                },
+                conflicted: written.has_conflict(),
             },
-        )
+        )?;
+        stage.releases.push(ReleaseRetention {
+            at: repo.repo.op_id().clone(),
+            source: None,
+            parents: spec.parents,
+            bookmark: Some(bookmark.to_owned()),
+            remote: publish_remote.map(str::to_owned),
+            earlier: earlier.to_vec(),
+            sweep_earlier: false,
+            expected: ReleaseWritten {
+                commit: commit_id(written.id()),
+                change: ChangeId::new(written.change_id().to_string()),
+                replaced: None,
+                abandoned_earlier: Vec::new(),
+                hidden: hidden.clone(),
+                unions: Vec::new(),
+                same_tree_as_source: false,
+            },
+        });
+        stage.commit(&repo, tx, operation)?;
+        Ok(StagedCut {
+            facts: WriteFacts::of(&written),
+            hidden,
+        })
     }
 
     pub fn commit_id(&self) -> CommitId {
@@ -6186,136 +6255,13 @@ impl Candidate {
         }
         Ok(files)
     }
-
-    /// Rebuild the audited spec in a fresh transaction, point `bookmark` at it,
-    /// and publish as ONE operation: creation, audit and naming never exist as
-    /// separate published states. Refuses when the rebuilt tree differs from
-    /// the audited tree, so the audit's verdict provably applies to what ships.
-    ///
-    /// `earlier` are the earlier writes of the release the cut duplicates and
-    /// `publish_remote` where `bookmark` publishes: what the cut leaves a head
-    /// nothing holds is hidden in the same operation when it is one of them or
-    /// superseded ([`hide_exposed`]), unless the cut carries conflicts.
-    /// `publication`, for a cut a command records, is where the rebuilt
-    /// commit is published before the operation is committed
-    /// ([`crate::ledger_retention::Publication::publish`]): a refusal commits
-    /// nothing, so no bookmark is made or moved ([`JjError::Unpublished`]).
-    pub fn publish(
-        self,
-        (bookmark, motion): (&str, BookmarkMotion),
-        (earlier, publish_remote): (&[CommitId], Option<&str>),
-        (operation, publication): (&str, Option<Publication<'_>>),
-    ) -> Result<PublishedCut, JjError> {
-        self.finish(
-            None,
-            (bookmark, motion),
-            (earlier, publish_remote),
-            (operation, publication),
-            |written, _| written,
-        )
-    }
-
-    /// Share the signed rebuild between immediate and staged cut writes.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "immediate and staged cuts share one signed rebuild and choose their owned result without constructing unused facts"
-    )]
-    fn finish<T>(
-        self,
-        stage: Option<&mut Stage>,
-        (bookmark, motion): (&str, BookmarkMotion),
-        (earlier, publish_remote): (&[CommitId], Option<&str>),
-        (operation, publication): (&str, Option<Publication<'_>>),
-        completed: impl FnOnce(PublishedCut, &jj_lib::commit::Commit) -> T,
-    ) -> Result<T, JjError> {
-        let Self {
-            repo,
-            tx,
-            spec,
-            commit: audited,
-            unions: _,
-        } = self;
-        // The audited scratch — candidate and probe leftovers — evaporates
-        // before anything real is written.
-        drop(tx);
-        let mut writing = stage.map_or(Writing::Now(&repo.path), Writing::Staged);
-        let repo = match &writing {
-            Writing::Now(_) => repo.to_write()?,
-            Writing::Staged(stage) => stage.opened_to_write()?,
-        };
-        let mut tx = repo.repo.start_transaction();
-        // The rebuild unions what the candidate unioned: the tree check below
-        // holds it to that.
-        let (written, _) = spec_commit(&repo, &mut tx, &spec)?;
-        if written.tree_ids() != audited.tree_ids() {
-            return Err(JjError::Revision {
-                revision: commit_id(audited.id()).as_str().to_owned(),
-                detail: "the rebuilt cut's tree differs from the audited candidate".to_owned(),
-            });
-        }
-        guard_bookmark_motion(tx.repo(), (bookmark, written.id()), motion)?;
-        tx.repo_mut().set_local_bookmark_target(
-            JjRefName::new(bookmark),
-            RefTarget::normal(written.id().clone()),
-        );
-        let hidden = hide_exposed(
-            &mut tx,
-            &Exposure {
-                earlier,
-                moved: MovedName {
-                    name: bookmark,
-                    publish_remote,
-                },
-                conflicted: written.has_conflict(),
-            },
-        )?;
-        let written_id = commit_id(written.id());
-        if let Writing::Staged(stage) = &mut writing {
-            stage.releases.push(ReleaseRetention {
-                at: repo.repo.op_id().clone(),
-                source: None,
-                parents: spec.parents,
-                bookmark: Some(bookmark.to_owned()),
-                remote: publish_remote.map(str::to_owned),
-                earlier: earlier.to_vec(),
-                sweep_earlier: false,
-                expected: ReleaseWritten {
-                    commit: written_id.clone(),
-                    change: ChangeId::new(written.change_id().to_string()),
-                    replaced: None,
-                    abandoned_earlier: Vec::new(),
-                    hidden: hidden.clone(),
-                    unions: Vec::new(),
-                    same_tree_as_source: false,
-                },
-            });
-        } else {
-            publish_if_recorded(publication, &written_id)?;
-        }
-        writing.end(&repo, tx, operation)?;
-        Ok(completed(
-            PublishedCut {
-                commit: written_id,
-                hidden,
-            },
-            &written,
-        ))
-    }
 }
 
-/// The exact signed write an audited cut staged, with its hidden heads.
+/// The exact signed write an audited cut staged ([`Candidate::stage`]),
+/// with the heads it hides in the same operation ([`hide_exposed`]).
 #[derive(Debug)]
 pub struct StagedCut {
     pub facts: WriteFacts,
-    pub hidden: Vec<HiddenHead>,
-}
-
-/// What [`Candidate::publish`] wrote.
-#[derive(Debug)]
-pub struct PublishedCut {
-    pub commit: CommitId,
-    /// The heads the cut exposed, hidden in the same operation
-    /// ([`hide_exposed`]).
     pub hidden: Vec<HiddenHead>,
 }
 
@@ -6875,10 +6821,12 @@ pub fn describe_release(
 /// writing nothing, an immutable commit ([`assert_mutable`]), and a commit a
 /// workspace's working copy rests on a descendant of
 /// ([`JjError::WorkingCopyAbove`]): the rewrite would move that working copy.
-/// The guard reads the same view the rewrite starts from. `publication`,
-/// for a rewrite a command records, is where the new commit is published
-/// before the operation is committed ([`rewrite_description`]). Returns the
-/// new commit's id.
+/// The guard reads the same view the rewrite starts from. Returns the new
+/// commit's id. `adopt` stages this rewrite ([`Writing::Staged`]) and pushes
+/// its commit only once the stage is stored and the fork's lock let go.
+/// It calls this guard only in its first pass. Its second pass makes no
+/// rewrite; [`Staged::land`] refuses working-copy moves or new descendants
+/// that could change the guard's answer during the push.
 ///
 /// `tests/jj_repo.rs`'s
 /// `describing_a_commit_rewrites_its_message_and_nothing_else` runs each of
@@ -6892,7 +6840,6 @@ pub fn describe_commit(
     writing: Writing<'_>,
     commit: &CommitId,
     (message, operation): (&str, &str),
-    publication: Option<Publication<'_>>,
 ) -> Result<CommitId, JjError> {
     let repo = writing.open()?;
     let target = repo.commit(commit.as_str())?;
@@ -6909,13 +6856,7 @@ pub fn describe_commit(
             workspaces,
         });
     }
-    rewrite_description(
-        writing,
-        &repo,
-        &target,
-        (message, None),
-        (operation, publication),
-    )
+    rewrite_description(writing, &repo, &target, (message, None), (operation, None))
 }
 
 /// Rewrite `target`'s message, and its tree where `tree` names one, as ONE

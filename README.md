@@ -125,9 +125,17 @@ write or a refused push records nothing: the error names the commit, the
 remote, the ref and git's answer, and every bookmark is where it was before the
 command, as the commit is published before its bookmark moves (a rebase puts
 back its own operations), so the same command runs again once the remote
-takes the push. An existing local ref at another commit or a symbolic ref,
-including a dangling one, is not replaced. Release edits and reaping keep these
-refs, so Git garbage collection cannot prune those recorded commits.
+takes the push. Every recording command but `rebase` makes and checks its
+write under the fork's lock, lets the lock go for the push, then takes it again
+and checks everything again before it moves a bookmark or appends an event, so
+a slow push keeps no other writer of the fork waiting; where the fork changed
+during the push, it exits `3`, names what changed, moves no bookmark and
+appends no event, and the same command can run again. A `cut --at` whose same
+name and commit another writer already recorded returns its normal
+already-recorded result, without a duplicate event. An existing local ref at
+another commit or a symbolic ref, including a dangling one, is not replaced.
+Release edits and reaping keep these refs, so Git garbage collection cannot
+prune those recorded commits.
 
 knives' own fetch of a fork — `knives sync`, `knives start`, and
 `knives release adopt` where it fetches — brings these refs back from the publish remote, so

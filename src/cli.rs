@@ -734,7 +734,14 @@ pub enum ReleaseAction {
     /// answer, and the same command runs again once the remote takes the
     /// push. A `cut --at` record and a fixed branch's record of its publish
     /// remote's commit publish that commit the same way; `--corrects`
-    /// publishes it before it records any withdrawal.
+    /// publishes it before it records any withdrawal. The push runs with the
+    /// fork's lock let go; the cut then takes the lock again and runs every
+    /// check again, and where the fork changed during the push it exits 3,
+    /// names what changed, makes or moves no bookmark and appends no event,
+    /// and the same command can run again.
+    /// A `cut --at` whose same name and commit another writer already
+    /// recorded returns the normal already-recorded result, without a
+    /// duplicate event or changed-fork refusal.
     ///
     /// On a fork that shares its ledger, the cut's ledger event is pushed
     /// there before the command exits.
@@ -1131,9 +1138,13 @@ pub enum ReleaseAction {
     /// are abandoned. It writes no commit and moves no bookmark, unless the
     /// commit's parent lines are to be written again (below). Before anything
     /// is written, the commit it records is pushed to the publish remote as
-    /// `refs/knives/adopts/<full commit id>`, never forced; where the push is
-    /// refused, nothing is written or recorded and the same command runs
-    /// again once the remote takes it. A name the
+    /// `refs/knives/adopts/<full commit id>`, never forced, with the fork's
+    /// lock let go; where the push is refused, nothing is written or recorded
+    /// and the same command runs again once the remote takes it. After the
+    /// push, adopt takes the lock again and checks everything again: where
+    /// the fork changed during the push, it exits 3, names what changed,
+    /// moves no bookmark and records nothing, and the same command can run
+    /// again. A name the
     /// ledger records no cut of, a release cut outside knives, is recorded
     /// first with `knives release cut NAME --at <commit>`. On a fixed release
     /// branch, so is a publish remote's commit that no event records: until

@@ -5,7 +5,16 @@
 //! ledger event and the superseded-cut reap follow it. Rebasing the
 //! composition lives in `release_rebase`; the membership verbs in
 //! `release_edit`.
+//!
+//! A cut, a `cut --at` record, a fixed branch's record of its publish
+//! remote's commit and `cut --corrects` are checked, and their write staged,
+//! under the fork's lock; the write's ref is pushed without the lock; then
+//! each is checked again under it before its compare-and-swap, its events
+//! and its report ([`super::release_recording::record_in_two_passes`]). A
+//! refused push or a fork that changed during it leaves no new visible
+//! commit, moves no bookmark and appends no event.
 
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
@@ -16,9 +25,9 @@ use knives::commands::release;
 use knives::config::Role;
 use knives::forge::github::CliForge;
 use knives::ids::{BookmarkRef, BranchName, CommitId, ReleaseScheme, RemoteName, RepoName};
-use knives::jj::LocalAbandonment;
-use knives::ledger::{Draft, Kind, Ledger, inline_human_text, problem_human_text, shell_word};
-use knives::ledger_retention::{Namespace, Publication};
+use knives::jj::{LocalAbandonment, StagedCut};
+use knives::ledger::{EventDraft, Kind, Ledger, inline_human_text, problem_human_text, shell_word};
+use knives::ledger_retention::Namespace;
 use knives::own_lines::{Lost, MemberLines};
 use knives::release_model::{
     CompositionBaseline, EarlierWrites, RECORDED_OUTSIDE, RecordedCut, RecordedWriteKind,
@@ -27,10 +36,11 @@ use knives::release_model::{
     previous_release_for_record, read_release, read_release_in_hand, series_members,
     trunk_positions, trunk_positions_in, trunk_reaches,
 };
-use knives::store::{BranchLock, ForkLock};
+use knives::store::BranchLock;
 use knives::{say as println, say_err as eprintln};
 
 use super::release_edit::{announce_unchecked, recorded_parents, report_hidden, union_event_text};
+use super::release_recording::{Pass, Prepared, Recording, Verdict, record_in_two_passes};
 use super::scribe_for;
 
 pub(crate) enum ReleaseInvocation {
@@ -100,6 +110,14 @@ impl AllowDrop {
             loss,
             stated: std::cell::RefCell::default(),
         }
+    }
+
+    /// The same values and reason, none of them asked yet: each pass of a
+    /// recording command reads them anew, since a pass marks the values it
+    /// asks and [`Self::settle`] prints and drains what it stated
+    /// ([`super::release_recording::record_in_two_passes`]).
+    fn afresh(&self) -> Self {
+        Self::new(self.named.clone(), self.loss.clone())
     }
 
     /// The reason `--allow-loss` gave, with which a cut, of a fixed release
@@ -277,6 +295,18 @@ fn drop_names(held: HeldRecords<'_>, check: &release::CompositionCheck) -> Vec<S
     names
 }
 
+/// Plan or cut a release ([`ReleaseInvocation`]).
+///
+/// A plan writes nothing and takes no lock. A cut, `cut --at`, a fixed
+/// branch's record of its publish remote's commit and `cut --corrects` run
+/// as two passes of one body ([`record_in_two_passes`]): the first, under the
+/// fork's lock, reads, runs every check, stages the write and makes its local
+/// root; the lock is let go for the push of that root; the second takes the
+/// lock again, reads the repository and the ledger as they are then, runs
+/// every check again against the same write, and only where each answer is
+/// the first pass's, and the landing's compare-and-swap holds, makes the
+/// write visible, moves its bookmark and appends its events. The network
+/// answers are asked once, before either pass.
 #[allow(
     clippy::too_many_lines,
     reason = "cutting is one ordered transaction whose candidate, audits, composition gate, publication, and ledger event must stay together"
@@ -317,26 +347,27 @@ pub(crate) fn run_release(
         heads: &heads,
     };
     let fetched = release::fetch(fork, bound.registry, &consumers);
-    // A cut writes, so it takes its fork's lock here, once the network has
-    // answered, and reads the repository and the ledger it decides from
-    // under it ([`release::Fetched::plan`]); a plan writes nothing.
-    let lock = CutLock::of(
-        cut_name
-            .is_some()
-            .then(|| ForkLock::acquire(&fork.upstream))
-            .transpose()?,
-    );
-    let opened = knives::jj::Repo::open(path)?;
-    // The ledger the plan read, a fixed branch's writes in the order of
-    // their history, so a release recorded after a newer write that
-    // descends from it is never read as the newest write or the previous
-    // cut ([`release::Fetched::plan`]).
-    let (mut worst, pins, mut ledger) = release_plan_exit(fork, &fetched, &consumers, &opened)?;
-    if worst == Exit::Incomplete {
+    // A plan writes nothing, so it takes no lock.
+    let Some(name) = cut_name else {
+        let opened = knives::jj::Repo::open(path)?;
+        let (worst, _, _) = release_plan_exit(fork, &fetched, &consumers, &opened)?;
         return Ok(worst);
-    }
-
-    if let Some(name) = cut_name {
+    };
+    // A cut writes, so each pass takes its fork's lock, once the network has
+    // answered, and reads the repository and the ledger it decides from
+    // under it ([`release::Fetched::plan`]).
+    record_in_two_passes::<Option<StagedCut>>(fork, "cut", |recording| {
+        let allow_drop = allow_drop.afresh();
+        let lock = recording.lock();
+        let opened = knives::jj::Repo::open(path)?;
+        // The ledger the plan read, a fixed branch's writes in the order of
+        // their history, so a release recorded after a newer write that
+        // descends from it is never read as the newest write or the previous
+        // cut ([`release::Fetched::plan`]).
+        let (mut worst, pins, mut ledger) = release_plan_exit(fork, &fetched, &consumers, &opened)?;
+        if worst == Exit::Incomplete {
+            return Ok(worst);
+        }
         let fixed_branch = matches!(scheme, ReleaseScheme::Fixed(_));
         // A release cut outside knives is recorded, never composed: no orphan
         // gate, no candidate, no reap.
@@ -344,7 +375,11 @@ pub(crate) fn run_release(
             && !fixed_branch
         {
             return Ok(
-                match record_hand_cut((fork, &opened, &lock), (&name, at, &allow_drop), bound)? {
+                match record_hand_cut(
+                    (fork, &opened, lock),
+                    (&name, at, &allow_drop),
+                    (bound, recording),
+                )? {
                     Ok(own) => own,
                     Err(exit) => worst.worst(exit),
                 },
@@ -657,7 +692,7 @@ pub(crate) fn run_release(
             }),
             opened: &opened,
             entry,
-            lock: &lock,
+            lock,
             ledger: &ledger,
             path,
             parents: &request.parents,
@@ -957,14 +992,57 @@ pub(crate) fn run_release(
                 for withdrawal in &withdrawals {
                     withdrawn.push(withdrawal.drops(&gate, (parents, members))?);
                 }
-                // The commit the cut records is published before any event
-                // is appended, a withdrawal's among them: a refused push
-                // leaves the ledger as it was. This record moves no bookmark.
-                Publication::of(fork, Namespace::Cuts).publish(published)?;
-                for (withdrawal, drops) in withdrawals.iter().zip(&withdrawn) {
-                    withdrawal.record((fork, bound), drops)?;
+                // Every event is built before anything is written: the
+                // withdrawals first, then the cut event, in the order they
+                // are appended. This record moves no bookmark and makes no
+                // commit, so it stages no operation: the second pass checks
+                // the commit and every answer again under the lock, and
+                // appends nothing where one changed while the commit's ref
+                // was pushed.
+                let withdrawal_events: Vec<EventDraft> = withdrawals
+                    .iter()
+                    .zip(&withdrawn)
+                    .map(|(withdrawal, drops)| withdrawal.event(drops))
+                    .collect();
+                let written = opened.write_facts(published)?;
+                let event = cut_event(entry, &opened, &completed, &written)?;
+                let verdict = Verdict::default()
+                    .fact("the recorded commit", published)
+                    .fact("the previous release", &previous)
+                    .fact("the publish remote's commit of the branch", &remote_tip)
+                    .fact(
+                        "the commits the cut strands",
+                        &orphaned.as_ref().map(|orphaned| &orphaned.commits),
+                    )
+                    .fact("the record's audit", audit)
+                    .fact("the composition gate", check)
+                    .fact("the withdrawals", &withdrawal_events)
+                    .fact("the cut event", &event)
+                    .fact("the exit", &completed.exit());
+                if matches!(recording.pass(), Pass::Build) {
+                    recording.prepare(Prepared {
+                        writes: vec![(Namespace::Cuts, published.clone())],
+                        staged: None,
+                        verdict,
+                        report: Vec::new(),
+                        carried: None,
+                    });
+                    return Ok(Exit::Ok);
                 }
-                record_cut_event(fork, &completed, bound)?;
+                if recording
+                    .confirm(&verdict, &release::cut_operation(&name))?
+                    .is_none()
+                {
+                    return Ok(Exit::Incomplete);
+                }
+                let scribe = scribe_for(fork, bound)?;
+                for withdrawal in &withdrawal_events {
+                    scribe.record(&withdrawal.draft())?;
+                    // The branch and each member's name are read from the
+                    // repository.
+                    println!("{}: {}", fork.name, inline_human_text(&withdrawal.text));
+                }
+                scribe.record(&event.draft())?;
                 println!(
                     "{}",
                     recorded_published_line(
@@ -1083,9 +1161,12 @@ pub(crate) fn run_release(
         if let Some(exit) = allow_drop.settle(repo) {
             return Ok(exit);
         }
-        // The publish rebuilds the audited tree, so the candidate's unions are
+        // The stage rebuilds the audited tree, so the candidate's unions are
         // what ships.
         let unions = candidate.unions().to_vec();
+        // What the checks read of the candidate: its parents, its whole tree
+        // and its message, never its scratch commit's id.
+        let checked = candidate.facts();
         // A fixed branch's cut of a write knives recorded keeps each recorded
         // member it does not merge, as a record does, read against the
         // candidate's own parents ([`kept_members`]).
@@ -1108,40 +1189,87 @@ pub(crate) fn run_release(
                 &request.parents,
             )?
         };
-        // The publish is the cut's write, read as soon as it is done: its
+        // The first pass stages the rebuilt cut and its name, which no head
+        // shows; the second reads the staged write's facts and builds no
+        // second write: its checks compare the content they read with the
+        // first pass's.
+        let (written, staged, hidden) = match recording.pass() {
+            Pass::Build => {
+                let mut stage = knives::jj::Stage::new(path);
+                let cut = release::stage_cut(
+                    candidate,
+                    &mut stage,
+                    (&request.name, &scheme),
+                    (previous_writes.commits(), Some(entry.publish_remote())),
+                )?;
+                (Cow::Owned(cut.facts), stage.finish(), cut.hidden)
+            }
+            Pass::Confirm(prepared) => {
+                // The checked scratch evaporates: nothing of it is written.
+                drop(candidate);
+                let cut = prepared.carried.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("{repo}: the cut of {name} staged no write; this is a bug")
+                })?;
+                (Cow::Borrowed(&cut.facts), None, Vec::new())
+            }
+        };
+        let created = written.commit.clone();
+        let completed = CompletedCut {
+            name: &name,
+            request: &request,
+            created: &created,
+            carriers: &[],
+            audit: &audit,
+            scheme: &scheme,
+            held: gate.held(),
+            check: &check,
+            stated_drop: orphaned.as_ref(),
+            lost: &[],
+            loss: allow_drop.loss(),
+            kept_members: &kept,
+            loss_references: &loss_references,
+            unions: &unions,
+            unchecked: &unchecked,
+            composition: None,
+            plain: None,
+        };
+        let event = cut_event(entry, &opened, &completed, &written)?;
+        let verdict = Verdict::default()
+            .write(&checked)
+            .fact("the previous release", &previous)
+            .fact("its publish remote's commit", &previous_published)
+            .fact(
+                "the commits the cut strands",
+                &orphaned.as_ref().map(|orphaned| &orphaned.commits),
+            )
+            .fact("the cut's audit", &audit)
+            .fact("the composition gate", &check)
+            .fact("the cut event", &event)
+            .fact("the exit", &completed.exit());
+        if matches!(recording.pass(), Pass::Build) {
+            recording.prepare(Prepared {
+                writes: vec![(Namespace::Cuts, created.clone())],
+                staged,
+                verdict,
+                report: Vec::new(),
+                carried: Some(StagedCut {
+                    facts: written.into_owned(),
+                    hidden,
+                }),
+            });
+            return Ok(Exit::Ok);
+        }
+        drop(written);
+        let Some(confirmed) = recording.confirm(&verdict, &release::cut_operation(&name))? else {
+            return Ok(Exit::Incomplete);
+        };
+        let hidden = confirmed.carried.map(|cut| cut.hidden).unwrap_or_default();
+        // The landing is the cut's write, read as soon as it is done: its
         // repeated headings print with its report, or once after a step
         // before the report that fails.
         worst = release::with_last_write_headings(|last| {
-            // The cut's commit is published before the operation that makes
-            // its name is committed: a refused push makes no bookmark.
-            let published = release::publish_cut(
-                candidate,
-                (&request.name, &scheme),
-                (previous_writes.commits(), Some(entry.publish_remote())),
-                Some(Publication::of(fork, Namespace::Cuts)),
-            )?;
-            let created = published.commit;
             *last = Some(release::ReportedWrite::read(path, created.clone()));
-            let completed = CompletedCut {
-                name: &name,
-                request: &request,
-                created: &created,
-                carriers: &[],
-                audit: &audit,
-                scheme: &scheme,
-                held: gate.held(),
-                check: &check,
-                stated_drop: orphaned.as_ref(),
-                lost: &[],
-                loss: allow_drop.loss(),
-                kept_members: &kept,
-                loss_references: &loss_references,
-                unions: &unions,
-                unchecked: &unchecked,
-                composition: None,
-                plain: None,
-            };
-            record_cut_event(fork, &completed, bound)?;
+            scribe_for(fork, bound)?.record(&event.draft())?;
             let exit = worst.worst(report_completed_cut(
                 fork,
                 &opened,
@@ -1153,12 +1281,12 @@ pub(crate) fn run_release(
                 previous
                     .as_ref()
                     .map_or(name.as_str(), |(reference, _)| reference.branch().as_str()),
-                &published.hidden,
+                &hidden,
             );
             Ok(exit)
         })?;
-    }
-    Ok(worst)
+        Ok(worst)
+    })
 }
 
 /// What a release invocation asks a cut to do ([`requested_cut`]).
@@ -1288,7 +1416,7 @@ impl Withdrawal {
     }
 
     /// The event as the ledger will hold it, for the reads before it is
-    /// written: its subject and evidence are what [`Self::record`] writes,
+    /// written: its subject and evidence are what [`Self::event`] writes,
     /// and its text is what the recorded text begins with, all that a read
     /// takes from it ([`knives::release_model::withdrawn_write`]).
     fn entry(&self) -> knives::ledger::Entry {
@@ -1382,21 +1510,18 @@ impl Withdrawal {
         Ok(check.dropped)
     }
 
-    /// Record the event, its text naming `drops` ([`Self::recorded_text`]),
-    /// and print its line.
-    fn record(
-        &self,
-        (fork, bound): (&Fork<'_>, Bound<'_>),
-        drops: &[release::RecordedMember],
-    ) -> anyhow::Result<()> {
-        let text = self.recorded_text(drops);
-        scribe_for(fork, bound)?.record(&Draft {
+    /// The event, its text naming `drops` ([`Self::recorded_text`]), built
+    /// before anything is written; the cut appends it, then prints its text
+    /// as the line that says so, only once its write lands.
+    fn event(&self, drops: &[release::RecordedMember]) -> EventDraft {
+        EventDraft {
+            subject: Some(self.name.clone()),
+            text: self.recorded_text(drops),
             evidence: self.evidence(),
-            ..Draft::event(Some(&self.name), text.clone(), None)
-        })?;
-        // The branch and each member's name are read from the repository.
-        println!("{}: {}", fork.name, inline_human_text(&text));
-        Ok(())
+            parents: Vec::new(),
+            fix_files: Vec::new(),
+            loss_references: Vec::new(),
+        }
     }
 }
 
@@ -4257,7 +4382,10 @@ impl CompletedCut<'_> {
     }
 }
 
-/// Record which branches and commits became a published release cut.
+/// The event that records which branches and commits became a published
+/// release cut, built before its write lands, so the second pass of a
+/// recording command compares the whole event before it moves anything or
+/// appends it ([`super::release_recording::record_in_two_passes`]).
 ///
 /// The text names the cut's change id beside its commit id. Resolving the
 /// cut's conflicts before pushing rewrites the merge, so the commit the event
@@ -4275,31 +4403,34 @@ impl CompletedCut<'_> {
 /// none, as a release the ledger records no write of, whose `no record`
 /// mark follows it, so a reason that ends like a mark is never read as one.
 /// The parents recorded are the cut's composition
-/// ([`CompletedCut::composition`], else [`release::parent_sources`]); a
-/// release of plain commits records none but its carrier, and lists the
-/// files of its fix by hand as an `adopt` event lists them
-/// ([`CompletedCut::plain`], [`knives::ledger::Entry::fix_files`]).
-fn record_cut_event(
-    fork: &Fork<'_>,
+/// ([`CompletedCut::composition`], else [`release::parent_sources`] of
+/// `written`'s parents, read through `opened`); a release of plain commits
+/// records none but its carrier, and lists the files of its fix by hand as
+/// an `adopt` event lists them ([`CompletedCut::plain`],
+/// [`knives::ledger::Entry::fix_files`]). `written` is the recorded commit's
+/// facts, [`CompletedCut::created`]'s: a staged cut's commit is in no head
+/// yet, so its change and parents are read from the stage.
+fn cut_event(
+    entry: &knives::config::RepoEntry,
+    opened: &knives::jj::Repo,
     cut: &CompletedCut<'_>,
-    bound: Bound<'_>,
-) -> anyhow::Result<()> {
-    let entry = fork.entry;
-    let opened = knives::jj::Repo::open(&fork.checkout.path)?;
-    let change = opened.change_id_of(cut.created.as_str())?;
+    written: &knives::jj::WriteFacts,
+) -> anyhow::Result<EventDraft> {
+    let change = &written.change;
     let members: std::borrow::Cow<'_, [(String, CommitId)]> =
         if let Some(composition) = cut.composition {
             std::borrow::Cow::Borrowed(composition)
         } else if cut.plain.is_some() {
             std::borrow::Cow::Borrowed(&[])
         } else {
-            let parents: Vec<CommitId> = opened
-                .parent_commits(cut.created.as_str())?
-                .into_iter()
-                .filter(|parent| !cut.carriers.contains(parent))
+            let parents: Vec<CommitId> = written
+                .parents
+                .iter()
+                .filter(|&parent| !cut.carriers.contains(parent))
+                .cloned()
                 .collect();
             std::borrow::Cow::Owned(release::parent_sources(
-                &opened, entry, cut.scheme, &parents,
+                opened, entry, cut.scheme, &parents,
             )?)
         };
     let members_text = cut
@@ -4331,7 +4462,7 @@ fn record_cut_event(
     evidence.extend(unverified);
     let kept_text = keep_recorded_members(cut.kept_members, &mut evidence);
     let delta = restated_delta(cut.held, cut.check);
-    let mut recorded = recorded_parents(&opened, entry, &parents)?;
+    let mut recorded = recorded_parents(opened, entry, &parents)?;
     recorded.extend(
         cut.carriers
             .iter()
@@ -4344,7 +4475,23 @@ fn record_cut_event(
         cut.lost.iter().chain(&cut.check.lost),
         (cut.loss, cut.created),
     );
-    scribe_for(fork, bound)?.record(&Draft {
+    Ok(EventDraft {
+        subject: Some(cut.name.to_owned()),
+        text: format!(
+            "cut {} as {} (change {}) with {} parent(s): \
+             {members_text}{carried_writes}{kept_text}{lost}{delta}{}{}{}",
+            cut.name,
+            cut.created.short(),
+            change.short(),
+            members.len(),
+            if cut.composition.is_some() {
+                RECORDED_OUTSIDE
+            } else {
+                ""
+            },
+            union_event_text(cut.unions),
+            cut.unchecked
+        ),
         evidence,
         parents: recorded,
         fix_files: cut.plain.map_or_else(Vec::new, |plain| plain.fix.clone()),
@@ -4353,27 +4500,7 @@ fn record_cut_event(
             .iter()
             .map(|tip| tip.as_str().to_owned())
             .collect(),
-        ..Draft::event(
-            Some(cut.name),
-            format!(
-                "cut {} as {} (change {}) with {} parent(s): \
-                 {members_text}{carried_writes}{kept_text}{lost}{delta}{}{}{}",
-                cut.name,
-                cut.created.short(),
-                change.short(),
-                members.len(),
-                if cut.composition.is_some() {
-                    RECORDED_OUTSIDE
-                } else {
-                    ""
-                },
-                union_event_text(cut.unions),
-                cut.unchecked
-            ),
-            None,
-        )
-    })?;
-    Ok(())
+    })
 }
 
 /// The recorded members a fixed branch's cut or record keeps in its event
@@ -4808,16 +4935,27 @@ fn lost_parents(
 /// ([`sort_out_losses`]): it goes ahead only where `--allow-loss` gives the
 /// reason, and the event records its lines and keeps it as a loss reference
 /// ([`hand_cut_loss_references`]). Each refusal writes
-/// nothing. Only then is the local bookmark made, where no ref of the name
-/// exists, and the event recorded, which the process sends to a shared
-/// ledger before it exits; the commit's repeated headings print once after
-/// them, even where the record fails after the bookmark was made
+/// nothing. Only then is the local bookmark staged, where no ref of the name
+/// exists, and the commit's ref rooted, under the fork's lock; the root is
+/// pushed with no lock held, and the second pass of the record
+/// ([`record_in_two_passes`]) runs every gate again under the lock before it
+/// makes the bookmark and records the event, which the process sends to a
+/// shared ledger before it exits; the commit's repeated headings print once
+/// after them, even where the record fails after the bookmark was made
 /// ([`write_hand_cut`]). `Ok` holds the exit of a record that was written,
-/// `Err` the exit of a refusal, which wrote nothing.
+/// or of a first pass that staged it, `Err` the exit of a refusal, which
+/// wrote nothing.
+/// If another writer recorded the same name and commit during the push,
+/// explicitly finish the second pass with the normal already-recorded exit.
+/// No bookmark is moved and no duplicate event is appended.
+#[allow(
+    clippy::too_many_lines,
+    reason = "a record's gates, its audit, its staged bookmark and its confirmed event are one ordered pass"
+)]
 fn record_hand_cut(
     (fork, opened, lock): (&Fork<'_>, &knives::jj::Repo, &CutLock),
     (name, at, allow_drop): (&str, &str, &AllowDrop),
-    bound: Bound<'_>,
+    (bound, recording): (Bound<'_>, &mut Recording<'_, Option<StagedCut>>),
 ) -> anyhow::Result<Result<Exit, Exit>> {
     let (repo, entry) = (&fork.name, fork.entry);
     // The pulled plan refused on any problem this read finds.
@@ -4832,7 +4970,15 @@ fn record_hand_cut(
         &trunk,
     )? {
         Ok(held) => held,
-        Err(exit) => return Ok(Err(exit)),
+        Err(exit) => {
+            if exit == Exit::Ok
+                && let Ok(commit) = opened.resolve_commit(at)
+                && recording.complete_if_recorded(name, &commit, &ledger)
+            {
+                return Ok(Ok(exit));
+            }
+            return Ok(Err(exit));
+        }
     };
     let commit = &held.commit;
     let writes = EarlierWrites::read(opened, name, &ledger, held.published.as_ref())?;
@@ -4921,8 +5067,44 @@ fn record_hand_cut(
         plain: None,
     };
     let unpushed = held.published.is_none();
+    let event = cut_event(entry, opened, &cut, &opened.write_facts(commit)?)?;
+    let verdict = Verdict::default()
+        .fact("the recorded commit", commit)
+        .fact("whether it makes the name", &!held.named)
+        .fact("the publish remote's commit of the name", &held.published)
+        .fact("the record's audit", &checked.audit)
+        .fact("the composition gate", &checked.check)
+        .fact("the cut event", &event)
+        .fact("the exit", &cut.exit());
+    if matches!(recording.pass(), Pass::Build) {
+        // The commit is visible already: the one operation is the name's
+        // local bookmark, where no ref of it exists.
+        let staged = if held.named {
+            None
+        } else {
+            let mut stage = knives::jj::Stage::new(&fork.checkout.path);
+            knives::jj::set_bookmark(
+                knives::jj::Writing::Staged(&mut stage),
+                name,
+                commit.as_str(),
+            )?;
+            stage.finish()
+        };
+        recording.prepare(Prepared {
+            writes: vec![(Namespace::Cuts, commit.clone())],
+            staged,
+            verdict,
+            report: Vec::new(),
+            carried: None,
+        });
+        return Ok(Ok(Exit::Ok));
+    }
+    let landing = format!("knives: point {name} at {}", commit.short());
+    if recording.confirm(&verdict, &landing)?.is_none() {
+        return Ok(Err(Exit::Incomplete));
+    }
     release::with_last_write_headings(|last| {
-        write_hand_cut(fork, &cut, (held.named, unpushed), (bound, last))
+        write_hand_cut(fork, (&cut, &event), (held.named, unpushed), (bound, last))
     })
     .map(Ok)
 }
@@ -4946,33 +5128,27 @@ fn hand_cut_loss_references(
     )?)
 }
 
-/// The writes of `cut NAME --at REV` once every gate passed: the commit
-/// published to the fork's publish remote under its cut ref, then the local
-/// bookmark at the commit where no ref of the name exists (`named` false),
-/// then the event; then the line that says so, with the push where the
-/// publish remote does not hold the name (`unpushed`). A refused publication
-/// makes no bookmark and records nothing. The bookmark, or else the event,
-/// is read into `last` as soon as it is done ([`release::ReportedWrite`]),
-/// so the commit's repeated headings print once after the steps, even where
-/// the record after the bookmark fails.
+/// The writes of `cut NAME --at REV` once its second pass agreed and its
+/// local bookmark, where no ref of the name exists (`named` false), landed:
+/// the event; then the line that says so, with the push where the publish
+/// remote does not hold the name (`unpushed`). The commit's ref was pushed
+/// before the second pass; a refused push makes no bookmark and records
+/// nothing. The bookmark, or else the event, is read into `last` as soon as
+/// it is done ([`release::ReportedWrite`]), so the commit's repeated headings
+/// print once after the steps, even where the record after the bookmark
+/// fails.
 fn write_hand_cut(
     fork: &Fork<'_>,
-    cut: &CompletedCut<'_>,
+    (cut, event): (&CompletedCut<'_>, &EventDraft),
     (named, unpushed): (bool, bool),
     (bound, last): (Bound<'_>, &mut Option<release::ReportedWrite>),
 ) -> anyhow::Result<Exit> {
     let path = &fork.checkout.path;
     let reported = || release::ReportedWrite::read(path, cut.created.clone());
-    Publication::of(fork, Namespace::Cuts).publish(cut.created)?;
     if !named {
-        knives::jj::set_bookmark(
-            knives::jj::Writing::Now(path),
-            cut.name,
-            cut.created.as_str(),
-        )?;
         *last = Some(reported());
     }
-    record_cut_event(fork, cut, bound)?;
+    scribe_for(fork, bound)?.record(&event.draft())?;
     // Where a ref of the name was there already, the record is the write.
     if last.is_none() {
         *last = Some(reported());
