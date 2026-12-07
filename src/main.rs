@@ -550,10 +550,11 @@ fn run_audit(
 /// pull of the ledger and the consumers' pins
 /// ([`knives::commands::release::fetch`]), and what `adopt` fetches and
 /// `rebase` asks the forge. A reap asks nothing, so it takes the lock here.
-/// Every verb that records a write but `rebase` (a cut, `cut --at`, a fixed
-/// branch's record, `cut --corrects`, `adopt`, `include`, `drop` and
-/// `advance`) releases it for the write's ref push, then repeats its checks
-/// under it before moving bookmarks or appending its events.
+/// Every verb that records a write (a cut, `cut --at`, a fixed branch's
+/// record, `cut --corrects`, `adopt`, `include`, `drop`, `advance`, and
+/// `rebase` with its drop of landed members) releases it for the write's ref
+/// push, then repeats its checks under it before moving bookmarks or
+/// appending its events.
 /// A plan and `members` write nothing and take no lock.
 #[allow(
     clippy::too_many_arguments,

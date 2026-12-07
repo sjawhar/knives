@@ -993,7 +993,6 @@ fn apply_edit(
         publish_remote: Some(entry.publish_remote()),
         earlier: release.writes.commits(),
         operation: &operation,
-        publication: None,
     };
     let candidate = knives::jj::edit_candidate(&fork.checkout.path, &write)?;
     let (mut losses, mut bases) = edit_losses(context, &candidate, (&provenance, &done.brought))?;
@@ -1606,7 +1605,7 @@ pub(crate) fn loss_lines(
 /// `; lost: <path> (<member>: <n> line(s))` for each path and member whose
 /// lines an `--allow-loss` write lost, then `; why lost: <reason>`; nothing
 /// where it lost none, or where no reason allowed a loss. An edit's event
-/// holds it after its delta and before its parents ([`record_edit_event`]).
+/// holds it after its delta and before its parents ([`edit_event`]).
 /// The ledger keeps each text raw.
 pub(crate) fn loss_event_text(losses: &[knives::jj::EditLoss], reason: Option<&str>) -> String {
     use std::fmt::Write as _;
@@ -1833,21 +1832,10 @@ pub(crate) struct EditRecord<'a> {
 /// the provenance names as an earlier write of the release, a kept release
 /// of plain commits ([`apply_edit`]), is recorded under that carrier label
 /// alone, as a cut and an `adopt` record a carrier, so no reader takes it
-/// for a member of a branch whose bookmark shares its commit.
-pub(crate) fn record_edit_event(
-    fork: &Fork<'_>,
-    opened: &knives::jj::Repo,
-    record: &EditRecord<'_>,
-    bound: Bound<'_>,
-) -> anyhow::Result<()> {
-    let event = edit_event(fork.entry, opened, record)?;
-    scribe_for(fork, bound)?.record(&event.draft())?;
-    Ok(())
-}
-
-/// Build an edit event before its write is visible, so the confirming pass
-/// compares the whole event before moving any bookmark or appending anything.
-fn edit_event(
+/// for a member of a branch whose bookmark shares its commit. The event is
+/// built before its write is visible, so a confirming pass compares the
+/// whole event before it moves any bookmark or appends anything.
+pub(crate) fn edit_event(
     entry: &knives::config::RepoEntry,
     opened: &knives::jj::Repo,
     record: &EditRecord<'_>,

@@ -26,18 +26,21 @@ The line the write prints names the case and its remedy.
 
 ## When a write's push is refused
 
-Every write a release command records — a cut, a `cut --at` record, a fixed branch's record, `include`, `drop`, `advance`, `rebase` and its drop of landed members, `adopt` — pushes its commit to the publish remote as `refs/knives/{cuts,edits,adopts}/<full commit id>` before it records it. Where the push is refused, the error names the commit, the remote, the ref and git's answer, no event is appended, and every bookmark is where it was before the command (a rebase puts back its own operations).
+Every write a release command records — a cut, a `cut --at` record, a fixed branch's record, `include`, `drop`, `advance`, `rebase` and its drop of landed members, `adopt` — pushes its commit to the publish remote as `refs/knives/{cuts,edits,adopts}/<full commit id>` before it records it. Where the push is refused, the error names the commit, the remote, the ref and git's answer, no event is appended, and every bookmark is where it was before the command.
 
 - Make the remote take the push, then run the same command again; it makes and records the write. Never `adopt` such a write, and never force the ref.
-- A rebase and its drop of landed members are made and published before either event is appended: a refused push of either puts the whole rebase back, and the same `knives release rebase` makes both again.
-- Every recording command but `rebase` (a cut, a `cut --at` record, a fixed
-  branch's record, `cut --corrects`, `adopt`, `include`, `drop`, `advance`)
-  releases the fork's lock while pushing. If the fork changes during that
+- A rebase and its drop of landed members are staged and pushed before either event is appended, and land together only after both pushes: a refused push of either moves no bookmark and leaves no commit of the rebase visible, so there is nothing to put back, and the same `knives release rebase` makes both again. A rebase whose step fails before its push (a move the `immutable_heads()` rule refuses, a read jj refuses) writes nothing either, and prints none of the report of the writes it staged.
+- Every recording command (a cut, a `cut --at` record, a fixed
+  branch's record, `cut --corrects`, `adopt`, `include`, `drop`, `advance`,
+  `rebase`) releases the fork's lock while pushing. If the fork changes during that
   push, the command checks it again under the lock and may refuse with `the
   fork changed while … was pushed`. It names the changed check, bookmark,
   workspace or reason to keep a commit: for example another writer's bookmark
-  of the new cut's name, a bookmark made on the commit `adopt` writes again, or
-  the write `cut --corrects` withdraws made visible again. It moves no bookmark
+  of the new cut's name, a bookmark made on the commit `adopt` writes again,
+  the write `cut --corrects` withdraws made visible again, a release another
+  writer moved or tagged during a rebase's push, a commit the rebase moves
+  that a tag made then holds under the checkout's `immutable_heads()`, or a
+  commit the rebase copies that a tag set or deleted then names. It moves no bookmark
   and appends no event, a withdrawal's included; the other writer's changes
   stay. The remote keeps that write's ref. The refusal names any event that
   already records its commit; otherwise, after a locked ledger read, it says

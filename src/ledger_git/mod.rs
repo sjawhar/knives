@@ -684,7 +684,7 @@ fn record_sent(
 
 /// Push `reference` of the checkout at `directory` to the same name on
 /// `remote`, never forced: how a recording command publishes each release
-/// write it records ([`crate::ledger_retention::Publication::publish`]).
+/// write it records ([`crate::ledger_retention::Publication::push`]).
 /// `Ok` once `remote` holds the ref at the commit it names here, also where
 /// it held it already, as git answers `Everything up-to-date`; otherwise
 /// what git said, in its own words, or that the push was ended.

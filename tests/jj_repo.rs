@@ -840,7 +840,6 @@ fn cutting_a_release_does_not_move_another_agents_working_copy() {
             publish_remote: None,
             earlier: &[],
             operation: "knives: cut release: test",
-            publication: None,
         },
     )
     .expect("merge");
@@ -878,7 +877,6 @@ fn a_release_write_with_no_parents_is_refused_rather_than_done_in_place() {
             publish_remote: None,
             earlier: &[],
             operation: "knives: an empty edit",
-            publication: None,
         },
     )
     .expect_err("must refuse");
@@ -1020,7 +1018,6 @@ fn staged_release(lab: &Lab) -> (knives::jj::Staged, CommitId) {
             publish_remote: None,
             earlier: &[],
             operation: "knives: stage a release",
-            publication: None,
         },
     )
     .expect("stage the release");
@@ -1146,7 +1143,6 @@ fn a_staged_release_can_expose_a_parent_that_was_already_hidden_at_its_base() {
             publish_remote: None,
             earlier: &[],
             operation: "knives: expose the parent",
-            publication: None,
         },
     )
     .expect("stage the release");

@@ -950,7 +950,7 @@ pub enum ReleaseAction {
         #[arg(long, value_name = "WRITE")]
         corrects: Option<String>,
     },
-    /// Rebase the composition onto an upstream commit: `jj rebase -b <release> -d <target>`.
+    /// Rebase the composition onto an upstream commit, as `jj rebase -b <release> -d <target>`.
     ///
     /// Each member branch's commits that the target's history does not hold
     /// move onto the target, and the release merge moves with them, member
@@ -987,17 +987,23 @@ pub enum ReleaseAction {
     /// member still exits 0. A landed drop that refuses exits 3, also when a
     /// moved member is conflicted.
     ///
-    /// The rebased release, written again with its new provenance, is the
-    /// write the rebase records, and the drop of landed members after it is
-    /// another: each one's commit is pushed to the publish remote as
-    /// `refs/knives/edits/<full commit id>`, never forced, before the
-    /// operation that moves the release to it is committed, and the two
-    /// ledger events are appended, in that order, only once both writes are
-    /// made and published. Where a push is refused, every operation of the
-    /// rebase is put back, as `jj op revert` puts one back, so every bookmark
-    /// it moved, its members' among them, is where it was, no event is
-    /// appended, and the same command rebases again once the remote takes the
-    /// push. An operation another process made meanwhile is kept.
+    /// The move is made in process, under the `immutable_heads()` rule
+    /// `knives start` writes for rebases, or under the rule the checkout
+    /// states: a root of the move that rule pins refuses it, and nothing is
+    /// written. The rebased release, written again with its new provenance,
+    /// is the write the rebase records, and the drop of landed members after
+    /// it is another. Every write is made under the fork's lock but moves
+    /// nothing yet; each recorded one is pushed to the publish remote as
+    /// `refs/knives/edits/<full commit id>`, never forced, with the lock let
+    /// go; then the rebase takes the lock again, checks everything again, and
+    /// only then moves the bookmarks and appends the two ledger events, in
+    /// that order. Where a push is refused, no bookmark moved, its members'
+    /// among them, no event is appended, and the same command rebases again
+    /// once the remote takes the push. Where the fork changed during the push
+    /// (another writer moved or tagged the release, made a commit the move
+    /// takes immutable, or tagged one it copies), it exits 3, names what
+    /// changed, moves nothing, and the same command can run again. An
+    /// operation another process made meanwhile is kept.
     Rebase {
         /// The rebase target. Bare, the first upstream trunk commit containing
         /// every merged pull request; required when nothing has merged.

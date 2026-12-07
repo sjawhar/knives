@@ -24,8 +24,8 @@ use crate::detect::{
     BookmarkTips, Finding, FindingKind, ReleaseParent, Subject, release_parents, stale_parents,
 };
 use crate::ids::{
-    BookmarkRef, BranchName, ChangeId, CommitId, ReleaseScheme, RemoteName, RepoName,
-    is_our_dated_cut, is_our_release, is_release_name,
+    BookmarkRef, BranchName, CommitId, ReleaseScheme, RemoteName, RepoName, is_our_dated_cut,
+    is_our_release, is_release_name,
 };
 use crate::jj::{self, Repo};
 use crate::ledger::{Entry, Kind, Ledger, RecordedParent, inline_human_text};
@@ -87,10 +87,11 @@ pub fn pulled_ledger(
 /// stalls keeps no other writer of the fork waiting. Neither answer is the
 /// fork's lock's to guard: another machine's entries come in by a pull
 /// whichever lock is held here, and a consumer's pins are the consumer's.
-/// Every recording command but the rebase (a cut, `cut --at`, a fixed
-/// branch's record, `cut --corrects`, `adopt` and the membership edits) also
-/// releases that lock for the write's ref push, then calls [`Fetched::plan`]
-/// again under it. Both plans reuse these network answers.
+/// Every recording command (a cut, `cut --at`, a fixed branch's record,
+/// `cut --corrects`, `adopt`, the membership edits, and `release rebase` with
+/// its drop of landed members) also releases that lock for the write's ref
+/// push, then calls [`Fetched::plan`] again under it. Both plans reuse these
+/// network answers.
 #[derive(Debug)]
 pub struct Fetched {
     /// What the pull could not bring.
@@ -7740,7 +7741,7 @@ pub fn written_report(
 #[derive(Debug)]
 pub struct ReportedWrite {
     /// The opening and the commit read through it, or the error that the
-    /// opening, or the lookup of a moved release's commit through it, gave.
+    /// opening gave.
     reading: Result<(Repo, CommitId), jj::JjError>,
     /// The files the tree leaves conflicted, listed through the opening
     /// the first time they are asked for, or the error jj gave.
@@ -7756,28 +7757,12 @@ impl ReportedWrite {
         }
     }
 
-    /// Open the repository at `path` once, after a move that rewrote the
-    /// release under `change`, and find through that opening the one
-    /// visible commit of `change`: the release the move left. The lookup
-    /// reads no name, so a release name that a concurrent operation left
-    /// conflicted does not stop it. No visible commit of `change`, or more
-    /// than one, is an error that the reading keeps, as it keeps the
-    /// opening's.
-    pub fn read_moved(path: &Path, change: &ChangeId) -> Self {
+    /// The write of `commit` read through `opened`, an opening made after
+    /// it: a release rebase reads each write it stages so, through the
+    /// stage ([`jj::Stage::opened`]), since the head does not hold it yet.
+    pub const fn of(opened: Repo, commit: CommitId) -> Self {
         Self {
-            reading: Repo::open(path).and_then(|opened| {
-                let visible = opened.visible_commits_of_change(change.as_str())?;
-                let [commit] = <[CommitId; 1]>::try_from(visible).map_err(|visible| {
-                    jj::JjError::Revision {
-                        revision: change.as_str().to_owned(),
-                        detail: format!(
-                            "the move left {} visible commits of the release's change, not one",
-                            visible.len()
-                        ),
-                    }
-                })?;
-                Ok((opened, commit))
-            }),
+            reading: Ok((opened, commit)),
             conflicts: std::cell::OnceCell::new(),
         }
     }

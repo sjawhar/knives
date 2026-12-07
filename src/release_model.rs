@@ -3756,7 +3756,7 @@ mod unchecked_mark_tests {
     use crate::commands::release::{InHandWrite, NoMatch, Unchecked, unchecked_suffix};
 
     /// An edit event of `integration` whose text says `delta`, then its
-    /// parents, then `suffix`, as `record_edit_event` writes one.
+    /// parents, then `suffix`, as an edit event (`edit_event`) holds one.
     fn edited(delta: &str, suffix: &str) -> crate::ledger::Entry {
         let commit = CommitId::new("a".repeat(40));
         event(

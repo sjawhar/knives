@@ -1450,7 +1450,7 @@ impl Scribe {
     /// ([`crate::config::RepoEntry::publish_remote`]): the writer every
     /// recording command records with. The command publishes each write
     /// before the write moves a bookmark
-    /// ([`crate::ledger_retention::Publication::publish`]).
+    /// ([`crate::ledger_retention::Publication::push`]).
     #[must_use]
     pub fn publishing_to(self, remote: &str) -> Self {
         Self {

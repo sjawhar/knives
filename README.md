@@ -123,10 +123,11 @@ record, a fixed branch's record of its publish remote's commit, `include`,
 A remote that already holds the ref at that commit is a success. A failed ref
 write or a refused push records nothing: the error names the commit, the
 remote, the ref and git's answer, and every bookmark is where it was before the
-command, as the commit is published before its bookmark moves (a rebase puts
-back its own operations), so the same command runs again once the remote
-takes the push. Every recording command but `rebase` makes and checks its
-write under the fork's lock, lets the lock go for the push, then takes it again
+command, as the commit is published before its bookmark moves, so the same
+command runs again once the remote takes the push. Every recording command,
+`rebase` and its drop of landed members among them, makes and checks its
+write under the fork's lock without moving anything, lets the lock go for the
+push, then takes it again
 and checks everything again before it moves a bookmark or appends an event, so
 a slow push keeps no other writer of the fork waiting; where the fork changed
 during the push, it exits `3`, names what changed, moves no bookmark and

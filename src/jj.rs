@@ -1,7 +1,6 @@
 mod edit;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::convert::Infallible;
 use std::future::Future;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -32,7 +31,10 @@ use jj_lib::ref_name::{RefName as JjRefName, RemoteName as JjRemoteName};
 use jj_lib::repo::{MutableRepo, ReadonlyRepo, Repo as _, RepoLoader, RepoLoaderError};
 use jj_lib::repo_path::{RepoPath, RepoPathBuf};
 use jj_lib::revset::{ResolvedRevsetExpression, RevsetEvaluationError, SymbolResolver, walk_revs};
-use jj_lib::rewrite::{CommitRewriter, duplicate_commits, merge_commit_trees, rebase_commit};
+use jj_lib::rewrite::{
+    CommitRewriter, MoveCommitsLocation, MoveCommitsTarget, RebaseOptions, compute_move_commits,
+    duplicate_commits, find_duplicate_divergent_commits, merge_commit_trees, rebase_commit,
+};
 use jj_lib::settings::UserSettings;
 use jj_lib::transaction::Transaction;
 use jj_lib::tree_merge::resolve_file_values;
@@ -48,7 +50,6 @@ use crate::ids::{
     BookmarkRef, BranchName, ChangeId, CommitId, ReleaseScheme, RemoteName, WorkspaceName,
     is_our_release, pull_number_from_bookmark, short_id,
 };
-use crate::ledger_retention::Publication;
 use crate::own_lines::{self, MemberLines, PathValues};
 
 pub use edit::{Brought, EditCandidate, EditLoss, EditMember, edit_candidate};
@@ -61,6 +62,10 @@ pub struct Stage {
     path: PathBuf,
     chain: Option<(OperationId, OperationId)>,
     releases: Vec<ReleaseRetention>,
+    /// The branch move the stage made ([`Self::rebase_branch_onto`]), whose
+    /// readings of the repository its landing makes again at the head
+    /// ([`Staged::land`]).
+    branch_move: Option<BranchMove>,
 }
 
 impl Stage {
@@ -70,6 +75,7 @@ impl Stage {
             path: path.to_owned(),
             chain: None,
             releases: Vec::new(),
+            branch_move: None,
         }
     }
 
@@ -119,6 +125,104 @@ impl Stage {
         Ok(())
     }
 
+    /// Move `release`'s whole branch onto `onto` in this stage, as `jj
+    /// rebase -b <release> -d <onto>` moves it, with no operation published.
+    ///
+    /// What moves is jj's own selection for `rebase -b`: the roots of
+    /// `onto..release`, each with every descendant (jj-cli 0.45.1,
+    /// `cli/src/commands/rebase.rs`, `plan_rebase_branch`), read at the
+    /// staged operation the move starts from. Before it moves anything, jj
+    /// is asked, read-only at that same operation, which of those roots
+    /// `::(immutable_heads() | root())` holds: the check jj's `rebase` makes,
+    /// of the roots and of nothing else (`cli/src/cli_util.rs`,
+    /// `check_rewritable_expr` and `immutable_expression`;
+    /// `cli/src/revset_util.rs`, `parse_immutable_heads_expression`). Where
+    /// `rule` is given, the read runs under it as `immutable_heads()` in
+    /// place of the checkout's, a `--config` of the table `knives start`
+    /// writes. A root the rule holds refuses ([`JjError::RebaseImmutable`]),
+    /// and so does a root that is `onto` or an ancestor of it, as jj's
+    /// `check_rebase_destinations` refuses. The move is jj-lib's
+    /// ([`compute_move_commits`]) with the options jj's `rebase` passes with
+    /// no flag, and each moved commit whose change the destination already
+    /// holds with the same content is abandoned, as jj abandons it without
+    /// `--keep-divergent` ([`find_duplicate_divergent_commits`]). Bookmarks
+    /// and working copies follow their rewritten commits in the stage, and
+    /// conflicts are recorded in the commits. With no root nothing is
+    /// staged, as jj's `No revisions to rebase.` writes nothing.
+    ///
+    /// The landing then asks both readings again at the head
+    /// ([`Staged::land`]): whether the rule holds a root it moved, and which
+    /// commits it rewrites a tag names outside the release's own ancestry,
+    /// the tagged commits whose copies the rebase abandons.
+    pub fn rebase_branch_onto(
+        &mut self,
+        (release, onto): (&CommitId, &CommitId),
+        (rule, operation): (Option<&str>, &str),
+    ) -> Result<(), JjError> {
+        let repo = self.opened_to_write()?;
+        let release = repo.commit(release.as_str())?.id().clone();
+        let onto = repo.commit(onto.as_str())?.id().clone();
+        let mut roots: Vec<JjCommitId> = repo
+            .revset_ids(
+                ResolvedRevsetExpression::commit(onto.clone())
+                    .range(&ResolvedRevsetExpression::commit(release.clone()))
+                    .roots(),
+                &release.hex(),
+            )?
+            .into_iter()
+            .collect();
+        if roots.is_empty() {
+            return Ok(());
+        }
+        roots.sort();
+        if let Some(commit) = repo.immutable_root(&roots, rule)? {
+            return Err(JjError::RebaseImmutable {
+                commit: commit.short().to_owned(),
+                rule: shown_rule(rule),
+            });
+        }
+        let shown_onto = short_id(&onto.hex()).to_owned();
+        for root in &roots {
+            let shown = short_id(&root.hex()).to_owned();
+            let detail = if root == &onto {
+                format!("Cannot rebase {shown} onto itself")
+            } else if repo.backend_is_ancestor(root, &onto)? {
+                format!("Cannot rebase {shown} onto descendant {shown_onto}")
+            } else {
+                continue;
+            };
+            return Err(JjError::Revision {
+                revision: shown,
+                detail,
+            });
+        }
+        let branch_move = BranchMove {
+            roots: roots.clone(),
+            release,
+            rule: rule.map(str::to_owned),
+        };
+        let location = MoveCommitsLocation {
+            new_parent_ids: vec![onto],
+            new_child_ids: Vec::new(),
+            target: MoveCommitsTarget::Roots(roots),
+        };
+        let mut tx = repo.repo.start_transaction();
+        let mut computed = block_on(compute_move_commits(tx.repo(), &location))
+            .map_err(|error| store_error(&error))?;
+        let duplicates = block_on(find_duplicate_divergent_commits(
+            tx.repo(),
+            &location.new_parent_ids,
+            &location.target,
+        ))
+        .map_err(|error| store_error(&error))?;
+        computed.record_to_abandon(duplicates.iter().map(|commit| commit.id().clone()));
+        block_on(computed.apply(tx.repo_mut(), &RebaseOptions::default()))
+            .map_err(|error| store_error(&error))?;
+        self.commit(&repo, tx, operation)?;
+        self.branch_move = Some(branch_move);
+        Ok(())
+    }
+
     /// Finish the chain, or return no landing when nothing was staged.
     pub fn finish(self) -> Option<Staged> {
         self.chain.map(|(base, tip)| Staged {
@@ -126,8 +230,76 @@ impl Stage {
             base,
             tip,
             releases: self.releases,
+            branch_move: self.branch_move,
         })
     }
+}
+
+/// A branch move a stage made ([`Stage::rebase_branch_onto`]): what it read
+/// from the repository, so its landing can read it again at the head.
+#[derive(Debug, Clone)]
+struct BranchMove {
+    /// The roots it moved, each with every descendant.
+    roots: Vec<JjCommitId>,
+    /// The release it moved, as the stage held it just before the move.
+    release: JjCommitId,
+    /// The `immutable_heads()` it ran under, or `None` for the checkout's.
+    rule: Option<String>,
+}
+
+impl BranchMove {
+    /// Ask again, at the head, what the move read from the repository it
+    /// moved in, and name each answer that changed during the push: a root
+    /// the rule holds now, as a tag, a trunk or a remote bookmark made since
+    /// can pin one; and each commit the move rewrites, outside the ancestry
+    /// of the release it moved, that a tag set or deleted since names or
+    /// named, which the rebase cleans up after its move as a tagged commit's
+    /// copy. A tag on the release's own ancestry changes neither answer under
+    /// a rule that holds no tag, as the rule `knives start` writes for the
+    /// rebase holds none, and the move hides that commit as jj's own rebase
+    /// hides it.
+    fn check(
+        &self,
+        (base, head, staged): (&Repo, &Repo, &Repo),
+        moved: &mut Vec<Moved>,
+    ) -> Result<(), JjError> {
+        if let Some(commit) = head.immutable_root(&self.roots, self.rule.as_deref())? {
+            moved.push(Moved::Immutable {
+                commit,
+                rule: shown_rule(self.rule.as_deref()),
+            });
+        }
+        let mut retagged = BTreeSet::new();
+        for (_, (then, now)) in jj_lib::refs::diff_named_ref_targets(
+            base.repo.view().local_tags(),
+            head.repo.view().local_tags(),
+        ) {
+            for id in then.added_ids().chain(now.added_ids()) {
+                let commit = commit_id(id);
+                if base.is_visible(&commit)?
+                    && !staged.is_visible(&commit)?
+                    && !staged.backend_is_ancestor(id, &self.release)?
+                {
+                    retagged.insert(commit);
+                }
+            }
+        }
+        moved.extend(
+            retagged
+                .into_iter()
+                .map(|commit| Moved::Retention { commit }),
+        );
+        Ok(())
+    }
+}
+
+/// The `immutable_heads()` a release rebase's move runs under, for a human:
+/// `rule` in backticks, or the checkout's own.
+fn shown_rule(rule: Option<&str>) -> String {
+    rule.map_or_else(
+        || "the one this checkout's jj config states".to_owned(),
+        |rule| format!("`{rule}`"),
+    )
 }
 
 /// Whether a mutation publishes its operation now or adds it to a stage.
@@ -193,6 +365,7 @@ pub struct Staged {
     base: OperationId,
     tip: OperationId,
     releases: Vec<ReleaseRetention>,
+    branch_move: Option<BranchMove>,
 }
 
 /// What a successful landing moved in the invoking workspace.
@@ -223,6 +396,11 @@ pub enum Moved {
     Retention {
         commit: CommitId,
     },
+    /// The `immutable_heads()` a branch move ran under holds a root it moved.
+    Immutable {
+        commit: CommitId,
+        rule: String,
+    },
 }
 
 impl Moved {
@@ -249,6 +427,11 @@ impl Moved {
                 of.short()
             ),
             Self::Retention { commit } => format!("what keeps or hides {} changed", commit.short()),
+            Self::Immutable { commit, rule } => format!(
+                "{} is immutable now: the immutable_heads() the rebase runs under, {rule}, \
+                 holds it",
+                commit.short()
+            ),
         }
     }
 }
@@ -295,6 +478,9 @@ impl Staged {
         block_on(tx.repo_mut().rebase_descendants()).map_err(|error| store_error(&error))?;
         let mut moved = landing_moves(&base, &head, tx.repo());
         Self::check_visibility(&base, &head, &staged, &mut moved)?;
+        if let Some(branch_move) = &self.branch_move {
+            branch_move.check((&base, &head, &staged), &mut moved)?;
+        }
         if moved.is_empty() {
             self.check_retention(&base, &head, &mut moved)?;
         }
@@ -451,7 +637,6 @@ impl Staged {
                 publish_remote: guard.remote.as_deref(),
                 earlier: &guard.earlier,
                 operation: "",
-                publication: None,
             };
             let (_, now) = finish_release_changes(
                 &repo,
@@ -640,14 +825,14 @@ pub enum JjError {
         commit: String,
         workspaces: Vec<String>,
     },
-    /// The publish remote did not take a write, so the operation that would
-    /// have named it was never committed
-    /// ([`crate::ledger_retention::Publication::publish`]). Only the rebase
-    /// still publishes inside its operation; every other recording command
-    /// pushes before its second pass, and a refusal there is the
-    /// [`crate::ledger_retention::PublishError`] itself.
-    #[error(transparent)]
-    Unpublished(crate::ledger_retention::PublishError),
+    /// The `immutable_heads()` a release rebase's move runs under holds a
+    /// root of what the move would rewrite, as jj's `rebase` refuses it
+    /// ([`Stage::rebase_branch_onto`]).
+    #[error(
+        "Commit {commit} is immutable: the immutable_heads() the rebase runs under, {rule}, \
+         holds it, so nothing moved"
+    )]
+    RebaseImmutable { commit: String, rule: String },
     /// knives' fetch could not take the release writes the publish remote
     /// keeps ([`crate::ledger_retention::take_published`]).
     #[error("could not take the release writes {remote} keeps: {detail}")]
@@ -657,22 +842,20 @@ pub enum JjError {
 /// Bound the passive operation walk so status stays proportional to current work.
 pub const MAX_ACTIVITY_OPS: usize = 200;
 
-/// Bound the walks of this clone's operation log that read its own history.
+/// Bound the walk of this clone's operation log that reads its own history.
 ///
-/// The one such walk ([`walk_operations`]) reads whether this clone kept a
-/// commit visible before it hid it ([`Repo::local_abandonment`]), and which
-/// operations of a command it puts back ([`revert_operations_after`]). It
-/// reads back from an abandon to the correction that follows it, and from a
-/// command's first write to its put-back, not the recent work that
+/// That walk ([`walk_operations`]) reads whether this clone kept a commit
+/// visible before it hid it ([`Repo::local_abandonment`]). It reads back from
+/// an abandon to the correction that follows it, not the recent work that
 /// [`MAX_ACTIVITY_OPS`] bounds: in a checkout that several sessions share,
 /// every jj command of each session and every snapshot of its working copy
 /// is an operation, so a few hundred can run in that time, and a walk
 /// bounded at a few hundred would leave the correction of a write abandoned
 /// the day before unproven. Ten thousand leaves room for days of that work.
-/// Each operation read costs a read of its record, and for the abandonment a
-/// read of its view, whose heads are read once each across the walk, so the
-/// walk stays a bounded read where an unbounded one would read the whole
-/// history of a long-lived clone.
+/// Each operation read costs a read of its record and of its view, whose
+/// heads are read once each across the walk, so the walk stays a bounded
+/// read where an unbounded one would read the whole history of a long-lived
+/// clone.
 pub const MAX_HISTORY_OPS: usize = 10_000;
 
 #[derive(Debug)]
@@ -1196,7 +1379,7 @@ impl Repo {
         // Whether a head's history holds the commit is one answer in every
         // view that has that head, so each head is read once in the walk.
         let mut read: HashSet<JjCommitId> = HashSet::new();
-        let walk = walk_operations(head, None, |operation| {
+        let walk = walk_operations(head, |operation| {
             let view = block_on(operation.view()).map_err(|error| JjError::Parse {
                 detail: error.to_string(),
             })?;
@@ -1210,7 +1393,7 @@ impl Repo {
         Ok(match walk {
             OperationWalk::Ended(true) => LocalAbandonment::Visible,
             OperationWalk::Ended(false) => LocalAbandonment::Abandoned,
-            OperationWalk::Complete { .. } => LocalAbandonment::NeverVisible,
+            OperationWalk::Complete => LocalAbandonment::NeverVisible,
             OperationWalk::Bounded => LocalAbandonment::Unknown,
         })
     }
@@ -3830,29 +4013,39 @@ pub fn probe_landed(
     probe_revision(repo, onto, branch.as_str(), onto)
 }
 
-/// Whether any commit in `base..tip` is non-empty: work the base does not have.
-///
-/// An empty range carries nothing — a tip the base already contains needs no
-/// replay to answer. A rebased-but-landed chain is all empty commits, so this
-/// one reading covers merge-commit, squash and rebase landings alike.
-pub fn carries_work_past(repo: &Path, base: &CommitId, tip: &CommitId) -> Result<bool, JjError> {
-    let repo_path = path(repo);
-    let range = format!("{}..{}", base.as_str(), tip.as_str());
-    let states = command(
-        "jj",
-        [
-            "--repository",
-            &repo_path,
-            "--ignore-working-copy",
-            "log",
-            "--no-graph",
-            "-r",
-            &range,
-            "-T",
-            "empty ++ \"\\n\"",
-        ],
-    )?;
-    Ok(states.lines().any(|line| line.trim() == "false"))
+impl Repo {
+    /// Whether any commit in `base..tip` is non-empty: work the base does not
+    /// have.
+    ///
+    /// An empty range carries nothing — a tip the base already contains needs
+    /// no replay to answer. A rebased-but-landed chain is all empty commits,
+    /// so this one reading covers merge-commit, squash and rebase landings
+    /// alike. It stays a read-only jj command, `jj log` of `empty`, read at
+    /// the operation this reading is at (`--at-operation`), so a tip that
+    /// only a stage holds ([`Stage::opened`]) is read as that stage holds it,
+    /// and nothing it reads is written.
+    pub fn carries_work_past(&self, base: &CommitId, tip: &CommitId) -> Result<bool, JjError> {
+        let repo_path = path(&self.path);
+        let operation = self.repo.op_id().hex();
+        let range = format!("{}..{}", base.as_str(), tip.as_str());
+        let states = command(
+            "jj",
+            [
+                "--repository",
+                &repo_path,
+                "--ignore-working-copy",
+                "--at-operation",
+                &operation,
+                "log",
+                "--no-graph",
+                "-r",
+                &range,
+                "-T",
+                "empty ++ \"\\n\"",
+            ],
+        )?;
+        Ok(states.lines().any(|line| line.trim() == "false"))
+    }
 }
 
 /// `revision`'s tree, as the synthetic commit of a replay of `base..revision`
@@ -4848,16 +5041,6 @@ pub struct ReleaseWrite<'a> {
     pub earlier: &'a [CommitId],
     /// The operation-log description, `knives: …` by convention.
     pub operation: &'a str,
-    /// Where the write is published before the operation that names it is
-    /// committed, for a write a command records
-    /// ([`crate::ledger_retention::Publication::publish`]): a refusal commits
-    /// nothing, so every bookmark stays where it was
-    /// ([`JjError::Unpublished`]). `None` for a write no event records, such
-    /// as the one a rebase makes before it moves the release.
-    /// Only [`Writing::Now`] uses this field, and only the rebase's drop of
-    /// landed members still sets it. A staged recording command roots and
-    /// pushes the write separately, outside any open transaction or lock.
-    pub publication: Option<Publication<'a>>,
 }
 
 /// What a release write's source is measured against: the merge its own
@@ -5078,15 +5261,6 @@ fn built_release(
     })
 }
 
-/// Publish a recorded write before its operation commits. An unrecorded
-/// write has no publication and makes no remote change.
-fn publish_if_recorded(publication: Option<Publication<'_>>, id: &CommitId) -> Result<(), JjError> {
-    if let Some(publication) = publication {
-        publication.publish(id).map_err(JjError::Unpublished)?;
-    }
-    Ok(())
-}
-
 /// Name `built`, the commit [`built_release`] or an edit ([`edit`]) wrote
 /// into `tx`, as `write` says, and commit `tx` as one operation: the
 /// bookmark moved, a replaced source abandoned unless something rests on
@@ -5116,8 +5290,6 @@ fn finished_release(
             sweep_earlier: true,
             expected: written.clone(),
         });
-    } else {
-        publish_if_recorded(write.publication, &written.commit)?;
     }
     writing.end(repo, tx, write.operation)?;
     Ok(written)
@@ -6739,46 +6911,69 @@ fn toml_string(value: &str) -> String {
     toml::Value::String(value.to_owned()).to_string()
 }
 
-/// Rebase a whole branch onto `dest`: `jj rebase -b rev -d dest`.
-///
-/// Moves `rev`'s ancestry not already reachable from `dest`, plus all its
-/// descendants. Bookmarks and working copies follow their rewritten commits;
-/// conflicts are recorded in the commits rather than blocking.
-///
-/// `immutable_heads`, when given, is the rule this one command runs under,
-/// in place of the checkout's: the rule `knives start` writes pins every
-/// tagged and published release with its members, which a release rebase
-/// must move. The caller passes `RepoEntry::rebase_immutable_heads`, which
-/// still pins the trunks, the series bases and upstream's tags, and only
-/// where the checkout states knives' own rule; with `None` the rebase runs
-/// under whatever rule the checkout states. The caller checks the release
-/// it moves first (`refuse_edit_in_hand`) and puts back every pushed or
-/// published name the rebase moved, and tags never move.
-pub fn rebase_branch_onto(
-    repo: &Path,
-    rev: &str,
-    dest: &CommitId,
-    immutable_heads: Option<&str>,
-) -> Result<(), JjError> {
-    // No --ignore-working-copy: this rewrites checked-out ancestry, and the
-    // invoking workspace must move with the operation rather than go stale.
-    let repo_path = path(repo);
-    // The table form, as `knives start` writes it: a table at the command
-    // layer replaces the repository's `definition` key for key.
-    let rule = immutable_heads.map(|rule| {
-        format!(
-            "{IMMUTABLE_HEADS_KEY}={{ definition = {}, doc = {} }}",
-            toml_string(rule),
-            toml_string("knives release rebase's rule for its own jj rebase")
-        )
-    });
-    let mut args = vec!["--repository", repo_path.as_str()];
-    if let Some(rule) = &rule {
-        args.extend(["--config", rule.as_str()]);
+impl Repo {
+    /// The first of `roots` that `::(immutable_heads() | root())` holds, as
+    /// jj reads that rule read-only at the operation this reading is at, a
+    /// staged one among them (`--at-operation`), or `None`: the check jj's
+    /// `rebase -b` makes of the roots it moves, before the move
+    /// ([`Stage::rebase_branch_onto`]) and again at the head when it lands
+    /// ([`Staged::land`]).
+    ///
+    /// `rule`, when given, is the `immutable_heads()` the read runs under in
+    /// place of the checkout's: the rule `knives start` writes pins every
+    /// tagged and published release with its members, which a release
+    /// rebase must move. The rebase passes `RepoEntry::rebase_immutable_heads`,
+    /// which still pins the trunks, the series bases and upstream's tags, and
+    /// only where the checkout states knives' own rule; with `None` the read
+    /// runs under whatever rule the checkout states. The table form is the
+    /// one `knives start` writes: a table at the command layer replaces the
+    /// repository's `definition` key for key. The rebase checks the release
+    /// it moves first (`refuse_edit_in_hand`), puts back every pushed or
+    /// published name the move moved, and tags never move.
+    fn immutable_root(
+        &self,
+        roots: &[JjCommitId],
+        rule: Option<&str>,
+    ) -> Result<Option<CommitId>, JjError> {
+        let repo_path = path(&self.path);
+        let operation = self.repo.op_id().hex();
+        let rule = rule.map(|rule| {
+            format!(
+                "{IMMUTABLE_HEADS_KEY}={{ definition = {}, doc = {} }}",
+                toml_string(rule),
+                toml_string("knives release rebase's rule for its own move")
+            )
+        });
+        let roots = roots
+            .iter()
+            .map(jj_lib::object_id::ObjectId::hex)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let revset = format!("({roots}) & ::(immutable_heads() | root())");
+        let mut args = vec![
+            "--repository",
+            repo_path.as_str(),
+            "--ignore-working-copy",
+            "--at-operation",
+            operation.as_str(),
+        ];
+        if let Some(rule) = &rule {
+            args.extend(["--config", rule.as_str()]);
+        }
+        args.extend([
+            "log",
+            "--no-graph",
+            "-r",
+            revset.as_str(),
+            "-T",
+            "commit_id ++ \"\\n\"",
+        ]);
+        Ok(command_args("jj", &args)?
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(CommitId::new))
     }
-    args.extend(["rebase", "-b", rev, "-d", dest.as_str()]);
-    let _ = command_output("jj", &args)?;
-    Ok(())
 }
 
 /// Rewrites a release's message as ONE described operation, writing in the
@@ -6788,27 +6983,20 @@ pub fn rebase_branch_onto(
 /// ([`union_release_logs`]). `before` is the release as it was before
 /// whatever moved it — a rebase — and its content of a log goes under the
 /// blocks the move brought in. Descendants and bookmarks follow the rewrite,
-/// as they do under `jj describe`; immutable commits refuse. `publication`,
-/// for a rewrite a command records, is where the rewrite is published before
-/// the operation is committed ([`rewrite_description`]).
+/// as they do under `jj describe`; immutable commits refuse. The release
+/// rebase stages it ([`Writing::Staged`]) and pushes the rewrite only once
+/// the stage is stored and the fork's lock let go.
 pub fn describe_release(
     writing: Writing<'_>,
     (commit, before): (&CommitId, &CommitId),
     (message, operation): (&str, &str),
-    publication: Option<Publication<'_>>,
 ) -> Result<(CommitId, Vec<UnionedFile>), JjError> {
     let repo = writing.open()?;
     let target = repo.commit(commit.as_str())?;
     let before = repo.commit(before.as_str())?;
     assert_mutable(repo.repo.as_ref(), std::slice::from_ref(&target))?;
     let (tree, unions) = union_release_logs(target.tree(), Some(&before.tree()))?;
-    let rewritten = rewrite_description(
-        writing,
-        &repo,
-        &target,
-        (message, Some(tree)),
-        (operation, publication),
-    )?;
+    let rewritten = rewrite_description(writing, &repo, &target, (message, Some(tree)), operation)?;
     Ok((rewritten, unions))
 }
 
@@ -6856,26 +7044,23 @@ pub fn describe_commit(
             workspaces,
         });
     }
-    rewrite_description(writing, &repo, &target, (message, None), (operation, None))
+    rewrite_description(writing, &repo, &target, (message, None), operation)
 }
 
 /// Rewrite `target`'s message, and its tree where `tree` names one, as ONE
 /// described operation in `repo`; the caller checked that `target` is
-/// mutable. Descendants and bookmarks follow, as under `jj describe`. Where
-/// `publication` is given, the new commit is published before the operation
-/// is committed ([`crate::ledger_retention::Publication::publish`]): a
-/// refusal commits nothing, so every bookmark stays where it was
-/// ([`JjError::Unpublished`]). Returns the new commit's id.
+/// mutable. Descendants and bookmarks follow, as under `jj describe`.
+/// Returns the new commit's id.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the writer and loaded view have distinct lifetimes from the commit, content and publication request"
+    reason = "the writer and loaded view have distinct lifetimes from the commit, its content and the operation's description"
 )]
 fn rewrite_description(
     writing: Writing<'_>,
     repo: &Repo,
     target: &jj_lib::commit::Commit,
     (message, tree): (&str, Option<MergedTree>),
-    (operation, publication): (&str, Option<Publication<'_>>),
+    operation: &str,
 ) -> Result<CommitId, JjError> {
     let mut tx = repo.repo.start_transaction();
     let mut rewrite = tx
@@ -6887,9 +7072,6 @@ fn rewrite_description(
     }
     let rewritten = block_on(rewrite.write()).map_err(|error| store_error(&error))?;
     let rewritten = commit_id(rewritten.id());
-    if matches!(writing, Writing::Now(_)) {
-        publish_if_recorded(publication, &rewritten)?;
-    }
     writing.end(repo, tx, operation)?;
     Ok(rewritten)
 }
@@ -7162,28 +7344,48 @@ pub fn abandon_commits(repo: &Path, commits: &[CommitId], operation: &str) -> Re
     commit_mutation(&repo, tx, operation)
 }
 
-/// The tagged commits `jj rebase -b <rev> -d <dest>` will copy rather than move.
-///
-/// Those are the visible tagged commits in `roots(dest..rev)::` that are not
-/// ancestors of `rev`: in a fork, earlier published releases resting on member
-/// commits.
-///
-/// A rewrite moves bookmarks, never tags, so each tagged original stays where
-/// it is under its tag and the rebase leaves an untagged copy with the same
-/// change id beside it: what [`abandon_tagged_copies`] cleans up. Ask before
-/// the rebase; afterwards the originals are no longer on the moved branch.
-pub fn tagged_commits_a_rebase_copies(
-    repo: &Path,
-    rev: &str,
-    dest: &CommitId,
-) -> Result<Vec<CommitId>, JjError> {
-    commits_matching(
-        repo,
-        &format!(
-            "(roots({dest}..({rev}))::) & tags() ~ ::({rev})",
-            dest = dest.as_str()
-        ),
-    )
+impl Repo {
+    /// The tagged commits a move of `release`'s branch onto `onto` will copy
+    /// rather than move ([`Stage::rebase_branch_onto`]).
+    ///
+    /// Those are the visible tagged commits in `roots(onto..release)::` that
+    /// are not ancestors of `release`, as this reading holds them: in a fork,
+    /// earlier published releases resting on member commits. They come in
+    /// the order jj's `log` lists them, newest first.
+    ///
+    /// A rewrite moves bookmarks, never tags, so each tagged original stays
+    /// where it is under its tag and the move leaves an untagged copy with
+    /// the same change id beside it: what [`abandon_tagged_copies`] cleans
+    /// up. Ask before the move; afterwards the originals are no longer on the
+    /// moved branch.
+    pub fn tagged_commits_a_rebase_copies(
+        &self,
+        release: &CommitId,
+        onto: &CommitId,
+    ) -> Result<Vec<CommitId>, JjError> {
+        let release = self.commit(release.as_str())?.id().clone();
+        let onto = self.commit(onto.as_str())?.id().clone();
+        let tagged: Vec<JjCommitId> = self
+            .repo
+            .view()
+            .local_tags()
+            .flat_map(|(_, target)| target.added_ids().cloned())
+            .collect();
+        let shown = release.hex();
+        let revision_error = revset_error(&shown);
+        let copied = ResolvedRevsetExpression::commit(onto)
+            .range(&ResolvedRevsetExpression::commit(release.clone()))
+            .roots()
+            .descendants()
+            .intersection(&ResolvedRevsetExpression::commits(tagged))
+            .minus(&ResolvedRevsetExpression::commit(release).ancestors())
+            .evaluate(self.repo.as_ref())
+            .map_err(revision_error)?;
+        collect_stream(copied.stream())
+            .into_iter()
+            .map(|id| id.map(|id| commit_id(&id)).map_err(revision_error))
+            .collect()
+    }
 }
 
 /// A rebase's copy of a tagged commit, and what became of it.
@@ -7202,10 +7404,11 @@ pub struct TaggedCopy {
 /// Put each local bookmark of `targets` back on its commit where something
 /// moved it, as ONE described operation; returns those put back.
 ///
-/// `jj rebase -b` rewrites every descendant of the commits it moves, and the
-/// bookmarks on them follow: an earlier release resting on a member would end
-/// up on a rewritten copy, and pushing that name would move what was
-/// published. A bookmark no longer present is left absent.
+/// A branch move ([`Stage::rebase_branch_onto`]), as `jj rebase -b`, rewrites
+/// every descendant of the commits it moves, and the bookmarks on them
+/// follow: an earlier release resting on a member would end up on a
+/// rewritten copy, and pushing that name would move what was published. A
+/// bookmark no longer present is left absent.
 pub fn restore_local_bookmarks(
     writing: Writing<'_>,
     targets: &[(String, CommitId)],
@@ -7240,23 +7443,14 @@ pub fn restore_local_bookmarks(
         .collect())
 }
 
-/// The id of the operation the repository at `repo` is at now, in hex: what
-/// a command that may have to put back its own writes reads before the
-/// first of them ([`revert_operations_after`]).
-pub fn head_operation(repo: &Path) -> Result<String, JjError> {
-    Ok(Repo::open(repo)?.repo.op_id().hex())
-}
-
 /// How a walk of this clone's operation log ended ([`walk_operations`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OperationWalk<B> {
     /// A visit ended it, with what that visit found.
     Ended(B),
-    /// It read every operation it had to: each path back from the head
-    /// ended at the root operation, or, with an operation to walk back to,
-    /// in that operation's history. `reached`: the walk met that operation,
-    /// as the head or as a parent of an operation it visited.
-    Complete { reached: bool },
+    /// It read every operation: each path back from the head ended at the
+    /// root operation.
+    Complete,
     /// It read [`MAX_HISTORY_OPS`] operations first.
     Bounded,
 }
@@ -7267,33 +7461,17 @@ enum OperationWalk<B> {
 /// ([`jj_lib::op_walk::walk_ancestors`]), which follows every parent of an
 /// operation that merges others and keeps the set of the operations it
 /// has read, so no operation is read twice. It is the one walk of this
-/// clone's own history, for [`Repo::local_abandonment`] and
-/// [`revert_operations_after`].
-///
-/// With `since`, the walk visits only the operations that are neither
-/// `since` nor in its history: the operations after it, on any path. An
-/// operation is in that history where `since`, or an operation of that
-/// history, has it for a parent: the walk reads such an operation only to
-/// tell where the other paths meet that history, and ends as soon as every
-/// path it has not read to its end goes on there. Each path meets it at the
-/// latest at the root operation, which every operation's history holds.
+/// clone's own history, for [`Repo::local_abandonment`].
 ///
 /// `visit` ends the walk with what it found ([`ControlFlow::Break`]). The
-/// walk reads at most [`MAX_HISTORY_OPS`] operations, the ones of `since`'s
-/// history among them.
+/// walk reads at most [`MAX_HISTORY_OPS`] operations.
 fn walk_operations<B>(
     head: &Operation,
-    since: Option<&OperationId>,
     mut visit: impl FnMut(&Operation) -> Result<ControlFlow<B>, JjError>,
 ) -> Result<OperationWalk<B>, JjError> {
     let unread = |error: jj_lib::op_store::OpStoreError| JjError::Parse {
         detail: error.to_string(),
     };
-    // `since` and each operation of its history that the walk has met, and
-    // each operation it has met as a parent and not read yet.
-    let mut before: HashSet<OperationId> = since.into_iter().cloned().collect();
-    let mut unread_parents: HashSet<OperationId> = HashSet::new();
-    let mut reached = since == Some(head.id());
     let mut read = 0;
     let mut stream = std::pin::pin!(jj_lib::op_walk::walk_ancestors(std::slice::from_ref(head)));
     while let Some(operation) = block_on(std::future::poll_fn(|context| {
@@ -7306,101 +7484,11 @@ fn walk_operations<B>(
             return Ok(OperationWalk::Bounded);
         }
         read += 1;
-        let parents = operation.parent_ids();
-        if before.contains(operation.id()) {
-            before.extend(parents.iter().cloned());
-        } else {
-            reached |= since.is_some_and(|since| parents.contains(since));
-            if let ControlFlow::Break(found) = visit(&operation)? {
-                return Ok(OperationWalk::Ended(found));
-            }
-        }
-        unread_parents.remove(operation.id());
-        unread_parents.extend(parents.iter().cloned());
-        if unread_parents.iter().all(|parent| before.contains(parent)) {
-            break;
+        if let ControlFlow::Break(found) = visit(&operation)? {
+            return Ok(OperationWalk::Ended(found));
         }
     }
-    Ok(OperationWalk::Complete { reached })
-}
-
-/// Put back every operation after `since` that `ours` takes for one of the
-/// caller's own, newest first, each with `jj op revert <id>`; returns how
-/// many.
-///
-/// `since` is an id [`head_operation`] read. `jj op revert` puts one
-/// operation back as a new operation: the view at it is merged into the head
-/// with the view before it as the other side, so each bookmark it moved goes
-/// back where it was, each commit it wrote is hidden, and each commit it hid
-/// is visible again. An operation of another session after `since`, and a
-/// working-copy snapshot, are never reverted and keep what they did; no
-/// operation log is restored. Run in the checkout, as the caller's own
-/// `jj rebase` ran, jj also checks the invoking workspace's working copy out
-/// at what the revert leaves, so the workspace is not left stale. `ours`
-/// reads an operation's description and the command line jj recorded for it
-/// (its `args` attribute), where it has one. With none to put back, nothing
-/// runs.
-///
-/// The operations after `since` are those of the head's history that are
-/// neither `since` nor in its history. The walk back from the head follows
-/// every parent of each operation, an operation that merges others
-/// included, and reads each operation once ([`walk_operations`]), so each
-/// of the caller's operations is found on whichever path leads to it, an
-/// operation that merged it with another session's among them. Newest first
-/// is the walk's order: each operation before every operation it has for a
-/// parent, so each is put back before the ones it was made on. It requires
-/// `since` in the head's history, and that the walk, within
-/// [`MAX_HISTORY_OPS`] operations read, reads every operation after `since`
-/// and as much of `since`'s history as tells that every other path, such as
-/// one through another session's operation made on an operation before
-/// `since`, goes on there. Where the head's history does not hold `since`,
-/// or the bound ends the walk first, it refuses, reverting nothing: what to
-/// put back is then not known.
-pub fn revert_operations_after(
-    repo: &Path,
-    since: &str,
-    ours: &dyn Fn(&str, Option<&str>) -> bool,
-) -> Result<usize, JjError> {
-    let opened = Repo::open(repo)?;
-    let unknown = |detail: String| JjError::Revision {
-        revision: format!("operation {since}"),
-        detail,
-    };
-    let after = OperationId::try_from_hex(since)
-        .ok_or_else(|| unknown("it is not an operation id".to_owned()))?;
-    let mut reverted: Vec<String> = Vec::new();
-    let walk = walk_operations(opened.repo.operation(), Some(&after), |operation| {
-        let metadata = operation.metadata();
-        if !metadata.is_snapshot
-            && ours(
-                &metadata.description,
-                metadata.attributes.get("args").map(String::as_str),
-            )
-        {
-            reverted.push(operation.id().hex());
-        }
-        Ok(ControlFlow::<Infallible>::Continue(()))
-    })?;
-    match walk {
-        OperationWalk::Complete { reached: true } => {}
-        OperationWalk::Complete { reached: false } => {
-            return Err(unknown(
-                "the head's history does not hold it, so what to put back is not known".to_owned(),
-            ));
-        }
-        OperationWalk::Bounded => {
-            return Err(unknown(format!(
-                "the {MAX_HISTORY_OPS} operations read back from the head do not end every path \
-                 at it or in its history, so what to put back is not known"
-            )));
-        }
-        OperationWalk::Ended(never) => match never {},
-    }
-    let repo_path = path(repo);
-    for id in &reverted {
-        let _ = command_output("jj", &["--repository", &repo_path, "op", "revert", id])?;
-    }
-    Ok(reverted.len())
+    Ok(OperationWalk::Complete)
 }
 
 /// The release a rebase moved, as the cleanup of the copies it made reads
@@ -7731,6 +7819,34 @@ impl std::fmt::Display for WorkingCopySnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "change {} (commit {})", self.change, self.commit)
     }
+}
+
+/// Snapshot the working copy of the checkout at `repo`: `jj util snapshot`.
+///
+/// jj's own `rebase` snapshots before it moves anything. A release rebase
+/// does so before it stages its move, and again, afresh, in its second pass
+/// before it lands the move, so the move rewrites what the working copy holds
+/// and the landing's compare-and-swap reads an edit made during the push
+/// ([`Staged::land`]). What jj warns of while it snapshots is jj's own to
+/// say, and is not read here, as it was not for the `jj rebase` this stands
+/// in for.
+pub fn snapshot_checkout(repo: &Path) -> Result<(), JjError> {
+    let _ = command_output("jj", &["--repository", &path(repo), "util", "snapshot"])?;
+    Ok(())
+}
+
+/// Check out, in the checkout at `repo`, the working-copy commit a landing
+/// moved it to: `jj workspace update-stale`.
+///
+/// It also resets a colocated git `HEAD`, as jj does for a working copy its
+/// own command moved. A landing commits in process and leaves the files on
+/// disk as they were ([`Landed::own_working_copy_moved`]).
+pub fn update_stale_checkout(repo: &Path) -> Result<(), JjError> {
+    let _ = command_output(
+        "jj",
+        &["--repository", &path(repo), "workspace", "update-stale"],
+    )?;
+    Ok(())
 }
 
 /// Snapshots the working copy at `directory` into its working-copy commit and

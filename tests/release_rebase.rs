@@ -720,8 +720,9 @@ fn a_bare_rebase_that_drops_a_landed_member_names_a_heading_held_twice_once() {
 /// Put a `jj` in `shim`, ahead of the real one on `PATH`, that refuses the
 /// read by which the drop of a landed member asks whether it carries work
 /// past the target: `jj log` with the template that asks whether each
-/// commit of a range is empty. That read comes after the rebase's write and
-/// before the drop's. Every other call reaches the real `jj`.
+/// commit of a range is empty. That read comes after the rebase stages its
+/// move and its re-describe, and before it stages the drop's write. Every
+/// other call reaches the real `jj`.
 fn install_jj_refusing_the_landed_read(shim: &std::path::Path) {
     let real = std::env::split_paths(&std::env::var_os("PATH").expect("PATH is set"))
         .map(|directory| directory.join("jj"))
@@ -745,12 +746,50 @@ fn install_jj_refusing_the_landed_read(shim: &std::path::Path) {
     std::fs::set_permissions(&jj, permissions).expect("make the jj shim executable");
 }
 
+/// Everything a rebase that writes nothing leaves as it found it: every
+/// visible commit of the work checkout, its local bookmarks, the fork's
+/// ledger, and the edit refs the publish remote, origin, holds.
+#[derive(Debug, PartialEq)]
+struct Untouched {
+    visible: Vec<knives::ids::CommitId>,
+    bookmarks: Vec<(knives::ids::BookmarkRef, knives::ids::CommitId)>,
+    events: Vec<knives::ledger::Entry>,
+    published_edits: String,
+}
+
+impl Untouched {
+    /// The work checkout, the ledger in `home` and the lab's origin, now.
+    fn read(lab: &Lab, home: &tempfile::TempDir) -> Self {
+        Self {
+            visible: knives::jj::commits_matching(&lab.work, "all()")
+                .expect("list the visible commits"),
+            bookmarks: Repo::open(&lab.work)
+                .expect("open the work checkout")
+                .bookmark_tips()
+                .expect("read the bookmarks")
+                .into_iter()
+                .filter(|(reference, _)| matches!(reference, knives::ids::BookmarkRef::Local(_)))
+                .collect(),
+            events: lab::ledger_entries(home),
+            published_edits: lab::git_output(
+                &lab.temp_origin(),
+                [
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname)",
+                    "refs/knives/edits/",
+                ],
+            ),
+        }
+    }
+}
+
 #[test]
-fn a_bare_rebase_whose_drop_fails_names_a_heading_held_twice_once_for_the_release_it_wrote() {
+fn a_bare_rebase_whose_drop_fails_writes_nothing_and_its_rerun_names_a_heading_held_twice_once() {
     // Given: alpha merged upstream by a merge commit, and beta still open,
     // whose changelog's one `[Unreleased]` section holds `### Added` twice;
     // and a `jj` that refuses the read of whether alpha carries work past
-    // the target, which comes after the rebase's write.
+    // the target, which comes after the rebase stages its move and its
+    // re-describe.
     let lab = Lab::new();
     let release = "release/2026-08-04";
     lab.branch("feat/alpha", "alpha.txt", "alpha\n");
@@ -770,21 +809,27 @@ fn a_bare_rebase_whose_drop_fails_names_a_heading_held_twice_once_for_the_releas
         pull_record(7, "MERGED", "feat/alpha", Some(merged_at.as_str())),
         pull_record(8, "OPEN", "feat/beta", None)
     );
-    let before = commit_at(&lab, release);
+    let before = Untouched::read(&lab, &home);
     let shim = tempfile::tempdir().expect("create the shim directory");
     install_snapshot_gh(shim.path(), &pulls, &[]);
     install_jj_refusing_the_landed_read(shim.path());
+    let rebase = || {
+        release_command(&lab, &home, ReleaseOutput::Text, &["rebase"])
+            .env("XDG_CACHE_HOME", shim.path().join("cache"))
+            .env("PATH", path_with_gh_shim(shim.path()))
+            .output()
+            .expect("run knives release rebase")
+    };
 
-    // When: the bare rebase moves the release onto the merge commit, writes
-    // and records it, and the drop of alpha fails before it writes.
-    let output = release_command(&lab, &home, ReleaseOutput::Text, &["rebase"])
-        .env("XDG_CACHE_HOME", shim.path().join("cache"))
-        .env("PATH", path_with_gh_shim(shim.path()))
-        .output()
-        .expect("run knives release rebase");
+    // When: the bare rebase stages its move onto the merge commit and its
+    // re-describe, and the drop of alpha fails before it writes.
+    let output = rebase();
 
-    // Then: the command exits with the failure, and one line names the file
-    // and the heading, for the release the rebase wrote.
+    // Then: the command exits with the failure and says it wrote nothing. No
+    // commit it staged is visible, every bookmark and the ledger are as they
+    // were, and it pushed nothing, so origin holds no edit ref it did not
+    // hold. The report of the staged writes, held for a landing that never
+    // came, prints nothing, the heading's line among it.
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
@@ -797,16 +842,39 @@ fn a_bare_rebase_whose_drop_fails_names_a_heading_held_twice_once_for_the_releas
         "{stderr}"
     );
     assert!(
-        stdout.contains(&format!("demo: {release} rebased onto ")),
-        "{stdout}"
+        stderr.contains("wrote nothing: no bookmark moved and no event was appended"),
+        "{stderr}"
     );
-    assert!(!stdout.contains("dropped feat/alpha"), "{stdout}");
-    assert_ne!(commit_at(&lab, release), before, "{stdout}");
     assert_eq!(
-        stdout.matches("[Unreleased] holds").count(),
-        1,
+        Untouched::read(&lab, &home),
+        before,
         "stdout: {stdout}\nstderr: {stderr}"
     );
+    assert!(!stdout.contains("rebased onto"), "{stdout}");
+    assert!(!stdout.contains("[Unreleased] holds"), "{stdout}");
+
+    // When: the same rebase runs again, with jj answering that read.
+    std::fs::remove_file(shim.path().join("jj")).expect("remove the jj shim");
+    let rerun = rebase();
+
+    // Then: it rebases, drops alpha, and one line names the file and the
+    // heading, for the release the drop wrote.
+    let stdout = String::from_utf8_lossy(&rerun.stdout);
+    assert!(
+        rerun.status.success(),
+        "stdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&rerun.stderr)
+    );
+    assert!(
+        stdout.contains("dropped feat/alpha: landed upstream as #7"),
+        "{stdout}"
+    );
+    assert_eq!(
+        release_parents(&lab, release),
+        vec![commit_at(&lab, "feat/beta")],
+        "{stdout}"
+    );
+    assert_eq!(stdout.matches("[Unreleased] holds").count(), 1, "{stdout}");
     assert!(
         stdout.contains(
             "  CHANGELOG.md: [Unreleased] holds `### Added` twice; knives changed no line for \
@@ -817,9 +885,10 @@ fn a_bare_rebase_whose_drop_fails_names_a_heading_held_twice_once_for_the_releas
 }
 
 /// Put a `jj` in `shim`, ahead of the real one on `PATH`, that refuses the
-/// move of a rebase, `jj rebase -b`. That call comes after the write that
-/// sheds the release's stale bases and before the write that re-describes
-/// it. Every other call reaches the real `jj`.
+/// read the move of a rebase makes before it moves anything: which of the
+/// roots it moves `::(immutable_heads() | root())` holds. That read comes
+/// after the write that sheds the release's stale bases and before the move.
+/// Every other call reaches the real `jj`.
 fn install_jj_refusing_the_move(shim: &std::path::Path) {
     let real = std::env::split_paths(&std::env::var_os("PATH").expect("PATH is set"))
         .map(|directory| directory.join("jj"))
@@ -829,9 +898,9 @@ fn install_jj_refusing_the_move(shim: &std::path::Path) {
     std::fs::write(
         &jj,
         format!(
-            "#!/bin/sh\nseen=\nfor argument in \"$@\"; do\n  if [ \"$seen\" = rebase ] && [ \
-             \"$argument\" = -b ]; then\n    echo 'planted: the move is refused' >&2; exit 1\n  \
-             fi\n  [ \"$argument\" = rebase ] && seen=rebase\ndone\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\nfor argument in \"$@\"; do\n  case \"$argument\" in\n    \
+             *'immutable_heads() | root()'*) echo 'planted: the move is refused' >&2; exit 1 \
+             ;;\n  esac\ndone\nexec '{}' \"$@\"\n",
             real.display()
         ),
     )
@@ -844,12 +913,13 @@ fn install_jj_refusing_the_move(shim: &std::path::Path) {
 }
 
 #[test]
-fn a_rebase_whose_move_fails_after_its_shed_write_names_a_heading_held_twice_once() {
+fn a_rebase_whose_move_fails_after_its_shed_write_writes_nothing_and_its_rerun_names_a_heading_once()
+ {
     // Given: a release whose first parent is the trunk, a stale base the
     // rebase sheds in a write of its own before it moves; beta, whose
     // changelog's one `[Unreleased]` section holds `### Added` twice; an
-    // advanced upstream; and a `jj` that refuses the move, which comes after
-    // the shed write.
+    // advanced upstream; and a `jj` that refuses the read the move makes
+    // before it moves, which comes after the shed write.
     let lab = Lab::new();
     let release = "release/2026-08-04";
     lab.branch("feat/alpha", "alpha.txt", "alpha\n");
@@ -862,12 +932,13 @@ fn a_rebase_whose_move_fails_after_its_shed_write_names_a_heading_held_twice_onc
     lab.octopus(release, "feat/alpha", "feat/beta");
     let (home, _consumer) = release_test_home(&lab);
     lab.advance_upstream("upstream advance\n");
-    let before = commit_at(&lab, release);
+    let parents = release_parents(&lab, release);
+    let before = Untouched::read(&lab, &home);
     let shim = tempfile::tempdir().expect("create the shim directory");
     install_jj_refusing_the_move(shim.path());
 
-    // When: the rebase sheds the trunk parent, writing the release, and its
-    // move fails before the re-describe writes.
+    // When: the rebase stages the shed of the trunk parent, and its move
+    // fails before the re-describe.
     let output = release_command(
         &lab,
         &home,
@@ -878,9 +949,11 @@ fn a_rebase_whose_move_fails_after_its_shed_write_names_a_heading_held_twice_onc
     .output()
     .expect("run knives release rebase");
 
-    // Then: the command exits with the failure, the release is the shed
-    // write, whose parents are its members alone, and one line names the
-    // file and the heading, for that release.
+    // Then: the command exits with the failure and says it wrote nothing:
+    // the shed write is no visible commit, the release keeps its three
+    // parents, every bookmark and the ledger are as they were, origin holds
+    // no edit ref it did not hold, and no line of the shed write's held
+    // report prints, the heading's line among it.
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
@@ -889,17 +962,36 @@ fn a_rebase_whose_move_fails_after_its_shed_write_names_a_heading_held_twice_onc
         "stdout: {stdout}\nstderr: {stderr}"
     );
     assert!(stderr.contains("planted: the move is refused"), "{stderr}");
-    assert_ne!(commit_at(&lab, release), before, "{stdout}");
+    assert!(
+        stderr.contains("wrote nothing: no bookmark moved and no event was appended"),
+        "{stderr}"
+    );
+    assert_eq!(
+        Untouched::read(&lab, &home),
+        before,
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert_eq!(release_parents(&lab, release), parents, "{stdout}");
+    assert!(!stdout.contains("abandoned"), "{stdout}");
+    assert!(!stdout.contains("[Unreleased] holds"), "{stdout}");
+
+    // When: the same rebase runs again, with jj answering that read.
+    let rerun = knives_release(&lab, &home, &["rebase", "main@upstream"]);
+
+    // Then: it sheds the trunk parent and moves the members, and one line
+    // names the file and the heading, for the release it wrote.
+    let stdout = String::from_utf8_lossy(&rerun.stdout);
+    assert!(
+        rerun.status.success(),
+        "stdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&rerun.stderr)
+    );
     assert_eq!(
         release_parents(&lab, release),
         vec![commit_at(&lab, "feat/alpha"), commit_at(&lab, "feat/beta")],
         "{stdout}"
     );
-    assert_eq!(
-        stdout.matches("[Unreleased] holds").count(),
-        1,
-        "stdout: {stdout}\nstderr: {stderr}"
-    );
+    assert_eq!(stdout.matches("[Unreleased] holds").count(), 1, "{stdout}");
     assert!(
         stdout.contains(
             "  CHANGELOG.md: [Unreleased] holds `### Added` twice; knives changed no line for \
@@ -912,13 +1004,28 @@ fn a_rebase_whose_move_fails_after_its_shed_write_names_a_heading_held_twice_onc
 /// A release of alpha and beta whose first parent is the trunk, a stale base
 /// the rebase sheds in a write of its own before it moves, its message a
 /// block naming all three parents; an advanced upstream; and a rule a person
-/// stated that pins alpha, so jj refuses the move, which comes after the
-/// shed write. Then `knives release rebase main@upstream`. Returns the lab,
-/// the release before the rebase, the trunk parent's line and the rebase's
+/// stated that pins alpha, so the move refuses, which comes after the shed
+/// write. Then `knives release rebase main@upstream`. Returns the lab, the
+/// release before the rebase, the trunk parent's line and the rebase's
 /// output.
 fn shed_then_a_refused_move(
     release: &str,
 ) -> (Lab, knives::ids::CommitId, String, std::process::Output) {
+    let (lab, before, trunk_line, output, _) = shed_then_a_refused_move_untouched(release);
+    (lab, before, trunk_line, output)
+}
+
+/// [`shed_then_a_refused_move`], with what the rebase left as it found it
+/// ([`Untouched`]), read before it and after it.
+fn shed_then_a_refused_move_untouched(
+    release: &str,
+) -> (
+    Lab,
+    knives::ids::CommitId,
+    String,
+    std::process::Output,
+    (Untouched, Untouched),
+) {
     let lab = Lab::new();
     lab.branch("feat/alpha", "alpha.txt", "alpha\n");
     lab.branch("feat/beta", "beta.txt", "beta\n");
@@ -958,8 +1065,10 @@ fn shed_then_a_refused_move(
         ),
     ]);
     let before = commit_at(&lab, release);
+    let untouched = Untouched::read(&lab, &home);
     let output = knives_release(&lab, &home, &["rebase", "main@upstream"]);
-    (lab, before, trunk_line, output)
+    let after = Untouched::read(&lab, &home);
+    (lab, before, trunk_line, output, (untouched, after))
 }
 
 /// The message and the parents of the commit `release` names, printed with
@@ -979,38 +1088,45 @@ fn message_and_parents(
 }
 
 #[test]
-fn a_rebase_whose_move_fails_after_its_shed_write_leaves_a_true_parent_block() {
-    // Given/When: the rebase sheds the trunk parent, writing the release,
-    // and jj refuses its move.
+fn a_rebase_whose_move_is_refused_after_its_shed_write_leaves_the_release_and_its_true_block() {
+    // Given/When: the rebase stages the shed of the trunk parent, and the
+    // rule refuses its move.
     let release = "release/2026-08-04";
-    let (lab, before, trunk_line, output) = shed_then_a_refused_move(release);
+    let (lab, before, trunk_line, output, (untouched, after)) =
+        shed_then_a_refused_move_untouched(release);
     let (message, parents) = message_and_parents(&lab, release, &output);
     let (alpha, beta) = (commit_at(&lab, "feat/alpha"), commit_at(&lab, "feat/beta"));
 
-    // Then: the command fails, and the release is the shed write, whose
-    // parents are its members alone.
-    assert_eq!(output.status.code(), Some(3));
+    // Then: the command fails naming the pinned member and says it wrote
+    // nothing. The shed write is no visible commit, every bookmark and the
+    // ledger are as they were, and origin holds no edit ref it did not hold:
+    // the release is still the commit it was, on the trunk, alpha and beta,
+    // with its block of all three parents, true of them. No line of the shed
+    // write's held report prints.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(3), "{stderr}");
     assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains(&format!("Commit {} is immutable", alpha.short())),
-        "jj refused the move"
+        stderr.contains(&format!("Commit {} is immutable", alpha.short())),
+        "the rule refused the move: {stderr}"
     );
-    assert_ne!(commit_at(&lab, release), before);
-    assert_eq!(parents, [alpha.clone(), beta.clone()]);
-    // And: its parent block is true of those parents: the trunk's line is
-    // gone, and the write's paragraph follows the block.
+    assert!(
+        stderr.contains("wrote nothing: no bookmark moved and no event was appended"),
+        "{stderr}"
+    );
+    assert_eq!(after, untouched, "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(commit_at(&lab, release), before);
+    assert_eq!(parents, [commit_at(&lab, "main@origin"), alpha, beta]);
     assert!(
         knives::commands::release::read_parent_block(&message, &parents).is_true(),
         "{message}"
     );
-    assert!(!message.contains(&trunk_line), "{message}");
-    assert_eq!(
-        message,
-        format!(
-            "release: {release}\n\nparent {alpha} from feat/alpha\nparent {beta} from \
-             feat/beta\n\nshed 1 stale base parent(s)"
-        )
+    assert!(message.contains(&trunk_line), "{message}");
+    assert!(
+        !message.contains("shed 1 stale base parent(s)"),
+        "{message}"
     );
+    assert!(!stdout.contains("abandoned"), "{stdout}");
 }
 
 #[test]
@@ -1085,237 +1201,6 @@ fn every_writer_leaves_a_true_parent_block() {
     // When/Then: the shed write, left as the release by a move jj refused.
     let (lab, _before, _trunk_line, output) = shed_then_a_refused_move(release);
     assert_true_block(&lab, (release, "the shed write"), &output, 3);
-}
-
-/// Put a `jj` in `shim`, ahead of the real one on `PATH`, that moves the
-/// release on `jj rebase -b` as asked, then tags the release it moved in
-/// `work`. jj's default rule pins a tagged commit, so the re-describe that
-/// follows the move refuses to rewrite it. Every other call reaches the
-/// real `jj`.
-fn install_jj_pinning_the_moved_release(
-    shim: &std::path::Path,
-    work: &std::path::Path,
-    release: &str,
-) {
-    let real = std::env::split_paths(&std::env::var_os("PATH").expect("PATH is set"))
-        .map(|directory| directory.join("jj"))
-        .find(|candidate| candidate.is_file())
-        .expect("find jj on PATH");
-    let (real, work) = (real.display(), work.display());
-    let jj = shim.join("jj");
-    std::fs::write(
-        &jj,
-        format!(
-            "#!/bin/sh\nseen=\nfor argument in \"$@\"; do\n  if [ \"$seen\" = rebase ] && [ \
-             \"$argument\" = -b ]; then\n    '{real}' \"$@\" || exit\n    exec '{real}' \
-             --repository '{work}' tag set planted-pin -r '{release}'\n  fi\n  [ \"$argument\" \
-             = rebase ] && seen=rebase\ndone\nexec '{real}' \"$@\"\n"
-        ),
-    )
-    .expect("write the jj shim");
-    let mut permissions = std::fs::metadata(&jj)
-        .expect("read the jj shim's permissions")
-        .permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(&jj, permissions).expect("make the jj shim executable");
-}
-
-#[test]
-fn a_rebase_whose_re_describe_fails_after_its_move_names_a_heading_held_twice_once() {
-    // Given: a release whose parents are its members alone, so the rebase
-    // writes nothing before it moves; beta, whose changelog's one
-    // `[Unreleased]` section holds `### Added` twice; an advanced upstream;
-    // and a `jj` that tags the release once it moved it, so the re-describe
-    // after the move fails.
-    let lab = Lab::new();
-    let release = "release/2026-08-04";
-    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
-    lab.branch(
-        "feat/beta",
-        "CHANGELOG.md",
-        "# Changelog\n\n## [Unreleased]\n\n### Added\n\n- Beta's addition.\n\n### Added\n\n\
-         - An earlier addition.\n",
-    );
-    lab.jj_work(["new", "-r", "feat/alpha", "-r", "feat/beta", "-m", release]);
-    lab.jj_work(["bookmark", "create", release, "-r", "@"]);
-    lab.jj_work(["new"]);
-    let (home, _consumer) = release_test_home(&lab);
-    lab.advance_upstream("upstream advance\n");
-    let before = release_parents(&lab, release);
-    let shim = tempfile::tempdir().expect("create the shim directory");
-    install_jj_pinning_the_moved_release(shim.path(), &lab.work, release);
-
-    // When: the rebase moves the release, and the re-describe refuses it.
-    let output = release_command(
-        &lab,
-        &home,
-        ReleaseOutput::Text,
-        &["rebase", "main@upstream"],
-    )
-    .env("PATH", path_with_gh_shim(shim.path()))
-    .output()
-    .expect("run knives release rebase");
-
-    // Then: the command exits with the failure; the release is the one the
-    // move left, on the moved members and never re-described; and one line
-    // names the file and the heading, for that release.
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(
-        output.status.code(),
-        Some(3),
-        "stdout: {stdout}\nstderr: {stderr}"
-    );
-    assert!(stderr.contains("pinned by tag planted-pin"), "{stderr}");
-    let moved = vec![commit_at(&lab, "feat/alpha"), commit_at(&lab, "feat/beta")];
-    assert_eq!(release_parents(&lab, release), moved, "{stdout}");
-    assert!(
-        moved.iter().all(|member| !before.contains(member)),
-        "{stdout}"
-    );
-    assert!(
-        !lab.revision(&lab.work, release, "description")
-            .contains("rebased onto"),
-        "{stdout}"
-    );
-    assert_eq!(
-        stdout.matches("[Unreleased] holds").count(),
-        1,
-        "stdout: {stdout}\nstderr: {stderr}"
-    );
-    assert!(
-        stdout.contains(
-            "  CHANGELOG.md: [Unreleased] holds `### Added` twice; knives changed no line for \
-             it; join them by hand before you push\n"
-        ),
-        "{stdout}"
-    );
-}
-
-/// Put a `jj` in `shim`, ahead of the real one on `PATH`, that moves the
-/// release on `jj rebase -b` as asked, then adds in `work` an operation
-/// concurrent with the move: made at the operation before it, it sets
-/// `release` to `elsewhere`. The next opening merges the two, so the name
-/// `release` is conflicted and a read of it fails. Every other call reaches
-/// the real `jj`.
-fn install_jj_conflicting_the_moved_name(
-    shim: &std::path::Path,
-    work: &std::path::Path,
-    release: &str,
-    elsewhere: &str,
-) {
-    let real = std::env::split_paths(&std::env::var_os("PATH").expect("PATH is set"))
-        .map(|directory| directory.join("jj"))
-        .find(|candidate| candidate.is_file())
-        .expect("find jj on PATH");
-    let (real, work) = (real.display(), work.display());
-    let jj = shim.join("jj");
-    std::fs::write(
-        &jj,
-        format!(
-            "#!/bin/sh\nseen=\nfor argument in \"$@\"; do\n  if [ \"$seen\" = rebase ] && [ \
-             \"$argument\" = -b ]; then\n    before=$('{real}' --repository '{work}' \
-             --ignore-working-copy op log --limit 1 --no-graph -T id) || exit\n    '{real}' \
-             \"$@\" || exit\n    exec '{real}' --repository '{work}' --ignore-working-copy \
-             --at-op \"$before\" bookmark set '{release}' -r '{elsewhere}' --allow-backwards\n  \
-             fi\n  [ \"$argument\" = rebase ] && seen=rebase\ndone\nexec '{real}' \"$@\"\n"
-        ),
-    )
-    .expect("write the jj shim");
-    let mut permissions = std::fs::metadata(&jj)
-        .expect("read the jj shim's permissions")
-        .permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(&jj, permissions).expect("make the jj shim executable");
-}
-
-#[test]
-fn a_rebase_whose_moved_name_is_conflicted_keeps_a_pushed_release_and_names_the_moved_headings() {
-    // Given: two releases of alpha and beta, each with the trunk as its
-    // first parent, so the rebase sheds it in a write of its own before it
-    // moves; the older one pushed, which the move rewrites; beta, whose
-    // changelog's one `[Unreleased]` section holds `### Added` twice; an
-    // upstream advance that adds release notes holding `### Added` twice
-    // too, so the tree the move leaves names two files and the shed's tree
-    // names one; and a `jj` that, after the move, sets the release's name
-    // elsewhere in an operation concurrent with it, so a read of the name
-    // after the move fails.
-    let lab = Lab::new();
-    let (older_name, release) = ("release/2026-08-04", "release/2026-08-05");
-    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
-    lab.branch(
-        "feat/beta",
-        "CHANGELOG.md",
-        "# Changelog\n\n## [Unreleased]\n\n### Added\n\n- Beta's addition.\n\n### Added\n\n\
-         - An earlier addition.\n",
-    );
-    lab.octopus(older_name, "feat/alpha", "feat/beta");
-    lab.push_branch(older_name);
-    lab.octopus(release, "feat/alpha", "feat/beta");
-    let older = commit_at(&lab, older_name);
-    let (home, _consumer) = release_test_home(&lab);
-    lab.upstream_trunk_file(
-        "RELEASE_NOTES.md",
-        "# Release notes\n\n## [Unreleased]\n\n### Added\n\n- A trunk note.\n\n### Added\n\n\
-         - Another trunk note.\n",
-    );
-    let shim = tempfile::tempdir().expect("create the shim directory");
-    install_jj_conflicting_the_moved_name(shim.path(), &lab.work, release, "feat/alpha");
-
-    // When: the rebase sheds the trunk parent, writing the release, moves
-    // it, and reads the release the move left.
-    let output = release_command(
-        &lab,
-        &home,
-        ReleaseOutput::Text,
-        &["rebase", "main@upstream"],
-    )
-    .env("PATH", path_with_gh_shim(shim.path()))
-    .output()
-    .expect("run knives release rebase");
-
-    // Then: the command exits with the failure; the pushed older release is
-    // back on its commit, and said so; and the headings that print are those
-    // of the tree the move left, one line for each of its two files, not
-    // those of the shed's tree.
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(
-        output.status.code(),
-        Some(3),
-        "stdout: {stdout}\nstderr: {stderr}"
-    );
-    assert!(
-        stderr.contains(&format!("Name `{release}` is conflicted")),
-        "{stderr}"
-    );
-    assert_eq!(
-        commit_at(&lab, older_name),
-        older,
-        "stdout: {stdout}\nstderr: {stderr}"
-    );
-    assert!(
-        stdout.contains(&format!(
-            "demo: {older_name} stays at {}: it is pushed or published, and a rebase moves \
-             only the release in hand and its members\n",
-            older.short()
-        )),
-        "{stdout}"
-    );
-    assert_eq!(stdout.matches("[Unreleased] holds").count(), 2, "{stdout}");
-    for file in ["CHANGELOG.md", "RELEASE_NOTES.md"] {
-        assert!(
-            stdout.contains(&format!(
-                "  {file}: [Unreleased] holds `### Added` twice; knives changed no line for it; \
-                 join them by hand before you push\n"
-            )),
-            "{stdout}"
-        );
-    }
-    assert!(
-        !stdout.contains("could not read the release logs"),
-        "{stdout}"
-    );
 }
 
 /// Every event the fork's ledger records about `name`, oldest first.
@@ -2228,10 +2113,13 @@ fn the_rebase_rule_keeps_upstreams_tags_and_the_trunks_pinned() {
         ("main@upstream", "on-upstream-trunk"),
         ("main@origin", "on-origin-trunk"),
     ] {
-        // When: the release rebase's one `jj rebase` is pointed at it.
+        // When: the release rebase's move is pointed at it.
         let before = commit_at(&lab, source);
         let destination = commit_at(&lab, destination);
-        let refused = knives::jj::rebase_branch_onto(&lab.work, source, &destination, Some(&rule));
+        let refused = knives::jj::Stage::new(&lab.work).rebase_branch_onto(
+            (&before, &destination),
+            (Some(&rule), "knives: move under the rebase rule"),
+        );
 
         // Then: the rule the rebase runs under still refuses it.
         let error = refused.expect_err(source);
@@ -2274,12 +2162,10 @@ fn the_rebase_rule_pins_origins_trunk_by_name() {
     let rule = knives::config::RepoEntry::new("u", "o").rebase_immutable_heads();
     let before = commit_at(&lab, "main@origin");
 
-    // When: the release rebase's one `jj rebase` is pointed at it.
-    let refused = knives::jj::rebase_branch_onto(
-        &lab.work,
-        "main@origin",
-        &commit_at(&lab, "on-origin-trunk"),
-        Some(&rule),
+    // When: the release rebase's move is pointed at it.
+    let refused = knives::jj::Stage::new(&lab.work).rebase_branch_onto(
+        (&before, &commit_at(&lab, "on-origin-trunk")),
+        (Some(&rule), "knives: move under the rebase rule"),
     );
 
     // Then: the rule the rebase runs under refuses it.

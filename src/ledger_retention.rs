@@ -5,19 +5,18 @@
 //! its commit under a ref of its own in the fork's checkout,
 //! `refs/knives/{cuts,edits,adopts}/<full commit id>` ([`Namespace`]), and the
 //! command pushes that ref to the fork's publish remote under the same name
-//! before it appends the write's event ([`Publication::publish`]), so no
-//! write that the ledger records lives in one clone only. The publish remote
+//! before it appends the write's event ([`Publication::push`]), so no write
+//! that the ledger records lives in one clone only. The publish remote
 //! is where every clone of the fork fetches from, as `git notes` keeps its
 //! notes under a ref namespace of its own that the tool pushes on purpose;
 //! the ledger's own repository maps `refs/knives/*` to machine refs, and no
 //! clone of the fork fetches from it.
-//! Every recording command but the rebase splits this into a local
-//! [`Publication::root`] under the fork lock and a [`Publication::push`]
-//! without it: the cuts, `cut --at`, a fixed branch's record, `--corrects`,
-//! `adopt` and the membership edits. Their second locked pass rechecks the
-//! write before any bookmark moves or event is appended. The immediate
-//! [`Publication::publish`] keeps both steps together for the rebase, which
-//! still publishes inside its transaction.
+//! Every recording command splits this into a local [`Publication::root`]
+//! under the fork lock and a [`Publication::push`] without it: the cuts,
+//! `cut --at`, a fixed branch's record, `--corrects`, `adopt`, the
+//! membership edits, and `release rebase` with its drop of landed members.
+//! Their second locked pass rechecks the write before any bookmark moves or
+//! event is appended.
 //!
 //! knives' own fetch of the fork takes those refs back from the publish
 //! remote ([`crate::jj::fetch_all`]): into a staging namespace of their own
@@ -148,7 +147,7 @@ impl PublishedWrite {
     }
 }
 
-/// Every write this process published ([`Publication::publish`]).
+/// Every write this process published ([`Publication::push`]).
 static PUBLISHED: Mutex<BTreeSet<PublishedWrite>> = Mutex::new(BTreeSet::new());
 
 /// [`PUBLISHED`], held. A writer that panicked holding it left a whole set
@@ -186,29 +185,12 @@ impl<'a> Publication<'a> {
         }
     }
 
-    /// Publish `commit`, a write of this publication's namespace: make its
-    /// local root as [`backfill`] makes one, create-only ([`retain`]), then
-    /// push that ref to the publish remote under the same name, never forced
-    /// ([`crate::ledger_git::push_ref`]). A remote that already holds the ref
-    /// at that commit takes the push as a success; one that holds it at
-    /// another commit, refuses it, or cannot be reached is a
-    /// [`PublishError::Refused`], as is a checkout with no remote of that
-    /// name. A checkout that is not a git repository, a commit it does not
-    /// hold, and a local root at another commit are a
-    /// [`PublishError::Retain`].
-    ///
-    /// The write is then one this process published, which the writer asks
-    /// before it appends the event that records it ([`before_record`]), and a
-    /// second publish of it pushes nothing. Every recording command publishes
-    /// a write before the operation that moves a bookmark to it is committed,
-    /// so a refusal leaves every bookmark where it was.
-    pub fn publish(&self, commit: &CommitId) -> Result<(), PublishError> {
-        self.root(commit)?;
-        self.push(commit)
-    }
-
-    /// Make a write's create-only local root under the fork's lock. This
-    /// needs only the stored object, not a visible commit or a published op.
+    /// Make the local root of `commit`, a write of this publication's
+    /// namespace, under the fork's lock, as [`backfill`] makes one,
+    /// create-only ([`retain`]). This needs only the stored object, not a
+    /// visible commit or a published operation. A checkout that is not a git
+    /// repository, a commit it does not hold, and a local root at another
+    /// commit are a [`PublishError::Retain`].
     pub fn root(&self, commit: &CommitId) -> Result<(), PublishError> {
         let anchor = commit.as_str();
         if !retain(self.checkout, self.namespace, anchor).map_err(PublishError::Retain)? {
@@ -217,8 +199,18 @@ impl<'a> Publication<'a> {
         Ok(())
     }
 
-    /// Push a rooted write with no fork lock held, then authorize its event.
-    /// A remote already holding this ref at this commit is a success.
+    /// Push the rooted write `commit` to the publish remote under the same
+    /// name, never forced ([`crate::ledger_git::push_ref`]), with no fork
+    /// lock held. A remote that already holds the ref at that commit takes
+    /// the push as a success; one that holds it at another commit, refuses
+    /// it, or cannot be reached is a [`PublishError::Refused`], as is a
+    /// checkout with no remote of that name.
+    ///
+    /// The write is then one this process published, which the writer asks
+    /// before it appends the event that records it ([`before_record`]), and a
+    /// second push of it pushes nothing. Every recording command pushes a
+    /// write before any operation that moves a bookmark to it is committed,
+    /// so a refusal leaves every bookmark where it was.
     pub fn push(&self, commit: &CommitId) -> Result<(), PublishError> {
         let anchor = commit.as_str();
         let key = PublishedWrite::new(self.checkout, self.remote, self.namespace, anchor);
@@ -238,8 +230,8 @@ impl<'a> Publication<'a> {
     }
 }
 
-/// Why a write was not published ([`Publication::publish`]), and so not
-/// recorded.
+/// Why a write was not published ([`Publication::root`],
+/// [`Publication::push`]), and so not recorded.
 ///
 /// Its text says what the refusal left: no event, and every bookmark where
 /// it was before the command, as each recording command publishes a write
@@ -306,7 +298,7 @@ fn absent(anchor: &str) -> String {
 /// Before a writer that publishes to `remote` appends `entry`: where the
 /// entry records a release write ([`release_anchor`]), the write's local
 /// root must hold ([`retain`]) and the write must be one this process
-/// published to `remote` under that ref ([`Publication::publish`]).
+/// published to `remote` under that ref ([`Publication::push`]).
 /// Otherwise nothing is appended: a failed ref write or a write no command
 /// published must not leave a durable record claiming that its commit was
 /// recorded, and kept where every clone can fetch it.
@@ -374,7 +366,7 @@ pub(crate) struct Taken {
 /// [`create_root`]): a root already at the remote's commit stays as it is,
 /// and one at another commit is kept and reported. A staged ref is taken
 /// only where it is at the commit its name names, as each recording command
-/// publishes one ([`Publication::publish`]); any other is reported and left.
+/// roots one ([`Publication::root`]); any other is reported and left.
 /// Staged refs and local roots are read in one listing. A plain root needs
 /// no update process when it already exists. Missing or symbolic roots
 /// still use the create-only check, which never overwrites a concurrent

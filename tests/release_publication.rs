@@ -5,7 +5,9 @@
 //! write's commit with a plain fetch of those refs, right after the write is
 //! recorded. A push the remote refuses appends no event and leaves every
 //! bookmark where it was before the command, and the same command records
-//! the write once the remote takes the push.
+//! the write once the remote takes the push. A write whose fork another
+//! writer changed during its push moves nothing and appends nothing, and
+//! says the same command can run again.
 
 #![allow(
     clippy::expect_used,
@@ -22,8 +24,9 @@ use std::path::Path;
 use knives::ids::{BookmarkRef, CommitId};
 use knives::ledger::Entry;
 use lab::{
-    Lab, REFUSED_BY_HOOK, commit_at, git_output, home_after_first_cut, knives_release,
-    ledger_entries as entries, refuse_knives_refs, release_parents, release_test_home, text,
+    Lab, REFUSED_BY_HOOK, commit_at, extend_branch, git_output, home_after_first_cut,
+    knives_release, knives_start, ledger_entries as entries, refuse_knives_refs, release_parents,
+    release_test_home, text,
 };
 
 const RELEASE: &str = "release/2026-08-04";
@@ -372,12 +375,12 @@ fn knives_fetch_refuses_a_symbolic_local_root_without_overwriting_it() {
 }
 
 #[test]
-fn a_rebase_whose_push_is_refused_puts_back_every_bookmark_it_moved_and_keeps_another_operation() {
+fn a_rebase_whose_push_is_refused_moves_no_bookmark_and_keeps_another_operation() {
     // Given: a recorded cut of alpha and beta, an advanced upstream, and a
     // publish remote whose pre-receive hook refuses every `refs/knives/*`
     // ref after it makes, once, an operation of its own in the work
-    // checkout: a bookmark `elsewhere` at the trunk, made while the rebase
-    // runs, between its move and the operation that would record it.
+    // checkout: a bookmark `elsewhere` at the trunk, made while the rebase's
+    // writes are staged and pushed.
     let lab = Lab::new();
     lab.branch("feat/alpha", "alpha.txt", "alpha\n");
     lab.branch("feat/beta", "beta.txt", "beta\n");
@@ -387,38 +390,37 @@ fn a_rebase_whose_push_is_refused_puts_back_every_bookmark_it_moved_and_keeps_an
     let marker = lab.temp_path().join("hook-made-its-operation");
     let hook = refuse_knives_refs(
         &lab.temp_origin(),
-        &format!(
-            "  if [ ! -e '{marker}' ]; then\n    touch '{marker}'\n    ( unset GIT_DIR \
-             GIT_QUARANTINE_PATH GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES; jj \
-             --repository '{work}' --ignore-working-copy bookmark create elsewhere -r {trunk} \
-             >/dev/null 2>&1 )\n  fi",
-            marker = marker.display(),
-            work = lab.work_path().display(),
-            trunk = trunk.as_str(),
+        &lab::jj_once_from_hook(
+            lab.work_path(),
+            &marker,
+            &format!("bookmark create elsewhere -r {trunk}"),
         ),
     );
     let bookmarks = local_bookmarks(&lab);
     let recorded = entries(&home).len();
+    let operations = lab::operation_ids(lab.work_path()).len();
 
     // When: the release is rebased onto the advanced upstream.
     let refused = knives_release(&lab, &home, &["rebase", "main@upstream"]);
 
-    // Then: it exits 3, appends no event, and says that the rebase is put
-    // back; every bookmark it moved, the release's and its members', is
-    // where it was before it, no change is divergent, and the bookmark the
-    // other operation made in between is kept.
+    // Then: it exits 3 and appends no event, naming the refused push; no
+    // bookmark moved, the release's and its members' among them, and no
+    // change is divergent; the bookmark the other operation made is kept;
+    // and the rebase published no operation of its own, so it has nothing
+    // to put back.
     let out = text(&refused);
     assert_eq!(refused.status.code(), Some(3), "{out}");
     assert!(marker.exists(), "the hook made no operation: {out}");
     assert_eq!(entries(&home).len(), recorded, "{out}");
     for expected in [
-        "is put back, so every bookmark it moved is where it was before it",
         "was not published to origin",
         "refs/knives/edits/",
         REFUSED_BY_HOOK,
+        "no event was appended, and every bookmark is where it was before this command",
     ] {
         assert!(out.contains(expected), "{expected}\n{out}");
     }
+    assert!(!out.contains("put back"), "{out}");
     let mut after = local_bookmarks(&lab);
     let elsewhere = BookmarkRef::Local(knives::ids::BranchName::new("elsewhere"));
     let kept = after
@@ -430,15 +432,21 @@ fn a_rebase_whose_push_is_refused_puts_back_every_bookmark_it_moved_and_keeps_an
     let divergent = knives::jj::commits_matching(lab.work_path(), "divergent()")
         .expect("read divergent commits");
     assert!(divergent.is_empty(), "{divergent:?}\n{out}");
+    assert_eq!(
+        lab::operation_ids(lab.work_path()).len(),
+        operations + 1,
+        "only the hook's operation is new: {out}"
+    );
 
     // When: the hook is removed, the other bookmark too, and the same
-    // command runs again.
+    // command runs again at once.
     std::fs::remove_file(&hook).expect("remove the hook");
     lab.jj_work(["bookmark", "delete", "elsewhere"]);
     let rebased = knives_release(&lab, &home, &["rebase", "main@upstream"]);
 
     // Then: it rebases the release and records the write, published under
-    // its edit ref.
+    // its edit ref, although its writes may be the very commits the refused
+    // run staged.
     assert!(rebased.status.success(), "{}", text(&rebased));
     let written = commit_at(&lab, RELEASE);
     let event = newest_event(&home);
@@ -465,15 +473,15 @@ fn a_rebase_whose_push_is_refused_puts_back_every_bookmark_it_moved_and_keeps_an
 }
 
 #[test]
-fn a_rebase_whose_push_is_refused_past_a_merge_operation_puts_back_every_bookmark_it_moved() {
-    // Given: a recorded cut of alpha and beta, an advanced upstream, and a
-    // publish remote whose pre-receive hook refuses every `refs/knives/*`
-    // ref after it makes, once, an operation of its own in the work
-    // checkout: a bookmark `elsewhere` at the trunk, made with `jj
-    // --at-operation` on the operation that checkout was at before the
-    // rebase, as a session that loaded the repository then would make it.
-    // The next load of the checkout reconciles it with the rebase's own
-    // operations into an operation that merges both.
+fn a_rebase_whose_push_is_refused_past_a_merge_operation_moves_no_bookmark() {
+    // Given: a recorded cut of alpha and beta, an advanced upstream, a
+    // bookmark `marker` made after the operation `loaded`, and a publish
+    // remote whose pre-receive hook refuses every `refs/knives/*` ref after
+    // it makes, once, an operation of its own in the work checkout: a
+    // bookmark `elsewhere` at the trunk, made with `jj --at-operation` on
+    // `loaded`, as a session that loaded the repository then would make it.
+    // The next load of the checkout reconciles it with the operation that
+    // made `marker` into an operation that merges both.
     let lab = Lab::new();
     lab.branch("feat/alpha", "alpha.txt", "alpha\n");
     lab.branch("feat/beta", "beta.txt", "beta\n");
@@ -484,17 +492,14 @@ fn a_rebase_whose_push_is_refused_past_a_merge_operation_puts_back_every_bookmar
         .into_iter()
         .next()
         .expect("the op log has a head");
+    lab.jj_work(["bookmark", "create", "marker", "-r", trunk.as_str()]);
     let marker = lab.temp_path().join("hook-made-its-operation");
     refuse_knives_refs(
         &lab.temp_origin(),
-        &format!(
-            "  if [ ! -e '{marker}' ]; then\n    touch '{marker}'\n    ( unset GIT_DIR \
-             GIT_QUARANTINE_PATH GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES; jj \
-             --repository '{work}' --ignore-working-copy --at-operation {loaded} bookmark create \
-             elsewhere -r {trunk} >/dev/null 2>&1 )\n  fi",
-            marker = marker.display(),
-            work = lab.work_path().display(),
-            trunk = trunk.as_str(),
+        &lab::jj_once_from_hook(
+            lab.work_path(),
+            &marker,
+            &format!("--at-operation {loaded} bookmark create elsewhere -r {trunk}"),
         ),
     );
     let bookmarks = local_bookmarks(&lab);
@@ -505,10 +510,11 @@ fn a_rebase_whose_push_is_refused_past_a_merge_operation_puts_back_every_bookmar
     let refused = knives_release(&lab, &home, &["rebase", "main@upstream"]);
 
     // Then: it exits 3 and appends no event; the op log holds an operation
-    // that merges the hook's with the rebase's own; and the rebase is put
-    // back past it: every bookmark it moved, the release's and its
-    // members', is where it was before it, no change is divergent, and the
-    // bookmark the other operation made is kept.
+    // that merges the hook's with the one before it; and past it no
+    // bookmark moved, the release's and its members' among them, no change
+    // is divergent, the bookmark the other operation made is kept, and
+    // nothing is put back.
+    let mut after = local_bookmarks(&lab);
     let out = text(&refused);
     assert_eq!(refused.status.code(), Some(3), "{out}");
     assert!(marker.exists(), "the hook made no operation: {out}");
@@ -518,10 +524,10 @@ fn a_rebase_whose_push_is_refused_past_a_merge_operation_puts_back_every_bookmar
     );
     assert_eq!(entries(&home).len(), recorded, "{out}");
     assert!(
-        out.contains("is put back, so every bookmark it moved is where it was before it"),
+        out.contains("no event was appended, and every bookmark is where it was"),
         "{out}"
     );
-    let mut after = local_bookmarks(&lab);
+    assert!(!out.contains("put back"), "{out}");
     let elsewhere = BookmarkRef::Local(knives::ids::BranchName::new("elsewhere"));
     let kept = after
         .iter()
@@ -694,4 +700,302 @@ fn a_dated_cut_whose_name_another_writer_makes_during_its_push_writes_nothing() 
     ] {
         assert!(out.contains(&expected), "{expected}\n{out}");
     }
+}
+
+/// The one write origin holds under `refs/knives/edits/`: the edit a refused
+/// or changed-fork rebase pushed and no event records.
+fn published_edit(lab: &Lab) -> CommitId {
+    let reference = git_output(
+        &lab.temp_origin(),
+        ["for-each-ref", "--format=%(refname)", "refs/knives/edits/"],
+    );
+    CommitId::new(
+        reference
+            .strip_prefix("refs/knives/edits/")
+            .expect("the rebase's write was pushed"),
+    )
+}
+
+#[test]
+fn a_rebase_whose_release_another_writer_moves_during_its_push_moves_nothing_and_appends_nothing() {
+    // Given: a recorded cut of alpha and beta, an advanced upstream, and a
+    // hook that, before the publish remote takes the rebase's write, rewrites
+    // the release's metadata alone, as another writer would: the release then
+    // names a new commit of the same change, parents and tree, which every
+    // check of the rebase reads as it read the old one.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = home_after_first_cut(&lab);
+    lab.advance_upstream("upstream advance\n");
+    let before = commit_at(&lab, RELEASE);
+    let members = release_parents(&lab, RELEASE);
+    let events = entries(&home);
+    let marker = lab.temp_path().join("hook-reworded-release");
+    let hook = lab::take_knives_refs_after(
+        &lab.temp_origin(),
+        &lab::jj_once_from_hook(
+            lab.work_path(),
+            &marker,
+            &format!("metaedit --force-rewrite --ignore-immutable -r {RELEASE}"),
+        ),
+    );
+
+    // When: the rebase's push succeeds after the other writer moved the
+    // release.
+    let refused = knives_release(&lab, &home, &["rebase", "main@upstream"]);
+
+    // Then: it moves nothing and appends nothing: the release names the
+    // other writer's commit, on the members as they were, the members'
+    // bookmarks did not move, and the pushed write is no visible commit. It
+    // names the release's move and says the same command can run again.
+    let out = text(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    let after = commit_at(&lab, RELEASE);
+    assert_ne!(after, before, "{out}");
+    assert_eq!(release_parents(&lab, RELEASE), members, "{out}");
+    assert_eq!(
+        [commit_at(&lab, "feat/alpha"), commit_at(&lab, "feat/beta")],
+        [members[0].clone(), members[1].clone()],
+        "{out}"
+    );
+    assert_eq!(entries(&home), events, "{out}");
+    let written = published_edit(&lab);
+    assert!(!lab::is_visible(&lab, &written), "{out}");
+    for expected in [
+        format!(
+            "{RELEASE} names {} now, where it named {} before the push",
+            after.short(),
+            before.short()
+        ),
+        "moved no bookmark and appended no event".to_owned(),
+        "the same command can run again".to_owned(),
+    ] {
+        assert!(out.contains(&expected), "{expected}\n{out}");
+    }
+
+    // When: the hook is gone, the same rebase runs again.
+    std::fs::remove_file(hook).expect("remove the hook");
+    let rebased = knives_release(&lab, &home, &["rebase", "main@upstream"]);
+
+    // Then: it rebases the release and records a write other than the one
+    // the refused run pushed.
+    assert!(rebased.status.success(), "{}", text(&rebased));
+    assert_ne!(
+        newest_event(&home).evidence.first(),
+        Some(&written.to_string())
+    );
+    assert!(
+        knives::jj::Repo::open(lab.work_path())
+            .expect("open the work checkout")
+            .is_ancestor(&commit_at(&lab, "main@upstream"), &commit_at(&lab, RELEASE))
+            .expect("read ancestry"),
+        "{}",
+        text(&rebased)
+    );
+}
+
+#[test]
+fn a_rebase_whose_release_another_writer_tags_during_its_push_moves_nothing_and_appends_nothing() {
+    // Given: a recorded cut of alpha and beta, beta's changelog's one
+    // `[Unreleased]` section holding `### Added` twice; an advanced upstream;
+    // and a hook that, before the publish remote takes the rebase's write,
+    // tags the release, as a publishing step would.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch(
+        "feat/beta",
+        "CHANGELOG.md",
+        "# Changelog\n\n## [Unreleased]\n\n### Added\n\n- Beta's addition.\n\n### Added\n\n\
+         - An earlier addition.\n",
+    );
+    let (home, _consumer) = home_after_first_cut(&lab);
+    lab.advance_upstream("upstream advance\n");
+    let before = commit_at(&lab, RELEASE);
+    let bookmarks = local_bookmarks(&lab);
+    let events = entries(&home);
+    let marker = lab.temp_path().join("hook-tagged-release");
+    let hook = lab::take_knives_refs_after(
+        &lab.temp_origin(),
+        &lab::jj_once_from_hook(
+            lab.work_path(),
+            &marker,
+            &format!("tag set planted-pin -r {RELEASE}"),
+        ),
+    );
+
+    // When: the rebase's push succeeds after the release was tagged.
+    let refused = knives_release(&lab, &home, &["rebase", "main@upstream"]);
+
+    // Then: the second pass finds the release published and refuses, so the
+    // rebase moves nothing and appends nothing: every bookmark is where it
+    // was, the tag still names the release, and the pushed write is no
+    // visible commit. The report of the staged writes never prints.
+    let out = text(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert_eq!(local_bookmarks(&lab), bookmarks, "{out}");
+    assert_eq!(commit_at(&lab, "planted-pin"), before, "{out}");
+    assert_eq!(entries(&home), events, "{out}");
+    let written = published_edit(&lab);
+    assert!(!lab::is_visible(&lab, &written), "{out}");
+    for expected in [
+        format!(
+            "{RELEASE} is published (tag planted-pin names {}); rebasing it would move a \
+             published release",
+            before.short()
+        ),
+        "a check gave another answer".to_owned(),
+        "moved no bookmark and appended no event".to_owned(),
+        "the same command can run again".to_owned(),
+    ] {
+        assert!(out.contains(&expected), "{expected}\n{out}");
+    }
+    assert!(!out.contains("rebased onto"), "{out}");
+
+    // When: the tag and the hook are gone, the same rebase runs again.
+    std::fs::remove_file(hook).expect("remove the hook");
+    lab.jj_work(["tag", "delete", "planted-pin"]);
+    let rebased = knives_release(&lab, &home, &["rebase", "main@upstream"]);
+
+    // Then: it rebases the release, and one line names the file and the
+    // heading, for the release it wrote.
+    let stdout = String::from_utf8_lossy(&rebased.stdout);
+    assert!(rebased.status.success(), "{}", text(&rebased));
+    assert!(stdout.contains("rebased onto main@upstream"), "{stdout}");
+    assert_eq!(stdout.matches("[Unreleased] holds").count(), 1, "{stdout}");
+    assert!(
+        stdout.contains(
+            "  CHANGELOG.md: [Unreleased] holds `### Added` twice; knives changed no line for \
+             it; join them by hand before you push\n"
+        ),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn a_rebase_whose_member_another_writer_tags_during_its_push_moves_nothing_and_appends_nothing() {
+    // Given: a recorded cut of alpha and beta, an advanced upstream, a
+    // checkout that states no rule of its own, so the move runs under jj's
+    // own `immutable_heads()`, which holds every tag, and a hook that,
+    // before the publish remote takes the rebase's write, tags alpha's
+    // commit, which the move rewrites: alpha is immutable from then on.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = home_after_first_cut(&lab);
+    lab.advance_upstream("upstream advance\n");
+    let alpha = commit_at(&lab, "feat/alpha");
+    let bookmarks = local_bookmarks(&lab);
+    let events = entries(&home);
+    let marker = lab.temp_path().join("hook-tagged-member");
+    let _hook = lab::take_knives_refs_after(
+        &lab.temp_origin(),
+        &lab::jj_once_from_hook(
+            lab.work_path(),
+            &marker,
+            &format!("tag set planted-member -r {alpha}"),
+        ),
+    );
+
+    // When: the rebase's push succeeds after alpha's commit was tagged.
+    let refused = knives_release(&lab, &home, &["rebase", "main@upstream"]);
+
+    // Then: the landing refuses, naming the root the rule holds now: every
+    // bookmark is where it was, no event is appended, no change is
+    // divergent, and the pushed write is no visible commit.
+    let out = text(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert_eq!(local_bookmarks(&lab), bookmarks, "{out}");
+    assert_eq!(commit_at(&lab, "planted-member"), alpha, "{out}");
+    assert_eq!(entries(&home), events, "{out}");
+    let divergent = knives::jj::commits_matching(lab.work_path(), "divergent()")
+        .expect("read divergent commits");
+    assert!(divergent.is_empty(), "{divergent:?}\n{out}");
+    let written = published_edit(&lab);
+    assert!(!lab::is_visible(&lab, &written), "{out}");
+    for expected in [
+        format!(
+            "{} is immutable now: the immutable_heads() the rebase runs under, the one this \
+             checkout's jj config states, holds it",
+            alpha.short()
+        ),
+        "moved no bookmark and appended no event".to_owned(),
+        "the same command can run again".to_owned(),
+    ] {
+        assert!(out.contains(&expected), "{expected}\n{out}");
+    }
+}
+
+#[test]
+fn a_rebase_whose_copied_commit_is_tagged_during_its_push_moves_nothing_and_appends_nothing() {
+    // Given: the rule `knives start` writes, whose rule for the rebase holds
+    // no tag; an earlier release merge of alpha and beta that no bookmark
+    // names and no tag holds, which rests on alpha, so the move copies it;
+    // an advanced upstream; and a hook that, before the publish remote takes
+    // the rebase's write, tags that earlier merge, as a publishing step
+    // would. A rebase that reads it tagged abandons the copy its move makes.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    lab.octopus("release/2026-08-03", "feat/alpha", "feat/beta");
+    let earlier = commit_at(&lab, "release/2026-08-03");
+    let change = lab.revision(lab.work_path(), earlier.as_str(), "change_id");
+    lab.jj_work(["bookmark", "forget", "release/2026-08-03"]);
+    extend_branch(&lab, "feat/beta", "beta.txt", "beta two\n");
+    lab.octopus(RELEASE, "feat/alpha", "feat/beta");
+    let (home, _consumer) = release_test_home(&lab);
+    let started = knives_start(&lab, &home, "feat/gamma");
+    assert!(started.status.success(), "{}", text(&started));
+    lab.advance_upstream("upstream advance\n");
+    let bookmarks = local_bookmarks(&lab);
+    let events = entries(&home);
+    let marker = lab.temp_path().join("hook-tagged-earlier");
+    let hook = lab::take_knives_refs_after(
+        &lab.temp_origin(),
+        &lab::jj_once_from_hook(
+            lab.work_path(),
+            &marker,
+            &format!("tag set planted-earlier -r {earlier}"),
+        ),
+    );
+
+    // When: the rebase's push succeeds after the earlier merge was tagged.
+    let refused = knives_release(&lab, &home, &["rebase", "main@upstream"]);
+
+    // Then: the landing refuses, naming the tagged commit the move copied:
+    // every bookmark is where it was, the tag still names the earlier
+    // merge, no event is appended, and the pushed write is no visible
+    // commit.
+    let out = text(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert_eq!(local_bookmarks(&lab), bookmarks, "{out}");
+    assert_eq!(commit_at(&lab, "planted-earlier"), earlier, "{out}");
+    assert_eq!(entries(&home), events, "{out}");
+    let written = published_edit(&lab);
+    assert!(!lab::is_visible(&lab, &written), "{out}");
+    for expected in [
+        format!("what keeps or hides {} changed", earlier.short()),
+        "moved no bookmark and appended no event".to_owned(),
+        "the same command can run again".to_owned(),
+    ] {
+        assert!(out.contains(&expected), "{expected}\n{out}");
+    }
+
+    // When: the hook is gone, the same rebase runs again.
+    std::fs::remove_file(hook).expect("remove the hook");
+    let rebased = knives_release(&lab, &home, &["rebase", "main@upstream"]);
+
+    // Then: it rebases the release and abandons the copy its move made of
+    // the tagged merge: no visible commit but that merge carries its change.
+    assert!(rebased.status.success(), "{}", text(&rebased));
+    assert_eq!(
+        lab.revision(
+            lab.work_path(),
+            &format!("change_id({change}) ~ {}", earlier.as_str()),
+            "commit_id ++ \"\\n\"",
+        ),
+        "",
+        "{}",
+        text(&rebased)
+    );
 }
