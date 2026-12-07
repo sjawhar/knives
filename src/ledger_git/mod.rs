@@ -720,6 +720,50 @@ pub(crate) fn push_ref(directory: &Path, remote: &str, reference: &str) -> Resul
     }
 }
 
+/// Where git fetches `remote` of the checkout at `directory` from, and every
+/// URL it pushes `remote` to, each as git expands it with `insteadOf` and
+/// `pushInsteadOf`: `git remote get-url <remote>`, the URL a fetch reads,
+/// and `git remote get-url --push --all <remote>`, the URLs [`push_ref`]
+/// writes to.
+///
+/// git runs as [`push_ref`] runs it, in the checkout with the configuration
+/// a session hands git ([`with_session_config`]) and no terminal prompt, so
+/// the URL rules that expand the push expand these too. What git said
+/// where it cannot read them, as in a checkout with no remote of that name.
+pub(crate) fn remote_urls(directory: &Path, remote: &str) -> Result<RemoteUrls, GitError> {
+    let read = |options: &[&str]| -> Result<String, GitError> {
+        let mut command = crate::bind::git(directory);
+        with_session_config(&mut command);
+        command
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["remote", "get-url"])
+            .args(options)
+            .arg(remote);
+        let stdout = run(&mut command)?;
+        let said = String::from_utf8_lossy(&stdout).trim().to_owned();
+        if said.is_empty() {
+            return Err(output_error(&command, "a URL"));
+        }
+        Ok(said)
+    };
+    let fetch = read(&[])?;
+    let pushes = read(&["--push", "--all"])?;
+    Ok(RemoteUrls {
+        fetch,
+        push: pushes.lines().map(str::to_owned).collect(),
+    })
+}
+
+/// Where git fetches a remote from and pushes it to ([`remote_urls`]).
+#[derive(Debug)]
+pub(crate) struct RemoteUrls {
+    /// The URL a fetch of the remote reads: its first `url`.
+    pub(crate) fetch: String,
+    /// Every URL a push to the remote writes: each `pushurl`, else each
+    /// `url` as `pushInsteadOf` rewrites it. At least one.
+    pub(crate) push: Vec<String>,
+}
+
 /// Take up `machine`'s ref from `remote` into `repository`, a git directory
 /// that has committed nothing yet, when `remote` has it.
 ///

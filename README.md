@@ -124,7 +124,11 @@ A remote that already holds the ref at that commit is a success. A failed ref
 write or a refused push records nothing: the error names the commit, the
 remote, the ref and git's answer, and every bookmark is where it was before the
 command, as the commit is published before its bookmark moves, so the same
-command runs again once the remote takes the push. Every recording command,
+command runs again once the remote takes the push. A publish remote whose push
+URL, as git expands it, names another repository than its fetch URL is refused
+the same way before anything is pushed, naming the remote, its fetch URL and
+each push URL, since no clone that fetches from it would find the write there.
+Every recording command,
 `rebase` and its drop of landed members among them, makes and checks its
 write under the fork's lock without moving anything, lets the lock go for the
 push, then takes it again

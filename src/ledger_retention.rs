@@ -36,6 +36,7 @@ use serde::Serialize;
 use crate::bind;
 use crate::ids::CommitId;
 use crate::ledger::{Entry, Kind, Ledger};
+use crate::remote_url::{same_remote, without_userinfo};
 
 /// One fork's local backfill. An absent object is reported, not reconstructed.
 #[derive(Debug, Serialize)]
@@ -203,8 +204,15 @@ impl<'a> Publication<'a> {
     /// name, never forced ([`crate::ledger_git::push_ref`]), with no fork
     /// lock held. A remote that already holds the ref at that commit takes
     /// the push as a success; one that holds it at another commit, refuses
-    /// it, or cannot be reached is a [`PublishError::Refused`], as is a
-    /// checkout with no remote of that name.
+    /// it, or cannot be reached is a [`PublishError::Refused`].
+    ///
+    /// Before the push, the remote's fetch URL and push URLs are read as git
+    /// expands them ([`crate::ledger_git::remote_urls`]). A push URL that
+    /// names another repository than the fetch URL ([`same_remote`]) would
+    /// keep the write where no clone that fetches from the remote finds it,
+    /// so it is a [`PublishError::PushesElsewhere`], and URLs git cannot
+    /// read, as in a checkout with no remote of that name, are a
+    /// [`PublishError::UrlsUnread`]; either way nothing is pushed.
     ///
     /// The write is then one this process published, which the writer asks
     /// before it appends the event that records it ([`before_record`]), and a
@@ -217,6 +225,7 @@ impl<'a> Publication<'a> {
         if published().contains(&key) {
             return Ok(());
         }
+        self.pushes_where_it_fetches(commit)?;
         crate::ledger_git::push_ref(self.checkout, self.remote, &key.reference).map_err(
             |answer| PublishError::Refused {
                 commit: commit.clone(),
@@ -227,6 +236,29 @@ impl<'a> Publication<'a> {
         )?;
         published().insert(key);
         Ok(())
+    }
+
+    /// `Ok` where every URL git pushes the publish remote to names the
+    /// repository its fetch URL names ([`crate::ledger_git::remote_urls`],
+    /// [`same_remote`]), so a push of `commit` lands where every clone that
+    /// fetches from the remote finds it; otherwise the refusal of `commit`.
+    fn pushes_where_it_fetches(&self, commit: &CommitId) -> Result<(), PublishError> {
+        let read = crate::ledger_git::remote_urls(self.checkout, self.remote);
+        let urls = read.map_err(|error| PublishError::UrlsUnread {
+            commit: commit.clone(),
+            remote: self.remote.to_owned(),
+            answer: error.to_string(),
+        })?;
+        let (fetch, push) = (urls.fetch, urls.push);
+        if push.iter().all(|url| same_remote(url, &fetch)) {
+            return Ok(());
+        }
+        Err(PublishError::PushesElsewhere {
+            commit: commit.clone(),
+            remote: self.remote.to_owned(),
+            fetch,
+            push,
+        })
     }
 }
 
@@ -240,6 +272,25 @@ impl<'a> Publication<'a> {
 pub enum PublishError {
     /// The write's local root could not be made ([`retain`]).
     Retain(String),
+    /// The publish remote's fetch URL and push URLs could not be read
+    /// ([`crate::ledger_git::remote_urls`]), so nothing was pushed.
+    UrlsUnread {
+        commit: CommitId,
+        remote: String,
+        /// What git said, in its own words.
+        answer: String,
+    },
+    /// A push URL of the publish remote names another repository than its
+    /// fetch URL, so nothing was pushed: the write would be kept where no
+    /// clone that fetches from the remote finds it.
+    PushesElsewhere {
+        commit: CommitId,
+        remote: String,
+        /// The URL a fetch of the remote reads, as git expands it.
+        fetch: String,
+        /// Every URL a push to the remote writes, as git expands them.
+        push: Vec<String>,
+    },
     /// The publish remote did not take the push of the write's ref.
     Refused {
         commit: CommitId,
@@ -251,11 +302,36 @@ pub enum PublishError {
 }
 
 impl PublishError {
-    /// What went wrong: why the local root could not be made, or the write's
-    /// commit, the remote, the ref and git's answer.
+    /// What went wrong: why the local root could not be made; or the
+    /// write's commit and the remote, with why its URLs could not be read,
+    /// with each URL it fetches from and pushes to, or with the ref and
+    /// git's answer to its push. Each URL is shown without its userinfo
+    /// ([`without_userinfo`]), where a session's URL rules can put a token.
     fn facts(&self) -> String {
         match self {
             Self::Retain(why) => why.clone(),
+            Self::UrlsUnread {
+                commit,
+                remote,
+                answer,
+            } => format!(
+                "the write {commit} was not published to {remote}: its fetch and push URLs could \
+                 not be read, so nothing was pushed: {answer}"
+            ),
+            Self::PushesElsewhere {
+                commit,
+                remote,
+                fetch,
+                push,
+            } => format!(
+                "the write {commit} was not published to {remote}: {remote} fetches from {} and \
+                 pushes to {}, and a push URL that names another repository than its fetch URL \
+                 ({}) would keep the write where no clone that fetches from {remote} finds it, so \
+                 nothing was pushed",
+                without_userinfo(fetch),
+                shown(push.iter()),
+                shown(push.iter().filter(|url| !same_remote(url, fetch)))
+            ),
             Self::Refused {
                 commit,
                 remote,
@@ -269,6 +345,13 @@ impl PublishError {
     }
 }
 
+/// `urls`, each without its userinfo ([`without_userinfo`]), joined by `, `.
+fn shown<'u>(urls: impl Iterator<Item = &'u String>) -> String {
+    urls.map(|url| without_userinfo(url))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 impl std::fmt::Display for PublishError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let facts = self.facts();
@@ -277,6 +360,18 @@ impl std::fmt::Display for PublishError {
                 f,
                 "{facts}; no event was appended, and every bookmark is where it was before this \
                  command"
+            ),
+            Self::UrlsUnread { remote, .. } => write!(
+                f,
+                "{facts}; no event was appended, and every bookmark is where it was before this \
+                 command, so the same command makes the write again once git reads the URLs of \
+                 {remote}"
+            ),
+            Self::PushesElsewhere { remote, .. } => write!(
+                f,
+                "{facts}; no event was appended, and every bookmark is where it was before this \
+                 command, so the same command makes the write again once every push URL of \
+                 {remote} names the repository its fetch URL names"
             ),
             Self::Refused { remote, .. } => write!(
                 f,

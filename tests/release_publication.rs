@@ -5,9 +5,11 @@
 //! write's commit with a plain fetch of those refs, right after the write is
 //! recorded. A push the remote refuses appends no event and leaves every
 //! bookmark where it was before the command, and the same command records
-//! the write once the remote takes the push. A write whose fork another
-//! writer changed during its push moves nothing and appends nothing, and
-//! says the same command can run again.
+//! the write once the remote takes the push. A publish remote that pushes
+//! to another repository than the one it fetches from is refused before the
+//! push, as a refused push is. A write whose fork another writer changed
+//! during its push moves nothing and appends nothing, and says the same
+//! command can run again.
 
 #![allow(
     clippy::expect_used,
@@ -19,14 +21,14 @@
 #[path = "common/lab.rs"]
 mod lab;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use knives::ids::{BookmarkRef, CommitId};
 use knives::ledger::Entry;
 use lab::{
-    Lab, REFUSED_BY_HOOK, commit_at, extend_branch, git_output, home_after_first_cut,
-    knives_release, knives_start, ledger_entries as entries, refuse_knives_refs, release_parents,
-    release_test_home, text,
+    Lab, REFUSED_BY_HOOK, commit_at, extend_branch, git_bare_repository, git_output,
+    home_after_first_cut, knives_release, knives_start, ledger_entries as entries,
+    refuse_knives_refs, release_parents, release_test_home, text,
 };
 
 const RELEASE: &str = "release/2026-08-04";
@@ -256,6 +258,187 @@ fn a_cut_whose_push_is_refused_records_nothing_and_records_the_cut_once_the_push
         git_output(&lab.temp_origin(), ["rev-parse", "--verify", &reference]),
         created.as_str()
     );
+}
+
+/// A bare repository at `name` under the lab, beside its publish remote,
+/// `origin`: one that no clone of the fork fetches from.
+fn another_repository(lab: &Lab, name: &str) -> PathBuf {
+    let repository = lab.temp_path().join(name);
+    git_bare_repository(&repository);
+    repository
+}
+
+/// Every ref under `refs/knives/` of the repository at `repository`, as
+/// `git for-each-ref` lists them.
+fn knives_refs(repository: &Path) -> String {
+    git_output(repository, ["for-each-ref", "refs/knives/"])
+}
+
+/// What a refusal of a publish remote that pushes to another repository
+/// says it left.
+const LEFT: &str = "no event was appended, and every bookmark is where it was before this command";
+
+#[test]
+fn a_cut_whose_push_url_names_another_repository_is_refused_and_pushes_nothing() {
+    // Given: two branches, and a publish remote, `origin`, whose push URL
+    // names a second bare repository, which no clone that fetches from
+    // `origin` reads.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = release_test_home(&lab);
+    let elsewhere = another_repository(&lab, "elsewhere.git");
+    let elsewhere_url = elsewhere.to_str().expect("utf-8 path");
+    git_output(
+        lab.work_path(),
+        ["config", "remote.origin.pushurl", elsewhere_url],
+    );
+    let fetch_url = git_output(lab.work_path(), ["remote", "get-url", "origin"]);
+    let bookmarks = local_bookmarks(&lab);
+
+    // When: the cut runs.
+    let refused = knives_release(&lab, &home, &["cut", RELEASE]);
+
+    // Then: nothing reaches the second repository or `origin`, no event is
+    // appended, no bookmark is made or moved, it exits 3, and its message
+    // names the remote, its fetch URL and its push URL, and says what it
+    // left.
+    let out = text(&refused);
+    let events = entries(&home);
+    assert_eq!(knives_refs(&elsewhere), "", "events: {events:?}\n{out}");
+    assert!(events.is_empty(), "{events:?}\n{out}");
+    assert_eq!(knives_refs(&lab.temp_origin()), "", "{out}");
+    assert_eq!(local_bookmarks(&lab), bookmarks, "{out}");
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    for expected in [
+        format!(
+            "was not published to origin: origin fetches from {fetch_url} and pushes to \
+             {elsewhere_url}"
+        ),
+        format!("names another repository than its fetch URL ({elsewhere_url})"),
+        LEFT.to_owned(),
+    ] {
+        assert!(out.contains(&expected), "{expected}\n{out}");
+    }
+
+    // When: the push URL is removed and the same command runs again.
+    git_output(
+        lab.work_path(),
+        ["config", "--unset", "remote.origin.pushurl"],
+    );
+    let recorded = knives_release(&lab, &home, &["cut", RELEASE]);
+
+    // Then: it makes and records the cut, published to `origin` alone.
+    assert!(recorded.status.success(), "{}", text(&recorded));
+    let created = commit_at(&lab, RELEASE);
+    let event = newest_event(&home);
+    assert_eq!(
+        event.evidence.first().map(String::as_str),
+        Some(created.as_str())
+    );
+    let reference = format!("refs/knives/cuts/{}", created.as_str());
+    assert_eq!(
+        git_output(&lab.temp_origin(), ["rev-parse", "--verify", &reference]),
+        created.as_str()
+    );
+    assert_eq!(knives_refs(&elsewhere), "");
+}
+
+#[test]
+fn a_cut_whose_push_url_names_its_publish_remote_another_way_is_published() {
+    // Given: two branches, and a publish remote, `origin`, whose push URL
+    // is an ssh URL that git rewrites (`url.<base>.insteadOf`) to
+    // `origin`'s fetch URL with a trailing `/`: the repository `origin`
+    // fetches from, spelled another way.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = release_test_home(&lab);
+    let push_url = "ssh://git@forge.invalid/acme/work.git";
+    let fetch_url = git_output(lab.work_path(), ["remote", "get-url", "origin"]);
+    let rewrite = format!("url.{fetch_url}/.insteadOf");
+    git_output(lab.work_path(), ["config", &rewrite, push_url]);
+    git_output(
+        lab.work_path(),
+        ["config", "remote.origin.pushurl", push_url],
+    );
+    let expanded = git_output(
+        lab.work_path(),
+        ["remote", "get-url", "--push", "--all", "origin"],
+    );
+    assert_eq!(expanded, format!("{fetch_url}/"));
+
+    // When: the cut runs.
+    let cut = knives_release(&lab, &home, &["cut", RELEASE]);
+
+    // Then: it is recorded and published to `origin`, as a cut whose push
+    // URL is its fetch URL is, and a second clone of `origin` resolves it.
+    assert!(cut.status.success(), "{}", text(&cut));
+    let created = commit_at(&lab, RELEASE);
+    let event = newest_event(&home);
+    assert!(
+        event.text.starts_with(&format!("cut {RELEASE} as ")),
+        "{event:?}"
+    );
+    assert_eq!(
+        event.evidence.first().map(String::as_str),
+        Some(created.as_str())
+    );
+    assert_a_second_clone_resolves(
+        &lab,
+        (
+            "second-after-rewritten-push-url",
+            &created,
+            &format!("refs/knives/cuts/{}", created.as_str()),
+        ),
+    );
+}
+
+#[test]
+fn a_cut_whose_second_push_url_names_another_repository_is_refused_and_pushes_nothing() {
+    // Given: two branches, and a publish remote, `origin`, with two push
+    // URLs: its own fetch URL, and a second bare repository, which no clone
+    // that fetches from `origin` reads.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = release_test_home(&lab);
+    let elsewhere = another_repository(&lab, "elsewhere.git");
+    let elsewhere_url = elsewhere.to_str().expect("utf-8 path");
+    let fetch_url = git_output(lab.work_path(), ["remote", "get-url", "origin"]);
+    git_output(
+        lab.work_path(),
+        ["config", "remote.origin.pushurl", &fetch_url],
+    );
+    git_output(
+        lab.work_path(),
+        ["config", "--add", "remote.origin.pushurl", elsewhere_url],
+    );
+    let bookmarks = local_bookmarks(&lab);
+
+    // When: the cut runs.
+    let refused = knives_release(&lab, &home, &["cut", RELEASE]);
+
+    // Then: nothing reaches either repository, no event is appended, no
+    // bookmark is made or moved, it exits 3, and its message names the
+    // remote, its fetch URL and each push URL, and says what it left.
+    let out = text(&refused);
+    let events = entries(&home);
+    assert_eq!(knives_refs(&elsewhere), "", "events: {events:?}\n{out}");
+    assert!(events.is_empty(), "{events:?}\n{out}");
+    assert_eq!(knives_refs(&lab.temp_origin()), "", "{out}");
+    assert_eq!(local_bookmarks(&lab), bookmarks, "{out}");
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    for expected in [
+        format!(
+            "was not published to origin: origin fetches from {fetch_url} and pushes to \
+             {fetch_url}, {elsewhere_url}"
+        ),
+        format!("names another repository than its fetch URL ({elsewhere_url})"),
+        LEFT.to_owned(),
+    ] {
+        assert!(out.contains(&expected), "{expected}\n{out}");
+    }
 }
 
 #[test]
