@@ -681,11 +681,12 @@ second pass finds its very name and commit already recorded explicitly
 completes without another write: its held lines print and its normal
 already-recorded exit is returned, with no changed-fork note or duplicate
 event. Every other second-pass outcome without confirmation is a changed
-fork, which exits `3`; an error is none: a second pass that returns an error,
-which no change of the fork explains, names the pushed refs and their recorded
-status as the refusal does, says it moved no bookmark and appended no event,
-and fails the command with that error and its whole chain, as every error
-fails a command (`release_recording::record_in_two_passes`).
+fork, which exits `3`; an error is none: where a second pass returns an
+error, which no change of the fork explains, or the fork's lock cannot be
+taken again after the push, the command names the pushed refs and their
+recorded status as the refusal does, says it moved no bookmark and appended
+no event, and fails with that error and its whole chain, as every error fails
+a command (`release_recording::record_in_two_passes`).
 A second pass that takes another path than the first, because the fork
 changed during the push, is a changed fork, never an error: a fixed branch's
 cut whose first pass recorded the publish remote's commit, and so staged no

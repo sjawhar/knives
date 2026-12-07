@@ -1026,7 +1026,10 @@ struct ExistingRebaseInput<'a> {
 
 /// Where the release already contains the target, the drop of landed members
 /// alone ([`drop_landed_members_in`]), or `None` where it does not and the
-/// rebase goes on to its move.
+/// rebase goes on to its move. A second pass that finds it there after a
+/// first pass that staged a rebase, as where another writer rebased the
+/// release onto the target during the push, refuses and names that path
+/// ([`Recording::changed_path`]): nothing it would check says so.
 fn existing_rebase_exit(
     input: ExistingRebaseInput<'_>,
     recording: &mut Recording<'_, RebaseWrites>,
@@ -1048,12 +1051,21 @@ fn existing_rebase_exit(
     }
     // The release is a name read from the repository; the destination is the
     // caller's argument or a commit id this run resolved.
+    let shown_release = inline_human_text(release_name);
     println!(
-        "{}: {} already contains {}",
-        fork.name,
-        inline_human_text(release_name),
-        destination.reference
+        "{}: {shown_release} already contains {}",
+        fork.name, destination.reference
     );
+    if let Pass::Confirm(prepared) = recording.pass()
+        && prepared.carried.rebase.is_some()
+    {
+        let change = format!(
+            "the first pass rebased {shown_release} onto {}, and now {shown_release} already \
+             contains it",
+            destination.reference
+        );
+        return Ok(Some(recording.changed_path(change)));
+    }
     if no_drop {
         return Ok(Some(Exit::Ok));
     }
@@ -1424,8 +1436,10 @@ fn landed_drop_after_rebase(
 /// stages the write ([`stage_landed_drop`]) and drafts its event; the
 /// second compares its plan and the event of the staged write with the first
 /// pass's, lands the write where nothing it moves has moved, and appends the
-/// event and reports ([`finish_rebase`]). Nothing moved before it, so no
-/// member was left conflicted by a move.
+/// event and reports ([`finish_rebase`]). A second pass whose plan finds no
+/// landed member to drop refuses and names that path
+/// ([`Recording::changed_path`]). Nothing moved before it, so no member was
+/// left conflicted by a move.
 fn drop_landed_members_in(
     fork: &Fork<'_>,
     (opened, ledger, writes): (&knives::jj::Repo, &[knives::ledger::Entry], &EarlierWrites),
@@ -1434,7 +1448,22 @@ fn drop_landed_members_in(
 ) -> anyhow::Result<Exit> {
     let plan = match landed_drop_plan(fork, (opened, ledger, writes), (release_name, destination))?
     {
-        DropPlan::Nothing => return Ok(members_exit(&[])),
+        DropPlan::Nothing => {
+            if matches!(recording.pass(), Pass::Build) {
+                return Ok(members_exit(&[]));
+            }
+            // The first pass staged this drop, and this one finds no landed
+            // member to drop, as where another writer deleted or moved a
+            // landed member's branch during the push. No check need have said
+            // so, so the refusal names the path.
+            let change = format!(
+                "the first pass dropped landed members from {}, and now it finds none to drop",
+                inline_human_text(release_name)
+            );
+            return Ok(recording.changed_path(change));
+        }
+        // It said why ([`keep_the_target`]): in a second pass, that is the
+        // changed answer the driver points to.
         DropPlan::Refused => return Ok(Exit::Incomplete),
         DropPlan::Write(plan) => plan,
     };
@@ -1446,9 +1475,12 @@ fn drop_landed_members_in(
         }
         Pass::Confirm(prepared) => match &prepared.carried.drop {
             LandedDrop::Written(dropped) => (Cow::Borrowed(&dropped.written), None),
-            // The first pass staged a rebase, or no drop: this pass reads
-            // another fork, which the driver says.
-            LandedDrop::Nothing | LandedDrop::Refused => return Ok(Exit::Incomplete),
+            // A first pass that staged a rebase is told before the drop
+            // ([`existing_rebase_exit`]), and one that staged the drop alone
+            // staged its write: no other first pass reaches this one.
+            LandedDrop::Nothing | LandedDrop::Refused => {
+                anyhow::bail!("a confirming drop of landed members has no staged write")
+            }
         },
     };
     let event = drop_event(

@@ -1116,6 +1116,77 @@ fn a_rebase_whose_check_after_its_push_fails_fails_with_that_error_and_names_the
     );
 }
 
+#[test]
+fn a_rebase_whose_release_another_writer_rebases_onto_its_target_during_its_push_names_that_path() {
+    let release = "release/2026-08-04";
+    let runs: [&[&str]; 2] = [&[], &["--no-drop"]];
+    for extra in runs {
+        // Given: a recorded cut of alpha and beta, an advanced upstream, the
+        // working copy on the trunk, off the members, and a publish remote
+        // whose hook, before it takes the rebase's write, rebases the
+        // release onto the advanced upstream, as another writer would: the
+        // second pass then finds that the release already contains the
+        // target, a path that no check names.
+        let lab = Lab::new();
+        lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+        lab.branch("feat/beta", "beta.txt", "beta\n");
+        let (home, _consumer) = lab::home_after_first_cut(&lab);
+        lab.advance_upstream("upstream advance\n");
+        lab.jj_work(["new", "main@origin"]);
+        let marker = lab.temp_path().join("hook-rebased-the-release");
+        let _hook = lab::take_knives_refs_after(
+            &lab.temp_origin(),
+            &lab::jj_once_from_hook(
+                lab.work_path(),
+                &marker,
+                &format!("rebase --ignore-immutable -b {release} -d main@upstream"),
+            ),
+        );
+        let events = lab::ledger_entries(&home);
+
+        // When: the release is rebased onto the advanced upstream.
+        let args = [&["rebase", "main@upstream"][..], extra].concat();
+        let output = knives_release(&lab, &home, &args);
+
+        // Then: it exits 3 and writes nothing: no event is appended, the
+        // write it pushed is no visible commit, and the release is the one
+        // the other writer rebased onto the target. It names the path that
+        // the change made it take, and points to no check's answer, since no
+        // check gave one.
+        let out = both(&output);
+        assert_eq!(output.status.code(), Some(3), "{extra:?}: {out}");
+        assert!(marker.exists(), "{extra:?}: the hook did not run: {out}");
+        assert_eq!(lab::ledger_entries(&home), events, "{extra:?}: {out}");
+        let pushed = Untouched::read(&lab, &home).published_edits;
+        let written = pushed.split_whitespace().nth(1).map_or_else(
+            || panic!("{extra:?}: origin holds no pushed edit: {out}"),
+            knives::ids::CommitId::new,
+        );
+        assert!(!lab::is_visible(&lab, &written), "{extra:?}: {out}");
+        assert!(
+            Repo::open(&lab.work)
+                .expect("open the work checkout")
+                .is_ancestor(&commit_at(&lab, "main@upstream"), &commit_at(&lab, release))
+                .expect("read ancestry"),
+            "{extra:?}: {out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "demo: rebase wrote nothing: the fork changed while {} was pushed to origin as \
+                 refs/knives/edits/{written}: the first pass rebased {release} onto \
+                 main@upstream, and now {release} already contains it; this command moved no \
+                 bookmark and appended no event",
+                written.short()
+            )),
+            "{extra:?}: {out}"
+        );
+        assert!(
+            !out.contains("a check gave another answer"),
+            "{extra:?}: {out}"
+        );
+    }
+}
+
 /// A release of alpha and beta whose first parent is the trunk, a stale base
 /// the rebase sheds in a write of its own before it moves, its message a
 /// block naming all three parents; an advanced upstream; and a rule a person
@@ -1622,6 +1693,85 @@ fn a_release_already_at_its_target_still_drops_landed_members() {
         2,
         "a refused drop must leave the parents alone"
     );
+}
+
+#[test]
+fn a_drop_alone_whose_landed_branch_another_writer_deletes_during_its_push_names_that_path() {
+    // Given: alpha merged upstream by a merge commit and beta still open; the
+    // release rebased onto the merge commit with --no-drop, so a bare rebase
+    // finds that it already contains its target and drops alpha alone; the
+    // working copy on the trunk, off the release; and a publish remote whose
+    // hook, before it takes the drop's write, deletes alpha's bookmark, as a
+    // cleanup of a landed branch would: the drop's second pass then finds no
+    // landed member to drop, which no check says.
+    let lab = Lab::new();
+    let release = "release/2026-08-04";
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    lab.octopus(release, "feat/alpha", "feat/beta");
+    let (home, _consumer) = release_test_home(&lab);
+    lab.publish_pull("feat/alpha", 7);
+    lab.merge_pull_with_merge_commit(7);
+    let merged_at = commit_at(&lab, "main@upstream");
+    let pulls = format!(
+        "[{},{}]",
+        pull_record(7, "MERGED", "feat/alpha", Some(merged_at.as_str())),
+        pull_record(8, "OPEN", "feat/beta", None)
+    );
+    let kept = knives_release_with_forge(&lab, &home, &pulls, &["rebase", "--no-drop"]);
+    assert!(kept.status.success(), "fixture: {}", both(&kept));
+    lab.jj_work(["new", "main@origin"]);
+    let marker = lab.temp_path().join("hook-deleted-the-landed-branch");
+    let _hook = lab::take_knives_refs_after(
+        &lab.temp_origin(),
+        &lab::jj_once_from_hook(lab.work_path(), &marker, "bookmark delete feat/alpha"),
+    );
+    let before = Untouched::read(&lab, &home);
+
+    // When: the bare rebase runs again.
+    let output = knives_release_with_forge(&lab, &home, &pulls, &["rebase"]);
+
+    // Then: it exits 3 and writes nothing: every visible commit and event is
+    // as it was, and every bookmark but the one the other writer deleted, so
+    // the drop's write that it pushed is no visible commit. It names the path
+    // that the change made it take, and points to no check's answer, since
+    // no check gave one.
+    let out = both(&output);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(marker.exists(), "the hook deleted no bookmark: {out}");
+    let after = Untouched::read(&lab, &home);
+    let written = after
+        .published_edits
+        .lines()
+        .find(|line| !before.published_edits.contains(line))
+        .and_then(|line| line.split_whitespace().nth(1))
+        .map_or_else(
+            || panic!("origin holds no edit the drop pushed: {out}"),
+            knives::ids::CommitId::new,
+        );
+    let alpha = knives::ids::BookmarkRef::Local(knives::ids::BranchName::new("feat/alpha"));
+    let others: Vec<_> = before
+        .bookmarks
+        .iter()
+        .filter(|(reference, _)| *reference != alpha)
+        .cloned()
+        .collect();
+    assert_eq!(after.bookmarks, others, "{out}");
+    assert_eq!(
+        (after.visible, after.events),
+        (before.visible, before.events),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "demo: rebase wrote nothing: the fork changed while {} was pushed to origin as \
+             refs/knives/edits/{written}: the first pass dropped landed members from {release}, \
+             and now it finds none to drop; this command moved no bookmark and appended no event",
+            written.short()
+        )),
+        "{out}"
+    );
+    assert!(!out.contains("a check gave another answer"), "{out}");
 }
 
 /// A home whose registry names `integration` the fixed release branch, with

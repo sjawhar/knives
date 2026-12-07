@@ -1787,7 +1787,7 @@ fn keep_write(name: &str, write: &CommitId) -> String {
 /// ([`unwithdrawable`]). The plain cut's refusal says the record and the
 /// fix-forward in these words where this clone holds the write only as an
 /// import ([`imported_remedy`]). The name is a ledger entry's subject, shown
-/// escaped; the remote is a registry value, like every other, and not.
+/// escaped; the remote is a registry value, like every other, and not escaped.
 #[derive(Clone, Copy)]
 struct CorrectionWords<'a> {
     name: &'a str,
@@ -4038,9 +4038,9 @@ fn refusal_remedy(
 /// newest recorded write, where this clone holds that write only as an
 /// import that it never kept visible ([`HeldRecords::imported`]), after
 /// `unread`, each fetch a fix asks for ([`unread_fetch`]): how
-/// `cut --corrects` says to keep it ([`unwithdrawable`]), by the code that
-/// says it there. That is the move of the release to the write, pushed
-/// ([`keep_write`]), where it leaves nothing the publish remote holds behind;
+/// `cut --corrects` says to keep it ([`unwithdrawable`]). That is the move of
+/// the release to the write, pushed ([`keep_write`]), where it leaves nothing
+/// the publish remote holds behind;
 /// otherwise the record of the commit the cut records, or of the published
 /// commit for a candidate, not held against the write, then the carry of
 /// what the write held past the published commit

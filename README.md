@@ -131,10 +131,10 @@ push, then takes it again
 and checks everything again before it moves a bookmark or appends an event, so
 a slow push keeps no other writer of the fork waiting; where the fork changed
 during the push, it exits `3`, names what changed, moves no bookmark and
-appends no event, and the same command can run again. An error in that second
-check, which no change of the fork explains, fails the command with that error,
-after a line that names the write it pushed and says that it moved no bookmark
-and appended no event. A `cut --at` whose same
+appends no event, and the same command can run again. An error in taking the
+lock again or in that second check, which no change of the fork explains,
+fails the command with that error, after a line that names the write it pushed
+and says that it moved no bookmark and appended no event. A `cut --at` whose same
 name and commit another writer already recorded returns its normal
 already-recorded result, without a duplicate event. An existing local ref at
 another commit or a symbolic ref, including a dangling one, is not replaced.

@@ -221,8 +221,10 @@ impl<'f, T> Recording<'f, T> {
 /// that returns an error, as a failed read or store does, is told as an
 /// error: the driver says which refs it pushed and that nothing moved, then
 /// returns that error with its whole chain, which the command fails with.
-/// A body names a path that the fork's change made it take as a changed
-/// fork ([`Recording::changed_path`]), never as an error.
+/// So is a fork's lock that cannot be taken again after the push: the second
+/// pass never runs, and the driver returns the lock's error. A body names a
+/// path that the fork's change made it take as a changed fork
+/// ([`Recording::changed_path`]), never as an error.
 ///
 /// Either note calls a pushed ref unrecorded only if the ledger read under
 /// the second lock holds no event whose first evidence is that commit.
@@ -256,14 +258,13 @@ pub(crate) fn record_in_two_passes<T>(
     let lock = match ForkLock::acquire(&fork.upstream) {
         Ok(lock) => ForkHold::of(lock),
         Err(error) => {
-            changed_fork(
-                fork,
-                verb,
-                &prepared.writes,
-                &[format!("could not take the fork's lock again: {error}")],
-                None,
-            );
-            return Ok(Exit::Incomplete);
+            // No ledger was read under a second lock, so the note leaves
+            // each pushed ref's recorded status unknown.
+            stopped_on_error(fork, verb, &prepared.writes, None);
+            return Err(anyhow::Error::new(error).context(format!(
+                "{}: {verb} could not take the fork's lock again after the push",
+                fork.name
+            )));
         }
     };
     // Capture this under the second lock: a refusing body may release the
@@ -287,9 +288,11 @@ pub(crate) fn record_in_two_passes<T>(
     drop(recording.hold.take());
     let ledger = ledger.as_ref().ok().map(|read| read.entries.as_slice());
     // Only a confirmation takes the prepared write, and it completes the
-    // recording first.
+    // recording first, so an incomplete pass without it cannot happen: it is
+    // an error, the body's own where it returned one.
     let Some(prepared) = &recording.prepared else {
-        return result.map(|_| Exit::Incomplete);
+        result?;
+        anyhow::bail!("an unconfirmed second recording pass has no prepared write");
     };
     if result.is_err() {
         stopped_on_error(fork, verb, &prepared.writes, ledger);
@@ -328,8 +331,9 @@ fn changed_fork(
 }
 
 /// Explain the pushed refs and the unchanged bookmarks and ledger where the
-/// confirming pass returned an error, which the command then fails with: no
-/// changed fork is claimed, and no run again is promised.
+/// confirming pass returned an error, or the fork's lock could not be taken
+/// again for it, which the command then fails with: no changed fork is
+/// claimed, and no run again is promised.
 fn stopped_on_error(
     fork: &Fork<'_>,
     verb: &str,

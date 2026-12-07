@@ -3,7 +3,8 @@
 //! `rebase` asks, the fetch an `adopt` makes) and takes its fork's lock only
 //! then, reading what it decides from again under it; so another writer of
 //! the fork does not wait on that network. A reap keeps a release whose
-//! `start` or `finish` runs now, as it keeps one a claim holds.
+//! `start` or `finish` runs now, as it keeps one a claim holds. A write that
+//! cannot take the fork's lock again after its push fails with that error.
 //!
 //! The held command is held at one network call, by a program first on its
 //! `PATH` or by the publish remote's pre-receive hook, until a gate file
@@ -40,6 +41,17 @@ const RELEASE: &str = "release/2026-08-04";
 /// The fork's lock in the config home `home`.
 fn fork_lock(home: &tempfile::TempDir) -> PathBuf {
     home.path().join("fork-locks/demo.lock")
+}
+
+/// Every local bookmark of the work checkout, with its commit.
+fn local_bookmarks(lab: &Lab) -> Vec<(knives::ids::BookmarkRef, knives::ids::CommitId)> {
+    Repo::open(lab.work_path())
+        .expect("open the work checkout")
+        .bookmark_tips()
+        .expect("read the bookmarks")
+        .into_iter()
+        .filter(|(reference, _)| matches!(reference, knives::ids::BookmarkRef::Local(_)))
+        .collect()
 }
 
 /// `knives track <branch> --pr 5` on the lab fork, to its end: a writer that
@@ -330,4 +342,90 @@ fn an_include_whose_push_is_held_keeps_no_writer_of_its_fork_waiting_and_records
         written.as_str()
     );
     assert!(!text(&seen.held).contains("the fork changed"));
+}
+
+#[test]
+fn an_include_that_cannot_take_the_forks_lock_again_after_its_push_fails_with_that_error() {
+    // Given: a release, gamma to include, and a publish remote whose hook,
+    // as it takes the include's write, takes every permission away from the
+    // fork's lock file, which the include's first pass took and let go: the
+    // include's next open of it then fails at once, an error that no change
+    // of the fork explains.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = home_after_first_cut(&lab);
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    let lock = fork_lock(&home);
+    let permissions = std::fs::metadata(&lock)
+        .expect("the first cut made the fork's lock file")
+        .permissions();
+    let _hook = lab::take_knives_refs_after(
+        &lab.temp_origin(),
+        &format!("  chmod 000 '{}'", lock.display()),
+    );
+    let bookmarks = local_bookmarks(&lab);
+    let events = lab::ledger_entries(&home);
+
+    // When: gamma is included; then the lock file's permissions are put back.
+    let output = release_command(&lab, &home, ReleaseOutput::Text, &["include", "feat/gamma"])
+        .output()
+        .expect("run knives release include");
+    let closed = std::fs::File::open(&lock).is_err();
+    std::fs::set_permissions(&lock, permissions).expect("restore the lock file's permissions");
+
+    // Then: it fails with that error, told on stderr with its chain as knives
+    // tells every error and exits with it (3), never as a changed fork that
+    // the same command can run again. First it names the write it pushed,
+    // whose recorded status no locked read checked, and says it moved no
+    // bookmark and appended no event: every bookmark and event is as it was,
+    // and the pushed write is no visible commit.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        closed,
+        "fixture: this user opens the lock file the hook closed: {stdout}\n{stderr}"
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    let failure = stderr
+        .lines()
+        .find(|line| line.starts_with("knives: "))
+        .unwrap_or_else(|| panic!("no error line: {stdout}\n{stderr}"));
+    assert!(
+        failure.contains("demo: include could not take the fork's lock again after the push: ")
+            && failure.contains("fork-locks/demo.lock"),
+        "{stderr}"
+    );
+    let reference = lab::git_output(
+        &lab.temp_origin(),
+        ["for-each-ref", "--format=%(refname)", "refs/knives/edits/"],
+    );
+    let written = knives::ids::CommitId::new(
+        reference
+            .strip_prefix("refs/knives/edits/")
+            .unwrap_or_else(|| panic!("origin holds no pushed edit: {stdout}\n{stderr}")),
+    );
+    assert!(
+        stdout.contains(&format!(
+            "demo: include wrote nothing: it stopped on an error after {} was pushed to origin \
+             as {reference}; this command moved no bookmark and appended no event, and origin \
+             keeps {reference}; whether an event records this write could not be checked under \
+             the fork's lock",
+            written.short()
+        )),
+        "{stdout}"
+    );
+    for refusal in ["the fork changed", "the same command can run again"] {
+        assert!(
+            !stdout.contains(refusal) && !stderr.contains(refusal),
+            "{refusal}\n{stdout}\n{stderr}"
+        );
+    }
+    assert_eq!(local_bookmarks(&lab), bookmarks, "{stdout}");
+    assert_eq!(lab::ledger_entries(&home), events, "{stdout}");
+    assert!(!lab::is_visible(&lab, &written), "{stdout}");
 }
