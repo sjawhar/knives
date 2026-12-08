@@ -343,6 +343,33 @@ pub struct WriteFacts {
     pub description: String,
 }
 
+/// Actual tree operations used by the shared fix-preservation reader.
+/// Scratch implementations read their checked transaction, never a new commit.
+pub trait CompositionTree {
+    fn conflicted_files(&mut self, repo: &Path) -> Result<Vec<String>, JjError>;
+
+    fn uncarried_resolution_paths(
+        &mut self,
+        repo: &Repo,
+        baseline: ResolutionBaseline<'_>,
+        resolution: &CommitId,
+    ) -> Result<Vec<String>, JjError>;
+
+    fn same_path_value(
+        &self,
+        repo: &Repo,
+        other: &CommitId,
+        path: &str,
+    ) -> Result<bool, JjError>;
+
+    fn reference_hold(
+        &self,
+        repo: &Repo,
+        reference: (&CommitId, &[(String, CommitId)]),
+        adopt: (&str, (&CommitId, ResolutionBaseline<'_>)),
+    ) -> Result<ReferenceHold, JjError>;
+}
+
 impl WriteFacts {
     /// Read the content directly from a stored or scratch commit.
     fn of(commit: &jj_lib::commit::Commit) -> Self {
@@ -2382,7 +2409,7 @@ impl Repo {
     /// `parents`: determine its change base, then apply [`Self::release_base`].
     /// The gate, the audit, and the readings of a replaced tip by `advance`
     /// and by `adopt` use the same rule.
-    pub fn member_base(
+    pub fn unpinned_member_base(
         &self,
         revision: &CommitId,
         trunk: &CommitId,
@@ -2846,6 +2873,15 @@ impl Repo {
     /// the content it held before. Either may be hidden; each is read by id.
     pub fn same_tree(&self, first: &CommitId, second: &CommitId) -> Result<bool, JjError> {
         Ok(self.commit(first.as_str())?.tree_ids() == self.commit(second.as_str())?.tree_ids())
+    }
+
+    /// The Git tree id of a resolved commit, or none for an unresolved tree.
+    pub fn resolved_tree(&self, revision: &CommitId) -> Result<Option<String>, JjError> {
+        Ok(self
+            .commit(revision.as_str())?
+            .tree_ids()
+            .as_resolved()
+            .map(|tree| tree.hex()))
     }
 
     /// The files `revision`'s tree leaves conflicted, each path whole and

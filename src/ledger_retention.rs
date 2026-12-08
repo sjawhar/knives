@@ -35,7 +35,7 @@ use serde::Serialize;
 
 use crate::bind;
 use crate::ids::CommitId;
-use crate::ledger::{Entry, Kind, Ledger};
+use crate::ledger::{Entry, Ledger};
 use crate::remote_url::{same_remote, without_userinfo};
 
 /// One fork's local backfill. An absent object is reported, not reconstructed.
@@ -95,7 +95,7 @@ fn reference(namespace: Namespace, anchor: &str) -> String {
 /// parent(s): <delta>`. `None` for every other entry: a note, and an event
 /// that records no write, such as a withdrawal, which names no new commit.
 fn release_anchor(entry: &Entry) -> Option<(Namespace, &str)> {
-    if entry.kind != Kind::Event {
+    if !entry.kind.is_event() {
         return None;
     }
     let subject = entry.subject.as_deref()?;

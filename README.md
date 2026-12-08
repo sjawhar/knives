@@ -794,6 +794,68 @@ knives release --series 9.2 cut release/9.2/2026-11-17-speed-8.1 --at <commit of
 knives release --series 9.2 members release/9.2/2026-11-17-speed-8.1 --verify
 ```
 
+### Explicit historical compositions on a fixed branch
+
+When every real parent is a member built on an earlier published release,
+ordinary `cut --at` still refuses to infer their roles. Supply the complete
+evidence object instead. Record the published predecessor first:
+
+```sh
+knives release cut --at "$P1"
+TREE2=$(git rev-parse "$P2^{tree}")
+knives release cut --at "$P2" --predecessor "$P1" \
+  --member "$M1" --member "$M2" --tree "$TREE2"
+```
+
+Use full commit IDs for the frozen inputs and the full Git tree ID for `TREE2`.
+Both P1 and P2 must have a tag or a `record: published` note of the fixed branch.
+The publish remote must hold P2, directly or in its branch history. P1 must be
+an active recorded write of that same branch and the newest recorded write in
+each member's history. Supply every real Git parent exactly once with `--member`.
+None can be a carrier or a recorded release write. Partial evidence, a different
+tree, unavailable objects, or use outside fixed-branch `cut --at` refuses.
+
+The record changes neither published commit nor tree. It has `kind = "historical"`,
+the ordinary cut-event prefix, current writer and time, explicit predecessor and
+tree evidence, and the true Git parents. P1 is not a fabricated parent or carrier.
+Inherited members remain members through P1. Their lines, P1's retained hand fix,
+old member tips and each new member's own lines remain separate obligations.
+An ancestry relation alone carries none of those lines. An already accounted
+loss is carried from its applicable listing write. A newly lost line still refuses
+and names the member, reference write, path and lines. Unread evidence names its
+own cause and must be fetched.
+
+Later ordinary cut, edit, adopt and rebase records remain `kind = "event"`.
+Their optional `inherited_predecessor` keeps the inherited history link; it is
+neither another Git parent nor another Historical recording. Keep the original
+Historical entry: an older client must refuse rather than ignore this later
+ordinary record's inherited obligations.
+
+Historical predecessor pins use only the reader's active writes and history
+horizon. A requested member tip must be that recorded parent or its successor.
+Its ordinary base must be at or below the predecessor, strictly below the tip.
+Eligible exact associations precede eligible succession associations. Equal
+predecessors count once. The unique highest predecessor by ancestry wins.
+Incomparable eligible predecessors refuse with their identities. No eligible
+pin leaves the legacy reading unchanged. A base that cannot be read stays unread.
+
+**Permanent fork-wide compatibility cost:** knives v6 clients, including v6.1.21
+and v6.1.24, cannot interpret Historical. Once an entry exists, their
+release-recording operations must refuse across that fork's ledger, including
+other release names or series. Each machine sharing that ledger must update
+knives. Do not replace the kind with `event` to make an old client proceed.
+
+This is not a universal ref-write fence. An unknown Historical entry visible at
+the first recording pass causes refusal before preparation or publication.
+If it arrives between passes, a retention ref may already have been pushed.
+The confirming pass refuses without a successful composition event or a named
+bookmark move. The remote can retain that unrecorded ref. A ref alone records
+no composition. Transport, maintenance and tracking retain their own semantics.
+Actual older-binary probes, not source inspection, are required before release.
+The reproducible probe commands are in
+[releases.md](skills/using-knives/references/releases.md#historical-recording-compatibility-probes).
+
+
 ## For agents
 
 An agent working in a fork does not receive that fork's `AGENTS.md`, because instruction

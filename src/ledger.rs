@@ -127,17 +127,17 @@ pub fn forget_appended(path: &Path) -> bool {
         .is_some()
 }
 
-/// Who put an entry there.
+/// What an entry records.
 ///
-/// Two values, not three. The question a reader asks is whether a machine
-/// observed this or an agent asserted it; a supersession or the owner's decision to stop the work
-/// arrives as an event through `finish --superseded-by` and `start --why`, and everything an
-/// agent asserts is a note. Asking a writing agent to grade its own entry as
-/// judgment-versus-note is a decision with no read-time payoff.
+/// Events record observations, notes record assertions, and historical records
+/// carry checked composition evidence that older clients must not ignore.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Event,
+    /// A checked historical composition with a distinct inherited predecessor.
+    /// Older clients refuse release recording when this kind is in the ledger.
+    Historical,
     Note,
     /// A kind a newer knives writes and this one does not know. Ledgers are
     /// shared between machines that upgrade at different times, so a file
@@ -148,10 +148,18 @@ pub enum Kind {
     Unknown,
 }
 
+impl Kind {
+    /// Machine-recorded events, including checked historical compositions.
+    pub const fn is_event(self) -> bool {
+        matches!(self, Self::Event | Self::Historical)
+    }
+}
+
 impl std::fmt::Display for Kind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Event => "event",
+            Self::Historical => "historical",
             Self::Note => "note",
             Self::Unknown => "unknown",
         })
@@ -260,10 +268,10 @@ impl Displaced {
 
 /// One entry of the ledger.
 ///
-/// Unknown frontmatter keys are ignored rather than rejected: entries are never
-/// rewritten, so a newer binary may add a field and an older one must still
-/// read the file. That is the whole schema-evolution story, and it is why there
-/// is no version number.
+/// Unknown frontmatter keys are compatible extensions: entries are never
+/// rewritten. A semantically new kind can instead require an upgraded reader,
+/// as Historical does, so an older release writer refuses rather than ignoring
+/// obligations it cannot interpret. No schema version is needed.
 ///
 /// The serde derives here are the `--json` report surface — their
 /// skip-if-absent attributes are why an absent anchor is absent in JSON too.
@@ -284,6 +292,14 @@ pub struct Entry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
     pub kind: Kind,
+    /// Checked provenance of a Historical composition. Its parents remain the
+    /// real Git parents, never this distinct inherited predecessor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub historical: Option<Historical>,
+    /// A later ordinary record keeps the Historical predecessor without
+    /// pretending it is a Git parent or a newly published Historical cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_predecessor: Option<String>,
     /// A terminal ruling about the subject — `merged-elsewhere`, `withdrawn`,
     /// `ruled-out` — with provenance in [`Entry::evidence`]. It stays a note:
     /// unknown frontmatter keys are the ledger's compatible extension point.
@@ -397,6 +413,45 @@ impl Entry {
     }
 }
 
+/// Explicit evidence for a published historical composition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Historical {
+    pub predecessor: String,
+    pub tree: String,
+}
+
+impl Historical {
+    /// Historical provenance uses full Git object identities, not revsets.
+    fn check(&self) -> bool {
+        [&self.predecessor, &self.tree]
+            .into_iter()
+            .all(|id| full_git_id(id))
+    }
+}
+
+fn full_git_id(id: &str) -> bool {
+    id.len() == 40 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn provenance_problem(
+    kind: Kind,
+    historical: Option<&Historical>,
+    inherited: Option<&str>,
+) -> Option<&'static str> {
+    if kind == Kind::Historical {
+        let Some(historical) = historical.filter(|evidence| evidence.check()) else {
+            return Some("a historical record requires its full predecessor and Git tree ids");
+        };
+        if inherited.is_some_and(|inherited| inherited != historical.predecessor) {
+            return Some("the historical and inherited predecessors contradict each other");
+        }
+    }
+    if kind.is_event() && !inherited.is_none_or(full_git_id) {
+        return Some("an inherited predecessor requires a full Git commit id");
+    }
+    None
+}
+
 /// One release parent as an event recorded it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordedParent {
@@ -454,6 +509,10 @@ struct Frontmatter {
     subject: Option<String>,
     kind: Kind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    historical: Option<Historical>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inherited_predecessor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     disposition: Option<String>,
     #[serde(default, skip_serializing)]
     statement: Option<toml::Value>,
@@ -495,6 +554,8 @@ impl Frontmatter {
             email: entry.email.clone(),
             subject: entry.subject.clone(),
             kind: entry.kind,
+            historical: entry.historical.clone(),
+            inherited_predecessor: entry.inherited_predecessor.clone(),
             disposition: entry.disposition.clone(),
             statement: None,
             evidence: entry.evidence.clone(),
@@ -537,6 +598,8 @@ impl Frontmatter {
             email: self.email,
             subject: self.subject,
             kind: self.kind,
+            historical: self.historical,
+            inherited_predecessor: self.inherited_predecessor,
             disposition: self.disposition,
             statement,
             text,
@@ -806,6 +869,16 @@ impl Ledger {
                 detail,
             });
         }
+        if let Some(detail) = provenance_problem(
+            entry.kind,
+            entry.historical.as_ref(),
+            entry.inherited_predecessor.as_deref(),
+        ) {
+            return Err(LedgerError::Parse {
+                path: self.path.clone(),
+                detail: detail.to_owned(),
+            });
+        }
         let contents = format!(
             "+++\n{}+++\n{}\n",
             Frontmatter::of(entry).into_toml(entry.statement.as_ref())?,
@@ -1000,7 +1073,7 @@ pub fn select<'a>(entries: &'a [Entry], filter: &Filter<'_>) -> (Vec<&'a Entry>,
         })
         .filter(|entry| {
             filter.only.is_none_or(|class| match class {
-                EntryClass::Event => entry.kind == Kind::Event,
+                EntryClass::Event => entry.kind.is_event(),
                 EntryClass::Note => entry.kind == Kind::Note,
                 EntryClass::Disposition => entry.disposition.is_some(),
             })
@@ -1260,6 +1333,8 @@ fn escape_human_text(text: &str, preserve_line_feeds: bool) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventDraft {
     pub subject: Option<String>,
+    pub historical: Option<Historical>,
+    pub inherited_predecessor: Option<String>,
     pub text: String,
     pub evidence: Vec<String>,
     pub parents: Vec<RecordedParent>,
@@ -1271,6 +1346,13 @@ impl EventDraft {
     /// Borrow the subject while supplying the event fields to the scribe.
     pub fn draft(&self) -> Draft<'_> {
         Draft {
+            kind: if self.historical.is_some() {
+                Kind::Historical
+            } else {
+                Kind::Event
+            },
+            historical: self.historical.clone(),
+            inherited_predecessor: self.inherited_predecessor.clone(),
             evidence: self.evidence.clone(),
             parents: self.parents.clone(),
             fix_files: self.fix_files.clone(),
@@ -1286,6 +1368,8 @@ pub struct Draft<'a> {
     /// The ref this is about, or nothing for an entry about the repository.
     pub subject: Option<&'a str>,
     pub kind: Kind,
+    pub historical: Option<Historical>,
+    pub inherited_predecessor: Option<String>,
     /// A terminal ruling token when this note is a disposition.
     pub disposition: Option<String>,
     /// What the entry states about its subject, beside its prose.
@@ -1336,6 +1420,8 @@ impl<'a> Draft<'a> {
         Self {
             subject,
             kind: Kind::Event,
+            historical: None,
+            inherited_predecessor: None,
             disposition: None,
             statement: None,
             text,
@@ -1521,6 +1607,8 @@ impl Scribe {
                 .clone(),
             subject: draft.subject.map(str::to_owned),
             kind: draft.kind,
+            historical: draft.historical.clone(),
+            inherited_predecessor: draft.inherited_predecessor.clone(),
             disposition: draft.disposition.clone(),
             statement: draft
                 .statement
@@ -1737,6 +1825,16 @@ pub fn parse_bytes(path: &Path, bytes: &[u8]) -> Result<Parsed, LedgerError> {
             ts: frontmatter.ts,
         });
     }
+    if let Some(detail) = provenance_problem(
+        frontmatter.kind,
+        frontmatter.historical.as_ref(),
+        frontmatter.inherited_predecessor.as_deref(),
+    ) {
+        return Err(LedgerError::Parse {
+            path: path.to_owned(),
+            detail: detail.to_owned(),
+        });
+    }
     let (statement, problem) = match frontmatter.statement.take().map(read_statement) {
         None => (None, None),
         Some(Ok(statement)) => (Some(statement), None),
@@ -1851,6 +1949,8 @@ mod tests {
             email: None,
             subject: subject.map(str::to_owned),
             kind: Kind::Note,
+            historical: None,
+            inherited_predecessor: None,
             text: text.to_owned(),
             evidence: Vec::new(),
             anchor: Some("6c42fe71".to_owned()),

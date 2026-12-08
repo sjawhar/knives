@@ -49,6 +49,7 @@ pub mod output;
 pub mod own_lines;
 pub mod pins;
 pub mod release_model;
+pub mod release_pins;
 pub mod remote_url;
 pub mod seen;
 pub mod snapshot;

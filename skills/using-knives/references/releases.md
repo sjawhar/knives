@@ -144,3 +144,120 @@ git push <publish-remote> "$(jj log -r <name> --no-graph -T commit_id):refs/head
 - Change the author only with `jj metaedit`. Git plumbing drops jj's `change-id` header, and another machine then cannot read the pushed copy as a carrier.
 - Push with no `+` and no `--force`, and stop when git refuses. Never `jj git push` here: it moves the remote branch whenever it is where jj last fetched it, which hides the non-fast-forward refusal.
 - Record each release before the next is published on it. How to record a release published by hand: `knives release cut --help`.
+
+## Historical recording on a fixed branch
+
+Use this only for an already published composition with explicit, frozen evidence.
+Do not infer a parent's role from its position, bookmark or ancestry.
+
+1. Fetch all required member, predecessor, reference and hand-fix objects.
+2. Confirm publication of both releases by tags or the fixed branch's `record: published` notes.
+3. Record the predecessor with `knives release cut --at <P1>`.
+4. Read P2's real parent set and its Git tree ID.
+5. Record P2 without changing its commit or tree:
+
+```sh
+knives release cut --at <P2> --predecessor <P1> \
+  --member <M1> --member <M2> --tree <full-Git-tree-id>
+```
+
+Repeat `--member` for every real parent, exactly once. Each must be a member,
+not a recorded write or carrier. P1 must be the newest active recorded write
+of this fixed name in each member's history. The publish remote must hold P2.
+All three new options form one evidence object and require fixed-branch `--at`.
+Without it, ordinary unknown-parent refusals remain unchanged.
+
+The Historical record keeps real parents separate from the inherited predecessor.
+Member-own-line readers use eligible predecessor pins from their own active history.
+The predecessor's inherited members and hand fixes remain separate obligations.
+Review each refusal against its named member and listing reference. A line charge
+includes its path and lines. A missing object or reference is not a genuine-loss
+classification. Do not use a loss or drop override to fill an evidence gap.
+
+Historical records have a lasting fork-wide compatibility cost. Knives v6.1.21
+and v6.1.24 cannot interpret their kind. Their release-recording commands must
+refuse on that fork, even for another release name or series. Upgrade every writer.
+Do not edit a Historical entry into an ordinary event for an old client.
+
+This does not fence all ref writes. When the unknown entry is present in the
+first recording pass, refusal precedes preparation and publication. When it arrives
+between passes, the remote may already hold a pushed retention ref. The second
+pass must refuse without a successful composition event or named-bookmark move.
+That retained, unrecorded ref is not a successful composition. Transport,
+maintenance and tracking keep their actual semantics.
+
+### Historical recording compatibility probes
+
+Run these outside a shared development pod. Install the matching jj prerequisite
+from the existing CI instructions first. Use only synthetic fixtures and local
+bare repositories. No production or private ledger belongs in this run.
+
+The ignored CLI probes require actual released binaries. They fail when an input
+is missing or has the wrong version. A normal targeted run does not execute them
+and is not compatibility proof. The between-pass probe exercises v6.1.24's two-pass
+path. The v6.1.21 read and next-write probes remain required separately.
+
+```sh
+probe=$(mktemp -d /legion/scratch/tmp/knives-historical-probe.XXXXXX) || exit 1
+for version in 6.1.21 6.1.24; do
+  mkdir "$probe/$version" || exit 1
+  curl --fail --location "https://github.com/sjawhar/knives/releases/download/v$version/knives-v$version-linux-x86_64.tar.gz" \
+    --output "$probe/$version/knives-v$version-linux-x86_64.tar.gz" || exit 1
+  curl --fail --location "https://github.com/sjawhar/knives/releases/download/v$version/SHA256SUMS" \
+    --output "$probe/$version/SHA256SUMS" || exit 1
+  (cd "$probe/$version" && sha256sum --check SHA256SUMS) || exit 1
+  tar -xzf "$probe/$version/knives-v$version-linux-x86_64.tar.gz" -C "$probe/$version" || exit 1
+done
+export KNIVES_TEST_V6_1_21="$probe/6.1.21/knives-v6.1.21-linux-x86_64/bin/knives"
+export KNIVES_TEST_V6_1_24="$probe/6.1.24/knives-v6.1.24-linux-x86_64/bin/knives"
+sha256sum "$KNIVES_TEST_V6_1_21" "$KNIVES_TEST_V6_1_24"
+TMPDIR=/legion/scratch/tmp cargo nextest run --all-targets --all-features --workspace \
+  --run-ignored only -E 'test(historical_actual_)' \
+  --success-output immediate --failure-output immediate
+```
+
+Keep each download, checksum result, binary digest, version, command status and
+both output streams. A checksum or download failure stops the procedure. No result
+is established by these instructions. Each old next-write probe must refuse without
+an event or bookmark move. The between-pass probe also records the already-pushed
+retention ref and verifies that no successful event records that write.
+
+Repeat the non-ignored historical CLI regressions with the released repair binary:
+
+```sh
+KNIVES_TEST_BINARY=/absolute/path/to/released/knives TMPDIR=/legion/scratch/tmp \
+  cargo nextest run --all-targets --all-features --workspace \
+  -E 'test(historical_) | test(a_landing_with_no_recorded_write_beside_it_is_refused_whatever_its_bookmark)'
+```
+
+These synthetic probes do not prove recovery of a real history. That proof needs
+the frozen full ledger series, refs and required Git objects, an independent
+per-charge account, isolated destinations and before/after production-ref observations.
+Keep unread evidence and genuine losses refused. A capability release does not
+authorize a production reconstruction or a loss override.
+
+### Member-own-line consumer inventory
+
+The following are real CLI regressions, not source inspections. Each paired
+control keeps a structurally readable record and removes Historical pinning.
+It must reach the named reader rather than refuse at an earlier gate.
+These are proof obligations until the tests run on the exact head.
+
+| Reader | Regression | Discriminating control |
+|---|---|---|
+| Cut audit | `historical_cut_audit_uses_eligible_pins_and_has_a_discriminating_legacy_control` | The unpinned cut charges M1 with a changed inherited `fix.txt` line and exits `1`. The pinned cut exits `0` with the same structured parents and loss-reference fields. |
+| Cut composition gate | `historical_gate_and_cut_audit_charge_only_the_members_own_new_loss` | Both cuts refuse the inherited member's newly lost line. Only the unpinned control also charges old M1 for that inherited line. |
+| Edit held bases and edit losses | `historical_advance_and_include_reach_held_base_and_edit_loss_readers` | Advance and include each reach the loss check. Only the unpinned control charges remaining M2 for the inherited line. |
+| Advance superseded-tip losses | The advance row of the same regression | Only the unpinned control additionally charges `M1@<old tip>` for the inherited line. |
+| Adopt held bases | The non-superseded row of `historical_adopt_held_base_and_superseded_tip_losses_use_the_same_context` | The unpinned measure falsely charges M1 and exits `1`. The pinned measure exits `0`. |
+| Adopt superseded-tip losses | The superseded row of the same regression | The unpinned old-tip reading refuses, exit `3`. The pinned reading records with no false old-tip loss. |
+
+`historical_unread_held_base_stays_unread_in_edit_and_adopt` preserves the
+legacy no-base result through both commands. The eligibility regressions use
+`knives --json release members <name> --verify` to assert actual `fork_point`, charged paths and lines,
+and exit codes. They cover off/on-predecessor rewrites, advances, old tips,
+unrelated descendants, equal and incomparable predecessors, reversed ledger
+order, below-base candidates, withdrawals, other subjects, `read_against` and
+`ledger_as_of` horizons. The first-record regression also uses non-first-parent
+ancestry. A record refuses if its actual member reading cannot start at its
+explicit predecessor, including a predecessor below the ordinary base.

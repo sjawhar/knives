@@ -1026,6 +1026,8 @@ pub struct RecordedCut {
     /// ([`recorded_write_parents`]): no member that it keeps without merging
     /// it as a parent.
     pub parents: Vec<CommitId>,
+    /// Inherited history of a Historical record, distinct from Git parents.
+    pub predecessor: Option<CommitId>,
 }
 
 impl RecordedCut {
@@ -1064,7 +1066,13 @@ impl RecordedCut {
         base: Option<&CommitId>,
         member: &CommitId,
     ) -> Result<bool, jj::JjError> {
-        write_lists(repo, (&self.members, &self.parents), base, member)
+        write_lists(
+            repo,
+            (&self.members, &self.parents),
+            self.predecessor.as_ref(),
+            base,
+            member,
+        )
     }
 }
 
@@ -1074,6 +1082,7 @@ impl RecordedCut {
 fn write_lists(
     repo: &Repo,
     (members, parents): (&[CommitId], &[CommitId]),
+    predecessor: Option<&CommitId>,
     base: Option<&CommitId>,
     member: &CommitId,
 ) -> Result<bool, jj::JjError> {
@@ -1083,7 +1092,10 @@ fn write_lists(
     if parents.contains(member) {
         return Ok(true);
     }
-    let carriers = parents.iter().filter(|parent| !members.contains(parent));
+    let carriers = parents
+        .iter()
+        .filter(|parent| !members.contains(parent))
+        .chain(predecessor);
     holds_kept_member(repo, carriers, base, member)
 }
 
@@ -1133,7 +1145,7 @@ pub fn last_recorded_parents<'a>(entries: &'a [Entry], release: &str) -> &'a [Re
     entries
         .iter()
         .rev()
-        .filter(|entry| entry.kind == Kind::Event && entry.subject.as_deref() == Some(release))
+        .filter(|entry| entry.kind.is_event() && entry.subject.as_deref() == Some(release))
         .filter(|entry| {
             entry
                 .evidence
@@ -1267,7 +1279,7 @@ pub fn last_recorded_cut(entries: &[Entry], subject: Option<&str>) -> Option<Rec
 /// whose members are those its evidence keeps of that write's.
 fn cut_record(entry: &Entry) -> Option<RecordedCut> {
     let subject = entry.subject.as_deref()?;
-    if entry.kind != Kind::Event || !entry.text.starts_with(&format!("cut {subject} as ")) {
+    if !entry.kind.is_event() || !entry.text.starts_with(&format!("cut {subject} as ")) {
         return None;
     }
     let commit = entry.evidence.first()?;
@@ -1282,7 +1294,24 @@ fn cut_record(entry: &Entry) -> Option<RecordedCut> {
         commit: CommitId::new(commit.as_str()),
         members,
         parents: recorded_write_parents(entry),
+        predecessor: inherited_predecessor(entry),
     })
+}
+
+/// Explicit inherited history, separate from the real Git parents. Ordinary
+/// adopts and cuts keep it after a Historical record without becoming one.
+pub fn inherited_predecessor(event: &Entry) -> Option<CommitId> {
+    match event.kind {
+        Kind::Historical => event
+            .historical
+            .as_ref()
+            .map(|historical| CommitId::new(historical.predecessor.as_str())),
+        Kind::Event => event
+            .inherited_predecessor
+            .as_deref()
+            .map(CommitId::new),
+        Kind::Note | Kind::Unknown => None,
+    }
 }
 
 /// The carrier of the record of a release of plain commits, whose tree its
@@ -1506,8 +1535,8 @@ pub fn recorded_write_events<'a>(
 /// ([`cut_record`]), or that of an edit event, whose text begins `edited
 /// <release>` and whose evidence names the commit first. `None` for every
 /// other entry. A withdrawn write ([`Withdrawn`]) is still one here.
-fn recorded_write(entry: &Entry, release: &str) -> Option<RecordedWrite> {
-    if entry.kind != Kind::Event || entry.subject.as_deref() != Some(release) {
+pub fn recorded_write(entry: &Entry, release: &str) -> Option<RecordedWrite> {
+    if !entry.kind.is_event() || entry.subject.as_deref() != Some(release) {
         return None;
     }
     if let Some(cut) = cut_record(entry) {
@@ -2364,6 +2393,7 @@ pub struct EarlierWrites {
 struct PlainRecord {
     release: RecordedPlainRelease,
     members: Vec<CommitId>,
+    inherited_predecessor: Option<CommitId>,
 }
 
 impl EarlierWrites {
@@ -2395,6 +2425,7 @@ impl EarlierWrites {
                         carrier,
                     },
                     members: recorded_write_members(entry, release),
+                    inherited_predecessor: inherited_predecessor(entry),
                 });
             }
             if !writes.recorded.contains(&write.commit) {
@@ -2780,6 +2811,7 @@ impl<'a> CompositionBaseline<'a> {
                 commit: write.commit,
                 members: recorded_write_members(event, name),
                 parents: recorded_write_parents(event),
+                predecessor: inherited_predecessor(event),
             });
         }
         Self {
@@ -3186,6 +3218,8 @@ pub struct ReleaseReading {
     /// edit that changes none of its members, an `include`, keeps as its
     /// first parent. `None` for every other reading.
     pub kept: Option<RecordedPlainRelease>,
+    /// The explicit Historical predecessor kept by this record, never a parent.
+    pub inherited_predecessor: Option<CommitId>,
 }
 
 impl ReleaseReading {
@@ -3253,6 +3287,7 @@ pub fn read_release(
         members,
         carriers,
         kept: None,
+        inherited_predecessor: None,
     })
 }
 
@@ -3318,17 +3353,34 @@ pub fn read_release(
 /// plain commit would be moved, dropped or named stale, and a composition
 /// on it would leave out each plain commit between it and the release; no
 /// plain commit is ever a member or a parent of such a write.
+#[allow(
+    clippy::too_many_lines,
+    reason = "legacy and inherited membership must use the same scoped recorded-write view"
+)]
 pub fn read_release_in_hand(
     repo: &Repo,
     (ledger, release): (&[Entry], &str),
     (writes, commit): (&EarlierWrites, &CommitId),
     base: Option<&CommitId>,
 ) -> Result<ReleaseReading, jj::JjError> {
-    if let Some(plain) = writes
+    let mut plain_record = writes
         .plain
         .iter()
-        .find(|plain| plain.release.commit == *commit)
-    {
+        .find(|plain| plain.release.commit == *commit);
+    if plain_record.is_none() {
+        for plain in &writes.plain {
+            if plain.inherited_predecessor.is_some()
+                && repo.resolve_commit(plain.release.commit.as_str()).is_ok()
+                && repo
+                    .standing_rewrites_of(&plain.release.commit)?
+                    .contains(commit)
+            {
+                plain_record = Some(plain);
+                break;
+            }
+        }
+    }
+    if let Some(plain) = plain_record {
         let mut members = Vec::with_capacity(plain.members.len());
         for member in &plain.members {
             if repo.resolve_commit(member.as_str()).is_err()
@@ -3341,24 +3393,74 @@ pub fn read_release_in_hand(
             members,
             merged: 0,
             carriers: Vec::new(),
-            kept: Some(plain.release.clone()),
+            kept: Some(RecordedPlainRelease {
+                commit: commit.clone(),
+                carrier: plain.release.carrier.clone(),
+            }),
+            inherited_predecessor: plain.inherited_predecessor.clone(),
         });
     }
     let mut reading = read_release(repo, (writes, commit))?;
-    let candidates = match recorded_members_at(ledger, release, commit) {
-        Some(recorded) => recorded,
+    let mut own = recorded_write_events(ledger, release).find(|(_, write)| write.commit == *commit);
+    if own.is_none() {
+        for (event, write) in recorded_write_events(ledger, release) {
+            if (event.kind == Kind::Historical || event.inherited_predecessor.is_some())
+                && repo.resolve_commit(write.commit.as_str()).is_ok()
+                && repo.standing_rewrites_of(&write.commit)?.contains(commit)
+            {
+                own = Some((event, write));
+                break;
+            }
+        }
+    }
+    let mut predecessor = own
+        .as_ref()
+        .and_then(|(event, _)| inherited_predecessor(event));
+    if own.is_none() && predecessor.is_none() {
+        predecessor = recorded_write_events(ledger, release)
+            .filter(|(_, write)| reading.carriers.contains(&write.commit))
+            .find_map(|(event, _)| inherited_predecessor(event));
+    }
+    if let Some(predecessor) = &predecessor {
+        repo.resolve_commit(predecessor.as_str())?;
+    }
+    let candidates = match &own {
+        Some((event, _)) => recorded_write_members(event, release),
         None => listed_by_carriers(repo, (ledger, release), &reading.carriers, base)?,
     };
+    // A rewrite preserves the written carrier's declared membership. This is
+    // a listing reference, not an invented parent of the rewritten commit.
+    let recorded_carriers: Vec<_> = own
+        .as_ref()
+        .filter(|_| predecessor.is_some())
+        .into_iter()
+        .flat_map(|(event, _)| recorded_write_parents(event))
+        .filter(|parent| !candidates.contains(parent))
+        .collect();
     let mut kept: Vec<CommitId> = Vec::new();
     for member in candidates {
         if reading.members.contains(&member)
             || reading.carriers.contains(&member)
             || kept.contains(&member)
-            || repo.resolve_commit(member.as_str()).is_err()
         {
             continue;
         }
-        if holds_kept_member(repo, &reading.carriers, base, &member)?
+        if let Err(error) = repo.resolve_commit(member.as_str()) {
+            if predecessor.is_some() {
+                return Err(error);
+            }
+            continue;
+        }
+        if holds_kept_member(
+            repo,
+            reading
+                .carriers
+                .iter()
+                .chain(&recorded_carriers)
+                .chain(predecessor.as_ref()),
+            base,
+            &member,
+        )?
             && !repo
                 .standing_rewrites_of(&member)?
                 .iter()
@@ -3368,6 +3470,7 @@ pub fn read_release_in_hand(
         }
     }
     reading.members.extend(kept);
+    reading.inherited_predecessor = predecessor;
     Ok(reading)
 }
 
@@ -3391,6 +3494,7 @@ fn listed_by_carriers(
     };
     let newest_members = recorded_write_members(newest_event, release);
     let newest_parents = recorded_write_parents(newest_event);
+    let newest_predecessor = inherited_predecessor(newest_event);
     let mut listed: Vec<CommitId> = Vec::new();
     for carrier in carriers {
         let found =
@@ -3398,15 +3502,22 @@ fn listed_by_carriers(
         let Some((event, _)) = found else { continue };
         let members = recorded_write_members(event, release);
         let parents = recorded_write_parents(event);
+        let predecessor = inherited_predecessor(event);
         for member in &members {
             if listed.contains(member) || repo.resolve_commit(member.as_str()).is_err() {
                 continue;
             }
-            if !write_lists(repo, (&members, &parents), base, member)? {
+            if !write_lists(repo, (&members, &parents), predecessor.as_ref(), base, member)? {
                 continue;
             }
             if newest.commit == *carrier
-                || write_lists(repo, (&newest_members, &newest_parents), base, member)?
+                || write_lists(
+                    repo,
+                    (&newest_members, &newest_parents),
+                    newest_predecessor.as_ref(),
+                    base,
+                    member,
+                )?
             {
                 listed.push(member.clone());
             }
@@ -3483,6 +3594,8 @@ mod carrier_tests {
             previous_started: None,
             previous_last_seen: None,
             previous_why: None,
+            historical: None,
+            inherited_predecessor: None,
         }
     }
 
@@ -4295,6 +4408,7 @@ mod reading_tests {
                 merged: 2,
                 carriers: Vec::new(),
                 kept: None,
+                inherited_predecessor: None,
             }
         );
     }

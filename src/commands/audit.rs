@@ -529,10 +529,15 @@ fn add_unchecked_note(report: &mut Report, entries: &[Entry], name: &str) {
     let Some(reason) = crate::release_model::unchecked_mark(event) else {
         return;
     };
+    let kind: &dyn std::fmt::Display = if event.kind == crate::ledger::Kind::Historical {
+        &event.kind
+    } else {
+        &write.kind
+    };
     report.notes.push(format!(
         "{name}: its newest recorded {} {} was written over a release in hand knives could not \
          check against its recorded writes ({reason})",
-        write.kind,
+        kind,
         write.commit.short()
     ));
 }
@@ -1121,6 +1126,8 @@ mod tests {
                 previous_started: None,
                 previous_last_seen: None,
                 previous_why: None,
+                historical: None,
+                inherited_predecessor: None,
             },
             Entry {
                 ts: "2026-08-16T00:00:00Z".to_owned(),
@@ -1145,6 +1152,8 @@ mod tests {
                 previous_started: None,
                 previous_last_seen: None,
                 previous_why: None,
+                historical: None,
+                inherited_predecessor: None,
             },
         ];
 
@@ -1182,6 +1191,8 @@ mod tests {
             previous_started: None,
             previous_last_seen: None,
             previous_why: None,
+            historical: None,
+            inherited_predecessor: None,
         };
         let entries = vec![
             event(
@@ -1271,6 +1282,8 @@ mod tests {
             previous_started: None,
             previous_last_seen: None,
             previous_why: None,
+            historical: None,
+            inherited_predecessor: None,
         };
         let entries = vec![
             event(
@@ -1348,6 +1361,8 @@ mod tests {
             previous_started: None,
             previous_last_seen: None,
             previous_why: None,
+            historical: None,
+            inherited_predecessor: None,
         }];
         let local = BTreeMap::from([(
             BranchName::new("release/2026-08-15"),
@@ -1423,6 +1438,8 @@ mod tests {
                 previous_started: None,
                 previous_last_seen: None,
                 previous_why: None,
+                historical: None,
+                inherited_predecessor: None,
             })
             .expect("record cut");
         let entries = ledger.read().expect("read the cut back").entries;

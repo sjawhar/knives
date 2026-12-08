@@ -1236,6 +1236,8 @@ mod repeated_transition_tests {
             previous_started: None,
             previous_last_seen: None,
             previous_why: None,
+            historical: None,
+            inherited_predecessor: None,
         }
     }
 

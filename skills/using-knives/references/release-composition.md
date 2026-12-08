@@ -27,3 +27,40 @@ An edit or cut whose `refs/knives/…` push the publish remote refuses writes an
 A dated or series cut can read an absent listing cut against a held stand-in only from the [seven evidence conditions](releases.md#an-absent-listing-cut). A later loss still needs a reason. A descendant-only listing is not a stand-in.
 
 `--allow-loss` and the cut's `--allow-drop` differ (`knives release include --help`, `knives release cut --help`). Each needs a stated intent; neither is a way past a refusal you have not read. Keep the reason and its dependency effects.
+
+## Historical evidence on a fixed branch
+
+Record the published predecessor first. Then record the published composition
+without changing its commit or tree:
+
+```sh
+knives release cut --at "$P1"
+knives release cut --at "$P2" --predecessor "$P1" \
+  --member "$M1" --member "$M2" --tree "$TREE2"
+```
+
+`TREE2` is P2's full Git tree ID. Supply every real Git parent exactly once.
+P1 must be an active recorded write of the same fixed name and the newest
+applicable write in every member's history. Both releases need publication
+evidence; the publish remote must hold P2. Missing, partial or contradictory
+evidence refuses. Without evidence, the ordinary unknown-parent refusal stays.
+
+P1 is inherited history, not a fabricated parent or a carrier-labelled member.
+Its kept members and hand fixes remain obligations alongside each real
+member's own change and separate old-tip references. Later ordinary records
+keep Event semantics and carry `inherited_predecessor`. A loss reference is
+still not a member. Review each member, listing reference, path and lost line;
+fetch unread evidence instead of using a waiver.
+
+The compatibility cost is permanent and fork-wide. Knives v6 clients, including
+v6.1.21 and v6.1.24, refuse release recording on a ledger holding Historical,
+even for another configured release name. Each machine sharing that ledger
+must update knives. Do not change Historical into Event for an older client.
+
+This is not a universal ref-write fence. If the entry arrives between recording
+passes, a retention ref can already have been pushed. The confirming pass
+refuses without a successful event or named-bookmark move. That retained ref
+is unrecorded; transport, maintenance and tracking retain their actual semantics.
+Before release, run the [actual-binary probes](releases.md#historical-recording-compatibility-probes).
+No capability release establishes recovery of a real history or authorizes a
+loss override.

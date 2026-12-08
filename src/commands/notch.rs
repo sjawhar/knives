@@ -499,6 +499,8 @@ mod tests {
             previous_started: None,
             previous_last_seen: None,
             previous_why: None,
+            historical: None,
+            inherited_predecessor: None,
         }
     }
 
@@ -645,6 +647,8 @@ mod tests {
                     previous_started: None,
                     previous_last_seen: None,
                     previous_why: None,
+                    historical: None,
+                    inherited_predecessor: None,
                 })
                 .expect("record event");
         }
@@ -672,6 +676,8 @@ mod tests {
                 previous_started: None,
                 previous_last_seen: None,
                 previous_why: None,
+                historical: None,
+                inherited_predecessor: None,
             })
             .expect("record note");
         let repo = RepoName::new("demo");

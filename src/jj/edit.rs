@@ -379,6 +379,46 @@ impl EditCandidate<'_> {
     }
 }
 
+impl super::CompositionTree for EditCandidate<'_> {
+    fn conflicted_files(&mut self, _repo: &Path) -> Result<Vec<String>, JjError> {
+        super::conflicted_paths(&self.built.written.tree())
+    }
+
+    fn uncarried_resolution_paths(
+        &mut self,
+        _repo: &Repo,
+        baseline: super::ResolutionBaseline<'_>,
+        resolution: &CommitId,
+    ) -> Result<Vec<String>, JjError> {
+        let resolution = self.repo.commit(resolution.as_str())?;
+        let base = super::baseline_tree(&self.repo, baseline)?;
+        super::uncarried_change(&mut self.tx, (base, &resolution), &self.built.written)
+    }
+
+    fn same_path_value(
+        &self,
+        _repo: &Repo,
+        other: &CommitId,
+        path: &str,
+    ) -> Result<bool, JjError> {
+        let path = super::internal_path(path)?;
+        let theirs = self.repo.commit(other.as_str())?.tree();
+        Ok(super::path_value_at(&self.built.written.tree(), path)?
+            == super::path_value_at(&theirs, path)?)
+    }
+
+    fn reference_hold(
+        &self,
+        _repo: &Repo,
+        reference: (&CommitId, &[(String, CommitId)]),
+        (path, adopt): (&str, (&CommitId, super::ResolutionBaseline<'_>)),
+    ) -> Result<super::ReferenceHold, JjError> {
+        let path = super::internal_path(path)?;
+        let held = super::path_value_at(&self.built.written.tree(), path)?;
+        self.repo.hold_of(&held, reference, (path, adopt))
+    }
+}
+
 /// What [`built_edit`] wrote in a transaction.
 struct BuiltEdit {
     written: jj_lib::commit::Commit,

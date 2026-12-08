@@ -374,6 +374,9 @@ struct Replaced {
     /// Each superseded tip its event keeps as a loss reference, read against
     /// the adopted tree and kept by this adopt too ([`superseded_tip_losses`]).
     loss_references: Vec<CommitId>,
+    /// Kept members are not parent or superseded-tip records.
+    kept_members: Vec<CommitId>,
+    inherited_predecessor: Option<CommitId>,
 }
 
 impl Replaced {
@@ -418,12 +421,23 @@ impl Replaced {
         };
         let here = opened.resolve_commit(write.commit.as_str()).is_ok();
         let composed = release::baseline_write(opened, (writes, (event, &write.commit)))?;
+        let inherited_predecessor = knives::release_model::inherited_predecessor(event);
+        let kept_members = if inherited_predecessor.is_some() {
+            knives::release_model::recorded_write_members(event, &held.name)
+                .into_iter()
+                .filter(|member| !parents.iter().any(|parent| parent.commit == member.as_str()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(Some(Self {
             write,
             here,
             equal,
             composed,
             parents,
+            kept_members,
+            inherited_predecessor,
             loss_references: event
                 .loss_references
                 .iter()
@@ -867,6 +881,9 @@ struct Adoption<'a> {
     /// The lines of the replaced write's superseded tips the adopted tree
     /// loses, not already lost by that write ([`superseded_tip_losses`]).
     tip_losses: Vec<knives::jj::EditLoss>,
+    /// Historical inherited members kept without fabricating Git parents.
+    kept_members: Vec<CommitId>,
+    kept_losses: Vec<knives::jj::EditLoss>,
     /// The reason that states those losses, where there are any.
     allow_loss: Option<&'a str>,
     /// The line for each member that the trunk holds on its first-parent
@@ -893,6 +910,10 @@ impl Adoption<'_> {
 /// Measure the commit against its baseline, or `None` after refusing a change
 /// beyond the baseline's conflicts without `--why`, or a superseded tip's
 /// lost lines without `--allow-loss`.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one adopt measures its parents, inherited members and superseded tips before recording"
+)]
 fn measure<'a>(
     adopting: &Adopting<'_, '_>,
     (carriers, members): (Vec<CommitId>, Vec<CommitId>),
@@ -927,6 +948,7 @@ fn measure<'a>(
     // The trunk resolved before the release was read
     // (`refuse_unresolved_trunk`).
     let trunk = held.opened.resolve_commit(&entry.trunk_ref())?;
+    let pins = knives::release_pins::Pins::for_release(adopting.ledger, &held.name);
     let mut forked = Vec::new();
     let mut bases = Vec::new();
     for (member, tip) in provenance
@@ -936,19 +958,57 @@ fn measure<'a>(
         // The commit holds the member as a parent; on the trunk's
         // first-parent line its other parents give the member its base.
         let change_base = held.opened.change_base(tip, &trunk)?;
-        let base = HeldBase::read(&held.opened, (tip, &trunk), change_base, &held.parents)?;
+        let base = HeldBase::read(&held.opened, (tip, &trunk), change_base, &held.parents, &pins)?;
         bases.extend(base.line(member, &held.name));
         if let Some(base) = base.into_commit() {
             forked.push((member.as_str(), tip, base));
         }
     }
     let lost = lost_lines(&held.opened, &forked, (&held.commit, &changes))?;
-    let tip_losses = superseded_tip_losses(adopting, (&provenance, &trunk))?;
-    if !tip_losses.is_empty() && allow_loss.is_none() {
-        for line in tip_loss_refusal(&fork.name, &held.name, &tip_losses) {
+    let mut baseline = None;
+    let KeptMembers {
+        members: kept_members,
+        losses: kept_losses,
+        readings: kept_readings,
+    } = kept_member_losses(adopting, (&members, &trunk), &pins, &mut baseline)?;
+    let tip_losses = superseded_tip_losses(
+        adopting,
+        (&provenance, &trunk),
+        &pins,
+        &mut baseline,
+    )?;
+    if (!tip_losses.is_empty() || !kept_losses.is_empty()) && allow_loss.is_none() {
+        if !tip_losses.is_empty() {
+            println!(
+                "  superseded tips read against {} of {}",
+                inline_human_text(&release::described_write(&replaced.write)),
+                inline_human_text(&held.name)
+            );
+        }
+        for line in &kept_readings {
+            println!("{line}");
+        }
+        for line in member_loss_refusal(
+            &fork.name,
+            &held.name,
+            tip_losses.iter().chain(&kept_losses),
+        ) {
             println!("{line}");
         }
         return Ok(None);
+    }
+    bases.extend(kept_readings);
+    if !pins.is_empty() || replaced.inherited_predecessor.is_some() {
+        let baseline = baseline.get_or_insert_with(|| {
+            CompositionBaseline::read(adopting.ledger, adopting.fork.entry, None)
+        });
+        super::release_recording::preserve_inherited_fixes(
+            (fork, &held.opened),
+            &mut release::CutSubject::Committed(&held.commit),
+            (adopting.ledger, baseline),
+            &members,
+            ("adopt", &held.name, Some(&changes)),
+        )?;
     }
     Ok(Some(Adoption {
         change: held.opened.change_id_of(held.commit.as_str())?,
@@ -959,10 +1019,112 @@ fn measure<'a>(
         why,
         lost,
         tip_losses,
+        kept_members,
+        kept_losses,
         allow_loss,
         bases,
         against_write: replaced.is_baseline(),
     }))
+}
+
+/// Inherited kept members are neither real parents nor superseded tips.
+#[derive(Default)]
+struct KeptMembers {
+    members: Vec<CommitId>,
+    losses: Vec<knives::jj::EditLoss>,
+    readings: Vec<String>,
+}
+
+/// Read kept members against their listing references, not just the paths an
+/// automerge changed. A member rewrite off the predecessor must not hide a
+/// newly lost inherited line from adopt's ordinary baseline comparison.
+#[allow(
+    clippy::too_many_lines,
+    reason = "a kept member's role, own-line reading and reference refusal are one preservation decision"
+)]
+fn kept_member_losses<'a>(
+    adopting: &Adopting<'a, '_>,
+    (members, trunk): (&[CommitId], &CommitId),
+    pins: &knives::release_pins::Pins,
+    baseline: &mut Option<CompositionBaseline<'a>>,
+) -> anyhow::Result<KeptMembers> {
+    let (held, replaced) = (adopting.held, adopting.replaced);
+    let mut kept = KeptMembers::default();
+    let Some(predecessor) = &replaced.inherited_predecessor else {
+        return Ok(kept);
+    };
+    if replaced.kept_members.is_empty() {
+        return Ok(kept);
+    }
+    let opened = &held.opened;
+    let base = release::members_base(opened, &held.commit, trunk)?;
+    for member in &replaced.kept_members {
+        if members.contains(member)
+            || !knives::release_model::holds_kept_member(
+                opened,
+                [predecessor],
+                Some(&base),
+                member,
+            )?
+            || opened
+                .standing_rewrites_of(member)?
+                .iter()
+                .any(|rewrite| members.contains(rewrite))
+        {
+            continue;
+        }
+        kept.members.push(member.clone());
+    }
+    let provenance = release::parent_sources(
+        opened,
+        adopting.fork.entry,
+        &adopting.fork.entry.release_scheme(),
+        &kept.members,
+    )?;
+    for (label, member) in &provenance {
+        let change_base = opened.change_base(member, trunk)?;
+        let base = HeldBase::read(opened, (member, trunk), change_base, &held.parents, pins)?;
+        kept.readings.extend(base.line(label, &held.name));
+        let Some(base) = base.into_commit() else {
+            continue;
+        };
+        let mut lines = opened.member_lines(label, (&base, member), &held.commit)?;
+        if lines.reading == knives::own_lines::Reading::Missing {
+            let baseline = baseline.get_or_insert_with(|| {
+                CompositionBaseline::read(adopting.ledger, adopting.fork.entry, None)
+            });
+            match release::read_against_reference(opened, baseline, (member, &base), &mut lines)? {
+                release::MemberReference::Held(write) => kept.readings.push(format!(
+                    "  {}@{}: kept member read against {} of {}",
+                    inline_human_text(label),
+                    member.short(),
+                    inline_human_text(&release::described_write(&write.as_write())),
+                    inline_human_text(&write.name)
+                )),
+                release::MemberReference::StandIn(stand_in) => {
+                    kept.readings.push(release::stand_in_line(member, stand_in));
+                }
+                release::MemberReference::Absent(write)
+                | release::MemberReference::AbsentNewest(write) => anyhow::bail!(
+                    "refusing to adopt {}: kept member {}@{} is read against {} of {}. {}",
+                    held.name,
+                    label,
+                    member,
+                    release::described_write(&write.as_write()),
+                    write.name,
+                    release::UNREAD_REFERENCE
+                ),
+                release::MemberReference::Unlisted => anyhow::bail!(
+                    "refusing to adopt {}: kept member {}@{} has no recorded listing reference",
+                    held.name,
+                    label,
+                    member
+                ),
+            }
+        }
+        kept.losses.extend(tip_losses(label, &lines));
+    }
+    Ok(kept)
 }
 
 /// The lines of each superseded tip O that the write W this adopt replaces
@@ -970,9 +1132,11 @@ fn measure<'a>(
 /// its own base as the gate reads a recorded member. W's already-lost lines
 /// are carried forward; at its conflicted paths [`carry_tip_losses`]
 /// requires the earlier listing write and every added side to lack them.
-fn superseded_tip_losses(
-    adopting: &Adopting<'_, '_>,
+fn superseded_tip_losses<'a>(
+    adopting: &Adopting<'a, '_>,
     (provenance, trunk): (&[(String, CommitId)], &CommitId),
+    pins: &knives::release_pins::Pins,
+    baseline: &mut Option<CompositionBaseline<'a>>,
 ) -> anyhow::Result<Vec<knives::jj::EditLoss>> {
     let (held, replaced) = (adopting.held, adopting.replaced);
     let mut losses = Vec::new();
@@ -980,7 +1144,6 @@ fn superseded_tip_losses(
         return Ok(losses);
     }
     let opened = &held.opened;
-    let mut baseline = None;
     for tip in &replaced.loss_references {
         let mut label = tip.short().to_owned();
         for (source, parent) in provenance {
@@ -989,7 +1152,10 @@ fn superseded_tip_losses(
                 break;
             }
         }
-        let base = opened.member_base(tip, trunk, &held.parents)?;
+        let ordinary = opened.unpinned_member_base(tip, trunk, &held.parents)?;
+        let base = pins
+            .member_base(opened, (tip, trunk), &ordinary)?
+            .unwrap_or(ordinary);
         let mut lines = opened.member_lines(&label, (&base, tip), &held.commit)?;
         if !lines.lost.is_empty() {
             let baseline = baseline.get_or_insert_with(|| {
@@ -1065,10 +1231,10 @@ fn carry_tip_losses(
 /// An adopt's refusal for the superseded tips' lines its tree loses: each
 /// path, tip and line, as an advance names them, then the remedy. The
 /// release's name and every loss are repository text, so each is escaped.
-fn tip_loss_refusal(
+fn member_loss_refusal<'a>(
     repo: &RepoName,
     release: &str,
-    losses: &[knives::jj::EditLoss],
+    losses: impl IntoIterator<Item = &'a knives::jj::EditLoss>,
 ) -> Vec<String> {
     let shown = inline_human_text(release);
     let mut lines = loss_lines(losses, |path, member| {
@@ -1481,22 +1647,35 @@ fn adopt_event(
         commit: carrier.as_str().to_owned(),
         branches: vec![carrier_label(&held.name)],
     }));
+    let mut evidence = std::iter::once(recorded)
+        .chain(adoption.provenance.iter().map(|(_, commit)| commit))
+        .map(ToString::to_string)
+        .collect();
+    let kept = super::release_cut::keep_recorded_members(&adoption.kept_members, &mut evidence);
+    let mut text = edit_event_text(
+        &held.name,
+        (recorded, &adoption.change),
+        &adoption.provenance,
+        &format!(
+            "adopted: {}{}",
+            adopted_text(adopting.replaced, adoption),
+            loss_event_text(
+                adoption.tip_losses.iter().chain(&adoption.kept_losses),
+                adoption.allow_loss
+            )
+        ),
+    );
+    text.push_str(&kept);
     EventDraft {
         subject: Some(held.name.clone()),
-        text: edit_event_text(
-            &held.name,
-            (recorded, &adoption.change),
-            &adoption.provenance,
-            &format!(
-                "adopted: {}{}",
-                adopted_text(adopting.replaced, adoption),
-                loss_event_text(&adoption.tip_losses, adoption.allow_loss)
-            ),
-        ),
-        evidence: std::iter::once(recorded)
-            .chain(adoption.provenance.iter().map(|(_, commit)| commit))
-            .map(|commit| commit.as_str().to_owned())
-            .collect(),
+        historical: None,
+        inherited_predecessor: adopting
+            .replaced
+            .inherited_predecessor
+            .as_ref()
+            .map(ToString::to_string),
+        text,
+        evidence,
         parents,
         fix_files: fix_files(&adoption.changes),
         loss_references: adopting
@@ -1647,7 +1826,11 @@ fn report(
             println!("  !! {line}: a file the baseline left without a conflict");
         }
     }
-    for line in allowed_loss_lines(repo, &held.name, &adoption.tip_losses) {
+    for line in allowed_loss_lines(
+        repo,
+        &held.name,
+        adoption.tip_losses.iter().chain(&adoption.kept_losses),
+    ) {
         println!("{line}");
     }
     for line in &adoption.bases {
