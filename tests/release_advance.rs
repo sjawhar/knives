@@ -5,7 +5,11 @@
 //! that merges several members and a branch stacked on the release, and under
 //! the fixed scheme ignores the release bookmark; `--from` recovers a branch
 //! rebuilt with `jj duplicate`, requires exactly one branch and a commit that is
-//! a parent. The trunk and the release are refused by name.
+//! a parent. The trunk and the release are refused by name. An advance over a
+//! rewrite of the old tip's own lines loses them: it is refused, or with
+//! `--allow-loss` records them and keeps the old tip as a loss reference, so
+//! the next cut charges none of them; where this repository does not hold the
+//! write the old tip is read against, it is refused and names the fetch.
 
 #![allow(
     clippy::expect_used,
@@ -17,10 +21,12 @@
 #[path = "common/lab.rs"]
 mod lab;
 
+use knives::ids::CommitId;
 use knives::jj::Repo;
 use lab::{
-    Lab, commit_at, extend_branch, file_at_revision, home_after_first_cut, knives_release,
-    release_parents, release_test_home,
+    Lab, Resolution, adopt, adopted_release, commit_at, conflicts_of, edit_by_hand, extend_branch,
+    f_with, file_at_revision, home_after_first_cut, knives_release, ledger_entries as entries,
+    operation_ids, release_parents, release_test_home, text, trunk_with,
 };
 
 #[test]
@@ -515,4 +521,620 @@ fn advance_refuses_the_trunk_and_the_release_by_name() {
             "advancing {named} moved a parent"
         );
     }
+}
+
+/// The dated release every test below starts from.
+const RELEASE: &str = "release/2026-08-04";
+
+/// The newest entry of the fork's ledger.
+fn newest_event(home: &tempfile::TempDir) -> knives::ledger::Entry {
+    entries(home).pop().expect("a ledger entry")
+}
+
+/// [`RELEASE`], the first cut of `feat/alpha` (`alpha one`, `alpha two`)
+/// and `feat/beta`; then a commit on `feat/alpha` that rewrites `alpha two`.
+/// Returns the lab, its home and `feat/alpha`'s old tip, the cut's member.
+fn alpha_rewritten_after_the_first_cut() -> (Lab, tempfile::TempDir, CommitId) {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = home_after_first_cut(&lab);
+    let old = commit_at(&lab, "feat/alpha");
+    extend_branch(&lab, "feat/alpha", "alpha.txt", "alpha one\nalpha TWO\n");
+    (lab, home, old)
+}
+
+#[test]
+fn an_advance_over_a_rewrite_of_its_old_tips_lines_is_refused_and_writes_nothing() {
+    // Given: [`alpha_rewritten_after_the_first_cut`].
+    let (lab, home, old) = alpha_rewritten_after_the_first_cut();
+    let (release, before) = (commit_at(&lab, RELEASE), entries(&home).len());
+
+    // When: `feat/alpha` is advanced with no `--allow-loss`.
+    let output = knives_release(&lab, &home, &["advance", "feat/alpha"]);
+
+    // Then: refused, naming `alpha two` under the old tip and the remedy
+    // `--allow-loss`; the release and the ledger are as they were.
+    let out = text(&output);
+    let refusal = format!(
+        "demo: refusing to write {RELEASE}: alpha.txt would lose feat/alpha@{}'s lines; nothing \
+         written",
+        old.short()
+    );
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(out.contains(&refusal), "{out}");
+    assert!(out.contains("alpha two"), "{out}");
+    assert!(out.contains("--allow-loss"), "{out}");
+    assert_eq!(commit_at(&lab, RELEASE), release, "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+}
+
+#[test]
+fn an_advance_records_its_old_tips_lost_lines_so_a_cut_charges_none_and_a_later_loss_is_refused() {
+    // Given: [`alpha_rewritten_after_the_first_cut`].
+    let (lab, home, old) = alpha_rewritten_after_the_first_cut();
+    let new = commit_at(&lab, "feat/alpha");
+
+    // When: `feat/alpha` is advanced with `--allow-loss <reason>`.
+    let reason = "review: feat/alpha rewrote alpha two";
+    let advanced = knives_release(
+        &lab,
+        &home,
+        &["advance", "feat/alpha", "--allow-loss", reason],
+    );
+
+    // Then: written; its event records `alpha.txt` lost for the old tip with
+    // the reason, and keeps the old tip as a loss reference, in neither its
+    // evidence nor its parents.
+    assert_eq!(advanced.status.code(), Some(0), "{}", text(&advanced));
+    assert!(release_parents(&lab, RELEASE).contains(&new));
+    let edit = newest_event(&home);
+    let lost = format!(
+        "; lost: alpha.txt (feat/alpha@{}: 1 line(s)); why lost: {reason}",
+        old.short()
+    );
+    let old_sha = old.as_str();
+    assert!(
+        edit.text.starts_with(&format!("edited {RELEASE} as ")),
+        "{edit:?}"
+    );
+    assert!(edit.text.contains(&lost), "{edit:?}");
+    assert_eq!(edit.loss_references, [old_sha], "{edit:?}");
+    assert!(!edit.evidence.iter().any(|sha| sha == old_sha), "{edit:?}");
+    assert!(
+        !edit.parents.iter().any(|parent| parent.commit == old_sha),
+        "{edit:?}"
+    );
+
+    // When: a fix by hand changes no member parent and is adopted.
+    let advanced_commit = commit_at(&lab, RELEASE);
+    let parents = release_parents(&lab, RELEASE);
+    edit_by_hand(&lab, RELEASE, &[("fix.txt", "a fix by hand\n")]);
+    let repaired = commit_at(&lab, RELEASE);
+    let adopted = knives_release(
+        &lab,
+        &home,
+        &["adopt", RELEASE, "--why", "review: unrelated fix"],
+    );
+
+    // Then: the adopt records that commit, replacing the advance, and the
+    // old tip stays outside the member parents.
+    let out = text(&adopted);
+    assert_eq!(adopted.status.code(), Some(0), "{out}");
+    let adoption = newest_event(&home);
+    assert_eq!(
+        adoption.evidence.first().map(String::as_str),
+        Some(repaired.as_str()),
+        "{adoption:?}"
+    );
+    assert!(
+        adoption.text.contains(&format!(
+            "adopted: replaces the recorded edit {}",
+            advanced_commit.short()
+        )),
+        "{adoption:?}"
+    );
+    assert_eq!(release_parents(&lab, RELEASE), parents, "{out}");
+    assert!(!parents.contains(&old), "{parents:?}");
+
+    // When: the next release is cut, with no flag.
+    let cut = knives_release(&lab, &home, &["cut", "release/2026-08-05"]);
+
+    // Then: it is cut, and no line of the old tip is charged again.
+    let out = text(&cut);
+    assert!(cut.status.success(), "{out}");
+    assert!(!out.contains("alpha two"), "{out}");
+    assert!(!out.contains("--allow-loss"), "{out}");
+    assert!(!out.contains("--allow-drop"), "{out}");
+    let recorded = newest_event(&home);
+    assert!(
+        recorded.text.starts_with("cut release/2026-08-05 as "),
+        "{recorded:?}"
+    );
+    assert!(!recorded.text.contains("; lost: "), "{recorded:?}");
+    assert_eq!(
+        release_parents(&lab, "release/2026-08-05"),
+        parents,
+        "{out}"
+    );
+
+    // When: `feat/alpha` moves on again, rewriting `alpha one`, a line of the
+    // old tip that its new tip still holds, and is advanced with no
+    // `--allow-loss`.
+    extend_branch(&lab, "feat/alpha", "alpha.txt", "alpha ONE\nalpha TWO\n");
+    let (release, before) = (commit_at(&lab, "release/2026-08-05"), entries(&home).len());
+    let later = knives_release(&lab, &home, &["advance", "feat/alpha"]);
+
+    // Then: refused, naming `alpha one`, never `alpha two`, which the first
+    // advance recorded; nothing is written.
+    let out = text(&later);
+    assert_eq!(later.status.code(), Some(3), "{out}");
+    assert!(out.contains("alpha one"), "{out}");
+    assert!(!out.contains("alpha two"), "{out}");
+    assert_eq!(commit_at(&lab, "release/2026-08-05"), release, "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+}
+
+/// Record an edit event of [`RELEASE`] in `home`'s ledger at `absent`, a
+/// commit this repository does not hold, that lists `members` (each a
+/// branch and its commit): the newest write, as another clone's write that
+/// this one never fetched.
+fn record_absent_write(
+    (lab, home): (&Lab, &tempfile::TempDir),
+    absent: &CommitId,
+    members: &[(&str, CommitId)],
+) {
+    let provenance: Vec<(String, CommitId)> = members
+        .iter()
+        .map(|(branch, member)| ((*branch).to_owned(), member.clone()))
+        .collect();
+    let event_text = format!(
+        "edited {RELEASE} as {} (change zzzzzzzzzzzz) with {} parent(s): included feat/gamma; \
+         parents: {}",
+        absent.short(),
+        provenance.len(),
+        knives::release_model::members_event_text(&provenance)
+    );
+    knives::ledger::Scribe::new(
+        knives::ledger::Ledger::at(home.path().join("ledger").join("demo")),
+        knives::ids::UpstreamName::new("demo"),
+        lab.work.clone(),
+        "fixture".to_owned(),
+    )
+    .record(&knives::ledger::Draft {
+        evidence: std::iter::once(absent)
+            .chain(members.iter().map(|(_, member)| member))
+            .map(|commit| commit.as_str().to_owned())
+            .collect(),
+        parents: members
+            .iter()
+            .map(|(branch, member)| knives::ledger::RecordedParent {
+                commit: member.as_str().to_owned(),
+                branches: vec![(*branch).to_owned()],
+            })
+            .collect(),
+        ..knives::ledger::Draft::event(Some(RELEASE), event_text, None)
+    })
+    .expect("append the edit event");
+}
+
+#[test]
+fn an_advance_whose_old_tips_reference_this_clone_lacks_is_refused_naming_its_fetch() {
+    // Given: [`alpha_rewritten_after_the_first_cut`], and a newer write of
+    // the release that lists the old tip, recorded at a commit this
+    // repository does not hold.
+    let (lab, home, old) = alpha_rewritten_after_the_first_cut();
+    let absent = CommitId::new("f".repeat(40));
+    assert!(
+        Repo::open(&lab.work)
+            .expect("open the work checkout")
+            .resolve_commit(absent.as_str())
+            .is_err(),
+        "fixture: the write is absent"
+    );
+    let members = [
+        ("feat/alpha", old.clone()),
+        ("feat/beta", commit_at(&lab, "feat/beta")),
+    ];
+    record_absent_write((&lab, &home), &absent, &members);
+    let (release, before) = (commit_at(&lab, RELEASE), entries(&home).len());
+
+    // When: `feat/alpha` is advanced, with `--allow-loss`.
+    let output = knives_release(
+        &lab,
+        &home,
+        &["advance", "feat/alpha", "--allow-loss", "review: rewritten"],
+    );
+
+    // Then: refused whatever `--allow-loss` gives, naming the old tip, the
+    // absent write, `alpha two` and its fetch by `knives sync`; nothing is
+    // written.
+    let out = text(&output);
+    let named = format!(
+        "it lacks lines of feat/alpha@{}, the old tip of a member it replaces, that the recorded \
+         edit {} of {RELEASE} lists",
+        old.short(),
+        absent.short()
+    );
+    let fetch = format!(
+        "fetch {} with `knives sync`, then run the advance again",
+        absent.short()
+    );
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(out.contains(&named), "{out}");
+    assert!(out.contains("alpha two"), "{out}");
+    assert!(out.contains(&fetch), "{out}");
+    assert_eq!(commit_at(&lab, RELEASE), release, "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+}
+
+/// An advance of D over the resolution of D and A: D's old tip holds
+/// `compare_fix` at line 5 and `d809_only` at line 6. The new tip rewrites
+/// the former, leaves the latter, and the advance leaves `f` conflicted.
+/// Every old-tip line outside that path is kept.
+fn advance_with_a_conflicted_old_tip() -> (Lab, tempfile::TempDir, CommitId) {
+    let (lab, home) = adopted_release(Resolution::DVersion);
+    let old = commit_at(&lab, "feat/d");
+    extend_branch(
+        &lab,
+        "feat/d",
+        "f",
+        &f_with(&[(5, "other_fix ()"), (6, "d809_only ()")]),
+    );
+    let advanced = knives_release(&lab, &home, &["advance", "feat/d"]);
+    assert_eq!(advanced.status.code(), Some(0), "{}", text(&advanced));
+    assert_eq!(conflicts_of(&lab, RELEASE), ["f"], "{}", text(&advanced));
+    (lab, home, old)
+}
+
+#[test]
+fn an_adopt_of_an_advances_conflict_refuses_its_old_tips_lost_line() {
+    // Given: an advance leaves every changed line of its old tip at a
+    // conflicted path, then the resolution takes the new tip's line.
+    let (lab, home, old) = advance_with_a_conflicted_old_tip();
+    let advanced = newest_event(&home);
+    edit_by_hand(
+        &lab,
+        RELEASE,
+        &[("f", &f_with(&[(5, "other_fix ()"), (6, "d809_only ()")]))],
+    );
+    let (before, commit, operations) = (
+        entries(&home).len(),
+        commit_at(&lab, RELEASE),
+        operation_ids(&lab.work),
+    );
+
+    // When: the resolution is adopted without --allow-loss.
+    let adopted = knives_release(&lab, &home, &["adopt", RELEASE]);
+
+    // Then: refused, naming the old tip and its line; the advance kept that
+    // tip as a loss reference without recording any loss, and the refusal
+    // writes no event or operation and moves no bookmark.
+    let out = text(&adopted);
+    assert_eq!(adopted.status.code(), Some(3), "{out}");
+    assert!(out.contains(&format!("feat/d@{}", old.short())), "{out}");
+    assert!(
+        out.contains("f:5: added line lost ‹let l5 = compare_fix ()›"),
+        "{out}"
+    );
+    assert!(out.contains("--allow-loss <reason>"), "{out}");
+    assert!(!out.contains("--allow-drop"), "{out}");
+    assert_eq!(advanced.loss_references, [old.as_str()], "{advanced:?}");
+    assert!(!advanced.text.contains("; lost: "), "{advanced:?}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+    assert_eq!(commit_at(&lab, RELEASE), commit, "{out}");
+    assert_eq!(operation_ids(&lab.work), operations, "{out}");
+}
+
+#[test]
+fn an_adopt_records_a_conflicted_old_tips_loss_and_the_next_cut_charges_none() {
+    // Given: the same advance and resolution, which loses the old tip's
+    // line 5. Every empty or whitespace-only reason is a usage error.
+    let (lab, home, old) = advance_with_a_conflicted_old_tip();
+    edit_by_hand(
+        &lab,
+        RELEASE,
+        &[("f", &f_with(&[(5, "other_fix ()"), (6, "d809_only ()")]))],
+    );
+    let before = entries(&home).len();
+    for blank in ["", " \t "] {
+        let output = knives_release(&lab, &home, &["adopt", RELEASE, "--allow-loss", blank]);
+        assert_eq!(output.status.code(), Some(2), "{}", text(&output));
+        assert!(text(&output).contains("not be empty or only whitespace"));
+        assert_eq!(entries(&home).len(), before);
+    }
+
+    // When: that loss is stated with its review reason.
+    let reason = "review: D replaces compare_fix with other_fix";
+    let adopted = knives_release(&lab, &home, &["adopt", RELEASE, "--allow-loss", reason]);
+
+    // Then: recorded as include records a loss, keeping O as a reference
+    // but never a member; the next cut charges none of those lines.
+    let out = text(&adopted);
+    assert_eq!(adopted.status.code(), Some(1), "{out}");
+    let event = newest_event(&home);
+    assert!(
+        event.text.contains(&format!(
+            "; lost: f (feat/d@{}: 1 line(s)); why lost: {reason}",
+            old.short()
+        )),
+        "{event:?}"
+    );
+    assert_eq!(event.loss_references, [old.as_str()], "{event:?}");
+    assert!(
+        !event.evidence.iter().any(|tip| tip == old.as_str()),
+        "{event:?}"
+    );
+    assert!(
+        !event
+            .parents
+            .iter()
+            .any(|parent| parent.commit == old.as_str()),
+        "{event:?}"
+    );
+    let cut = knives_release(&lab, &home, &["cut", "release/2026-08-05"]);
+    let out = text(&cut);
+    assert!(cut.status.success(), "{out}");
+    assert!(!out.contains("--allow-loss"), "{out}");
+    assert!(!newest_event(&home).text.contains("; lost: "), "{out}");
+}
+
+/// A resolution that keeps both line-5 fixes and D's complete new block,
+/// with `six` as line 6. It loses no current member's block merely to keep
+/// the superseded tip's `compare_fix` line too.
+fn both_fixes(six: &str) -> String {
+    f_with(&[(5, "other_fix ()"), (6, six)]).replacen(
+        "let l5 = other_fix ()\n",
+        "let l5 = compare_fix ()\nlet l5 = other_fix ()\n",
+        1,
+    )
+}
+
+#[test]
+fn an_adopt_that_keeps_a_conflicted_old_tips_line_needs_no_loss_flag() {
+    // Given: an advance conflicts at the old tip's changed path.
+    let (lab, home, old) = advance_with_a_conflicted_old_tip();
+    edit_by_hand(&lab, RELEASE, &[("f", &both_fixes("d809_only ()"))]);
+
+    // When: the resolution keeps every old-tip line and is adopted.
+    let adopted = knives_release(&lab, &home, &["adopt", RELEASE]);
+
+    // Then: no superseded-tip line is charged and no loss is recorded.
+    let out = text(&adopted);
+    assert_eq!(adopted.status.code(), Some(0), "{out}");
+    assert!(!out.contains("--allow-loss"), "{out}");
+    let event = newest_event(&home);
+    assert_eq!(event.loss_references, [old.as_str()], "{event:?}");
+    assert!(!event.text.contains("; lost: "), "{event:?}");
+}
+
+/// D's earlier listing write either keeps `d809_only` or records its
+/// removal by hand. D then replaces both lines of its old tip, leaving `f`
+/// conflicted, with no side holding `d809_only` (only a base can).
+fn old_line_absent_from_every_conflict_side(
+    previously_lost: bool,
+) -> (Lab, tempfile::TempDir, CommitId) {
+    let (lab, home) = adopted_release(Resolution::DVersion);
+    let old = commit_at(&lab, "feat/d");
+    if previously_lost {
+        edit_by_hand(&lab, RELEASE, &[("f", &f_with(&[(5, "compare_fix ()")]))]);
+        adopt(&lab, &home, RELEASE, "review: retire d809_only");
+        assert!(newest_event(&home).text.contains("feat/d 1 of 2 in f"));
+    }
+    extend_branch(
+        &lab,
+        "feat/d",
+        "f",
+        &f_with(&[(5, "other_fix ()"), (6, "new_six ()")]),
+    );
+    let advanced = knives_release(&lab, &home, &["advance", "feat/d"]);
+    assert_eq!(advanced.status.code(), Some(0), "{}", text(&advanced));
+    assert_eq!(conflicts_of(&lab, RELEASE), ["f"]);
+    edit_by_hand(&lab, RELEASE, &[("f", &both_fixes("new_six ()"))]);
+    (lab, home, old)
+}
+
+#[test]
+fn an_adopt_does_not_recharge_an_earlier_loss_absent_from_every_conflict_side() {
+    // Given: the old tip's line was recorded absent by its earlier listing
+    // write, and neither W's merged content nor a region's added side holds it.
+    let (lab, home, old) = old_line_absent_from_every_conflict_side(true);
+
+    // When: the resolution, which still lacks that line, is adopted.
+    let adopted = knives_release(&lab, &home, &["adopt", RELEASE]);
+
+    // Then: not charged again, and O stays a reference for a later adopt.
+    let out = text(&adopted);
+    assert_eq!(adopted.status.code(), Some(0), "{out}");
+    let event = newest_event(&home);
+    assert_eq!(event.loss_references, [old.as_str()], "{event:?}");
+    assert!(!event.text.contains("; lost: "), "{event:?}");
+}
+
+#[test]
+fn an_adopt_charges_a_line_no_conflict_side_holds_when_the_earlier_write_held_it() {
+    // Given: the inverse: O's earlier listing write kept d809_only, though
+    // every added side of W's conflict, and the adopted tree, lack it.
+    let (lab, home, old) = old_line_absent_from_every_conflict_side(false);
+    let before = entries(&home).len();
+
+    // When: the resolution is adopted without stating that loss.
+    let adopted = knives_release(&lab, &home, &["adopt", RELEASE]);
+
+    // Then: refused naming exactly that line under O, not compare_fix,
+    // which the resolution keeps. Absence from W alone proves nothing.
+    let out = text(&adopted);
+    assert_eq!(adopted.status.code(), Some(3), "{out}");
+    assert!(out.contains(&format!("feat/d@{}", old.short())), "{out}");
+    assert!(
+        out.contains("f:6: added line lost ‹let l6 = d809_only ()›"),
+        "{out}"
+    );
+    assert!(!out.contains("f:5: added line lost"), "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+}
+
+#[test]
+fn an_adopt_replacing_an_adopt_keeps_and_reads_the_original_loss_reference() {
+    // Given: an adopt keeps O's lines, with O as a loss reference.
+    let (lab, home, old) = advance_with_a_conflicted_old_tip();
+    edit_by_hand(&lab, RELEASE, &[("f", &both_fixes("d809_only ()"))]);
+    adopt(&lab, &home, RELEASE, "review: keep the old line");
+    let first = commit_at(&lab, RELEASE);
+    edit_by_hand(
+        &lab,
+        RELEASE,
+        &[("f", &f_with(&[(5, "other_fix ()"), (6, "d809_only ()")]))],
+    );
+
+    // When: another adopt replaces that adopt and loses O's line.
+    let refused = knives_release(&lab, &home, &["adopt", RELEASE, "--why", "review: new fix"]);
+
+    // Then: it still finds O and refuses; with a reason it records O again.
+    let out = text(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(out.contains(&format!("feat/d@{}", old.short())), "{out}");
+    let allowed = knives_release(
+        &lab,
+        &home,
+        &[
+            "adopt",
+            RELEASE,
+            "--why",
+            "review: new fix",
+            "--allow-loss",
+            "review: retire old fix",
+        ],
+    );
+    let out = text(&allowed);
+    assert_eq!(allowed.status.code(), Some(1), "{out}");
+    let event = newest_event(&home);
+    assert_eq!(event.loss_references, [old.as_str()], "{event:?}");
+    assert!(
+        event
+            .text
+            .contains(&format!("replaces the recorded edit {}", first.short())),
+        "{event:?}"
+    );
+    assert!(event.text.contains("; lost: f "), "{event:?}");
+    edit_by_hand(&lab, RELEASE, &[("fix.txt", "unrelated repair\n")]);
+    let again = knives_release(
+        &lab,
+        &home,
+        &["adopt", RELEASE, "--why", "review: unrelated"],
+    );
+    assert_eq!(again.status.code(), Some(0), "{}", text(&again));
+    assert_eq!(newest_event(&home).loss_references, [old.as_str()]);
+    assert!(!newest_event(&home).text.contains("; lost: "));
+}
+
+#[test]
+fn advance_from_keeps_no_reference_for_a_tip_only_another_member_holds() {
+    // Given: beta is stacked on alpha's old tip, and alpha is rebuilt from
+    // the trunk with no ancestry to that tip.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    let old = commit_at(&lab, "feat/alpha");
+    lab.jj_work(["new", "feat/alpha", "-m", "beta"]);
+    std::fs::write(lab.work.join("beta.txt"), "beta\n").expect("write beta");
+    lab.jj_work(["bookmark", "create", "feat/beta", "-r", "@"]);
+    lab.jj_work(["new", "main@origin"]);
+    let (home, _consumer) = home_after_first_cut(&lab);
+    lab.jj_work(["new", "main@origin", "-m", "rebuilt alpha"]);
+    std::fs::write(lab.work.join("alpha.txt"), "alpha one\nalpha TWO\n").expect("rebuild alpha");
+    lab.jj_work([
+        "bookmark",
+        "set",
+        "feat/alpha",
+        "-r",
+        "@",
+        "--allow-backwards",
+    ]);
+    lab.jj_work(["new", "main@origin"]);
+    assert!(
+        !Repo::open(&lab.work)
+            .expect("open")
+            .is_ancestor(&old, &commit_at(&lab, "feat/alpha"))
+            .expect("ancestry")
+    );
+
+    // When: --from maps that new tip to the old one, and its conflict is
+    // resolved to the new version and adopted.
+    let advanced = knives_release(
+        &lab,
+        &home,
+        &["advance", "feat/alpha", "--from", old.as_str()],
+    );
+    assert_eq!(advanced.status.code(), Some(0), "{}", text(&advanced));
+    assert_eq!(newest_event(&home).loss_references, Vec::<String>::new());
+    edit_by_hand(&lab, RELEASE, &[("alpha.txt", "alpha one\nalpha TWO\n")]);
+    adopt(&lab, &home, RELEASE, "review: take rebuilt alpha");
+
+    // Then: neither advance nor adopt carries O's loss forward through a
+    // loss reference: the next cut still charges alpha two and refuses.
+    assert_eq!(newest_event(&home).loss_references, Vec::<String>::new());
+    let cut = knives_release(&lab, &home, &["cut", "release/2026-08-05"]);
+    let out = text(&cut);
+    assert_eq!(cut.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains("alpha two") && out.contains("--allow-loss"),
+        "{out}"
+    );
+}
+
+#[test]
+fn an_adopt_carries_an_earlier_loss_deleted_in_a_clean_hunk_beside_a_conflict() {
+    // Given: O and beta merge cleanly. An adopt records O's line 20 absent.
+    // Advancing O then conflicts at lines 5-7, while the hand deletion of
+    // line 20 merges cleanly. A raw whole-file side still holds line 20,
+    // but W's merged content outside the conflict does not.
+    let lab = trunk_with(&[("f", &f_with(&[]))]);
+    lab.branch(
+        "feat/alpha",
+        "f",
+        &f_with(&[(5, "old_five ()"), (20, "old_twenty ()")]),
+    );
+    lab.branch("feat/beta", "f", &f_with(&[(7, "beta_seven ()")]));
+    let old = commit_at(&lab, "feat/alpha");
+    let (home, _consumer) = home_after_first_cut(&lab);
+    assert_eq!(conflicts_of(&lab, RELEASE), Vec::<String>::new());
+    edit_by_hand(
+        &lab,
+        RELEASE,
+        &[("f", &f_with(&[(5, "old_five ()"), (7, "beta_seven ()")]))],
+    );
+    adopt(&lab, &home, RELEASE, "review: retire old_twenty");
+    extend_branch(
+        &lab,
+        "feat/alpha",
+        "f",
+        &f_with(&[
+            (5, "new_five ()"),
+            (6, "new_six ()"),
+            (7, "new_seven ()"),
+            (20, "old_twenty ()"),
+        ]),
+    );
+    let advanced = knives_release(&lab, &home, &["advance", "feat/alpha"]);
+    assert_eq!(advanced.status.code(), Some(0), "{}", text(&advanced));
+    assert_eq!(conflicts_of(&lab, RELEASE), ["f"]);
+    let conflicted = file_at_revision(&lab, RELEASE, "f");
+    assert!(!conflicted.contains("old_twenty"), "{conflicted}");
+    let resolved = f_with(&[(5, "new_five ()"), (6, "new_six ()"), (7, "new_seven ()")]).replacen(
+        "let l5 = new_five ()\n",
+        "let l5 = old_five ()\nlet l7 = beta_seven ()\nlet l5 = new_five ()\n",
+        1,
+    );
+    edit_by_hand(&lab, RELEASE, &[("f", &resolved)]);
+
+    // When: the resolution still lacks line 20, and is adopted without a flag.
+    let adopted = knives_release(&lab, &home, &["adopt", RELEASE]);
+
+    // Then: that earlier loss is not charged again. Reading W's raw
+    // whole-file adds, instead of its merged hunks, would charge it.
+    let out = text(&adopted);
+    assert_eq!(adopted.status.code(), Some(0), "{out}");
+    let event = newest_event(&home);
+    assert_eq!(event.loss_references, [old.as_str()], "{event:?}");
+    assert!(!event.text.contains("; lost: "), "{event:?}");
 }

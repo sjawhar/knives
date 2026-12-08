@@ -5,7 +5,16 @@
 //! ledger event and the superseded-cut reap follow it. Rebasing the
 //! composition lives in `release_rebase`; the membership verbs in
 //! `release_edit`.
+//!
+//! A cut, a `cut --at` record, a fixed branch's record of its publish
+//! remote's commit and `cut --corrects` are checked, and their write staged,
+//! under the fork's lock; the write's ref is pushed without the lock; then
+//! each is checked again under it before its compare-and-swap, its events
+//! and its report ([`super::release_recording::record_in_two_passes`]). A
+//! refused push or a fork that changed during it leaves no new visible
+//! commit, moves no bookmark and appends no event.
 
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
@@ -16,17 +25,24 @@ use knives::commands::release;
 use knives::config::Role;
 use knives::forge::github::CliForge;
 use knives::ids::{BookmarkRef, BranchName, CommitId, ReleaseScheme, RemoteName, RepoName};
-use knives::ledger::{Draft, Kind, Ledger, inline_human_text, problem_human_text, shell_word};
+use knives::jj::{LocalAbandonment, StagedCut};
+use knives::ledger::{EventDraft, Kind, Ledger, inline_human_text, problem_human_text, shell_word};
+use knives::ledger_retention::Namespace;
 use knives::own_lines::{Lost, MemberLines};
 use knives::release_model::{
-    CompositionBaseline, EarlierWrites, RecordedCut, RecordedWriteKind, StackedHistoryContext,
-    carried_branches, members_event_text, previous_release_for_cut, previous_release_for_record,
-    read_release, read_release_in_hand, series_members, trunk_positions, trunk_positions_in,
-    trunk_reaches,
+    CompositionBaseline, EarlierWrites, RECORDED_OUTSIDE, RecordedCut, RecordedWriteKind,
+    StackedHistoryContext, carried_branches, fix_title, members_event_text,
+    not_held_against_adopts, not_held_against_write, previous_release_for_cut,
+    previous_release_for_record, read_release, read_release_in_hand, series_members,
+    trunk_positions, trunk_positions_in, trunk_reaches,
 };
-use knives::store::{BranchLock, ForkLock};
+use knives::store::BranchLock;
+use knives::{say as println, say_err as eprintln};
 
 use super::release_edit::{announce_unchecked, recorded_parents, report_hidden, union_event_text};
+use super::release_recording::{
+    ForkHold, Pass, Prepared, Recording, Verdict, record_in_two_passes,
+};
 use super::scribe_for;
 
 pub(crate) enum ReleaseInvocation {
@@ -49,7 +65,7 @@ pub(crate) enum ReleaseInvocation {
 
 /// The drops that `--allow-drop` names: each one a cut or a record may go
 /// ahead without, and only those; and the reason `--allow-loss` gives for
-/// the lines a fixed release branch's cut lacks of a member that it merges.
+/// the lines a cut lacks of a member that it merges, on every scheme.
 ///
 /// A value names a member, a commit of the orphan gate, or the newest
 /// recorded write where this repository does not hold it, by its commit (at
@@ -98,9 +114,18 @@ impl AllowDrop {
         }
     }
 
-    /// The reason `--allow-loss` gave, with which a fixed release branch's
-    /// cut goes ahead without the lines it lacks of a member that it merges,
-    /// recording each as lost; `None` refuses such a cut.
+    /// The same values and reason, none of them asked yet: each pass of a
+    /// recording command reads them anew, since a pass marks the values it
+    /// asks and [`Self::settle`] prints and drains what it stated
+    /// ([`super::release_recording::record_in_two_passes`]).
+    fn afresh(&self) -> Self {
+        Self::new(self.named.clone(), self.loss.clone())
+    }
+
+    /// The reason `--allow-loss` gave, with which a cut, of a fixed release
+    /// branch, a dated release or a series, goes ahead without the lines it
+    /// lacks of a member that it merges, recording each as lost; `None`
+    /// refuses such a cut.
     fn loss(&self) -> Option<&str> {
         self.loss.as_deref()
     }
@@ -272,6 +297,18 @@ fn drop_names(held: HeldRecords<'_>, check: &release::CompositionCheck) -> Vec<S
     names
 }
 
+/// Plan or cut a release ([`ReleaseInvocation`]).
+///
+/// A plan writes nothing and takes no lock. A cut, `cut --at`, a fixed
+/// branch's record of its publish remote's commit and `cut --corrects` run
+/// as two passes of one body ([`record_in_two_passes`]): the first, under the
+/// fork's lock, reads, runs every check, stages the write and makes its local
+/// root; the lock is let go for the push of that root; the second takes the
+/// lock again, reads the repository and the ledger as they are then, runs
+/// every check again against the same write, and only where each answer is
+/// the first pass's, and the landing's compare-and-swap holds, makes the
+/// write visible, moves its bookmark and appends its events. The network
+/// answers are asked once, before either pass.
 #[allow(
     clippy::too_many_lines,
     reason = "cutting is one ordered transaction whose candidate, audits, composition gate, publication, and ledger event must stay together"
@@ -312,26 +349,27 @@ pub(crate) fn run_release(
         heads: &heads,
     };
     let fetched = release::fetch(fork, bound.registry, &consumers);
-    // A cut writes, so it takes its fork's lock here, once the network has
-    // answered, and reads the repository and the ledger it decides from
-    // under it ([`release::Fetched::plan`]); a plan writes nothing.
-    let lock = CutLock::of(
-        cut_name
-            .is_some()
-            .then(|| ForkLock::acquire(&fork.upstream))
-            .transpose()?,
-    );
-    let opened = knives::jj::Repo::open(path)?;
-    // The ledger the plan read, a fixed branch's writes in the order of
-    // their history, so a release recorded after a newer write that
-    // descends from it is never read as the newest write or the previous
-    // cut ([`release::Fetched::plan`]).
-    let (mut worst, pins, mut ledger) = release_plan_exit(fork, fetched, &consumers, &opened)?;
-    if worst == Exit::Incomplete {
+    // A plan writes nothing, so it takes no lock.
+    let Some(name) = cut_name else {
+        let opened = knives::jj::Repo::open(path)?;
+        let (worst, _, _) = release_plan_exit(fork, &fetched, &consumers, &opened)?;
         return Ok(worst);
-    }
-
-    if let Some(name) = cut_name {
+    };
+    // A cut writes, so each pass takes its fork's lock, once the network has
+    // answered, and reads the repository and the ledger it decides from
+    // under it ([`release::Fetched::plan`]).
+    record_in_two_passes::<Option<StagedCut>>(fork, "cut", |recording| {
+        let allow_drop = allow_drop.afresh();
+        let lock = recording.lock();
+        let opened = knives::jj::Repo::open(path)?;
+        // The ledger the plan read, a fixed branch's writes in the order of
+        // their history, so a release recorded after a newer write that
+        // descends from it is never read as the newest write or the previous
+        // cut ([`release::Fetched::plan`]).
+        let (mut worst, pins, mut ledger) = release_plan_exit(fork, &fetched, &consumers, &opened)?;
+        if worst == Exit::Incomplete {
+            return Ok(worst);
+        }
         let fixed_branch = matches!(scheme, ReleaseScheme::Fixed(_));
         // A release cut outside knives is recorded, never composed: no orphan
         // gate, no candidate, no reap.
@@ -339,7 +377,11 @@ pub(crate) fn run_release(
             && !fixed_branch
         {
             return Ok(
-                match record_hand_cut((fork, &opened, &lock), (&name, at, &allow_drop), bound)? {
+                match record_hand_cut(
+                    (fork, &opened, lock),
+                    (&name, at, &allow_drop),
+                    (bound, recording),
+                )? {
                     Ok(own) => own,
                     Err(exit) => worst.worst(exit),
                 },
@@ -358,6 +400,30 @@ pub(crate) fn run_release(
             return Ok(exit);
         }
         let tips = opened.bookmark_tips()?;
+        // A fixed branch's newest recorded write that its publish remote's
+        // commit does not hold, with how this clone's operation log holds
+        // it ([`unpushed_newest`]). Where this clone holds it only as
+        // another clone's import that it never kept visible, the cut reads
+        // it as a write this clone does not hold, as a clone without it
+        // reads it: the gate refuses the cut as held against an absent
+        // newest write ([`release::CompositionCheck::absent_write`]), and
+        // `--allow-drop` naming it records the cut not held against it.
+        // Every read of the cut below, its audit's among them, takes it so
+        // ([`knives::jj::Repo::concealing`]); no other command does. A
+        // correction reads that write itself ([`correction`]).
+        let newest_unpushed = if fixed_branch && corrects.is_none() {
+            unpushed_newest(&opened, (&ledger, &name), (entry, &tips))?
+        } else {
+            None
+        };
+        let concealed = newest_unpushed
+            .as_ref()
+            .filter(|(_, evidence)| *evidence == LocalAbandonment::NeverVisible)
+            .map(|(write, _)| &write.commit);
+        let opened = match concealed {
+            Some(commit) => opened.concealing(commit)?,
+            None => opened,
+        };
         // A fixed branch's `--at REV` records REV, a commit its publish
         // remote holds, as the composition in hand: the block below records
         // it as it records the publish remote's own commit.
@@ -618,13 +684,18 @@ pub(crate) fn run_release(
         let gate = CompositionGate {
             baseline,
             record: None,
-            in_hand: previous_commit
-                .as_ref()
-                .filter(|_| fixed_branch)
-                .map(|commit| (name.as_str(), commit)),
+            in_hand: previous.as_ref().map(|(reference, commit)| {
+                let release = if fixed_branch {
+                    name.as_str()
+                } else {
+                    reference.branch().as_str()
+                };
+                (release, commit)
+            }),
             opened: &opened,
+            concealed,
             entry,
-            lock: &lock,
+            lock,
             ledger: &ledger,
             path,
             parents: &request.parents,
@@ -680,6 +751,7 @@ pub(crate) fn run_release(
                 .as_ref()
                 .map(|previous| (previous, release::DriftBase::PreviousRelease)),
             releases: &releases,
+            concealed,
         };
         // A cut names a composition consumers can pin. When the publish remote
         // already holds the previous cut with exactly this tree on exactly these
@@ -778,30 +850,40 @@ pub(crate) fn run_release(
                     );
                     return Ok(Exit::Incomplete);
                 }
-                // An abandoned write the publish remote never held is one
-                // that `--corrects` withdraws; a visible one is still to be
-                // pushed, and the gate below says to move the release to it.
+                // A newest write that the publish remote never held and that
+                // this clone abandoned is one that `--corrects` withdraws. One
+                // that this clone holds only as an import it never kept
+                // visible is read above as a write it does not hold, which
+                // the gate below refuses; a visible one, or one whose
+                // history the walk could not read to its end, is held, and
+                // the gate below says to move the release to it.
                 let remote_commit = remote_tip.unwrap_or(published);
                 if let Some(unpushed) =
                     unpushed_newest_write(&opened, (&ledger, &name), remote_commit)?
-                    && !opened.is_visible(&unpushed.commit)?
                 {
-                    let at = if at.is_some() {
-                        format!(" --at {}", published.short())
-                    } else {
-                        String::new()
+                    // The read above answers for that same write.
+                    let evidence = match &newest_unpushed {
+                        Some((read, evidence)) if read.commit == unpushed.commit => *evidence,
+                        _ => opened.local_abandonment(&unpushed.commit)?,
                     };
-                    println!(
-                        "{repo}: refusing to cut {name}: its newest write, {}, is abandoned and \
-                         not in {shown_previous}@{publish_remote} ({})'s history, so the publish \
-                         remote never held it; `knives release cut --corrects {}{at}` withdraws \
-                         it and records {} in its place; nothing was written",
-                        inline_human_text(&release::described_write(&unpushed)),
-                        remote_commit.short(),
-                        shell_word(unpushed.commit.short()),
-                        published.short()
-                    );
-                    return Ok(Exit::Incomplete);
+                    if evidence == LocalAbandonment::Abandoned {
+                        let at = if at.is_some() {
+                            format!(" --at {}", published.short())
+                        } else {
+                            String::new()
+                        };
+                        println!(
+                            "{repo}: refusing to cut {name}: its newest write, {}, is abandoned and \
+                             not in {shown_previous}@{publish_remote} ({})'s history, so the publish \
+                             remote never held it; `knives release cut --corrects {}{at}` withdraws \
+                             it and records {} in its place; nothing was written",
+                            inline_human_text(&release::described_write(&unpushed)),
+                            remote_commit.short(),
+                            shell_word(unpushed.commit.short()),
+                            published.short()
+                        );
+                        return Ok(Exit::Incomplete);
+                    }
                 }
                 let parents = opened.parent_commits(published.as_str())?;
                 // A release of plain commits carries the write they are on,
@@ -877,6 +959,9 @@ pub(crate) fn run_release(
                     lost: &checked.lost,
                     loss: allow_drop.loss(),
                     kept_members: &kept,
+                    // A fixed branch's record keeps a lost member in its
+                    // evidence, never as a loss reference.
+                    loss_references: &[],
                     // Recorded as published, not written: knives unioned nothing.
                     unions: &[],
                     unchecked: &unchecked,
@@ -910,10 +995,57 @@ pub(crate) fn run_release(
                 for withdrawal in &withdrawals {
                     withdrawn.push(withdrawal.drops(&gate, (parents, members))?);
                 }
-                for (withdrawal, drops) in withdrawals.iter().zip(&withdrawn) {
-                    withdrawal.record((fork, bound), drops)?;
+                // Every event is built before anything is written: the
+                // withdrawals first, then the cut event, in the order they
+                // are appended. This record moves no bookmark and makes no
+                // commit, so it stages no operation: the second pass checks
+                // the commit and every answer again under the lock, and
+                // appends nothing where one changed while the commit's ref
+                // was pushed.
+                let withdrawal_events: Vec<EventDraft> = withdrawals
+                    .iter()
+                    .zip(&withdrawn)
+                    .map(|(withdrawal, drops)| withdrawal.event(drops))
+                    .collect();
+                let written = opened.write_facts(published)?;
+                let event = cut_event(entry, &opened, &completed, &written)?;
+                let verdict = Verdict::default()
+                    .fact("the recorded commit", published)
+                    .fact("the previous release", &previous)
+                    .fact("the publish remote's commit of the branch", &remote_tip)
+                    .fact(
+                        "the commits the cut strands",
+                        &orphaned.as_ref().map(|orphaned| &orphaned.commits),
+                    )
+                    .fact("the record's audit", audit)
+                    .fact("the composition gate", check)
+                    .fact("the withdrawals", &withdrawal_events)
+                    .fact("the cut event", &event)
+                    .fact("the exit", &completed.exit());
+                if matches!(recording.pass(), Pass::Build) {
+                    recording.prepare(Prepared {
+                        writes: vec![(Namespace::Cuts, published.clone())],
+                        staged: None,
+                        verdict,
+                        report: Vec::new(),
+                        carried: None,
+                    });
+                    return Ok(Exit::Ok);
                 }
-                record_cut_event(fork, &completed, bound)?;
+                if recording
+                    .confirm(&verdict, &release::cut_operation(&name))?
+                    .is_none()
+                {
+                    return Ok(Exit::Incomplete);
+                }
+                let scribe = scribe_for(fork, bound)?;
+                for withdrawal in &withdrawal_events {
+                    scribe.record(&withdrawal.draft())?;
+                    // The branch and each member's name are read from the
+                    // repository.
+                    println!("{}: {}", fork.name, inline_human_text(&withdrawal.text));
+                }
+                scribe.record(&event.draft())?;
                 println!(
                     "{}",
                     recorded_published_line(
@@ -1032,9 +1164,12 @@ pub(crate) fn run_release(
         if let Some(exit) = allow_drop.settle(repo) {
             return Ok(exit);
         }
-        // The publish rebuilds the audited tree, so the candidate's unions are
+        // The stage rebuilds the audited tree, so the candidate's unions are
         // what ships.
         let unions = candidate.unions().to_vec();
+        // What the checks read of the candidate: its parents, its whole tree
+        // and its message, never its scratch commit's id.
+        let checked = candidate.facts();
         // A fixed branch's cut of a write knives recorded keeps each recorded
         // member it does not merge, as a record does, read against the
         // candidate's own parents ([`kept_members`]).
@@ -1043,37 +1178,115 @@ pub(crate) fn run_release(
         } else {
             Vec::new()
         };
-        // The publish is the cut's write, read as soon as it is done: its
+        // A dated or series cut keeps each member whose lines it records as
+        // lost, which no member parent of it is and one holds in its
+        // history, as a loss reference, never as a member
+        // ([`knives::release_model::superseded_tips`]); a fixed branch's cut
+        // keeps it in its evidence ([`kept_members`]).
+        let loss_references = if fixed_branch {
+            Vec::new()
+        } else {
+            knives::release_model::superseded_tips(
+                &opened,
+                check.lost.iter().map(|lost| &lost.member.commit),
+                &request.parents,
+            )?
+        };
+        // The first pass stages the rebuilt cut and its name, which no head
+        // shows; the second reads the staged write's facts and builds no
+        // second write: its checks compare the content they read with the
+        // first pass's.
+        let (written, staged, hidden) = match recording.pass() {
+            Pass::Build => {
+                let mut stage = knives::jj::Stage::new(path);
+                let cut = release::stage_cut(
+                    candidate,
+                    &mut stage,
+                    (&request.name, &scheme),
+                    (previous_writes.commits(), Some(entry.publish_remote())),
+                )?;
+                (Cow::Owned(cut.facts), stage.finish(), cut.hidden)
+            }
+            Pass::Confirm(prepared) => {
+                // The checked scratch evaporates: nothing of it is written.
+                drop(candidate);
+                // A first pass that recorded the publish remote's commit
+                // staged no cut: the fork changed during the push, so this
+                // pass reaches a cut of its own, which it refuses.
+                let Some(cut) = prepared.carried.as_ref() else {
+                    let recorded = prepared
+                        .writes
+                        .iter()
+                        .map(|(_, commit)| commit.short())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let change = format!(
+                        "the cut of {} builds a commit of its own now, where it recorded the \
+                         publish remote's commit {recorded} before the push",
+                        inline_human_text(&name)
+                    );
+                    return Ok(recording.changed_path(change));
+                };
+                (Cow::Borrowed(&cut.facts), None, Vec::new())
+            }
+        };
+        let created = written.commit.clone();
+        let completed = CompletedCut {
+            name: &name,
+            request: &request,
+            created: &created,
+            carriers: &[],
+            audit: &audit,
+            scheme: &scheme,
+            held: gate.held(),
+            check: &check,
+            stated_drop: orphaned.as_ref(),
+            lost: &[],
+            loss: allow_drop.loss(),
+            kept_members: &kept,
+            loss_references: &loss_references,
+            unions: &unions,
+            unchecked: &unchecked,
+            composition: None,
+            plain: None,
+        };
+        let event = cut_event(entry, &opened, &completed, &written)?;
+        let verdict = Verdict::default()
+            .write(&checked)
+            .fact("the previous release", &previous)
+            .fact("its publish remote's commit", &previous_published)
+            .fact(
+                "the commits the cut strands",
+                &orphaned.as_ref().map(|orphaned| &orphaned.commits),
+            )
+            .fact("the cut's audit", &audit)
+            .fact("the composition gate", &check)
+            .fact("the cut event", &event)
+            .fact("the exit", &completed.exit());
+        if matches!(recording.pass(), Pass::Build) {
+            recording.prepare(Prepared {
+                writes: vec![(Namespace::Cuts, created.clone())],
+                staged,
+                verdict,
+                report: Vec::new(),
+                carried: Some(StagedCut {
+                    facts: written.into_owned(),
+                    hidden,
+                }),
+            });
+            return Ok(Exit::Ok);
+        }
+        drop(written);
+        let Some(confirmed) = recording.confirm(&verdict, &release::cut_operation(&name))? else {
+            return Ok(Exit::Incomplete);
+        };
+        let hidden = confirmed.carried.map(|cut| cut.hidden).unwrap_or_default();
+        // The landing is the cut's write, read as soon as it is done: its
         // repeated headings print with its report, or once after a step
         // before the report that fails.
         worst = release::with_last_write_headings(|last| {
-            let published = release::publish_cut(
-                candidate,
-                &request.name,
-                &scheme,
-                (previous_writes.commits(), Some(entry.publish_remote())),
-            )?;
-            let created = published.commit;
             *last = Some(release::ReportedWrite::read(path, created.clone()));
-            let completed = CompletedCut {
-                name: &name,
-                request: &request,
-                created: &created,
-                carriers: &[],
-                audit: &audit,
-                scheme: &scheme,
-                held: gate.held(),
-                check: &check,
-                stated_drop: orphaned.as_ref(),
-                lost: &[],
-                loss: allow_drop.loss(),
-                kept_members: &kept,
-                unions: &unions,
-                unchecked: &unchecked,
-                composition: None,
-                plain: None,
-            };
-            record_cut_event(fork, &completed, bound)?;
+            scribe_for(fork, bound)?.record(&event.draft())?;
             let exit = worst.worst(report_completed_cut(
                 fork,
                 &opened,
@@ -1085,12 +1298,12 @@ pub(crate) fn run_release(
                 previous
                     .as_ref()
                     .map_or(name.as_str(), |(reference, _)| reference.branch().as_str()),
-                &published.hidden,
+                &hidden,
             );
             Ok(exit)
         })?;
-    }
-    Ok(worst)
+        Ok(worst)
+    })
 }
 
 /// What a release invocation asks a cut to do ([`requested_cut`]).
@@ -1220,7 +1433,7 @@ impl Withdrawal {
     }
 
     /// The event as the ledger will hold it, for the reads before it is
-    /// written: its subject and evidence are what [`Self::record`] writes,
+    /// written: its subject and evidence are what [`Self::event`] writes,
     /// and its text is what the recorded text begins with, all that a read
     /// takes from it ([`knives::release_model::withdrawn_write`]).
     fn entry(&self) -> knives::ledger::Entry {
@@ -1239,6 +1452,7 @@ impl Withdrawal {
             pr: None,
             parents: Vec::new(),
             fix_files: Vec::new(),
+            loss_references: Vec::new(),
             claim_change: None,
             claim_change_why: None,
             previous_owner: None,
@@ -1292,6 +1506,9 @@ impl Withdrawal {
             read_against: None,
             // No write follows the withdrawn one.
             composes_afresh: Vec::new(),
+            // Only the write's own members are asked, each listed by it.
+            events: Vec::new(),
+            scheme: gate.entry.release_scheme(),
         };
         let check = release::uncarried_recorded_members(
             gate.opened,
@@ -1310,21 +1527,18 @@ impl Withdrawal {
         Ok(check.dropped)
     }
 
-    /// Record the event, its text naming `drops` ([`Self::recorded_text`]),
-    /// and print its line.
-    fn record(
-        &self,
-        (fork, bound): (&Fork<'_>, Bound<'_>),
-        drops: &[release::RecordedMember],
-    ) -> anyhow::Result<()> {
-        let text = self.recorded_text(drops);
-        scribe_for(fork, bound)?.record(&Draft {
+    /// The event, its text naming `drops` ([`Self::recorded_text`]), built
+    /// before anything is written; the cut appends it, then prints its text
+    /// as the line that says so, only once its write lands.
+    fn event(&self, drops: &[release::RecordedMember]) -> EventDraft {
+        EventDraft {
+            subject: Some(self.name.clone()),
+            text: self.recorded_text(drops),
             evidence: self.evidence(),
-            ..Draft::event(Some(&self.name), text.clone(), None)
-        })?;
-        // The branch and each member's name are read from the repository.
-        println!("{}: {}", fork.name, inline_human_text(&text));
-        Ok(())
+            parents: Vec::new(),
+            fix_files: Vec::new(),
+            loss_references: Vec::new(),
+        }
     }
 }
 
@@ -1337,8 +1551,11 @@ impl Withdrawal {
 /// which the publish remote holds ([`fixed_record_at`]); the publish
 /// remote's commit must be neither the write, nor a rewrite that stands for
 /// it, nor a descendant of either, as a write it holds was published
-/// ([`unpushed_newest_write`]); and the write must be abandoned: a visible
-/// one is still to be pushed, and nothing here says its members may go.
+/// ([`unpushed_newest_write`]); and this repository's operation history must
+/// show the exact write visible before it became hidden
+/// ([`knives::jj::Repo::local_abandonment`]): a correction withdraws only a
+/// write that this clone made and then abandoned. A hidden import proves
+/// nothing, and one clone never withdraws another clone's live write.
 ///
 /// With WRITE it withdraws each earlier write that WRITE replaces, directly
 /// or through another adopt, and that the publish remote never held
@@ -1347,11 +1564,9 @@ impl Withdrawal {
 /// commit that an adopt replaced and nobody pushed, so no cut there could
 /// be held against it, and the record would be refused.
 ///
-/// Its refusal of a visible write says to keep it by the move of the branch
-/// to it only where that move leaves nothing the publish remote holds
-/// behind ([`moves_behind_published`]); else to abandon it and run the
-/// correction again, which records the published commit, then to carry
-/// what the write held past that commit ([`fix_forward`]).
+/// Each refusal of a write that this clone did not abandon says how to
+/// keep it, and the way on without it, each by a command that works in
+/// this clone ([`unwithdrawable`]).
 fn correction(
     (repo, opened, entry, tips): (
         &RepoName,
@@ -1401,7 +1616,7 @@ fn correction(
     if opened.resolve_commit(newest.commit.as_str()).is_err() {
         return refuse(format!(
             "this repository does not hold {}, so nothing here can tell that the publish remote \
-             never held it; fetch it first",
+             never held it; fetch it with `knives sync` first",
             inline_human_text(newest.commit.short())
         ));
     }
@@ -1411,28 +1626,14 @@ fn correction(
             published.short()
         ));
     }
-    if opened.is_visible(&newest.commit)? {
-        let write = newest.commit.short();
-        if moves_behind_published(opened, (ledger, name), (published, &newest.commit))? {
-            return refuse(format!(
-                "{} is visible, so it is not abandoned, and a correction withdraws only a write \
-                 nothing keeps; {shown}@{remote} ({p}) holds commits that it lacks, and knives \
-                 never moves {shown} behind its publish remote: abandon it (`jj abandon {write}`) \
-                 and run this again, which records {p} and names each member of it that {p} \
-                 lacks; then, {}",
-                inline_human_text(&release::described_write(&newest)),
-                fix_forward(name, published, ("what it held", "")),
-                p = published.short()
-            ));
-        }
-        return refuse(format!(
-            "{} is visible, so it is not abandoned, and a correction withdraws only a write \
-             nothing keeps: to keep it, move {shown} to it (`jj bookmark set {} -r {write} \
-             --allow-backwards`) and push it; to withdraw it, abandon it first (`jj abandon \
-             {write}`)",
-            inline_human_text(&release::described_write(&newest)),
-            shell_word(name)
-        ));
+    let evidence = opened.local_abandonment(&newest.commit)?;
+    if let Some(why) = unwithdrawable(
+        opened,
+        (ledger, name, remote),
+        (&newest, published, recorded, at),
+        evidence,
+    )? {
+        return refuse(why);
     }
     let replaced = replaced_writes(opened, (ledger, name), published)?;
     let withdrawals = std::iter::once((event, newest))
@@ -1448,6 +1649,202 @@ fn correction(
         })
         .collect();
     Ok(Ok(withdrawals))
+}
+
+/// Why `cut --corrects` refuses `newest`, the newest recorded write of the
+/// fixed branch `name`, which `published`, the commit of `remote`, the
+/// publish remote, does not hold, where `evidence` shows no abandonment of
+/// it in this clone ([`knives::jj::Repo::local_abandonment`]), with how to
+/// keep it and the way on without it; `None` where this clone abandoned it,
+/// the one write a correction withdraws. `recorded` is the commit the
+/// correction records, which `--at` names where `at` says so. Each command
+/// it names works in this clone.
+///
+/// A write is kept by the move of the branch to it, pushed, only where that
+/// move leaves nothing the publish remote holds behind
+/// ([`moves_behind_published`]); otherwise by the record of `recorded` as
+/// it is, then the carry of what the write held past `published`
+/// ([`fix_forward`]), since knives never moves the branch behind its publish
+/// remote. The way on without it:
+///
+/// - A visible write is still to be pushed: it is abandoned, then the
+///   correction runs again, which records `recorded`; past the published
+///   commit, that abandon and correction are the record that keeping it
+///   takes.
+/// - An import that this clone never kept visible is another clone's write:
+///   the plain cut with `--allow-drop` naming it records `recorded` not held
+///   against it, as a clone without it would ([`run_release`]); past the
+///   published commit, that cut is the record that keeping it takes.
+/// - A write whose history the walk read only to its bound
+///   ([`knives::jj::MAX_HISTORY_OPS`]) may still be this clone's own: the
+///   correction runs in the clone that made it. Past the published commit,
+///   the plain cut, which holds it as a write this clone holds, records
+///   `recorded` with each drop that it names stated.
+fn unwithdrawable(
+    opened: &knives::jj::Repo,
+    (ledger, name, remote): (&[knives::ledger::Entry], &str, &str),
+    (newest, published, recorded, at): (
+        &knives::release_model::RecordedWrite,
+        &CommitId,
+        &CommitId,
+        bool,
+    ),
+    evidence: LocalAbandonment,
+) -> anyhow::Result<Option<String>> {
+    let behind = || moves_behind_published(opened, (ledger, name), (published, &newest.commit));
+    let (write, p, r) = (newest.commit.short(), published.short(), recorded.short());
+    let described = || inline_human_text(&release::described_write(newest));
+    let keep = || keep_write(name, &newest.commit);
+    let words = CorrectionWords {
+        name,
+        remote,
+        write: &newest.commit,
+        published,
+        recorded,
+        at,
+    };
+    let import = || {
+        format!(
+            "{} is another clone's write: this clone holds it only as an import that it never \
+             kept visible, and a correction withdraws only a write that this clone made and then \
+             abandoned",
+            described()
+        )
+    };
+    let unproven = || {
+        format!(
+            "this clone's operation log shows {} visible in none of the {} operations read back \
+             from its head, and holds more, so nothing here proves that this clone made it and \
+             then abandoned it, the only write a correction withdraws",
+            described(),
+            knives::jj::MAX_HISTORY_OPS
+        )
+    };
+    let elsewhere = "to withdraw it, run this correction in the clone that made it";
+    Ok(Some(match evidence {
+        LocalAbandonment::Abandoned => return Ok(None),
+        LocalAbandonment::Visible if behind()? => format!(
+            "{} is visible, so it is not abandoned, and a correction withdraws only a write \
+             nothing keeps; {}: abandon it (`jj abandon {write}`) and run this again, which \
+             records {p} and names each member of it that {p} lacks; then, {}",
+            described(),
+            words.past(),
+            words.forward()
+        ),
+        LocalAbandonment::Visible => format!(
+            "{} is visible, so it is not abandoned, and a correction withdraws only a write \
+             nothing keeps: to keep it, {}; to withdraw it, abandon it first (`jj abandon \
+             {write}`)",
+            described(),
+            keep()
+        ),
+        LocalAbandonment::NeverVisible if behind()? => {
+            format!("{}. {}", import(), words.record_and_fix_forward())
+        }
+        LocalAbandonment::NeverVisible => format!(
+            "{}. To keep it, {}; to record {r} without it, {}",
+            import(),
+            keep(),
+            words.without()
+        ),
+        LocalAbandonment::Unknown if behind()? => format!(
+            "{}. {}: to keep it, record {r} as it is with `knives release cut{}`, naming with \
+             --allow-drop each drop that it names; then, {}; {elsewhere}",
+            unproven(),
+            words.past(),
+            words.at_rev(),
+            words.forward()
+        ),
+        LocalAbandonment::Unknown => format!("{}. To keep it, {}; {elsewhere}", unproven(), keep()),
+    }))
+}
+
+/// How `cut --corrects` says to keep `write`, the newest recorded write of
+/// the fixed branch `name`, by the move of the branch to it, pushed: the way
+/// to keep it where that move leaves nothing the publish remote holds behind
+/// ([`moves_behind_published`]). The plain cut's refusal says it in these
+/// words where this clone holds the write only as an import
+/// ([`imported_remedy`]). The name and the commit are a ledger entry's
+/// subject and first evidence string: the name shown escaped, and each
+/// quoted for the shell inside the command.
+fn keep_write(name: &str, write: &CommitId) -> String {
+    format!(
+        "move {} to it (`jj bookmark set {} -r {} --allow-backwards`) and push it",
+        inline_human_text(name),
+        shell_word(name),
+        shell_word(write.short())
+    )
+}
+
+/// How `cut --corrects` names the ways on with `write`, the newest recorded
+/// write of the fixed branch `name`, that `published`, the commit of its
+/// publish remote `remote`, does not hold, other than the move of the branch
+/// to it ([`keep_write`]): the cut that records `recorded` not held against
+/// it, with `--at` where `at` says so, and, where the move would leave
+/// `published` behind ([`moves_behind_published`]), the carry of what the
+/// write held past `published` once that cut is recorded ([`fix_forward`]),
+/// since knives never moves the branch behind its publish remote
+/// ([`unwithdrawable`]). The plain cut's refusal says the record and the
+/// fix-forward in these words where this clone holds the write only as an
+/// import ([`imported_remedy`]). The name is a ledger entry's subject, shown
+/// escaped; the remote is a registry value, like every other, and not escaped.
+#[derive(Clone, Copy)]
+struct CorrectionWords<'a> {
+    name: &'a str,
+    remote: &'a str,
+    write: &'a CommitId,
+    published: &'a CommitId,
+    recorded: &'a CommitId,
+    at: bool,
+}
+
+impl CorrectionWords<'_> {
+    /// Why the move is not named: the publish remote's commit holds commits
+    /// that the write lacks, and knives never moves the branch behind it.
+    fn past(self) -> String {
+        format!(
+            "{shown}@{} ({}) holds commits that it lacks, and knives never moves {shown} behind \
+             its publish remote",
+            self.remote,
+            self.published.short(),
+            shown = inline_human_text(self.name)
+        )
+    }
+
+    /// The carry of what the write held past the publish remote's commit.
+    fn forward(self) -> String {
+        fix_forward(self.name, self.published, ("what it held", ""))
+    }
+
+    /// ` --at REV` where the cut records REV, else nothing.
+    fn at_rev(self) -> String {
+        if self.at {
+            format!(" --at {}", self.recorded.short())
+        } else {
+            String::new()
+        }
+    }
+
+    /// The plain cut that records `recorded` not held against the write.
+    fn without(self) -> String {
+        format!(
+            "run `knives release cut --allow-drop {}{}`, which records {} not held against it",
+            shell_word(self.write.short()),
+            self.at_rev(),
+            self.recorded.short()
+        )
+    }
+
+    /// Past the publish remote's commit: the record of `recorded` not held
+    /// against the write, then the carry of what it held past that commit.
+    fn record_and_fix_forward(self) -> String {
+        format!(
+            "{}: {}; then, {}",
+            self.past(),
+            self.without(),
+            self.forward()
+        )
+    }
 }
 
 /// The recorded writes of `name`, a fixed branch, that its newest recorded
@@ -1554,6 +1951,29 @@ fn unpushed_newest_write(
         return Ok(None);
     }
     Ok(Some(newest))
+}
+
+/// The newest recorded write of `name`, a fixed branch, that the publish
+/// remote's commit of the branch, which `tips` read, does not hold
+/// ([`unpushed_newest_write`]), with how this clone's operation log holds it
+/// ([`knives::jj::Repo::local_abandonment`]); `None` where the publish
+/// remote names no commit of the branch, or where there is no such write.
+fn unpushed_newest(
+    opened: &knives::jj::Repo,
+    (ledger, name): (&[knives::ledger::Entry], &str),
+    (entry, tips): (&knives::config::RepoEntry, &knives::detect::BookmarkTips),
+) -> anyhow::Result<Option<(knives::release_model::RecordedWrite, LocalAbandonment)>> {
+    let Some(published) = tips.get(&BookmarkRef::Remote {
+        branch: BranchName::new(name),
+        remote: RemoteName::new(entry.publish_remote()),
+    }) else {
+        return Ok(None);
+    };
+    let Some(write) = unpushed_newest_write(opened, (ledger, name), published)? else {
+        return Ok(None);
+    };
+    let evidence = opened.local_abandonment(&write.commit)?;
+    Ok(Some((write, evidence)))
 }
 
 /// Whether a move of the release `name` to `write`, its newest recorded
@@ -2010,7 +2430,7 @@ fn fix_forward(name: &str, published: &CommitId, (what, fetch): (&str, &str)) ->
 /// identical-composition refusal must stand down for it.
 fn release_plan_exit(
     fork: &Fork<'_>,
-    fetched: release::Fetched,
+    fetched: &release::Fetched,
     consumers: &release::ConsumerInputs<'_>,
     opened: &knives::jj::Repo,
 ) -> anyhow::Result<(Exit, Vec<knives::pins::Pin>, Vec<knives::ledger::Entry>)> {
@@ -2095,6 +2515,9 @@ fn report_cut_audit(
     ),
     lost: &[release::LostMember],
 ) -> Option<Exit> {
+    for line in &audit.stand_ins {
+        println!("{line}");
+    }
     for name in &audit.carried {
         println!("{}", release::carried_row(name, carried_from));
     }
@@ -2131,7 +2554,7 @@ fn report_cut_audit(
         println!(
             "  !! {}: the cut tree lacks a line of it, and the newest recorded write that lists \
              it, {}, is a commit this repository does not hold, so it cannot tell whether that \
-             write already lacked the line; fetch {}, then cut again",
+             write already lacked the line; fetch {} with `knives sync`, then cut again",
             inline_human_text(name),
             inline_human_text(write.short()),
             inline_human_text(write.short())
@@ -2186,48 +2609,41 @@ fn missing_rows(audit: &release::CutAudit, lost: &[release::LostMember]) -> Vec<
     rows
 }
 
-/// The fork's lock a cut holds, which a refusal lets go of before it asks the
-/// remotes where a commit that this repository lacks can be fetched
-/// ([`Remotes`]): a refusal writes nothing after it, so no other writer of
-/// the fork waits on those remotes.
-struct CutLock(std::cell::RefCell<Option<ForkLock>>);
-
-impl CutLock {
-    const fn of(held: Option<ForkLock>) -> Self {
-        Self(std::cell::RefCell::new(held))
-    }
-
-    /// Let the lock go, where it is still held.
-    fn release(&self) {
-        drop(self.0.borrow_mut().take());
-    }
-}
-
 /// The composition gate's inputs: everything the recorded-member check reads
 /// beside the cut subject.
 struct CompositionGate<'a> {
     /// What the cut subject is held against, read from the fork's ledger
     /// ([`Self::read_baseline`]).
-    baseline: CompositionBaseline,
+    baseline: CompositionBaseline<'a>,
     /// The release cut outside knives that `cut NAME --at` records: NAME and
     /// the commit it is recorded at. `None` for a cut knives writes, and for
     /// the fixed branch's published composition that a cut records.
     record: Option<(&'a str, &'a CommitId)>,
-    /// On a fixed release branch, its name and the composition in hand. The
-    /// subject's own history, the published commit's that a cut records or
-    /// a candidate's parents', says which recorded member the subject
-    /// merges: a member it merges whose lines it lacks is lost, not dropped,
-    /// unless it is a drop ([`sort_out_losses`]); the
-    /// composition in hand's history is where a release that lost such a
-    /// line is found. `None` for a dated or series release, whose every
-    /// member a subject lacks a line of is a drop.
+    /// The name whose `record: published` notes say which release lost a
+    /// line ([`LossPass`]), and the commit whose history it is looked for in:
+    /// on a fixed release branch, the branch and its composition in hand; on
+    /// a dated line or a series, the release in hand and its commit; for the
+    /// record of a release cut outside knives, NAME and the commit it is
+    /// recorded at ([`Self::record`]). The subject's own history, the commit
+    /// that a record records or a candidate's parents', says which recorded
+    /// member the subject merges: a member it merges whose lines it lacks is
+    /// lost, not dropped, unless it is a drop ([`sort_out_losses`]), on every
+    /// scheme alike. `None` for a first cut, which has no composition in
+    /// hand, so every member it lacks a line of is a drop.
     in_hand: Option<(&'a str, &'a CommitId)>,
     opened: &'a knives::jj::Repo,
+    /// The newest recorded write that this clone holds only as an import it
+    /// never kept visible, which every read of a fixed branch's plain cut
+    /// takes for a commit this repository does not hold
+    /// ([`knives::jj::Repo::concealing`]): a refusal names how to keep it
+    /// as `cut --corrects` names it ([`HeldRecords::imported`]). `None` for
+    /// every other cut and for a record.
+    concealed: Option<&'a CommitId>,
     /// The fork's registry entry, whose remotes a refusal reads for the
     /// fetch of a commit this repository does not hold ([`Remotes`]).
     entry: &'a knives::config::RepoEntry,
     /// The cut's lock, which such a refusal lets go of before it reads them.
-    lock: &'a CutLock,
+    lock: &'a ForkHold,
     /// The ledger the baseline was read from, whose recorded writes a
     /// refusal's remedy reads ([`Self::published_past`]).
     ledger: &'a [knives::ledger::Entry],
@@ -2265,11 +2681,11 @@ impl CompositionGate<'_> {
     /// the series holds ([`release::adopted_fixes`]), held against the
     /// series' writes ([`knives::release_model::series_writes`]), read in
     /// `opened` with `tips`.
-    fn read_baseline(
+    fn read_baseline<'a>(
         (opened, entry): (&knives::jj::Repo, &knives::config::RepoEntry),
-        (ledger, tips): (&[knives::ledger::Entry], &knives::detect::BookmarkTips),
+        (ledger, tips): (&'a [knives::ledger::Entry], &knives::detect::BookmarkTips),
         record: Option<(&str, &CommitId)>,
-    ) -> anyhow::Result<(CompositionBaseline, release::SeriesFixes)> {
+    ) -> anyhow::Result<(CompositionBaseline<'a>, release::SeriesFixes)> {
         let except = record.map(|(name, _)| name);
         let baseline = CompositionBaseline::read(ledger, entry, except);
         let writes = knives::release_model::series_writes(ledger, &entry.release_scheme(), except);
@@ -2306,6 +2722,7 @@ impl CompositionGate<'_> {
             record: self.record,
             past: None,
             committed: None,
+            imported: false,
         })
     }
 
@@ -2425,6 +2842,14 @@ struct HeldRecords<'a> {
     /// names it ([`Self::this_cut`]), and the remedy past the published
     /// commit records it ([`PublishedPast::remedy`]).
     committed: Option<&'a CommitId>,
+    /// Whether this clone holds the newest write only as an import that it
+    /// never kept visible ([`CompositionGate::concealed`]), which the cut
+    /// reads as a write this repository does not hold. `knives sync` changes
+    /// nothing there, so a refusal names neither it nor the `adopt` that
+    /// follows a fetch that brings nothing: it names how to keep the write
+    /// as `cut --corrects` names it ([`imported_remedy`]). Set by
+    /// [`recorded_composition_check`], read only for a refusal's remedy.
+    imported: bool,
 }
 
 impl<'a> HeldRecords<'a> {
@@ -2553,9 +2978,9 @@ impl PublishedPast<'_> {
     /// what it lacks past it ([`fix_forward`]), so every step is recorded and
     /// nothing the remote holds is rewritten or left behind. After the record
     /// of an older REV no merge is made onto it: the later releases are
-    /// recorded in order. Where it does not: the fetch and the cut again,
-    /// which reads the write then. The release and the write are a ledger
-    /// entry's subject and first evidence string: shown escaped.
+    /// recorded in order. Where it does not: the fetch by `knives sync` and
+    /// the cut again, which reads the write then. The release and the write
+    /// are a ledger entry's subject and first evidence string: shown escaped.
     fn remedy(
         self,
         (write, subject): (&RecordedCut, &str),
@@ -2588,7 +3013,7 @@ impl PublishedPast<'_> {
             );
         }
         let fetch = if unread.is_empty() {
-            "fetch, then "
+            "run `knives sync`, then "
         } else {
             unread
         };
@@ -2604,9 +3029,10 @@ impl PublishedPast<'_> {
 /// member the previous cut's event or the newest write records.
 ///
 /// `Err` is the refusal, already reported. `Ok` carries what the check
-/// found, for the cut event to restate. On a fixed release branch, a member
-/// the subject merges whose lines it lacks is lost, not dropped, unless it
-/// is a drop ([`sort_out_losses`]). `merged` are the
+/// found, for the cut event to restate. On every scheme, a member the
+/// subject merges whose lines it lacks is lost, not dropped, unless it is a
+/// drop ([`sort_out_losses`]), where the gate has a composition in hand
+/// ([`CompositionGate::in_hand`]). `merged` are the
 /// parents of a fixed branch's published commit whose lines the audit read
 /// lost and no reason let through ([`checked_committed_cut`]): they join the
 /// check's lost members, first, so its one refusal names every lost line,
@@ -2647,6 +3073,9 @@ fn recorded_composition_check(
             fixes: &gate.fixes,
         },
     )?;
+    for line in &check.stand_ins {
+        println!("{line}");
+    }
     if let Some((name, in_hand)) = gate.in_hand {
         sort_out_losses(
             gate,
@@ -2673,14 +3102,23 @@ fn recorded_composition_check(
         return Ok(Ok(check));
     }
     // A refusal's remedy reads where the publish remote's commit of the
-    // newest write's release stands against that write.
+    // newest write's release stands against that write, and whether this
+    // clone holds that write only as an import.
     let past = held
         .newest_write()
         .filter(|_| check.refuses())
         .map(|write| gate.published_past(write.recorded()))
         .transpose()?
         .flatten();
-    let held = HeldRecords { past, ..held };
+    let imported = held.newest_write().is_some_and(|write| {
+        gate.concealed
+            .is_some_and(|concealed| *concealed == write.recorded().commit)
+    });
+    let held = HeldRecords {
+        past,
+        imported,
+        ..held
+    };
     if let Some(exit) = report_uncarried_cut(repo, held, &check, (on_drop, &remotes)) {
         return Ok(Err(exit));
     }
@@ -2691,9 +3129,10 @@ fn recorded_composition_check(
 /// parent or through a carrier or another member, and whose lines the check
 /// read: it is lost, not dropped ([`release::CompositionCheck::lost`]), each
 /// line with the release that lost it ([`LossPass::lost_member`]). `name` is
-/// the fixed release branch, and `merged_by`, a commit of it, is only where
-/// a release that lost a line is looked for: the published commit a record
-/// records, or the composition in hand for a candidate
+/// the fixed release branch, or the release in hand of a dated line or a
+/// series, and `merged_by`, a commit of it, is only where a release that
+/// lost a line is looked for: the published commit a record records, or the
+/// composition in hand for a candidate
 /// ([`CompositionGate::in_hand`]). `subject` is that published commit, or
 /// `None` for a candidate, which is no commit yet. The subject merges a
 /// member that its own history holds: the published commit's, or a
@@ -2759,7 +3198,8 @@ fn history_holds(
 }
 
 /// One pass of [`sort_out_losses`] or [`lost_parents`] over the members
-/// whose lines `merged_by`, a commit of the fixed release branch `name`,
+/// whose lines `merged_by`, a commit of the release `name` (a fixed release
+/// branch, or a dated or series release in hand),
 /// lost ([`Self::lost_member`]), with what every member's reading shares,
 /// each read once in the pass: the branch's `record: published` notes, and
 /// the merges in the history of `merged_by` past the trunk and each write a
@@ -2843,7 +3283,7 @@ impl<'a> LossPass<'a> {
     /// `after`'s, other than `merged_by`, that descends from `after` and
     /// holds the member, read oldest first. It is published only where a tag
     /// names its commit or a `record: published` note of `name`, the fixed
-    /// release branch, names it
+    /// release branch or the release in hand, names it
     /// ([`release::PublishedNotes::tag_or_note_publishes`]): a write the
     /// ledger records that nothing publishes is none. Its tree lacks a line
     /// where the member's reading against it, from the same base and at the
@@ -3011,7 +3451,7 @@ fn uncarried_cut_lines(
     for adopt in &check.absent_adopts {
         lines.push(format!(
             "{repo}: {} holds nothing here: this repository does not hold {}, so nothing here \
-             can tell what it changed; fetch it to hold {} against it",
+             can tell what it changed; fetch it with `knives sync` to hold {} against it",
             fix_title((&adopt.name, &adopt.commit), inline_human_text),
             inline_human_text(adopt.commit.short()),
             held.subject()
@@ -3144,13 +3584,13 @@ fn unread_lines(
             let shown: Vec<String> = names.iter().map(|name| inline_human_text(name)).collect();
             format!(
                 "{} lacks lines of {} member(s) that {} of {} lists, the newest recorded write \
-                 that lists each: {}; this repository does not hold that commit, so it cannot \
-                 tell whether that write already lacked them, and no older write stands in for it",
+                 that lists each: {}; {}",
                 held.refusing(repo),
                 shown.len(),
                 inline_human_text(&release::described_write(&first.write)),
                 inline_human_text(&first.release),
-                shown.join(", ")
+                shown.join(", "),
+                release::UNREAD_REFERENCE
             )
         })
         .collect()
@@ -3195,8 +3635,9 @@ fn unproven_lines(
 /// `unproven` names ([`unproven_lines`]), once and each on its own, from
 /// the remote and the branch or tag that has it now where one of `remotes`
 /// has one at it (`fetch REMOTE's REF, which holds COMMIT`), else by its
-/// commit (`fetch COMMIT`), then the cut again. `None` where there is no
-/// such commit.
+/// commit with knives' own fetch, which also brings the writes the publish
+/// remote keeps and their ancestors (``fetch COMMIT with `knives sync` ``),
+/// then the cut again. `None` where there is no such commit.
 fn unread_fetch_remedy(
     (unread, unproven): (&[release::UnreadMember], &[release::UnprovenDrop]),
     remotes: &Remotes<'_>,
@@ -3216,11 +3657,15 @@ fn unread_fetch_remedy(
     let fetches: Vec<String> = commits
         .into_iter()
         .map(|commit| {
-            let fetch = remotes.at(commit).map_or_else(
-                || inline_human_text(commit.short()),
-                |(remote, reference)| fetch_at(remote, reference, commit),
-            );
-            format!("fetch {fetch}")
+            remotes.at(commit).map_or_else(
+                || {
+                    format!(
+                        "fetch {} with `knives sync`",
+                        inline_human_text(commit.short())
+                    )
+                },
+                |(remote, reference)| format!("fetch {}", fetch_at(remote, reference, commit)),
+            )
         })
         .collect();
     Some(format!("{}, then cut again", fetches.join(", and ")))
@@ -3349,18 +3794,6 @@ fn fix_lines(
         .collect()
 }
 
-/// `the fix by hand of NAME's adopt COMMIT`, the
-/// adopt's release and commit each given by `render`. They are a ledger
-/// entry's subject and first evidence string, so a message escapes them
-/// ([`inline_human_text`]) and the cut event keeps them raw.
-fn fix_title((name, commit): (&str, &CommitId), render: fn(&str) -> String) -> String {
-    format!(
-        "the fix by hand of {}'s adopt {}",
-        render(name),
-        render(commit.short())
-    )
-}
-
 /// What follows [`fix_title`]: `, in N file(s): F, G`, the files of the fix
 /// that the subject lacks, each given by `render`. They are the
 /// repository's paths, so a message escapes them ([`inline_human_text`])
@@ -3487,7 +3920,8 @@ fn undecided_line(
 /// once that write's release is moved to it, after the fetch of each write
 /// that [`unread_fetch`] names, and an `include` on the older commit would
 /// write a second, divergent write. A write not held here may be one no
-/// fetch brings, so both refusals then name `adopt` too ([`adopt_remedy`]).
+/// fetch brings, so both refusals then name `adopt` too ([`adopt_remedy`]),
+/// but where this clone holds it only as an import ([`imported_remedy`]).
 /// A fix that the subject changes on purpose is kept by an `adopt` of the
 /// new content ([`fix_adopt_remedy`]). A record is asked for a commit that
 /// carries a fix only where a commit can carry it
@@ -3506,9 +3940,12 @@ fn undecided_line(
 /// cut records ([`HeldRecords::committed`]), or of the published commit for
 /// a candidate, each drop named, then, where that commit is the published
 /// one, the fix-forward past it, takes its place, or, where this repository
-/// does not hold the write, the fetch and the cut again
+/// does not hold the write, its fetch by `knives sync` and the cut again
 /// ([`PublishedPast::remedy`]); and the edit by hand is not named, as it
-/// would rewrite the commit the remote holds.
+/// would rewrite the commit the remote holds. Where this clone holds the
+/// newest write only as an import that it never kept visible
+/// ([`HeldRecords::imported`]), the fetch changes nothing, so the remedy is
+/// how `cut --corrects` says to keep that write ([`imported_remedy`]).
 fn refusal_remedy(
     held: HeldRecords<'_>,
     (sources, absent, fixes, fetch): (
@@ -3543,9 +3980,9 @@ fn refusal_remedy(
         }
     };
     // `include` follows the move to the newest write, and the `adopt` that
-    // takes the move's place where the fetch does not bring that write: the
-    // release here is older than that write, and an `include` on it would
-    // write a second, divergent write.
+    // takes the move's place where `knives sync` does not bring that write:
+    // the release here is older than that write, and an `include` on it
+    // would write a second, divergent write.
     let restore = sources
         .iter()
         .any(|source| matches!(source, HeldRecord::PreviousCut(_)))
@@ -3564,26 +4001,30 @@ fn refusal_remedy(
         let recorded = write.recorded();
         let (name, commit) = (&recorded.name, recorded.commit.short());
         let unread = unread_fetch(&asks);
-        remedies.push(held.past.map_or_else(
-            || {
-                let fetch = if unread.is_empty() {
-                    "fetch, then "
-                } else {
-                    unread.as_str()
-                };
-                format!(
-                    "{fetch}move {} to {}, its newest recorded write: `jj bookmark set {} -r {} \
-                     --allow-backwards`",
-                    inline_human_text(name),
-                    inline_human_text(commit),
-                    shell_word(name),
-                    shell_word(commit)
-                )
-            },
-            |past| past.remedy((recorded, held.subject()), (held.committed, &unread)),
-        ));
+        remedies.push(if held.imported {
+            imported_remedy(held, recorded, &unread)
+        } else {
+            held.past.map_or_else(
+                || {
+                    let fetch = if unread.is_empty() {
+                        "run `knives sync`, then "
+                    } else {
+                        unread.as_str()
+                    };
+                    format!(
+                        "{fetch}move {} to {}, its newest recorded write: `jj bookmark set {} -r \
+                         {} --allow-backwards`",
+                        inline_human_text(name),
+                        inline_human_text(commit),
+                        shell_word(name),
+                        shell_word(commit)
+                    )
+                },
+                |past| past.remedy((recorded, held.subject()), (held.committed, &unread)),
+            )
+        });
     }
-    if let Some(write) = absent {
+    if let Some(write) = absent.filter(|_| !held.imported) {
         remedies.push(adopt_remedy(write));
     }
     remedies.extend(restore);
@@ -3591,6 +4032,45 @@ fn refusal_remedy(
     // Past the published commit the remedy already says to name each drop.
     let drops = drops && !held.past.is_some_and(|past| past.held);
     closing_line(outcome, &remedies, (remotes.unread(), (drops, losses)))
+}
+
+/// What a refusal names in place of the move of the release to `write`, its
+/// newest recorded write, where this clone holds that write only as an
+/// import that it never kept visible ([`HeldRecords::imported`]), after
+/// `unread`, each fetch a fix asks for ([`unread_fetch`]): how
+/// `cut --corrects` says to keep it ([`unwithdrawable`]). That is the move of
+/// the release to the write, pushed ([`keep_write`]), where it leaves nothing
+/// the publish remote holds behind;
+/// otherwise the record of the commit the cut records, or of the published
+/// commit for a candidate, not held against the write, then the carry of
+/// what the write held past the published commit
+/// ([`CorrectionWords::record_and_fix_forward`]). `knives sync` is never
+/// named: this clone holds the write already, so that fetch changes nothing,
+/// and the cut again would be refused the same way. The write is a ledger
+/// entry's first evidence string: shown escaped.
+fn imported_remedy(held: HeldRecords<'_>, write: &RecordedCut, unread: &str) -> String {
+    let remedy = held.past.map_or_else(
+        || {
+            format!(
+                "to keep {}, {}",
+                inline_human_text(write.commit.short()),
+                keep_write(&write.name, &write.commit)
+            )
+        },
+        |past| {
+            let recorded = held.committed.unwrap_or(past.commit);
+            CorrectionWords {
+                name: &write.name,
+                remote: past.remote,
+                write: &write.commit,
+                published: past.commit,
+                recorded,
+                at: recorded != past.commit,
+            }
+            .record_and_fix_forward()
+        },
+    );
+    format!("{unread}{remedy}")
 }
 
 /// What a refusal asks for about a fix by hand that the subject lacks
@@ -3713,7 +4193,7 @@ fn record_remedy(
     let holdable = asks.iter().filter(|ask| ask.commit).count();
     let remedy = match absent {
         Some(write) => format!(
-            "fetch, then record a commit that carries what {} carries; {}",
+            "run `knives sync`, then record a commit that carries what {} carries; {}",
             inline_human_text(write.recorded().commit.short()),
             adopt_remedy(write)
         ),
@@ -3765,19 +4245,19 @@ fn unread_fetch(asks: &[FixRemedy<'_>]) -> String {
 /// remote. Each is read with one `git ls-remote` of its branches and tags
 /// ([`knives::jj::remote_refs`]), so what a remedy names is what the remote
 /// has now, not what this repository last fetched. The cut lets its lock go
-/// before the first read ([`CutLock`]): only a refusal reads them.
+/// before the first read ([`ForkHold`]): only a refusal reads them.
 struct Remotes<'a> {
     /// The remotes to read, each by name with its URL.
     urls: Vec<(&'a str, &'a str)>,
     /// What they have, once read.
     read: OnceCell<Advertised<'a>>,
     /// The cut's lock, let go before the first read; `None` in a test.
-    lock: Option<&'a CutLock>,
+    lock: Option<&'a ForkHold>,
 }
 
 impl<'a> Remotes<'a> {
     /// The remotes of `entry`, not read yet, for a cut that holds `lock`.
-    fn of(entry: &'a knives::config::RepoEntry, lock: &'a CutLock) -> Self {
+    fn of(entry: &'a knives::config::RepoEntry, lock: &'a ForkHold) -> Self {
         let mut urls = vec![("origin", entry.remote(Role::Origin))];
         if entry.has_split_release() {
             urls.push((entry.publish_remote(), entry.remote(Role::Release)));
@@ -3879,17 +4359,17 @@ fn fix_adopt_remedy(write: HeldRecord<'_>) -> String {
 }
 
 /// What a refusal over `write`, a newest write this repository does not
-/// hold, says after its fetch: where the fetch does not bring that commit,
-/// as when git refused the push of a write that `adopt` had recorded, that
-/// `knives release adopt <release>` records the commit this repository
-/// holds as the release's newest write. The release and the commit are a
-/// ledger entry's subject and first evidence string: shown escaped, and
-/// the release quoted for the shell inside the command.
+/// hold, says after its fetch by `knives sync`: where that fetch does not
+/// bring that commit, as when git refused the push of a write that `adopt`
+/// had recorded, that `knives release adopt <release>` records the commit
+/// this repository holds as the release's newest write. The release and the
+/// commit are a ledger entry's subject and first evidence string: shown
+/// escaped, and the release quoted for the shell inside the command.
 fn adopt_remedy(write: HeldRecord<'_>) -> String {
     let recorded = write.recorded();
     let (name, commit) = (&recorded.name, recorded.commit.short());
     format!(
-        "if the fetch does not bring {}, `knives release adopt {}` records the commit this \
+        "if `knives sync` does not bring {}, `knives release adopt {}` records the commit this \
          repository holds as {}'s newest write",
         inline_human_text(commit),
         shell_word(name),
@@ -3997,6 +4477,16 @@ struct CompletedCut<'a> {
     /// in its evidence, so the next record is held to it as the gate held
     /// this one, and a later loss of its lines is named.
     kept_members: &'a [CommitId],
+    /// The superseded tips of a dated or series cut: each recorded member
+    /// whose lines it records as lost, which no member parent of the cut is
+    /// and one holds in its history
+    /// ([`knives::release_model::superseded_tips`]). The event keeps each
+    /// as a loss reference ([`knives::ledger::Entry::loss_references`]),
+    /// never in its evidence, so no reader takes it for a member, and the
+    /// next reading of it is held to this cut, which lacks those lines.
+    /// Empty for a fixed branch's cut, which keeps such a member in its
+    /// evidence ([`Self::kept_members`]).
+    loss_references: &'a [CommitId],
     scheme: &'a ReleaseScheme,
     /// The records the cut was held against ([`CompositionGate::held`]), for
     /// its event to restate.
@@ -4040,12 +4530,10 @@ impl CompletedCut<'_> {
     }
 }
 
-/// What the event of a cut composed outside knives says after it restates
-/// the records it was held against ([`restated_delta`]): `cut NAME --at`
-/// recorded it, knives wrote no commit.
-const RECORDED_OUTSIDE: &str = "; recorded: composed outside knives";
-
-/// Record which branches and commits became a published release cut.
+/// The event that records which branches and commits became a published
+/// release cut, built before its write lands, so the second pass of a
+/// recording command compares the whole event before it moves anything or
+/// appends it ([`super::release_recording::record_in_two_passes`]).
 ///
 /// The text names the cut's change id beside its commit id. Resolving the
 /// cut's conflicts before pushing rewrites the merge, so the commit the event
@@ -4063,31 +4551,34 @@ const RECORDED_OUTSIDE: &str = "; recorded: composed outside knives";
 /// none, as a release the ledger records no write of, whose `no record`
 /// mark follows it, so a reason that ends like a mark is never read as one.
 /// The parents recorded are the cut's composition
-/// ([`CompletedCut::composition`], else [`release::parent_sources`]); a
-/// release of plain commits records none but its carrier, and lists the
-/// files of its fix by hand as an `adopt` event lists them
-/// ([`CompletedCut::plain`], [`knives::ledger::Entry::fix_files`]).
-fn record_cut_event(
-    fork: &Fork<'_>,
+/// ([`CompletedCut::composition`], else [`release::parent_sources`] of
+/// `written`'s parents, read through `opened`); a release of plain commits
+/// records none but its carrier, and lists the files of its fix by hand as
+/// an `adopt` event lists them ([`CompletedCut::plain`],
+/// [`knives::ledger::Entry::fix_files`]). `written` is the recorded commit's
+/// facts, [`CompletedCut::created`]'s: a staged cut's commit is in no head
+/// yet, so its change and parents are read from the stage.
+fn cut_event(
+    entry: &knives::config::RepoEntry,
+    opened: &knives::jj::Repo,
     cut: &CompletedCut<'_>,
-    bound: Bound<'_>,
-) -> anyhow::Result<()> {
-    let entry = fork.entry;
-    let opened = knives::jj::Repo::open(&fork.checkout.path)?;
-    let change = opened.change_id_of(cut.created.as_str())?;
+    written: &knives::jj::WriteFacts,
+) -> anyhow::Result<EventDraft> {
+    let change = &written.change;
     let members: std::borrow::Cow<'_, [(String, CommitId)]> =
         if let Some(composition) = cut.composition {
             std::borrow::Cow::Borrowed(composition)
         } else if cut.plain.is_some() {
             std::borrow::Cow::Borrowed(&[])
         } else {
-            let parents: Vec<CommitId> = opened
-                .parent_commits(cut.created.as_str())?
-                .into_iter()
-                .filter(|parent| !cut.carriers.contains(parent))
+            let parents: Vec<CommitId> = written
+                .parents
+                .iter()
+                .filter(|&parent| !cut.carriers.contains(parent))
+                .cloned()
                 .collect();
             std::borrow::Cow::Owned(release::parent_sources(
-                &opened, entry, cut.scheme, &parents,
+                opened, entry, cut.scheme, &parents,
             )?)
         };
     let members_text = cut
@@ -4119,7 +4610,7 @@ fn record_cut_event(
     evidence.extend(unverified);
     let kept_text = keep_recorded_members(cut.kept_members, &mut evidence);
     let delta = restated_delta(cut.held, cut.check);
-    let mut recorded = recorded_parents(&opened, entry, &parents)?;
+    let mut recorded = recorded_parents(opened, entry, &parents)?;
     recorded.extend(
         cut.carriers
             .iter()
@@ -4132,31 +4623,32 @@ fn record_cut_event(
         cut.lost.iter().chain(&cut.check.lost),
         (cut.loss, cut.created),
     );
-    scribe_for(fork, bound)?.record(&Draft {
+    Ok(EventDraft {
+        subject: Some(cut.name.to_owned()),
+        text: format!(
+            "cut {} as {} (change {}) with {} parent(s): \
+             {members_text}{carried_writes}{kept_text}{lost}{delta}{}{}{}",
+            cut.name,
+            cut.created.short(),
+            change.short(),
+            members.len(),
+            if cut.composition.is_some() {
+                RECORDED_OUTSIDE
+            } else {
+                ""
+            },
+            union_event_text(cut.unions),
+            cut.unchecked
+        ),
         evidence,
         parents: recorded,
         fix_files: cut.plain.map_or_else(Vec::new, |plain| plain.fix.clone()),
-        ..Draft::event(
-            Some(cut.name),
-            format!(
-                "cut {} as {} (change {}) with {} parent(s): \
-                 {members_text}{carried_writes}{kept_text}{lost}{delta}{}{}{}",
-                cut.name,
-                cut.created.short(),
-                change.short(),
-                members.len(),
-                if cut.composition.is_some() {
-                    RECORDED_OUTSIDE
-                } else {
-                    ""
-                },
-                union_event_text(cut.unions),
-                cut.unchecked
-            ),
-            None,
-        )
-    })?;
-    Ok(())
+        loss_references: cut
+            .loss_references
+            .iter()
+            .map(|tip| tip.as_str().to_owned())
+            .collect(),
+    })
 }
 
 /// The recorded members a fixed branch's cut or record keeps in its event
@@ -4353,12 +4845,7 @@ fn restated_delta(held: Option<HeldRecords<'_>>, check: &release::CompositionChe
     let absent = held
         .newest_write()
         .filter(|_| check.absent_write)
-        .map(|write| {
-            format!(
-                "; not held against {}, which this repository does not hold",
-                write.with_commit(str::to_owned)
-            )
-        })
+        .map(|write| not_held_against_write(&write.with_commit(str::to_owned)))
         .unwrap_or_default();
     let fixes: Vec<String> = check
         .dropped_fixes
@@ -4380,11 +4867,7 @@ fn restated_delta(held: Option<HeldRecords<'_>>, check: &release::CompositionChe
             .iter()
             .map(|adopt| adopt.commit.short())
             .collect();
-        format!(
-            "; not held against {} adopt(s) this repository does not hold: {}",
-            shorts.len(),
-            shorts.join(", ")
-        )
+        not_held_against_adopts(&shorts)
     };
     let unverified: Vec<String> = check
         .inconclusive
@@ -4452,7 +4935,9 @@ struct CheckedCut {
 /// and gives `--allow-loss` once: a person judges every line before giving
 /// the reason, never one line under a reason that then records more. Only
 /// where the gate holds no record does the audit refuse them itself. A
-/// release cut outside knives is refused instead, to be made again.
+/// release cut outside knives ([`CompositionGate::record`]) is refused over
+/// such a parent instead, to be made again; the gate sorts out the losses of
+/// its recorded members all the same ([`sort_out_losses`]).
 ///
 /// The cut writes no commit, so a commit every gate let through is recorded
 /// as it is: each false line of its parent block, read against all of its
@@ -4472,8 +4957,10 @@ fn checked_committed_cut(
     )?;
     audit.leave_fixes_to_gate(&gate.fixes);
     let mut lost = match gate.in_hand {
-        Some((name, _)) => lost_parents(repo, &mut audit, (gate, name, cut.commit), allow_drop)?,
-        None => Vec::new(),
+        Some((name, _)) if gate.record.is_none() => {
+            lost_parents(repo, &mut audit, (gate, name, cut.commit), allow_drop)?
+        }
+        _ => Vec::new(),
     };
     // `lost_parents` finds lines only where every member the audit read
     // missing is such a parent, and the audit found nothing else.
@@ -4591,17 +5078,32 @@ fn lost_parents(
 /// named. The drift check leaves those files to the gate. This repository
 /// must hold the newest write, or the record is refused and told to fetch
 /// it ([`release::CompositionCheck::absent_write`]). A drop goes ahead only
-/// where `--allow-drop` names it ([`AllowDrop`]). Each refusal writes
-/// nothing. Only then is the local bookmark made, where no ref of the name
-/// exists, and the event recorded, which the process sends to a shared
-/// ledger before it exits; the commit's repeated headings print once after
-/// them, even where the record fails after the bookmark was made
+/// where `--allow-drop` names it ([`AllowDrop`]). A recorded member that the
+/// commit's history holds and whose lines it lacks is lost, not dropped
+/// ([`sort_out_losses`]): it goes ahead only where `--allow-loss` gives the
+/// reason, and the event records its lines and keeps it as a loss reference
+/// ([`hand_cut_loss_references`]). Each refusal writes
+/// nothing. Only then is the local bookmark staged, where no ref of the name
+/// exists, and the commit's ref rooted, under the fork's lock; the root is
+/// pushed with no lock held, and the second pass of the record
+/// ([`record_in_two_passes`]) runs every gate again under the lock before it
+/// makes the bookmark and records the event, which the process sends to a
+/// shared ledger before it exits; the commit's repeated headings print once
+/// after them, even where the record fails after the bookmark was made
 /// ([`write_hand_cut`]). `Ok` holds the exit of a record that was written,
-/// `Err` the exit of a refusal, which wrote nothing.
+/// or of a first pass that staged it, `Err` the exit of a refusal, which
+/// wrote nothing.
+/// If another writer recorded the same name and commit during the push,
+/// explicitly finish the second pass with the normal already-recorded exit.
+/// No bookmark is moved and no duplicate event is appended.
+#[allow(
+    clippy::too_many_lines,
+    reason = "a record's gates, its audit, its staged bookmark and its confirmed event are one ordered pass"
+)]
 fn record_hand_cut(
-    (fork, opened, lock): (&Fork<'_>, &knives::jj::Repo, &CutLock),
+    (fork, opened, lock): (&Fork<'_>, &knives::jj::Repo, &ForkHold),
     (name, at, allow_drop): (&str, &str, &AllowDrop),
-    bound: Bound<'_>,
+    (bound, recording): (Bound<'_>, &mut Recording<'_, Option<StagedCut>>),
 ) -> anyhow::Result<Result<Exit, Exit>> {
     let (repo, entry) = (&fork.name, fork.entry);
     // The pulled plan refused on any problem this read finds.
@@ -4616,7 +5118,15 @@ fn record_hand_cut(
         &trunk,
     )? {
         Ok(held) => held,
-        Err(exit) => return Ok(Err(exit)),
+        Err(exit) => {
+            if exit == Exit::Ok
+                && let Ok(commit) = opened.resolve_commit(at)
+                && recording.complete_if_recorded(name, &commit, &ledger)
+            {
+                return Ok(Ok(exit));
+            }
+            return Ok(Err(exit));
+        }
     };
     let commit = &held.commit;
     let writes = EarlierWrites::read(opened, name, &ledger, held.published.as_ref())?;
@@ -4637,9 +5147,13 @@ fn record_hand_cut(
         baseline,
         record,
         // A release cut outside knives is a dated or series release's: a
-        // member it lacks a line of is a drop.
-        in_hand: None,
+        // recorded member that the commit's history holds and whose lines it
+        // lacks is lost, as on every cut ([`sort_out_losses`]); a member
+        // parent that lacks its own lines is refused, to be made again
+        // ([`checked_committed_cut`]).
+        in_hand: Some((name, commit)),
         opened,
+        concealed: None,
         entry,
         lock,
         ledger: &ledger,
@@ -4669,6 +5183,7 @@ fn record_hand_cut(
             drift_trunk: &composed.base,
             drift_from: Some(composed.drift_from(follows.as_ref().map(|(_, previous)| previous))),
             releases: &[],
+            concealed: None,
         },
         carried_from: release::CarriedFrom::Unledgered,
     };
@@ -4676,6 +5191,7 @@ fn record_hand_cut(
         Ok(checked) => checked,
         Err(exit) => return Ok(Err(exit)),
     };
+    let loss_references = hand_cut_loss_references(opened, &checked.check, &composed.members)?;
     // The event records the members, never a parent the trunk holds.
     let cut = CompletedCut {
         name,
@@ -4687,11 +5203,12 @@ fn record_hand_cut(
         held: gate.held(),
         check: &checked.check,
         stated_drop: None,
-        // No member of a release cut outside knives is lost: one it lacks a
-        // line of is refused, or dropped.
+        // A recorded member whose lines the commit lost is recorded with
+        // `--allow-loss`, and kept as a loss reference, never as a member.
         lost: &[],
-        loss: None,
+        loss: allow_drop.loss(),
         kept_members: &[],
+        loss_references: &loss_references,
         // Recorded, not written: knives unioned nothing.
         unions: &[],
         unchecked: "",
@@ -4699,32 +5216,88 @@ fn record_hand_cut(
         plain: None,
     };
     let unpushed = held.published.is_none();
+    let event = cut_event(entry, opened, &cut, &opened.write_facts(commit)?)?;
+    let verdict = Verdict::default()
+        .fact("the recorded commit", commit)
+        .fact("whether it makes the name", &!held.named)
+        .fact("the publish remote's commit of the name", &held.published)
+        .fact("the record's audit", &checked.audit)
+        .fact("the composition gate", &checked.check)
+        .fact("the cut event", &event)
+        .fact("the exit", &cut.exit());
+    if matches!(recording.pass(), Pass::Build) {
+        // The commit is visible already: the one operation is the name's
+        // local bookmark, where no ref of it exists.
+        let staged = if held.named {
+            None
+        } else {
+            let mut stage = knives::jj::Stage::new(&fork.checkout.path);
+            knives::jj::set_bookmark(
+                knives::jj::Writing::Staged(&mut stage),
+                name,
+                commit.as_str(),
+            )?;
+            stage.finish()
+        };
+        recording.prepare(Prepared {
+            writes: vec![(Namespace::Cuts, commit.clone())],
+            staged,
+            verdict,
+            report: Vec::new(),
+            carried: None,
+        });
+        return Ok(Ok(Exit::Ok));
+    }
+    let landing = format!("knives: point {name} at {}", commit.short());
+    if recording.confirm(&verdict, &landing)?.is_none() {
+        return Ok(Err(Exit::Incomplete));
+    }
     release::with_last_write_headings(|last| {
-        write_hand_cut(fork, &cut, (held.named, unpushed), (bound, last))
+        write_hand_cut(fork, (&cut, &event), (held.named, unpushed), (bound, last))
     })
     .map(Ok)
 }
 
-/// The writes of `cut NAME --at REV` once every gate passed: the local
-/// bookmark at the commit where no ref of the name exists (`named` false),
-/// then the event; then the line that says so, with the push where the
-/// publish remote does not hold the name (`unpushed`). The first of those
-/// writes is read into `last` as soon as it is done
-/// ([`release::ReportedWrite`]), so the commit's repeated headings print
-/// once after the steps, even where the record after the bookmark fails.
+/// The superseded tips of the record of a release cut outside knives: each
+/// recorded member whose lines the gate found the commit lost
+/// ([`release::CompositionCheck::lost`]), which no member of the record, of
+/// `members`, is and one of them holds in its history
+/// ([`knives::release_model::superseded_tips`]): its event keeps each as a
+/// loss reference.
+fn hand_cut_loss_references(
+    opened: &knives::jj::Repo,
+    check: &release::CompositionCheck,
+    members: &[(String, CommitId)],
+) -> anyhow::Result<Vec<CommitId>> {
+    let parents: Vec<CommitId> = members.iter().map(|(_, member)| member.clone()).collect();
+    Ok(knives::release_model::superseded_tips(
+        opened,
+        check.lost.iter().map(|lost| &lost.member.commit),
+        &parents,
+    )?)
+}
+
+/// The writes of `cut NAME --at REV` once its second pass agreed and its
+/// local bookmark, where no ref of the name exists (`named` false), landed:
+/// the event; then the line that says so, with the push where the publish
+/// remote does not hold the name (`unpushed`). The commit's ref was pushed
+/// before the second pass; a refused push makes no bookmark and records
+/// nothing. The bookmark, or else the event, is read into `last` as soon as
+/// it is done ([`release::ReportedWrite`]), so the commit's repeated headings
+/// print once after the steps, even where the record after the bookmark
+/// fails.
 fn write_hand_cut(
     fork: &Fork<'_>,
-    cut: &CompletedCut<'_>,
+    (cut, event): (&CompletedCut<'_>, &EventDraft),
     (named, unpushed): (bool, bool),
     (bound, last): (Bound<'_>, &mut Option<release::ReportedWrite>),
 ) -> anyhow::Result<Exit> {
     let path = &fork.checkout.path;
     let reported = || release::ReportedWrite::read(path, cut.created.clone());
     if !named {
-        knives::jj::set_bookmark(path, cut.name, cut.created.as_str())?;
         *last = Some(reported());
     }
-    record_cut_event(fork, cut, bound)?;
+    scribe_for(fork, bound)?.record(&event.draft())?;
     // Where a ref of the name was there already, the record is the write.
     if last.is_none() {
         *last = Some(reported());
@@ -5901,6 +6474,7 @@ mod tests {
             record: None,
             past: None,
             committed: None,
+            imported: false,
         };
         let record_first = HeldRecords {
             first: HeldRecord::NewestWrite(&write),
@@ -5983,6 +6557,7 @@ mod tests {
             record: Some(("release/2026-11-14", &at)),
             past: None,
             committed: None,
+            imported: false,
         };
 
         // When: the gate says what it found, refused and allowed.
@@ -6056,6 +6631,7 @@ mod tests {
             record: Some(("release/2026-11-14", &at)),
             past: None,
             committed: None,
+            imported: false,
         };
         let refuse = DropDisposition::RefuseRecordingNothing;
 
@@ -6173,6 +6749,7 @@ mod tests {
             record: Some(("release/2026-11-14", &at)),
             past: None,
             committed: None,
+            imported: false,
         };
         let cut = HeldRecords {
             record: None,
@@ -6237,12 +6814,14 @@ mod tests {
                 flags("abab"),
             ),
             (
-                Some(format!("{discarded}; fetch, then {moved}; {keep}, {allow}")),
+                Some(format!(
+                    "{discarded}; run `knives sync`, then {moved}; {keep}, {allow}"
+                )),
                 flags("abab"),
             ),
             (
                 Some(format!(
-                    "{discarded}; fetch, then {moved}; {include}; {keep}, {allow}"
+                    "{discarded}; run `knives sync`, then {moved}; {include}; {keep}, {allow}"
                 )),
                 flags("cdcd"),
             ),
@@ -6291,6 +6870,7 @@ mod tests {
             record: None,
             past: None,
             committed: None,
+            imported: false,
         };
 
         // When: the gate refuses the cut.
@@ -6309,8 +6889,8 @@ mod tests {
         assert_eq!(
             closing(&lines).map(String::as_str),
             Some(
-                "  the candidate was discarded; fetch, then move release/2026-08-04 to eeee, its \
-                 newest recorded write: `jj bookmark set release/2026-08-04 -r eeee \
+                "  the candidate was discarded; run `knives sync`, then move release/2026-08-04 \
+                 to eeee, its newest recorded write: `jj bookmark set release/2026-08-04 -r eeee \
                  --allow-backwards`; `knives release include <branch>` restores a member the \
                  previous cut recorded, or re-run with --allow-drop to state the drop is intended"
             )
@@ -6352,6 +6932,7 @@ mod tests {
             record: None,
             past: None,
             committed: None,
+            imported: false,
         };
 
         // When: the gate refuses the cut.
@@ -6362,18 +6943,18 @@ mod tests {
             (DropDisposition::RefuseDiscardingCandidate, &no_remote()),
         );
 
-        // Then: its remedy moves the release to the newest write after a
-        // fetch, names the `adopt` that takes the move's place where the
-        // fetch does not bring that write, and only then the `include` that
-        // restores the previous cut's member. Where the move fails, an
-        // `include` on the older release here would write a second write,
-        // divergent from the one this repository does not hold.
+        // Then: its remedy moves the release to the newest write after
+        // `knives sync`, names the `adopt` that takes the move's place where
+        // `knives sync` does not bring that write, and only then the
+        // `include` that restores the previous cut's member. Where the move
+        // fails, an `include` on the older release here would write a second
+        // write, divergent from the one this repository does not hold.
         assert_eq!(
             closing(&lines).map(String::as_str),
             Some(
-                "  the candidate was discarded; fetch, then move release/2026-08-04 to eeee, its \
-                 newest recorded write: `jj bookmark set release/2026-08-04 -r eeee \
-                 --allow-backwards`; if the fetch does not bring eeee, `knives release adopt \
+                "  the candidate was discarded; run `knives sync`, then move release/2026-08-04 \
+                 to eeee, its newest recorded write: `jj bookmark set release/2026-08-04 -r eeee \
+                 --allow-backwards`; if `knives sync` does not bring eeee, `knives release adopt \
                  release/2026-08-04` records the commit this repository holds as \
                  release/2026-08-04's newest write; `knives release include <branch>` restores a \
                  member the previous cut recorded, or re-run with --allow-drop to state the drop \
@@ -6403,6 +6984,7 @@ mod tests {
                 record: None,
                 past,
                 committed: None,
+                imported: false,
             };
             let check = CompositionCheck {
                 dropped_fixes: vec![held_fix()],
@@ -6439,7 +7021,7 @@ mod tests {
         // of the published commit as it is, each drop named, then the
         // fix-forward: a merge of the published commit and a branch that
         // carries the fix, pushed, then the cut again; it gives no second
-        // `--allow-drop` clause. Where it is not, the fetch and the cut
+        // `--allow-drop` clause. Where it is not, `knives sync` and the cut
         // again. The control names both.
         let allow = "or re-run with --allow-drop to state the drop is intended";
         assert_eq!(
@@ -6456,12 +7038,12 @@ mod tests {
         assert_eq!(
             lacks,
             format!(
-                "  nothing was recorded; fetch, then cut again: this repository does not hold \
-                 bbbb, integration's newest recorded write, so it cannot tell whether that write \
-                 holds integration@origin (9999), and knives never moves integration behind its \
-                 publish remote; if the fetch does not bring bbbb, `knives release adopt \
-                 integration` records the commit this repository holds as integration's newest \
-                 write, {allow}"
+                "  nothing was recorded; run `knives sync`, then cut again: this repository does \
+                 not hold bbbb, integration's newest recorded write, so it cannot tell whether \
+                 that write holds integration@origin (9999), and knives never moves integration \
+                 behind its publish remote; if `knives sync` does not bring bbbb, `knives release \
+                 adopt integration` records the commit this repository holds as integration's \
+                 newest write, {allow}"
             )
         );
         for moved in ["--allow-backwards", "edit integration by hand"] {
@@ -6555,6 +7137,7 @@ mod tests {
             record: Some(("release/2026-11-14", &at)),
             past: None,
             committed: None,
+            imported: false,
         };
         let check = CompositionCheck {
             dropped_fixes: fixes,
@@ -6612,6 +7195,7 @@ mod tests {
             record: None,
             past: None,
             committed: None,
+            imported: false,
         };
 
         // When: its event restates the records it was held against.
@@ -6665,6 +7249,7 @@ mod tests {
             record: None,
             past: None,
             committed: None,
+            imported: false,
         };
 
         // When: its event restates the records it was held against.
@@ -6852,12 +7437,12 @@ mod tests {
 
         // Then: each write is named once, in the order the check met it, each
         // in its own fetch: by the remote's ref that holds it, else by its
-        // commit.
+        // commit through `knives sync`, knives' own fetch.
         assert_eq!(
             remedy.as_deref(),
             Some(
                 "fetch origin's refs/heads/integration, which holds bbbbbbbbbbbb, and fetch \
-                 dddddddddddd, then cut again"
+                 dddddddddddd with `knives sync`, then cut again"
             )
         );
         assert_eq!(unread_fetch_remedy((&[], &[]), &origin), None);

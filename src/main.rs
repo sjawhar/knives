@@ -22,6 +22,7 @@ mod release_carries;
 mod release_cut;
 mod release_edit;
 mod release_rebase;
+mod release_recording;
 
 use std::process::ExitCode;
 
@@ -541,14 +542,21 @@ fn run_audit(
 /// every action pulls the ledger through the registry's destinations, and
 /// one that writes the ledger derives who is acting from both.
 ///
-/// Every verb that writes holds its fork's lock ([`ForkLock`]) from before
-/// it reads anything it decides from until its last write, as `track` and
-/// `depends` hold it, so two writes about one fork take turns: concurrent
-/// records of one name write one event, and each later one reads it. Each
-/// takes the lock itself once it has asked the network what it asks: the
-/// pull of the ledger and the consumers' pins
-/// ([`knives::commands::release::fetch`]), and what `adopt` fetches and
-/// `rebase` asks the forge. A reap asks nothing, so it takes the lock here.
+/// Every verb that writes reads what it decides from under its fork's lock
+/// ([`ForkLock`]), as `track` and `depends` do, so the locked reads and
+/// writes of two writes about one fork take turns: concurrent records of one
+/// name write one event, and each later one reads it. Each takes the lock
+/// itself once it has asked the network what it asks: the pull of the
+/// ledger and the consumers' pins ([`knives::commands::release::fetch`]),
+/// and what `adopt` fetches and `rebase` asks the forge. A reap asks
+/// nothing, so it takes the lock here and holds it until its last write.
+/// Every verb that records a write (a cut, `cut --at`, a fixed branch's
+/// record, `cut --corrects`, `adopt`, `include`, `drop`, `advance`, and
+/// `rebase` with its drop of landed members) holds it for two passes
+/// ([`release_recording::record_in_two_passes`]): it releases it for the
+/// write's ref push, then takes it again and repeats its checks under it
+/// before moving bookmarks or appending its events, and holds it until its
+/// last write.
 /// A plan and `members` write nothing and take no lock.
 #[allow(
     clippy::too_many_arguments,
@@ -654,10 +662,14 @@ fn dispatch_release(
             );
             run_release_edit(fork, extra_consumers, edit, bound)
         }
-        Some(ReleaseAction::Adopt { reference, why }) => run_release_adopt(
+        Some(ReleaseAction::Adopt {
+            reference,
+            why,
+            allow_loss,
+        }) => run_release_adopt(
             fork,
             extra_consumers,
-            (reference.as_deref(), why.as_deref()),
+            (reference.as_deref(), why.as_deref(), allow_loss.as_deref()),
             bound,
         ),
     }
@@ -667,14 +679,19 @@ fn dispatch_release(
 /// directory is `bound` to.
 ///
 /// The owner is resolved exactly as a claim's is, so one agent's events and its
-/// claims carry the same name and a reader can join them.
+/// claims carry the same name and a reader can join them. The writer publishes
+/// to the fork's publish remote ([`knives::config::RepoEntry::publish_remote`]):
+/// a recording command publishes each release write there before it records it
+/// ([`knives::ledger_retention::Publication`]), and the writer appends no event
+/// of a write that was not published.
 fn scribe_for(fork: &Fork<'_>, bound: Bound<'_>) -> anyhow::Result<Scribe> {
     Ok(Scribe::new(
         Ledger::for_fork(fork),
         fork.upstream.clone(),
         fork.checkout.path.clone(),
         current_identity(bound)?.owner,
-    ))
+    )
+    .publishing_to(fork.entry.publish_remote()))
 }
 
 /// The store a many-fork report reads: one fork's unreadable ledger is that

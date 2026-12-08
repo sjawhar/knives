@@ -817,8 +817,12 @@ fn audit_reports_release_drift_from_the_recorded_cut() {
         String::from_utf8_lossy(&cut.stdout),
         String::from_utf8_lossy(&cut.stderr)
     );
-    knives::jj::set_bookmark_anywhere(&lab.work, "release/2026-08-04", "feat/alpha")
-        .expect("move local release sideways");
+    knives::jj::set_bookmark_anywhere(
+        knives::jj::Writing::Now(&lab.work),
+        "release/2026-08-04",
+        "feat/alpha",
+    )
+    .expect("move local release sideways");
     lab.jj_work(["workspace", "update-stale"]);
 
     // When: audit compares the release's current tip to its newest record.

@@ -15,7 +15,7 @@ use crate::jj::{self, Repo};
 use crate::ledger::{Entry, FixFile, Kind, RecordedParent};
 use crate::pins::{Pin, scan};
 /// Scan evidence for one consumer's fetched pin texts.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ConsumerScan {
     pub pins: Vec<Pin>,
     pub notes: Vec<String>,
@@ -1029,6 +1029,14 @@ pub struct RecordedCut {
 }
 
 impl RecordedCut {
+    /// The write's kind and commit, without its composition or release name.
+    pub fn as_write(&self) -> RecordedWrite {
+        RecordedWrite {
+            kind: self.kind,
+            commit: self.commit.clone(),
+        }
+    }
+
     /// The member parents the event records: each of [`Self::parents`] that
     /// it records as a member too ([`Self::members`]). A parent that the
     /// event labels as a carrier ([`carrier_label`]) is none of them; one it
@@ -1859,6 +1867,95 @@ pub fn unchecked_mark(entry: &Entry) -> Option<&'static str> {
     })
 }
 
+/// What a cut or edit event's text puts before the release logs a write
+/// unioned.
+///
+/// `; union: CHANGELOG.md, RELEASE_NOTES.md` closes the text of a write that
+/// unioned any (`release_edit::union_event_text` writes it). The stand-in
+/// reads it ([`CompositionBaseline::stand_in`]): a union changed the write's
+/// tree.
+pub const UNION_DELIMITER: &str = "; union: ";
+
+/// What the event of a cut composed outside knives says after it restates
+/// the records it was held against.
+///
+/// `cut NAME --at` recorded it, and knives wrote no commit
+/// (`release_cut::cut_event` builds it for
+/// `release_cut::record_hand_cut`). The stand-in reads it
+/// ([`CompositionBaseline::stand_in`]): such a commit is no duplicate of a
+/// write.
+pub const RECORDED_OUTSIDE: &str = "; recorded: composed outside knives";
+
+/// `the fix by hand of NAME's adopt COMMIT`, the adopt's release and commit
+/// each given by `render`.
+///
+/// They are a ledger entry's subject and first evidence string, so a
+/// message escapes them ([`crate::ledger::inline_human_text`]) and a cut
+/// event keeps them raw (`release_cut::restated_delta` writes it in
+/// `; without …` and `; unverified: …`). The stand-in reads the raw text
+/// ([`CompositionBaseline::stand_in`]): a cut whose event names the fix of
+/// the adopt that stands in went without it, or left it unread.
+pub fn fix_title((name, commit): (&str, &CommitId), render: fn(&str) -> String) -> String {
+    format!(
+        "the fix by hand of {}'s adopt {}",
+        render(name),
+        render(commit.short())
+    )
+}
+
+/// How a part of a cut event's text that names a record the cut was not
+/// held against starts, after the `; ` that opens each part
+/// ([`not_held_against_write`], [`not_held_against_adopts`]).
+pub const NOT_HELD_AGAINST: &str = "not held against ";
+
+/// What follows the count in the part of a cut event's text that names the
+/// adopts the cut was not held against ([`not_held_against_adopts`]), before
+/// their commits.
+pub const ADOPTS_NOT_HELD: &str = " adopt(s) this repository does not hold: ";
+
+/// `; not held against WRITE, which this repository does not hold`.
+///
+/// What a cut event says of the newest write, `write` as the event names
+/// it, that `--allow-drop` let the cut go ahead without
+/// (`release_cut::restated_delta`). The stand-in reads every such part
+/// ([`CompositionBaseline::stand_in`]).
+pub fn not_held_against_write(write: &str) -> String {
+    format!("; {NOT_HELD_AGAINST}{write}, which this repository does not hold")
+}
+
+/// `; not held against N adopt(s) this repository does not hold: C, D`.
+///
+/// What a cut event says of the adopts, by `commits`, whose fixes held
+/// nothing for it (`release_cut::restated_delta`). The stand-in reads the
+/// commits of such a part ([`CompositionBaseline::stand_in`]).
+pub fn not_held_against_adopts(commits: &[&str]) -> String {
+    format!(
+        "; {NOT_HELD_AGAINST}{}{ADOPTS_NOT_HELD}{}",
+        commits.len(),
+        commits.join(", ")
+    )
+}
+
+/// Whether `text`, a cut event's text, has a part that starts as the parts
+/// of [`not_held_against_write`] and [`not_held_against_adopts`] start
+/// ([`NOT_HELD_AGAINST`]), other than one of the second kind whose commits
+/// do not name `adopt`, by its full commit or a prefix of it. The stand-in
+/// reads it ([`CompositionBaseline::stand_in`]): such a cut went ahead
+/// without the newest write, or without the fix of `adopt`.
+fn not_held_against(text: &str, adopt: &CommitId) -> bool {
+    text.split("; ").any(|part| {
+        let Some(rest) = part.strip_prefix(NOT_HELD_AGAINST) else {
+            return false;
+        };
+        let Some((_, commits)) = rest.split_once(ADOPTS_NOT_HELD) else {
+            return true;
+        };
+        commits
+            .split(", ")
+            .any(|commit| adopt.as_str().starts_with(commit) || commit.starts_with(adopt.short()))
+    })
+}
+
 /// The change id a cut or edit event of `release` records for its commit.
 ///
 /// Both texts carry it: `cut <release> as <commit> (change <id>) …` and
@@ -2623,7 +2720,7 @@ pub fn last_series_cut(entries: &[Entry], entry: &RepoEntry) -> Option<RecordedC
 /// the write that left it out ([`Self::left_out`],
 /// [`crate::commands::release::uncarried_recorded_members`]).
 #[derive(Debug)]
-pub struct CompositionBaseline {
+pub struct CompositionBaseline<'a> {
     pub previous_cut: Option<RecordedCut>,
     /// The newest recorded write of the newest release that the ledger
     /// records in the series, `except` aside: the first of [`Self::writes`].
@@ -2654,17 +2751,28 @@ pub struct CompositionBaseline {
     /// it a drop ([`Self::left_out`]). A write past the end of the list
     /// composes nothing afresh.
     pub composes_afresh: Vec<bool>,
+    /// The events of [`Self::writes`], in the same order, borrowed rather
+    /// than copied: the stand-in rule reads their exact text and parent
+    /// labels, including records made before loss references existed.
+    /// Only [`Self::listing_write`] and [`Self::listing_write_before`] read
+    /// their superseded tips ([`Entry::loss_references`]), never the members
+    /// or drop rules.
+    pub events: Vec<&'a Entry>,
+    /// The selected release scheme: a fixed branch never has a stand-in.
+    pub scheme: ReleaseScheme,
 }
 
-impl CompositionBaseline {
+impl<'a> CompositionBaseline<'a> {
     /// The baseline of a cut of the series `entry` selects. `except` is the
     /// name that `cut NAME --at` records: no write of it is its own
     /// baseline.
-    pub fn read(entries: &[Entry], entry: &RepoEntry, except: Option<&str>) -> Self {
+    pub fn read(entries: &'a [Entry], entry: &RepoEntry, except: Option<&str>) -> Self {
         let scheme = entry.release_scheme();
         let mut writes = Vec::new();
         let mut afresh = Vec::new();
+        let mut events = Vec::new();
         for (name, event, write) in series_write_events(entries, &scheme, except) {
+            events.push(event);
             afresh.push(write.kind == RecordedWriteKind::Edit && composes_afresh(event));
             writes.push(RecordedCut {
                 kind: write.kind,
@@ -2680,6 +2788,8 @@ impl CompositionBaseline {
             writes,
             read_against: None,
             composes_afresh: afresh,
+            events,
+            scheme,
         }
     }
 
@@ -2700,25 +2810,202 @@ impl CompositionBaseline {
 
     /// The newest recorded write that lists `member`: the first of
     /// [`Self::writes`] that [`Self::read_against`] keeps whose event
-    /// records it as a member, whether or not this repository holds its
+    /// records it as a member, or keeps it as a loss reference
+    /// ([`Entry::loss_references`]), whether or not this repository holds its
     /// commit. It is what the member is read against: a line of it that this
     /// write already lacked is that write's, carried forward, and never
     /// charged to a later release again, and a line it held is still the
     /// member's. So an edit that stopped listing the member, as an edit event
     /// lists only its parents, does not make the member's older losses new
-    /// ones. `None` where no such write lists it.
+    /// ones, and a write that recorded the lines of a superseded tip as lost
+    /// is not charged for them again. `None` where no such write lists it.
     pub fn listing_write(&self, member: &CommitId) -> Option<&RecordedCut> {
         self.writes
             .iter()
             .enumerate()
-            .find(|(at, write)| {
-                write.members.contains(member)
-                    && self
-                        .read_against
-                        .as_ref()
-                        .is_none_or(|kept| kept.get(*at) == Some(&true))
-            })
+            .find(|(at, _)| self.lists_at(*at, member))
             .map(|(_, write)| write)
+    }
+
+    /// The newest recorded write older than `write`, a write of
+    /// [`Self::writes`] by its commit, that lists `member` as
+    /// [`Self::listing_write`] reads a write that lists it, whether or not
+    /// this repository holds its commit. `adopt` reads the superseded tip of
+    /// the write it replaces against it at a path that write leaves
+    /// conflicted. `None` where no older write lists it, or where `write`
+    /// is none of [`Self::writes`].
+    pub fn listing_write_before(
+        &self,
+        member: &CommitId,
+        write: &CommitId,
+    ) -> Option<&RecordedCut> {
+        let newer = self
+            .writes
+            .iter()
+            .position(|recorded| recorded.commit == *write)?;
+        self.writes
+            .iter()
+            .enumerate()
+            .skip(newer + 1)
+            .find(|(at, _)| self.lists_at(*at, member))
+            .map(|(_, write)| write)
+    }
+
+    /// Whether the write at `at` of [`Self::writes`], which
+    /// [`Self::read_against`] keeps, records `member` as a member or keeps
+    /// it as a loss reference ([`Entry::loss_references`]).
+    fn lists_at(&self, at: usize, member: &CommitId) -> bool {
+        let listed = self
+            .writes
+            .get(at)
+            .is_some_and(|write| write.members.contains(member))
+            || self.events.get(at).is_some_and(|event| {
+                event
+                    .loss_references
+                    .iter()
+                    .any(|tip| tip == member.as_str())
+            });
+        listed
+            && self
+                .read_against
+                .as_ref()
+                .is_none_or(|kept| kept.get(at) == Some(&true))
+    }
+
+    /// The held write that proves the absent cut `listing`'s composition,
+    /// only when all seven stand-in conditions hold.
+    ///
+    /// The ledger must identify a clean cut on a dated or named series,
+    /// with at least one unbookmarked parent (not a first cut), and the
+    /// immediately preceding write of an older release must be held with
+    /// exactly those parents in order. Any other exact-parent write must be
+    /// the write that this adopt both replaces and measures its fix against;
+    /// the cut must have been held to that recorded fix. Every other older
+    /// write must be ruled out as a rebased release by the same unordered
+    /// member matching as [`parents_match`]. Missing or ambiguous evidence
+    /// proves nothing. This is the one stand-in decision for all readers.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one function must decide all seven stand-in conditions together"
+    )]
+    pub fn stand_in<'b>(
+        &'b self,
+        repo: &Repo,
+        listing: &'b RecordedCut,
+    ) -> Result<Option<StandIn<'b>>, jj::JjError> {
+        if matches!(self.scheme, ReleaseScheme::Fixed(_)) {
+            return Ok(None);
+        }
+        let Some(at) = self.writes.iter().position(|write| write == listing) else {
+            return Ok(None);
+        };
+        let Some(event) = self.events.get(at) else {
+            return Ok(None);
+        };
+        // A carrier parent, of any release's label, is a parent the event
+        // records as no member: W must record none. Each mark is the one
+        // its writer writes, read without a space it ends with.
+        if listing.kind != RecordedWriteKind::Cut
+            || event.parents.is_empty()
+            || listing.member_parents().count() != listing.parents.len()
+            || event.parents.len() != listing.parents.len()
+            || [UNCHECKED_DELIMITER, UNION_DELIMITER, RECORDED_OUTSIDE]
+                .iter()
+                .any(|mark| event.text.contains(mark.trim_end()))
+            || !event
+                .parents
+                .iter()
+                .any(|parent| parent.branches.is_empty())
+        {
+            return Ok(None);
+        }
+        let Some(held) = self.writes.get(at + 1) else {
+            return Ok(None);
+        };
+        let older = self
+            .scheme
+            .cut_key(&held.name)
+            .zip(self.scheme.cut_key(&listing.name))
+            .is_some_and(|(held, listing)| held < listing);
+        if !older {
+            return Ok(None);
+        }
+        // Only a commit this repository does not hold proves nothing; every
+        // other error of the store is the caller's.
+        let parents = match repo.parent_commits(held.commit.as_str()) {
+            Ok(parents) => parents,
+            Err(jj::JjError::Revision { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if parents != listing.parents {
+            return Ok(None);
+        }
+        let Some(adopt) = self.events.get(at + 1) else {
+            return Ok(None);
+        };
+        let mut fix_checked = false;
+        let mut changes = Vec::new();
+        for other in self.writes.iter().skip(at + 2) {
+            if other.parents == listing.parents {
+                let Some(replaced) = adopt_replaced_text(adopt, &held.name) else {
+                    return Ok(None);
+                };
+                let Some((replaced, measured)) = replaced.split_once("; measured against ") else {
+                    return Ok(None);
+                };
+                let expected = format!("the recorded {} {}", other.kind, other.commit.short());
+                if replaced != other.commit.short()
+                    || !measured
+                        .strip_prefix(&expected)
+                        .is_some_and(|rest| rest.starts_with("; "))
+                    || adopt.fix_files.is_empty()
+                {
+                    return Ok(None);
+                }
+                let fix = fix_title((&held.name, &held.commit), str::to_owned);
+                if event.text.contains(&fix) || not_held_against(&event.text, &held.commit) {
+                    return Ok(None);
+                }
+                fix_checked = true;
+                continue;
+            }
+            if other.member_parents().count() != parents.len() {
+                continue;
+            }
+            // Like parents_match, compare change ids without regard to
+            // order. Unlike its ordinary reading, absent parents prove
+            // nothing: only a held foreign change rules this write out.
+            if changes.is_empty() {
+                for parent in &parents {
+                    let change = match repo.change_id_of(parent.as_str()) {
+                        Ok(change) => change,
+                        Err(jj::JjError::Revision { .. }) => return Ok(None),
+                        Err(error) => return Err(error),
+                    };
+                    changes.push(change);
+                }
+            }
+            let mut foreign = false;
+            for parent in other.member_parents() {
+                let change = match repo.change_id_of(parent.as_str()) {
+                    Ok(change) => change,
+                    Err(jj::JjError::Revision { .. }) => continue,
+                    Err(error) => return Err(error),
+                };
+                if !changes.contains(&change) {
+                    foreign = true;
+                    break;
+                }
+            }
+            if !foreign {
+                return Ok(None);
+            }
+        }
+        Ok(Some(StandIn {
+            listing,
+            held,
+            fix_checked,
+        }))
     }
 
     /// The write that left `member`, a commit this repository holds, out of
@@ -2803,6 +3090,18 @@ impl CompositionBaseline {
     }
 }
 
+/// The two writes and the fix evidence proved by
+/// [`CompositionBaseline::stand_in`]; never a waiver of a member's lines.
+#[derive(Debug, Clone, Copy)]
+pub struct StandIn<'a> {
+    /// The absent listing cut whose event supplies the ordered parents.
+    pub listing: &'a RecordedCut,
+    /// The held write with those same parents and the proven composition.
+    pub held: &'a RecordedCut,
+    /// Whether another exact-parent write required the recorded fix check.
+    pub fix_checked: bool,
+}
+
 /// Which recorded write left a recorded member out of the writes of a series
 /// ([`CompositionBaseline::left_out`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2826,6 +3125,39 @@ pub enum LeftOut<'a> {
         write: &'a RecordedCut,
         parent: &'a CommitId,
     },
+}
+
+/// The superseded tips among `read`, the recorded members a write reads
+/// against itself.
+///
+/// A cut reads each member whose lines it records as lost; an `advance`
+/// reads each old tip its new tip holds, whether or not the advance records
+/// a lost line of it.
+///
+/// Each is a member that is no member parent of the write, of `parents`,
+/// and that one of `parents` holds in its history, each once, in the order
+/// of `read`. The write keeps each as a loss reference
+/// ([`Entry::loss_references`]), never as a member: a later write's reading
+/// of the tip is then read against this write
+/// ([`CompositionBaseline::listing_write`]), which lacks the lines it
+/// recorded lost. A member that a member parent is, or that no member
+/// parent holds, is no superseded tip. Each commit is one this repository
+/// holds.
+pub fn superseded_tips<'c>(
+    repo: &Repo,
+    read: impl IntoIterator<Item = &'c CommitId>,
+    parents: &[CommitId],
+) -> Result<Vec<CommitId>, jj::JjError> {
+    let mut tips: Vec<CommitId> = Vec::new();
+    for member in read {
+        if parents.contains(member) || tips.contains(member) {
+            continue;
+        }
+        if repo.reached_by(member, parents)? {
+            tips.push(member.clone());
+        }
+    }
+    Ok(tips)
 }
 
 /// How one release reads: its members and its carriers ([`read_release`]).
@@ -3143,6 +3475,7 @@ mod carrier_tests {
                 branches: vec!["feat/member".to_owned()],
             }],
             fix_files: Vec::new(),
+            loss_references: Vec::new(),
             claim_change: None,
             claim_change_why: None,
             previous_owner: None,
@@ -3423,7 +3756,7 @@ mod unchecked_mark_tests {
     use crate::commands::release::{InHandWrite, NoMatch, Unchecked, unchecked_suffix};
 
     /// An edit event of `integration` whose text says `delta`, then its
-    /// parents, then `suffix`, as `record_edit_event` writes one.
+    /// parents, then `suffix`, as an edit event (`edit_event`) holds one.
     fn edited(delta: &str, suffix: &str) -> crate::ledger::Entry {
         let commit = CommitId::new("a".repeat(40));
         event(

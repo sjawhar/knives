@@ -13,12 +13,77 @@ What it records and refuses: `knives release adopt --help`. Run it after any han
 
 - After a hand `jj restore --from <commit> --into <name> <path>...`, adopt with `--why`, then cut.
 
+After an advance, `adopt` reads each superseded tip the replaced write keeps as a loss reference. A line that write already lacks is not charged again. At a path it leaves conflicted, carry a line forward only where the tip's newest listing write before it, held here, lacks it too, and neither the merged content outside the conflict regions nor any side a region adds holds it. Bases do not count. Unreadable regions or an unreadable earlier write carry nothing forward there.
+
+Without `--allow-loss`, a lost line refuses the adopt (exit `3`, nothing written), naming each line. Review them, then put them back or use `adopt --allow-loss <reason>` to record the losses as `include --allow-loss` does. The reason must not be empty or only whitespace. It is separate from `--why`, which explains changes beyond the conflicts. The adopt keeps each tip in its own `loss_references`, also through another adopt, so the next cut charges none of the recorded lines again. A loss reference is no member; `--allow-drop` does not state these lines.
+
 ## When knives cannot check the release in hand
 
 The line the write prints names the case and its remedy.
 
 - `knives release adopt <name>` ends the `; unchecked:` mark.
 - Never rewrite a commit the publish remote holds (`--ignore-immutable`), and never move a release behind it.
+
+## When a write's push is refused
+
+Every write a release command records — a cut, a `cut --at` record, a fixed branch's record, `include`, `drop`, `advance`, `rebase` and its drop of landed members, `adopt` — pushes its commit to the publish remote as `refs/knives/{cuts,edits,adopts}/<full commit id>` before it records it. Where the push is refused, the error names the commit, the remote, the ref and git's answer, no event is appended, and every bookmark is where it was before the command.
+
+- Make the remote take the push, then run the same command again; it makes and records the write. Never `adopt` such a write, and never force the ref.
+- A rebase and its drop of landed members are staged and pushed before either event is appended, and land together only after both pushes: a refused push of either moves no bookmark and leaves no commit of the rebase visible, so there is nothing to put back, and the same `knives release rebase` makes both again. A rebase whose step fails before its push (a move the `immutable_heads()` rule refuses, a read jj refuses) writes nothing either, and prints none of the report of the writes it staged.
+- Every recording command (a cut, a `cut --at` record, a fixed
+  branch's record, `cut --corrects`, `adopt`, `include`, `drop`, `advance`,
+  `rebase`) releases the fork's lock while pushing. If the fork changes during that
+  push, the command checks it again under the lock and may refuse with `the
+  fork changed while … was pushed`. It names the changed check, bookmark,
+  workspace or reason to keep a commit: for example another writer's bookmark
+  of the new cut's name, a bookmark made on the commit `adopt` writes again,
+  the write `cut --corrects` withdraws made visible again, a release another
+  writer moved or tagged during a rebase's push, a commit the rebase moves
+  that a tag made then holds under the checkout's `immutable_heads()`, a
+  commit the rebase copies that a tag set or deleted then names, or a fixed
+  branch's cut that recorded the publish remote's commit before the push and
+  builds a commit of its own after it. It moves no bookmark
+  and appends no event, a withdrawal's included; the other writer's changes
+  stay. The remote keeps that write's ref. The refusal names any event that
+  already records its commit; otherwise, after a locked ledger read, it says
+  the write is unrecorded. No reader treats the ref alone as a recorded write.
+  Run the same command again against the fork as it is now.
+- An error in that second check is no changed fork: the command names the
+  write it pushed, says it moved no bookmark and appended no event, and fails
+  with that error. Read the error before you run the command again.
+- A `cut --at` whose second pass finds that another writer already recorded
+  its same name at its same commit returns the normal already-recorded result,
+  with no duplicate event or changed-fork refusal.
+
+## When a refusal names a write this clone does not hold
+
+knives' own fetch — `knives sync`, `knives start`, and `knives release adopt` where it fetches — brings every write the publish remote keeps under `refs/knives/{cuts,edits,adopts}/`. It stages them under `refs/knives-fetched/<remote>/`, makes each local root create-only, and indexes each root's commit as a hidden commit, so the gate reads the write as held, with no new visible commit and no new bookmark. A fixed branch's plain cut is the one exception: below.
+
+- Run `knives sync`, then the refused command again.
+- A line `<ref> is at <commit> here and at <commit> on <remote>: the local root was kept, not overwritten` means this clone's root of that write holds another commit than the remote's. knives never replaces a local root, and does not take the remote's commit under it.
+- A write recorded before knives published its writes is on no remote. The stand-in below, or the fetch from where it lives, is the only way to read it.
+
+## When a correction names a hidden write
+
+On a fixed release branch, `cut --corrects WRITE` withdraws only a write that this clone made and then abandoned: this repository's operation history must show it visible before it became hidden. The walk follows every parent of an operation that merges others, up to 10000 operations. A write that knives' own fetch brought from another clone is indexed as hidden without ever becoming visible here. That import is not evidence of abandonment, and one clone never withdraws another clone's live write.
+
+- A plain `cut` reads such an import, where the publish remote does not hold it, as a newest write this clone does not hold, as a clone that never fetched it does: the gate refuses the cut, and `knives release cut --allow-drop <commit>` records the publish remote's commit, not held against the write. That refusal says how to keep the write as `cut --corrects` says it (below), never `knives sync`, which changes nothing in a clone that already holds it. A newest write still visible here, or one whose history the walk could not read to its end, is held, and the gate's remedies apply.
+- `cut --corrects` refuses an import and names the two other ways. Keep the write: move the branch to it and push it, or, where the publish remote's commit holds commits that the write lacks, record that commit and fix forward, as knives never moves the branch behind its publish remote. Or cut the publish remote's commit with `knives release cut --allow-drop <commit>`.
+- Where the walk ends at its bound before it proves the transition, the refusal names keeping the write and running the correction in the clone that made it. It never guesses that a hidden write was abandoned.
+
+## An absent listing cut
+
+A member is normally read against the newest recorded write that lists it. An absent cut W has a held stand-in H only when all seven conditions hold:
+
+1. The line is dated or a named series, not a fixed release branch.
+2. W is a recorded knives cut, not withdrawn, with no carrier parent. Its text contains no `; unchecked:`, `; union:` or `; recorded: composed outside knives` mark.
+3. H is the newest recorded, not withdrawn write before W, of an older release. This repository holds H with exactly W's recorded parents, in order.
+4. Every other earlier write with those exact ordered parents is the write that H directly replaces as an adopt. H also records that same write as its measured baseline, not an automerge.
+5. Where condition 4 applies, H records fix files. W records no waived, inconclusive or undecided fix of H, no absent H adopt, and no absent newest write.
+6. No other earlier write of any release in the series could be rebased onto W's parents. It records another member count, or a held member has a change id that none of W's parents has. Missing commits prove nothing.
+7. At least one of W's recorded parents has no bookmark. A first cut's fresh merge records a carried bookmark on every parent and cannot qualify.
+
+Unclear event text fails the condition. The cut and advance use this same rule, as does the audit. The evidence line names the member, W and H, equal ordered parents and the fix check. Only a line H already lacked is carried forward. A line lost after H still needs `--allow-loss`. A newer write that lists only a descendant never stands in. Without this evidence, fetch the write the refusal names. No waiver makes an unread member readable.
 
 ## The published remedy
 
@@ -49,7 +114,7 @@ What it keeps and why: `knives release reap --help`.
 
 ## Publishing
 
-Release commands never push, and knives cannot tell at `cut` whether a later push signs (`git.sign-on-push`; jj's docs say what it signs: <https://docs.jj-vcs.dev/v0.45.1/config/#automatically-signing-commits>).
+Release commands never push a release name or a member branch: each command that records a write pushes only that write's own ref, `refs/knives/{cuts,edits,adopts}/<id>`, to the publish remote, before it records it. knives cannot tell at `cut` whether a later push signs (`git.sign-on-push`; jj's docs say what it signs: <https://docs.jj-vcs.dev/v0.45.1/config/#automatically-signing-commits>).
 
 - Where the repository signs on push, publish in this order, so that the published release's parent lines name its signed members. Take `R` as `(remote_bookmarks(remote=<publish-remote>)..<name>) & mutable() & author_email(exact:"<user.email>") & ~signed() & ~<name>`, where `<user.email>` is what `jj config get user.email` prints, written exactly.
   1. Where `jj log -r '<R>'` lists a commit, `jj sign -r '<R>'`.

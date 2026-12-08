@@ -690,6 +690,86 @@ pub fn operation_ids(repo: &std::path::Path) -> Vec<String> {
         .map(ToOwned::to_owned)
         .collect()
 }
+
+/// How many operations of the op log at `repo` merge others: jj makes one
+/// where two operations were made on the same operation and a later jj
+/// command, or knives' own load, reconciles them.
+pub fn merge_operations(repo: &Path) -> usize {
+    let output = Command::new("jj")
+        .args([
+            "--ignore-working-copy",
+            "op",
+            "log",
+            "--no-graph",
+            "-T",
+            "parents.len() ++ \"\\n\"",
+        ])
+        .current_dir(repo)
+        .output()
+        .expect("read op log");
+    assert!(output.status.success(), "read op log");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| {
+            line.trim()
+                .parse::<usize>()
+                .is_ok_and(|parents| parents > 1)
+        })
+        .count()
+}
+
+/// Make the op log at `repo` hold an operation that merges two others: one
+/// operation made on its head, and one more made with `jj --at-operation`
+/// on that same head, as two sessions committing at once make them; the
+/// next jj command reconciles them into a merge operation, which it asserts.
+/// Each makes a bookmark at the trunk, and that next command deletes both,
+/// so the bookmarks are as they were.
+pub fn merge_two_operations(repo: &Path) {
+    let head = operation_ids(repo)
+        .into_iter()
+        .next()
+        .expect("the op log has a head");
+    let before = merge_operations(repo);
+    jj(
+        repo,
+        [
+            "--ignore-working-copy",
+            "bookmark",
+            "create",
+            "merged-one",
+            "-r",
+            "trunk()",
+        ],
+    );
+    jj(
+        repo,
+        [
+            "--ignore-working-copy",
+            "--at-operation",
+            head.as_str(),
+            "bookmark",
+            "create",
+            "merged-two",
+            "-r",
+            "trunk()",
+        ],
+    );
+    jj(
+        repo,
+        [
+            "--ignore-working-copy",
+            "bookmark",
+            "delete",
+            "merged-one",
+            "merged-two",
+        ],
+    );
+    assert_eq!(
+        merge_operations(repo),
+        before + 1,
+        "fixture: the op log holds one more merge operation"
+    );
+}
 #[derive(Clone, Copy)]
 pub enum ReleaseOutput {
     Text,
@@ -1095,16 +1175,30 @@ pub fn lock_is_free(path: &Path) -> bool {
         .is_ok()
 }
 
-/// A program of the name of `real`, first on a `PATH` of its own, that holds
-/// each call whose arguments, spelled ` $* `, match a shell pattern, in a
-/// process whose `LAB_HOLD_GATE` names a gate file: it writes the gate's
-/// name with `.waiting` after it, and waits (up to four minutes, past the
-/// minute a waiter gives a lock) for the gate to exist, then runs `real`. A
-/// process without `LAB_HOLD_GATE` runs `real` at once: a network call that
-/// stalls, for one command.
+/// A command held at one call until a gate opens: the call writes the gate's
+/// name with `.waiting` after it, and waits for the gate to exist. A program
+/// first on a `PATH` of its own holds each call whose arguments match a
+/// shell pattern ([`Self::new`]); a bare remote's pre-receive hook holds each
+/// push of a `refs/knives/*` ref ([`Self::push`]).
 pub struct Holding {
     root: TempDir,
-    path: std::ffi::OsString,
+    held: Held,
+}
+
+/// What a [`Holding`] holds.
+enum Held {
+    /// Each call of a program first on this `PATH` whose arguments, spelled
+    /// ` $* `, match the pattern, in a process whose `LAB_HOLD_GATE` names
+    /// the gate: it waits up to four minutes, past the minute a waiter gives
+    /// a lock, then runs the real program. A process without `LAB_HOLD_GATE`
+    /// runs the real program at once: a network call that stalls, for one
+    /// command.
+    Program(std::ffi::OsString),
+    /// Each push of a `refs/knives/*` ref, at this pre-receive hook of the
+    /// remote: it waits up to four minutes for the gate, then lets the
+    /// remote take the push, or refuses it where the gate never opened. The
+    /// hook goes with the holding.
+    Push(PathBuf),
 }
 
 impl Holding {
@@ -1139,7 +1233,10 @@ impl Holding {
             &std::env::var_os("PATH").expect("PATH"),
         )))
         .expect("join PATH");
-        Self { root, path }
+        Self {
+            root,
+            held: Held::Program(path),
+        }
     }
 
     /// Hold each `git` call whose ` $* ` matches `pattern`.
@@ -1147,9 +1244,37 @@ impl Holding {
         Self::new(&on_path("git"), pattern)
     }
 
-    /// The `PATH` with this program first.
+    /// Hold each push of a `refs/knives/*` ref to the bare remote at
+    /// `remote`, in its pre-receive hook, then let the remote take it once
+    /// the gate opens.
+    pub fn push(remote: &Path) -> Self {
+        let root = tempfile::tempdir().expect("holding directory");
+        let gate = root.path().join("gate");
+        let hook = take_knives_refs_after(
+            remote,
+            &format!(
+                "  : > '{gate}.waiting'\n  n=0\n  while [ ! -e '{gate}' ]; do\n    \
+                 sleep 0.02\n    n=$((n + 1))\n    [ \"$n\" -lt 12000 ] || exit 1\n  done",
+                gate = gate.display(),
+            ),
+        );
+        Self {
+            root,
+            held: Held::Push(hook),
+        }
+    }
+
+    /// The `PATH` with the holding program first, which a command that must
+    /// reach the real program without being held runs with too.
+    ///
+    /// # Panics
+    ///
+    /// For a held push, which puts nothing on `PATH`.
     pub fn path(&self) -> &std::ffi::OsStr {
-        &self.path
+        let Held::Program(path) = &self.held else {
+            panic!("a held push puts nothing on PATH");
+        };
+        path
     }
 
     fn gate(&self) -> PathBuf {
@@ -1160,13 +1285,14 @@ impl Holding {
         self.root.path().join("gate.waiting")
     }
 
-    /// Spawn `command` with this program first on its `PATH` and its calls
-    /// held: the child, once one call waits at the gate, or the child's
-    /// output where it exited first.
+    /// Spawn `command`, with the holding program first on its `PATH` where a
+    /// program holds the call: the child, once one call waits at the gate,
+    /// or the child's output where it exited first.
     pub fn hold(&self, command: &mut Command) -> Result<std::process::Child, std::process::Output> {
+        if let Held::Program(path) = &self.held {
+            command.env("PATH", path).env("LAB_HOLD_GATE", self.gate());
+        }
         let mut child = command
-            .env("PATH", &self.path)
-            .env("LAB_HOLD_GATE", self.gate())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -1193,6 +1319,16 @@ impl Holding {
     pub fn release(&self, child: std::process::Child) -> Output {
         self.open();
         child.wait_with_output().expect("collect the held command")
+    }
+}
+
+impl Drop for Holding {
+    /// Let a held push go on, and take its hook off the remote.
+    fn drop(&mut self) {
+        if let Held::Push(hook) = &self.held {
+            self.open();
+            std::fs::remove_file(hook).expect("remove the holding hook");
+        }
     }
 }
 
@@ -1931,4 +2067,171 @@ pub fn record_integration_edit_event(
         ..knives::ledger::Draft::event(Some("integration"), text, None)
     })
     .expect("append the edit event");
+}
+
+/// What the pre-receive hook of [`refuse_knives_refs`] says when it refuses.
+pub const REFUSED_BY_HOOK: &str = "refs/knives/* is not taken here";
+
+/// Make the bare remote at `remote` refuse every push that holds a
+/// `refs/knives/*` ref, with a pre-receive hook that says
+/// [`REFUSED_BY_HOOK`] on stderr and exits 1; it runs `before_refusing`,
+/// shell commands, first on each push it refuses. Every other push is taken.
+/// Returns the hook's path: removing it lets the pushes through.
+pub fn refuse_knives_refs(remote: &Path, before_refusing: &str) -> PathBuf {
+    knives_refs_hook(remote, before_refusing, true)
+}
+
+/// Take a push of a `refs/knives/*` ref after running `first` in the hook.
+pub fn take_knives_refs_after(remote: &Path, first: &str) -> PathBuf {
+    knives_refs_hook(remote, first, false)
+}
+
+/// Install the shared publication hook, optionally refusing after `first`.
+fn knives_refs_hook(remote: &Path, first: &str, refuse: bool) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let hook = remote.join("hooks").join("pre-receive");
+    std::fs::create_dir_all(hook.parent().expect("a hook has a directory"))
+        .expect("create the remote's hooks directory");
+    let answer = if refuse {
+        format!("echo '{REFUSED_BY_HOOK}' >&2\n  exit 1")
+    } else {
+        String::new()
+    };
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nmatched=0\nwhile read old new ref; do\n  case \"$ref\" in\n    \
+             refs/knives/*) matched=1 ;;\n  esac\ndone\nif [ \"$matched\" = 1 ]; then\n\
+             {first}\n  {answer}\nfi\nexit 0\n"
+        ),
+    )
+    .expect("write the pre-receive hook");
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
+        .expect("make the hook executable");
+    hook
+}
+
+/// Shell commands that run jj once from a receive hook, outside its git
+/// quarantine and repository environment. A failed jj command fails the push.
+pub fn jj_once_from_hook(work: &Path, marker: &Path, args: &str) -> String {
+    format!(
+        "  if [ ! -e '{marker}' ]; then\n    touch '{marker}'\n    ( unset GIT_DIR \
+         GIT_QUARANTINE_PATH GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES; jj \
+         --repository '{work}' --ignore-working-copy {args} ) || exit 1\n  fi",
+        marker = marker.display(),
+        work = work.display(),
+    )
+}
+
+/// Delete from the lab's bare publish remote, `origin`, each ref under
+/// `refs/knives/` that keeps `commit`, as each recording command publishes
+/// a write: what that remote holds of a write recorded before knives
+/// published its writes. Its objects stay, but no ref reaches them, so no
+/// clone or fetch brings them. Where there is none, there is nothing to
+/// delete: the caller's own check that its second clone lacks the commit is
+/// what holds the fixture, and the publication itself is held by the tests
+/// of it.
+pub fn unpublish(lab: &Lab, commit: &knives::ids::CommitId) {
+    let origin = lab.temp_origin();
+    let suffix = format!("/{}", commit.as_str());
+    let listed = git_output(
+        &origin,
+        ["for-each-ref", "--format=%(refname)", "refs/knives/"],
+    );
+    for reference in listed
+        .lines()
+        .filter(|reference| reference.ends_with(&suffix))
+    {
+        git_output(&origin, ["update-ref", "-d", reference]);
+    }
+}
+
+/// The fork's ledger entries, read anew.
+pub fn ledger_entries(home: &TempDir) -> Vec<knives::ledger::Entry> {
+    knives::ledger::Ledger::at(home.path().join("ledger").join("demo"))
+        .read()
+        .expect("read ledger")
+        .entries
+}
+
+/// Clone the lab's bare publish remote, `origin`, with `jj git clone`, into
+/// its own object store: no `--shared` and no alternates, which it asserts.
+/// It adds no remote and sets no identity: each caller keeps its own
+/// configuration, fetch order and checks of the clone.
+pub fn clone_publish_remote(lab: &Lab, name: &str) -> PathBuf {
+    let clone = lab.temp_path().join(name);
+    jj(
+        lab.temp_path(),
+        [
+            "git",
+            "clone",
+            lab.temp_origin().to_str().expect("utf-8 path"),
+            clone.to_str().expect("utf-8 path"),
+        ],
+    );
+    let alternates = git_output(
+        &clone,
+        ["rev-parse", "--git-path", "objects/info/alternates"],
+    );
+    assert!(
+        !clone.join(&alternates).exists(),
+        "the clone shares objects through {alternates}"
+    );
+    clone
+}
+
+/// A clone of the lab's fork made now with `jj git clone` of its bare
+/// publish remote, `origin`, which shares no object store with any other
+/// clone ([`clone_publish_remote`]). It is given the `upstream` remote,
+/// which binds it as the `demo` fork, and fetches that remote alone, which
+/// keeps no write: from then on only knives' own fetch brings it anything
+/// ([`knives_sync`]).
+pub fn own_store_clone(lab: &Lab, name: &str) -> PathBuf {
+    let clone = clone_publish_remote(lab, name);
+    configure_jj_repo_identity(&clone);
+    let upstream = lab.upstream.display().to_string();
+    jj(
+        &clone,
+        ["git", "remote", "add", "upstream", upstream.as_str()],
+    );
+    jj(&clone, ["git", "fetch", "--remote", "upstream"]);
+    clone
+}
+
+/// `knives --text sync demo --no-github` from `directory`: knives' own fetch
+/// of the fork, every remote and the release writes its publish remote
+/// keeps, with no forge asked.
+pub fn knives_sync(lab: &Lab, home: &TempDir, directory: &Path) -> Output {
+    knives_command(
+        directory,
+        home.path(),
+        lab.temp_path(),
+        &["--text", "sync", "demo", "--no-github"],
+    )
+    .output()
+    .expect("run knives sync")
+}
+
+/// Every visible commit of the jj repository at `directory`, `jj log -r
+/// 'all()'`, and every bookmark, local and remote, `jj bookmark list
+/// --all`, as jj prints them.
+pub fn visible_commits_and_bookmarks(directory: &Path) -> (String, String) {
+    (
+        jj_output(
+            directory,
+            [
+                "--ignore-working-copy",
+                "log",
+                "--no-graph",
+                "-r",
+                "all()",
+                "-T",
+                "commit_id ++ \"\\n\"",
+            ],
+        ),
+        jj_output(
+            directory,
+            ["--ignore-working-copy", "bookmark", "list", "--all"],
+        ),
+    )
 }

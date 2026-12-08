@@ -41,7 +41,7 @@ pub use claims::{
 };
 
 pub(crate) use run::run;
-use run::{invocation, output_error, run_with_input, succeeded, transport};
+use run::{invocation, output_error, publication_transcript, run_with_input, succeeded, transport};
 use tree::{
     Mode, ObjectId, TreeItem, batch_blobs, check_entry, commit_tree, hash_objects, references,
     tree_items, write_tree,
@@ -263,11 +263,7 @@ impl Repository {
     /// prompt would hold the ledger's lock until someone noticed.
     fn git(&self) -> Command {
         let mut command = crate::bind::git_command();
-        for (name, value) in std::env::vars_os() {
-            if carries_session_config(name.as_encoded_bytes()) {
-                command.env(name, value);
-            }
-        }
+        with_session_config(&mut command);
         command
             .arg("--git-dir")
             .arg(&self.git_dir)
@@ -275,6 +271,16 @@ impl Repository {
             .arg(&self.work_tree)
             .env("GIT_TERMINAL_PROMPT", "0");
         command
+    }
+}
+
+/// Restore only the numbered git configuration that the session supplied.
+/// Both ledger transport and release publication must use that identity.
+fn with_session_config(command: &mut Command) {
+    for (name, value) in std::env::vars_os() {
+        if carries_session_config(name.as_encoded_bytes()) {
+            command.env(name, value);
+        }
     }
 }
 
@@ -674,6 +680,88 @@ fn record_sent(
         commit.as_str(),
     ]))?;
     Ok(())
+}
+
+/// Push `reference` of the checkout at `directory` to the same name on
+/// `remote`, never forced: how a recording command publishes each release
+/// write it records ([`crate::ledger_retention::Publication::push`]).
+/// `Ok` once `remote` holds the ref at the commit it names here, also where
+/// it held it already, as git answers `Everything up-to-date`; otherwise
+/// what git said, in its own words, or that the push was ended.
+///
+/// The push runs as a ledger push runs, with no terminal prompt, and with
+/// the configuration a session hands git ([`carries_session_config`]), so it
+/// acts on the forge as the session does, but bounded in time by a deadline
+/// of its own ([`publication_transcript`]): it carries every commit of the
+/// write that `remote` lacks, and the user's pre-push hooks run inside it.
+/// It runs in the checkout (`git -C`), with none of the variables that
+/// would point git at another repository ([`crate::bind::git`]). The push
+/// carries the commit's ancestors that `remote` lacks, so the write's
+/// parents reach it with the write.
+pub(crate) fn push_ref(directory: &Path, remote: &str, reference: &str) -> Result<(), String> {
+    let mut command = crate::bind::git(directory);
+    with_session_config(&mut command);
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["push", "--no-follow-tags", remote])
+        .arg(format!("{reference}:{reference}"));
+    let transcript = publication_transcript(&mut command).map_err(|error| error.to_string())?;
+    match transcript.status {
+        Some(status) if status.success() => Ok(()),
+        Some(status) => {
+            let said = transcript.said();
+            Err(if said.is_empty() {
+                format!("git exited with {status} and said nothing")
+            } else {
+                said
+            })
+        }
+        None => Err(transcript.account(&command)),
+    }
+}
+
+/// Where git fetches `remote` of the checkout at `directory` from, and every
+/// URL it pushes `remote` to, each as git expands it with `insteadOf` and
+/// `pushInsteadOf`: `git remote get-url <remote>`, the URL a fetch reads,
+/// and `git remote get-url --push --all <remote>`, the URLs [`push_ref`]
+/// writes to.
+///
+/// git runs as [`push_ref`] runs it, in the checkout with the configuration
+/// a session hands git ([`with_session_config`]) and no terminal prompt, so
+/// the URL rules that expand the push expand these too. What git said
+/// where it cannot read them, as in a checkout with no remote of that name.
+pub(crate) fn remote_urls(directory: &Path, remote: &str) -> Result<RemoteUrls, GitError> {
+    let read = |options: &[&str]| -> Result<String, GitError> {
+        let mut command = crate::bind::git(directory);
+        with_session_config(&mut command);
+        command
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["remote", "get-url"])
+            .args(options)
+            .arg(remote);
+        let stdout = run(&mut command)?;
+        let said = String::from_utf8_lossy(&stdout).trim().to_owned();
+        if said.is_empty() {
+            return Err(output_error(&command, "a URL"));
+        }
+        Ok(said)
+    };
+    let fetch = read(&[])?;
+    let pushes = read(&["--push", "--all"])?;
+    Ok(RemoteUrls {
+        fetch,
+        push: pushes.lines().map(str::to_owned).collect(),
+    })
+}
+
+/// Where git fetches a remote from and pushes it to ([`remote_urls`]).
+#[derive(Debug)]
+pub(crate) struct RemoteUrls {
+    /// The URL a fetch of the remote reads: its first `url`.
+    pub(crate) fetch: String,
+    /// Every URL a push to the remote writes, as
+    /// `git remote get-url --push --all` prints them. At least one.
+    pub(crate) push: Vec<String>,
 }
 
 /// Take up `machine`'s ref from `remote` into `repository`, a git directory

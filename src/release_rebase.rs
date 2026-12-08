@@ -3,10 +3,22 @@
 //!
 //! One ordered gate sequence — frozen pins, a published release in hand, stale
 //! bases, the target's provenance, the landed members a bare rebase sheds —
-//! around one `jj rebase -b <release> -d <target>`, with the restore of every
-//! other pushed or published release name, the cleanup of the copies it makes
-//! of earlier releases, and the report of what moved. The cut lives in
-//! `release_cut`; the membership verbs in `release_edit`.
+//! around one move of the release's branch, made in process as `jj rebase -b
+//! <release> -d <target>` makes it ([`knives::jj::Stage::rebase_branch_onto`]),
+//! with the restore of every other pushed or published release name, the
+//! cleanup of the copies it makes of earlier releases, and the report of
+//! what moved. The rebase and its drop of landed members run as two passes
+//! of one body under the fork's lock
+//! ([`super::release_recording::record_in_two_passes`]): the first stages
+//! every write and makes their local roots, the push of those roots runs with
+//! no lock held, and the second reads the repository and the ledger again,
+//! runs every gate again, and lands the writes only where each gate gives the
+//! answer it gave and nothing the writes move has moved. A refused push, or a
+//! fork that changed during it, leaves no new visible commit, moves no
+//! bookmark and appends no event. The cut lives in `release_cut`; the
+//! membership verbs in `release_edit`.
+
+use std::borrow::Cow;
 
 use knives::bind::Fork;
 use knives::cli::Exit;
@@ -15,43 +27,56 @@ use knives::commands::release;
 use knives::forge::PullRequest;
 use knives::forge::github::CliForge;
 use knives::ids::{ReleaseScheme, RepoName};
-use knives::ledger::inline_human_text;
+use knives::jj::{Stage, Writing};
+use knives::ledger::{EventDraft, inline_human_text};
+use knives::ledger_retention::Namespace;
 use knives::release_model::{
     BranchSuccessions, EarlierWrites, ReleaseReading, carried_from_tips, carrier_label,
     read_release_in_hand, trunk_positions,
 };
-use knives::store::ForkLock;
+use knives::{say as println, say_err as eprintln};
 
 use super::release_edit::{
-    EditRecord, ledger_and_release_writes, record_edit_event, refuse_edit_in_hand,
+    EditRecord, edit_event, ledger_and_release_writes, refuse_edit_in_hand,
     release_is_locally_movable, report_hidden, report_replaced,
 };
+use super::release_recording::{
+    Confirmed, Pass, Prepared, Recording, Verdict, record_in_two_passes,
+};
+use super::scribe_for;
 
-/// Rebase the composition onto an upstream commit: `jj rebase -b <release> -d <target>`.
+/// Rebase the composition onto an upstream commit, moving the release's
+/// branch as `jj rebase -b <release> -d <target>` moves it
+/// ([`knives::jj::Stage::rebase_branch_onto`]).
 ///
-/// Each member branch's commits that the target's history does not hold move
-/// onto the target, and the release merge moves with them, member bookmarks
-/// following their rewritten commits — recorded conflict resolutions replay
-/// as ordinary rebase semantics. A member that the target's history holds
-/// does not move. The upstream base is never a release parent; this is how
-/// the release's members change theirs. A cut deliberately does not do this:
-/// which upstream commit to move onto, and whether to move at all, is a
-/// judgment. A published release in hand is refused
-/// ([`release::published_release`]). Every other release name that is pushed
-/// or published is put back on its commit, and one never pushed follows its
-/// rewrite; tags stay where they were, and the copies the rebase makes of
-/// pushed, published or tagged releases are abandoned unless something rests
-/// on them. After a bare rebase, the members whose pull requests landed and
-/// that carry nothing more are dropped, unless `--no-drop` keeps them. A
-/// flat release has no base parent, so the target reaches it only through a
-/// parent on the target: a member, or a carrier (an earlier write of the
-/// release), which the drop leaves out. Where no other member is on the
-/// target, the drop keeps the landed members that are; where none is, it
-/// refuses and writes nothing ([`drop_landed_members_in`]).
+/// Each member branch's commits that the target's history does not hold
+/// move onto the target, and the release merge moves with them, member
+/// bookmarks following their rewritten commits — recorded conflict
+/// resolutions replay as ordinary rebase semantics. A member that the
+/// target's history holds does not move. The upstream base is never a
+/// release parent; this is how the release's members change theirs. A cut
+/// deliberately does not do this: which upstream commit to move onto, and
+/// whether to move at all, is a judgment. A published release in hand is
+/// refused ([`release::published_release`]). Every other release name that
+/// is pushed or published is put back on its commit, and one never pushed
+/// follows its rewrite; tags stay where they were, and the copies the move
+/// makes of pushed, published or tagged releases are abandoned unless
+/// something rests on them. After a bare rebase, the members whose pull
+/// requests landed and that carry nothing more are dropped, unless
+/// `--no-drop` keeps them. A flat release has no base parent, so the target
+/// reaches it only through a parent on the target: a member, or a carrier
+/// (an earlier write of the release), which the drop leaves out. Where no
+/// other member is on the target, the drop keeps the landed members that
+/// are; where none is, it refuses and writes nothing
+/// ([`drop_landed_members_in`]).
+///
+/// The forge and the ledger are asked before the fork's lock. Every write
+/// is staged under the lock, pushed without it, and lands only in a second
+/// locked pass that finds every gate giving the answer it gave and nothing
+/// the writes move moved ([`rebase_pass`]).
 #[allow(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "rebasing is one ordered stateful gate sequence; its inputs remain explicit and its stages must not be separated"
+    reason = "the fork, the target, the drop flag, the extra consumers, the forge cache and the cwd binding are independent command inputs"
 )]
 pub(crate) fn run_rebase(
     fork: &Fork<'_>,
@@ -61,9 +86,7 @@ pub(crate) fn run_rebase(
     cache_root: Option<&std::path::Path>,
     bound: Bound<'_>,
 ) -> anyhow::Result<Exit> {
-    let repo = &fork.name;
     let entry = fork.entry;
-    let path = &fork.checkout.path;
     let mut locals = extra_consumers
         .iter()
         .map(|path| path.to_path_buf())
@@ -87,15 +110,57 @@ pub(crate) fn run_rebase(
         || Asked::Merged(merged_landings(fork, cache_root)),
         Asked::Reference,
     );
-    // Every network call is behind this rebase, so the fork's lock is taken
-    // now, and the plan, the repository and the ledger it decides from are
-    // read under it ([`release::Fetched::plan`]).
-    let _fork = ForkLock::acquire(&fork.upstream)?;
+    // Every network call is behind this rebase, so each pass takes the
+    // fork's lock and reads the plan, the repository and the ledger it
+    // decides from under it ([`release::Fetched::plan`]); the push of what
+    // the first pass stages runs between the passes, with no lock held.
+    record_in_two_passes(fork, "rebase", |recording| {
+        rebase_pass(
+            fork,
+            (&fetched, &consumers),
+            (&asked, no_drop),
+            bound,
+            recording,
+        )
+    })
+}
+
+/// One pass of the rebase under the fork's lock ([`record_in_two_passes`]):
+/// every gate, read from the plan, the repository and the ledger as they are
+/// now; then, in the first pass, every write staged with its report held
+/// ([`stage_rebase`]), and in the second, the gates' answers compared with
+/// the first pass's, the writes landed where nothing they move has moved,
+/// and their events appended and their report printed ([`finish_rebase`]).
+/// The writes are never built a second time: a rebuild makes new commit
+/// ids, and every gate reads the rebase's inputs, never its writes, so the
+/// inputs compared and the landing's compare-and-swap stand for them. The
+/// release names the move keeps or takes along are read in both passes from
+/// the repository before the write that sheds stale bases ([`rebase_names`]).
+/// The second pass snapshots the checkout's working copy afresh before it
+/// lands, so an edit made there during the push is one the compare-and-swap
+/// reads ([`knives::jj::snapshot_checkout`]). A release that already holds
+/// the target takes the drop of landed members alone through the same two
+/// passes ([`existing_rebase_exit`]).
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "rebasing is one ordered stateful gate sequence; its inputs remain explicit and its stages must not be separated"
+)]
+fn rebase_pass(
+    fork: &Fork<'_>,
+    (fetched, consumers): (&release::Fetched, &release::ConsumerInputs<'_>),
+    (asked, no_drop): (&Asked<'_>, bool),
+    bound: Bound<'_>,
+    recording: &mut Recording<'_, RebaseWrites>,
+) -> anyhow::Result<Exit> {
+    let repo = &fork.name;
+    let entry = fork.entry;
+    let path = &fork.checkout.path;
     let opened = knives::jj::Repo::open(path)?;
     // The ledger the plan read, a fixed branch's writes in the order of
     // their history, so the record of a release that a newer write descends
     // from is never the newest write ([`release::Fetched::plan`]).
-    let (plan, ledger) = fetched.plan(fork, &consumers)?;
+    let (plan, ledger) = fetched.plan(fork, consumers)?;
     if !plan.problems.is_empty() {
         println!("{}", release::render(&plan));
         return Ok(Exit::Incomplete);
@@ -150,18 +215,21 @@ pub(crate) fn run_rebase(
             Ok(unchecked) => unchecked,
             Err(exit) => return Ok(exit),
         };
-    if let Some(exit) = existing_rebase_exit(ExistingRebaseInput {
-        opened: &opened,
-        ledger: &ledger,
-        writes: &writes,
-        fork,
-        release_name: &release_name,
-        release_commit: &release_commit,
-        destination: &destination,
-        no_drop,
-        bound,
-        unchecked: &unchecked,
-    })? {
+    if let Some(exit) = existing_rebase_exit(
+        ExistingRebaseInput {
+            opened: &opened,
+            ledger: &ledger,
+            writes: &writes,
+            fork,
+            release_name: &release_name,
+            release_commit: &release_commit,
+            destination: &destination,
+            no_drop,
+            bound,
+            unchecked: &unchecked,
+        },
+        recording,
+    )? {
         return Ok(exit);
     }
     // A recorded release of plain commits moves the members its record
@@ -199,9 +267,9 @@ pub(crate) fn run_rebase(
         println!("{repo}: {shown_release} has no member parents to move; nothing to rebase");
         return Ok(Exit::Incomplete);
     }
-    // The rebase runs under the fork's rebase rule only where the checkout's
+    // The move runs under the fork's rebase rule only where the checkout's
     // rule is the one `knives start` wrote. A rule a person stated, in the
-    // repository or their user config, is theirs: the rebase runs under it as
+    // repository or their user config, is theirs: the move runs under it as
     // it stands, and refuses where it pins what would move.
     let rebase_rule = knives::jj::repo_immutable_heads(path)?
         .is_some_and(|stated| stated.written_by_knives)
@@ -212,214 +280,495 @@ pub(crate) fn run_rebase(
              the rebase runs under the immutable_heads() it states"
         );
     }
-    // Every refusal is behind. From here on the command writes; each write of
-    // the release (the shed, the move, the re-describe and the drop) is read
-    // into `last` as soon as it is written, and its headings print as
-    // README.md's "Release workflow" says ([`release::with_last_write_headings`]).
-    // Only the re-describe and the drop print a conflict report; the
-    // re-describe reports the shed write's unions.
-    release::with_last_write_headings(|last| {
-        let shed_write = shed_stale_bases(
-            (fork, &opened, &mut *last),
-            (&release_name, &release_commit),
-            (&members, shed),
-            (&reading, writes.commits()),
-        )?;
-        // The release the rebase moves: the write, when there was one.
-        let (before_rebase, shed_unions) = shed_write.map_or_else(
-            || (release_commit.clone(), Vec::new()),
-            |written| (written.commit, written.unions),
-        );
-        // Everything below reads the release the write left, not the old
-        // one: through the opening that read the write, else opened again.
-        let reopened;
-        let opened = if let Some(shed) = last.as_ref() {
-            shed.opened().map_err(|error| anyhow::anyhow!("{error}"))?
-        } else {
-            reopened = knives::jj::Repo::open(path)?;
-            &reopened
-        };
-        let after_shed = opened.resolve_commit(&release_name)?;
-        // The change the move rewrites the release under: the reading after
-        // the move finds the release by it, not by its name.
-        let release_change = opened.change_id_of(after_shed.as_str())?;
-        // Every earlier write of the name still visible, other than the
-        // release in hand and the write just made, is one more commit the
-        // rebase may copy: a carrier a conflicted write left visible, which
-        // nothing hid. Its copy is cleaned up as a tagged release's is.
-        let releases_own = [
-            opened.change_id_of(release_commit.as_str())?,
-            release_change.clone(),
-        ];
-        let mut earlier_originals = Vec::new();
-        for earlier in
-            EarlierWrites::read(opened, &release_name, &ledger, plan.published.as_ref())?.commits()
-        {
-            if opened.is_visible(earlier)?
-                && !releases_own.contains(&opened.change_id_of(earlier.as_str())?)
-            {
-                earlier_originals.push(earlier.clone());
-            }
-        }
-        // A pushed or published release name stays where it is: the rebase
-        // rewrites each descendant of a moved member, earlier release merges
-        // among them, and a push of the moved name would move what consumers
-        // were given. A name never pushed follows its rewrite: nothing outside
-        // this repository names it, and putting it back would make the old
-        // member commits visible beside their rebased copies, divergent.
-        let tips = opened.bookmark_tips()?;
-        let publish_remote = knives::ids::RemoteName::new(entry.publish_remote());
-        let mut kept_releases: Vec<(String, knives::ids::CommitId)> = Vec::new();
-        let mut followers: Vec<String> = Vec::new();
-        for (reference, commit) in &tips {
-            let knives::ids::BookmarkRef::Local(branch) = reference else {
-                continue;
-            };
-            if branch.as_str() == release_name || !scheme.owns(branch.as_str()) {
-                continue;
-            }
-            let pushed = tips.get(&knives::ids::BookmarkRef::Remote {
-                branch: branch.clone(),
-                remote: publish_remote.clone(),
-            }) == Some(commit);
-            let published = release::published_release(
-                opened,
-                &ledger,
-                release::ReleaseAt {
-                    scheme: &scheme,
-                    name: branch.as_str(),
-                    commits: &[Some(commit)],
-                },
-            )?
-            .is_some();
-            if pushed || published {
-                kept_releases.push((branch.to_string(), commit.clone()));
-            } else if members.iter().try_fold(false, |found, member| {
-                Ok::<bool, knives::jj::JjError>(found || opened.is_ancestor(member, commit)?)
-            })? {
-                followers.push(branch.to_string());
-            }
-        }
-        let tagged = knives::jj::tagged_commits_a_rebase_copies(path, &release_name, &onto)?;
-        knives::jj::rebase_branch_onto(path, &release_name, &onto, rebase_rule.as_deref())?;
-        // The move rewrote the release under its change: the release it left
-        // is the last write until the re-describe, so a step before that which
-        // fails names its headings. It is read by that change, not by its
-        // name, which a concurrent operation can leave conflicted, and the
-        // reading keeps any error it meets: nothing that can fail comes
-        // between the move and the restore of the pushed release names.
-        *last = Some(release::ReportedWrite::read_moved(path, &release_change));
-        let restored = knives::jj::restore_local_bookmarks(
-            path,
-            &kept_releases,
-            &format!("knives: {release_name}: keep every pushed release where it was"),
-        )?;
-        // Release names read from the repository.
-        for (name, commit) in &restored {
-            println!(
-                "{repo}: {} stays at {}: it is pushed or published, and a rebase moves only \
-                 the release in hand and its members",
-                inline_human_text(name),
-                commit.short()
-            );
-        }
-        for name in &followers {
-            println!(
-                "{repo}: {} follows the rebase: it was never pushed or published",
-                inline_human_text(name)
-            );
-        }
-        let (rebased_commit, rebased, recorded, conflicted) = report_rebased_release(
-            fork,
-            RebasedRelease {
-                name: &release_name,
-                reference: &reference,
-                onto: &onto,
-                members: &members,
-                shed,
-                before: &before_rebase,
-                shed_unions,
-                unchecked: &unchecked,
-            },
-            bound,
-            last,
-        )?;
-        // After the re-describe, so a failed cleanup cannot leave the rebased
-        // release described with its pre-rebase parents. The cleanup runs
-        // even when the record of the re-describe's event failed; that error
-        // is returned after it, before the drop, with the cleanup's error
-        // added when the cleanup fails too.
-        let mut originals = tagged;
-        for commit in restored
-            .iter()
-            .map(|(_, commit)| commit)
-            .chain(&earlier_originals)
-        {
-            if !originals.contains(commit) {
-                originals.push(commit.clone());
-            }
-        }
-        // The release and its earlier writes as the rebase's write left
-        // them, read through the opening its conflict report read: nothing
-        // wrote to the repository since.
-        let cleaned = rebased
-            .opened()
-            .map_err(|error| anyhow::anyhow!("{error}"))
-            .and_then(|rebased_repo| {
-                let earlier = EarlierWrites::read(
-                    rebased_repo,
-                    &release_name,
-                    &ledger,
-                    plan.published.as_ref(),
-                )?;
-                Ok(knives::jj::abandon_tagged_copies(
-                    path,
-                    &originals,
-                    (
-                        &onto,
-                        knives::jj::RebasedName {
-                            name: &release_name,
-                            publish_remote: entry.publish_remote(),
-                            commit: &rebased_commit,
-                            earlier: earlier.commits(),
-                        },
-                    ),
-                    &format!("knives: {release_name}: abandon rebased copies of earlier releases"),
-                )?)
-            });
-        let cleaned = match cleaned {
-            Ok(cleaned) => cleaned,
-            Err(cleanup) => {
-                return Err(match recorded {
-                    Ok(()) => cleanup,
-                    Err(recorded) => recorded.context(format!(
-                        "could not clean up the rebase's copies: {cleanup:#}; before that, \
-                         could not record the rebase"
-                    )),
-                });
-            }
-        };
-        report_tagged_copies(
-            repo,
-            &cleaned.copies,
-            (&restored, &earlier_originals),
-            &release_name,
-        );
-        report_hidden(repo, &release_name, &cleaned.hidden);
-        recorded?;
-        if no_drop {
-            return Ok(members_exit(&conflicted));
-        }
-        // What it drops next is dropped from the rebase's own write, so its
-        // event carries the same mark as the rebase's. The members the move
-        // left conflicted go with it: when the drop writes, its report ends
-        // the command and names them.
-        drop_landed_members(
-            fork,
-            (&release_name, &destination, &conflicted),
-            (bound, &unchecked, last),
+    // Every refusal is behind. What the writes are made from, as both passes
+    // read it: the release in hand by its content, so a rewrite of its
+    // metadata alone is left to the landing's compare-and-swap, which names
+    // the release's bookmark.
+    let names = rebase_names(&opened, &ledger, entry, (&release_name, &members))?;
+    let release_facts = opened.write_facts(&release_commit)?;
+    let verdict = Verdict::default()
+        .fact(
+            "the release in hand",
+            &(
+                &release_name,
+                release_facts.change,
+                release_facts.parents,
+                release_facts.tree,
+                release_facts.description,
+            ),
         )
+        .fact("its publish remote's commit", &plan.published)
+        .fact("the target", &(&onto, &reference))
+        .fact("the members the move takes", &members)
+        .fact("the stale bases it sheds", &shed)
+        .fact("how the release in hand reads", &reading)
+        .fact("its unchecked mark", &unchecked)
+        .fact("the rule the move runs under", &rebase_rule)
+        .fact("the release names it keeps or takes along", &names)
+        .fact(
+            "the landed members' tips",
+            &landed_tips(&opened, &destination),
+        );
+    match recording.pass() {
+        Pass::Build => {
+            // Each write's report prints once its writes land; a step that
+            // fails leaves nothing visible, so its lines go with it.
+            let hold = knives::output::hold();
+            let staged = stage_rebase(
+                &RebaseInputs {
+                    fork,
+                    opened: &opened,
+                    ledger: &ledger,
+                    published: plan.published.as_ref(),
+                    release_name: &release_name,
+                    release_commit: &release_commit,
+                    writes: &writes,
+                    members: &members,
+                    shed,
+                    reading: &reading,
+                    destination: &destination,
+                    names: &names,
+                    rule: rebase_rule.as_deref(),
+                    no_drop,
+                    unchecked: &unchecked,
+                },
+                verdict,
+            );
+            match staged {
+                Ok(mut prepared) => {
+                    prepared.report = hold.take();
+                    recording.prepare(prepared);
+                    Ok(Exit::Ok)
+                }
+                Err(error) => {
+                    hold.discard();
+                    Err(error.context(format!(
+                        "{repo}: the rebase of {shown_release} onto {} wrote nothing: no \
+                         bookmark moved and no event was appended",
+                        onto.short()
+                    )))
+                }
+            }
+        }
+        Pass::Confirm(prepared) => {
+            // The first pass found that the release already contained the
+            // target and staged the drop of landed members alone; this one
+            // finds that it does not, as where another writer put back an
+            // earlier write of it during the push. The first pass's answers
+            // are the drop's, so comparing them with the move's would name
+            // every answer as changed, even one that stayed the same: the
+            // refusal names the path instead, as [`existing_rebase_exit`]
+            // does the other way.
+            if prepared.carried.rebase.is_none() {
+                let change = format!(
+                    "the first pass dropped landed members from {shown_release}, which already \
+                     contained {reference}, and now {shown_release} does not contain it"
+                );
+                return Ok(recording.changed_path(change));
+            }
+            // The snapshot the first pass took, taken again: an edit made in
+            // the working copy during the push is then one the landing's
+            // compare-and-swap reads.
+            knives::jj::snapshot_checkout(path)?;
+            let operation = format!("knives: {release_name}: rebased onto {reference}");
+            let Some(confirmed) = recording.confirm(&verdict, &operation)? else {
+                return Ok(Exit::Incomplete);
+            };
+            finish_rebase(fork, &release_name, confirmed, bound)
+        }
+    }
+}
+
+/// What the rebase's writes are made from: every gate's reading, under the
+/// fork's lock, in the first pass ([`stage_rebase`]).
+#[derive(Clone, Copy)]
+struct RebaseInputs<'a> {
+    fork: &'a Fork<'a>,
+    /// The repository as the gates read it, before any write.
+    opened: &'a knives::jj::Repo,
+    /// The ledger the plan read.
+    ledger: &'a [knives::ledger::Entry],
+    /// The publish remote's commit of the release.
+    published: Option<&'a knives::ids::CommitId>,
+    release_name: &'a str,
+    release_commit: &'a knives::ids::CommitId,
+    /// Every earlier write of the release, read from `opened`.
+    writes: &'a EarlierWrites,
+    /// The members the move takes ([`classify_rebase_parents`]).
+    members: &'a [knives::ids::CommitId],
+    /// How many stale base parents the write before the move sheds.
+    shed: usize,
+    reading: &'a ReleaseReading,
+    destination: &'a RebaseDestination,
+    names: &'a RebaseNames,
+    /// The `immutable_heads()` the move runs under in place of the
+    /// checkout's, where it runs under the fork's.
+    rule: Option<&'a str>,
+    no_drop: bool,
+    /// The mark each event ends with ([`release::unchecked_suffix`]).
+    unchecked: &'a str,
+}
+
+/// Stage every write of the rebase as one chain, each reported as it is
+/// made, under the caller's hold, which keeps the lines until the landing
+/// ([`finish_rebase`]): the snapshot jj's own rebase takes first
+/// ([`knives::jj::snapshot_checkout`]), the write that sheds stale bases
+/// ([`shed_stale_bases`]), the move of the release's branch onto the target
+/// ([`Stage::rebase_branch_onto`]), the restore of every pushed or published
+/// release name it moved, the re-describe of the moved release, which is the
+/// write the rebase records ([`report_rebased_release`]), the cleanup of the
+/// copies the move made of earlier releases, and the drop of landed members
+/// after it ([`landed_drop_after_rebase`]). Every read after the first write
+/// reads the stage ([`Stage::opened`]), since the head holds none of it.
+///
+/// What it prepares pushes the re-described release, then the drop's write
+/// where there is one, as edits: the order their events are appended in.
+/// Nothing it stages lands where a step fails, so the caller then discards
+/// the held lines, which describe writes that never land.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the rebase's writes are one ordered chain on one stage; each reads the one before it"
+)]
+fn stage_rebase(
+    input: &RebaseInputs<'_>,
+    verdict: Verdict,
+) -> anyhow::Result<Prepared<RebaseWrites>> {
+    let RebaseInputs {
+        fork,
+        opened,
+        ledger,
+        published,
+        release_name,
+        release_commit,
+        writes,
+        members,
+        shed,
+        reading,
+        destination,
+        names,
+        rule,
+        no_drop,
+        unchecked,
+    } = *input;
+    let repo = &fork.name;
+    let path = &fork.checkout.path;
+    knives::jj::snapshot_checkout(path)?;
+    let mut stage = Stage::new(path);
+    let shed_write = shed_stale_bases(
+        (fork, opened, &mut stage),
+        (release_name, release_commit),
+        (members, shed),
+        (reading, writes.commits()),
+    )?;
+    // The release the move takes: the write, when there was one.
+    let (before_rebase, shed_unions) = shed_write.map_or_else(
+        || (release_commit.clone(), Vec::new()),
+        |written| (written.commit, written.unions),
+    );
+    // Everything below reads the release the write left, not the old one:
+    // through the stage.
+    let staged = stage.opened()?;
+    let after_shed = staged.resolve_commit(release_name)?;
+    // Every earlier write of the name still visible, other than the release
+    // in hand and the write just made, is one more commit the move may
+    // copy: a carrier a conflicted write left visible, which nothing hid.
+    // Its copy is cleaned up as a tagged release's is.
+    let releases_own = [
+        staged.change_id_of(release_commit.as_str())?,
+        staged.change_id_of(after_shed.as_str())?,
+    ];
+    let mut earlier_originals = Vec::new();
+    for earlier in EarlierWrites::read(&staged, release_name, ledger, published)?.commits() {
+        if staged.is_visible(earlier)?
+            && !releases_own.contains(&staged.change_id_of(earlier.as_str())?)
+        {
+            earlier_originals.push(earlier.clone());
+        }
+    }
+    let onto = &destination.onto;
+    let tagged = staged.tagged_commits_a_rebase_copies(&after_shed, onto)?;
+    stage.rebase_branch_onto(
+        (&after_shed, onto),
+        (
+            rule,
+            &format!(
+                "knives: {release_name}: move onto {}",
+                destination.reference
+            ),
+        ),
+    )?;
+    let restored = knives::jj::restore_local_bookmarks(
+        Writing::Staged(&mut stage),
+        &names.kept,
+        &format!("knives: {release_name}: keep every pushed release where it was"),
+    )?;
+    // Release names read from the repository.
+    for (name, commit) in &restored {
+        println!(
+            "{repo}: {} stays at {}: it is pushed or published, and a rebase moves only the \
+             release in hand and its members",
+            inline_human_text(name),
+            commit.short()
+        );
+    }
+    for name in &names.followers {
+        println!(
+            "{repo}: {} follows the rebase: it was never pushed or published",
+            inline_human_text(name)
+        );
+    }
+    let (rebased_commit, rebased, rebase_event, conflicted) = report_rebased_release(
+        (fork, &mut stage),
+        RebasedRelease {
+            name: release_name,
+            reference: &destination.reference,
+            onto,
+            members,
+            shed,
+            before: &before_rebase,
+            shed_unions,
+        },
+        unchecked,
+    )?;
+    // After the re-describe, so the cleanup reads the release the rebase
+    // records, and each copy of an earlier write it made is one of these.
+    let mut originals = tagged;
+    for commit in restored
+        .iter()
+        .map(|(_, commit)| commit)
+        .chain(&earlier_originals)
+    {
+        if !originals.contains(commit) {
+            originals.push(commit.clone());
+        }
+    }
+    // The release and its earlier writes as the re-describe left them, read
+    // through the opening its conflict report read: nothing wrote since.
+    let earlier = EarlierWrites::read(
+        rebased
+            .opened()
+            .map_err(|error| anyhow::anyhow!("{error}"))?,
+        release_name,
+        ledger,
+        published,
+    )?;
+    let cleaned = knives::jj::abandon_tagged_copies(
+        Writing::Staged(&mut stage),
+        &originals,
+        (
+            onto,
+            knives::jj::RebasedName {
+                name: release_name,
+                publish_remote: fork.entry.publish_remote(),
+                commit: &rebased_commit,
+                earlier: earlier.commits(),
+            },
+        ),
+        &format!("knives: {release_name}: abandon rebased copies of earlier releases"),
+    )?;
+    report_tagged_copies(
+        repo,
+        &cleaned.copies,
+        (&restored, &earlier_originals),
+        release_name,
+    );
+    report_hidden(repo, release_name, &cleaned.hidden);
+    // What it drops next is dropped from the rebase's own write, so its
+    // event carries the same mark as the rebase's. The members the move left
+    // conflicted go with it: when the drop writes, its report ends the
+    // command and names them.
+    let drop = if no_drop {
+        LandedDrop::Nothing
+    } else {
+        landed_drop_after_rebase((fork, &mut stage), (release_name, destination), unchecked)?
+    };
+    let mut pushed = vec![(Namespace::Edits, rebased_commit.clone())];
+    if let LandedDrop::Written(dropped) = &drop {
+        pushed.push((Namespace::Edits, dropped.written.commit.clone()));
+    }
+    Ok(Prepared {
+        writes: pushed,
+        staged: stage.finish(),
+        verdict,
+        report: Vec::new(),
+        carried: RebaseWrites {
+            rebase: Some(RecordedRebase {
+                commit: rebased_commit,
+                event: rebase_event,
+            }),
+            conflicted,
+            drop,
+        },
     })
+}
+
+/// What the first pass staged, carried to the second: the write the rebase
+/// records and its event, the members its move left conflicted, and the
+/// drop of landed members after it.
+struct RebaseWrites {
+    /// `None` for a drop of landed members alone ([`drop_landed_members_in`]).
+    rebase: Option<RecordedRebase>,
+    /// The members the move left conflicted ([`conflicted_moved_members`]),
+    /// which the last write's report names.
+    conflicted: Vec<release::ConflictedMember>,
+    drop: LandedDrop,
+}
+
+/// The re-described release, the write a rebase records, and its edit event,
+/// appended once every write of the command is pushed and landed.
+struct RecordedRebase {
+    commit: knives::ids::CommitId,
+    event: EventDraft,
+}
+
+/// The second pass's end, once its landing confirmed what the first pass
+/// staged: the report the first pass held, the rebase's event, then the
+/// drop's event and report ([`finish_landed_drop`]), each event appended
+/// only now that the write it records is pushed and landed, and the
+/// repeated `### ` headings of the last write once, after it all
+/// ([`release::with_last_write_headings`]). A working copy of this checkout
+/// that the landing moved is then checked out at its new commit
+/// ([`knives::jj::update_stale_checkout`]), as jj's own rebase checked it out.
+fn finish_rebase(
+    fork: &Fork<'_>,
+    release_name: &str,
+    confirmed: Confirmed<RebaseWrites>,
+    bound: Bound<'_>,
+) -> anyhow::Result<Exit> {
+    let path = &fork.checkout.path;
+    let Confirmed {
+        carried,
+        report,
+        landed,
+    } = confirmed;
+    let RebaseWrites {
+        rebase,
+        conflicted,
+        drop,
+    } = carried;
+    let last_write = match &drop {
+        LandedDrop::Written(dropped) => Some(dropped.written.commit.clone()),
+        LandedDrop::Nothing | LandedDrop::Refused => {
+            rebase.as_ref().map(|rebase| rebase.commit.clone())
+        }
+    };
+    let recorded = release::with_last_write_headings(|last| {
+        knives::output::emit(report);
+        *last = last_write.map(|commit| release::ReportedWrite::read(path, commit));
+        if let Some(rebase) = &rebase {
+            scribe_for(fork, bound)?.record(&rebase.event.draft())?;
+        }
+        finish_landed_drop(
+            fork,
+            (release_name, drop),
+            (bound, &conflicted),
+            last.as_ref(),
+        )
+    });
+    if !landed.is_some_and(|landed| landed.own_working_copy_moved) {
+        return recorded;
+    }
+    match knives::jj::update_stale_checkout(path) {
+        Ok(()) => recorded,
+        Err(error) => {
+            let stale = anyhow::Error::from(error).context(format!(
+                "{}: the rebase landed and moved this checkout's working copy, which was not \
+                 checked out at its new commit; `jj workspace update-stale` checks it out",
+                fork.name
+            ));
+            Err(match recorded {
+                Ok(_) => stale,
+                Err(recording) => recording.context(format!("{stale:#}")),
+            })
+        }
+    }
+}
+
+/// The release names other than the release in hand that the move rewrites
+/// ([`rebase_names`]).
+#[derive(Debug, Default)]
+struct RebaseNames {
+    /// Each pushed or published release name, with the commit it stays at.
+    kept: Vec<(String, knives::ids::CommitId)>,
+    /// Each release name never pushed or published that rests on a member,
+    /// which follows its rewrite.
+    followers: Vec<String>,
+}
+
+/// [`RebaseNames`] as `opened` holds them, other than `release_name`, for a
+/// move of `members`.
+///
+/// A pushed or published release name stays where it is: the move rewrites
+/// each descendant of a moved member, earlier release merges among them,
+/// and a push of the moved name would move what consumers were given. A
+/// name never pushed follows its rewrite: nothing outside this repository
+/// names it, and putting it back would make the old member commits visible
+/// beside their rebased copies, divergent.
+///
+/// Both passes read them from `opened`, the repository before the write that
+/// sheds stale bases ([`shed_stale_bases`]), so the second pass, which
+/// stages nothing, compares what the first read: that write moves only the
+/// release's own name, which this leaves out, and hides only the release's
+/// carriers, which no other release name keeps, so it changes no answer here.
+fn rebase_names(
+    opened: &knives::jj::Repo,
+    ledger: &[knives::ledger::Entry],
+    entry: &knives::config::RepoEntry,
+    (release_name, members): (&str, &[knives::ids::CommitId]),
+) -> anyhow::Result<RebaseNames> {
+    let scheme = entry.release_scheme();
+    let tips = opened.bookmark_tips()?;
+    let publish_remote = knives::ids::RemoteName::new(entry.publish_remote());
+    let mut names = RebaseNames::default();
+    for (reference, commit) in &tips {
+        let knives::ids::BookmarkRef::Local(branch) = reference else {
+            continue;
+        };
+        if branch.as_str() == release_name || !scheme.owns(branch.as_str()) {
+            continue;
+        }
+        let pushed = tips.get(&knives::ids::BookmarkRef::Remote {
+            branch: branch.clone(),
+            remote: publish_remote.clone(),
+        }) == Some(commit);
+        let published = release::published_release(
+            opened,
+            ledger,
+            release::ReleaseAt {
+                scheme: &scheme,
+                name: branch.as_str(),
+                commits: &[Some(commit)],
+            },
+        )?
+        .is_some();
+        if pushed || published {
+            names.kept.push((branch.to_string(), commit.clone()));
+        } else if members.iter().try_fold(false, |found, member| {
+            Ok::<bool, knives::jj::JjError>(found || opened.is_ancestor(member, commit)?)
+        })? {
+            names.followers.push(branch.to_string());
+        }
+    }
+    Ok(names)
+}
+
+/// Each landed pull request's head branch and the tip it names in `opened`:
+/// what the drop of landed members after the move reads
+/// ([`landed_drop_after_rebase`]).
+fn landed_tips(
+    opened: &knives::jj::Repo,
+    destination: &RebaseDestination,
+) -> Vec<(String, Option<knives::ids::CommitId>)> {
+    destination
+        .landed
+        .iter()
+        .map(|pull| {
+            (
+                pull.head_ref_name.clone(),
+                opened.local_bookmark_tip(&pull.head_ref_name),
+            )
+        })
+        .collect()
 }
 
 fn frozen_rebase_exit(
@@ -449,7 +798,7 @@ fn frozen_rebase_exit(
 /// Refuse while the checkout's jj config states a rule an earlier `knives start`
 /// wrote that is no longer this fork's: the tag-pinning rule knives wrote before
 /// its own release tags were exempt froze every member beneath a tagged release,
-/// and `jj rebase` would fail with jj's bare "is immutable". Refreshing is
+/// and the move would refuse with a bare "is immutable". Refreshing is
 /// `start`'s job; a rule a human stated is theirs, and `status` reports it.
 fn stale_rule_exit(fork: &Fork<'_>) -> anyhow::Result<Option<Exit>> {
     let rule = fork.entry.immutable_heads();
@@ -478,34 +827,29 @@ fn stale_rule_exit(fork: &Fork<'_>) -> anyhow::Result<Option<Exit>> {
 /// write; what the write made, or `None` when there was nothing to leave
 /// out.
 ///
-/// A carrier left in would make the rebase copy it: `jj rebase -b` rewrites
-/// every descendant of the members it moves, and a carrier is a merge of
-/// them. Written out first, the release's resolutions over it become its own
-/// change and move with it, and the carrier is hidden in the same write when
-/// nothing holds it. A release whose record keeps members through its
-/// carrier is written so too, with those members among its parents: they
-/// move with its member parents, and the write is measured against every
-/// member, so what the release resolved over them becomes its own change and
-/// moves with it. A recorded release of plain commits is written so too:
+/// A carrier left in would make the move copy it: the move, as `jj rebase
+/// -b`, rewrites every descendant of the members it moves, and a carrier is
+/// a merge of them. Written out first, the release's resolutions over it
+/// become its own change and move with it, and the carrier is hidden in the
+/// same write when nothing holds it. A release whose record keeps members
+/// through its carrier is written so too, with those members among its
+/// parents: they move with its member parents, and the write is measured
+/// against every member, so what the release resolved over them becomes its
+/// own change and moves with it. A recorded release of plain commits is
+/// written so too:
 /// its members are those its record keeps, none of them a parent of it, and
 /// the write composes them afresh with no plain commit among its parents,
 /// measured against them, so the plain commits' change becomes its own and
 /// moves with it ([`ReleaseReading::measured`]). Its message is a cut's of
 /// the member parents, each named from `opened`, the repository before the
 /// write, with what the write left out as its own paragraph
-/// ([`release::composition_message`]), so a move after it that fails leaves
-/// a release whose parent block is true ([`release::read_parent_block`]).
-/// The release it writes is read through one opening as soon as the write
-/// is done ([`release::ReportedWrite`]) and left in `last`, the command's
-/// last write, so a step after the write that fails still leaves it there.
-/// It prints no conflict report: the re-describe after the move reports its
+/// ([`release::composition_message`]), so the write's parent block is true
+/// of its parents ([`release::read_parent_block`]). The write is staged on
+/// the rebase's chain (`stage`), and lands with the move or not at all. It
+/// prints no conflict report: the re-describe after the move reports its
 /// unions.
 fn shed_stale_bases(
-    (fork, opened, last): (
-        &Fork<'_>,
-        &knives::jj::Repo,
-        &mut Option<release::ReportedWrite>,
-    ),
+    (fork, opened, stage): (&Fork<'_>, &knives::jj::Repo, &mut Stage),
     (release_name, release_commit): (&str, &knives::ids::CommitId),
     (members, shed): (&[knives::ids::CommitId], usize),
     (reading, earlier): (&ReleaseReading, &[knives::ids::CommitId]),
@@ -536,7 +880,7 @@ fn shed_stale_bases(
         release::parent_sources(opened, fork.entry, &fork.entry.release_scheme(), members)?;
     let message = release::composition_message(release_name, &provenance, &delta);
     let written = knives::jj::write_release(
-        &fork.checkout.path,
+        Writing::Staged(stage),
         &knives::jj::ReleaseWrite {
             source: Some(release_commit),
             parents: members,
@@ -548,10 +892,6 @@ fn shed_stale_bases(
             operation: &format!("knives: {release_name}: {delta}"),
         },
     )?;
-    *last = Some(release::ReportedWrite::read(
-        &fork.checkout.path,
-        written.commit.clone(),
-    ));
     report_replaced(&fork.name, release_name, &written);
     Ok(Some(written))
 }
@@ -699,7 +1039,19 @@ struct ExistingRebaseInput<'a> {
     unchecked: &'a str,
 }
 
-fn existing_rebase_exit(input: ExistingRebaseInput<'_>) -> anyhow::Result<Option<Exit>> {
+/// Where the release already contains the target, the drop of landed members
+/// alone ([`drop_landed_members_in`]), or `None` where it does not and the
+/// rebase goes on to its move. A second pass that finds it there after a
+/// first pass that staged a rebase, as where another writer rebased the
+/// release onto the target during the push, refuses and names that path
+/// ([`Recording::changed_path`]): nothing it would check says so. A second
+/// pass that does not find it there after a first pass that staged the drop
+/// alone goes on to the move, and refuses the same way where the move would
+/// be confirmed ([`rebase_pass`]).
+fn existing_rebase_exit(
+    input: ExistingRebaseInput<'_>,
+    recording: &mut Recording<'_, RebaseWrites>,
+) -> anyhow::Result<Option<Exit>> {
     let ExistingRebaseInput {
         opened,
         ledger,
@@ -717,27 +1069,30 @@ fn existing_rebase_exit(input: ExistingRebaseInput<'_>) -> anyhow::Result<Option
     }
     // The release is a name read from the repository; the destination is the
     // caller's argument or a commit id this run resolved.
+    let shown_release = inline_human_text(release_name);
     println!(
-        "{}: {} already contains {}",
-        fork.name,
-        inline_human_text(release_name),
-        destination.reference
+        "{}: {shown_release} already contains {}",
+        fork.name, destination.reference
     );
+    if let Pass::Confirm(prepared) = recording.pass()
+        && prepared.carried.rebase.is_some()
+    {
+        let change = format!(
+            "the first pass rebased {shown_release} onto {}, and now {shown_release} already \
+             contains it",
+            destination.reference
+        );
+        return Ok(Some(recording.changed_path(change)));
+    }
     if no_drop {
         return Ok(Some(Exit::Ok));
     }
-    // The drop is the command's one write: a step after it can fail, and the
-    // command prints its repeated headings once, whether its steps end or
-    // fail.
-    release::with_last_write_headings(|last| {
-        drop_landed_members_in(
-            fork,
-            (opened, ledger, writes),
-            // Nothing moved, so no member was left conflicted by a move.
-            (release_name, destination, &[]),
-            (bound, unchecked, last),
-        )
-    })
+    drop_landed_members_in(
+        fork,
+        (opened, ledger, writes),
+        (release_name, destination),
+        (bound, unchecked, recording),
+    )
     .map(Some)
 }
 
@@ -749,12 +1104,12 @@ fn existing_rebase_exit(input: ExistingRebaseInput<'_>) -> anyhow::Result<Option
 fn rebase_target(
     fork: &Fork<'_>,
     opened: &knives::jj::Repo,
-    asked: Asked<'_>,
+    asked: &Asked<'_>,
 ) -> anyhow::Result<Option<RebaseDestination>> {
     match asked {
         Asked::Reference(explicit) => Ok(Some(RebaseDestination {
             onto: opened.resolve_commit(explicit)?,
-            reference: explicit.to_owned(),
+            reference: (*explicit).to_owned(),
             landed: Vec::new(),
         })),
         Asked::Merged(landings) => merged_rebase_target(fork, opened, landings),
@@ -830,12 +1185,13 @@ fn merged_landings(fork: &Fork<'_>, cache_root: Option<&std::path::Path>) -> Lan
 /// shared history without carrying anything upstream has not accepted. With
 /// nothing merged there is no such point, and which commit to move onto goes
 /// back to being a judgment the caller must make. `landings` is what the
-/// forge said before the fork's lock ([`merged_landings`]); the merge commits
-/// are placed on the trunk as this repository holds it now.
+/// forge said before the fork's lock ([`merged_landings`]), read by each pass
+/// of the rebase; the merge commits are placed on the trunk as this
+/// repository holds it now.
 fn merged_rebase_target(
     fork: &Fork<'_>,
     opened: &knives::jj::Repo,
-    landings: Landings,
+    landings: &Landings,
 ) -> anyhow::Result<Option<RebaseDestination>> {
     let repo = &fork.name;
     let trunk = fork.entry.trunk_ref();
@@ -855,7 +1211,7 @@ fn merged_rebase_target(
         let tip = opened.resolve_commit(&trunk)?;
         let mut placed: Vec<(u64, knives::ids::CommitId)> = Vec::new();
         let mut unplaced: Vec<u64> = Vec::new();
-        for pull in &landed {
+        for pull in landed {
             let oid = pull.merge_commit.as_ref().map(|merge| merge.oid.as_str());
             let number = pull.number;
             // A merge commit the forge did not name, one this repository does
@@ -892,7 +1248,7 @@ fn merged_rebase_target(
         Ok(Some(RebaseDestination {
             onto,
             reference,
-            landed,
+            landed: landed.clone(),
         }))
     })();
     if let Some(note) = persisted {
@@ -993,42 +1349,210 @@ fn all_landed(
     Ok(true)
 }
 
-/// [`drop_landed_members_in`] over the repository as it is now, opened here.
+/// What the drop of landed members found and staged
+/// ([`landed_drop_after_rebase`]).
+enum LandedDrop {
+    /// No landed member to drop: nothing is written.
+    Nothing,
+    /// The drop refused and wrote nothing ([`keep_the_target`]).
+    Refused,
+    /// The drop's write, staged, whose event is appended once it is pushed
+    /// and landed ([`finish_landed_drop`]).
+    Written(Box<DroppedWrite>),
+}
+
+/// The drop's write, as [`finish_landed_drop`] records and reports it.
+struct DroppedWrite {
+    /// Its edit event, drafted before the write is visible ([`drop_event`]).
+    event: EventDraft,
+    delta: String,
+    written: knives::jj::ReleaseWritten,
+    /// How many parents the written release has.
+    kept: usize,
+}
+
+/// What the drop of landed members would write, read before it writes
+/// anything ([`landed_drop_plan`]).
+enum DropPlan {
+    /// No landed member to drop.
+    Nothing,
+    /// The drop refused, saying why ([`keep_the_target`]).
+    Refused,
+    /// The write to make.
+    Write(Box<DropWrite>),
+}
+
+/// The write of a drop of landed members ([`stage_landed_drop`]), and what a
+/// confirming pass compares: each input of the write but its commit.
+#[derive(Debug)]
+struct DropWrite {
+    /// The release the drop writes again.
+    release: knives::ids::CommitId,
+    /// The parents it keeps, in parent order.
+    kept: Vec<knives::ids::CommitId>,
+    /// The delta its write and its event record.
+    delta: String,
+    /// Each kept parent with its source ([`release::parent_sources`]).
+    provenance: Vec<(String, knives::ids::CommitId)>,
+    /// The written release's message.
+    message: String,
+    /// How the release reads ([`read_release_in_hand`]): what its own
+    /// change is measured against ([`ReleaseReading::measured`]).
+    reading: ReleaseReading,
+    /// Every earlier write of the release ([`EarlierWrites`]).
+    earlier: Vec<knives::ids::CommitId>,
+}
+
+/// The drop of landed members after the move, planned and staged on the
+/// rebase's own chain ([`landed_drop_plan`], [`stage_landed_drop`]), over the
+/// release as the stage holds it, the rebase moved and re-described
+/// ([`Stage::opened`]), and before the rebase's event is appended, so the
+/// ledger it reads does not hold that event yet. The drop does not need it:
+/// the write before the move leaves out every carrier and plain commit of the
+/// release ([`shed_stale_bases`]), so the rebased release reads its members
+/// from its parents alone with or without its event
+/// ([`read_release_in_hand`]), and it is the drop's source, never one of the
+/// earlier writes the drop sweeps. Its event ends with `unchecked`, the
+/// rebase's mark.
 ///
 /// With no landed tip a parent of the release there is nothing to drop, so
-/// the release's earlier writes are not read, and the rebase's own report
-/// ends the command: the exit is [`members_exit`] of `conflicted`.
-fn drop_landed_members(
-    fork: &Fork<'_>,
-    (release_name, destination, conflicted): (
-        &str,
-        &RebaseDestination,
-        &[release::ConflictedMember],
-    ),
-    (bound, unchecked, last): (Bound<'_>, &str, &mut Option<release::ReportedWrite>),
-) -> anyhow::Result<Exit> {
+/// the release's earlier writes are not read.
+fn landed_drop_after_rebase(
+    (fork, stage): (&Fork<'_>, &mut Stage),
+    (release_name, destination): (&str, &RebaseDestination),
+    unchecked: &str,
+) -> anyhow::Result<LandedDrop> {
     if destination.landed.is_empty() {
-        return Ok(members_exit(conflicted));
+        return Ok(LandedDrop::Nothing);
     }
-    let opened = knives::jj::Repo::open(&fork.checkout.path)?;
+    let opened = stage.opened()?;
     let release_parents = opened.parent_commits(release_name)?;
     if !destination.landed.iter().any(|pull| {
         opened
             .local_bookmark_tip(&pull.head_ref_name)
             .is_some_and(|tip| release_parents.contains(&tip))
     }) {
-        return Ok(members_exit(conflicted));
+        return Ok(LandedDrop::Nothing);
     }
     let (ledger, writes) = ledger_and_release_writes(fork, &opened, release_name)?;
-    drop_landed_members_in(
+    let plan = match landed_drop_plan(
         fork,
         (&opened, &ledger, &writes),
-        (release_name, destination, conflicted),
-        (bound, unchecked, last),
-    )
+        (release_name, destination),
+    )? {
+        DropPlan::Nothing => return Ok(LandedDrop::Nothing),
+        DropPlan::Refused => return Ok(LandedDrop::Refused),
+        DropPlan::Write(plan) => plan,
+    };
+    let written = stage_landed_drop((fork, stage), (release_name, &plan))?;
+    let event = drop_event(
+        (fork.entry, &opened),
+        (release_name, unchecked),
+        &plan,
+        &written,
+    )?;
+    let kept = plan.kept.len();
+    Ok(LandedDrop::Written(Box::new(DroppedWrite {
+        event,
+        delta: plan.delta,
+        written,
+        kept,
+    })))
 }
 
-/// Drop the members whose pull requests landed at or before the rebase target.
+/// The drop of landed members as a command's one write, through both passes
+/// of the rebase ([`record_in_two_passes`]). Each pass plans the drop from
+/// `opened`, the repository as it reads it, `ledger` and `writes`, the
+/// release's earlier writes read from it ([`landed_drop_plan`]). The first
+/// stages the write ([`stage_landed_drop`]) and drafts its event; the
+/// second compares its plan and the event of the staged write with the first
+/// pass's, lands the write where nothing it moves has moved, and appends the
+/// event and reports ([`finish_rebase`]). A second pass whose plan finds no
+/// landed member to drop refuses and names that path
+/// ([`Recording::changed_path`]). Nothing moved before it, so no member was
+/// left conflicted by a move.
+fn drop_landed_members_in(
+    fork: &Fork<'_>,
+    (opened, ledger, writes): (&knives::jj::Repo, &[knives::ledger::Entry], &EarlierWrites),
+    (release_name, destination): (&str, &RebaseDestination),
+    (bound, unchecked, recording): (Bound<'_>, &str, &mut Recording<'_, RebaseWrites>),
+) -> anyhow::Result<Exit> {
+    let plan = match landed_drop_plan(fork, (opened, ledger, writes), (release_name, destination))?
+    {
+        DropPlan::Nothing => {
+            if matches!(recording.pass(), Pass::Build) {
+                return Ok(members_exit(&[]));
+            }
+            // The first pass staged this drop, and this one finds no landed
+            // member to drop, as where another writer deleted or moved a
+            // landed member's branch during the push. No check need have said
+            // so, so the refusal names the path.
+            let change = format!(
+                "the first pass dropped landed members from {}, and now it finds none to drop",
+                inline_human_text(release_name)
+            );
+            return Ok(recording.changed_path(change));
+        }
+        // It said why ([`keep_the_target`]): in a second pass, that is the
+        // changed answer the driver points to.
+        DropPlan::Refused => return Ok(Exit::Incomplete),
+        DropPlan::Write(plan) => plan,
+    };
+    let (written, staged) = match recording.pass() {
+        Pass::Build => {
+            let mut stage = Stage::new(&fork.checkout.path);
+            let written = stage_landed_drop((fork, &mut stage), (release_name, &plan))?;
+            (Cow::Owned(written), stage.finish())
+        }
+        Pass::Confirm(prepared) => match &prepared.carried.drop {
+            LandedDrop::Written(dropped) => (Cow::Borrowed(&dropped.written), None),
+            // A first pass that staged a rebase is told before the drop
+            // ([`existing_rebase_exit`]), and one that staged the drop alone
+            // staged its write: no other first pass reaches this one.
+            LandedDrop::Nothing | LandedDrop::Refused => {
+                anyhow::bail!("a confirming drop of landed members has no staged write")
+            }
+        },
+    };
+    let event = drop_event(
+        (fork.entry, opened),
+        (release_name, unchecked),
+        &plan,
+        &written,
+    )?;
+    let verdict = Verdict::default()
+        .fact("the drop of landed members", &plan)
+        .fact("the drop's event", &event);
+    if matches!(recording.pass(), Pass::Build) {
+        let written = written.into_owned();
+        recording.prepare(Prepared {
+            writes: vec![(Namespace::Edits, written.commit.clone())],
+            staged,
+            verdict,
+            report: Vec::new(),
+            carried: RebaseWrites {
+                rebase: None,
+                conflicted: Vec::new(),
+                drop: LandedDrop::Written(Box::new(DroppedWrite {
+                    event,
+                    delta: plan.delta.clone(),
+                    written,
+                    kept: plan.kept.len(),
+                })),
+            },
+        });
+        return Ok(Exit::Ok);
+    }
+    drop(written);
+    let operation = drop_operation(release_name, &plan.delta);
+    let Some(confirmed) = recording.confirm(&verdict, &operation)? else {
+        return Ok(Exit::Incomplete);
+    };
+    finish_rebase(fork, release_name, confirmed, bound)
+}
+
+/// What the drop of the members whose pull requests landed at or before the
+/// rebase target would write, read from `opened`, with no write.
 ///
 /// Only a member carrying nothing past the target is dropped: a branch with
 /// commits beyond its merged pull request still holds undelivered work, and
@@ -1049,30 +1573,18 @@ fn drop_landed_members(
 /// the write keeps the plain commits' change with none of them a parent;
 /// over a release that keeps members through its carrier, its members are
 /// its member parents and those, and the write keeps its own change over
-/// them ([`ReleaseReading::measured`]). `opened` is the repository as it is
-/// now, `ledger` this repository's ledger, and `writes` the release's
-/// earlier writes read from it. `unchecked` is the mark its event ends with
-/// ([`release::unchecked_suffix`]). The release it writes is read through
-/// one opening as soon as the write is done ([`release::ReportedWrite`]) and
-/// left in `last`, the command's last write, so a step after the write that
-/// fails still leaves it there.
-/// `conflicted` are the members the rebase before it moved and left
-/// conflicted, read once after the move; where the drop writes, its report
-/// ends the command and names them. It gives the exit: [`Exit::Incomplete`]
-/// where it refuses, else [`members_exit`] of `conflicted`.
-fn drop_landed_members_in(
+/// them ([`ReleaseReading::measured`]). `opened` is the repository as the
+/// caller reads it, `ledger` this repository's ledger, and `writes` the
+/// release's earlier writes read from it. Whether a landed member carries
+/// work past the target is jj's reading at `opened`'s operation
+/// ([`knives::jj::Repo::carries_work_past`]).
+fn landed_drop_plan(
     fork: &Fork<'_>,
     (opened, ledger, writes): (&knives::jj::Repo, &[knives::ledger::Entry], &EarlierWrites),
-    (release_name, destination, conflicted): (
-        &str,
-        &RebaseDestination,
-        &[release::ConflictedMember],
-    ),
-    (bound, unchecked, last): (Bound<'_>, &str, &mut Option<release::ReportedWrite>),
-) -> anyhow::Result<Exit> {
+    (release_name, destination): (&str, &RebaseDestination),
+) -> anyhow::Result<DropPlan> {
     let repo = &fork.name;
     let entry = fork.entry;
-    let path = &fork.checkout.path;
     let release = opened.resolve_commit(release_name)?;
     // A recorded release of plain commits merges none of its members: they
     // are the ones its record keeps, its carrier's recorded members, and no
@@ -1097,7 +1609,7 @@ fn drop_landed_members_in(
         if !parents.contains(&tip) {
             continue;
         }
-        if knives::jj::carries_work_past(path, &destination.onto, &tip)? {
+        if opened.carries_work_past(&destination.onto, &tip)? {
             // The head branch is the forge's name for it, a ref a remote gave.
             println!(
                 "{repo}: kept {}: it carries work past #{}",
@@ -1109,7 +1621,7 @@ fn drop_landed_members_in(
         dropped.push((tip, pull));
     }
     if dropped.is_empty() {
-        return Ok(members_exit(conflicted));
+        return Ok(DropPlan::Nothing);
     }
     let shown_release = inline_human_text(release_name);
     let Some((kept, delta)) = keep_the_target(
@@ -1119,54 +1631,112 @@ fn drop_landed_members_in(
         dropped,
     )?
     else {
-        return Ok(Exit::Incomplete);
+        return Ok(DropPlan::Refused);
     };
     if delta.is_empty() {
-        return Ok(members_exit(conflicted));
+        return Ok(DropPlan::Nothing);
     }
     let provenance = release::parent_sources(opened, entry, &entry.release_scheme(), &kept)?;
     let message = release::composition_message(release_name, &provenance, &delta);
-    let written = knives::jj::write_release(
-        path,
+    Ok(DropPlan::Write(Box::new(DropWrite {
+        release,
+        kept,
+        delta,
+        provenance,
+        message,
+        reading,
+        earlier: writes.commits().to_vec(),
+    })))
+}
+
+/// Stage the drop `plan` describes of `release_name` on `stage`: the release
+/// written again as a duplicate onto the parents it keeps, the name moved to
+/// it ([`knives::jj::write_release`]). Nothing is visible, nor any bookmark
+/// moved, until the stage lands after the write's push.
+fn stage_landed_drop(
+    (fork, stage): (&Fork<'_>, &mut Stage),
+    (release_name, plan): (&str, &DropWrite),
+) -> anyhow::Result<knives::jj::ReleaseWritten> {
+    Ok(knives::jj::write_release(
+        Writing::Staged(stage),
         &knives::jj::ReleaseWrite {
-            source: Some(&release),
-            parents: &kept,
-            measured: reading.measured(),
-            message: Some(&message),
+            source: Some(&plan.release),
+            parents: &plan.kept,
+            measured: plan.reading.measured(),
+            message: Some(&plan.message),
             bookmark: Some(release_name),
-            publish_remote: Some(entry.publish_remote()),
-            earlier: writes.commits(),
-            operation: &format!("knives: {release_name}: {delta}"),
+            publish_remote: Some(fork.entry.publish_remote()),
+            earlier: &plan.earlier,
+            operation: &drop_operation(release_name, &plan.delta),
         },
-    )?;
-    let dropped = &*last.insert(release::ReportedWrite::read(path, written.commit.clone()));
-    record_edit_event(
-        fork,
+    )?)
+}
+
+/// The description of the operation of a drop of landed members that
+/// records `delta`, staged and landed alike.
+fn drop_operation(release_name: &str, delta: &str) -> String {
+    format!("knives: {release_name}: {delta}")
+}
+
+/// The edit event of `written`, the drop `plan` planned of `release_name`,
+/// read against `opened`, the repository as the write read it, whose
+/// bookmarks on each parent it records ([`edit_event`]). Its text ends with
+/// `unchecked` ([`release::unchecked_suffix`]).
+fn drop_event(
+    (entry, opened): (&knives::config::RepoEntry, &knives::jj::Repo),
+    (release_name, unchecked): (&str, &str),
+    plan: &DropWrite,
+    written: &knives::jj::ReleaseWritten,
+) -> anyhow::Result<EventDraft> {
+    edit_event(
+        entry,
         opened,
         &EditRecord {
             release: release_name,
-            delta: &delta,
+            delta: &plan.delta,
             created: &written.commit,
             change: &written.change,
-            provenance: &provenance,
+            provenance: &plan.provenance,
             unions: &written.unions,
             unchecked,
+            loss_references: &[],
         },
-        bound,
-    )?;
+    )
+}
+
+/// Append the event of the drop's write, where it wrote one, and report it:
+/// the release's parents, the commit it replaced, and its conflict report,
+/// which names `conflicted`, the members a move before it left conflicted.
+/// `last` is the command's last write, the drop's where it wrote. It gives
+/// the exit: [`Exit::Incomplete`] where the drop refused, else
+/// [`members_exit`] of `conflicted`.
+fn finish_landed_drop(
+    fork: &Fork<'_>,
+    (release_name, drop): (&str, LandedDrop),
+    (bound, conflicted): (Bound<'_>, &[release::ConflictedMember]),
+    last: Option<&release::ReportedWrite>,
+) -> anyhow::Result<Exit> {
+    let dropped = match drop {
+        LandedDrop::Nothing => return Ok(members_exit(conflicted)),
+        LandedDrop::Refused => return Ok(Exit::Incomplete),
+        LandedDrop::Written(dropped) => dropped,
+    };
+    let repo = &fork.name;
+    scribe_for(fork, bound)?.record(&dropped.event.draft())?;
     // The delta names the forge's head branches; the ledger keeps it raw.
     println!(
-        "{repo}: {shown_release} now has {} parent(s): {}",
-        kept.len(),
-        inline_human_text(&delta)
+        "{repo}: {} now has {} parent(s): {}",
+        inline_human_text(release_name),
+        dropped.kept,
+        inline_human_text(&dropped.delta)
     );
-    report_replaced(repo, release_name, &written);
+    report_replaced(repo, release_name, &dropped.written);
     println!(
         "{}",
         release::rebase_conflict_report(
             (repo, release_name),
-            dropped.conflicts(),
-            &written.unions,
+            last.map_or(Ok(&[][..]), release::ReportedWrite::conflicts),
+            &dropped.written.unions,
             conflicted
         )
     );
@@ -1289,50 +1859,46 @@ struct RebasedRelease<'a> {
     before: &'a knives::ids::CommitId,
     /// The release logs the shed write unioned before the rebase.
     shed_unions: Vec<knives::jj::UnionedFile>,
-    /// The mark the rebase's event ends with ([`release::unchecked_suffix`]).
-    unchecked: &'a str,
 }
 
 /// Re-describe the rebased release so the recorded provenance names the
 /// rewritten parents, writing in the same operation the union of each release
-/// log the rebase left conflicted, record its event, and report what moved.
-/// The release it writes is read through one opening as soon as the write is
-/// done ([`release::ReportedWrite`]) and left in `last`, the command's last
-/// write, so a step after the write that fails still leaves it there; it
-/// gives that write's commit, its reading, the record's result, and the
-/// members the move left conflicted ([`conflicted_moved_members`]), which
-/// its report names. A failed record stops neither the report nor the
-/// caller's cleanup of the rebase's copies: the caller returns its error
-/// after that cleanup.
-fn report_rebased_release<'w>(
-    fork: &Fork<'_>,
+/// log the move left conflicted, and report what moved. The re-describe is
+/// the write the rebase records: it is staged on the rebase's chain
+/// (`stage`), read through the stage as soon as it is written
+/// ([`release::ReportedWrite::of`]), and its event is drafted here, ending
+/// with `unchecked`, for the caller to append once every write of the
+/// command is pushed and landed. It gives that write's commit, its reading,
+/// its event, and the members the move left conflicted
+/// ([`conflicted_moved_members`]), which its report names.
+fn report_rebased_release(
+    (fork, stage): (&Fork<'_>, &mut Stage),
     rebased: RebasedRelease<'_>,
-    bound: Bound<'_>,
-    last: &'w mut Option<release::ReportedWrite>,
+    unchecked: &str,
 ) -> anyhow::Result<(
     knives::ids::CommitId,
-    &'w release::ReportedWrite,
-    anyhow::Result<()>,
+    release::ReportedWrite,
+    EventDraft,
     Vec<release::ConflictedMember>,
 )> {
     let repo = &fork.name;
     let entry = fork.entry;
-    let path = &fork.checkout.path;
-    let reopened = knives::jj::Repo::open(path)?;
-    let created = reopened.resolve_commit(rebased.name)?;
-    let new_parents = reopened.parent_commits(rebased.name)?;
-    let provenance =
-        release::parent_sources(&reopened, entry, &entry.release_scheme(), &new_parents)?;
-    let conflicted = conflicted_moved_members(&reopened, &provenance, rebased.members)?;
+    let moved = stage.opened()?;
+    let created = moved.resolve_commit(rebased.name)?;
+    let new_parents = moved.parent_commits(rebased.name)?;
+    let provenance = release::parent_sources(&moved, entry, &entry.release_scheme(), &new_parents)?;
+    let conflicted = conflicted_moved_members(&moved, &provenance, rebased.members)?;
     let delta = format!("rebased onto {}", rebased.reference);
     let message = release::composition_message(rebased.name, &provenance, &delta);
     let (described, described_unions) = knives::jj::describe_release(
-        path,
+        Writing::Staged(&mut *stage),
         (&created, rebased.before),
-        &message,
-        &format!("knives: {}: record rebased provenance", rebased.name),
+        (
+            &message,
+            &format!("knives: {}: record rebased provenance", rebased.name),
+        ),
     )?;
-    let written = &*last.insert(release::ReportedWrite::read(path, described.clone()));
+    let written = release::ReportedWrite::of(stage.opened()?, described.clone());
     let unions = rebase_unions(
         rebased.shed_unions,
         described_unions,
@@ -1343,21 +1909,7 @@ fn report_rebased_release<'w>(
     // longer among its parents, and the next edit could not tell a rebuilt
     // branch from a stranger.
     // `describe` keeps the change id the rebased release already had.
-    let change = reopened.change_id_of(created.as_str())?;
-    let recorded = record_edit_event(
-        fork,
-        &reopened,
-        &EditRecord {
-            release: rebased.name,
-            delta: &delta,
-            created: &described,
-            change: &change,
-            provenance: &provenance,
-            unions: &unions,
-            unchecked: rebased.unchecked,
-        },
-        bound,
-    );
+    let change = moved.change_id_of(created.as_str())?;
     let stale_bases = if rebased.shed > 0 {
         format!(", {} stale base parent(s) shed", rebased.shed)
     } else {
@@ -1381,7 +1933,22 @@ fn report_rebased_release<'w>(
             &conflicted
         )
     );
-    Ok((described, written, recorded, conflicted))
+    // The event records the bookmarks on each parent as the move left them.
+    let event = edit_event(
+        entry,
+        &moved,
+        &EditRecord {
+            release: rebased.name,
+            delta: &delta,
+            created: &described,
+            change: &change,
+            provenance: &provenance,
+            unions: &unions,
+            unchecked,
+            loss_references: &[],
+        },
+    )?;
+    Ok((described, written, event, conflicted))
 }
 
 /// Each member the move rebased whose new tip holds a conflict, with that

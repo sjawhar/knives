@@ -3,9 +3,10 @@
 //! [`ruled_tree`]), and R11's check of that candidate before anything is
 //! written ([`EditCandidate::lost_lines`]).
 //!
-//! It is reached only through [`edit_candidate`] and
-//! [`super::duplicated_release`], and it stays in [`super`], the one module
-//! that opens a repository.
+//! The edit is reached through [`edit_candidate`] and
+//! [`super::duplicated_release`]. The module also supplies [`materialized`]
+//! for member-line reads against conflict sides. It stays in [`super`],
+//! the one module that opens a repository.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -30,9 +31,9 @@ use jj_lib::transaction::Transaction;
 use jj_lib::tree_merge::MergeOptions;
 
 use super::{
-    BuiltRelease, JjError, PlainMergedFile, ReleaseWrite, ReleaseWritten, Repo, UnionedFile,
-    block_on, collect_stream, commit_id, duplicated_from, finished_release, own_value,
-    regular_file_content, regular_files, resolved_parents, store_error, stored_value,
+    BuiltRelease, JjError, PlainMergedFile, ReleaseWrite, ReleaseWritten, Repo, Stage, UnionedFile,
+    WriteFacts, Writing, block_on, collect_stream, commit_id, duplicated_from, finished_release,
+    own_value, regular_file_content, regular_files, resolved_parents, store_error, stored_value,
     validate_parents,
 };
 use crate::changelog_union;
@@ -92,12 +93,12 @@ impl Repo {
 /// holds the same terms there, or leaves the same conflict there
 /// ([`RuleTrees::ruled`]). Elsewhere it is written as that
 /// plain merge, and the edit names the file where that changed it
-/// ([`EditCandidate::publish`]). Then the release-log union runs, as on
+/// ([`EditCandidate::stage`]). Then the release-log union runs, as on
 /// every write.
-/// [`EditCandidate::publish`] rebuilds it in a fresh transaction, refuses if
-/// the rebuilt tree differs from the checked one, as
-/// [`super::Candidate::publish`] does, and then makes the write as
-/// [`super::write_release`] makes it, in one operation. A candidate that is
+/// [`EditCandidate::stage`] rebuilds it with the user's signing settings,
+/// refuses if the rebuilt tree differs from the checked one, and stores an
+/// unpublished operation. [`super::Staged::land`] makes it visible only after
+/// publication and the second pass's checks. A candidate that is
 /// dropped writes nothing: the operation log and every bookmark stay as they
 /// were.
 pub struct EditCandidate<'w> {
@@ -193,6 +194,21 @@ pub struct EditLoss {
 }
 
 impl EditCandidate<'_> {
+    /// The scratch candidate's checked parents, tree and message.
+    pub fn facts(&self) -> WriteFacts {
+        WriteFacts::of(&self.built.written)
+    }
+
+    /// The release logs this candidate unioned; the event compares these again.
+    pub fn unions(&self) -> &[UnionedFile] {
+        &self.built.unions
+    }
+
+    /// The files R11 wrote as the new parents' plain merge.
+    pub fn plain_merged(&self) -> &[PlainMergedFile] {
+        &self.built.plain_merged
+    }
+
     /// Spec R11's check of the candidate: each line of a remaining member's
     /// change that the edit loses, by path, then by member in `members`'
     /// order.
@@ -299,15 +315,32 @@ impl EditCandidate<'_> {
         }))
     }
 
-    /// Rebuild the checked edit in a fresh transaction and write it as
-    /// [`super::write_release`] writes a release, as ONE operation, with the
-    /// files spec R11's rule wrote as the plain merge of the new parents.
-    /// Refuses where the rebuilt tree differs from the checked one, so the
-    /// check holds for what is written, as [`super::Candidate::publish`]
-    /// refuses; a rebuild of the same inputs never differs.
-    pub fn publish(self) -> Result<(ReleaseWritten, Vec<PlainMergedFile>), JjError> {
+    /// [`Repo::member_lines`] with the candidate as the release, read from
+    /// its tree in its scratch transaction, as [`super::Candidate::member_lines`]
+    /// reads a cut's candidate: what an `advance` reads the old tip of a
+    /// member it replaces against, as the composition gate reads a recorded
+    /// member. `label` names the member in the reading.
+    pub fn member_lines(
+        &self,
+        label: &str,
+        (fork_point, tip): (&CommitId, &CommitId),
+    ) -> Result<own_lines::MemberLines, JjError> {
+        self.repo.member_lines_in(
+            label,
+            (fork_point, tip),
+            (&self.built.written.tree(), &EverythingMatcher),
+        )
+    }
+
+    /// Rebuild the checked edit with the user's signing settings, refusing a
+    /// changed tree, then stage its write, retention decisions and signed facts.
+    /// Neither an operation head nor an exported branch changes here.
+    pub fn stage(
+        self,
+        stage: &mut Stage,
+    ) -> Result<(ReleaseWritten, Vec<PlainMergedFile>, WriteFacts), JjError> {
         let Self {
-            repo,
+            repo: _,
             tx,
             write,
             source,
@@ -315,7 +348,8 @@ impl EditCandidate<'_> {
         } = self;
         // The checked scratch evaporates before anything real is written.
         drop(tx);
-        let repo = repo.to_write()?;
+        let writing = Writing::Staged(stage);
+        let repo = writing.open()?;
         let mut tx = repo.repo.start_transaction();
         let BuiltEdit {
             written,
@@ -331,11 +365,17 @@ impl EditCandidate<'_> {
             });
         }
         let built = BuiltRelease {
+            // The facts describe the signed rebuild that is eventually recorded.
             written,
             source: Some(release),
             unions,
         };
-        Ok((finished_release(&repo, tx, write, built)?, plain_merged))
+        let facts = WriteFacts::of(&built.written);
+        Ok((
+            finished_release(writing, &repo, tx, write, built)?,
+            plain_merged,
+            facts,
+        ))
     }
 }
 
@@ -473,7 +513,7 @@ fn placing(
 
 /// `value`, one tree's value at `path`, as jj materializes it
 /// ([`materialize_tree_value`]).
-fn materialized(
+pub(super) fn materialized(
     store: &jj_lib::store::Store,
     path: &RepoPath,
     value: MergedTreeValue,

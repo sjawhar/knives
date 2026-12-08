@@ -350,10 +350,27 @@ impl MemberLines {
     /// member adds that `previous` changed too is carried forward only where
     /// both hold the same non-blank lines: its entry's text is their digest.
     pub fn carry_forward(&mut self, previous: &Self) {
+        self.carry_forward_where_each(previous, &[]);
+    }
+
+    /// [`Self::carry_forward`], also requiring every one of `others` to
+    /// lack the same entry. Each reading is of the same member, from the
+    /// same fork point and tip, against another version. An `adopt` reads a
+    /// superseded tip at a path the replaced write leaves conflicted so:
+    /// `previous` is its earlier listing write, and `others` reads each
+    /// added side of the conflict with the merged content outside it.
+    pub fn carry_forward_where_each(&mut self, previous: &Self, others: &[Self]) {
         let keys: HashSet<_> = previous.lost.iter().map(carry_key).collect();
+        let others: Vec<HashSet<_>> = others
+            .iter()
+            .map(|reading| reading.lost.iter().map(carry_key).collect())
+            .collect();
         for lost in &mut self.lost {
-            lost.carried_forward = lost.carried_forward
-                || lost.kind != LostKind::Conflict && keys.contains(&carry_key(lost));
+            let lacked = lost.kind != LostKind::Conflict && {
+                let key = carry_key(lost);
+                keys.contains(&key) && others.iter().all(|other| other.contains(&key))
+            };
+            lost.carried_forward = lost.carried_forward || lacked;
         }
         self.reading = self.settled();
     }

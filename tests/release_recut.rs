@@ -815,7 +815,7 @@ fn a_foreign_pull_request_can_be_fetched_and_carried_as_a_release_parent() {
     // And it is usable as a parent, which is the whole point.
     let trunk = knives::ids::CommitId::new(lab.revision(&lab.second, "main", "commit_id").trim());
     let merge = knives::jj::write_release(
-        &lab.second,
+        knives::jj::Writing::Now(&lab.second),
         &knives::jj::ReleaseWrite {
             source: None,
             parents: &[trunk, fetched],

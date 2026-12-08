@@ -340,6 +340,23 @@ pub struct Entry {
     /// knives wrote: a reader then reads the files from the text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fix_files: Vec<FixFile>,
+    /// The superseded tips a release write keeps as loss references. A
+    /// dated or series cut keeps each member whose lines it records as lost
+    /// (`; lost: …` in its text) that is no member parent of the cut but
+    /// that a member parent holds in its history. An `advance` keeps each
+    /// old tip its pass reads because the new tip holds it, whether or not
+    /// it records a lost line. An `adopt` reads the tips the write it
+    /// replaces keeps against the adopted tree and keeps each here too.
+    /// Each is a full commit id, never a member of the write: no reader of
+    /// the members of a release reads it, and it is in neither the evidence
+    /// nor the parents. The listing-write rule takes this write as one that
+    /// lists the tip ([`crate::release_model::CompositionBaseline::listing_write`]),
+    /// so a later write is not charged again for lines this write already
+    /// lacked. Empty on every other entry, on a fixed release branch's cut,
+    /// which keeps such a member in its evidence, and on every entry an
+    /// older knives wrote. An older knives ignores the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loss_references: Vec<String>,
     /// What happened to the claim on the subject, as [`ClaimChange`] words it;
     /// absent on an entry that changed no claim.
     ///
@@ -452,6 +469,8 @@ struct Frontmatter {
     parents: Vec<RecordedParent>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     fix_files: Vec<FixFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    loss_references: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     claim_change: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -484,6 +503,7 @@ impl Frontmatter {
             pr: entry.pr,
             parents: entry.parents.clone(),
             fix_files: entry.fix_files.clone(),
+            loss_references: entry.loss_references.clone(),
             claim_change: entry.claim_change.clone(),
             claim_change_why: entry.claim_change_why.clone(),
             previous_owner: entry.previous_owner.clone(),
@@ -526,6 +546,7 @@ impl Frontmatter {
             pr: self.pr,
             parents: self.parents,
             fix_files: self.fix_files,
+            loss_references: self.loss_references,
             claim_change: self.claim_change,
             claim_change_why: self.claim_change_why,
             previous_owner: self.previous_owner,
@@ -1233,6 +1254,32 @@ fn escape_human_text(text: &str, preserve_line_feeds: bool) -> String {
         .collect()
 }
 
+/// An owned release event, built before a write lands and compared again
+/// before its append. Automatic author, time and anchor fields are still
+/// supplied by [`Scribe`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventDraft {
+    pub subject: Option<String>,
+    pub text: String,
+    pub evidence: Vec<String>,
+    pub parents: Vec<RecordedParent>,
+    pub fix_files: Vec<FixFile>,
+    pub loss_references: Vec<String>,
+}
+
+impl EventDraft {
+    /// Borrow the subject while supplying the event fields to the scribe.
+    pub fn draft(&self) -> Draft<'_> {
+        Draft {
+            evidence: self.evidence.clone(),
+            parents: self.parents.clone(),
+            fix_files: self.fix_files.clone(),
+            loss_references: self.loss_references.clone(),
+            ..Draft::event(self.subject.as_deref(), self.text.clone(), None)
+        }
+    }
+}
+
 /// An entry before its automatic fields are stamped.
 #[derive(Debug)]
 pub struct Draft<'a> {
@@ -1255,6 +1302,9 @@ pub struct Draft<'a> {
     /// The files of an `adopt`'s fix by hand, whole ([`Entry::fix_files`]);
     /// empty for every other entry.
     pub fix_files: Vec<FixFile>,
+    /// The superseded tips the write keeps as loss references
+    /// ([`Entry::loss_references`]); empty for every other entry.
+    pub loss_references: Vec<String>,
     /// What the write this entry records did to the claim on its subject, as
     /// [`Draft::about_claim`] sets it; `None` on every entry that changed no
     /// claim.
@@ -1293,6 +1343,7 @@ impl<'a> Draft<'a> {
             pr,
             parents: Vec::new(),
             fix_files: Vec::new(),
+            loss_references: Vec::new(),
             claim_change: None,
             claim_change_why: None,
             previous_owner: None,
@@ -1357,9 +1408,19 @@ pub struct Scribe {
     /// The writer's `git config user.email`, asked once, at the first entry:
     /// a command that writes nothing never asks.
     email: std::sync::OnceLock<Option<String>>,
+    /// The fork's publish remote, for a recording command's writer
+    /// ([`Scribe::publishing_to`]): each release write it records is
+    /// published there before its event is appended
+    /// ([`crate::ledger_retention::Publication`]), and it appends no event of
+    /// a write that was not ([`crate::ledger_retention::before_record`]).
+    /// `None` for a writer that records no release write of its own, such as
+    /// a claim's or a note's: its entries touch no ref.
+    publish_remote: Option<String>,
 }
 
 impl Scribe {
+    /// A writer that publishes nothing: a recording command's writer is
+    /// [`Scribe::publishing_to`] the fork's publish remote.
     pub const fn new(ledger: Ledger, repo: UpstreamName, path: PathBuf, owner: String) -> Self {
         Self {
             ledger,
@@ -1367,6 +1428,7 @@ impl Scribe {
             checkout: Some(path),
             owner,
             email: std::sync::OnceLock::new(),
+            publish_remote: None,
         }
     }
 
@@ -1379,6 +1441,21 @@ impl Scribe {
             checkout: None,
             owner,
             email: std::sync::OnceLock::new(),
+            publish_remote: None,
+        }
+    }
+
+    /// This writer, recording each release write only once this process
+    /// published it to `remote`, the fork's publish remote
+    /// ([`crate::config::RepoEntry::publish_remote`]): the writer every
+    /// recording command records with. The command publishes each write
+    /// before the write moves a bookmark
+    /// ([`crate::ledger_retention::Publication::push`]).
+    #[must_use]
+    pub fn publishing_to(self, remote: &str) -> Self {
+        Self {
+            publish_remote: Some(remote.to_owned()),
+            ..self
         }
     }
 
@@ -1456,6 +1533,7 @@ impl Scribe {
             pr: draft.pr,
             parents: draft.parents.clone(),
             fix_files: draft.fix_files.clone(),
+            loss_references: draft.loss_references.clone(),
             claim_change: draft.claim_change.clone(),
             claim_change_why: draft.claim_change_why.clone(),
             previous_owner: draft.previous_owner.clone(),
@@ -1468,10 +1546,14 @@ impl Scribe {
     }
 
     /// Write `entry` as one file and list it among what this process
-    /// appended ([`appended`]).
+    /// appended ([`appended`]). A writer [`Scribe::publishing_to`] the
+    /// fork's publish remote appends an event that records a release write
+    /// only once this process published the write there, and its local root
+    /// holds ([`crate::ledger_retention::before_record`]).
     fn write(&self, entry: &Entry) -> Result<PathBuf, LedgerError> {
-        if let Some(checkout) = &self.checkout {
-            crate::ledger_retention::before_record(checkout, entry).map_err(LedgerError::Retain)?;
+        if let (Some(checkout), Some(remote)) = (&self.checkout, &self.publish_remote) {
+            crate::ledger_retention::before_record(checkout, remote, entry)
+                .map_err(LedgerError::Retain)?;
         }
         let path = self.ledger.append(entry)?;
         appended_list().push(Appended {
@@ -1776,6 +1858,7 @@ mod tests {
             pr: None,
             parents: Vec::new(),
             fix_files: Vec::new(),
+            loss_references: Vec::new(),
             disposition: None,
             statement: None,
             claim_change: None,
@@ -2071,6 +2154,39 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_writes_loss_references_round_trip_and_an_event_without_them_reads_none() {
+        // Given: an advance's edit event that keeps a superseded tip as a
+        // loss reference, and the adopt event of an older knives, which
+        // writes no such field.
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::at(dir.path().join("a-repo"));
+        let tip = "0123456789abcdef0123456789abcdef01234567";
+        let advance = Entry {
+            kind: Kind::Event,
+            loss_references: vec![tip.to_owned()],
+            ..entry(
+                Some("release/2026-08-04"),
+                "edited release/2026-08-04 as 1123456789ab (change kkkkkkkkkkkk) with 1 \
+                 parent(s): advanced feat/x; lost: x.txt (feat/x@0123456789ab: 1 line(s)); why \
+                 lost: rewritten; parents: feat/x@2123456789ab",
+            )
+        };
+
+        // When: the advance is written and read back, and the older event
+        // is read.
+        ledger.append(&advance).unwrap();
+        let read = ledger.read().unwrap().entries;
+        let older = read_one(&adopt_file(""));
+
+        // Then: the tip reads back whole, as no evidence, and the older event
+        // keeps none.
+        assert_eq!(read, vec![advance]);
+        assert_eq!(read[0].loss_references, [tip]);
+        assert!(!read[0].evidence.iter().any(|sha| sha == tip));
+        assert_eq!(older.loss_references, Vec::<String>::new());
     }
 
     #[test]

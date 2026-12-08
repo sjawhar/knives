@@ -38,6 +38,7 @@ fn context<'a>(trunk: &'a CommitId, previous: Option<&'a CommitId>) -> AuditCont
         drift_trunk: trunk,
         drift_from: previous.map(|previous| (previous, DriftBase::PreviousRelease)),
         releases: &[],
+        concealed: None,
     }
 }
 
@@ -639,7 +640,7 @@ fn committed_cut_fixture(
     previous: Option<&CommitId>,
 ) -> Result<CommitId, knives::jj::JjError> {
     knives::jj::write_release(
-        &lab.work,
+        knives::jj::Writing::Now(&lab.work),
         &knives::jj::ReleaseWrite {
             source: previous,
             parents: &request.parents,

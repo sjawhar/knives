@@ -2627,9 +2627,9 @@ fn a_record_in_a_clone_without_the_newest_write_is_refused_naming_its_fetch() {
     );
 
     // Then: it is refused, naming that write, its release and its commit,
-    // with the fetch and, where the fetch does not bring it, the adopt of
-    // that release, and nothing is written: the clone cannot tell what that
-    // write carries, so it holds the commit to nothing less.
+    // with `knives sync` and, where `knives sync` does not bring it, the
+    // adopt of that release, and nothing is written: the clone cannot tell
+    // what that write carries, so it holds the commit to nothing less.
     let out = text(&recorded);
     assert_eq!(recorded.status.code(), Some(3), "{out}");
     assert!(
@@ -2642,11 +2642,11 @@ fn a_record_in_a_clone_without_the_newest_write_is_refused_naming_its_fetch() {
     );
     assert!(
         out.contains(&format!(
-            "  nothing was recorded; fetch, then record a commit that carries what {next} carries; \
-             if the fetch does not bring {next}, `knives release adopt release/2026-08-05` \
-             records the commit this repository holds as release/2026-08-05's newest write, or \
-             re-run with --allow-drop to state the drop is intended\n  name each drop: \
-             --allow-drop {next}\n",
+            "  nothing was recorded; run `knives sync`, then record a commit that carries what \
+             {next} carries; if `knives sync` does not bring {next}, `knives release adopt \
+             release/2026-08-05` records the commit this repository holds as release/2026-08-05's \
+             newest write, or re-run with --allow-drop to state the drop is intended\n  name \
+             each drop: --allow-drop {next}\n",
             next = newest.short()
         )),
         "{out}"
@@ -2792,8 +2792,8 @@ fn a_cut_in_a_clone_without_the_newest_write_is_refused_naming_its_fetch() {
     let cut = cut_in_second_clone(&lab, &home, &["release/2026-08-06"]);
 
     // Then: it is refused, naming that write, its release and its commit,
-    // saying to fetch, then move that release to it, and where the fetch
-    // does not bring it, to adopt the release; nothing is cut.
+    // saying to run `knives sync`, then move that release to it, and where
+    // `knives sync` does not bring it, to adopt the release; nothing is cut.
     let out = text(&cut);
     assert_eq!(cut.status.code(), Some(3), "{out}");
     assert!(
@@ -2805,9 +2805,9 @@ fn a_cut_in_a_clone_without_the_newest_write_is_refused_naming_its_fetch() {
     );
     assert!(
         out.contains(&format!(
-            "  the candidate was discarded; fetch, then move release/2026-08-05 to {next}, its \
-             newest recorded write: `jj bookmark set release/2026-08-05 -r {next} \
-             --allow-backwards`; if the fetch does not bring {next}, `knives release adopt \
+            "  the candidate was discarded; run `knives sync`, then move release/2026-08-05 to \
+             {next}, its newest recorded write: `jj bookmark set release/2026-08-05 -r {next} \
+             --allow-backwards`; if `knives sync` does not bring {next}, `knives release adopt \
              release/2026-08-05` records the commit this repository holds as \
              release/2026-08-05's newest write, or re-run with --allow-drop to state the drop is \
              intended\n  name each drop: --allow-drop {next}\n",
@@ -3893,8 +3893,8 @@ fn unread_adopt_lab(published: bool) -> (Lab, tempfile::TempDir, CommitId, Commi
 fn holds_nothing_for(adopt: &CommitId, subject: &str) -> String {
     format!(
         "demo: the fix by hand of {RELEASE}'s adopt {adopt} holds nothing here: this repository \
-         does not hold {adopt}, so nothing here can tell what it changed; fetch it to hold \
-         {subject} against it\n",
+         does not hold {adopt}, so nothing here can tell what it changed; fetch it with `knives \
+         sync` to hold {subject} against it\n",
         adopt = adopt.short()
     )
 }

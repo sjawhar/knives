@@ -342,12 +342,16 @@ fn a_cut_record_fails_before_append_if_its_retention_ref_is_blocked() {
     let ledger = Ledger::at(home.path().join("ledger/demo"));
     let reference = format!("refs/knives/cuts/{}", anchor.as_str());
     git_output(&lab.work, ["update-ref", &reference, other.as_str()]);
+    // A recording command's writer, which keeps the write's local root
+    // before it appends the event; a writer that publishes nothing touches
+    // no ref.
     let writer = knives::ledger::Scribe::new(
         ledger.clone(),
         knives::ids::UpstreamName::new("demo"),
         lab.work.clone(),
         "test".to_owned(),
-    );
+    )
+    .publishing_to("origin");
     let cut = knives::ledger::Draft {
         evidence: vec![anchor.as_str().to_owned()],
         ..knives::ledger::Draft::event(

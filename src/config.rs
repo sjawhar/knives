@@ -456,10 +456,11 @@ impl RepoEntry {
     /// rewrite stays local, but every bookmark on the rewritten commits moves to
     /// the copies, and work pushed from them then carries a release nobody
     /// published. `knives release rebase`, which must move members beneath an
-    /// old tagged release and the release itself, runs its one `jj rebase`
-    /// under [`Self::rebase_immutable_heads`] instead, behind its own checks,
-    /// and restores every pushed or published name it moved; it does so only
-    /// where the checkout states this rule as `knives start` wrote it.
+    /// old tagged release and the release itself, checks its one move under
+    /// [`Self::rebase_immutable_heads`] instead, as `jj rebase -b` checks the
+    /// roots it moves, behind its own checks, and restores every pushed or
+    /// published name it moved; it does so only where the checkout states
+    /// this rule as `knives start` wrote it.
     ///
     /// A dated or series cut (`release/<date>`) is pinned once it is tagged,
     /// and knives does not tag a cut: the fork's publishing step does. Its
@@ -487,8 +488,8 @@ impl RepoEntry {
         self.rule(true)
     }
 
-    /// The `immutable_heads()` `knives release rebase` runs its `jj rebase`
-    /// under: [`Self::immutable_heads`] without `tags()` and the release
+    /// The `immutable_heads()` `knives release rebase` checks its move under:
+    /// [`Self::immutable_heads`] without `tags()` and the release
     /// branch, so the fork's members and releases move while the trunks, the
     /// series bases and upstream's tags stay pinned.
     pub fn rebase_immutable_heads(&self) -> String {

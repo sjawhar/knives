@@ -387,8 +387,13 @@ fn an_advance_to_the_base_after_an_adopt_writes_the_plain_merge() {
     let (lab, home) = adopted_release(Resolution::DVersion);
     extend_branch(&lab, D, "f", &f_with(&[]));
 
-    // When: D is advanced to D2.
-    let advanced = release_ok(&lab, &home, &["advance", D]);
+    // When: D is advanced to D2, with the reason for the loss of the line
+    // D2 takes back out of D's old tip, which an advance records.
+    let advanced = release_ok(
+        &lab,
+        &home,
+        &["advance", D, "--allow-loss", "D2 puts f back to the base"],
+    );
 
     // Then: `f` is the plain merge of M, D2 and A, which holds A's line.
     let expected = plain(&lab, &[M, D, A], "f");
@@ -663,12 +668,17 @@ fn a_hand_change_beside_a_resolution_is_named_as_not_carried_when_d_is_dropped()
     assert!(dropped.contains(&not_carried_line("f")), "{dropped}");
 
     // Given: the same adopts, then a commit D2 on D's branch that puts `f`
-    // back to the base.
+    // back to the base, which rewrites D's own line: the advance records it
+    // as lost.
     let (lab, home) = adopted_with_hand_line();
     extend_branch(&lab, D, "f", &f_with(&[]));
 
     // When: D is advanced to D2.
-    let advanced = release_ok(&lab, &home, &["advance", D]);
+    let advanced = release_ok(
+        &lab,
+        &home,
+        &["advance", D, "--allow-loss", "D2 puts f back to the base"],
+    );
 
     // Then: the same: the plain merge of M, D2 and A, and both lines.
     assert_eq!(show(&lab, "f"), plain(&lab, &[M, D, A], "f"), "{advanced}");

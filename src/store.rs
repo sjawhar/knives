@@ -847,16 +847,19 @@ pub(crate) fn lock_forks(path: &Path, repos: &[&UpstreamName]) -> Result<Vec<Fil
 /// One fork's lock ([`lock_forks`]), held by a writer that opens no store
 /// for update.
 ///
-/// A release verb holds it from the first read it decides from, once it has
-/// asked the network, until its last write; `finish`'s sweep of a release's
-/// earlier writes holds it for that sweep alone.
+/// A release verb takes it once it has asked the network, before the first
+/// read it decides from. A verb that records a write holds it for two
+/// passes, and lets it go between them while it pushes its write; the
+/// second pass holds it until the verb's last write. A reap holds it for its
+/// whole run, and `finish`'s sweep of a release's earlier writes for that
+/// sweep alone.
 ///
 /// The lock is the kernel's lock on one open file, so a second acquire in
 /// the same process waits for the first one like any other waiter, and then
-/// gives up. So a release verb takes it once, and nothing it runs under it
-/// takes it again: it opens the store only to read ([`Store::open`], which
-/// takes no lock), and an append to the ledger takes none
-/// ([`Ledger::append`]).
+/// gives up. So a release verb takes it again only once it has let it go,
+/// and nothing it runs under it takes it again: it opens the store only to
+/// read ([`Store::open`], which takes no lock), and an append to the ledger
+/// takes none ([`Ledger::append`]).
 #[derive(Debug)]
 pub struct ForkLock {
     /// Dropping it releases the lock.
@@ -1201,6 +1204,7 @@ mod tests {
                 pr: None,
                 parents: Vec::new(),
                 fix_files: Vec::new(),
+                loss_references: Vec::new(),
                 claim_change: None,
                 claim_change_why: None,
                 previous_owner: None,

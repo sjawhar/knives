@@ -59,6 +59,16 @@ impl Fork<'_> {
             .unwrap_or(self.entry.origin.as_str())
     }
 
+    /// The fork's publish remote ([`RepoEntry::publish_remote`]) where the
+    /// checkout declares a remote of that name: where knives' own fetch takes
+    /// the release writes each recording command publishes
+    /// ([`crate::jj::fetch_all`]). `None` where it declares none, which
+    /// [`Self::remote_notes`] reports.
+    pub fn declared_publish_remote(&self) -> Option<&str> {
+        let remote = self.entry.publish_remote();
+        self.checkout.remotes.contains_key(remote).then_some(remote)
+    }
+
     /// How the checkout's `origin` and `release` differ from the registry's, in
     /// that order; empty when both match. `release` is compared only when the
     /// entry has one.

@@ -247,7 +247,17 @@ pub enum Command {
         #[arg(long)]
         no_github: bool,
     },
-    /// Fetch every remote and tracked pull ref, and classify each pull request.
+    /// Fetch every remote, the release writes the publish remote keeps, and
+    /// tracked pull refs, and classify each pull request.
+    ///
+    /// The release writes are `refs/knives/{cuts,edits,adopts}/*` on the
+    /// publish remote (`release`, else `origin`), which each recording command
+    /// pushes. They are fetched into `refs/knives-fetched/<remote>/`, each
+    /// local root is made create-only, and each root's commit is indexed as a
+    /// hidden commit, so a later release command reads a write another clone
+    /// recorded, with no new visible commit and no new bookmark. A local root
+    /// at another commit than the remote's is kept, and a note names the ref,
+    /// both commits and the remote.
     ///
     /// Each tracked pull request gets one transition since the last sync: `new`
     /// (nothing recorded about it yet, in any forge state, so a `new` pull request
@@ -661,7 +671,10 @@ pub enum HookHarness {
 
 #[derive(Debug, Subcommand)]
 pub enum LedgerAction {
-    /// Keep locally available cut and adopt anchors reachable through Git refs.
+    /// Keep locally available cut, edit and adopt anchors reachable through Git refs.
+    ///
+    /// Each local root is `refs/knives/{cuts,edits,adopts}/<full commit id>`,
+    /// made create-only; nothing is pushed or fetched.
     Retain {
         /// A registered repository; defaults to the current checkout.
         #[arg(long)]
@@ -709,10 +722,39 @@ pub enum LedgerAction {
 
 #[derive(Debug, Subcommand)]
 pub enum ReleaseAction {
-    /// Name a new cut of the composition in hand, verbatim. Never pushes the release.
+    /// Name a new cut of the composition in hand, verbatim. Never pushes the release branch.
+    ///
+    /// Before the cut's ledger event is appended, and before its name is
+    /// made, the cut's commit is kept as `refs/knives/cuts/<full commit id>`
+    /// and that ref is pushed to the publish remote (`release`, else
+    /// `origin`), never forced, so every clone of the fork can fetch it. A
+    /// remote that already holds the ref at that commit is a success. Where
+    /// the push is refused, no event is appended and no bookmark is made or
+    /// moved: the error names the commit, the remote, the ref and git's
+    /// answer, and the same command runs again once the remote takes the
+    /// push. A `cut --at` record and a fixed branch's record of its publish
+    /// remote's commit publish that commit the same way; `--corrects`
+    /// publishes it before it records any withdrawal. The push runs with the
+    /// fork's lock let go; the cut then takes the lock again and runs every
+    /// check again, and where the fork changed during the push it exits 3,
+    /// names what changed, makes or moves no bookmark and appends no event,
+    /// and the same command can run again.
+    /// A `cut --at` whose same name and commit another writer already
+    /// recorded returns the normal already-recorded result, without a
+    /// duplicate event or changed-fork refusal.
     ///
     /// On a fork that shares its ledger, the cut's ledger event is pushed
     /// there before the command exits.
+    ///
+    /// On a dated or series release, a recorded member of the previous cut
+    /// or of the newest recorded write that a member of the cut holds in its
+    /// history, such as a member's old tip under its new one, and that lacks
+    /// lines against the newest recorded write that lists it, has lost those
+    /// lines, as on a fixed release branch: it is no drop, the cut is refused
+    /// naming each line, and `--allow-loss` records them. The event keeps
+    /// such a member, which no member parent of the cut is, as a loss
+    /// reference (`loss_references`), not as a member, so a later cut is not
+    /// charged for those lines again.
     ///
     /// On a fixed release branch with a previous release, the cut records the
     /// publish remote's commit and never makes another of a composition no
@@ -753,7 +795,10 @@ pub enum ReleaseAction {
     /// whichever write the commit follows, never against the commit itself:
     /// a line that write already lacked is carried forward, and a line it
     /// held that the commit lacks is the member's. Where this repository
-    /// does not hold that write, the cut is refused and names its fetch. A
+    /// does not hold that write, the cut is refused and names its fetch,
+    /// unless the dated or series cut's ledger evidence proves a held
+    /// stand-in with the same composition (releases.md, "An absent listing
+    /// cut"). A descendant-only listing never stands in. A
     /// member of the previous cut or of the newest recorded write (a member
     /// parent of that write, or a member that its record keeps through its
     /// carrier: one its carrier holds and the release's base does not, as
@@ -816,9 +861,9 @@ pub enum ReleaseAction {
     /// deletion is content: a REV that holds a file the fix deleted lacks
     /// the fix. An adopt whose commit this repository does not hold holds
     /// nothing: the command names it and goes on. A repository that does not
-    /// hold the newest write is refused and told to fetch it. No reap runs,
-    /// and the release is not signed or pushed; its ledger event is pushed as
-    /// a cut's is.
+    /// hold the newest write is refused and told to fetch it with `knives sync`. No reap runs,
+    /// and the release is not signed or pushed; its commit is published
+    /// under `refs/knives/cuts/` and its ledger event pushed as a cut's are.
     Cut {
         /// The dated release name, `release/[<series>/]YYYY-MM-DD[.N|-<label>]`.
         /// It must sort after the newest release of the series. Omit it for a
@@ -826,25 +871,32 @@ pub enum ReleaseAction {
         name: Option<String>,
         /// Proceed without one drop the refusal names, and only that one;
         /// repeat it for each. DROP is a member's commit (one the gate names
-        /// as a drop: on a fixed release branch, as above; on a dated
-        /// release, each recorded member the commit does not carry), a commit
+        /// as a drop: on a fixed release branch, as above; on a dated or
+        /// series release, each recorded member the cut does not carry that
+        /// no member of the cut holds in its history, or that the drop rule
+        /// above makes a drop), a commit
         /// the orphan gate names, or the newest recorded write's commit where
-        /// this repository does not hold it, each by at least its first 12
+        /// this repository does not hold it (on a fixed release branch's
+        /// plain cut, also where it holds it only as another clone's write
+        /// that it never kept visible and the publish remote does not hold),
+        /// each by at least its first 12
         /// characters; or a file of a fix by hand by its path, or
         /// `ADOPT:PATH` for one adopt's fix alone. The refusal lists each drop
         /// and gives its `--allow-drop`. A drop that no DROP names still
         /// refuses, and so does a DROP that names no drop, such as a member
-        /// whose lines a fixed release branch's commit lost, which
-        /// `--allow-loss` records.
+        /// whose lines the cut lost, which `--allow-loss` records.
         #[arg(long, value_name = "DROP")]
         allow_drop: Vec<String>,
-        /// On a fixed release branch, record the commit even though it lacks
-        /// lines of a member that it merges (a parent, or one held through a
-        /// carrier or another member), other than a drop (`--allow-drop`).
-        /// The member stays a
-        /// member, never named dropped. Without it the cut is refused, and
-        /// its one refusal names every such line. The cut event names each
-        /// lost line as
+        /// Cut even though the cut lacks lines of a member that it merges,
+        /// other than a drop (`--allow-drop`): on a fixed release branch, a
+        /// parent of the commit it records, or one held through a carrier or
+        /// another member; on a dated or series release, a recorded member
+        /// that a member of the cut holds in its history, or under `--at`
+        /// that REV's history holds. The member stays a
+        /// member, never named dropped: a fixed release branch's event keeps
+        /// it in its evidence, a dated or series cut's as a loss reference.
+        /// Without it the cut is refused, and its one refusal names every
+        /// such line. The cut event names each lost line as
         /// `; lost: <path>:<line> (<member>, <member>: <n> line(s), lost in
         /// <release>)` for each path and release, naming together the
         /// members that lost exactly those lines there, then
@@ -885,17 +937,20 @@ pub enum ReleaseAction {
         /// `--at` below a newer published head, that older release is
         /// recorded in place of the chain; record the later ones after it,
         /// the oldest first. The composition in hand must be that commit,
-        /// and the publish remote must not hold WRITE. With WRITE it
-        /// withdraws each earlier write that WRITE
-        /// replaces, directly or through another adopt, and that the publish
-        /// remote never held, also where this repository does not hold that
+        /// and the publish remote must not hold WRITE. This repository's
+        /// operation history must show WRITE visible before it became hidden.
+        /// A fetched hidden write alone is not abandoned here. An incomplete
+        /// history refuses the correction. With WRITE it withdraws each
+        /// earlier write that WRITE replaces, directly or through another
+        /// adopt, and that the publish remote never held, also where this
+        /// repository does not hold that
         /// write's commit; a write the publish remote holds ends the chain
         /// and stays recorded. The ledger keeps every event: no reader takes
         /// a withdrawn write for a write of the branch again.
         #[arg(long, value_name = "WRITE")]
         corrects: Option<String>,
     },
-    /// Rebase the composition onto an upstream commit: `jj rebase -b <release> -d <target>`.
+    /// Rebase the composition onto an upstream commit, as `jj rebase -b <release> -d <target>`.
     ///
     /// Each member branch's commits that the target's history does not hold
     /// move onto the target, and the release merge moves with them, member
@@ -931,6 +986,24 @@ pub enum ReleaseAction {
     /// member holds a conflict. A conflicted release with no conflicted
     /// member still exits 0. A landed drop that refuses exits 3, also when a
     /// moved member is conflicted.
+    ///
+    /// The move is made in process, under the `immutable_heads()` rule
+    /// `knives start` writes for rebases, or under the rule the checkout
+    /// states: a root of the move that rule pins refuses it, and nothing is
+    /// written. The rebased release, written again with its new provenance,
+    /// is the write the rebase records, and the drop of landed members after
+    /// it is another. Every write is made under the fork's lock but moves
+    /// nothing yet; each recorded one is pushed to the publish remote as
+    /// `refs/knives/edits/<full commit id>`, never forced, with the lock let
+    /// go; then the rebase takes the lock again, checks everything again, and
+    /// only then moves the bookmarks and appends the two ledger events, in
+    /// that order. Where a push is refused, no bookmark moved, its members'
+    /// among them, no event is appended, and the same command rebases again
+    /// once the remote takes the push. Where the fork changed during the push
+    /// (another writer moved or tagged the release, made a commit the move
+    /// takes immutable, or tagged one it copies), it exits 3, names what
+    /// changed, moves nothing, and the same command can run again. An
+    /// operation another process made meanwhile is kept.
     Rebase {
         /// The rebase target. Bare, the first upstream trunk commit containing
         /// every merged pull request; required when nothing has merged.
@@ -950,6 +1023,13 @@ pub enum ReleaseAction {
     /// with its path and member, and exits 3. A line at a conflict that the
     /// edit leaves is not counted. The edit's conflict report names the file
     /// of that conflict.
+    ///
+    /// Each edit (`include`, `drop`, `advance`) pushes its commit to the
+    /// publish remote as `refs/knives/edits/<full commit id>`, never forced,
+    /// before it moves the release and before its ledger event is appended.
+    /// Where the push is refused, the release stays where it was, no event is
+    /// appended, and the error names the commit, the remote, the ref and
+    /// git's answer; the same command runs again once the remote takes it.
     ///
     /// The members of the release in hand, which `include`, `drop`, `advance`
     /// and `rebase` read alike, are its member parents and each member that
@@ -1015,7 +1095,19 @@ pub enum ReleaseAction {
     /// commit it replaces. `--from` names that old commit directly, for exactly
     /// one branch, so the caller asserts the mapping instead of losing the
     /// release's recorded conflict resolution to a `drop` + `include`. The
-    /// write is checked as `include`'s is.
+    /// write is checked as `include`'s is. Each line of a member's old tip
+    /// that the advance replaces with a tip built on it, which the written
+    /// release lacks, is lost too: the old tip is read from its own base
+    /// against the newest recorded write that lists it, so a line that write
+    /// already lacked is not lost again. Where this repository does not
+    /// hold that write and the same seven-condition rule as the cut's
+    /// proves no stand-in, the advance is refused, names its fetch and
+    /// writes nothing, whatever `--allow-loss` gives.
+    /// The event keeps every old tip this pass reads as a loss reference,
+    /// whether or not it records a lost line. A conflicted path is left for
+    /// a person; `adopt` reads those tips against the resolution. A tip the
+    /// pass does not read, as under `--from` with a new tip that does not
+    /// hold it, gets no loss reference.
     Advance {
         /// Branches to advance. Empty means every member that has advanced.
         branches: Vec<String>,
@@ -1024,7 +1116,9 @@ pub enum ReleaseAction {
         #[arg(long)]
         from: Option<String>,
         /// Write the advance even though it loses the named lines of a
-        /// remaining member, as `include --allow-loss` does.
+        /// remaining member, or of a member's old tip that it replaces, as
+        /// `include --allow-loss` does. The event's loss references are not
+        /// members; a later cut reads their lines against that write.
         #[arg(long, value_name = "REASON", value_parser = reason_text)]
         allow_loss: Option<String>,
     },
@@ -1048,12 +1142,34 @@ pub enum ReleaseAction {
     /// and a file changed outside the conflicts needs `--why`. The record is
     /// a ledger event, and earlier writes of the name that nothing rests on
     /// are abandoned. It writes no commit and moves no bookmark, unless the
-    /// commit's parent lines are to be written again (below). A name the
+    /// commit's parent lines are to be written again (below). Before anything
+    /// is written, the commit it records is pushed to the publish remote as
+    /// `refs/knives/adopts/<full commit id>`, never forced, with the fork's
+    /// lock let go; where the push is refused, nothing is written or recorded
+    /// and the same command runs again once the remote takes it. After the
+    /// push, adopt takes the lock again and checks everything again: where
+    /// the fork changed during the push, it exits 3, names what changed,
+    /// moves no bookmark and records nothing, and the same command can run
+    /// again. A name the
     /// ledger records no cut of, a release cut outside knives, is recorded
     /// first with `knives release cut NAME --at <commit>`. On a fixed release
     /// branch, so is a publish remote's commit that no event records: until
     /// `knives release cut --at <commit>` records it, `adopt` and every edit
     /// refuse.
+    ///
+    /// For each superseded tip the replaced write keeps as a loss reference,
+    /// adopt also reads its own lines from its base against the adopted
+    /// tree. A line that write already lacks is not charged again. At a path
+    /// it leaves conflicted, carry a line forward only where the newest
+    /// listing write before it, held here, lacks it too, and neither its
+    /// merged content outside the conflict regions nor any side a region
+    /// adds holds it. A region's bases do not count. Where the regions or
+    /// that earlier write cannot be read, carry nothing forward there.
+    /// Without `--allow-loss`, each remaining lost line refuses the adopt
+    /// (exit 3, nothing written), naming the line. With the flag, its event
+    /// records the loss as `include --allow-loss` does. The event keeps each
+    /// such tip as a loss reference, not a member, also through a chain of
+    /// adopts, so the next cut reads it against the adopt.
     ///
     /// A knives write that `jj describe`, `jj sign`, `jj metaedit` or a push
     /// that signs rewrote has a new commit id, with the same change, parents
@@ -1116,6 +1232,15 @@ pub enum ReleaseAction {
         /// whitespace-only value is refused.
         #[arg(long, value_parser = reason_text)]
         why: Option<String>,
+        /// Record the named lines lost from superseded tips that the replaced
+        /// write keeps as loss references, as `include --allow-loss` records
+        /// a loss: `; lost: <path> (<member>: <n> line(s))` for each path
+        /// and member, then `; why lost: <reason>`. The reason must not be
+        /// empty or only whitespace. Where none are lost, the flag changes
+        /// nothing. It is separate from `--why`, which explains changes
+        /// beyond the baseline's conflicts.
+        #[arg(long, value_name = "REASON", value_parser = reason_text)]
+        allow_loss: Option<String>,
     },
     /// The release's parents, or whether a revision's content is carried.
     ///

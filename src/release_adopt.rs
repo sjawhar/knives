@@ -8,6 +8,9 @@
 //! that make it that release finished: its members are a recorded write's
 //! (beside any earlier write of the name a fast-forward push added), no
 //! conflicts, and a reason for any change beyond the conflicts the write left.
+//! The superseded tips the replaced write keeps as loss references are read
+//! against the adopted tree too: each new loss refuses the adopt unless
+//! `--allow-loss` states its reason, and each tip stays a loss reference.
 //!
 //! A release re-signed or metaedited after a knives write (by `jj describe`,
 //! `jj sign`, `jj metaedit` or a push that signs) holds the write's change,
@@ -31,7 +34,17 @@
 //! holds it immutable, adopt records it as it is, or finds nothing to
 //! adopt, as without the block, and names each false line on stderr with
 //! the reason.
+//!
+//! An adopt is checked, and its rewrite staged, under the fork's lock; the
+//! commit it records is pushed without the lock; then the adopt is checked
+//! again under it before its compare-and-swap, its abandons, its event and
+//! its report ([`super::release_recording::record_in_two_passes`]). A
+//! refused push or a fork that changed during it leaves no new visible
+//! commit, moves no bookmark and appends no event.
 
+use std::borrow::Cow;
+
+use knives::{say as println, say_err as eprintln};
 use std::collections::BTreeMap;
 
 use knives::bind::Fork;
@@ -40,30 +53,35 @@ use knives::commands::claim::Bound;
 use knives::commands::release;
 use knives::forge::github::CliForge;
 use knives::ids::{BookmarkRef, BranchName, ChangeId, CommitId, RemoteName, RepoName};
-use knives::jj::{Repo, ResolutionBaseline, ResolutionChanges};
-use knives::ledger::{Draft, Entry, FixChange, FixFile, RecordedParent, inline_human_text};
-use knives::release_model::{
-    ADOPTED_BEYOND, ADOPTED_RESOLVED, EarlierWrites, RecordedWrite, carrier_label, matched_write,
-    newest_release, recorded_members, recorded_write_events,
+use knives::jj::{JjError, Repo, ResolutionBaseline, ResolutionChanges};
+use knives::ledger::{
+    Entry, EventDraft, FixChange, FixFile, RecordedParent, inline_human_text, shell_word,
 };
-use knives::store::ForkLock;
+use knives::ledger_retention::Namespace;
+use knives::own_lines::{ConflictAt, LostKind, MemberLines};
+use knives::release_model::{
+    ADOPTED_BEYOND, ADOPTED_RESOLVED, CompositionBaseline, EarlierWrites, RecordedWrite,
+    carrier_label, matched_write, newest_release, recorded_members, recorded_write_events,
+};
 
 use super::release_edit::{
-    HeldBase, edit_event_text, recorded_parents, refuse_plan_problems, refuse_unresolved_trunk,
-    report_abandoned_earlier, report_hidden,
+    HeldBase, allowed_loss_lines, edit_event_text, loss_event_text, loss_lines, recorded_parents,
+    refuse_plan_problems, refuse_unresolved_trunk, report_abandoned_earlier, report_hidden,
+    tip_losses,
 };
+use super::release_recording::{Pass, Prepared, Recording, Verdict, record_in_two_passes};
 use super::scribe_for;
 
 /// Adopt the commit `reference` holds, or the release in hand when there is
 /// no reference, as the name's newest write. `why` is the reason for a change
-/// beyond the conflicts the replaced write left.
+/// beyond the conflicts the replaced write left; `allow_loss` states the
+/// reason for lines lost from the superseded tips that write keeps.
 pub(crate) fn run_release_adopt(
     fork: &Fork<'_>,
     extra_consumers: &[&std::path::Path],
-    (reference, why): (Option<&str>, Option<&str>),
+    (reference, why, allow_loss): (Option<&str>, Option<&str>, Option<&str>),
     bound: Bound<'_>,
 ) -> anyhow::Result<Exit> {
-    let repo = &fork.name;
     let mut locals = extra_consumers
         .iter()
         .map(|path| path.to_path_buf())
@@ -82,11 +100,35 @@ pub(crate) fn run_release_adopt(
     };
     let fetched_first = fetch_unheld(fork, reference)?;
     let fetched = release::fetch(fork, bound.registry, &consumers);
-    // Every network call is behind this adopt, so the fork's lock is taken
-    // now, and the plan, the repository and the ledger it decides from are
-    // read under it ([`release::Fetched::plan`]).
-    let _fork = ForkLock::acquire(&fork.upstream)?;
-    let (plan, ledger) = fetched.plan(fork, &consumers)?;
+    // Every network call is behind this adopt, so each pass takes the fork's
+    // lock now, and reads the plan, the repository and the ledger it decides
+    // from under it ([`release::Fetched::plan`]). The first pass stages what
+    // the adopt writes and lets the lock go for the push of the commit it
+    // records; the second takes the lock again and checks everything again
+    // before it moves anything or appends the event
+    // ([`record_in_two_passes`]).
+    record_in_two_passes(fork, "adopt", |recording| {
+        adopt_pass(
+            (fork, &fetched, &consumers),
+            (reference, why, allow_loss),
+            (fetched_first, bound),
+            recording,
+        )
+    })
+}
+
+/// One pass of an adopt under the fork's lock: the plan, the release and
+/// every check read as they are now, then [`adopt`]. `fetched_first` is
+/// whether the adopt fetched the release before either pass
+/// ([`fetch_unheld`]).
+fn adopt_pass(
+    (fork, fetched, consumers): (&Fork<'_>, &release::Fetched, &release::ConsumerInputs<'_>),
+    (reference, why, allow_loss): (Option<&str>, Option<&str>, Option<&str>),
+    (fetched_first, bound): (bool, Bound<'_>),
+    recording: &mut Recording<'_, CommitId>,
+) -> anyhow::Result<Exit> {
+    let repo = &fork.name;
+    let (plan, ledger) = fetched.plan(fork, consumers)?;
     if refuse_plan_problems(repo, &plan, "adopt") {
         return Ok(Exit::Incomplete);
     }
@@ -110,14 +152,22 @@ pub(crate) fn run_release_adopt(
     let Some(held) = Held::read(fork, opened, name, fetched_first)? else {
         return Ok(Exit::Incomplete);
     };
-    adopt(fork, (&held, &ledger), why, bound)
+    adopt(
+        fork,
+        (&held, &ledger),
+        (why, allow_loss),
+        (bound, recording),
+    )
 }
 
-/// Fetch every remote, before the fork's lock, when the release to adopt has
-/// no local bookmark here: `reference`'s, or else the newest release's. A
-/// release somebody else published is held here only as the publish remote's
-/// ref, which is as old as the last fetch. Whether it fetched: not where the
-/// release has a local bookmark, is divergent, or does not exist.
+/// Fetch every remote, and the release writes the publish remote keeps,
+/// before the fork's lock, when the release to adopt has no local bookmark
+/// here: `reference`'s, or else the newest release's
+/// ([`knives::jj::fetch_all`]). A release somebody else published is held
+/// here only as the publish remote's ref, which is as old as the last fetch.
+/// Each published write the fetch did not take is said. Whether it fetched:
+/// not where the release has a local bookmark, is divergent, or does not
+/// exist.
 fn fetch_unheld(fork: &Fork<'_>, reference: Option<&str>) -> anyhow::Result<bool> {
     let path = &fork.checkout.path;
     let opened = Repo::open(path)?;
@@ -142,7 +192,9 @@ fn fetch_unheld(fork: &Fork<'_>, reference: Option<&str>) -> anyhow::Result<bool
     {
         return Ok(false);
     }
-    knives::jj::fetch_all(path)?;
+    for line in knives::jj::fetch_all(path, fork.declared_publish_remote())? {
+        println!("{}: {}", fork.name, inline_human_text(&line));
+    }
     Ok(true)
 }
 
@@ -319,6 +371,9 @@ struct Replaced {
     /// parent with every branch at it then, which `include` and `advance`
     /// match a member by once its bookmark has moved on.
     parents: Vec<RecordedParent>,
+    /// Each superseded tip its event keeps as a loss reference, read against
+    /// the adopted tree and kept by this adopt too ([`superseded_tip_losses`]).
+    loss_references: Vec<CommitId>,
 }
 
 impl Replaced {
@@ -369,6 +424,11 @@ impl Replaced {
             equal,
             composed,
             parents,
+            loss_references: event
+                .loss_references
+                .iter()
+                .map(|tip| CommitId::new(tip.as_str()))
+                .collect(),
         }))
     }
 
@@ -736,27 +796,26 @@ fn refuse_checked_out(
 
 /// Write `lines`, the held commit's message with a true parent block, as
 /// the message of a copy of it with its tree, parents and change
-/// ([`knives::jj::describe_commit`]); the copy, or `None` after refusing,
-/// writing nothing, where a workspace's working copy rests on a descendant
-/// of the held commit, which the rewrite would move
-/// ([`knives::jj::JjError::WorkingCopyAbove`]). The refusal is read in the
-/// view the rewrite starts from, so no working copy that moved there since
-/// adopt opened the repository escapes it.
+/// ([`knives::jj::describe_commit`]), staged on `stage`: no head shows the
+/// copy, and no bookmark moves to it, until the second pass of the adopt
+/// lands the stage after the copy's push ([`record_in_two_passes`]). The
+/// copy, or `None` after refusing, writing nothing, where a workspace's
+/// working copy rests on a descendant of the held commit, which the rewrite
+/// would move ([`knives::jj::JjError::WorkingCopyAbove`]). The refusal is
+/// read in the view the rewrite starts from, so no working copy that moved
+/// there since adopt opened the repository escapes it. This guard runs only
+/// in the first pass: the second pass makes no rewrite, and the landing's
+/// compare-and-swap refuses any working-copy move or new descendant that
+/// could change the guard's answer during the push.
 fn write_parent_lines(
     fork: &Fork<'_>,
     held: &Held,
-    lines: &release::RewrittenParentBlock,
+    (lines, stage): (&release::RewrittenParentBlock, &mut knives::jj::Stage),
 ) -> anyhow::Result<Option<CommitId>> {
-    let operation = format!(
-        "knives: {}: write the parent lines of {} again",
-        held.name,
-        held.commit.short()
-    );
     match knives::jj::describe_commit(
-        &fork.checkout.path,
+        knives::jj::Writing::Staged(stage),
         &held.commit,
-        &lines.message,
-        &operation,
+        (&lines.message, &parent_lines_operation(held)),
     ) {
         Ok(commit) => Ok(Some(commit)),
         Err(knives::jj::JjError::WorkingCopyAbove { workspaces, .. }) => {
@@ -781,6 +840,16 @@ fn write_parent_lines(
     }
 }
 
+/// The description of the operation that writes `held`'s parent lines
+/// again, staged and landed alike.
+fn parent_lines_operation(held: &Held) -> String {
+    format!(
+        "knives: {}: write the parent lines of {} again",
+        held.name,
+        held.commit.short()
+    )
+}
+
 /// What adopting measured: everything the event and the report say.
 struct Adoption<'a> {
     change: ChangeId,
@@ -795,6 +864,11 @@ struct Adoption<'a> {
     /// The counts, one per member and changed file the baseline holds lines
     /// of it added.
     lost: Vec<LostLines>,
+    /// The lines of the replaced write's superseded tips the adopted tree
+    /// loses, not already lost by that write ([`superseded_tip_losses`]).
+    tip_losses: Vec<knives::jj::EditLoss>,
+    /// The reason that states those losses, where there are any.
+    allow_loss: Option<&'a str>,
     /// The line for each member that the trunk holds on its first-parent
     /// line: the base it was read from, or that none of its lines was read
     /// ([`HeldBase::line`]).
@@ -817,11 +891,12 @@ impl Adoption<'_> {
 }
 
 /// Measure the commit against its baseline, or `None` after refusing a change
-/// beyond the baseline's conflicts that has no reason.
+/// beyond the baseline's conflicts without `--why`, or a superseded tip's
+/// lost lines without `--allow-loss`.
 fn measure<'a>(
     adopting: &Adopting<'_, '_>,
     (carriers, members): (Vec<CommitId>, Vec<CommitId>),
-    why: Option<&'a str>,
+    (why, allow_loss): (Option<&'a str>, Option<&'a str>),
 ) -> anyhow::Result<Option<Adoption<'a>>> {
     let (fork, held, replaced) = (adopting.fork, adopting.held, adopting.replaced);
     let entry = fork.entry;
@@ -868,6 +943,13 @@ fn measure<'a>(
         }
     }
     let lost = lost_lines(&held.opened, &forked, (&held.commit, &changes))?;
+    let tip_losses = superseded_tip_losses(adopting, (&provenance, &trunk))?;
+    if !tip_losses.is_empty() && allow_loss.is_none() {
+        for line in tip_loss_refusal(&fork.name, &held.name, &tip_losses) {
+            println!("{line}");
+        }
+        return Ok(None);
+    }
     Ok(Some(Adoption {
         change: held.opened.change_id_of(held.commit.as_str())?,
         carriers,
@@ -876,9 +958,130 @@ fn measure<'a>(
         changes,
         why,
         lost,
+        tip_losses,
+        allow_loss,
         bases,
         against_write: replaced.is_baseline(),
     }))
+}
+
+/// The lines of each superseded tip O that the write W this adopt replaces
+/// keeps as a loss reference, that the adopted tree loses. O is read from
+/// its own base as the gate reads a recorded member. W's already-lost lines
+/// are carried forward; at its conflicted paths [`carry_tip_losses`]
+/// requires the earlier listing write and every added side to lack them.
+fn superseded_tip_losses(
+    adopting: &Adopting<'_, '_>,
+    (provenance, trunk): (&[(String, CommitId)], &CommitId),
+) -> anyhow::Result<Vec<knives::jj::EditLoss>> {
+    let (held, replaced) = (adopting.held, adopting.replaced);
+    let mut losses = Vec::new();
+    if replaced.loss_references.is_empty() {
+        return Ok(losses);
+    }
+    let opened = &held.opened;
+    let mut baseline = None;
+    for tip in &replaced.loss_references {
+        let mut label = tip.short().to_owned();
+        for (source, parent) in provenance {
+            if opened.is_ancestor(tip, parent)? {
+                label = format!("{source}@{}", tip.short());
+                break;
+            }
+        }
+        let base = opened.member_base(tip, trunk, &held.parents)?;
+        let mut lines = opened.member_lines(&label, (&base, tip), &held.commit)?;
+        if !lines.lost.is_empty() {
+            let baseline = baseline.get_or_insert_with(|| {
+                CompositionBaseline::read(adopting.ledger, adopting.fork.entry, None)
+            });
+            carry_tip_losses(
+                opened,
+                (&base, tip),
+                (&replaced.write.commit, baseline),
+                &mut lines,
+            )?;
+        }
+        losses.extend(tip_losses(&label, &lines));
+    }
+    Ok(losses)
+}
+
+/// Carry forward O's lines that W already lacks. At a path W leaves
+/// conflicted, W alone proves nothing: carry a line only if O's newest
+/// listing write before W, held here, lacks it too, and W's merged content
+/// outside its conflict regions and every side a region adds lack it.
+/// Bases never count. If that earlier write or the conflict cannot be
+/// read, nothing is carried forward at that path, and where W cannot be
+/// read, nothing is carried forward at all. A commit cannot be read where
+/// this repository does not hold it ([`JjError::Revision`]); every other
+/// error of the store is returned, never read as a commit that lacks
+/// nothing.
+fn carry_tip_losses(
+    opened: &Repo,
+    (base, tip): (&CommitId, &CommitId),
+    (write, baseline): (&CommitId, &CompositionBaseline<'_>),
+    lines: &mut MemberLines,
+) -> Result<(), JjError> {
+    let written = match opened.member_lines(&lines.label, (base, tip), write) {
+        Ok(written) => written,
+        Err(JjError::Revision { .. }) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    lines.carry_forward(&written);
+    let Some(earlier) = baseline.listing_write_before(tip, write) else {
+        return Ok(());
+    };
+    for conflict in written.lost.iter().filter(|lost| {
+        lost.kind == LostKind::Conflict && lost.conflict == Some(ConflictAt::Release)
+    }) {
+        if !lines
+            .lost
+            .iter()
+            .any(|lost| !lost.carried_forward && lost.path == conflict.path)
+        {
+            continue;
+        }
+        let before = match opened.member_lines_at(
+            &lines.label,
+            (base, tip),
+            (&earlier.commit, std::slice::from_ref(&conflict.path)),
+        ) {
+            Ok(before) => before,
+            Err(JjError::Revision { .. }) => continue,
+            Err(error) => return Err(error),
+        };
+        let sides =
+            match opened.member_lines_by_side(&lines.label, (base, tip), (write, &conflict.path)) {
+                Ok(Some(sides)) => sides,
+                Ok(None) | Err(JjError::Revision { .. }) => continue,
+                Err(error) => return Err(error),
+            };
+        lines.carry_forward_where_each(&before, &sides);
+    }
+    Ok(())
+}
+
+/// An adopt's refusal for the superseded tips' lines its tree loses: each
+/// path, tip and line, as an advance names them, then the remedy. The
+/// release's name and every loss are repository text, so each is escaped.
+fn tip_loss_refusal(
+    repo: &RepoName,
+    release: &str,
+    losses: &[knives::jj::EditLoss],
+) -> Vec<String> {
+    let shown = inline_human_text(release);
+    let mut lines = loss_lines(losses, |path, member| {
+        format!(
+            "{repo}: refusing to adopt {shown}: {path} would lose {member}'s lines; nothing written"
+        )
+    });
+    lines.push(format!(
+        "{repo}: put the named lines back by hand, or run `knives release adopt {} \
+         --allow-loss <reason>` to record their loss",
+        shell_word(release)
+    ));
+    lines
 }
 
 /// One member's added lines of one changed file that the baseline holds,
@@ -1113,20 +1316,29 @@ fn blocks_dropped(
     held && !blocks.iter().any(|block| block_appears(block, resolution))
 }
 
-/// Adopt the commit `held` holds: write its parent lines again where its
+/// Adopt the commit `held` holds: stage the parent lines' rewrite where its
 /// parent block is not true and nothing keeps it as it is
 /// ([`kept_as_it_is`]: published, or held immutable by jj's default rule),
-/// abandon the earlier writes nothing rests on, record the event, report.
-/// Every refusal comes first, so a refused adopt writes nothing at all.
+/// then, once the commit it records is pushed and the second pass agrees,
+/// land it, abandon the earlier writes nothing rests on, record the event and
+/// report ([`record_in_two_passes`]). Every refusal comes first, so a refused
+/// adopt writes nothing at all, and the commit is pushed to the fork's
+/// publish remote before anything moves, with no lock held, so a refused push
+/// moves no bookmark and records nothing; nor does a second pass whose
+/// checks or compare-and-swap find the fork changed during the push.
 /// `ledger` is the ledger the plan read, a fixed branch's writes in the order
 /// of their history ([`release::Fetched::plan`]), so the write an adopt
 /// replaces, and the newest write it checks, is never the record of a release
 /// that a newer write descends from.
+#[allow(
+    clippy::too_many_lines,
+    reason = "an adopt's checks, its staged rewrite, its confirmation and its event are one ordered pass"
+)]
 fn adopt(
     fork: &Fork<'_>,
     (held, ledger): (&Held, &[Entry]),
-    why: Option<&str>,
-    bound: Bound<'_>,
+    reasons: (Option<&str>, Option<&str>),
+    (bound, recording): (Bound<'_>, &mut Recording<'_, CommitId>),
 ) -> anyhow::Result<Exit> {
     let repo = &fork.name;
     let writes = EarlierWrites::read(&held.opened, &held.name, ledger, held.published.as_ref())?;
@@ -1183,17 +1395,48 @@ fn adopt(
     if adopting.refuse_unfinished()? {
         return Ok(Exit::Incomplete);
     }
-    let Some(adoption) = measure(&adopting, (carriers, members), why)? else {
+    let Some(adoption) = measure(&adopting, (carriers, members), reasons)? else {
         return Ok(Exit::Incomplete);
     };
     let rewrite = adopting.parent_block_rewrite(&adoption)?;
-    let recorded = match &rewrite {
-        None => held.commit.clone(),
-        Some(lines) => match write_parent_lines(fork, held, lines)? {
-            Some(written) => written,
-            None => return Ok(Exit::Incomplete),
-        },
+    // The first pass stages the rewrite, where there is one; the commit it
+    // records, the held commit or the staged copy, is pushed between the
+    // passes. The second reads that commit from the first and writes none.
+    let (recorded, staged) = match (recording.pass(), &rewrite) {
+        (Pass::Build, None) => (Cow::Borrowed(&held.commit), None),
+        (Pass::Build, Some(lines)) => {
+            let mut stage = knives::jj::Stage::new(&fork.checkout.path);
+            match write_parent_lines(fork, held, (lines, &mut stage))? {
+                Some(written) => (Cow::Owned(written), stage.finish()),
+                None => return Ok(Exit::Incomplete),
+            }
+        }
+        (Pass::Confirm(prepared), _) => (Cow::Borrowed(&prepared.carried), None),
     };
+    let event = adopt_event(&adopting, &adoption, &recorded);
+    let verdict = Verdict::default()
+        .fact("the adopted commit", &held.commit)
+        .fact("its publish remote's commit", &held.published)
+        .fact("how it stands to the newest write", &adopting.newest)
+        .fact("the parent lines it writes", &rewrite)
+        .fact("the member bases", &adoption.bases)
+        .fact("the adopt event", &event)
+        .fact("the exit", &adoption.loses_a_member());
+    if matches!(recording.pass(), Pass::Build) {
+        recording.prepare(Prepared {
+            writes: vec![(Namespace::Adopts, recorded.as_ref().clone())],
+            staged,
+            verdict,
+            report: Vec::new(),
+            carried: recorded.into_owned(),
+        });
+        return Ok(Exit::Ok);
+    }
+    drop(recorded);
+    let Some(confirmed) = recording.confirm(&verdict, &parent_lines_operation(held))? else {
+        return Ok(Exit::Incomplete);
+    };
+    let recorded = confirmed.carried;
     // Each earlier write that is now a visible head nothing rests on goes, as
     // after a cut: a resolution with its own change id leaves the write it
     // replaces as exactly such a head, which audit names as anonymous.
@@ -1206,7 +1449,7 @@ fn adopt(
             held.name
         ),
     )?;
-    record(&adopting, &adoption, &recorded, bound)?;
+    scribe_for(fork, bound)?.record(&event.draft())?;
     report(&adopting, &adoption, (&recorded, rewrite.as_ref()));
     report_abandoned_earlier(repo, &held.name, &abandoned.abandoned);
     report_hidden(repo, &held.name, &abandoned.hidden);
@@ -1217,46 +1460,52 @@ fn adopt(
     })
 }
 
-/// Record `recorded`, the held commit or the copy whose parent lines adopt
-/// wrote again ([`write_parent_lines`]), as the name's newest write: an
-/// edit event, which `recorded_writes`, audit and every knives that reads
-/// edit events take with no change. Its evidence is that commit, then each
-/// parent it lists ([`Adoption::provenance`]). Its `parents` are the
-/// replaced write's, copied with the branches they were recorded under;
-/// then one per carrier, labelled. No reader takes a labelled parent for a
-/// member. Its `fix_files` list the files of its fix by hand
-/// ([`fix_files`]).
-fn record(
+/// The event that records `recorded`, the held commit or the copy whose
+/// parent lines adopt wrote again ([`write_parent_lines`]), as the name's
+/// newest write: an edit event, which `recorded_writes`, audit and every
+/// knives that reads edit events take with no change. Its evidence is that
+/// commit, then each parent it lists ([`Adoption::provenance`]). Its
+/// `parents` are the replaced write's, copied with the branches they were
+/// recorded under; then one per carrier, labelled. No reader takes a
+/// labelled parent for a member. Its `fix_files` list the files of its fix
+/// by hand ([`fix_files`]). It is built before anything lands, so the second
+/// pass compares it whole before it appends it.
+fn adopt_event(
     adopting: &Adopting<'_, '_>,
     adoption: &Adoption<'_>,
     recorded: &CommitId,
-    bound: Bound<'_>,
-) -> anyhow::Result<()> {
+) -> EventDraft {
     let held = adopting.held;
     let mut parents = adopting.replaced.parents.clone();
     parents.extend(adoption.carriers.iter().map(|carrier| RecordedParent {
         commit: carrier.as_str().to_owned(),
         branches: vec![carrier_label(&held.name)],
     }));
-    scribe_for(adopting.fork, bound)?.record(&Draft {
+    EventDraft {
+        subject: Some(held.name.clone()),
+        text: edit_event_text(
+            &held.name,
+            (recorded, &adoption.change),
+            &adoption.provenance,
+            &format!(
+                "adopted: {}{}",
+                adopted_text(adopting.replaced, adoption),
+                loss_event_text(&adoption.tip_losses, adoption.allow_loss)
+            ),
+        ),
         evidence: std::iter::once(recorded)
             .chain(adoption.provenance.iter().map(|(_, commit)| commit))
             .map(|commit| commit.as_str().to_owned())
             .collect(),
         parents,
         fix_files: fix_files(&adoption.changes),
-        ..Draft::event(
-            Some(&held.name),
-            edit_event_text(
-                &held.name,
-                (recorded, &adoption.change),
-                &adoption.provenance,
-                &format!("adopted: {}", adopted_text(adopting.replaced, adoption)),
-            ),
-            None,
-        )
-    })?;
-    Ok(())
+        loss_references: adopting
+            .replaced
+            .loss_references
+            .iter()
+            .map(|tip| tip.as_str().to_owned())
+            .collect(),
+    }
 }
 
 /// The adopt event's `fix_files`: the files `changes` resolved by hand,
@@ -1397,6 +1646,9 @@ fn report(
         } else {
             println!("  !! {line}: a file the baseline left without a conflict");
         }
+    }
+    for line in allowed_loss_lines(repo, &held.name, &adoption.tip_losses) {
+        println!("{line}");
     }
     for line in &adoption.bases {
         println!("{line}");

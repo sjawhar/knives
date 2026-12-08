@@ -608,7 +608,11 @@ pub fn sync_repo(input: SyncInput<'_>) -> anyhow::Result<Report> {
         repo: fork.name.to_string(),
         ..Report::default()
     };
-    fetch_all(path)?;
+    // A published write knives' fetch did not take is said, and is no
+    // failure of the sync: the gate that reads that write refuses on its own.
+    report
+        .notes
+        .extend(fetch_all(path, fork.declared_publish_remote())?);
 
     let seen = store.pull_heads(name);
     let foreign: BTreeSet<u64> = store.foreign_parent_numbers(name).into_iter().collect();
@@ -1224,6 +1228,7 @@ mod repeated_transition_tests {
             pr,
             parents: Vec::new(),
             fix_files: Vec::new(),
+            loss_references: Vec::new(),
             claim_change: None,
             claim_change_why: None,
             previous_owner: None,
