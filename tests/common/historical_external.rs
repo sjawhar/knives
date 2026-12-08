@@ -52,7 +52,8 @@ impl ExternalBinaries {
         }
         let manifest: MutantManifest = serde_json::from_slice(&std::fs::read(capture.join("mutants.json")).expect("required focused-mutant manifest"))
             .expect("focused-mutant manifest JSON");
-        assert_eq!(manifest.source_sha.len(), 40, "manifest binds the externally built source");
+        assert!(manifest.source_sha.len() == 40 && manifest.source_sha.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "manifest binds the externally built full source SHA");
         assert_eq!(manifest.head_sha256, lab::historical_capture::sha256(&std::fs::read(head).expect("head binary")));
         let mut mutants = BTreeMap::new();
         for mutant in manifest.mutants {
@@ -110,10 +111,10 @@ fn insert_payload(history: &History, payload: &BTreeMap<PathBuf, Vec<u8>>) -> St
     historical.expect("payload includes the actual Historical file")
 }
 
-fn legacy_baseline(binary: &Path) -> (History, BTreeMap<PathBuf, Vec<u8>>) {
+fn legacy_baseline(binary: &Path, with_payload: bool) -> (History, BTreeMap<PathBuf, Vec<u8>>) {
     let history = fixture(false);
     share_history(&history);
-    let payload = historical_payload(&history);
+    let payload = if with_payload { historical_payload(&history) } else { BTreeMap::new() };
     // Disposable pre-Historical control state. Commits/trees are retained,
     // including P2 in its recording root; no production ref is involved.
     history.lab.jj_work(["bookmark", "set", RELEASE, "-r", history.p1.as_str(), "--allow-backwards"]);
@@ -121,8 +122,6 @@ fn legacy_baseline(binary: &Path) -> (History, BTreeMap<PathBuf, Vec<u8>>) {
     history.lab.fetch_work();
     exact(&invoke_release(&history, binary, &["include", M1]), 0);
     exact(&invoke_release(&history, binary, &["include", M2]), 0);
-    lab::fast_forward(&history.lab, RELEASE);
-    exact(&invoke_release(&history, binary, &["adopt", RELEASE, "--why", "fixture valid legacy baseline"]), 0);
     publish(&history.lab);
     let current = commit_at(&history.lab, RELEASE);
     publication(&history.lab, &history.home, &current);
@@ -137,8 +136,8 @@ enum Operation { Cut, At, Corrects, Include, Drop, AdvanceM1, AdvanceK, Rebase, 
 const OPERATIONS: &[Operation] = &[Operation::Cut, Operation::At, Operation::Corrects, Operation::Include,
     Operation::Drop, Operation::AdvanceM1, Operation::AdvanceK, Operation::Rebase, Operation::Adopt, Operation::OtherName];
 
-fn prepare_operation(binary: &Path, operation: Operation) -> (History, BTreeMap<PathBuf, Vec<u8>>, Vec<String>) {
-    let (history, payload) = legacy_baseline(binary);
+fn prepare_operation(binary: &Path, operation: Operation, with_payload: bool) -> (History, BTreeMap<PathBuf, Vec<u8>>, Vec<String>) {
+    let (history, payload) = legacy_baseline(binary, with_payload);
     let args: Vec<String> = match operation {
         Operation::Cut | Operation::At => {
             let current = commit_at(&history.lab, RELEASE);
@@ -155,7 +154,7 @@ fn prepare_operation(binary: &Path, operation: Operation) -> (History, BTreeMap<
             history.lab.jj_work(["bookmark", "set", RELEASE, "-r", published.as_str(), "--allow-backwards"]);
             history.lab.jj_work(["abandon", abandoned.as_str(), "--ignore-immutable"]);
             history.lab.branch("feat/correction", "correction.txt", "replacement\n");
-            compose(&history.lab, &[published.as_str(), "feat/correction"], &[]);
+            compose(&history.lab, &[published.as_str(), "feat/abandoned", "feat/correction"], &[]);
             publish(&history.lab);
             vec!["cut".into(), "--corrects".into(), abandoned.to_string()]
         }
@@ -188,21 +187,54 @@ fn prepare_operation(binary: &Path, operation: Operation) -> (History, BTreeMap<
     (history, payload, args)
 }
 
-fn successful_compositions(home: &Path) -> Vec<Vec<u8>> {
-    raw_entries(home).into_values().filter(|bytes| {
-        let text = String::from_utf8_lossy(bytes);
-        text.contains("\ncut ") || text.contains("\nedited ") || text.contains("\nrebased ")
-    }).collect()
-}
 
 fn valid_operation(binary: &Path, operation: Operation) {
-    let (history, _, args) = prepare_operation(binary, operation);
-    let before = successful_compositions(history.home.path());
+    let (history, _, args) = prepare_operation(binary, operation, false);
     let args: Vec<_> = args.iter().map(String::as_str).collect();
-    exact(&invoke_release(&history, binary, &args), 0);
-    let after = successful_compositions(history.home.path());
-    assert!(after.iter().any(|entry| !before.contains(entry)), "{operation:?} did not reach its recording operation");
-    assert!(!ledger_entries(&history.home).iter().any(|entry| entry.kind == Kind::Historical));
+    run_valid_operation(&history, binary, operation, &args);
+}
+
+fn run_valid_operation(history: &History, binary: &Path, operation: Operation, args: &[&str]) {
+    let before = ledger_entries(&history.home);
+    let selected = match operation {
+        Operation::Include => Some(("feat/new", true)),
+        Operation::Drop => Some((M2, false)),
+        Operation::AdvanceM1 => Some((M1, true)),
+        Operation::AdvanceK => Some((INHERITED, true)),
+        _ => None,
+    }.map(|(name, included)| (commit_at(&history.lab, name), included));
+    exact(&invoke_release(history, binary, args), 0);
+    let name = if matches!(operation, Operation::OtherName) { "other" } else { RELEASE };
+    let written = commit_at(&history.lab, name);
+    let after = ledger_entries(&history.home);
+    let event = after.iter().find(|entry| {
+        !before.contains(entry) && entry.kind == Kind::Event
+            && entry.evidence.first().is_some_and(|commit| commit == written.as_str())
+            && (entry.text.starts_with("cut ") || entry.text.starts_with("edited "))
+    }).expect("the intended operation records its actual resulting write");
+    assert!(event.historical.is_none());
+    let (_, parents) = git_facts(&history.lab, &written);
+    assert_eq!(event.parents.iter().map(|parent| parent.commit.clone()).collect::<Vec<_>>(), parents);
+    if let Some((member, included)) = selected {
+        assert_eq!(parents.contains(&member.to_string()), included, "{operation:?}");
+    }
+    if matches!(operation, Operation::Rebase) {
+        let target = commit_at(&history.lab, "main@upstream");
+        assert_eq!(lab::git_output(history.lab.work_path(), [
+            "merge-base", target.as_str(), written.as_str(),
+        ]), target.as_str());
+    }
+    if matches!(operation, Operation::Adopt) {
+        assert_eq!(lab::file_at_revision(&history.lab, RELEASE, "ordinary-resolution.txt"), "reviewed\n");
+    }
+    if matches!(operation, Operation::Corrects) {
+        let corrected = args[2];
+        assert!(after.iter().any(|entry| {
+            !before.contains(entry) && entry.kind == Kind::Event
+                && entry.text.starts_with("withdrew") && entry.text.contains(&corrected[..12])
+        }), "the valid correction must actually withdraw the named ordinary write");
+    }
+    assert!(!after.iter().any(|entry| entry.kind == Kind::Historical));
 }
 
 pub(super) fn legacy_operation_controls() {
@@ -215,23 +247,32 @@ pub(super) fn legacy_operation_controls() {
 pub(super) fn old_client_inventory(binary: &Path) {
     for operation in OPERATIONS {
         lab::historical_capture::case(&format!("write-{operation:?}"), || {
-            let (history, payload, args) = prepare_operation(binary, *operation);
+            let (history, payload, args) = prepare_operation(binary, *operation, true);
             let state = Snapshot::take(&history);
-            let before = successful_compositions(history.home.path());
             let args: Vec<_> = args.iter().map(String::as_str).collect();
-            exact(&invoke_release(&history, binary, &args), 0);
-            assert!(successful_compositions(history.home.path()).iter().any(|entry| !before.contains(entry)), "valid {operation:?} control did not record");
+            run_valid_operation(&history, binary, *operation, &args);
             state.restore();
             let filename = insert_payload(&history, &payload);
             let before = raw_entries(history.home.path());
-            let bookmarks = lab::visible_commits_and_bookmarks(history.lab.work_path());
+            let bookmarks = lab::visible_commits_and_bookmarks(history.lab.work_path()).1;
             let refs = super::retention_refs(&history.lab);
             let output = invoke_release(&history, binary, &args);
             exact(&output, 3);
             let message = text(&output);
             assert!(message.contains(&filename) && message.contains("kind"), "not the required UnknownKind refusal: {message}");
-            assert_eq!(raw_entries(history.home.path()), before, "old writer appended or changed an entry");
-            assert_eq!(lab::visible_commits_and_bookmarks(history.lab.work_path()), bookmarks);
+            let after = raw_entries(history.home.path());
+            for (path, bytes) in &before {
+                assert_eq!(after.get(path), Some(bytes), "old transport must preserve existing entry bytes");
+            }
+            for (path, bytes) in &after {
+                if !before.contains_key(path) {
+                    let body = std::str::from_utf8(bytes).expect("entry UTF-8")
+                        .split_once("\n+++\n").expect("entry body").1.trim();
+                    assert!(!body.starts_with("cut ") && !body.starts_with("edited "),
+                        "an older client must append no successful release record: {body}");
+                }
+            }
+            assert_eq!(lab::visible_commits_and_bookmarks(history.lab.work_path()).1, bookmarks);
             assert_eq!(super::retention_refs(&history.lab), refs, "unknown kind was visible before preparation/publication");
         });
     }
@@ -242,7 +283,7 @@ pub(super) fn old_client_inventory(binary: &Path) {
         vec!["--json", "release", "--repo", "demo", "members", RELEASE, "--verify"],
         vec!["--text", "sync", "demo", "--no-github"], vec!["--text", "ledger", "sweep"],
     ] {
-        let (history, payload) = legacy_baseline(binary);
+        let (history, payload) = legacy_baseline(binary, true);
         let control = invoke(&history, binary, &args);
         assert!(matches!(control.status.code(), Some(0 | 1)), "invalid read control: {}", text(&control));
         let filename = insert_payload(&history, &payload);
@@ -257,7 +298,7 @@ pub(super) fn old_client_inventory(binary: &Path) {
         }
     }
     // A physically separate fork with no Historical entry remains writable.
-    valid_operation(binary, Operation::At);
+    ordinary_other_fork_control(binary);
 }
 
 fn transport_contains(history: &History, filename: &str, expected: &[u8]) -> bool {
@@ -275,7 +316,7 @@ fn transport_contains(history: &History, filename: &str, expected: &[u8]) -> boo
 
 pub(super) fn legacy_differential(old: &Path) {
     for loss in [false, true] {
-        let (history, _, mut args) = prepare_operation(old, Operation::At);
+        let (history, _, mut args) = prepare_operation(old, Operation::At, false);
         if loss {
             let borrowed: Vec<_> = args.iter().map(String::as_str).collect();
             exact(&invoke_release(&history, old, &borrowed), 0);
@@ -331,14 +372,21 @@ pub(super) fn status_legacy_comparison(old: &Path) {
         let mut old: Value = serde_json::from_slice(&old_output.stdout).expect("old status JSON");
         assert_status_rows(&history, &head, claimed);
         assert_status_rows(&history, &old, claimed);
-        let head_problems = head["problems"].as_array().expect("head problems");
-        let old_problems = old["problems"].as_array().expect("old problems");
-        let extra: Vec<_> = old_problems.iter().filter(|problem| !head_problems.contains(problem)).collect();
-        assert_eq!(extra.len(), 1, "only UnknownKind may differ: {old}");
+        let head_problems = head.get("problems").map_or(&[][..], |problems| {
+            problems.as_array().expect("head problems").as_slice()
+        });
+        let mut old_problems = old["problems"].as_array().expect("old problems").clone();
+        let unknown = old_problems.iter().position(|problem| !head_problems.contains(problem))
+            .expect("the old reader must report the Historical UnknownKind");
+        let difference = old_problems.remove(unknown).to_string();
+        assert_eq!(old_problems.as_slice(), head_problems, "only UnknownKind may differ: {old}");
         let filename = entry_file(history.home.path(), &history.event());
-        let difference = extra[0].to_string();
         assert!(difference.contains(filename.file_name().expect("Historical filename").to_str().expect("UTF-8")) && difference.contains("kind"), "not solely the Historical UnknownKind: {difference}");
-        old["problems"] = head["problems"].clone();
+        if let Some(problems) = head.get("problems") {
+            old["problems"] = problems.clone();
+        } else {
+            old.as_object_mut().expect("status object").remove("problems");
+        }
         assert_eq!(old, head, "N1 forbids every other difference, including releases, findings and branch rows");
     }
 }
@@ -351,39 +399,52 @@ struct Prepared {
     args: Vec<String>,
     expected: i32,
     target: CommitId,
+    audit_revision: Option<CommitId>,
 }
 
-fn prepare_consumer(consumer: Consumer) -> Prepared {
+fn prepare_consumer(consumer: Consumer, gate: bool) -> Prepared {
     if matches!(consumer, Consumer::Withdrawal) {
         return prepare_withdrawal();
     }
-    let history = if matches!(consumer, Consumer::Audit | Consumer::Members | Consumer::Unrelated) {
-        super::fixture_with_member_fix(false, true)
-    } else {
-        fixture(false)
+    let history = match consumer {
+        Consumer::OldHeld => super::fixture_profile(super::FixtureShape {
+            restore_trunk: true,
+            ..super::FixtureShape::default()
+        }),
+        Consumer::Audit | Consumer::Members => super::fixture_with_member_fix(false, true),
+        _ => fixture(false),
     };
     let first = history.record();
     let mut target = history.m1.clone();
+    let mut audit_revision = None;
     let (args, expected): (Vec<String>, i32) = match consumer {
         Consumer::Audit => { history.lab.jj_work(["bookmark", "forget", "--include-remotes", RELEASE]); (vec!["cut".into()], 0) }
         Consumer::Members => (vec!["members".into(), RELEASE.into(), "--verify".into()], 0),
-        Consumer::Gate | Consumer::OldHeld | Consumer::Replaced => {
+        Consumer::Gate | Consumer::Replaced => {
             lab::extend_branch(&history.lab, M1, "inherited.txt", "kept one\n");
             if matches!(consumer, Consumer::Gate) {
                 let advanced = commit_at(&history.lab, M1);
-                compose(&history.lab, &[history.p2.as_str(), advanced.as_str(), history.m2.as_str()], &[("inherited.txt", "kept one\n")]);
+                let subject = compose(&history.lab, &[history.p2.as_str(), advanced.as_str(), history.m2.as_str()], &[("inherited.txt", "kept one\n")]);
                 publish(&history.lab);
+                publication(&history.lab, &history.home, &subject);
                 (vec!["cut".into()], 3)
             } else { (vec!["advance".into(), M1.into()], 3) }
         }
-        Consumer::Include | Consumer::Drop => {
+        Consumer::OldHeld => {
+            lab::edit_by_hand(&history.lab, RELEASE, &[("sensitive.txt", "predecessor line\n")]);
+            exact(&run(&history.lab, &history.home, &[
+                "adopt", RELEASE, "--why", "fixture accounts for restored-base line",
+            ]), 1);
+            lab::extend_branch(&history.lab, M1, "advanced.txt", "advanced\n");
+            (vec!["advance".into(), M1.into()], 0)
+        }
+        Consumer::Include => {
+            ran(&run(&history.lab, &history.home, &["drop", M1, "--why", "fixture temporarily excludes M1"]));
             lab::edit_by_hand(&history.lab, RELEASE, &[("fix.txt", "reviewed replacement fix\n")]);
             ran(&run(&history.lab, &history.home, &["adopt", RELEASE, "--why", "fixture held-base fix"]));
-            if matches!(consumer, Consumer::Include) {
-                history.lab.branch("feat/new", "new.txt", "new\n");
-                (vec!["include".into(), "feat/new".into()], 0)
-            } else { (vec!["drop".into(), M2.into(), "--why".into(), "fixture drop".into()], 0) }
+            (vec!["include".into(), M1.into()], 0)
         }
+        Consumer::Drop => (vec!["drop".into(), M2.into(), "--why".into(), "fixture drop".into()], 0),
         Consumer::Adopt => {
             lab::edit_by_hand(&history.lab, RELEASE, &[("fix.txt", "reviewed replacement fix\n")]);
             (vec!["adopt".into(), RELEASE.into(), "--why".into(), "fixture resolution".into()], 0)
@@ -399,10 +460,14 @@ fn prepare_consumer(consumer: Consumer) -> Prepared {
         Consumer::Off => {
             history.lab.jj_work(["rebase", "-r", M1, "-d", "main@origin", "--ignore-immutable"]);
             target = commit_at(&history.lab, M1);
+            audit_revision = Some(commit_at(&history.lab, RELEASE));
+            history.lab.jj_work(["bookmark", "set", RELEASE, "-r", history.p2.as_str(), "--allow-backwards"]);
             (vec!["advance".into(), M1.into()], 0)
         }
         Consumer::Unrelated => {
             // An unrelated descendant is not associated merely by ancestry.
+            lab::edit_by_hand(&history.lab, RELEASE, &[("fix.txt", "reviewed replacement fix\n")]);
+            ran(&run(&history.lab, &history.home, &["adopt", RELEASE, "--why", "fixture retained hand fix"]));
             let unrelated = on(&history.lab, "feat/unrelated", &[history.p1.as_str()], &[("unrelated.txt", "unrelated\n")]);
             target = unrelated;
             (vec!["include".into(), "feat/unrelated".into()], 3)
@@ -420,12 +485,23 @@ fn prepare_consumer(consumer: Consumer) -> Prepared {
             let (_, reading) = history.audit(&advanced);
             let expected_base = if matches!(consumer, Consumer::Mixed) { history.p1.clone() } else { commit_at(&history.lab, "main@origin") };
             assert_eq!(reading["fork_point"], expected_base.as_str());
-            on(&history.lab, "feat/change-fix", &[history.p1.as_str()], &[("fix.txt", "member replacement fix\n")]);
+            on(&history.lab, "feat/change-fix", &["main@origin"], &[("new.txt", "new member\n")]);
             target = advanced;
-            (vec!["include".into(), "feat/change-fix".into()], if matches!(consumer, Consumer::Mixed) { 0 } else { 3 })
+            if gate {
+                let subject = compose(&history.lab, &[write.as_str(), "feat/change-fix"], &[("m2.txt", "m2 one\n")]);
+                publish(&history.lab);
+                publication(&history.lab, &history.home, &subject);
+                (vec!["cut".into(), "--at".into(), subject.to_string()], 3)
+            } else {
+                (vec!["include".into(), "feat/change-fix".into()], 0)
+            }
         }
         Consumer::Scoped | Consumer::ScopedWithdrawn | Consumer::ScopedHorizon => {
             let current = ordinary_sequence(&history);
+            if !gate && !matches!(consumer, Consumer::ScopedHorizon) {
+                lab::edit_by_hand(&history.lab, RELEASE, &[("fix.txt", "reviewed replacement fix\n")]);
+                ran(&run(&history.lab, &history.home, &["adopt", RELEASE, "--why", "fixture retained hand fix"]));
+            }
             // Labelled schema-valid reader states: published Historical
             // cannot normally be withdrawn by the production --corrects route.
             if matches!(consumer, Consumer::ScopedWithdrawn) {
@@ -448,22 +524,29 @@ fn prepare_consumer(consumer: Consumer) -> Prepared {
                 other.text = other.text.replacen("cut integration ", "cut other-release ", 1);
                 replace_event(&history.home, &first, &other);
             }
-            on(&history.lab, "feat/scoped-fix", &[history.p1.as_str()], &[("fix.txt", "reviewed replacement fix\n")]);
-            if matches!(consumer, Consumer::ScopedHorizon) {
+            let files = if gate || matches!(consumer, Consumer::ScopedHorizon) {
+                vec![("fix.txt", "reviewed replacement fix\n")]
+            } else {
+                vec![("new.txt", "unrelated member\n")]
+            };
+            on(&history.lab, "feat/scoped-fix", &[history.p1.as_str()], &files);
+            if gate || matches!(consumer, Consumer::ScopedHorizon) {
                 let target = compose(&history.lab, &[current.as_str(), "feat/scoped-fix"], &[]);
                 publish(&history.lab);
                 publication(&history.lab, &history.home, &target);
-                let future = compose(&history.lab, &[target.as_str(), history.m1.as_str(), history.m2.as_str()], &[]);
-                publish(&history.lab);
-                super::extra_event(&history, &first, &future, &history.p1,
-                    &[&target, &history.m1, &history.m2], "2099-01-02T00:00:00Z");
+                if matches!(consumer, Consumer::ScopedHorizon) {
+                    let future = compose(&history.lab, &[target.as_str(), history.m1.as_str(), history.m2.as_str()], &[]);
+                    publish(&history.lab);
+                    super::extra_event(&history, &first, &future, &history.p1,
+                        &[&target, &history.m1, &history.m2], "2099-01-02T00:00:00Z");
+                }
                 (vec!["cut".into(), "--at".into(), target.to_string()], 3)
             } else {
                 (vec!["include".into(), "feat/scoped-fix".into()], 3)
             }
         }
     };
-    mark(Prepared { history, args, expected, target })
+    mark(Prepared { history, args, expected, target, audit_revision })
 }
 
 fn mark(prepared: Prepared) -> Prepared {
@@ -475,7 +558,7 @@ fn mark(prepared: Prepared) -> Prepared {
 fn prepare_withdrawal() -> Prepared {
     let (history, abandoned, subject) = super::historical_cases::correction_fixture();
     let target = history.m1.clone();
-    mark(Prepared { history, args: vec!["cut".into(), "--at".into(), subject.to_string(), "--corrects".into(), abandoned.to_string()], expected: 0, target })
+    mark(Prepared { history, args: vec!["cut".into(), "--at".into(), subject.to_string(), "--corrects".into(), abandoned.to_string()], expected: 0, target, audit_revision: None })
 }
 
 pub(super) fn focused_mutant_comparisons(external: &ExternalBinaries) {
@@ -503,15 +586,7 @@ pub(super) fn focused_mutant_comparisons(external: &ExternalBinaries) {
                 continue;
             }
             lab::historical_capture::case(&format!("mutant-{consumer:?}-gate-{gate}"), || {
-                let mut prepared = prepare_consumer(consumer);
-                if gate {
-                    let source = commit_at(&prepared.history.lab, RELEASE);
-                    let member = prepared.args.get(1).expect("included branch").clone();
-                    let subject = compose(&prepared.history.lab, &[source.as_str(), &member], &[]);
-                    publish(&prepared.history.lab);
-                    publication(&prepared.history.lab, &prepared.history.home, &subject);
-                    prepared.args = vec!["cut".into(), "--at".into(), subject.to_string()];
-                }
+                let prepared = prepare_consumer(consumer, gate);
                 let mutant = external.mutants.get(patch).expect("required named mutant");
                 compare_prepared(prepared, mutant, consumer, different);
             });
@@ -521,7 +596,7 @@ pub(super) fn focused_mutant_comparisons(external: &ExternalBinaries) {
         let history = fixture(true);
         let args = history.args().into_iter().map(str::to_owned).collect();
         let target = history.m1.clone();
-        let prepared = mark(Prepared { history, args, target, expected: 0 });
+        let prepared = mark(Prepared { history, args, target, expected: 0, audit_revision: None });
         let mutant = external.mutants.get("c1-audit-unpinned.patch").expect("C1 control");
         compare_prepared(prepared, mutant, Consumer::Audit, true);
     });
@@ -577,9 +652,15 @@ fn invoke_prepared(prepared: &Prepared, binary: &Path) -> std::process::Output {
 
 fn compare_prepared(prepared: Prepared, mutant: &Mutant, consumer: Consumer, different: bool) {
     if matches!(consumer, Consumer::Off | Consumer::Below | Consumer::Mixed | Consumer::Scoped | Consumer::ScopedWithdrawn) {
+        let scope = Snapshot::take(&prepared.history);
+        if let Some(revision) = &prepared.audit_revision {
+            prepared.history.lab.jj_work(["bookmark", "set", RELEASE, "-r", revision.as_str(), "--allow-backwards"]);
+        }
         let head = member_read(&prepared.history, &lab::knives_binary());
         let control = member_read(&prepared.history, &mutant.binary);
         assert_eq!(head, control, "the applicable C8 requested base and complete charged identities");
+        assert_requested_base(&prepared, consumer, &head);
+        scope.restore();
     }
     let state = Snapshot::take(&prepared.history);
     let before = raw_entries(prepared.history.home.path());
@@ -588,27 +669,79 @@ fn compare_prepared(prepared: Prepared, mutant: &Mutant, consumer: Consumer, dif
     exact(&head, prepared.expected);
     let head_text = normalized_write_output(&head, &prepared.history, &identity);
     let head_events = raw_entries(prepared.history.home.path());
+    let head_tree = (head.status.success() && !matches!(consumer, Consumer::Members))
+        .then(|| git_facts(&prepared.history.lab, &commit_at(&prepared.history.lab, RELEASE)).0);
     state.restore();
     assert_eq!(raw_entries(prepared.history.home.path()), before, "identical ledger for the focused comparator");
     let control = invoke_prepared(&prepared, &mutant.binary);
     let control_text = normalized_write_output(&control, &prepared.history, &identity);
     let control_events = raw_entries(prepared.history.home.path());
-    if different {
-        let head_data = recorded_texts(&head_events, &before);
-        let control_data = recorded_texts(&control_events, &before);
-        assert!(head.status.code() != control.status.code() || head_text != control_text || head_data != control_data,
-            "{} was not detected at {consumer:?}", mutant.name);
-        if matches!(consumer, Consumer::Members) {
-            let head: Value = serde_json::from_slice(&head.stdout).expect("head member JSON");
-            let control: Value = serde_json::from_slice(&control.stdout).expect("control member JSON");
-            assert_ne!(head["audit"]["members"], control["audit"]["members"]);
-        }
-        if matches!(consumer, Consumer::Withdrawal) {
-            assert_ne!(head_data, control_data, "C9 must change actual dropped-member identities");
-        }
-    } else {
+    if !different {
         assert_eq!(head.status.code(), control.status.code(), "{}", mutant.name);
         assert_eq!(head_text, control_text, "{}: requested base and complete charged identities", mutant.name);
+        return;
+    }
+    let explicit = prepared.args.iter().any(|argument| argument == "--predecessor");
+    let expected_control = match consumer {
+        Consumer::Audit if explicit => 3,
+        Consumer::Audit | Consumer::Adopt | Consumer::Members => 1,
+        Consumer::Drop | Consumer::Withdrawal => 0,
+        _ => 3,
+    };
+    exact(&control, expected_control);
+    match consumer {
+        Consumer::Audit if explicit => {
+            assert!(control_text.contains(prepared.target.as_str()) && control_text.contains(prepared.history.p1.as_str()));
+            assert!(control_text.contains("not its explicit predecessor"), "{control_text}");
+        }
+        Consumer::Audit | Consumer::Adopt | Consumer::Include => {
+            assert!(control_text.contains(M1) && control_text.contains("fix.txt"), "{control_text}");
+            assert!(control_text.contains("predecessor retained fix"), "{control_text}");
+        }
+        Consumer::Drop => {
+            let base = format!("read from historical predecessor {}", prepared.history.p1);
+            assert!(head_text.contains(&base) && !control_text.contains(&base));
+            let control_tree = git_facts(&prepared.history.lab, &commit_at(&prepared.history.lab, RELEASE)).0;
+            assert_eq!(head_tree.as_ref(), Some(&control_tree));
+            let parents = git_facts(&prepared.history.lab, &commit_at(&prepared.history.lab, RELEASE)).1;
+            assert!(!parents.contains(&prepared.history.m2.to_string()));
+        }
+        Consumer::OldHeld => {
+            assert!(control_text.contains(M1) && control_text.contains("sensitive.txt:1")
+                && control_text.contains("base line"), "{control_text}");
+        }
+        Consumer::Gate | Consumer::Replaced => {
+            assert!(control_text.contains("inherited.txt:2") && control_text.contains("kept two"));
+            assert!(control_text.contains(prepared.target.short()), "{control_text}");
+            assert_ne!(head_text, control_text, "the additional requested member charge must differ");
+        }
+        Consumer::Superseded => {
+            assert!(control_text.contains("fix.txt") && control_text.contains(prepared.target.short())
+                && control_text.contains("predecessor retained fix"), "{control_text}");
+        }
+        Consumer::Members => {
+            let head: Value = serde_json::from_slice(&head.stdout).expect("head member JSON");
+            let control: Value = serde_json::from_slice(&control.stdout).expect("control member JSON");
+            let select = |report: &Value| report["audit"]["members"].as_array().expect("member readings")
+                .iter().find(|member| member["commit"] == prepared.target.as_str()).expect("requested member").clone();
+            let head = select(&head);
+            let control = select(&control);
+            assert_eq!(head["fork_point"], prepared.history.p1.as_str());
+            assert_ne!(head["fork_point"], control["fork_point"]);
+            assert!(head["lost"].as_array().expect("lost lines").is_empty());
+            assert!(control["lost"].as_array().expect("lost lines").iter()
+                .any(|lost| lost["path"] == "fix.txt" && lost["line"] == 1
+                    && lost["text"] == "predecessor retained fix" && lost["carried_forward"] == false));
+        }
+        Consumer::Withdrawal => {
+            let head = recorded_texts(&head_events, &before).into_iter()
+                .find(|body| body.starts_with("withdrew ")).expect("head withdrawal");
+            let control = recorded_texts(&control_events, &before).into_iter()
+                .find(|body| body.starts_with("withdrew ")).expect("control withdrawal");
+            assert!(head.matches(prepared.target.short()).count() > control.matches(prepared.target.short()).count(),
+                "C9 must change the actual withdrawal's dropped member, not an incidental message");
+        }
+        _ => panic!("a non-discriminating row was marked discriminating"),
     }
 }
 
@@ -622,4 +755,112 @@ fn member_read(history: &History, binary: &Path) -> Value {
     let members = report["audit"]["members"].as_array().expect("complete member readings");
     assert!(!members.is_empty(), "the comparator must reach audit_cut through gather_members");
     Value::Array(members.clone())
+}
+
+fn ordinary_other_fork_control(binary: &Path) {
+    let lab = lab::trunk_with(&[("control-base.txt", "separate fork\n")]);
+    lab.branch("feat/control", "control.txt", "ordinary member\n");
+    let home = lab::fixed_home(&lab, RELEASE);
+    let registry = home.path().join("repos.toml");
+    let source = std::fs::read_to_string(&registry).expect("separate-fork registry");
+    std::fs::write(registry, source.replace(
+        "https://forge.invalid/acme/work.git",
+        lab.temp_origin().to_str().expect("local separate fork"),
+    )).expect("local-only separate-fork configuration");
+    let output = lab::release_command_with_binary(&lab, &home, ReleaseOutput::Text, &["cut"], binary)
+        .captured_output().expect("unchanged ordinary writer on another fork");
+    exact(&output, 0);
+    let entries = ledger_entries(&home);
+    assert!(entries.iter().any(|entry| entry.kind == Kind::Event && entry.text.starts_with("cut ")));
+    assert!(!entries.iter().any(|entry| entry.kind == Kind::Historical));
+}
+
+pub(super) fn ineligible_control_head(row: &str, unrelated: bool) {
+    let consumer = if unrelated { Consumer::Unrelated } else { Consumer::Off };
+    lab::historical_capture::case(row, || {
+        let prepared = prepare_consumer(consumer, false);
+        if matches!(consumer, Consumer::Off) {
+            let scope = Snapshot::take(&prepared.history);
+            let revision = prepared.audit_revision.as_ref().expect("off-P1 audit composition");
+            prepared.history.lab.jj_work(["bookmark", "set", RELEASE, "-r", revision.as_str(), "--allow-backwards"]);
+            let members = member_read(&prepared.history, &lab::knives_binary());
+            assert_requested_base(&prepared, consumer, &members);
+            scope.restore();
+        }
+        assert_head_outcome(&prepared, consumer);
+    });
+}
+
+pub(super) fn consumer_inventory() {
+    for (row, consumer) in [
+        ("C1-candidate", Consumer::Audit),
+        ("C2", Consumer::Gate),
+        ("C3-include", Consumer::Include),
+        ("C3-drop", Consumer::Drop),
+        ("C4", Consumer::OldHeld),
+        ("C5", Consumer::Replaced),
+        ("C6", Consumer::Adopt),
+        ("C7", Consumer::Superseded),
+        ("C8", Consumer::Members),
+        ("C9", Consumer::Withdrawal),
+    ] {
+        lab::historical_capture::case(row, || {
+            let prepared = prepare_consumer(consumer, false);
+            assert_head_outcome(&prepared, consumer);
+        });
+    }
+    lab::historical_capture::case("C1-committed", || {
+        let history = fixture(true);
+        let args = history.args().into_iter().map(str::to_owned).collect();
+        let target = history.m1.clone();
+        let prepared = Prepared { history, args, target, expected: 0, audit_revision: None };
+        assert_head_outcome(&prepared, Consumer::Audit);
+    });
+}
+
+fn assert_head_outcome(prepared: &Prepared, consumer: Consumer) {
+    let before = raw_entries(prepared.history.home.path());
+    let bookmarks = lab::visible_commits_and_bookmarks(prepared.history.lab.work_path());
+    let output = invoke_prepared(prepared, &lab::knives_binary());
+    exact(&output, prepared.expected);
+    if prepared.expected == 3 || matches!(consumer, Consumer::Members) {
+        assert_eq!(raw_entries(prepared.history.home.path()), before);
+        assert_eq!(lab::visible_commits_and_bookmarks(prepared.history.lab.work_path()), bookmarks);
+    } else {
+        let commit = commit_at(&prepared.history.lab, RELEASE);
+        let (_, parents) = git_facts(&prepared.history.lab, &commit);
+        let entries = ledger_entries(&prepared.history.home);
+        let recorded = entries.iter().rev().find(|entry| {
+            entry.kind.is_event() && entry.evidence.first().is_some_and(|id| id == commit.as_str())
+        }).expect("actual resulting composition record");
+        let historical = prepared.args.iter().any(|argument| argument == "--predecessor");
+        assert_eq!(recorded.kind, if historical { Kind::Historical } else { Kind::Event });
+        assert_eq!(recorded.historical.is_some(), historical);
+        assert_eq!(recorded.parents.iter().map(|parent| parent.commit.clone()).collect::<Vec<_>>(), parents);
+        if matches!(consumer, Consumer::Drop) {
+            assert!(!parents.contains(&prepared.history.m2.to_string()));
+        }
+    }
+    if matches!(consumer, Consumer::Gate | Consumer::Replaced) {
+        let rendered = text(&output);
+        assert!(rendered.contains("inherited.txt:2") && rendered.contains("kept two"), "{rendered}");
+        assert!(rendered.contains(prepared.history.inherited.short()), "{rendered}");
+    }
+    if matches!(consumer, Consumer::Superseded) {
+        assert!(text(&output).contains("m2.txt") && text(&output).contains("independent m1 addition"), "{}", text(&output));
+    }
+}
+
+fn assert_requested_base(prepared: &Prepared, consumer: Consumer, members: &Value) {
+    let member = members.as_array().expect("member array").iter()
+        .find(|member| member["commit"] == prepared.target.as_str()).expect("requested member was actually read");
+    let expected = if matches!(consumer, Consumer::Mixed) {
+        prepared.history.p1.to_string()
+    } else {
+        let trunk = commit_at(&prepared.history.lab, "main@upstream");
+        lab::git_output(prepared.history.lab.work_path(), [
+            "merge-base", prepared.target.as_str(), trunk.as_str(),
+        ])
+    };
+    assert_eq!(member["fork_point"], expected, "the requested member must use its actual eligible base");
 }

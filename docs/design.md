@@ -745,6 +745,11 @@ not a parent or carrier label. Recorded-write readers, history ordering and
 Ordinary `plain_commits_carrier` and `withdrawn_write` remain Event-only.
 `RecordedCut::lists` and `read_release_in_hand` retain kept members through
 the explicit predecessor as well as ordinary carriers.
+Later ordinary cut/edit/adopt/rebase records retain Event semantics. Their optional
+`inherited_predecessor` stores the same history link without fabricating a Git
+parent. Listing and release-in-hand readers consume it. Ordinary drafts never
+become Historical merely because they retain that link.
+
 
 `release_pins::Pins` is an explicit context for the audit, gate, edit counts,
 advance's old tips, adopt's measure and adopt's superseded tips. It comes from
@@ -765,9 +770,11 @@ carry-forward, overlap and loss-point read uses the selected base unchanged.
 The cut's line-loss diagnostics name the actual listing reference separately
 from the release that lost the line.
 
-The compatibility cost is permanent and fork-wide: v6.1.21 and v6.1.24 do not
-understand Historical entries, so their release-recording commands must refuse
-even for another subject. This is not a universal ref-write fence. An entry
+The compatibility cost is permanent and fork-wide. Knives v6 clients, including
+v6.1.21 and v6.1.24, do not understand Historical entries. Their release-recording
+commands must refuse even for another subject. Each machine sharing the ledger
+must update knives. This is not an all-machines-updated prerequisite or approval gate.
+This is not a universal ref-write fence. An entry
 already visible at the first pass stops recording before preparation or
 publication. An entry arriving between passes can leave an already-pushed
 retention ref, but no successful composition event or named-bookmark move.

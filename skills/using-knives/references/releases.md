@@ -170,14 +170,19 @@ Without it, ordinary unknown-parent refusals remain unchanged.
 The Historical record keeps real parents separate from the inherited predecessor.
 Member-own-line readers use eligible predecessor pins from their own active history.
 The predecessor's inherited members and hand fixes remain separate obligations.
+Later ordinary records remain `kind = "event"`. Their optional
+`inherited_predecessor` retains the history link without adding a Git parent.
+The original Historical entry remains part of the ledger.
+
 Review each refusal against its named member and listing reference. A line charge
 includes its path and lines. A missing object or reference is not a genuine-loss
 classification. Do not use a loss or drop override to fill an evidence gap.
 
-Historical records have a lasting fork-wide compatibility cost. Knives v6.1.21
-and v6.1.24 cannot interpret their kind. Their release-recording commands must
-refuse on that fork, even for another release name or series. Upgrade every writer.
-Do not edit a Historical entry into an ordinary event for an old client.
+Historical records have a permanent fork-wide compatibility cost. Knives v6
+clients, including v6.1.21 and v6.1.24, cannot interpret their kind. Their release
+recording must refuse even for another release name or series. Each machine
+sharing that ledger must update knives. Do not change Historical into Event
+for an older client. There is no all-machines-updated prerequisite.
 
 This does not fence all ref writes. When the unknown entry is present in the
 first recording pass, refusal precedes preparation and publication. When it arrives
@@ -188,76 +193,206 @@ maintenance and tracking keep their actual semantics.
 
 ### Historical recording compatibility probes
 
-Run these outside a shared development pod. Install the matching jj prerequisite
-from the existing CI instructions first. Use only synthetic fixtures and local
-bare repositories. No production or private ledger belongs in this run.
+Run every command in this section outside the shared development pod.
+Use knives CI or an approved builds Job with the repository's matching jj version.
+Keep caches, temporary files and evidence under `/legion/scratch/tmp`.
+Use only public source, synthetic fixtures and local remotes in a public Job.
+Never give that Job a credential or a private ledger.
 
-The ignored CLI probes require actual released binaries. They fail when an input
-is missing or has the wrong version. A normal targeted run does not execute them
-and is not compatibility proof. The between-pass probe exercises v6.1.24's two-pass
-path. The v6.1.21 read and next-write probes remain required separately.
+The scenario executable uses the same `Lab` fixtures for Cargo, head and released
+binaries. `KNIVES_TEST_BINARY` selects the CLI per call. The complete external
+scenario requires both older binaries and all focused controls. Missing inputs,
+wrong versions or wrong digests fail. The normal tests announce their external
+dependencies and do not establish older-client compatibility.
+
+Build the exact source revision supplied by the source owner:
 
 ```sh
-probe=$(mktemp -d /legion/scratch/tmp/knives-historical-probe.XXXXXX) || exit 1
-for version in 6.1.21 6.1.24; do
-  mkdir "$probe/$version" || exit 1
-  curl --fail --location "https://github.com/sjawhar/knives/releases/download/v$version/knives-v$version-linux-x86_64.tar.gz" \
-    --output "$probe/$version/knives-v$version-linux-x86_64.tar.gz" || exit 1
-  curl --fail --location "https://github.com/sjawhar/knives/releases/download/v$version/SHA256SUMS" \
-    --output "$probe/$version/SHA256SUMS" || exit 1
-  (cd "$probe/$version" && sha256sum --check SHA256SUMS) || exit 1
-  tar -xzf "$probe/$version/knives-v$version-linux-x86_64.tar.gz" -C "$probe/$version" || exit 1
+scratch=$(mktemp -d /legion/scratch/tmp/knives-historical.XXXXXX) || exit 1
+export TMPDIR="$scratch/tmp"
+export CARGO_HOME="$scratch/cargo"
+export CARGO_TARGET_DIR="$scratch/target"
+mkdir -p "$TMPDIR" "$CARGO_HOME" "$scratch/head/bin" "$scratch/evidence/external" || exit 1
+SOURCE_SHA=$(git rev-parse HEAD) || exit 1
+cargo test --release --locked --test release_historical_record --no-run \
+  --message-format=json >"$scratch/cargo.jsonl" || exit 1
+HISTORICAL_TEST=$(jq -r \
+  'select(.reason == "compiler-artifact" and .target.name == "release_historical_record" and .executable != null) | .executable' \
+  "$scratch/cargo.jsonl") || exit 1
+test -x "$HISTORICAL_TEST" || exit 1
+cp "$CARGO_TARGET_DIR/release/knives" "$scratch/head/bin/knives" || exit 1
+HEAD_BIN="$scratch/head/bin/knives"
+EVIDENCE="$scratch/evidence"
+sha256sum "$HEAD_BIN" "$HISTORICAL_TEST" || exit 1
+```
+
+Keep Cargo's JSON, the source SHA, toolchain versions and binary digests.
+Copy the head binary before building mutants so a mutant cannot overwrite it.
+Retain generation-pinned Job outputs. Verify their generation and digest after download.
+
+Acquire the older public archives outside the credential-free build Job:
+
+```sh
+OLD_621_DIR="$scratch/old-621"
+OLD_624_DIR="$scratch/old-624"
+mkdir -p "$OLD_621_DIR" "$OLD_624_DIR" || exit 1
+gh release download --repo sjawhar/knives v6.1.21 \
+  --pattern knives-v6.1.21-linux-x86_64.tar.gz --pattern SHA256SUMS \
+  --dir "$OLD_621_DIR" || exit 1
+gh release download --repo sjawhar/knives v6.1.24 \
+  --pattern knives-v6.1.24-linux-x86_64.tar.gz --pattern SHA256SUMS \
+  --dir "$OLD_624_DIR" || exit 1
+test -f "$OLD_621_DIR/knives-v6.1.21-linux-x86_64.tar.gz" || exit 1
+test -f "$OLD_624_DIR/knives-v6.1.24-linux-x86_64.tar.gz" || exit 1
+(cd "$OLD_621_DIR" && sha256sum --check --ignore-missing SHA256SUMS) || exit 1
+(cd "$OLD_624_DIR" && sha256sum --check --ignore-missing SHA256SUMS) || exit 1
+tar -xzf "$OLD_621_DIR/knives-v6.1.21-linux-x86_64.tar.gz" -C "$OLD_621_DIR" || exit 1
+tar -xzf "$OLD_624_DIR/knives-v6.1.24-linux-x86_64.tar.gz" -C "$OLD_624_DIR" || exit 1
+OLD_621="$OLD_621_DIR/knives-v6.1.21-linux-x86_64/bin/knives"
+OLD_624="$OLD_624_DIR/knives-v6.1.24-linux-x86_64/bin/knives"
+"$OLD_621" --version || exit 1
+"$OLD_624" --version || exit 1
+sha256sum "$OLD_621" "$OLD_624" || exit 1
+```
+
+The required extracted binary digests are:
+
+| Version | SHA-256 |
+| --- | --- |
+| v6.1.21 | `43cedcf78ec22ad8fff4fc1b4760b00db60f5104dcf44b16cce473c5cd14b645` |
+| v6.1.24 | `343e583d4af642f9af819b0311fb40824b51cf03205b114fab3e245c46765a93` |
+
+Keep each archive, checksum file, checksum result and version output.
+The fixture executable also checks these extracted binary digests.
+`--ignore-missing` excludes checksum rows for platform archives not downloaded;
+the selected archives must exist, and a failed or empty verification stops.
+Do not substitute a rebuilt binary that only prints the expected version.
+
+The source owner supplies the fourteen focused `.patch` files outside the release
+branch. Set `CONTROL_PATCHES` to that directory. The proof owner builds each
+independently from `SOURCE_SHA`, serially, in disposable source worktrees.
+These commands belong to the proof owner, not a source worker forbidden VCS writes:
+
+```sh
+controls="$scratch/controls"
+mkdir -p "$controls" || exit 1
+printf '[]\n' >"$controls/rows.json" || exit 1
+for patch in "$CONTROL_PATCHES"/*.patch; do
+  test -f "$patch" || exit 1
+  name=${patch##*/}
+  directory="$controls/${name%.patch}"
+  git worktree add --detach "$directory" "$SOURCE_SHA" || exit 1
+  git -C "$directory" apply --recount --unidiff-zero "$patch" || exit 1
+  cargo build --release --locked --manifest-path "$directory/Cargo.toml" || exit 1
+  mkdir -p "$directory/proof-bin" || exit 1
+  cp "$CARGO_TARGET_DIR/release/knives" "$directory/proof-bin/knives" || exit 1
+  binary="$directory/proof-bin/knives"
+  patch_digest=$(sha256sum "$patch") || exit 1
+  patch_digest=${patch_digest%% *}
+  binary_digest=$(sha256sum "$binary") || exit 1
+  binary_digest=${binary_digest%% *}
+  jq --arg name "$name" --arg patch "$patch" --arg patch_sha256 "$patch_digest" \
+    --arg binary "$binary" --arg binary_sha256 "$binary_digest" \
+    '. + [{name: $name, patch: $patch, patch_sha256: $patch_sha256,
+      binary: $binary, binary_sha256: $binary_sha256}]' \
+    "$controls/rows.json" >"$controls/rows.next.json" || exit 1
+  mv "$controls/rows.next.json" "$controls/rows.json" || exit 1
 done
-export KNIVES_TEST_V6_1_21="$probe/6.1.21/knives-v6.1.21-linux-x86_64/bin/knives"
-export KNIVES_TEST_V6_1_24="$probe/6.1.24/knives-v6.1.24-linux-x86_64/bin/knives"
-sha256sum "$KNIVES_TEST_V6_1_21" "$KNIVES_TEST_V6_1_24"
-TMPDIR=/legion/scratch/tmp cargo nextest run --all-targets --all-features --workspace \
-  --run-ignored only -E 'test(historical_actual_)' \
-  --success-output immediate --failure-output immediate
+head_digest=$(sha256sum "$HEAD_BIN") || exit 1
+head_digest=${head_digest%% *}
+jq -n --arg source_sha "$SOURCE_SHA" --arg head_sha256 "$head_digest" \
+  --slurpfile mutants "$controls/rows.json" \
+  '{source_sha: $source_sha, head_sha256: $head_sha256, mutants: $mutants[0]}' \
+  >"$EVIDENCE/external/mutants.json" || exit 1
 ```
 
-Keep each download, checksum result, binary digest, version, command status and
-both output streams. A checksum or download failure stops the procedure. No result
-is established by these instructions. Each old next-write probe must refuse without
-an event or bookmark move. The between-pass probe also records the already-pushed
-retention ref and verifies that no successful event records that write.
+The executable validates every patch and binary digest in `mutants.json`.
+It requires the five P-row patches and the nine C1–C9 patches.
+C10/C11 are deliberately unpinned and use valid legacy controls instead.
+Keep the patches, build logs and manifest with the invocation captures.
+No production option, environment switch or cargo feature disables Pins.
 
-Repeat the non-ignored historical CLI regressions with the released repair binary:
+Run each ordinary case against the frozen head binary:
 
 ```sh
-KNIVES_TEST_BINARY=/absolute/path/to/released/knives TMPDIR=/legion/scratch/tmp \
-  cargo nextest run --all-targets --all-features --workspace \
-  -E 'test(historical_) | test(a_landing_with_no_recorded_write_beside_it_is_refused_whatever_its_bookmark)'
+for CASE in \
+  historical_records_real_topology_and_inherited_provenance \
+  historical_evidence_refusals \
+  historical_pin_eligibility_and_precedence \
+  historical_history_scope_and_legacy_differentials \
+  historical_consumer_inventory \
+  historical_preservation_controls \
+  historical_record_preservation_refusals \
+  historical_recording_state_transitions \
+  historical_old_client_inventory \
+  historical_reader_writer_inventory \
+  historical_report_readers; do
+  KNIVES_TEST_BINARY="$HEAD_BIN" KNIVES_TEST_CAPTURE_DIR="$EVIDENCE/$CASE" \
+    "$HISTORICAL_TEST" --exact "$CASE" --nocapture || exit 1
+done
+KNIVES_TEST_BINARY="$HEAD_BIN" KNIVES_TEST_OLD_621="$OLD_621" \
+  KNIVES_TEST_OLD_624="$OLD_624" KNIVES_TEST_CAPTURE_DIR="$EVIDENCE/external" \
+  "$HISTORICAL_TEST" --exact historical_external_binary_scenarios \
+  --ignored --nocapture || exit 1
 ```
 
-These synthetic probes do not prove recovery of a real history. That proof needs
-the frozen full ledger series, refs and required Git objects, an independent
-per-charge account, isolated destinations and before/after production-ref observations.
-Keep unread evidence and genuine losses refused. A capability release does not
-authorize a production reconstruction or a loss override.
+Every invocation retains its actual argv, cwd, binary identity, complete streams,
+direct exit and before/after entry and ref identities. Independent Git/jj reads
+retain their actual outputs too. A nonlocal rehearsal destination stops the
+runner before knives starts. Do not treat a green libtest line as the evidence.
+Read the command captures and state changes.
+
+The external scenario checks both older clients' reads, transport and each valid
+release operation. It first proves each operation without Historical.
+It then introduces the actual Historical bytes and a later ordinary record.
+The unknown-kind refusal must name the Historical file.
+Only v6.1.24 has the tested between-pass state. Its already-pushed ref can remain
+unrecorded. No v6.1.21 between-pass result is claimed.
+
+After release, compile the same test executable from the reviewed release source.
+Repeat every command with the downloaded release binary as `HEAD_BIN`.
+Rebuild the focused controls from that corresponding source.
+Bind the merge, workflow source, tag, archive digest, attestation and binary digest.
+Capture `gh release view "$RELEASE_TAG" --repo sjawhar/knives --json assets,tagName,targetCommitish`
+and `gh attestation verify "$ARCHIVE" --repo sjawhar/knives --format json`.
+Attest the downloaded archive, not the extracted executable.
+
+These synthetic instructions establish no compatibility or real-history result.
+The proof owner separately brackets every rehearsal batch with complete production
+fork and ledger ref observations through narrowed read-only access.
+Any failed observation or changed production ref fails that batch.
+Private real-history recovery and charge classification remain outside the public Job.
+The approved real-history route first reproduces the original refusal with the
+verified v6.1.23 binary, or reports the explicit v6.1.24 substitution.
+It then runs head P1 and attempts P2 only after P1 succeeds without a loss override.
+A timeout, unread object or genuine loss is not successful recovery.
 
 ### Member-own-line consumer inventory
 
-The following are real CLI regressions, not source inspections. Each paired
-control keeps a structurally readable record and removes Historical pinning.
-It must reach the named reader rather than refuse at an earlier gate.
-These are proof obligations until the tests run on the exact head.
+`historical_consumer_inventory` executes every semantic entry path below.
+`historical_external_binary_scenarios` repeats them and applies focused controls
+on the identical fixture state. The files and tests are proof inputs, not results.
 
-| Reader | Regression | Discriminating control |
-|---|---|---|
-| Cut audit | `historical_cut_audit_uses_eligible_pins_and_has_a_discriminating_legacy_control` | The unpinned cut charges M1 with a changed inherited `fix.txt` line and exits `1`. The pinned cut exits `0` with the same structured parents and loss-reference fields. |
-| Cut composition gate | `historical_gate_and_cut_audit_charge_only_the_members_own_new_loss` | Both cuts refuse the inherited member's newly lost line. Only the unpinned control also charges old M1 for that inherited line. |
-| Edit held bases and edit losses | `historical_advance_and_include_reach_held_base_and_edit_loss_readers` | Advance and include each reach the loss check. Only the unpinned control charges remaining M2 for the inherited line. |
-| Advance superseded-tip losses | The advance row of the same regression | Only the unpinned control additionally charges `M1@<old tip>` for the inherited line. |
-| Adopt held bases | The non-superseded row of `historical_adopt_held_base_and_superseded_tip_losses_use_the_same_context` | The unpinned measure falsely charges M1 and exits `1`. The pinned measure exits `0`. |
-| Adopt superseded-tip losses | The superseded row of the same regression | The unpinned old-tip reading refuses, exit `3`. The pinned reading records with no false old-tip loss. |
+| Row | Consumer | Actual command |
+| --- | --- | --- |
+| C1 | Candidate and committed cut audit | `cut` and explicit Historical `cut --at` |
+| C2 | Composition gate | `cut` / `cut --at` |
+| C3 | New/current held member | `include` and `drop --why 'fixture drop'` |
+| C4 | Replaced old held member | `advance` |
+| C5 | Replaced-tip loss pass | `advance` with a descendant holding the old tip |
+| C6 | Adopt member measure | `adopt integration --why 'fixture resolution'` |
+| C7 | Adopt superseded-tip losses | Adopt after a recorded advance and actual conflict resolution |
+| C8 | Audit through member verification | `members integration --verify` |
+| C9 | Withdrawal's member check | `cut --corrects WRITE` for an abandoned ordinary write |
+| C10 | Deliberately unpinned carriage | `members --carries REV` and `members --census` |
+| C11 | Deliberately unpinned release base | `rebase TARGET` with inherited members retained |
 
-`historical_unread_held_base_stays_unread_in_edit_and_adopt` preserves the
-legacy no-base result through both commands. The eligibility regressions use
-`knives --json release members <name> --verify` to assert actual `fork_point`, charged paths and lines,
-and exit codes. They cover off/on-predecessor rewrites, advances, old tips,
-unrelated descendants, equal and incomparable predecessors, reversed ledger
-order, below-base candidates, withdrawals, other subjects, `read_against` and
-`ledger_as_of` horizons. The first-record regression also uses non-first-parent
-ancestry. A record refuses if its actual member reading cannot start at its
-explicit predecessor, including a predecessor below the ordinary base.
+The P-row comparisons cover off-predecessor rewrites, unrelated descendants,
+below-base and inactive candidates. P5b removes only the ineligible candidate,
+not the separate eligible association. Eligibility precedes precedence.
+P6 alone compares the pre-change binary on a ledger without Historical.
+HL1–HL3 independently refuse a missing kept line, retained fix or new member line
+at the Historical command itself. L1–L7 repeat preservation at the next composition.
+N1 permits only the old client's UnknownKind problem and consequent exit difference.
+N2 checks the newest recorded write's unchecked note in `report.notes`, not findings.
+

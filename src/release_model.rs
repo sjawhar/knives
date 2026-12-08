@@ -3381,6 +3381,9 @@ pub fn read_release_in_hand(
         }
     }
     if let Some(plain) = plain_record {
+        if let Some(predecessor) = &plain.inherited_predecessor {
+            repo.resolve_commit(predecessor.as_str())?;
+        }
         let mut members = Vec::with_capacity(plain.members.len());
         for member in &plain.members {
             if repo.resolve_commit(member.as_str()).is_err()

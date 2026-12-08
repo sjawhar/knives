@@ -74,9 +74,11 @@ fn git(cwd: &Path, home: &Path, args: &[&str], reads: &mut Vec<Value>) -> Result
         .env("HOME", home)
         .output()
         .map_err(|error| error.to_string())?;
+    let binary = binary_identity(Path::new("git"), cwd, home)?;
     reads.push(json!({
         "argv": std::iter::once("git").chain(args.iter().copied()).collect::<Vec<_>>(),
         "cwd": cwd,
+        "binary": binary,
         "exit": output.status.code(),
         "stdout": String::from_utf8_lossy(&output.stdout),
         "stderr": String::from_utf8_lossy(&output.stderr),
@@ -158,6 +160,9 @@ fn snapshot(cwd: &Path, config: &Path, home: &Path) -> Result<Value, String> {
             continue;
         }
         let configuration = git(&repository, home, &["config", "--list", "--show-origin"], &mut reads)?;
+        if configuration.contains(".promisor=true") || configuration.contains("extensions.partialclone=") {
+            return Err("rehearsal requires complete local objects, not lazy acquisition".to_owned());
+        }
         let remotes = git(&repository, home, &["remote"], &mut reads)?;
         let mut destinations = Vec::new();
         for remote in remotes.lines() {
@@ -184,9 +189,11 @@ fn snapshot(cwd: &Path, config: &Path, home: &Path) -> Result<Value, String> {
         .env("HOME", home)
         .output()
         .map_err(|error| error.to_string())?;
+    let jj_binary = binary_identity(Path::new("jj"), cwd, home)?;
     reads.push(json!({
         "argv": ["jj", "bookmark", "list", "--all-remotes", "--ignore-working-copy"],
         "cwd": cwd, "exit": bookmarks.status.code(),
+        "binary": jj_binary,
         "stdout": String::from_utf8_lossy(&bookmarks.stdout),
         "stderr": String::from_utf8_lossy(&bookmarks.stderr),
     }));
@@ -199,6 +206,7 @@ fn snapshot(cwd: &Path, config: &Path, home: &Path) -> Result<Value, String> {
     reads.push(json!({
         "argv": ["jj", "op", "log", "--no-graph", "--limit", "1", "-T", "id", "--ignore-working-copy"],
         "cwd": cwd, "exit": operation.status.code(),
+        "binary": jj_binary,
         "stdout": String::from_utf8_lossy(&operation.stdout),
         "stderr": String::from_utf8_lossy(&operation.stderr),
     }));
@@ -251,7 +259,7 @@ pub fn begin(command: &Command) -> Result<Option<Pending>, String> {
     let root = CASE.with(|case| case.borrow().clone());
     let Some(root) = root else { return Ok(None) };
     let directory = root.join(format!("call-{:06}", NEXT.fetch_add(1, Ordering::Relaxed)));
-    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    std::fs::create_dir(&directory).map_err(|error| error.to_string())?;
     let cwd = command.get_current_dir().ok_or("captured command needs an explicit cwd")?.to_owned();
     let config = command_env(command, "KNIVES_CONFIG_HOME").ok_or("captured command needs a configuration root")?;
     let home = command_env(command, "HOME").ok_or("captured command needs a HOME")?;
@@ -297,7 +305,7 @@ pub fn tool_output(command: &mut Command) -> Result<Output, String> {
     let output = command.output().map_err(|error| error.to_string())?;
     if let Some(root) = root {
         let directory = root.join(format!("tool-{:06}", NEXT.fetch_add(1, Ordering::Relaxed)));
-        std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+        std::fs::create_dir(&directory).map_err(|error| error.to_string())?;
         let cwd = command.get_current_dir().map(Path::to_owned)
             .map_or_else(std::env::current_dir, Ok).map_err(|error| error.to_string())?;
         let home = command_env(command, "HOME")

@@ -28,9 +28,8 @@ use historical_external::{
 };
 
 use historical_cases::{
-    adopt_conflict_keeps_separate_old_tip_reference,
     completed_historical_duplicate, concurrent_historical_duplicate,
-    correction_reads_abandoned_ordinary_write, drop_reads_current_members,
+    correction_reads_abandoned_ordinary_write,
     durable_fields_and_current_stamping, publication_tags,
     historical_command_omission_variants, inherited_updates_and_independent_machine,
     missing_evidence_objects,
@@ -347,14 +346,6 @@ fn replace_event(home: &TempDir, original: &Entry, changed: &Entry) {
     ledger.append(changed).expect("encode fixture event");
 }
 
-/// Keep a structurally readable record so the control reaches the real consumer.
-fn legacy(home: &TempDir, event: &Entry) -> Entry {
-    let mut unpinned = event.clone();
-    unpinned.kind = Kind::Event;
-    unpinned.historical = None;
-    replace_event(home, event, &unpinned);
-    unpinned
-}
 
 /// Only intentionally ambiguous/inactive read cases need an encoded fixture.
 /// The recorded commit, real parents and tree are still actual Git objects.
@@ -663,18 +654,7 @@ fn historical_clone_retains_members_fixes_and_new_member_obligations() {
 }
 
 fn historical_off_predecessor_rewrite_matches_the_legacy_audit_exactly() {
-    let history = fixture(false);
-    let event = history.record();
-    history.lab.jj_work([
-        "rebase", "-r", M1, "-d", "main@origin", "--ignore-immutable",
-    ]);
-    let rewritten = commit_at(&history.lab, M1);
-    compose(&history.lab, &[rewritten.as_str(), history.m2.as_str()], &[]);
-    let pinned = history.audit(&rewritten);
-    assert_eq!(pinned.1["fork_point"], commit_at(&history.lab, "main@upstream").as_str());
-    let unpinned = legacy(&history.home, &event);
-    assert_eq!(history.audit(&rewritten), pinned);
-    replace_event(&history.home, &unpinned, &event);
+    historical_external::ineligible_control_head("P1", false);
 }
 
 fn historical_on_predecessor_rewrite_advance_and_old_tip_keep_the_pin() {
@@ -695,22 +675,7 @@ fn historical_on_predecessor_rewrite_advance_and_old_tip_keep_the_pin() {
 }
 
 fn historical_unassociated_descendant_and_no_historical_match_legacy_readings() {
-    let history = fixture(false);
-    let event = history.record();
-    let unrelated = on(
-        &history.lab,
-        "feat/unrelated",
-        &[history.p1.as_str()],
-        &[("unrelated.txt", "unrelated\n")],
-    );
-    compose(&history.lab, &[unrelated.as_str(), history.m2.as_str()], &[]);
-    let pinned = history.audit(&unrelated);
-    assert_eq!(pinned.1["fork_point"], commit_at(&history.lab, "main@upstream").as_str());
-    legacy(&history.home, &event);
-    assert_eq!(history.audit(&unrelated), pinned);
-    let before = ledger_entries(&history.home);
-    history.audit(&unrelated);
-    assert_eq!(ledger_entries(&history.home), before);
+    historical_external::ineligible_control_head("P3", true);
 }
 
 fn historical_equal_predecessors_and_below_base_exact_do_not_hide_eligible_succession() {
@@ -817,152 +782,9 @@ fn historical_withdrawn_and_other_subject_records_cannot_pin() {
     }
 }
 
-fn historical_gate_and_cut_audit_charge_only_the_members_own_new_loss() {
-    let history = fixture(false);
-    let event = history.record();
-    lab::extend_branch(&history.lab, M1, "advanced.txt", "advanced\n");
-    let advanced = commit_at(&history.lab, M1);
-    let omitted = compose(
-        &history.lab,
-        &[history.p2.as_str(), advanced.as_str(), history.m2.as_str()],
-        &[("inherited.txt", "kept one\n")],
-    );
-    publish(&history.lab);
-    publication(&history.lab, &history.home, &omitted);
-    let pinned = history.untouched(&["cut"]);
-    assert!(text(&pinned).contains("kept two"), "{}", text(&pinned));
-    assert!(text(&pinned).contains(history.inherited.short()), "{}", text(&pinned));
-    assert!(
-        !text(&pinned).contains(&format!("    {M1}@{}:", history.m1.short())),
-        "P1 content charged to the historical member: {}",
-        text(&pinned)
-    );
-    let unpinned = legacy(&history.home, &event);
-    let control = history.untouched(&["cut"]);
-    assert!(text(&control).contains(history.m1.short()), "{}", text(&control));
-    assert!(text(&control).contains("kept two"), "{}", text(&control));
-    assert_ne!(text(&control), text(&pinned), "control did not reach the gate");
-    replace_event(&history.home, &unpinned, &event);
-}
 
-fn historical_advance_and_include_reach_held_base_and_edit_loss_readers() {
-    for include in [false, true] {
-        let history = fixture(false);
-        let event = history.record();
-        let branch = if include { "feat/delete" } else { M1 };
-        let parents = if include {
-            vec![history.m1.as_str(), history.m2.as_str()]
-        } else {
-            vec![M1]
-        };
-        on(
-            &history.lab,
-            branch,
-            &parents,
-            &[("inherited.txt", "kept one\n"), ("edit.txt", "edit\n")],
-        );
-        let args = if include { vec!["include", branch] } else { vec!["advance", branch] };
-        let pinned = history.untouched(&args);
-        assert!(text(&pinned).contains("kept two"), "{}", text(&pinned));
-        assert!(text(&pinned).contains(INHERITED), "{}", text(&pinned));
-        let unpinned = legacy(&history.home, &event);
-        let control = history.untouched(&args);
-        let own_charge = format!("inherited.txt would lose {M2}'s lines");
-        assert!(!text(&pinned).contains(&own_charge), "{}", text(&pinned));
-        assert!(text(&control).contains(&own_charge), "{}", text(&control));
-        if !include {
-            let old_tip_charge = format!("inherited.txt would lose {M1}@{}'s lines", history.m1.short());
-            assert!(!text(&pinned).contains(&old_tip_charge), "{}", text(&pinned));
-            assert!(text(&control).contains(&old_tip_charge), "{}", text(&control));
-        }
-        replace_event(&history.home, &unpinned, &event);
-    }
-}
 
-fn historical_adopt_held_base_and_superseded_tip_losses_use_the_same_context() {
-    for superseded in [false, true] {
-        let history = fixture(false);
-        let event = history.record();
-        if superseded {
-            lab::extend_branch(&history.lab, M1, "advanced.txt", "advanced\n");
-            ran(&run(&history.lab, &history.home, &["advance", M1]));
-            assert!(ledger_entries(&history.home).iter().any(|entry| {
-                entry.loss_references.contains(&history.m1.to_string())
-            }));
-        }
-        lab::edit_by_hand(&history.lab, RELEASE, &[("fix.txt", "reviewed replacement fix\n")]);
-        let original_commit = commit_at(&history.lab, RELEASE);
-        let original_entries = ledger_entries(&history.home);
-        let unpinned = legacy(&history.home, &event);
-        let control = run(&history.lab, &history.home, &["adopt", RELEASE, "--why", "consumer probe"]);
-        if superseded {
-            assert_eq!(control.status.code(), Some(3), "{}", text(&control));
-            assert!(text(&control).contains(history.m1.short()), "{}", text(&control));
-        } else {
-            assert_eq!(control.status.code(), Some(1), "{}", text(&control));
-            assert!(
-                text(&control).contains(M1) && text(&control).contains("fix.txt"),
-                "control missed adopt's held-base reader: {}",
-                text(&control)
-            );
-        }
-        replace_event(&history.home, &unpinned, &event);
-        if !superseded {
-            let ledger = Ledger::at(history.home.path().join("ledger/demo"));
-            for (path, entry) in ledger.entry_reads().expect("entries") {
-                let entry = entry.expect("entry");
-                if !original_entries.contains(&entry) && entry.text.starts_with("edited ") {
-                    std::fs::remove_file(path).expect("remove only the control adopt");
-                }
-            }
-        }
-        history.lab.jj_work([
-            "bookmark", "set", RELEASE, "-r", original_commit.as_str(), "--allow-backwards",
-        ]);
-        let pinned = run(&history.lab, &history.home, &["adopt", RELEASE, "--why", "consumer probe"]);
-        ran(&pinned);
-        assert!(!text(&pinned).contains(&format!("{M1}: 1 of")), "{}", text(&pinned));
-        assert_ne!(pinned.status.code(), control.status.code());
-    }
-}
 
-fn historical_cut_audit_uses_eligible_pins_and_has_a_discriminating_legacy_control() {
-    let history = fixture_with_member_fix(false, true);
-    let event = history.record();
-    history.lab.jj_work(["bookmark", "forget", "--include-remotes", RELEASE]);
-    let unpinned = legacy(&history.home, &event);
-    let before = ledger_entries(&history.home);
-    let control = run(&history.lab, &history.home, &["cut"]);
-    assert_eq!(control.status.code(), Some(1), "{}", text(&control));
-    assert!(text(&control).contains(M1), "{}", text(&control));
-    assert!(
-        text(&control).contains("fix.txt"),
-        "the control did not reach the audit's changed inherited line: {}",
-        text(&control)
-    );
-    let control_event = ledger_entries(&history.home)
-        .into_iter()
-        .find(|entry| !before.contains(entry))
-        .expect("control cut event");
-    let ledger = Ledger::at(history.home.path().join("ledger/demo"));
-    for (path, entry) in ledger.entry_reads().expect("entries") {
-        if entry.expect("entry") == control_event {
-            std::fs::remove_file(path).expect("remove only the control cut");
-        }
-    }
-    history.lab.jj_work(["bookmark", "forget", "--include-remotes", RELEASE]);
-    replace_event(&history.home, &unpinned, &event);
-    let pinned = run(&history.lab, &history.home, &["cut"]);
-    assert_eq!(pinned.status.code(), Some(0), "{}", text(&pinned));
-    let pinned_event = ledger_entries(&history.home)
-        .into_iter()
-        .rev()
-        .find(|entry| entry.kind.is_event() && entry.text.starts_with("cut "))
-        .expect("pinned cut event");
-    assert_eq!(pinned_event.parents, control_event.parents);
-    assert_eq!(pinned_event.fix_files, control_event.fix_files);
-    assert_eq!(pinned_event.loss_references, control_event.loss_references);
-}
 
 fn historical_off_predecessor_rewrites_still_hold_kept_members_and_hand_fixes() {
     for (file, content, charge) in [
@@ -991,40 +813,39 @@ fn historical_off_predecessor_rewrites_still_hold_kept_members_and_hand_fixes() 
 fn historical_a_new_line_loss_is_not_hidden_by_an_already_accounted_loss() {
     let history = fixture(false);
     history.record();
-    let accounted = compose(
-        &history.lab,
-        &[history.p2.as_str(), history.m1.as_str()],
-        &[("m1.txt", "m1 one\n")],
-    );
-    publish(&history.lab);
-    publication(&history.lab, &history.home, &accounted);
-    ran(&run(
-        &history.lab,
-        &history.home,
-        &["cut", "--allow-loss", "fixture review: retire only m1 two"],
-    ));
+    lab::extend_branch(&history.lab, INHERITED, "kept-update.txt", "recorded K update\n");
+    ran(&run(&history.lab, &history.home, &["advance", INHERITED]));
+    lab::edit_by_hand(&history.lab, RELEASE, &[("m1.txt", "m1 one\n")]);
+    let reviewed = run(&history.lab, &history.home, &[
+        "adopt", RELEASE, "--why", "fixture review accounts for m1 two",
+    ]);
+    assert_eq!(reviewed.status.code(), Some(1), "{}", text(&reviewed));
+    let accounted = commit_at(&history.lab, RELEASE);
+    assert_eq!(lab::file_at_revision(&history.lab, accounted.as_str(), "m1.txt"), "m1 one\n");
     lab::extend_branch(&history.lab, M1, "advanced.txt", "advanced\n");
-    let advanced = commit_at(&history.lab, M1);
+    ran(&run(&history.lab, &history.home, &["advance", M1]));
+    let updated = commit_at(&history.lab, RELEASE);
+    history.lab.branch("feat/next", "next.txt", "next composition\n");
     let repeat = compose(
         &history.lab,
-        &[accounted.as_str(), advanced.as_str(), history.m2.as_str()],
+        &[updated.as_str(), history.p2.as_str(), "feat/next"],
         &[("m1.txt", "m1 one\n")],
     );
     publish(&history.lab);
     publication(&history.lab, &history.home, &repeat);
-    ran(&run(&history.lab, &history.home, &["cut"]));
+    ran(&run(&history.lab, &history.home, &["cut", "--at", repeat.as_str()]));
     let newly_lost = compose(
         &history.lab,
-        &[repeat.as_str(), advanced.as_str(), history.m2.as_str()],
+        &[repeat.as_str(), "feat/next"],
         &[("m1.txt", "")],
     );
     publish(&history.lab);
     publication(&history.lab, &history.home, &newly_lost);
-    let output = history.untouched(&["cut"]);
+    let output = history.untouched(&["cut", "--at", newly_lost.as_str()]);
     let out = text(&output);
     assert!(out.contains("m1 one") && out.contains("m1.txt:1"), "{out}");
-    assert!(out.contains(repeat.short()), "actual listing reference missing: {out}");
-    assert!(!out.contains("added line lost ‹m1 two›"), "loss charged twice: {out}");
+    assert!(out.contains(repeat.short()), "actual newest listing reference missing: {out}");
+    assert!(!out.contains("added line lost ‹m1 two›"), "the already-accounted line was charged twice: {out}");
 }
 
 fn historical_out_of_horizon_records_cannot_hide_a_member_line() {
@@ -1067,44 +888,38 @@ fn historical_out_of_horizon_records_cannot_hide_a_member_line() {
 fn historical_unread_listing_reference_is_distinct_from_a_new_line_loss() {
     let history = fixture(false);
     history.record();
-    lab::extend_branch(&history.lab, M1, "advance-one.txt", "one\n");
-    ran(&run(&history.lab, &history.home, &["advance", M1]));
+    lab::extend_branch(&history.lab, INHERITED, "inherited.txt", "kept one\nkept two\nkept three\n");
+    ran(&run(&history.lab, &history.home, &["advance", INHERITED]));
+    history.lab.branch("feat/listing", "listing.txt", "listing member\n");
+    ran(&run(&history.lab, &history.home, &["include", "feat/listing"]));
     let listing = commit_at(&history.lab, RELEASE);
-    lab::extend_branch(&history.lab, M1, "advance-two.txt", "two\n");
+    lab::extend_branch(&history.lab, M1, "advance-one.txt", "one\n");
     ran(&run(&history.lab, &history.home, &["advance", M1]));
     let newest = commit_at(&history.lab, RELEASE);
     history.lab.branch("feat/control", "control.txt", "control\n");
-    compose(
+    let subject = compose(
         &history.lab,
         &[newest.as_str(), history.p2.as_str(), "feat/control"],
         &[("m1.txt", "m1 one\n")],
     );
     publish(&history.lab);
+    publication(&history.lab, &history.home, &subject);
     lab::unpublish(&history.lab, &listing);
     let clone = lab::own_store_clone(&history.lab, "missing-listing");
     ran(&lab::knives_sync(&history.lab, &history.home, &clone));
-    assert!(
-        knives::jj::Repo::open(&clone)
-            .expect("open independent clone")
-            .resolve_commit(listing.as_str())
-            .is_err(),
-        "fixture unexpectedly holds the missing reference"
-    );
+    let opened = knives::jj::Repo::open(&clone).expect("open independent clone");
+    assert!(opened.resolve_commit(listing.as_str()).is_err(), "fixture unexpectedly holds the missing reference");
+    assert!(opened.resolve_commit(history.m1.as_str()).is_ok(), "the member must remain readable; only its newest listing is missing");
     let before = ledger_entries(&history.home);
-    let output = lab::release_command(
-        &history.lab,
-        &history.home,
-        ReleaseOutput::Text,
-        &["cut"],
-    )
-    .current_dir(&clone)
-    .captured_output()
-    .expect("cut with unread listing");
+    let bookmarks = lab::visible_commits_and_bookmarks(&clone);
+    let output = lab::release_command(&history.lab, &history.home, ReleaseOutput::Text, &["cut"])
+        .current_dir(&clone).captured_output().expect("cut with unread listing");
     let out = text(&output);
     assert_eq!(output.status.code(), Some(3), "{out}");
     assert!(out.contains(history.m1.short()) && out.contains(listing.short()), "{out}");
     assert!(out.contains("does not hold") && out.contains("fetch"), "{out}");
     assert_eq!(ledger_entries(&history.home), before);
+    assert_eq!(lab::visible_commits_and_bookmarks(&clone), bookmarks);
 }
 
 /// Save full streams and status for external binary evidence, not a prose verdict.
@@ -1345,45 +1160,32 @@ fn historical_off_predecessor_evidence_cannot_create_a_false_succession_ambiguit
     compose(&history.lab, &[advanced.as_str(), history.m2.as_str()], &[]);
     let pinned = history.audit(&advanced);
     assert_eq!(pinned.1["fork_point"], q.as_str());
-    legacy(&history.home, &first);
-    assert_eq!(history.audit(&advanced), pinned);
 }
 
 fn historical_an_unread_member_names_the_object_not_invented_lost_lines() {
     let history = fixture(false);
     history.record();
-    history.lab.jj_work([
-        "rebase", "-r", M1, "-d", "main@origin", "--ignore-immutable",
-    ]);
+    lab::extend_branch(&history.lab, INHERITED, "inherited.txt", "kept one\nkept two\nkept three\n");
+    ran(&run(&history.lab, &history.home, &["advance", INHERITED]));
+    lab::extend_branch(&history.lab, M1, "advanced.txt", "advanced member\n");
+    let member = commit_at(&history.lab, M1);
+    ran(&run(&history.lab, &history.home, &["advance", M1]));
+    let current = commit_at(&history.lab, RELEASE);
     history.lab.branch("feat/new", "new.txt", "new\n");
-    ran(&run(&history.lab, &history.home, &["include", "feat/new"]));
+    let subject = compose(&history.lab, &[current.as_str(), history.p2.as_str(), "feat/new"], &[]);
     publish(&history.lab);
-    lab::unpublish(&history.lab, &history.p2);
-    let clone = lab::own_store_clone(&history.lab, "missing-member");
-    ran(&lab::knives_sync(&history.lab, &history.home, &clone));
-    assert!(
-        knives::jj::Repo::open(&clone)
-            .expect("open independent clone")
-            .resolve_commit(history.m1.as_str())
-            .is_err(),
-        "fixture unexpectedly holds the unread member"
-    );
+    publication(&history.lab, &history.home, &subject);
+    historical_cases::remove_required_object(&history, member.as_str());
     let before = ledger_entries(&history.home);
-    let output = lab::release_command(
-        &history.lab,
-        &history.home,
-        ReleaseOutput::Text,
-        &["cut"],
-    )
-    .current_dir(&clone)
-    .captured_output()
-    .expect("cut with unread member");
+    let bookmarks = lab::visible_commits_and_bookmarks(history.lab.work_path());
+    let output = run(&history.lab, &history.home, &["cut", "--at", subject.as_str()]);
     let out = text(&output);
     assert_eq!(output.status.code(), Some(3), "{out}");
-    assert!(out.contains(history.m1.short()), "{out}");
+    assert!(out.contains(member.short()), "{out}");
     assert!(out.contains("not known to this repository"), "{out}");
-    assert!(!out.contains("added line lost ‹m1 two›"), "{out}");
+    assert!(!out.contains("added line lost"), "an otherwise complete tree has no proven lost line: {out}");
     assert_eq!(ledger_entries(&history.home), before);
+    assert_eq!(lab::visible_commits_and_bookmarks(history.lab.work_path()), bookmarks);
 }
 
 fn historical_a_below_base_predecessor_cannot_be_recorded_as_the_reading_base() {
@@ -1615,6 +1417,7 @@ fn historical_pin_eligibility_and_precedence() {
         ("P2", historical_on_predecessor_rewrite_advance_and_old_tip_keep_the_pin),
         ("P3", historical_unassociated_descendant_and_no_historical_match_legacy_readings),
         ("P4-P10", historical_unique_highest_and_incomparable_predecessors_ignore_ledger_order),
+        ("P10-exact-over-higher-succession", historical_exact_precedes_higher_succession),
         ("P5-P7", historical_equal_predecessors_and_below_base_exact_do_not_hide_eligible_succession),
         ("P5-evidence", historical_a_below_base_predecessor_cannot_be_recorded_as_the_reading_base),
         ("P9", historical_pending_first_record_uses_non_first_parent_predecessor),
@@ -1635,25 +1438,14 @@ fn historical_history_scope_and_legacy_differentials() {
 
 #[test]
 fn historical_consumer_inventory() {
-    inventory("C1-C11", &[
-        ("C1-candidate", historical_cut_audit_uses_eligible_pins_and_has_a_discriminating_legacy_control),
-        ("C1-committed", historical_records_real_parents_tree_predecessor_and_inherited_members),
-        ("C2", historical_gate_and_cut_audit_charge_only_the_members_own_new_loss),
-        ("C3-include-C4-C5", historical_advance_and_include_reach_held_base_and_edit_loss_readers),
-        ("C3-drop", drop_reads_current_members),
-        ("C6", historical_adopt_held_base_and_superseded_tip_losses_use_the_same_context),
-        ("C7", adopt_conflict_keeps_separate_old_tip_reference),
-        ("C8", durable_fields_and_current_stamping),
-        ("C9", correction_reads_abandoned_ordinary_write),
-        ("C10-C11", unpinned_carriage_and_release_rebase),
-    ]);
-    eprintln!("Focused same-ledger site mutants are required by historical_external_binary_scenarios");
+    historical_external::consumer_inventory();
+    lab::historical_capture::case("C10-C11", unpinned_carriage_and_release_rebase);
 }
 
 #[test]
 fn historical_preservation_controls() {
     inventory("L1-L7", &[
-        ("L1-L3-clones", historical_clone_retains_members_fixes_and_new_member_obligations),
+        ("L1-L3-clones", inherited_updates_and_independent_machine),
         ("L4-L5", historical_a_new_line_loss_is_not_hidden_by_an_already_accounted_loss),
         ("L6-member", historical_an_unread_member_names_the_object_not_invented_lost_lines),
         ("L6-listing", historical_unread_listing_reference_is_distinct_from_a_new_line_loss),
@@ -1728,4 +1520,47 @@ fn historical_external_binary_scenarios() {
     lab::historical_capture::case("P6-legacy-comparison", || legacy_differential(&external.old_624));
     lab::historical_capture::case("N1-head-old-comparison", || status_legacy_comparison(&external.old_624));
     focused_mutant_comparisons(&external);
+}
+
+fn historical_exact_precedes_higher_succession() {
+    let history = fixture(false);
+    let original = history.record();
+    let higher = on(&history.lab, "feat/higher-base", &[history.p1.as_str()], &[("priority.txt", "priority line\n")]);
+    let ancestor = on(&history.lab, "feat/ancestor", &[higher.as_str()], &[("ancestor.txt", "ancestor\n")]);
+    let tip = on(&history.lab, "feat/exact-tip", &[ancestor.as_str(), history.m1.as_str()], &[("tip.txt", "tip\n")]);
+    let exact = compose(&history.lab, &[tip.as_str(), history.m2.as_str()], &[]);
+    publish(&history.lab);
+    publication(&history.lab, &history.home, &exact);
+    let tree = git_tree(&history.lab, &exact);
+    ran(&run(&history.lab, &history.home, &[
+        "cut", "--at", exact.as_str(), "--predecessor", history.p1.as_str(),
+        "--member", tip.as_str(), "--member", history.m2.as_str(), "--tree", &tree,
+    ]));
+    let exact_event = ledger_entries(&history.home).into_iter().find(|entry| {
+        entry.kind == Kind::Historical && entry.evidence.first() == Some(&exact.to_string())
+    }).expect("actual exact-association record");
+    lab::edit_by_hand(&history.lab, RELEASE, &[("priority.txt", "")]);
+    let reviewed = run(&history.lab, &history.home, &[
+        "adopt", RELEASE, "--why", "fixture reviewed priority-line loss",
+    ]);
+    assert_eq!(reviewed.status.code(), Some(1), "{}", text(&reviewed));
+    let current = commit_at(&history.lab, RELEASE);
+    let other = on(&history.lab, "feat/other-higher", &[higher.as_str()], &[("other.txt", "other\n")]);
+    let succession = compose(&history.lab, &[ancestor.as_str(), other.as_str()], &[]);
+    // Reader-only union of independently recorded histories. The evidence
+    // records true Git parents/trees, and no timestamp cutoff may discard it.
+    let succession_event = extra_event(&history, &original, &succession, &higher,
+        &[&ancestor, &other], "2001-01-01T00:00:00Z");
+    history.lab.jj_work(["bookmark", "set", RELEASE, "-r", current.as_str(), "--allow-backwards"]);
+    for reversed in [false, true] {
+        if reversed {
+            reverse_stamps(&history.home, &exact_event, &succession_event);
+        }
+        let (status, reading) = history.audit(&tip);
+        assert_eq!(status, 1);
+        assert_eq!(reading["fork_point"], history.p1.as_str(), "eligible exact must beat the higher succession predecessor");
+        assert!(reading["lost"].as_array().expect("lost lines").iter().any(|line| {
+            line["path"] == "priority.txt" && line["line"] == 1 && line["text"] == "priority line"
+        }), "{reading}");
+    }
 }
