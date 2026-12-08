@@ -1959,4 +1959,3 @@ fn an_include_that_puts_back_a_removal_from_an_added_files_history_is_refused() 
     );
     assert!(out.contains(&remedy_line()), "{out}");
 }
-

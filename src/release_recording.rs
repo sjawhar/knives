@@ -25,11 +25,7 @@ pub(crate) fn preserve_inherited_fixes<'a>(
     use knives::commands::release::{self, FixReference};
 
     let tips = opened.bookmark_tips()?;
-    let writes = knives::release_model::series_writes(
-        ledger,
-        &fork.entry.release_scheme(),
-        None,
-    );
+    let writes = knives::release_model::series_writes(ledger, &fork.entry.release_scheme(), None);
     let fixes = release::adopted_fixes(opened, fork.entry, (ledger, &tips), &writes)?;
     let check = release::uncarried_recorded_fixes(
         opened,
@@ -48,9 +44,8 @@ pub(crate) fn preserve_inherited_fixes<'a>(
         );
     }
     let measured = |path: &String| {
-        reviewed.is_some_and(|changes| {
-            changes.resolved.contains(path) || changes.beyond.contains(path)
-        })
+        reviewed
+            .is_some_and(|changes| changes.resolved.contains(path) || changes.beyond.contains(path))
     };
     for fix in check.dropped_fixes {
         for file in fix.files {

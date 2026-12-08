@@ -1007,24 +1007,20 @@ fn apply_edit(
     // built on it that the candidate lacks, beside R11's count of the new
     // tip: they join its losses, and the tips become loss references.
     let mut baseline = None;
-    let references = match replaced_tip_losses(
-        context,
-        &candidate,
-        (&provenance, done),
-        &mut baseline,
-    )? {
-        Ok(tips) => {
-            bases.extend(tips.readings);
-            losses.extend(tips.losses);
-            tips.references
-        }
-        Err(refusal) => {
-            for line in refusal.into_iter().chain(bases) {
-                println!("{line}");
+    let references =
+        match replaced_tip_losses(context, &candidate, (&provenance, done), &mut baseline)? {
+            Ok(tips) => {
+                bases.extend(tips.readings);
+                losses.extend(tips.losses);
+                tips.references
             }
-            return Ok(Exit::Incomplete);
-        }
-    };
+            Err(refusal) => {
+                for line in refusal.into_iter().chain(bases) {
+                    println!("{line}");
+                }
+                return Ok(Exit::Incomplete);
+            }
+        };
     let (inherited_losses, inherited_readings) =
         inherited_edit_losses(context, &candidate, (&provenance, done), &mut baseline)?;
     bases.extend(inherited_readings);
@@ -1512,9 +1508,9 @@ fn inherited_edit_losses<'a>(
                 write.name,
                 release::UNREAD_REFERENCE
             ),
-            release::MemberReference::Unlisted => anyhow::bail!(
-                "kept member {member} has no recorded listing reference"
-            ),
+            release::MemberReference::Unlisted => {
+                anyhow::bail!("kept member {member} has no recorded listing reference")
+            }
         }
         losses.extend(tip_losses(label, &lines));
     }

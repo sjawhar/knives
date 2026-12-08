@@ -344,7 +344,9 @@ impl<'l> PublishedNotes<'l> {
         note.evidence.iter().any(|evidence| {
             let evidence = evidence.trim();
             evidence.len() >= 7
-                && evidence.chars().all(|character| character.is_ascii_hexdigit())
+                && evidence
+                    .chars()
+                    .all(|character| character.is_ascii_hexdigit())
                 && commit
                     .as_str()
                     .get(..evidence.len())
@@ -2796,8 +2798,7 @@ pub fn gather_members(
     let historical = if verify
         && crate::release_model::recorded_write_events(ledger, release.as_str()).any(
             |(event, _)| event.kind == Kind::Historical || event.inherited_predecessor.is_some(),
-        )
-    {
+        ) {
         let base = trunk
             .as_ref()
             .map(|trunk| members_base(opened, &commit, trunk))
@@ -5255,7 +5256,9 @@ impl jj::CompositionTree for CutSubject<'_> {
         resolution: &CommitId,
     ) -> Result<Vec<String>, jj::JjError> {
         match self {
-            Self::Candidate(candidate) => candidate.uncarried_resolution_paths(baseline, resolution),
+            Self::Candidate(candidate) => {
+                candidate.uncarried_resolution_paths(baseline, resolution)
+            }
             Self::Committed(cut) => repo.uncarried_resolution_paths(baseline, resolution, cut),
         }
     }
@@ -5351,8 +5354,7 @@ pub fn audit_cut(
         let base = match trunk_parent_base {
             Some(base) => base.clone(),
             None => {
-                let ordinary =
-                    unpinned_member_base(&opened, tip, (parents.as_slice(), &context))?;
+                let ordinary = unpinned_member_base(&opened, tip, (parents.as_slice(), &context))?;
                 context
                     .pins
                     .member_base(&opened, (tip, context.upstream_trunk), &ordinary)?

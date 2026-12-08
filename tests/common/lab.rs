@@ -835,8 +835,7 @@ pub fn start_command(lab: &Lab, home: &tempfile::TempDir, branch: &str) -> Comma
 
 /// Run `knives start <branch> --repo demo --why test` from the work checkout.
 pub fn knives_start(lab: &Lab, home: &tempfile::TempDir, branch: &str) -> std::process::Output {
-    historical_capture::output(&mut start_command(lab, home, branch))
-        .expect("run knives start")
+    historical_capture::output(&mut start_command(lab, home, branch)).expect("run knives start")
 }
 
 /// Run the knives binary's release command for the `demo` repo in `lab`.
@@ -1140,8 +1139,10 @@ pub fn knives_command_with_binary(
 
 /// A released-binary rehearsal can use the same real CLI fixtures.
 pub fn knives_binary() -> PathBuf {
-    std::env::var_os("KNIVES_TEST_BINARY")
-        .map_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_knives")), PathBuf::from)
+    std::env::var_os("KNIVES_TEST_BINARY").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_knives")),
+        PathBuf::from,
+    )
 }
 
 /// [`knives_command`] from the lab's work checkout, run to completion.

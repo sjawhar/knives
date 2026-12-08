@@ -425,7 +425,11 @@ impl Replaced {
         let kept_members = if inherited_predecessor.is_some() {
             knives::release_model::recorded_write_members(event, &held.name)
                 .into_iter()
-                .filter(|member| !parents.iter().any(|parent| parent.commit == member.as_str()))
+                .filter(|member| {
+                    !parents
+                        .iter()
+                        .any(|parent| parent.commit == member.as_str())
+                })
                 .collect()
         } else {
             Vec::new()
@@ -958,7 +962,13 @@ fn measure<'a>(
         // The commit holds the member as a parent; on the trunk's
         // first-parent line its other parents give the member its base.
         let change_base = held.opened.change_base(tip, &trunk)?;
-        let base = HeldBase::read(&held.opened, (tip, &trunk), change_base, &held.parents, &pins)?;
+        let base = HeldBase::read(
+            &held.opened,
+            (tip, &trunk),
+            change_base,
+            &held.parents,
+            &pins,
+        )?;
         bases.extend(base.line(member, &held.name));
         if let Some(base) = base.into_commit() {
             forked.push((member.as_str(), tip, base));
@@ -971,12 +981,7 @@ fn measure<'a>(
         losses: kept_losses,
         readings: kept_readings,
     } = kept_member_losses(adopting, (&members, &trunk), &pins, &mut baseline)?;
-    let tip_losses = superseded_tip_losses(
-        adopting,
-        (&provenance, &trunk),
-        &pins,
-        &mut baseline,
-    )?;
+    let tip_losses = superseded_tip_losses(adopting, (&provenance, &trunk), &pins, &mut baseline)?;
     if (!tip_losses.is_empty() || !kept_losses.is_empty()) && allow_loss.is_none() {
         if !tip_losses.is_empty() {
             println!(

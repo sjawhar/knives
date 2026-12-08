@@ -355,12 +355,7 @@ pub trait CompositionTree {
         resolution: &CommitId,
     ) -> Result<Vec<String>, JjError>;
 
-    fn same_path_value(
-        &self,
-        repo: &Repo,
-        other: &CommitId,
-        path: &str,
-    ) -> Result<bool, JjError>;
+    fn same_path_value(&self, repo: &Repo, other: &CommitId, path: &str) -> Result<bool, JjError>;
 
     fn reference_hold(
         &self,

@@ -6,7 +6,9 @@
 use crate::ids::CommitId;
 use crate::jj::Repo;
 use crate::ledger::{Entry, Kind};
-use crate::release_model::{CompositionBaseline, MemberSuccession, Relation, recorded_write_events};
+use crate::release_model::{
+    CompositionBaseline, MemberSuccession, Relation, recorded_write_events,
+};
 
 #[derive(Debug)]
 struct Pin {
@@ -100,9 +102,9 @@ impl Pins {
             {
                 continue;
             }
-            let succession = match succession.get_or_insert_with(|| {
-                MemberSuccession::of(repo, std::slice::from_ref(trunk), tip)
-            }) {
+            let succession = match succession
+                .get_or_insert_with(|| MemberSuccession::of(repo, std::slice::from_ref(trunk), tip))
+            {
                 Ok(succession) => succession,
                 Err(error) => return Err(anyhow::anyhow!("{error}")),
             };
@@ -117,11 +119,7 @@ impl Pins {
                 }
             }
         }
-        let candidates = if exact.is_empty() {
-            successors
-        } else {
-            exact
-        };
+        let candidates = if exact.is_empty() { successors } else { exact };
         if candidates.is_empty() {
             return Ok(None);
         }

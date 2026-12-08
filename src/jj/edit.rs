@@ -395,12 +395,7 @@ impl super::CompositionTree for EditCandidate<'_> {
         super::uncarried_change(&mut self.tx, (base, &resolution), &self.built.written)
     }
 
-    fn same_path_value(
-        &self,
-        _repo: &Repo,
-        other: &CommitId,
-        path: &str,
-    ) -> Result<bool, JjError> {
+    fn same_path_value(&self, _repo: &Repo, other: &CommitId, path: &str) -> Result<bool, JjError> {
         let path = super::internal_path(path)?;
         let theirs = self.repo.commit(other.as_str())?.tree();
         Ok(super::path_value_at(&self.built.written.tree(), path)?

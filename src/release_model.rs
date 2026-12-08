@@ -1306,10 +1306,7 @@ pub fn inherited_predecessor(event: &Entry) -> Option<CommitId> {
             .historical
             .as_ref()
             .map(|historical| CommitId::new(historical.predecessor.as_str())),
-        Kind::Event => event
-            .inherited_predecessor
-            .as_deref()
-            .map(CommitId::new),
+        Kind::Event => event.inherited_predecessor.as_deref().map(CommitId::new),
         Kind::Note | Kind::Unknown => None,
     }
 }
@@ -3463,11 +3460,10 @@ pub fn read_release_in_hand(
                 .chain(predecessor.as_ref()),
             base,
             &member,
-        )?
-            && !repo
-                .standing_rewrites_of(&member)?
-                .iter()
-                .any(|rewrite| reading.members.contains(rewrite))
+        )? && !repo
+            .standing_rewrites_of(&member)?
+            .iter()
+            .any(|rewrite| reading.members.contains(rewrite))
         {
             kept.push(member);
         }
@@ -3510,7 +3506,13 @@ fn listed_by_carriers(
             if listed.contains(member) || repo.resolve_commit(member.as_str()).is_err() {
                 continue;
             }
-            if !write_lists(repo, (&members, &parents), predecessor.as_ref(), base, member)? {
+            if !write_lists(
+                repo,
+                (&members, &parents),
+                predecessor.as_ref(),
+                base,
+                member,
+            )? {
                 continue;
             }
             if newest.commit == *carrier

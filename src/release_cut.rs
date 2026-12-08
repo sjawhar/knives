@@ -516,7 +516,8 @@ pub(crate) fn run_release(
                     (repo, &opened, entry),
                     (&ledger, &previous_writes),
                     (&name, commit, evidence),
-                )? else {
+                )?
+                else {
                     return Ok(Exit::Incomplete);
                 };
                 Some(checked)
@@ -1423,7 +1424,10 @@ fn checked_historical<'l>(
     let other_writes: Vec<_> = ledger
         .iter()
         .filter_map(|event| {
-            let subject = event.subject.as_deref().filter(|subject| *subject != name)?;
+            let subject = event
+                .subject
+                .as_deref()
+                .filter(|subject| *subject != name)?;
             let write = knives::release_model::recorded_write(event, subject)?;
             if withdrawn.withdraws(subject, &write.commit) {
                 return None;
@@ -3983,11 +3987,13 @@ fn merged_loss_lines(
         .map(|lost| {
             let reference = lost.reference.as_ref().map_or_else(
                 || "no recorded write lists this member".to_owned(),
-                |(name, write)| format!(
-                    "read against {} of {}",
-                    inline_human_text(&release::described_write(write)),
-                    inline_human_text(name)
-                ),
+                |(name, write)| {
+                    format!(
+                        "read against {} of {}",
+                        inline_human_text(&release::described_write(write)),
+                        inline_human_text(name)
+                    )
+                },
             );
             format!("{} ({reference})", inline_human_text(&lost.member.name))
         })
