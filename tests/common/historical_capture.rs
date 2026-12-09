@@ -694,7 +694,7 @@ fn remove_retained(case: &Path) {
         };
         let line = match outcome {
             Ok(()) => json!({"event": "removed", "root": entry.root}),
-            Err(cause) => json!({"event": "kept", "root": entry.root, "cause": cause}),
+            Err(reason) => json!({"event": "kept", "root": entry.root, "cause": reason}),
         };
         if let Err(error) = journal(&records, &line) {
             let root = entry.root.display();
@@ -889,7 +889,9 @@ fn record_git(git_dir: &Path, args: &[&str], input: &[u8]) -> Result<Output, Str
     std::thread::scope(|scope| {
         let writer = scope.spawn(move || stdin.write_all(input));
         let output = child.wait_with_output().map_err(failed);
-        let written = writer.join().map_err(|_| "input writer panicked".to_owned());
+        let written = writer
+            .join()
+            .map_err(|_| "input writer panicked".to_owned());
         written.and_then(|done| done.map_err(failed)).and(output)
     })
 }
