@@ -6827,8 +6827,7 @@ pub fn uncarried_recorded_members(
             .unwrap_or(ordinary);
         let recorded = recorded_member(member, delta.tips);
         let lines = subject.member_lines(repo, &recorded.name, (&base, member))?;
-        let (recorded, lines) = if matches!(lines.reading, Reading::Missing | Reading::Inconclusive)
-        {
+        let (recorded, lines) = if lines.reading == Reading::Missing {
             let read = (recorded, lines);
             let at = (member, &base);
             match read_lacking_member((repo, delta), at, read, &mut check)? {
@@ -6884,7 +6883,7 @@ pub fn uncarried_recorded_fixes(
 }
 
 /// Read `recorded`, the recorded member at `member` whose reading `lines`
-/// against the subject, from `base`, lacks a line or is inconclusive.
+/// against the subject, from `base`, lacks a line, beyond that reading.
 ///
 /// A member that the previous cut or the newest recorded write lists, that
 /// no member of the release being checked is, stands for as a rewrite or
@@ -6897,13 +6896,12 @@ pub fn uncarried_recorded_fixes(
 /// events, never from the subject's lines. A line of any other member, one
 /// that a member of that release brings back among them, that the newest
 /// recorded write that lists it already lacked is that write's, carried
-/// forward, as the audit carries it ([`audit_cut`]). An inconclusive added-file
-/// reading also carries forward when that reference holds the same non-blank
-/// lines; it is no drop. A subject is held to what its newest listing reference
-/// held, not more. Where this repository does not hold that write and no stand-in
-/// proves its composition, the member is unread ([`member_reference`]).
-/// `None` where `check` holds the member now; otherwise the member and its
-/// reading, to be judged by that reading.
+/// forward, as the audit carries it ([`audit_cut`]): a subject is held to
+/// the members the writes recorded, never to more than the write
+/// that last listed each held of it. Where this repository does not hold
+/// that write and no stand-in proves its composition, the member is unread
+/// ([`member_reference`]). `None` where `check` holds the member now;
+/// otherwise the member and its reading, to be judged by that reading.
 fn read_lacking_member(
     (repo, delta): (&Repo, &CompositionDelta<'_>),
     (member, base): (&CommitId, &CommitId),
@@ -6911,25 +6909,23 @@ fn read_lacking_member(
     check: &mut CompositionCheck,
 ) -> anyhow::Result<Option<(RecordedMember, MemberLines)>> {
     let baseline = delta.baseline;
-    if lines.reading == Reading::Missing {
-        match ledger_drop(repo, delta, member)? {
-            LedgerDrop::NoDrop => {}
-            LedgerDrop::Drop => {
-                check.removed.push(member.clone());
-                check.dropped.push(recorded);
-                check.members.push(lines);
-                return Ok(None);
-            }
-            LedgerDrop::Unproven { write, parent } => {
-                check.unproven.push(UnprovenDrop {
-                    member: recorded,
-                    release: write.name.clone(),
-                    write: write.as_write(),
-                    parent: parent.clone(),
-                });
-                check.members.push(lines);
-                return Ok(None);
-            }
+    match ledger_drop(repo, delta, member)? {
+        LedgerDrop::NoDrop => {}
+        LedgerDrop::Drop => {
+            check.removed.push(member.clone());
+            check.dropped.push(recorded);
+            check.members.push(lines);
+            return Ok(None);
+        }
+        LedgerDrop::Unproven { write, parent } => {
+            check.unproven.push(UnprovenDrop {
+                member: recorded,
+                release: write.name.clone(),
+                write: write.as_write(),
+                parent: parent.clone(),
+            });
+            check.members.push(lines);
+            return Ok(None);
         }
     }
     let reference = read_against_reference(repo, baseline, (member, base), &mut lines)?;

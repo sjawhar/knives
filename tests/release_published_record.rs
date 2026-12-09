@@ -2828,6 +2828,190 @@ fn an_absent_cut_of_a_fixed_release_branch_stays_unread() {
     assert_eq!(entries(&home).len(), before);
 }
 
+/// A fixed branch with no Historical record, in the shape of the v6.1.24
+/// control: its first cut merged `feat/alpha`, which adds `alpha.txt`, and
+/// `feat/beta`; the advance of `feat/alpha`, L, keeps the old tip as a loss
+/// reference; an include after it, N, does not; and the subject is a
+/// published plain commit on N. The old tip reads inconclusive against the
+/// subject, which holds another version of `alpha.txt`, the file it adds.
+/// With `same_lines` the advance itself grows `alpha.txt` and the subject
+/// adds an unrelated file, so L holds the subject's lines of `alpha.txt`;
+/// otherwise the advance adds its own file and the subject grows `alpha.txt`.
+struct InconclusiveTipLab {
+    lab: Lab,
+    home: tempfile::TempDir,
+    old: CommitId,
+    listing: CommitId,
+    subject: CommitId,
+}
+
+/// Build [`InconclusiveTipLab`] with real cuts, an advance and an include.
+fn inconclusive_tip_lab(same_lines: bool) -> InconclusiveTipLab {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "fixture: {}", both(&first));
+    let old = commit_at(&lab, "feat/alpha");
+    let (file, content) = if same_lines {
+        ("alpha.txt", "alpha one\nalpha two\nalpha three\n")
+    } else {
+        ("next.txt", "alpha next\n")
+    };
+    lab::extend_branch(&lab, "feat/alpha", file, content);
+    let advance = knives_release(&lab, &home, &["advance", "feat/alpha"]);
+    assert!(advance.status.success(), "fixture: {}", both(&advance));
+    let listing = commit_at(&lab, "integration");
+    let keeps_old = |write: &CommitId| {
+        entries(&home).iter().any(|event| {
+            event.evidence.first().map(String::as_str) == Some(write.as_str())
+                && event.loss_references.iter().any(|tip| tip == old.as_str())
+        })
+    };
+    assert!(keeps_old(&listing), "fixture: L keeps the old tip");
+    lab.branch("feat/after", "after.txt", "after\n");
+    let include = knives_release(&lab, &home, &["include", "feat/after"]);
+    assert!(include.status.success(), "fixture: {}", both(&include));
+    let newest = commit_at(&lab, "integration");
+    assert!(!keeps_old(&newest), "fixture: N keeps no old tip");
+    let subject = compose(&lab, &[newest.as_str()], |work| {
+        let (path, change) = if same_lines {
+            ("reviewed.txt", "reviewed addition\n")
+        } else {
+            ("alpha.txt", "alpha one\nalpha two\nreviewed addition\n")
+        };
+        std::fs::write(work.join(path), change).expect("write the subject's change");
+    });
+    publish(&lab);
+    record_publication(&lab, &home, ("integration", &subject));
+    InconclusiveTipLab {
+        lab,
+        home,
+        old,
+        listing,
+        subject,
+    }
+}
+
+/// `cut` recorded `subject` with findings, exit 1, naming the old tip `old`
+/// as inconclusive, in the one event it added to `home`'s ledger, which held
+/// `before`; that event keeps `old` in its evidence, so the next gate reads
+/// it again.
+fn assert_recorded_inconclusive(
+    cut: &std::process::Output,
+    (home, before): (&tempfile::TempDir, &[knives::ledger::Entry]),
+    (old, subject): (&CommitId, &CommitId),
+) {
+    let out = both(cut);
+    assert_eq!(cut.status.code(), Some(1), "{out}");
+    assert!(
+        out.lines()
+            .any(|line| line.contains(old.short()) && line.contains("carry check inconclusive")),
+        "{out}"
+    );
+    assert!(
+        !out.contains("refusing") && !out.contains("fetch "),
+        "a recorded inconclusive member refuses nothing: {out}"
+    );
+    let recorded: Vec<knives::ledger::Entry> = entries(home)
+        .into_iter()
+        .filter(|event| !before.contains(event))
+        .collect();
+    let [event] = recorded.as_slice() else {
+        panic!("the cut must add one event: {recorded:?}\n{out}");
+    };
+    assert!(
+        event.text.starts_with("cut ")
+            && event.evidence.first().map(String::as_str) == Some(subject.as_str()),
+        "{event:?}"
+    );
+    assert!(event.text.contains("unverified: "), "{event:?}");
+    assert!(
+        event.evidence.iter().any(|sha| sha == old.as_str()),
+        "the inconclusive old tip fell out of the baseline: {event:?}"
+    );
+}
+
+#[test]
+fn an_absent_listing_write_leaves_an_inconclusive_old_tip_recorded() {
+    // Given: the old tip's listing write L is absent from a second clone
+    // that knives' own fetch filled; the subject, N and the old tip are held.
+    let fixture = inconclusive_tip_lab(false);
+    let InconclusiveTipLab {
+        lab,
+        home,
+        old,
+        listing,
+        subject,
+    } = &fixture;
+    lab::unpublish(lab, listing);
+    let clone = lab::own_store_clone(lab, "inconclusive-absent-listing");
+    let sync = lab::knives_sync(lab, home, &clone);
+    assert!(sync.status.success(), "fixture: {}", both(&sync));
+    let repo = knives::jj::Repo::open(&clone).expect("open second clone");
+    assert!(
+        repo.resolve_commit(listing.as_str()).is_err(),
+        "fixture: L is absent"
+    );
+    assert!(
+        repo.resolve_commit(old.as_str()).is_ok(),
+        "fixture: the old tip is held"
+    );
+    let before = entries(home);
+
+    // When: the published subject is recorded there.
+    let cut = release_in(lab, home, &clone, &["cut", "--at", subject.as_str()]);
+
+    // Then: as v6.1.24 records it, an inconclusive reading asks nothing of
+    // L: the old tip is recorded as inconclusive with exit 1, not refused as
+    // unread.
+    assert_recorded_inconclusive(&cut, (home, &before), (old, subject));
+    let out = both(&cut);
+    assert!(
+        !out.contains(knives::commands::release::UNREAD_REFERENCE),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_held_listing_write_with_the_subjects_lines_leaves_an_old_tip_inconclusive() {
+    // Given: L grew `alpha.txt` itself and holds the subject's non-blank
+    // lines of it; knives' own fetch brings L to a second clone.
+    let fixture = inconclusive_tip_lab(true);
+    let InconclusiveTipLab {
+        lab,
+        home,
+        old,
+        listing,
+        subject,
+    } = &fixture;
+    assert_eq!(
+        lab::file_at_revision(lab, listing.as_str(), "alpha.txt"),
+        lab::file_at_revision(lab, subject.as_str(), "alpha.txt"),
+        "fixture: L holds the subject's lines of `alpha.txt`"
+    );
+    let clone = lab::own_store_clone(lab, "inconclusive-held-listing");
+    let sync = lab::knives_sync(lab, home, &clone);
+    assert!(sync.status.success(), "fixture: {}", both(&sync));
+    assert!(
+        knives::jj::Repo::open(&clone)
+            .expect("open second clone")
+            .resolve_commit(listing.as_str())
+            .is_ok(),
+        "fixture: L is held"
+    );
+    let before = entries(home);
+
+    // When: the published subject is recorded there.
+    let cut = release_in(lab, home, &clone, &["cut", "--at", subject.as_str()]);
+
+    // Then: as v6.1.24 records it, the old tip is not carried forward from
+    // L: the file it adds, which the subject holds another version of, stays
+    // a person's to read, with exit 1, and the old tip stays in evidence.
+    assert_recorded_inconclusive(&cut, (home, &before), (old, subject));
+}
+
 #[test]
 fn a_dated_cut_with_uncovered_absent_listing_is_refused_despite_a_descendant_only_write() {
     // Given: an uncovered absent listing cut, with an explicit unchecked mark.

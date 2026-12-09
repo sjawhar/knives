@@ -187,10 +187,6 @@ checks superseded tips before recording them separately in `loss_references`.
 They are listing obligations, not extra editable members. Later reads use that
 record as their reference, so a legitimate member advance does not revive an old tip.
 
-An inconclusive reading of an added file also uses its newest listing write.
-It carries forward only when both versions hold the same non-blank lines.
-A line that reference held but the new composition loses still refuses.
-
 Review each refusal against its named member and listing reference. A line charge
 includes its path and lines. A missing object or reference is not a genuine-loss
 classification. Do not use a loss or drop override to fill an evidence gap.
@@ -460,8 +456,9 @@ The P-row comparisons cover off-predecessor rewrites, unrelated descendants,
 below-base and inactive candidates. P5b removes only the ineligible candidate,
 not the separate eligible association. Eligibility precedes precedence.
 P6 alone compares the pre-change binary on a ledger without Historical.
-Its inconclusive-reading pair retains a real ordinary listing write, then repeats
-with that non-newest listing absent in an independent clone.
+Its inconclusive readings retain a real ordinary listing write, then repeat
+with that non-newest listing absent in an independent clone, then with a held
+listing write that holds the subject's non-blank lines of the member's added file.
 The actual v6.1.24 binary must record the requested inconclusive member.
 An earlier refusal cannot satisfy the comparison.
 The ordinary unknown-parent refusal runs at E1. H4-durable-fields covers durable

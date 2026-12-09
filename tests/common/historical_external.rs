@@ -814,8 +814,15 @@ pub(crate) fn legacy_differential(old: &Path) {
 }
 
 fn legacy_inconclusive_differential(old: &Path) {
-    for absent in [false, true] {
-        lab::historical_capture::case(&format!("inconclusive-listing-absent-{absent}"), || {
+    // The third case grows the member's added file in the advance itself and
+    // keeps that listing write: it holds the subject's non-blank lines there.
+    for (absent, same_lines) in [(false, false), (true, false), (false, true)] {
+        let name = if same_lines {
+            "inconclusive-listing-held-same-lines".to_owned()
+        } else {
+            format!("inconclusive-listing-absent-{absent}")
+        };
+        lab::historical_capture::case(&name, || {
             let (history, _) = legacy_baseline(old, false);
             let member = commit_at(&history.lab, M1);
             let trunk = commit_at(&history.lab, "main@upstream");
@@ -824,7 +831,11 @@ fn legacy_inconclusive_differential(old: &Path) {
                 ["merge-base", member.as_str(), trunk.as_str()],
             );
             let _ = git_facts(&history.lab, &member);
-            lab::extend_branch(&history.lab, M1, "advance.txt", "ordinary advance\n");
+            if same_lines {
+                lab::extend_branch(&history.lab, M1, "m1.txt", "m1 one\nm1 two\nm1 three\n");
+            } else {
+                lab::extend_branch(&history.lab, M1, "advance.txt", "ordinary advance\n");
+            }
             exact(&invoke_release(&history, old, &["advance", M1]), 0);
             let listing = commit_at(&history.lab, RELEASE);
             let listing_event = ledger_entries(&history.home)
@@ -845,11 +856,19 @@ fn legacy_inconclusive_differential(old: &Path) {
                 .find(|event| event.evidence.first() == Some(&newest.to_string()))
                 .expect("the real later ordinary edit");
             assert!(!newest_event.loss_references.contains(&member.to_string()));
-            let subject = compose(
-                &history.lab,
-                &[newest.as_str()],
-                &[("m1.txt", "m1 one\nm1 two\nreviewed addition\n")],
-            );
+            let files: &[(&str, &str)] = if same_lines {
+                &[("reviewed.txt", "reviewed addition\n")]
+            } else {
+                &[("m1.txt", "m1 one\nm1 two\nreviewed addition\n")]
+            };
+            let subject = compose(&history.lab, &[newest.as_str()], files);
+            if same_lines {
+                assert_eq!(
+                    lab::file_at_revision(&history.lab, listing.as_str(), "m1.txt"),
+                    lab::file_at_revision(&history.lab, subject.as_str(), "m1.txt"),
+                    "the held listing write holds the subject's lines of the member's file"
+                );
+            }
             publish(&history.lab);
             publication(&history.lab, &history.home, &subject);
             if absent {
@@ -1335,7 +1354,7 @@ fn prepare_consumer(consumer: Consumer, gate: bool) -> Prepared {
                     lab::file_at_revision(&history.lab, history.p1.as_str(), "sensitive.txt")
                 );
             }
-            let current = ordinary_sequence(&history);
+            let (current, _) = ordinary_sequence(&history, 0);
             if !gate && !matches!(consumer, Consumer::ScopedHorizon) {
                 // K's ancestry would make the new tip look like a member advance.
                 // M1 and M2 keep its lines without its editable membership.

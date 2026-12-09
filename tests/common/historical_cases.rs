@@ -474,7 +474,9 @@ pub(crate) fn durable_fields_and_current_stamping() {
     history.assert_base(&history.m2, &history.p1);
 }
 
-pub(crate) fn ordinary_sequence(history: &History) -> CommitId {
+/// Two ordinary adopts, then a published plain composition on them recorded
+/// with `cut --at`, which exits `exit`: the composition and the cut's output.
+pub(crate) fn ordinary_sequence(history: &History, exit: i32) -> (CommitId, Output) {
     lab::edit_by_hand(
         &history.lab,
         RELEASE,
@@ -495,11 +497,12 @@ pub(crate) fn ordinary_sequence(history: &History) -> CommitId {
     let commit = compose(&history.lab, &[adopted.as_str()], &[]);
     publish(&history.lab);
     publication(&history.lab, &history.home, &commit);
-    ran(&run(
+    let cut = run(
         &history.lab,
         &history.home,
         &["cut", "--at", commit.as_str()],
-    ));
+    );
+    exact(&cut, exit);
     assert!(
         ledger_entries(&history.home).iter().any(|entry| {
             entry.kind == Kind::Event
@@ -512,7 +515,7 @@ pub(crate) fn ordinary_sequence(history: &History) -> CommitId {
         }),
         "the next composition must record a new ordinary cut, not merely return already recorded"
     );
-    commit
+    (commit, cut)
 }
 
 pub(crate) fn ordinary_adopt_then_cut_retains_history() {
@@ -523,7 +526,7 @@ pub(crate) fn ordinary_adopt_then_cut_retains_history() {
         let history = fixture(false);
         history.record();
         let before = ledger_entries(&history.home);
-        let commit = ordinary_sequence(&history);
+        let (commit, _) = ordinary_sequence(&history, 0);
         for event in ledger_entries(&history.home)
             .iter()
             .filter(|event| !before.contains(event) && event.kind.is_event())
@@ -583,10 +586,21 @@ fn command_in(history: &History, home: &TempDir, cwd: &Path, args: &[&str]) -> O
         .expect("run in the second machine")
 }
 
+/// Whether a cut's `output` reports the recorded member at `tip` as
+/// inconclusive: recorded with findings, not refused.
+fn reports_inconclusive(output: &Output, tip: &CommitId) -> bool {
+    text(output)
+        .lines()
+        .any(|line| line.contains(tip.short()) && line.contains("carry check inconclusive"))
+}
+
 pub(crate) fn inherited_updates_and_independent_machine() {
     let history = fixture(false);
     let remote = share_history(&history);
     let historical = history.record();
+    // K grows the file its old tip added and removes none of its lines, as the
+    // real helper update does: the next cut records the old tip inconclusive
+    // (exit 1), keeps it in evidence for the next gate, and refuses nothing.
     lab::extend_branch(
         &history.lab,
         INHERITED,
@@ -595,10 +609,17 @@ pub(crate) fn inherited_updates_and_independent_machine() {
     );
     let advanced_k = commit_at(&history.lab, INHERITED);
     ran(&run(&history.lab, &history.home, &["advance", INHERITED]));
-    lab::extend_branch(&history.lab, M1, "m1.txt", "m1 one\nm1 two\nm1 three\n");
+    // M1 advances by a file of its own, so each of its tips reads conclusively.
+    lab::extend_branch(&history.lab, M1, "m1-advance.txt", "m1 three\n");
     let advanced_m1 = commit_at(&history.lab, M1);
     ran(&run(&history.lab, &history.home, &["advance", M1]));
-    let current = ordinary_sequence(&history);
+    let (current, cut) = ordinary_sequence(&history, 1);
+    assert!(
+        reports_inconclusive(&cut, &history.inherited),
+        "{}",
+        text(&cut)
+    );
+    assert!(!reports_inconclusive(&cut, &history.m1), "{}", text(&cut));
     let current_record = ledger_entries(&history.home)
         .into_iter()
         .find(|entry| {
@@ -609,17 +630,25 @@ pub(crate) fn inherited_updates_and_independent_machine() {
                     .is_some_and(|write| write == current.as_str())
         })
         .expect("the first updated plain composition is recorded");
-    for old in [&history.m1, &history.inherited] {
+    // K's inconclusive old tip stays in evidence for the next gate to read
+    // again; M1's carried old tip is kept only as a loss reference.
+    for (old, unverified) in [(&history.m1, false), (&history.inherited, true)] {
         let old = old.as_str();
-        assert!(
-            current_record.evidence.iter().all(|member| member != old),
+        assert_eq!(
+            current_record.evidence.iter().any(|member| member == old),
+            unverified,
             "{current_record:?}"
         );
-        assert!(
+        assert_eq!(
             current_record.loss_references.iter().any(|tip| tip == old),
+            !unverified,
             "{current_record:?}"
         );
     }
+    assert!(
+        current_record.text.contains("; unverified: "),
+        "{current_record:?}"
+    );
     let clone = lab::own_store_clone(&history.lab, "historical-independent-machine");
     let second = lab::second_machine(history.home.path());
     lab::share(second.path(), "historical-second", &remote);
@@ -728,8 +757,7 @@ pub(crate) fn inherited_updates_and_independent_machine() {
         &clone,
         &["new", "-r", advanced_m1.as_str(), "-m", "second M1 update"],
     );
-    std::fs::write(clone.join("m1.txt"), "m1 one\nm1 two\nm1 three\nm1 four\n")
-        .expect("second M1 own delta");
+    std::fs::write(clone.join("m1-second.txt"), "m1 four\n").expect("second M1 own delta");
     lab::jj_in(
         &clone,
         &["bookmark", "set", M1, "-r", "@", "--allow-backwards"],
@@ -746,8 +774,8 @@ pub(crate) fn inherited_updates_and_independent_machine() {
         "predecessor retained fix\n"
     );
     assert_eq!(
-        lab::file_at_revision_in(&clone, RELEASE, "m1.txt"),
-        "m1 one\nm1 two\nm1 three\nm1 four\n"
+        lab::file_at_revision_in(&clone, RELEASE, "m1-second.txt"),
+        "m1 four\n"
     );
     let before = history.lab.revision(&clone, RELEASE, "commit_id");
     lab::jj_in(
@@ -814,12 +842,14 @@ pub(crate) fn inherited_updates_and_independent_machine() {
     .expect("second-machine publication evidence");
     exact(&note, 0);
     lab::jj_in(&clone, &["bookmark", "set", M2, "-r", history.m2.as_str()]);
-    ran(&command_in(
-        &history,
-        &second,
-        &clone,
-        &["cut", "--at", &recorded],
-    ));
+    // Both K tips that grew `inherited.txt` stay inconclusive: the cut is
+    // recorded with exit 1 and refuses nothing.
+    let cut = command_in(&history, &second, &clone, &["cut", "--at", &recorded]);
+    exact(&cut, 1);
+    for tip in [&history.inherited, &advanced_k] {
+        assert!(reports_inconclusive(&cut, tip), "{}", text(&cut));
+    }
+    assert!(!reports_inconclusive(&cut, &advanced_m1), "{}", text(&cut));
     let updated_record = ledger_entries(&second)
         .into_iter()
         .find(|entry| {
@@ -835,23 +865,26 @@ pub(crate) fn inherited_updates_and_independent_machine() {
         .skip(1)
         .map(String::as_str)
         .collect();
+    // The inconclusive K tips stay in evidence; M1's carried old tip is kept
+    // only as a loss reference.
     assert_eq!(
         members,
-        [second_m1.as_str(), second_k.as_str(), history.m2.as_str()]
-            .into_iter()
-            .collect()
+        [
+            history.inherited.as_str(),
+            advanced_k.as_str(),
+            second_m1.as_str(),
+            second_k.as_str(),
+            history.m2.as_str(),
+        ]
+        .into_iter()
+        .collect()
     );
     let references: std::collections::BTreeSet<_> = updated_record
         .loss_references
         .iter()
         .map(String::as_str)
         .collect();
-    assert_eq!(
-        references,
-        [advanced_m1.as_str(), advanced_k.as_str()]
-            .into_iter()
-            .collect()
-    );
+    assert_eq!(references, [advanced_m1.as_str()].into_iter().collect());
     let stable = Snapshot::take(&history);
     for (index, (file, content, cause, member)) in [
         (
@@ -863,7 +896,7 @@ pub(crate) fn inherited_updates_and_independent_machine() {
         ("fix.txt", "reverted\n", "fix.txt", None),
         (
             "m1.txt",
-            "m1 one\nm1 three\nm1 four\n",
+            "m1 one\n",
             "m1 two",
             Some((second_m1.as_str(), M1)),
         ),

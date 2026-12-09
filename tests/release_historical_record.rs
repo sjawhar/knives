@@ -1562,11 +1562,13 @@ fn historical_off_predecessor_evidence_cannot_create_a_false_succession_ambiguit
 fn historical_an_unread_member_names_the_object_not_invented_lost_lines() {
     let history = fixture(false);
     history.record();
+    // K advances by a file of its own, so its old tip stays conclusive and the
+    // control below records the subject cleanly.
     lab::extend_branch(
         &history.lab,
         INHERITED,
-        "inherited.txt",
-        "kept one\nkept two\nkept three\n",
+        "inherited-advance.txt",
+        "kept three\n",
     );
     ran(&run(&history.lab, &history.home, &["advance", INHERITED]));
     lab::extend_branch(&history.lab, M1, "advanced.txt", "advanced member\n");
@@ -1580,7 +1582,7 @@ fn historical_an_unread_member_names_the_object_not_invented_lost_lines() {
         &history.lab,
         &[history.p2.as_str()],
         &[
-            ("inherited.txt", "kept one\nkept two\nkept three\n"),
+            ("inherited-advance.txt", "kept three\n"),
             ("advanced.txt", "advanced member\n"),
             ("new.txt", "new\n"),
         ],
