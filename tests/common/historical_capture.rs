@@ -9,7 +9,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
@@ -24,6 +24,19 @@ thread_local! {
 static NEXT: AtomicU64 = AtomicU64::new(1);
 static BINARIES: LazyLock<Mutex<BTreeMap<PathBuf, Value>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// Fixture directories kept past their own drop until their capture case
+/// ends ([`retained`]).
+static RETAINED: Mutex<Vec<Retained>> = Mutex::new(Vec::new());
+
+/// A fixture directory [`retained`] keeps: where it is, what made it, and
+/// the capture case whose end records and removes it.
+#[derive(Debug)]
+struct Retained {
+    root: PathBuf,
+    owner: &'static str,
+    case: Option<PathBuf>,
+}
 
 pub fn sha256(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
@@ -58,12 +71,14 @@ pub fn file_sha256(path: &Path) -> std::io::Result<String> {
 /// A case owns its capture scope, not the process environment. Independent
 /// nextest processes partition a shared capture root by PID, and nested cases
 /// extend their enclosing scope. Parallel cases can therefore use different
-/// binaries, configurations and output directories.
+/// binaries, configurations and output directories. When a case ends, each
+/// fixture directory [`retained`] in it is recorded and removed.
 pub fn case<R>(name: &str, run: impl FnOnce() -> R) -> R {
-    struct Restore(Option<PathBuf>);
+    struct Restore(Option<PathBuf>, PathBuf);
     impl Drop for Restore {
         fn drop(&mut self) {
             CASE.with(|case| *case.borrow_mut() = self.0.take());
+            remove_retained(&self.1);
         }
     }
     let mut temporary = None;
@@ -90,7 +105,7 @@ pub fn case<R>(name: &str, run: impl FnOnce() -> R) -> R {
             )
         });
     std::fs::create_dir_all(&root).expect("create case captures");
-    let _restore = Restore(CASE.with(|case| case.replace(Some(root))));
+    let _restore = Restore(CASE.with(|case| case.replace(Some(root.clone()))), root);
     run()
 }
 
@@ -242,6 +257,7 @@ fn snapshot(cwd: &Path, config: &Path, home: &Path) -> Result<Value, String> {
         .prefix("knives-url-guard-")
         .tempdir_in(config)
         .map_err(|error| error.to_string())?;
+    let _recorded = RecordBeforeRemoval(shadow.path(), "url-guard");
     let shadow_path = shadow.path().to_str().ok_or("non-UTF-8 URL guard path")?;
     git(
         cwd,
@@ -587,4 +603,349 @@ pub fn holding(pid: u32, pending: Option<Pending>) {
 pub fn held_output(pid: u32, output: &Output) {
     let pending = HELD.with(|held| held.borrow_mut().remove(&pid));
     finish(pending, output).expect("capture the held command");
+}
+
+/// Each object in a git directory's store and alternates, with its type.
+const OBJECTS: [&str; 3] = [
+    "cat-file",
+    "--batch-all-objects",
+    "--batch-check=%(objectname) %(objecttype)",
+];
+/// The objects named on standard input, headers and bodies.
+const BATCH: [&str; 2] = ["cat-file", "--batch"];
+/// Each ref with the object it holds.
+const REFS: [&str; 2] = ["for-each-ref", "--format=%(objectname) %(refname)"];
+/// The configuration a record keeps: the machine a ledger commits as, and
+/// each remote's URL.
+const CONFIGURATION: [&str; 4] = [
+    "config",
+    "--local",
+    "--get-regexp",
+    r"^(knives\.machine|remote\..*\.url)$",
+];
+
+/// Records the directory it names, just before the [`tempfile::TempDir`]
+/// declared before it removes that directory ([`record_before_removal`]).
+#[derive(Debug)]
+struct RecordBeforeRemoval<'a>(&'a Path, &'static str);
+
+impl Drop for RecordBeforeRemoval<'_> {
+    fn drop(&mut self) {
+        record_before_removal(self.0, self.1);
+    }
+}
+
+/// Where this process keeps its repository records: a journal of each
+/// fixture directory [`retained`] keeps and each record taken, and one file
+/// per record. Records are kept only on the persistent capture path.
+fn records_root() -> Option<PathBuf> {
+    std::env::var_os("KNIVES_TEST_CAPTURE_DIR").map(|root| {
+        PathBuf::from(root)
+            .join(format!("process-{}", std::process::id()))
+            .join("repository-records")
+    })
+}
+
+/// Keep the fixture directory `temp` until the capture case it is made in
+/// ends, then record each git directory in it and remove it
+/// ([`remove_retained`]); its own drop removes nothing. One made outside any
+/// case stays for the batch's final repository scan. Without
+/// `KNIVES_TEST_CAPTURE_DIR` this is `temp` unchanged.
+pub fn retained(mut temp: tempfile::TempDir, owner: &'static str) -> tempfile::TempDir {
+    let Some(records) = records_root() else {
+        return temp;
+    };
+    temp.disable_cleanup(true);
+    let root = temp.path().to_owned();
+    let case = CASE.with(|case| case.borrow().clone());
+    let line = json!({"event": "retained", "root": root, "owner": owner, "case": case});
+    if let Err(error) = journal(&records, &line) {
+        panic!("cannot journal fixture {}: {error}", root.display());
+    }
+    RETAINED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(Retained { root, owner, case });
+    temp
+}
+
+/// Record, then remove, each fixture directory retained in the capture case
+/// `case`, newest first, as their own drops would have removed them. One
+/// whose record is incomplete stays for the batch's final repository scan.
+fn remove_retained(case: &Path) {
+    let Some(records) = records_root() else {
+        return;
+    };
+    let ended = {
+        let mut retained = RETAINED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (ended, open): (Vec<Retained>, Vec<Retained>) = std::mem::take(&mut *retained)
+            .into_iter()
+            .partition(|entry| entry.case.as_deref() == Some(case));
+        *retained = open;
+        ended
+    };
+    for entry in ended.into_iter().rev() {
+        let outcome = match record(&entry.root, entry.owner, Some(case)) {
+            Ok(true) => std::fs::remove_dir_all(&entry.root).map_err(|error| error.to_string()),
+            Ok(false) => Err("incomplete record, kept for the final scan".to_owned()),
+            Err(error) => Err(error),
+        };
+        let line = match outcome {
+            Ok(()) => json!({"event": "removed", "root": entry.root}),
+            Err(cause) => json!({"event": "kept", "root": entry.root, "cause": cause}),
+        };
+        if let Err(error) = journal(&records, &line) {
+            let root = entry.root.display();
+            fatal(&format!("cannot journal {root}: {error}"));
+        }
+    }
+}
+
+/// Record each git directory at or below `root` before fixture code itself
+/// removes `root`, or objects in it.
+pub fn record_before_removal(root: &Path, owner: &str) {
+    if records_root().is_none() {
+        return;
+    }
+    let case = CASE.with(|case| case.borrow().clone());
+    if let Err(error) = record(root, owner, case.as_deref()) {
+        fatal(&format!("cannot record {}: {error}", root.display()));
+    }
+}
+
+/// Panic with `message`; only print it while a panic already unwinds.
+fn fatal(message: &str) {
+    if std::thread::panicking() {
+        eprintln!("{message}");
+    } else {
+        panic!("{message}");
+    }
+}
+
+/// Append `line` to the journal in `records`.
+fn journal(records: &Path, line: &Value) -> Result<(), String> {
+    use std::io::Write as _;
+
+    std::fs::create_dir_all(records).map_err(|error| error.to_string())?;
+    let mut bytes = serde_json::to_vec(line).map_err(|error| error.to_string())?;
+    bytes.push(b'\n');
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(records.join("journal.jsonl"))
+        .and_then(|mut file| file.write_all(&bytes))
+        .map_err(|error| error.to_string())
+}
+
+/// Write one record of each git directory at or below `root`, read now, and
+/// journal it: whether every read succeeded. An error is a record or a
+/// journal line that could not be written.
+fn record(root: &Path, owner: &str, case: Option<&Path>) -> Result<bool, String> {
+    let records = records_root().ok_or("no persistent capture path")?;
+    let mut errors = Vec::new();
+    let mut directories = Vec::new();
+    if let Err(error) = git_directories(root, &mut directories) {
+        errors.push(error);
+    }
+    let repositories: Vec<Value> = directories
+        .iter()
+        .map(PathBuf::as_path)
+        .map(repository)
+        .collect();
+    let complete = errors.is_empty() && repositories.iter().all(read_complete);
+    let path = records.join(format!("{:06}.json", NEXT.fetch_add(1, Ordering::Relaxed)));
+    let document = json!({
+        "schema": "knives-test-repository-record/1", "pid": std::process::id(),
+        "root": root, "owner": owner, "case": case, "complete": complete,
+        "errors": errors, "repositories": repositories,
+    });
+    let bytes = serde_json::to_vec(&document).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&records).map_err(|error| error.to_string())?;
+    std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
+    let line = json!({
+        "event": "recorded", "root": root, "owner": owner, "record": path,
+        "complete": complete,
+    });
+    journal(&records, &line)?;
+    Ok(complete)
+}
+
+/// Whether a repository's record holds no read error.
+fn read_complete(read: &Value) -> bool {
+    read["errors"].as_array().is_some_and(Vec::is_empty)
+}
+
+/// Every git directory at or below `path`, links not followed: a directory
+/// with a `HEAD` file and an `objects` directory, as a bare repository, a
+/// `.git` directory and jj's own git store each are.
+fn git_directories(path: &Path, into: &mut Vec<PathBuf>) -> Result<(), String> {
+    let failed = |error: std::io::Error| format!("{}: {error}", path.display());
+    if !std::fs::symlink_metadata(path).map_err(failed)?.is_dir() {
+        return Ok(());
+    }
+    let objects = path.join("objects");
+    let git_directory = path.join("HEAD").is_file() && objects.is_dir();
+    if git_directory {
+        into.push(path.to_owned());
+    }
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(path).map_err(failed)? {
+        entries.push(entry.map_err(failed)?.path());
+    }
+    entries.sort();
+    for entry in entries {
+        if !git_directory || entry != objects {
+            git_directories(&entry, into)?;
+        }
+    }
+    Ok(())
+}
+
+/// One git directory as it is now: each object in its store and alternates,
+/// the identities its commits and tags carry, its refs, and the machine and
+/// remotes its own configuration names.
+fn repository(git_dir: &Path) -> Value {
+    let mut errors = Vec::new();
+    let objects = lines(&read_git(git_dir, &OBJECTS, b"", &mut errors));
+    let mut wanted = String::new();
+    for object in &objects {
+        let (id, kind) = object.split_once(' ').unwrap_or((object.as_str(), ""));
+        if matches!(kind, "commit" | "tag") {
+            wanted.push_str(id);
+            wanted.push('\n');
+        }
+    }
+    let identities = if wanted.is_empty() {
+        Vec::new()
+    } else {
+        let batch = read_git(git_dir, &BATCH, wanted.as_bytes(), &mut errors);
+        parse_identities(&batch).unwrap_or_else(|error| {
+            errors.push(format!("{}: {error}", git_dir.display()));
+            Vec::new()
+        })
+    };
+    if identities.len() != wanted.lines().count() {
+        errors.push(format!("{}: unread commit or tag", git_dir.display()));
+    }
+    let refs = lines(&read_git(git_dir, &REFS, b"", &mut errors));
+    let config = configuration(git_dir).unwrap_or_else(|error| {
+        errors.push(error);
+        Vec::new()
+    });
+    json!({
+        "git_dir": git_dir, "objects": objects, "identities": identities,
+        "refs": refs, "config": lines(&config), "errors": errors,
+    })
+}
+
+/// The machine and remotes `git_dir`'s own configuration names.
+fn configuration(git_dir: &Path) -> Result<Vec<u8>, String> {
+    let output = record_git(git_dir, &CONFIGURATION, b"")?;
+    // Exit 1, saying nothing, is git's answer that no such key is set.
+    let unset = output.status.code() == Some(1) && output.stderr.is_empty();
+    if output.status.success() || unset {
+        Ok(output.stdout)
+    } else {
+        Err(format!("{}: {}", git_dir.display(), output.status))
+    }
+}
+
+/// [`record_git`]'s standard output where git exits 0; otherwise nothing,
+/// and why in `errors`.
+fn read_git(git_dir: &Path, args: &[&str], input: &[u8], errors: &mut Vec<String>) -> Vec<u8> {
+    match record_git(git_dir, args, input) {
+        Ok(output) if output.status.success() => output.stdout,
+        Ok(output) => {
+            let directory = git_dir.display();
+            let status = output.status;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            errors.push(format!("{directory}: git {args:?}: {status}: {stderr}"));
+            Vec::new()
+        }
+        Err(error) => {
+            errors.push(error);
+            Vec::new()
+        }
+    }
+}
+
+/// Run `git --git-dir <git_dir> <args>` with `input` on its standard input.
+fn record_git(git_dir: &Path, args: &[&str], input: &[u8]) -> Result<Output, String> {
+    use std::io::Write as _;
+
+    let failed = |error: std::io::Error| format!("git {args:?} in {}: {error}", git_dir.display());
+    let mut child = Command::new("git")
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(failed)?;
+    let mut stdin = child.stdin.take().ok_or("git has no standard input")?;
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(input));
+        let output = child.wait_with_output().map_err(failed);
+        let written = writer.join().map_err(|_| "input writer panicked".to_owned());
+        written.and_then(|done| done.map_err(failed)).and(output)
+    })
+}
+
+/// Each object `git cat-file --batch` printed in `batch`, a commit or a tag:
+/// its author, committer or tagger, and its subject.
+fn parse_identities(mut batch: &[u8]) -> Result<Vec<Value>, String> {
+    let mut found = Vec::new();
+    while let Some(end) = batch.iter().position(|byte| *byte == b'\n') {
+        let meta = String::from_utf8_lossy(&batch[..end]).into_owned();
+        let fields: Vec<&str> = meta.split(' ').collect();
+        let [object, kind, size] = fields.as_slice() else {
+            return Err(format!("unexpected cat-file header {meta}"));
+        };
+        let size = size.parse::<usize>().map_err(|error| error.to_string())?;
+        let start = end + 1;
+        let body = batch.get(start..start + size).ok_or("truncated object")?;
+        if batch.get(start + size) != Some(&b'\n') {
+            return Err(format!("unterminated object {object}"));
+        }
+        let text = String::from_utf8_lossy(body).into_owned();
+        let (headers, message) = text.split_once("\n\n").unwrap_or((text.as_str(), ""));
+        let subject = message.lines().next().unwrap_or_default();
+        let mut identity = json!({"object": object, "type": kind, "subject": subject});
+        for line in headers.lines() {
+            for role in ["author ", "committer ", "tagger "] {
+                if let Some(value) = line.strip_prefix(role) {
+                    identity[role.trim_end()] = person(value);
+                }
+            }
+        }
+        found.push(identity);
+        batch = &batch[start + size + 1..];
+    }
+    if batch.is_empty() {
+        Ok(found)
+    } else {
+        Err("unterminated cat-file output".to_owned())
+    }
+}
+
+/// The name and email in `value`, an identity line's `name <email> time zone`.
+fn person(value: &str) -> Value {
+    match (value.find('<'), value.rfind('>')) {
+        (Some(open), Some(close)) if open < close => {
+            let (name, email) = (value[..open].trim_end(), &value[open + 1..close]);
+            json!({"name": name, "email": email, "raw": value})
+        }
+        _ => json!({"raw": value}),
+    }
+}
+
+/// `bytes` as lines of text.
+fn lines(bytes: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(str::to_owned)
+        .collect()
 }

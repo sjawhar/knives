@@ -183,9 +183,18 @@ impl Snapshot {
 
     pub(super) fn restore(&self) {
         for (index, path) in self.paths.iter().enumerate() {
+            lab::historical_capture::record_before_removal(path, "control-restore");
             std::fs::remove_dir_all(path).expect("remove only the fixture path this snapshot owns");
             copy_tree(&self.root.path().join(index.to_string()), path);
         }
+    }
+}
+
+/// The snapshot's copies are recorded just before its directory is removed.
+/// It is not kept to its case's end: it sits in the lab's scan root.
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        lab::historical_capture::record_before_removal(self.root.path(), "control-snapshot");
     }
 }
 
@@ -1862,6 +1871,7 @@ pub(crate) fn remove_required_object(history: &History, object: &str) {
         "required synthetic object must be loose before deletion: {}",
         path.display()
     );
+    lab::historical_capture::record_before_removal(history.lab.work_path(), "object-removal");
     std::fs::remove_file(path).expect("remove only the required fixture object");
     let missing = lab::historical_capture::tool_output(
         std::process::Command::new("git")

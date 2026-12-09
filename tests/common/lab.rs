@@ -39,16 +39,15 @@ impl Lab {
     }
 
     pub(crate) fn with_trunk(trunk: &str) -> Self {
-        Self::build(TempDir::new().expect("create lab directory"), trunk)
+        let temp = TempDir::new().expect("create lab directory");
+        Self::build(historical_capture::retained(temp, "lab"), trunk)
     }
 
     /// [`Self::new`] in a directory under `parent`, so that one scan root
     /// (`HOME`) holds the checkouts of several labs, each its own fork.
     pub(crate) fn new_in(parent: &Path) -> Self {
-        Self::build(
-            TempDir::new_in(parent).expect("create lab directory"),
-            "main",
-        )
+        let temp = TempDir::new_in(parent).expect("create lab directory");
+        Self::build(historical_capture::retained(temp, "lab"), "main")
     }
 
     fn build(temp: TempDir, trunk: &str) -> Self {
@@ -636,6 +635,7 @@ pub fn release_test_home_pinned(
         &format!("work = {{ git = \"https://forge.invalid/acme/work.git\", {origin_pin} }}\n"),
     );
     let home = tempfile::tempdir().expect("create config home");
+    let home = historical_capture::retained(home, "config-home");
     std::fs::write(
         home.path().join("repos.toml"),
         format!(
@@ -971,6 +971,7 @@ pub fn git_bare_repository(root: &Path) {
 /// whatever machines share it.
 pub fn bare_remote() -> (TempDir, PathBuf) {
     let root = tempfile::tempdir().expect("remote directory");
+    let root = historical_capture::retained(root, "bare-remote");
     let remote = root.path().join("ledger.git");
     git_bare_repository(&remote);
     (root, remote)
@@ -981,6 +982,7 @@ pub fn bare_remote() -> (TempDir, PathBuf) {
 /// a broken one, could send.
 pub fn push_as_peer(remote: &Path, machine: &str, path: &str, contents: &str) {
     let scratch = tempfile::tempdir().expect("peer checkout");
+    let scratch = historical_capture::retained(scratch, "peer-checkout");
     let root = scratch.path().join("peer");
     git_repository(&root, &[]);
     let file = root.join(path);
@@ -1802,6 +1804,7 @@ pub fn share(home: &Path, machine: &str, remote: &Path) {
 /// A second machine's config home: the same registry, nothing else yet.
 pub fn second_machine(first: &Path) -> TempDir {
     let home = tempfile::tempdir().expect("second config home");
+    let home = historical_capture::retained(home, "second-config-home");
     std::fs::copy(first.join("repos.toml"), home.path().join("repos.toml"))
         .expect("copy the registry");
     home
@@ -1811,6 +1814,7 @@ pub fn second_machine(first: &Path) -> TempDir {
 /// branch `branch`, with an empty local consumer.
 pub fn fixed_home(lab: &Lab, branch: &str) -> TempDir {
     let home = tempfile::tempdir().expect("create config home");
+    let home = historical_capture::retained(home, "config-home");
     std::fs::write(
         home.path().join("repos.toml"),
         format!(
