@@ -11,6 +11,7 @@ use knives::jj::{Landed, Repo, ResolutionChanges, Staged, WriteFacts};
 use knives::ledger::{Entry, Ledger, inline_human_text};
 use knives::ledger_retention::{Namespace, Publication};
 use knives::output::{self, Hold, Line};
+use knives::release_model::CompositionBaseline;
 use knives::store::ForkLock;
 
 /// Preserve inherited fixes through member rewrites as cut does. An adopt may
@@ -18,8 +19,7 @@ use knives::store::ForkLock;
 pub(crate) fn preserve_inherited_fixes<'a>(
     (fork, opened): (&Fork<'_>, &Repo),
     subject: &mut impl knives::jj::CompositionTree,
-    (ledger, baseline): (&'a [Entry], &knives::release_model::CompositionBaseline<'a>),
-    members: &[CommitId],
+    (ledger, baseline, members): (&'a [Entry], &CompositionBaseline<'a>, &[CommitId]),
     (verb, name, reviewed): (&str, &str, Option<&ResolutionChanges>),
 ) -> anyhow::Result<()> {
     use knives::commands::release::{self, FixReference};
@@ -28,9 +28,8 @@ pub(crate) fn preserve_inherited_fixes<'a>(
     let writes = knives::release_model::series_writes(ledger, &fork.entry.release_scheme(), None);
     let fixes = release::adopted_fixes(opened, fork.entry, (ledger, &tips), &writes)?;
     let check = release::uncarried_recorded_fixes(
-        opened,
+        (opened, subject),
         &fork.checkout.path,
-        subject,
         (baseline, members, &fixes),
         &tips,
     )?;
@@ -71,14 +70,15 @@ pub(crate) fn preserve_inherited_fixes<'a>(
     for fix in check.undecided_fixes {
         for file in fix.files {
             if !measured(&file.path) {
-                anyhow::bail!(
-                    "refusing to {verb} {name}: retention of fix {} of {} at {} is undecided \
-                     ({:?}). No event was appended",
-                    fix.commit,
-                    fix.name,
-                    file.path,
-                    file.why
+                let path = inline_human_text(&file.path);
+                let title = format!(
+                    "the fix by hand of {}'s adopt {}",
+                    inline_human_text(&fix.name),
+                    fix.commit
                 );
+                let reason =
+                    crate::release_cut::undecided_line(&fork.name, (&path, &title), &file.why);
+                anyhow::bail!("refusing to {verb} {name}: {reason}. No event was appended");
             }
         }
     }

@@ -356,6 +356,7 @@ impl<'l> PublishedNotes<'l> {
 
     /// Keep the notes that are evidence for these commits, without another
     /// allocation. Historical recording freezes these exact notes in its verdict.
+    #[must_use]
     pub fn for_commits(mut self, commits: &[&CommitId]) -> Self {
         self.0
             .retain(|note| commits.iter().any(|commit| Self::names(note, commit)));
@@ -2746,6 +2747,52 @@ fn false_parent_lines(
     Ok(lines)
 }
 
+/// The content audit that `--verify` runs on the release `commit`
+/// ([`gather_members`]).
+///
+/// The release is asked for as `name` and recorded as `release`. Each of
+/// `rows` that is a member ([`is_member`]) is read by its own lines from its
+/// base, with the release's historical pins, against the release it replaced
+/// ([`release_replaced`]). The drift is measured from that release, explained
+/// by the members' fork point with `trunk`; with no such release there is no
+/// drift check ([`audit_cut`]).
+fn members_audit(
+    (opened, fork): (&Repo, &Fork<'_>),
+    (name, release, commit): (&str, &str, &CommitId),
+    (ledger, tips): (&[Entry], &BookmarkTips),
+    (trunk, rows): (&CommitId, &[MemberRow]),
+) -> anyhow::Result<CutAudit> {
+    let entry = fork.entry;
+    let members: Vec<(String, CommitId)> = rows
+        .iter()
+        .filter(|member| is_member(member))
+        .map(|member| (member_label(member), member.commit.clone()))
+        .collect();
+    let follows = release_replaced(opened, (entry, tips), (name, commit), ledger)?;
+    let pins = crate::release_pins::Pins::for_release(ledger, release);
+    let member_tips: Vec<CommitId> = members.iter().map(|(_, tip)| tip.clone()).collect();
+    let fork_point = opened.fork_point_of(&member_tips, trunk)?;
+    audit_cut(
+        &fork.checkout.path,
+        &members,
+        CutSubject::Committed(commit),
+        AuditContext {
+            previous: follows.as_ref(),
+            forward_members: None,
+            pins: &pins,
+            releases: &known_releases(ledger, entry, tips),
+            upstream_trunk: trunk,
+            trunk_parents: &[],
+            trunk_parent_base: None,
+            drift_trunk: &fork_point,
+            drift_from: follows
+                .as_ref()
+                .map(|previous| (previous, DriftBase::PreviousRelease)),
+            concealed: None,
+        },
+    )
+}
+
 /// Gather the parents, holders, and optional content audit for a named release.
 ///
 /// `ledger` is the fork's ledger: the writes it records under the name, with
@@ -2837,35 +2884,12 @@ pub fn gather_members(
     let audit = if verify {
         trunk
             .as_ref()
-            .map(|trunk| -> anyhow::Result<CutAudit> {
-                let members: Vec<(String, CommitId)> = members
-                    .iter()
-                    .filter(|member| is_member(member))
-                    .map(|member| (member_label(member), member.commit.clone()))
-                    .collect();
-                let follows = release_replaced(opened, (entry, &tips), (name, &commit), ledger)?;
-                let pins = crate::release_pins::Pins::for_release(ledger, release.as_str());
-                let member_tips: Vec<CommitId> =
-                    members.iter().map(|(_, tip)| tip.clone()).collect();
-                let fork_point = opened.fork_point_of(&member_tips, trunk)?;
-                audit_cut(
-                    &fork.checkout.path,
-                    &members,
-                    CutSubject::Committed(&commit),
-                    AuditContext {
-                        previous: follows.as_ref(),
-                        forward_members: None,
-                        pins: &pins,
-                        releases: &known_releases(ledger, entry, &tips),
-                        upstream_trunk: trunk,
-                        trunk_parents: &[],
-                        trunk_parent_base: None,
-                        drift_trunk: &fork_point,
-                        drift_from: follows
-                            .as_ref()
-                            .map(|previous| (previous, DriftBase::PreviousRelease)),
-                        concealed: None,
-                    },
+            .map(|trunk| {
+                members_audit(
+                    (opened, fork),
+                    (name, release.as_str(), &commit),
+                    (ledger, &tips),
+                    (trunk, &members),
                 )
             })
             .transpose()?
@@ -5351,15 +5375,14 @@ pub fn audit_cut(
             .map(|parent| (parent, context.trunk_parent_base)),
     );
     for ((name, tip), trunk_parent_base) in read {
-        let base = match trunk_parent_base {
-            Some(base) => base.clone(),
-            None => {
-                let ordinary = unpinned_member_base(&opened, tip, (parents.as_slice(), &context))?;
-                context
-                    .pins
-                    .member_base(&opened, (tip, context.upstream_trunk), &ordinary)?
-                    .unwrap_or(ordinary)
-            }
+        let base = if let Some(base) = trunk_parent_base {
+            base.clone()
+        } else {
+            let ordinary = unpinned_member_base(&opened, tip, (parents.as_slice(), &context))?;
+            context
+                .pins
+                .member_base(&opened, (tip, context.upstream_trunk), &ordinary)?
+                .unwrap_or(ordinary)
         };
         let mut lines = subject.member_lines(&opened, name, (&base, tip))?;
         // A line the release held against already lacked is that release's
@@ -6744,9 +6767,8 @@ pub fn uncarried_recorded_members(
     delta: &CompositionDelta<'_>,
 ) -> anyhow::Result<CompositionCheck> {
     let mut check = uncarried_recorded_fixes(
-        repo,
+        (repo, &mut *subject),
         path,
-        subject,
         (delta.baseline, delta.members, delta.fixes),
         delta.tips,
     )?;
@@ -6805,7 +6827,8 @@ pub fn uncarried_recorded_members(
             .unwrap_or(ordinary);
         let recorded = recorded_member(member, delta.tips);
         let lines = subject.member_lines(repo, &recorded.name, (&base, member))?;
-        let (recorded, lines) = if lines.reading == Reading::Missing {
+        let (recorded, lines) = if matches!(lines.reading, Reading::Missing | Reading::Inconclusive)
+        {
             let read = (recorded, lines);
             let at = (member, &base);
             match read_lacking_member((repo, delta), at, read, &mut check)? {
@@ -6834,9 +6857,8 @@ pub fn uncarried_recorded_members(
 /// The existing file-by-file fix check, shared with writers that separately
 /// check member lines and superseded tips. This does not classify any member.
 pub fn uncarried_recorded_fixes(
-    repo: &Repo,
+    (repo, subject): (&Repo, &mut impl jj::CompositionTree),
     path: &Path,
-    subject: &mut impl jj::CompositionTree,
     (baseline, members, fixes): (&CompositionBaseline<'_>, &[CommitId], &SeriesFixes),
     tips: &BookmarkTips,
 ) -> anyhow::Result<CompositionCheck> {
@@ -6862,7 +6884,7 @@ pub fn uncarried_recorded_fixes(
 }
 
 /// Read `recorded`, the recorded member at `member` whose reading `lines`
-/// against the subject, from `base`, lacks a line, beyond that reading.
+/// against the subject, from `base`, lacks a line or is inconclusive.
 ///
 /// A member that the previous cut or the newest recorded write lists, that
 /// no member of the release being checked is, stands for as a rewrite or
@@ -6875,12 +6897,13 @@ pub fn uncarried_recorded_fixes(
 /// events, never from the subject's lines. A line of any other member, one
 /// that a member of that release brings back among them, that the newest
 /// recorded write that lists it already lacked is that write's, carried
-/// forward, as the audit carries it ([`audit_cut`]): a subject is held to
-/// the members the writes recorded, never to more than the write
-/// that last listed each held of it. Where this repository does not hold
-/// that write and no stand-in proves its composition, the member is unread
-/// ([`member_reference`]). `None` where `check` holds the member now;
-/// otherwise the member and its reading, to be judged by that reading.
+/// forward, as the audit carries it ([`audit_cut`]). An inconclusive added-file
+/// reading also carries forward when that reference holds the same non-blank
+/// lines; it is no drop. A subject is held to what its newest listing reference
+/// held, not more. Where this repository does not hold that write and no stand-in
+/// proves its composition, the member is unread ([`member_reference`]).
+/// `None` where `check` holds the member now; otherwise the member and its
+/// reading, to be judged by that reading.
 fn read_lacking_member(
     (repo, delta): (&Repo, &CompositionDelta<'_>),
     (member, base): (&CommitId, &CommitId),
@@ -6888,23 +6911,25 @@ fn read_lacking_member(
     check: &mut CompositionCheck,
 ) -> anyhow::Result<Option<(RecordedMember, MemberLines)>> {
     let baseline = delta.baseline;
-    match ledger_drop(repo, delta, member)? {
-        LedgerDrop::NoDrop => {}
-        LedgerDrop::Drop => {
-            check.removed.push(member.clone());
-            check.dropped.push(recorded);
-            check.members.push(lines);
-            return Ok(None);
-        }
-        LedgerDrop::Unproven { write, parent } => {
-            check.unproven.push(UnprovenDrop {
-                member: recorded,
-                release: write.name.clone(),
-                write: write.as_write(),
-                parent: parent.clone(),
-            });
-            check.members.push(lines);
-            return Ok(None);
+    if lines.reading == Reading::Missing {
+        match ledger_drop(repo, delta, member)? {
+            LedgerDrop::NoDrop => {}
+            LedgerDrop::Drop => {
+                check.removed.push(member.clone());
+                check.dropped.push(recorded);
+                check.members.push(lines);
+                return Ok(None);
+            }
+            LedgerDrop::Unproven { write, parent } => {
+                check.unproven.push(UnprovenDrop {
+                    member: recorded,
+                    release: write.name.clone(),
+                    write: write.as_write(),
+                    parent: parent.clone(),
+                });
+                check.members.push(lines);
+                return Ok(None);
+            }
         }
     }
     let reference = read_against_reference(repo, baseline, (member, base), &mut lines)?;

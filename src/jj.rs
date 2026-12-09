@@ -346,8 +346,11 @@ pub struct WriteFacts {
 /// Actual tree operations used by the shared fix-preservation reader.
 /// Scratch implementations read their checked transaction, never a new commit.
 pub trait CompositionTree {
+    /// List paths whose values remain conflicted in this composition.
     fn conflicted_files(&mut self, repo: &Path) -> Result<Vec<String>, JjError>;
 
+    /// List resolution paths whose adopted change the composition does not carry.
+    /// Read the supplied baseline and resolution against this actual tree.
     fn uncarried_resolution_paths(
         &mut self,
         repo: &Repo,
@@ -355,8 +358,11 @@ pub trait CompositionTree {
         resolution: &CommitId,
     ) -> Result<Vec<String>, JjError>;
 
+    /// Compare this tree's value at `path` with the stored `other` commit.
     fn same_path_value(&self, repo: &Repo, other: &CommitId, path: &str) -> Result<bool, JjError>;
 
+    /// Read whether this tree carries an adopted fix at one path.
+    /// Use the listing reference and members, retaining unread and undecided causes.
     fn reference_hold(
         &self,
         repo: &Repo,
@@ -2870,13 +2876,78 @@ impl Repo {
         Ok(self.commit(first.as_str())?.tree_ids() == self.commit(second.as_str())?.tree_ids())
     }
 
+    /// Read the trees and stored file/symlink contents of required evidence.
+    /// Equal object IDs are not proof that those objects are available here.
+    /// Submodule commits belong to another repository and are not read.
+    ///
+    /// Walk the first tree, then only differences from it. Shared subtrees
+    /// need no second walk, and each distinct content object is read once.
+    /// This does not change the ordinary member-line equality fast paths.
+    pub fn require_readable_trees<'a>(
+        &self,
+        revisions: impl IntoIterator<Item = &'a CommitId>,
+    ) -> Result<(), JjError> {
+        let store = self.repo.store();
+        let mut files = HashSet::new();
+        let mut symlinks = HashSet::new();
+        let mut read_value = |path: &RepoPath, value: &MergedTreeValue| {
+            for term in value.adds().chain(value.removes()).flatten() {
+                match term {
+                    TreeValue::File { id, .. } if !files.contains(id) => {
+                        // Keep the store's buffer: converting it to an own-lines
+                        // value would copy content that this check only reads.
+                        let _content = block_on(extract_as_single_hunk(
+                            &Merge::normal(id.clone()),
+                            store,
+                            path,
+                        ))
+                        .map_err(|error| store_error(&error))?;
+                        files.insert(id.clone());
+                    }
+                    TreeValue::Symlink(id) if !symlinks.contains(id) => {
+                        let _target = block_on(store.read_symlink(path, id))
+                            .map_err(|error| store_error(&error))?;
+                        symlinks.insert(id.clone());
+                    }
+                    _ => {}
+                }
+            }
+            Ok::<_, JjError>(())
+        };
+        let mut tree_ids = Vec::new();
+        let mut first_tree: Option<MergedTree> = None;
+        for revision in revisions {
+            let commit = self.commit(revision.as_str())?;
+            if tree_ids.contains(commit.tree_ids()) {
+                continue;
+            }
+            let tree = commit.tree();
+            if let Some(first) = &first_tree {
+                let mut changes = std::pin::pin!(first.diff_stream(&tree, &EverythingMatcher));
+                while let Some(entry) = block_on(std::future::poll_fn(|context| {
+                    changes.as_mut().poll_next(context)
+                })) {
+                    let values = entry.values.map_err(|error| store_error(&error))?;
+                    read_value(&entry.path, &values.after)?;
+                }
+            } else {
+                for (path, value) in tree.entries() {
+                    read_value(&path, &value.map_err(|error| store_error(&error))?)?;
+                }
+                first_tree = Some(tree);
+            }
+            tree_ids.push(commit.tree_ids().clone());
+        }
+        Ok(())
+    }
+
     /// The Git tree id of a resolved commit, or none for an unresolved tree.
     pub fn resolved_tree(&self, revision: &CommitId) -> Result<Option<String>, JjError> {
         Ok(self
             .commit(revision.as_str())?
             .tree_ids()
             .as_resolved()
-            .map(|tree| tree.hex()))
+            .map(jj_lib::object_id::ObjectId::hex))
     }
 
     /// The files `revision`'s tree leaves conflicted, each path whole and

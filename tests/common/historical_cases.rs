@@ -6,6 +6,7 @@ use std::process::Output;
 
 use knives::ids::CommitId;
 use knives::ledger::{Entry, Kind, Ledger};
+use knives::release_model::{UNCHECKED_DELIMITER, UNCHECKED_NO_MATCH, UNCHECKED_WRITE_ABSENT};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -15,23 +16,26 @@ use super::{
 };
 use lab::{Lab, ReleaseOutput, commit_at};
 
-pub(super) fn invoke(history: &History, binary: &Path, args: &[&str]) -> Output {
+pub(crate) fn invoke(history: &History, binary: &Path, args: &[&str]) -> Output {
     lab::knives_command_with_binary(
         history.lab.work_path(),
-        history.home.path(),
-        history.lab.temp_path(),
+        (history.home.path(), history.lab.temp_path()),
         args,
         binary,
     )
     .env("KNIVES_OWNER", "historical-recorder")
+    .env(
+        "PATH",
+        super::forge_shim::path_with_gh_shim(&history.lab.temp_path().join("historical-forge")),
+    )
+    .env("XDG_CACHE_HOME", history.home.path().join("forge-cache"))
     .captured_output()
     .expect("run the explicit binary")
 }
 
-pub(super) fn invoke_release(history: &History, binary: &Path, args: &[&str]) -> Output {
+pub(crate) fn invoke_release(history: &History, binary: &Path, args: &[&str]) -> Output {
     lab::release_command_with_binary(
-        &history.lab,
-        &history.home,
+        (&history.lab, &history.home),
         ReleaseOutput::Text,
         args,
         binary,
@@ -41,12 +45,12 @@ pub(super) fn invoke_release(history: &History, binary: &Path, args: &[&str]) ->
     .expect("run the explicit release binary")
 }
 
-pub(super) fn exact(output: &Output, status: i32) {
+pub(crate) fn exact(output: &Output, status: i32) {
     assert_eq!(output.status.code(), Some(status), "{}", text(output));
 }
 
-pub(super) fn raw_entries(home: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    let root = home.join("ledger/demo");
+pub(crate) fn raw_entries(home: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let root = lab::ledger_path(home);
     if !root.exists() {
         return BTreeMap::new();
     }
@@ -61,8 +65,8 @@ pub(super) fn raw_entries(home: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         .collect()
 }
 
-pub(super) fn entry_file(home: &Path, event: &Entry) -> PathBuf {
-    Ledger::at(home.join("ledger/demo"))
+pub(crate) fn entry_file(home: &Path, event: &Entry) -> PathBuf {
+    Ledger::at(lab::ledger_path(home))
         .entry_reads()
         .expect("entry paths")
         .into_iter()
@@ -77,7 +81,7 @@ fn frontmatter(bytes: &[u8]) -> toml::Value {
         .expect("TOML frontmatter")
         .split_once("\n+++")
         .expect("closed frontmatter");
-    header.parse().expect("generic TOML frontmatter")
+    toml::from_str(header).expect("generic TOML frontmatter")
 }
 
 fn objects_with_kind<'a>(value: &'a Value, kind: &str, into: &mut Vec<&'a Value>) {
@@ -99,7 +103,7 @@ fn objects_with_kind<'a>(value: &'a Value, kind: &str, into: &mut Vec<&'a Value>
     }
 }
 
-pub(super) fn git_facts(lab: &Lab, commit: &CommitId) -> (String, Vec<String>) {
+pub(crate) fn git_facts(lab: &Lab, commit: &CommitId) -> (String, Vec<String>) {
     let facts = lab::git_output(
         lab.work_path(),
         ["show", "-s", "--format=%H %T %P", commit.as_str()],
@@ -111,7 +115,7 @@ pub(super) fn git_facts(lab: &Lab, commit: &CommitId) -> (String, Vec<String>) {
     (tree, parents)
 }
 
-pub(super) fn share_history(history: &History) -> PathBuf {
+pub(crate) fn share_history(history: &History) -> PathBuf {
     let remote = history.lab.temp_path().join("historical-ledger.git");
     assert!(!remote.exists(), "each fixture owns its ledger transport");
     lab::git_output(
@@ -126,7 +130,7 @@ pub(super) fn share_history(history: &History) -> PathBuf {
     remote
 }
 
-pub(super) fn copy_tree(from: &Path, to: &Path) {
+pub(crate) fn copy_tree(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).expect("create snapshot directory");
     for entry in std::fs::read_dir(from).expect("read snapshot input") {
         let entry = entry.expect("snapshot path");
@@ -146,19 +150,23 @@ pub(super) fn copy_tree(from: &Path, to: &Path) {
 /// Roll back only this disposable fixture, after a completed control command.
 /// Unlike H6's clone, this is a byte snapshot, never an independent-machine proof.
 #[derive(Debug)]
-pub(super) struct Snapshot {
+pub(crate) struct Snapshot {
     root: TempDir,
     paths: Vec<PathBuf>,
 }
 
 impl Snapshot {
     pub(super) fn take(history: &History) -> Self {
+        Self::take_in(history, history.lab.work_path())
+    }
+
+    pub(super) fn take_in(history: &History, checkout: &Path) -> Self {
         let root = tempfile::Builder::new()
             .prefix("historical-control-")
             .tempdir_in(history.lab.temp_path())
             .expect("control snapshot");
         let mut paths = vec![
-            history.lab.work_path().to_owned(),
+            checkout.to_owned(),
             history.lab.temp_origin(),
             history.lab.upstream.clone(),
             history.home.path().to_owned(),
@@ -181,7 +189,7 @@ impl Snapshot {
     }
 }
 
-pub(super) fn ordinary_unknown_parent_refusal() {
+pub(crate) fn ordinary_unknown_parent_refusal() {
     let history = fixture(false);
     let before = super::retention_refs(&history.lab);
     let output = history.untouched(&["cut", "--at", history.p2.as_str()]);
@@ -189,7 +197,7 @@ pub(super) fn ordinary_unknown_parent_refusal() {
     assert_eq!(super::retention_refs(&history.lab), before);
 }
 
-pub(super) fn remaining_evidence_refusals() {
+pub(crate) fn remaining_evidence_refusals() {
     // E5a: a real recorded write of this fixed name on a different history.
     let history = fixture(false);
     let wrong = compose(
@@ -300,7 +308,7 @@ pub(super) fn remaining_evidence_refusals() {
     history.untouched(&args);
 }
 
-pub(super) fn missing_evidence_objects() {
+pub(crate) fn missing_evidence_objects() {
     for kind in ["commit", "tree", "blob"] {
         let history = fixture(false);
         let object = match kind {
@@ -330,7 +338,7 @@ pub(super) fn missing_evidence_objects() {
     }
 }
 
-pub(super) fn historical_command_omission_variants() {
+pub(crate) fn historical_command_omission_variants() {
     for (row, file, content, cause, member) in [
         ("HL1", "inherited.txt", "kept one\n", "kept two", INHERITED),
         ("HL2", "fix.txt", "reverted fix\n", "fix.txt", ""),
@@ -381,7 +389,7 @@ pub(super) fn historical_command_omission_variants() {
     }
 }
 
-pub(super) fn durable_fields_and_current_stamping() {
+pub(crate) fn durable_fields_and_current_stamping() {
     let history = fixture(false);
     let mut publication_times = Vec::new();
     let current_owner = ledger_entries(&history.home)
@@ -452,7 +460,7 @@ pub(super) fn durable_fields_and_current_stamping() {
     let notes = invoke(
         &history,
         &lab::knives_binary(),
-        &["--json", "notch", RELEASE, "--repo", "demo"],
+        &["--json", "notch", "--repo", "demo"],
     );
     exact(&notes, 0);
     let notes: Value = serde_json::from_slice(&notes.stdout).expect("actual notes JSON");
@@ -466,7 +474,7 @@ pub(super) fn durable_fields_and_current_stamping() {
     history.assert_base(&history.m2, &history.p1);
 }
 
-pub(super) fn ordinary_sequence(history: &History) -> CommitId {
+pub(crate) fn ordinary_sequence(history: &History) -> CommitId {
     lab::edit_by_hand(
         &history.lab,
         RELEASE,
@@ -507,7 +515,7 @@ pub(super) fn ordinary_sequence(history: &History) -> CommitId {
     commit
 }
 
-pub(super) fn ordinary_adopt_then_cut_retains_history() {
+pub(crate) fn ordinary_adopt_then_cut_retains_history() {
     for (file, content, cause) in [
         ("inherited.txt", "kept one\n", "kept two"),
         ("fix.txt", "reverted\n", "fix.txt"),
@@ -575,7 +583,7 @@ fn command_in(history: &History, home: &TempDir, cwd: &Path, args: &[&str]) -> O
         .expect("run in the second machine")
 }
 
-pub(super) fn inherited_updates_and_independent_machine() {
+pub(crate) fn inherited_updates_and_independent_machine() {
     let history = fixture(false);
     let remote = share_history(&history);
     let historical = history.record();
@@ -591,6 +599,27 @@ pub(super) fn inherited_updates_and_independent_machine() {
     let advanced_m1 = commit_at(&history.lab, M1);
     ran(&run(&history.lab, &history.home, &["advance", M1]));
     let current = ordinary_sequence(&history);
+    let current_record = ledger_entries(&history.home)
+        .into_iter()
+        .find(|entry| {
+            entry.kind == Kind::Event
+                && entry
+                    .evidence
+                    .first()
+                    .is_some_and(|write| write == current.as_str())
+        })
+        .expect("the first updated plain composition is recorded");
+    for old in [&history.m1, &history.inherited] {
+        let old = old.as_str();
+        assert!(
+            current_record.evidence.iter().all(|member| member != old),
+            "{current_record:?}"
+        );
+        assert!(
+            current_record.loss_references.iter().any(|tip| tip == old),
+            "{current_record:?}"
+        );
+    }
     let clone = lab::own_store_clone(&history.lab, "historical-independent-machine");
     let second = lab::second_machine(history.home.path());
     lab::share(second.path(), "historical-second", &remote);
@@ -601,6 +630,10 @@ pub(super) fn inherited_updates_and_independent_machine() {
         consumer.to_string_lossy().as_bytes(),
     )
     .expect("second consumer binding");
+    lab::jj_in(
+        &clone,
+        &["bookmark", "track", RELEASE, "--remote", "origin"],
+    );
     lab::jj_in(
         &clone,
         &["bookmark", "set", RELEASE, "-r", current.as_str()],
@@ -680,6 +713,10 @@ pub(super) fn inherited_updates_and_independent_machine() {
         &["bookmark", "set", INHERITED, "-r", "@", "--allow-backwards"],
     );
     let second_k = history.lab.revision(&clone, INHERITED, "commit_id");
+    assert_eq!(
+        lab::git_output(&clone, ["show", "-s", "--format=%P", &second_k]),
+        advanced_k.as_str()
+    );
     lab::jj_in(&clone, &["new", "-r", "main@origin"]);
     ran(&command_in(
         &history,
@@ -698,6 +735,10 @@ pub(super) fn inherited_updates_and_independent_machine() {
         &["bookmark", "set", M1, "-r", "@", "--allow-backwards"],
     );
     let second_m1 = history.lab.revision(&clone, M1, "commit_id");
+    assert_eq!(
+        lab::git_output(&clone, ["show", "-s", "--format=%P", &second_m1]),
+        advanced_m1.as_str()
+    );
     lab::jj_in(&clone, &["new", "-r", "main@origin"]);
     ran(&command_in(&history, &second, &clone, &["advance", M1]));
     assert_eq!(
@@ -772,20 +813,44 @@ pub(super) fn inherited_updates_and_independent_machine() {
     .captured_output()
     .expect("second-machine publication evidence");
     exact(&note, 0);
+    lab::jj_in(&clone, &["bookmark", "set", M2, "-r", history.m2.as_str()]);
     ran(&command_in(
         &history,
         &second,
         &clone,
         &["cut", "--at", &recorded],
     ));
-    assert!(
-        ledger_entries(&second).iter().any(|entry| {
+    let updated_record = ledger_entries(&second)
+        .into_iter()
+        .find(|entry| {
             entry.kind == Kind::Event
                 && entry.text.starts_with("cut ")
                 && entry.evidence.first() == Some(&recorded)
                 && entry.inherited_predecessor.as_deref() == Some(history.p1.as_str())
-        }),
-        "the independent machine must record the updated composition"
+        })
+        .expect("the independent machine must record the updated composition");
+    let members: std::collections::BTreeSet<_> = updated_record
+        .evidence
+        .iter()
+        .skip(1)
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        members,
+        [second_m1.as_str(), second_k.as_str(), history.m2.as_str()]
+            .into_iter()
+            .collect()
+    );
+    let references: std::collections::BTreeSet<_> = updated_record
+        .loss_references
+        .iter()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        references,
+        [advanced_m1.as_str(), advanced_k.as_str()]
+            .into_iter()
+            .collect()
     );
     let stable = Snapshot::take(&history);
     for (index, (file, content, cause, member)) in [
@@ -814,6 +879,10 @@ pub(super) fn inherited_updates_and_independent_machine() {
     {
         stable.restore();
         let row_clone = lab::own_store_clone(&history.lab, &format!("historical-omission-{index}"));
+        lab::jj_in(
+            &row_clone,
+            &["bookmark", "track", RELEASE, "--remote", "origin"],
+        );
         let row_home = lab::second_machine(second.path());
         lab::share(
             row_home.path(),
@@ -864,6 +933,19 @@ pub(super) fn inherited_updates_and_independent_machine() {
         .captured_output()
         .expect("otherwise-valid omission publication evidence");
         exact(&note, 0);
+        assert_eq!(
+            lab::git_output(&row_clone, ["show", "-s", "--format=%P", &subject]),
+            recorded
+        );
+        if member.is_some() {
+            let reference = lab::file_at_revision_in(&row_clone, &recorded, file);
+            assert_eq!(reference.lines().nth(1), Some(cause), "{reference}");
+            assert!(
+                !lab::file_at_revision_in(&row_clone, &subject, file)
+                    .lines()
+                    .any(|line| line == cause)
+            );
+        }
         let before = raw_entries(row_home.path());
         let bookmarks = lab::visible_commits_and_bookmarks(&row_clone);
         let output = command_in(&history, &row_home, &row_clone, &["cut", "--at", &subject]);
@@ -890,7 +972,7 @@ pub(super) fn inherited_updates_and_independent_machine() {
     }
 }
 
-pub(super) fn correction_fixture() -> (History, CommitId, CommitId) {
+pub(crate) fn correction_fixture() -> (History, CommitId, CommitId) {
     let history = fixture_profile(FixtureShape {
         restore_trunk: true,
         ..FixtureShape::default()
@@ -924,8 +1006,79 @@ pub(super) fn correction_fixture() -> (History, CommitId, CommitId) {
         ],
     ));
     publish(&history.lab);
+    // A newer cut must stop listing M1. Otherwise the correction's main gate
+    // keeps M1, and Withdrawal::drops skips it as already carried by identity.
+    ran(&run(
+        &history.lab,
+        &history.home,
+        &["drop", M1, "--why", "fixture C9 baseline excludes M1"],
+    ));
+    ran(&run(
+        &history.lab,
+        &history.home,
+        &["drop", INHERITED, "--why", "fixture C9 M2 keeps K's lines"],
+    ));
+    // A separate member shares P1 with M2, not M1's ancestry or change ID.
+    // This keeps the baseline flat while retaining M1's ordinary file content.
+    let retained_copy = on(
+        &history.lab,
+        "feat/c9-retained-copy",
+        &[history.p1.as_str()],
+        &[("m1.txt", "m1 one\nm1 two\n")],
+    );
+    assert_eq!(
+        git_facts(&history.lab, &retained_copy).1,
+        vec![history.p1.to_string()]
+    );
+    assert_eq!(
+        lab::git_output(
+            history.lab.work_path(),
+            ["merge-base", retained_copy.as_str(), history.m1.as_str()],
+        ),
+        history.p1.as_str()
+    );
+    ran(&run(
+        &history.lab,
+        &history.home,
+        &["include", "feat/c9-retained-copy"],
+    ));
+    lab::fast_forward(&history.lab, RELEASE);
+    ran(&run(
+        &history.lab,
+        &history.home,
+        &[
+            "adopt",
+            RELEASE,
+            "--why",
+            "fixture C9 baseline fast-forward",
+        ],
+    ));
+    publish(&history.lab);
+    // Explicit synthetic setup only. The final correction has no drop or loss waiver.
+    ran(&run(
+        &history.lab,
+        &history.home,
+        &["cut", "--allow-drop", history.m1.as_str()],
+    ));
     let reference = commit_at(&history.lab, RELEASE);
-    lab::edit_by_hand(&history.lab, RELEASE, &[("sensitive.txt", "base line\n")]);
+    let baseline = ledger_entries(&history.home)
+        .into_iter()
+        .find(|entry| {
+            entry.text.starts_with("cut ") && entry.evidence.first() == Some(&reference.to_string())
+        })
+        .expect("the ordinary baseline cut records the stated synthetic drop");
+    assert!(!baseline.evidence.contains(&history.m1.to_string()));
+    assert_eq!(
+        baseline.inherited_predecessor.as_deref(),
+        Some(history.p1.as_str())
+    );
+    // Use the actual old member parents, but a fresh change ID. Rewriting the
+    // published reference itself would be ineligible for --corrects.
+    compose(
+        &history.lab,
+        &[history.m1.as_str(), history.m2.as_str()],
+        &[("sensitive.txt", "base line\n")],
+    );
     ran(&run(
         &history.lab,
         &history.home,
@@ -942,6 +1095,33 @@ pub(super) fn correction_fixture() -> (History, CommitId, CommitId) {
         .find(|entry| entry.evidence.first() == Some(&abandoned.to_string()))
         .expect("ordinary unpublished write");
     assert_eq!(ordinary.kind, Kind::Event);
+    assert_eq!(
+        git_facts(&history.lab, &abandoned).1,
+        vec![history.m1.to_string(), history.m2.to_string()]
+    );
+    assert!(ordinary.evidence.contains(&history.m1.to_string()));
+    assert!(
+        ledger_entries(&history.home).iter().any(|entry| {
+            entry.kind == Kind::Historical
+                && entry.evidence.first() == Some(&history.p2.to_string())
+                && entry
+                    .historical
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.predecessor == history.p1.as_str())
+                && entry
+                    .parents
+                    .iter()
+                    .any(|parent| parent.commit == history.m1.as_str())
+        }),
+        "the actual active Historical association must remain available to the correction"
+    );
+    let work = history.lab.work_path();
+    let abandoned_change = history.lab.revision(work, abandoned.as_str(), "change_id");
+    let reference_change = history.lab.revision(work, reference.as_str(), "change_id");
+    assert_ne!(
+        abandoned_change, reference_change,
+        "the abandoned write must not rewrite its published reference"
+    );
     history.lab.jj_work([
         "bookmark",
         "set",
@@ -953,19 +1133,44 @@ pub(super) fn correction_fixture() -> (History, CommitId, CommitId) {
     history
         .lab
         .jj_work(["abandon", abandoned.as_str(), "--ignore-immutable"]);
-    history
-        .lab
-        .branch("feat/corrected-next", "corrected-next.txt", "next\n");
+    on(
+        &history.lab,
+        "feat/corrected-next",
+        &["main@origin"],
+        &[
+            ("corrected-next.txt", "next\n"),
+            ("m1.txt", "m1 one\nm1 two\n"),
+        ],
+    );
     let subject = compose(
         &history.lab,
-        &[reference.as_str(), "feat/corrected-next"],
+        &["feat/corrected-next", reference.as_str()],
         &[],
     );
     publish(&history.lab);
+    assert_eq!(
+        lab::file_at_revision(&history.lab, abandoned.as_str(), "sensitive.txt"),
+        "base line\n"
+    );
+    assert_eq!(
+        lab::file_at_revision(&history.lab, subject.as_str(), "sensitive.txt"),
+        "predecessor line\n"
+    );
+    assert_eq!(
+        lab::file_at_revision(&history.lab, subject.as_str(), "m1.txt"),
+        lab::file_at_revision(&history.lab, history.m1.as_str(), "m1.txt")
+    );
+    let published = history
+        .lab
+        .revision(work, "::integration@origin", "change_id ++ \"\\n\"");
+    assert!(
+        !published.lines().any(|change| change == abandoned_change),
+        "neither the abandoned write nor any same-change rewrite was published"
+    );
     (history, abandoned, subject)
 }
 
-pub(super) fn correction_reads_abandoned_ordinary_write() {
+pub(crate) fn correction_reads_abandoned_ordinary_write() {
     let (history, abandoned, subject) = correction_fixture();
     let before = ledger_entries(&history.home);
     ran(&run(
@@ -998,7 +1203,7 @@ pub(super) fn correction_reads_abandoned_ordinary_write() {
     );
 }
 
-pub(super) fn completed_historical_duplicate() {
+pub(crate) fn completed_historical_duplicate() {
     let history = fixture(false);
     history.record();
     let refs = super::retention_refs(&history.lab);
@@ -1006,7 +1211,7 @@ pub(super) fn completed_historical_duplicate() {
     assert_eq!(super::retention_refs(&history.lab), refs);
 }
 
-pub(super) fn concurrent_historical_duplicate() {
+pub(crate) fn concurrent_historical_duplicate() {
     let history = fixture(false);
     let snapshot = Snapshot::take(&history);
     let recorded = history.record();
@@ -1031,31 +1236,7 @@ pub(super) fn concurrent_historical_duplicate() {
     assert_eq!(commit_at(&history.lab, RELEASE), history.p2);
 }
 
-pub(super) fn runner_refuses_nonlocal_destination() {
-    let history = fixture(false);
-    history.record();
-    let before = raw_entries(history.home.path());
-    let bookmark = commit_at(&history.lab, RELEASE);
-    lab::git_output(
-        history.lab.work_path(),
-        [
-            "remote",
-            "set-url",
-            "--push",
-            "origin",
-            "https://nonlocal-rehearsal.invalid/fork.git",
-        ],
-    );
-    let mut command =
-        lab::release_command(&history.lab, &history.home, ReleaseOutput::Text, &["cut"]);
-    let refusal = lab::historical_capture::output(&mut command)
-        .expect_err("runner must refuse before starting knives");
-    assert!(refusal.contains("nonlocal rehearsal"), "{refusal}");
-    assert_eq!(raw_entries(history.home.path()), before);
-    assert_eq!(commit_at(&history.lab, RELEASE), bookmark);
-}
-
-pub(super) fn unread_held_base() {
+pub(crate) fn unread_held_base() {
     for edit in [false, true] {
         let history = fixture(false);
         history.record();
@@ -1065,7 +1246,13 @@ pub(super) fn unread_held_base() {
             &[history.m1.as_str()],
             &[("k-advance.txt", "K now holds M1\n")],
         );
-        ran(&run(&history.lab, &history.home, &["advance", INHERITED]));
+        // K now also holds M1. Its actual inherited old tip disambiguates
+        // which member advances; no ancestry safety rule needs to change.
+        ran(&run(
+            &history.lab,
+            &history.home,
+            &["advance", INHERITED, "--from", history.inherited.as_str()],
+        ));
         history.lab.publish_pull(M1, 1);
         history.lab.fast_forward_pull(1);
         history.lab.advance_upstream("past the fast-forwarded M1\n");
@@ -1128,9 +1315,15 @@ fn status_boundary(history: &History) -> Value {
     report
 }
 
-pub(super) fn status_fixture() -> History {
+pub(crate) fn status_fixture() -> History {
     let history = fixture(false);
     history.record();
+    // Keep M2's real parent held on the local publish remote without making
+    // it another maintained branch whose shared history overlaps M1's.
+    history.lab.push_branch(M2);
+    // K is inherited, not a real P2 parent. Its recorded identity remains.
+    history.lab.jj_work(["bookmark", "forget", INHERITED, M2]);
+    assert_eq!(commit_at(&history.lab, &format!("{M2}@origin")), history.m2);
     let note = invoke(
         &history,
         &lab::knives_binary(),
@@ -1154,7 +1347,7 @@ pub(super) fn status_fixture() -> History {
     history
 }
 
-pub(super) fn assert_status_rows(history: &History, report: &Value, claimed: bool) {
+pub(crate) fn assert_status_rows(report: &Value, claimed: bool) {
     let rows = report["branches"].as_array().expect("branch rows");
     let member = rows
         .iter()
@@ -1178,10 +1371,10 @@ pub(super) fn assert_status_rows(history: &History, report: &Value, claimed: boo
     );
 }
 
-pub(super) fn report_readers_head() {
+pub(crate) fn report_readers_head() {
     let history = status_fixture();
     let report = status_boundary(&history);
-    assert_status_rows(&history, &report, false);
+    assert_status_rows(&report, false);
     let claimed = lab::knives_start(&history.lab, &history.home, RELEASE);
     exact(&claimed, 0);
     let output = invoke(
@@ -1191,7 +1384,7 @@ pub(super) fn report_readers_head() {
     );
     exact(&output, 0);
     let report: Value = serde_json::from_slice(&output.stdout).expect("claimed status JSON");
-    assert_status_rows(&history, &report, true);
+    assert_status_rows(&report, true);
     let history = fixture(false);
     let p1 = ledger_entries(&history.home)
         .into_iter()
@@ -1199,18 +1392,25 @@ pub(super) fn report_readers_head() {
             entry.kind.is_event() && entry.evidence.first() == Some(&history.p1.to_string())
         })
         .expect("P1 cut");
-    let mut unchecked = p1.clone();
-    unchecked
-        .text
-        .push_str("; unchecked: fixture unread predecessor");
-    replace_event(&history.home, &p1, &unchecked);
     let historical = history.record();
+    assert_eq!(p1.kind, Kind::Event);
+    assert_eq!(historical.kind, Kind::Historical);
+    assert!(!historical.text.contains(UNCHECKED_DELIMITER));
+    // Schema-valid reader-only marks, injected after the successful recording.
+    let mut unchecked = p1.clone();
+    unchecked.text.push_str(UNCHECKED_DELIMITER);
+    unchecked.text.push_str(UNCHECKED_WRITE_ABSENT);
+    replace_event(&history.home, &p1, &unchecked);
+    let has_note = |notes: &[String], commit: &CommitId, kind: &str, reason: &str| {
+        let identity = format!("newest recorded {kind} {}", commit.short());
+        let reason = format!("({reason})");
+        notes
+            .iter()
+            .any(|note| note.contains(&identity) && note.ends_with(&reason))
+    };
     let with = audit_notes(&history);
     assert!(
-        !with
-            .iter()
-            .any(|note| note.contains(history.p1.short())
-                && note.contains("fixture unread predecessor")),
+        !has_note(&with, &history.p1, "cut", UNCHECKED_WRITE_ABSENT),
         "{with:?}"
     );
     let path = entry_file(history.home.path(), &historical);
@@ -1218,25 +1418,18 @@ pub(super) fn report_readers_head() {
     std::fs::remove_file(&path).expect("reader-only ledger without P2");
     let without = audit_notes(&history);
     assert!(
-        without.iter().any(|note| note.contains(history.p1.short())
-            && note.contains("cut")
-            && note.contains("fixture unread predecessor")),
+        has_note(&without, &history.p1, "cut", UNCHECKED_WRITE_ABSENT),
         "{without:?}"
     );
     std::fs::write(path, bytes).expect("restore the actual Historical entry");
     let mut marked = historical.clone();
-    marked
-        .text
-        .push_str("; unchecked: fixture Historical context");
+    marked.text.push_str(UNCHECKED_DELIMITER);
+    marked.text.push_str(UNCHECKED_NO_MATCH);
     replace_event(&history.home, &historical, &marked);
-    let marked_notes = audit_notes(&history);
+    let marked_p2 = audit_notes(&history);
     assert!(
-        marked_notes
-            .iter()
-            .any(|note| note.contains(history.p2.short())
-                && note.contains("historical")
-                && note.contains("fixture Historical context")),
-        "{marked_notes:?}"
+        has_note(&marked_p2, &history.p2, "historical", UNCHECKED_NO_MATCH),
+        "{marked_p2:?}"
     );
 }
 
@@ -1249,8 +1442,8 @@ fn audit_notes(history: &History) -> Vec<String> {
     );
     let report: Value = serde_json::from_slice(&output.stdout).expect("audit JSON");
     let findings = report["findings"].to_string();
-    assert!(!findings.contains("fixture unread predecessor"));
-    assert!(!findings.contains("fixture Historical context"));
+    assert!(!findings.contains(UNCHECKED_WRITE_ABSENT));
+    assert!(!findings.contains(UNCHECKED_NO_MATCH));
     report
         .get("notes")
         .map_or(&[][..], |notes| {
@@ -1264,10 +1457,22 @@ fn audit_notes(history: &History) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn ordinary_event_and_note_writers() {
+pub(crate) fn ordinary_event_and_note_writers() {
     let history = fixture(false);
     history.record();
     let before = ledger_entries(&history.home);
+    let origin = "https://forge.invalid/acme/work.git";
+    history.lab.origin_at_forge_url(origin);
+    let registry = history.home.path().join("repos.toml");
+    let config = std::fs::read_to_string(&registry).expect("read fixture config");
+    std::fs::write(
+        registry,
+        config.replace(
+            history.lab.temp_origin().to_str().expect("origin path"),
+            origin,
+        ),
+    )
+    .expect("restore forge-shaped origin rewritten locally");
     for args in [
         vec![
             "--text",
@@ -1295,6 +1500,7 @@ pub(super) fn ordinary_event_and_note_writers() {
                 M1,
                 "--repo",
                 "demo",
+                "--force",
                 "--no-cleanup",
                 "--why",
                 "fixture finished",
@@ -1324,22 +1530,34 @@ pub(super) fn ordinary_event_and_note_writers() {
     }
 }
 
-pub(super) fn unpinned_carriage_and_release_rebase() {
+pub(crate) fn unpinned_carriage_and_release_rebase() {
     let history = super::fixture_with_member_fix(false, true);
     let event = history.record();
     let path = entry_file(history.home.path(), &event);
     let bytes = std::fs::read(&path).expect("actual Historical bytes");
-    for option in [vec!["--carries", history.m1.as_str()], vec!["--census"]] {
-        let mut args = vec!["members", RELEASE];
-        args.extend(option);
+    // M1's unpinned delta includes P1's fix, which M2 changed.
+    assert_eq!(
+        lab::file_at_revision(&history.lab, M1, "fix.txt"),
+        "predecessor retained fix\n"
+    );
+    assert_eq!(
+        lab::file_at_revision(&history.lab, RELEASE, "fix.txt"),
+        "member updated fix\n"
+    );
+    let forge_path =
+        super::forge_shim::path_with_gh_shim(&history.lab.temp_path().join("historical-forge"));
+    for args in [
+        vec!["members", RELEASE, "--carries", history.m1.as_str()],
+        vec!["members", "--census"],
+    ] {
         let mut command =
             lab::release_command(&history.lab, &history.home, ReleaseOutput::Json, &args);
+        command
+            .env("PATH", &forge_path)
+            .env("XDG_CACHE_HOME", history.home.path().join("forge-cache"));
         let with = command.captured_output().expect("Historical carriage");
-        assert_ne!(with.status.code(), Some(3), "{}", text(&with));
         std::fs::remove_file(&path).expect("legacy carriage reader fixture, not a write");
-        let without = lab::release_command(&history.lab, &history.home, ReleaseOutput::Json, &args)
-            .captured_output()
-            .expect("legacy carriage");
+        let without = command.captured_output().expect("legacy carriage");
         assert_eq!(with.status.code(), without.status.code());
         let with_json: Value = serde_json::from_slice(&with.stdout).expect("carriage JSON");
         let without_json: Value =
@@ -1349,6 +1567,54 @@ pub(super) fn unpinned_carriage_and_release_rebase() {
             "carriage must not acquire member-own-line Pins"
         );
         std::fs::write(&path, &bytes).expect("restore actual Historical bytes");
+        assert!(
+            with_json["problems"]
+                .as_array()
+                .expect("carriage problems")
+                .is_empty(),
+            "{with_json}"
+        );
+        let checks = if args.contains(&"--census") {
+            exact(&with, 0);
+            exact(&without, 0);
+            let row = with_json["rows"]
+                .as_array()
+                .expect("census branches")
+                .iter()
+                .find(|row| row["branch"] == M1)
+                .expect("M1 census row");
+            assert_eq!(row["tip"], history.m1.as_str(), "{with_json}");
+            assert_eq!(row["in_open_pull"], false, "{with_json}");
+            assert_eq!(row["orphan"], false, "{with_json}");
+            &row["checks"]
+        } else {
+            // Merged-then-edited carriage is incomplete, not success.
+            exact(&with, 3);
+            exact(&without, 3);
+            assert_eq!(
+                with_json["checks"]
+                    .as_array()
+                    .expect("carriage checks")
+                    .len(),
+                1,
+                "{with_json}"
+            );
+            assert_eq!(
+                with_json["checks"][0]["edited_since"],
+                serde_json::json!([history.m2.as_str()]),
+                "{with_json}"
+            );
+            &with_json["checks"]
+        };
+        let check = checks
+            .as_array()
+            .expect("M1 carriage checks")
+            .iter()
+            .find(|check| check["commit"] == history.p2.as_str())
+            .expect("M1 checked against the live release");
+        assert_eq!(check["role"], "live-release", "{with_json}");
+        assert_eq!(check["verdict"], "merged-then-edited", "{with_json}");
+        assert_eq!(check["evidence"], history.p2.as_str(), "{with_json}");
     }
     let mut results = Vec::new();
     for historical in [true, false] {
@@ -1415,7 +1681,7 @@ pub(super) fn unpinned_carriage_and_release_rebase() {
     );
 }
 
-pub(super) fn publication_tags() {
+pub(crate) fn publication_tags() {
     let history = fixture(false);
     let remote = history.lab.temp_origin();
     for (tag, commit) in [("v0.1.0", &history.p1), ("v0.1.1", &history.p2)] {
@@ -1454,7 +1720,7 @@ pub(super) fn publication_tags() {
     assert_eq!(git_facts(&history.lab, &history.p2), before);
 }
 
-pub(super) fn valid_publication_change_between_passes() {
+pub(crate) fn valid_publication_change_between_passes() {
     let history = fixture(false);
     let holding = lab::Holding::push(&history.lab.temp_origin());
     let mut command = lab::release_command(
@@ -1505,7 +1771,7 @@ pub(super) fn valid_publication_change_between_passes() {
     );
 }
 
-pub(super) fn frozen_input_becomes_unread() {
+pub(crate) fn frozen_input_becomes_unread() {
     for predecessor in [false, true] {
         let history = fixture(false);
         let holding = lab::Holding::push(&history.lab.temp_origin());
@@ -1553,7 +1819,7 @@ pub(super) fn frozen_input_becomes_unread() {
     }
 }
 
-pub(super) fn remove_required_object(history: &History, object: &str) {
+pub(crate) fn remove_required_object(history: &History, object: &str) {
     let configuration = lab::git_output(history.lab.work_path(), ["config", "--list"]);
     assert!(!configuration.contains("promisor=true"), "{configuration}");
     let objects = lab::git_output(

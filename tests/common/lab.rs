@@ -794,13 +794,13 @@ pub fn release_command(
     output: ReleaseOutput,
     args: &[&str],
 ) -> Command {
-    release_command_with_binary(lab, home, output, args, &knives_binary())
+    release_command_with_binary((lab, home), output, args, &knives_binary())
 }
 
-/// The same isolated release command, using an actual supplied binary.
+/// The same isolated release command, borrowing its lab and configuration home
+/// together and using an actual supplied binary.
 pub fn release_command_with_binary(
-    lab: &Lab,
-    home: &tempfile::TempDir,
+    (lab, home): (&Lab, &tempfile::TempDir),
     output: ReleaseOutput,
     args: &[&str],
     binary: &Path,
@@ -1117,14 +1117,14 @@ pub fn with_git_rule<'c>(command: &'c mut Command, key: &str, value: &str) -> &'
 /// unrun so a caller can add an environment variable (`KNIVES_OWNER`, say)
 /// before `.output()`.
 pub fn knives_command(cwd: &Path, config_home: &Path, scan_home: &Path, args: &[&str]) -> Command {
-    knives_command_with_binary(cwd, config_home, scan_home, args, &knives_binary())
+    knives_command_with_binary(cwd, (config_home, scan_home), args, &knives_binary())
 }
 
-/// The same isolated command with an explicit per-call executable.
+/// The same isolated command with paired configuration/scan roots and an
+/// explicit per-call executable.
 pub fn knives_command_with_binary(
     cwd: &Path,
-    config_home: &Path,
-    scan_home: &Path,
+    (config_home, scan_home): (&Path, &Path),
     args: &[&str],
     binary: &Path,
 ) -> Command {
@@ -2192,9 +2192,18 @@ pub fn unpublish(lab: &Lab, commit: &knives::ids::CommitId) {
     }
 }
 
+/// The demo fork's namespace, derived from its actual registry identity.
+pub fn ledger_path(home: &Path) -> PathBuf {
+    let source = std::fs::read_to_string(home.join("repos.toml")).expect("read fixture registry");
+    let registry: knives::config::Registry = toml::from_str(&source).expect("fixture registry");
+    let entry = registry.repos.get("demo").expect("demo fixture entry");
+    home.join("ledger")
+        .join(entry.upstream_name("demo").as_str())
+}
+
 /// The fork's ledger entries, read anew.
 pub fn ledger_entries(home: &TempDir) -> Vec<knives::ledger::Entry> {
-    knives::ledger::Ledger::at(home.path().join("ledger").join("demo"))
+    knives::ledger::Ledger::at(ledger_path(home.path()))
         .read()
         .expect("read ledger")
         .entries
@@ -2235,7 +2244,11 @@ pub fn clone_publish_remote(lab: &Lab, name: &str) -> PathBuf {
 pub fn own_store_clone(lab: &Lab, name: &str) -> PathBuf {
     let clone = clone_publish_remote(lab, name);
     configure_jj_repo_identity(&clone);
-    let upstream = lab.upstream.display().to_string();
+    let upstream = git_output(lab.work_path(), ["config", "--get", "remote.upstream.url"]);
+    if upstream != lab.upstream.to_string_lossy() {
+        let rewrite = format!("url.{}.insteadOf", lab.upstream.display());
+        git_output(&clone, ["config", &rewrite, &upstream]);
+    }
     jj(
         &clone,
         ["git", "remote", "add", "upstream", upstream.as_str()],

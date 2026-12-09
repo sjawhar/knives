@@ -814,6 +814,9 @@ an active recorded write of that same branch and the newest recorded write in
 each member's history. Supply every real Git parent exactly once with `--member`.
 None can be a carrier or a recorded release write. Partial evidence, a different
 tree, unavailable objects, or use outside fixed-branch `cut --at` refuses.
+Both recording passes require readable commits, trees and blobs for the evidence,
+including the selected member bases and listing references. Matching object IDs
+or a successful retention push do not replace those local reads.
 
 The record changes neither published commit nor tree. It has `kind = "historical"`,
 the ordinary cut-event prefix, current writer and time, explicit predecessor and
@@ -830,6 +833,10 @@ Their optional `inherited_predecessor` keeps the inherited history link; it is
 neither another Git parent nor another Historical recording. Keep the original
 Historical entry: an older client must refuse rather than ignore this later
 ordinary record's inherited obligations.
+After a later plain-commit release, membership edits continue the carrier's
+current members. The recording gate still checks superseded tips. The record
+keeps them in `loss_references`, not as extra members that a later advance must
+replace. Their next reading uses that record as its listing reference.
 
 Historical predecessor pins use only the reader's active writes and history
 horizon. A requested member tip must be that recorded parent or its successor.
@@ -839,11 +846,12 @@ predecessors count once. The unique highest predecessor by ancestry wins.
 Incomparable eligible predecessors refuse with their identities. No eligible
 pin leaves the legacy reading unchanged. A base that cannot be read stays unread.
 
-**Permanent fork-wide compatibility cost:** knives v6 clients, including v6.1.21
-and v6.1.24, cannot interpret Historical. Once an entry exists, their
-release-recording operations must refuse across that fork's ledger, including
-other release names or series. Each machine sharing that ledger must update
-knives. Do not replace the kind with `event` to make an old client proceed.
+**Permanent fork-wide compatibility cost:** clients without Historical support,
+including the published v6.1.21 and v6.1.24 binaries, cannot interpret Historical.
+Once an entry exists, their release-recording operations must refuse across that
+fork's ledger, including other release names or series.
+Each machine sharing that ledger must update knives.
+Do not replace the kind with `event` to make an unsupported client proceed.
 
 This is not a universal ref-write fence. An unknown Historical entry visible at
 the first recording pass causes refusal before preparation or publication.

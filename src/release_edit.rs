@@ -1049,8 +1049,7 @@ fn apply_edit(
         super::release_recording::preserve_inherited_fixes(
             (fork, opened),
             &mut candidate,
-            (context.ledger, baseline),
-            &done.parents,
+            (context.ledger, baseline, &done.parents),
             ("write", &release.name, None),
         )?;
     }
@@ -1283,12 +1282,13 @@ impl HeldBase {
     /// contains X's tip, as a member that forks at or after X once a rebase
     /// moved it there, says nothing about where X began; X's tip itself is
     /// such a parent. So the base is never X's tip or the root commit.
+    ///
+    /// The borrowed `pins` are this reader's active historical evidence.
     pub(crate) fn read<'p>(
-        opened: &knives::jj::Repo,
+        (opened, pins): (&knives::jj::Repo, &knives::release_pins::Pins),
         (tip, trunk): (&CommitId, &CommitId),
         base: knives::jj::ChangeBase,
         others: impl IntoIterator<Item = &'p CommitId>,
-        pins: &knives::release_pins::Pins,
     ) -> anyhow::Result<Self> {
         let unpinned = match base {
             knives::jj::ChangeBase::Fork(fork) => Self::Fork(fork),
@@ -1311,10 +1311,9 @@ impl HeldBase {
             Self::Fork(base) | Self::Line(base) | Self::Pinned(base) => base,
             Self::Unread => return Ok(Self::Unread),
         };
-        Ok(match pins.member_base(opened, (tip, trunk), ordinary)? {
-            Some(pinned) => Self::Pinned(pinned),
-            None => unpinned,
-        })
+        Ok(pins
+            .member_base(opened, (tip, trunk), ordinary)?
+            .map_or(unpinned, Self::Pinned))
     }
 
     /// The commit that X's change is read from; `None` where no line of X
@@ -1393,7 +1392,7 @@ fn edit_losses(
                 .filter(move |parent| Some(*parent) != old)
         };
         let change_base = opened.change_base(tip, &trunk)?;
-        let base = HeldBase::read(opened, (tip, &trunk), change_base, others(), context.pins)?;
+        let base = HeldBase::read((opened, context.pins), (tip, &trunk), change_base, others())?;
         bases.extend(base.line(label, &release.name));
         let Some(base) = base.into_commit() else {
             continue;
@@ -1404,7 +1403,7 @@ fn edit_losses(
             Some(Some(old)) => {
                 let change_base = opened.change_base(old, &trunk)?;
                 let old_base =
-                    HeldBase::read(opened, (old, &trunk), change_base, others(), context.pins)?;
+                    HeldBase::read((opened, context.pins), (old, &trunk), change_base, others())?;
                 old_base
                     .into_commit()
                     .map_or(knives::jj::Brought::Whole, |old_base| {
@@ -1474,11 +1473,10 @@ fn inherited_edit_losses<'a>(
             .map_or_else(|| member.short(), |(label, _)| label.as_str());
         let change_base = opened.change_base(member, &trunk)?;
         let base = HeldBase::read(
-            opened,
+            (opened, context.pins),
             (member, &trunk),
             change_base,
             release.parents.iter().chain(&release.carriers),
-            context.pins,
         )?;
         readings.extend(base.line(label, &release.name));
         let Some(base) = base.into_commit() else {

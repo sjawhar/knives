@@ -40,9 +40,10 @@ must be published. P1 must be the newest active recorded write of this name
 in each member's history. Keep inherited members, hand fixes and old-tip
 obligations. Missing evidence is not permission to waive a loss.
 
-Historical has a permanent fork-wide compatibility cost: knives v6 clients,
-including v6.1.21 and v6.1.24, refuse release recording on that ledger. Each
-machine sharing it MUST update knives. NEVER change the kind for an old client.
+Historical has a permanent fork-wide compatibility cost. Clients without
+Historical support, including the published v6.1.21 and v6.1.24 binaries, refuse
+release recording on that ledger. Each machine sharing it MUST update knives.
+NEVER change the kind for an unsupported client.
 Ordinary later records remain Event and retain `inherited_predecessor`.
 
 This is not a universal ref-write fence. A Historical entry arriving between

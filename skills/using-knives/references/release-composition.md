@@ -52,10 +52,11 @@ keep Event semantics and carry `inherited_predecessor`. A loss reference is
 still not a member. Review each member, listing reference, path and lost line;
 fetch unread evidence instead of using a waiver.
 
-The compatibility cost is permanent and fork-wide. Knives v6 clients, including
-v6.1.21 and v6.1.24, refuse release recording on a ledger holding Historical,
-even for another configured release name. Each machine sharing that ledger
-must update knives. Do not change Historical into Event for an older client.
+The compatibility cost is permanent and fork-wide. Clients without Historical
+support, including the published v6.1.21 and v6.1.24 binaries, refuse release
+recording on a ledger holding Historical, even for another configured release name.
+Each machine sharing that ledger must update knives. Do not change Historical
+into Event for an unsupported client.
 
 This is not a universal ref-write fence. If the entry arrives between recording
 passes, a retention ref can already have been pushed. The confirming pass

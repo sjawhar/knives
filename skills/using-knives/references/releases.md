@@ -13,6 +13,10 @@ What it records and refuses: `knives release adopt --help`. Run it after any han
 
 - After a hand `jj restore --from <commit> --into <name> <path>...`, adopt with `--why`, then cut.
 
+Parent records follow the corresponding Git parent order of the adopted commit.
+They retain each member's recorded identity and branch labels. A fast-forward's
+earlier write stays a labelled carrier in its actual position.
+
 After an advance, `adopt` reads each superseded tip the replaced write keeps as a loss reference. A line that write already lacks is not charged again. At a path it leaves conflicted, carry a line forward only where the tip's newest listing write before it, held here, lacks it too, and neither the merged content outside the conflict regions nor any side a region adds holds it. Bases do not count. Unreadable regions or an unreadable earlier write carry nothing forward there.
 
 Without `--allow-loss`, a lost line refuses the adopt (exit `3`, nothing written), naming each line. Review them, then put them back or use `adopt --allow-loss <reason>` to record the losses as `include --allow-loss` does. The reason must not be empty or only whitespace. It is separate from `--why`, which explains changes beyond the conflicts. The adopt keeps each tip in its own `loss_references`, also through another adopt, so the next cut charges none of the recorded lines again. A loss reference is no member; `--allow-drop` does not state these lines.
@@ -164,8 +168,12 @@ knives release cut --at <P2> --predecessor <P1> \
 Repeat `--member` for every real parent, exactly once. Each must be a member,
 not a recorded write or carrier. P1 must be the newest active recorded write
 of this fixed name in each member's history. The publish remote must hold P2.
-All three new options form one evidence object and require fixed-branch `--at`.
+`--predecessor`, `--member` and `--tree` form one evidence object and require fixed-branch `--at`.
 Without it, ordinary unknown-parent refusals remain unchanged.
+
+Both recording passes read the required commits, trees and blobs, including
+selected member bases and listing references. Equal object IDs are not a
+readability check. A successful retention push does not replace these reads.
 
 The Historical record keeps real parents separate from the inherited predecessor.
 Member-own-line readers use eligible predecessor pins from their own active history.
@@ -174,15 +182,24 @@ Later ordinary records remain `kind = "event"`. Their optional
 `inherited_predecessor` retains the history link without adding a Git parent.
 The original Historical entry remains part of the ledger.
 
+An inherited plain record continues its carrier's current members. The gate
+checks superseded tips before recording them separately in `loss_references`.
+They are listing obligations, not extra editable members. Later reads use that
+record as their reference, so a legitimate member advance does not revive an old tip.
+
+An inconclusive reading of an added file also uses its newest listing write.
+It carries forward only when both versions hold the same non-blank lines.
+A line that reference held but the new composition loses still refuses.
+
 Review each refusal against its named member and listing reference. A line charge
 includes its path and lines. A missing object or reference is not a genuine-loss
 classification. Do not use a loss or drop override to fill an evidence gap.
 
-Historical records have a permanent fork-wide compatibility cost. Knives v6
-clients, including v6.1.21 and v6.1.24, cannot interpret their kind. Their release
-recording must refuse even for another release name or series. Each machine
-sharing that ledger must update knives. Do not change Historical into Event
-for an older client. There is no all-machines-updated prerequisite.
+Historical records have a permanent fork-wide compatibility cost. Clients without
+Historical support include the published v6.1.21 and v6.1.24 binaries.
+Their release recording must refuse even for another release name or series.
+Each machine sharing that ledger must update knives. Do not change Historical
+into Event for an unsupported client. There is no all-machines-updated prerequisite.
 
 This does not fence all ref writes. When the unknown entry is present in the
 first recording pass, refusal precedes preparation and publication. When it arrives
@@ -274,6 +291,7 @@ independently from `SOURCE_SHA`, serially, in disposable source worktrees.
 These commands belong to the proof owner, not a source worker forbidden VCS writes:
 
 ```sh
+CONTROL_PATCHES=$(realpath -- "$CONTROL_PATCHES") || exit 1
 controls="$scratch/controls"
 mkdir -p "$controls" || exit 1
 printf '[]\n' >"$controls/rows.json" || exit 1
@@ -315,6 +333,14 @@ No production option, environment switch or cargo feature disables Pins.
 Run each ordinary case against the frozen head binary:
 
 ```sh
+"$HISTORICAL_TEST" --list >"$EVIDENCE/registered-tests.txt" || exit 1
+require_listed() {
+  if ! grep --fixed-strings --line-regexp --quiet -- "$1: test" \
+    "$EVIDENCE/registered-tests.txt"; then
+    printf 'Required exact libtest case was not listed: %s\n' "$1" >&2
+    return 1
+  fi
+}
 for CASE in \
   historical_records_real_topology_and_inherited_provenance \
   historical_evidence_refusals \
@@ -324,12 +350,13 @@ for CASE in \
   historical_preservation_controls \
   historical_record_preservation_refusals \
   historical_recording_state_transitions \
-  historical_old_client_inventory \
   historical_reader_writer_inventory \
   historical_report_readers; do
+  require_listed "$CASE" || exit 1
   KNIVES_TEST_BINARY="$HEAD_BIN" KNIVES_TEST_CAPTURE_DIR="$EVIDENCE/$CASE" \
     "$HISTORICAL_TEST" --exact "$CASE" --nocapture || exit 1
 done
+require_listed historical_external_binary_scenarios || exit 1
 KNIVES_TEST_BINARY="$HEAD_BIN" KNIVES_TEST_OLD_621="$OLD_621" \
   KNIVES_TEST_OLD_624="$OLD_624" KNIVES_TEST_CAPTURE_DIR="$EVIDENCE/external" \
   "$HISTORICAL_TEST" --exact historical_external_binary_scenarios \
@@ -342,6 +369,10 @@ retain their actual outputs too. A nonlocal rehearsal destination stops the
 runner before knives starts. Do not treat a green libtest line as the evidence.
 Read the command captures and state changes.
 
+The capture guard includes `ledger/.git` and every `ledger-repositories/*`
+git directory beside it. Prepare each registry ledger's local git directory first.
+The guard refuses an unjoined ledger before knives can derive a new network destination.
+
 The external scenario checks both older clients' reads, transport and each valid
 release operation. It first proves each operation without Historical.
 It then introduces the actual Historical bytes and a later ordinary record.
@@ -349,12 +380,40 @@ The unknown-kind refusal must name the Historical file.
 Only v6.1.24 has the tested between-pass state. Its already-pushed ref can remain
 unrecorded. No v6.1.21 between-pass result is claimed.
 
-After release, compile the same test executable from the reviewed release source.
-Repeat every command with the downloaded release binary as `HEAD_BIN`.
+After release, select the published release that contains the reviewed change.
+The command below reads the latest release. Stop if its source does not contain that change.
+Derive the tag and asset from its metadata, then verify the downloaded archive:
+
+```sh
+RELEASE_DIR="$scratch/published"
+mkdir -p "$RELEASE_DIR" || exit 1
+gh release view --repo sjawhar/knives --json assets,tagName,targetCommitish \
+  >"$RELEASE_DIR/metadata.json" || exit 1
+RELEASE_TAG=$(jq -er '.tagName' "$RELEASE_DIR/metadata.json") || exit 1
+ASSET=$(jq -er '
+  .tagName as $tag |
+  [.assets[] | select(.name == ("knives-" + $tag + "-linux-x86_64.tar.gz")) | .name] |
+  if length == 1 then .[0] else error("expected one published Linux x86_64 archive") end
+  ' "$RELEASE_DIR/metadata.json") || exit 1
+ARCHIVE="$RELEASE_DIR/$ASSET"
+gh release download "$RELEASE_TAG" --repo sjawhar/knives \
+  --pattern "$ASSET" --pattern SHA256SUMS --dir "$RELEASE_DIR" || exit 1
+test -f "$ARCHIVE" || exit 1
+(cd "$RELEASE_DIR" && sha256sum --check --ignore-missing SHA256SUMS) || exit 1
+gh release view "$RELEASE_TAG" --repo sjawhar/knives \
+  --json assets,tagName,targetCommitish >"$RELEASE_DIR/selected-metadata.json" || exit 1
+gh attestation verify "$ARCHIVE" --repo sjawhar/knives --format json \
+  >"$RELEASE_DIR/attestation.json" || exit 1
+tar -xzf "$ARCHIVE" -C "$RELEASE_DIR" || exit 1
+HEAD_BIN="$RELEASE_DIR/${ASSET%.tar.gz}/bin/knives"
+"$HEAD_BIN" --version || exit 1
+sha256sum "$ARCHIVE" "$HEAD_BIN" || exit 1
+```
+
+Compile the same test executable from the reviewed release source.
+Repeat every scenario with this downloaded release binary as `HEAD_BIN`.
 Rebuild the focused controls from that corresponding source.
 Bind the merge, workflow source, tag, archive digest, attestation and binary digest.
-Capture `gh release view "$RELEASE_TAG" --repo sjawhar/knives --json assets,tagName,targetCommitish`
-and `gh attestation verify "$ARCHIVE" --repo sjawhar/knives --format json`.
 Attest the downloaded archive, not the extracted executable.
 
 These synthetic instructions establish no compatibility or real-history result.
@@ -373,26 +432,51 @@ A timeout, unread object or genuine loss is not successful recovery.
 `historical_external_binary_scenarios` repeats them and applies focused controls
 on the identical fixture state. The files and tests are proof inputs, not results.
 
-| Row | Consumer | Actual command |
+Each command below follows `knives release --repo demo`.
+`P2`, `P1`, `M1`, `M2`, `TREE2`, `BRANCH`, `WRITE`, `REV` and `TARGET` are fixture operands.
+
+| Row | Consumer | Command after repository binding |
 | --- | --- | --- |
-| C1 | Candidate and committed cut audit | `cut` and explicit Historical `cut --at` |
-| C2 | Composition gate | `cut` / `cut --at` |
-| C3 | New/current held member | `include` and `drop --why 'fixture drop'` |
-| C4 | Replaced old held member | `advance` |
-| C5 | Replaced-tip loss pass | `advance` with a descendant holding the old tip |
+| C1 | Candidate and committed cut audit | `cut` and `cut --at P2 --predecessor P1 --member M1 --member M2 --tree TREE2` |
+| C2 | Composition gate | `cut` / `cut --at P2` |
+| C3 | New/current held member | `include BRANCH` and `drop BRANCH --why 'fixture drop'` |
+| C4 | Replaced old held member | `advance BRANCH` |
+| C5 | Replaced-tip loss pass | `advance BRANCH` with a descendant holding the old tip |
 | C6 | Adopt member measure | `adopt integration --why 'fixture resolution'` |
-| C7 | Adopt superseded-tip losses | Adopt after a recorded advance and actual conflict resolution |
+| C7 | Adopt superseded-tip losses | `adopt integration --why 'fixture resolution'` after a recorded advance and actual conflict resolution |
 | C8 | Audit through member verification | `members integration --verify` |
 | C9 | Withdrawal's member check | `cut --corrects WRITE` for an abandoned ordinary write |
 | C10 | Deliberately unpinned carriage | `members --carries REV` and `members --census` |
 | C11 | Deliberately unpinned release base | `rebase TARGET` with inherited members retained |
 
+C3-drop retains its original comparator and adds the R11 duplicate-log drop shape.
+K removes a trunk line before P1, and M1 restores it.
+The synthetic Historical setup uses the reviewed-loss mechanism to account for
+that inherited removal being undone. The compared drop receives no loss waiver.
+The P1-based reader must charge M1's restoration. Its focused unpinned control
+must execute the lossy drop without that charge.
+
 The P-row comparisons cover off-predecessor rewrites, unrelated descendants,
 below-base and inactive candidates. P5b removes only the ineligible candidate,
 not the separate eligible association. Eligibility precedes precedence.
 P6 alone compares the pre-change binary on a ledger without Historical.
+Its inconclusive-reading pair retains a real ordinary listing write, then repeats
+with that non-newest listing absent in an independent clone.
+The actual v6.1.24 binary must record the requested inconclusive member.
+An earlier refusal cannot satisfy the comparison.
+The ordinary unknown-parent refusal runs at E1. H4-durable-fields covers durable
+fields and current stamping, not line-level delta proof. C1/C8 provide separate
+line-level controls. H5-H6 covers inherited updates, independent-machine
+transport and L1-L3 preservation at the next composition.
+`historical_preservation_controls` covers L4-L7.
 HL1–HL3 independently refuse a missing kept line, retained fix or new member line
-at the Historical command itself. L1–L7 repeat preservation at the next composition.
-N1 permits only the old client's UnknownKind problem and consequent exit difference.
+at the Historical command itself.
+P4-P10 covers unique-highest and incomparable predecessors.
+`historical_report_readers` covers N1-head-N2.
+P6-head-control proves ordinary operations against head; the complete external
+scenario still requires head and actual v6.1.21/v6.1.24 compatibility probes.
+N1 compares every semantic field exactly. Only the old client's UnknownKind
+problem and consequent exit differ. The captured reports retain actual numeric
+`forge.elapsed_ms` observations, which are excluded from equality alone.
 N2 checks the newest recorded write's unchecked note in `report.notes`, not findings.
 

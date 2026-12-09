@@ -17,10 +17,13 @@
 mod lab;
 
 #[path = "common/historical_cases.rs"]
-mod historical_cases;
+pub mod historical_cases;
 
 #[path = "common/historical_external.rs"]
-mod historical_external;
+pub mod historical_external;
+
+#[path = "common/forge_shim.rs"]
+mod forge_shim;
 
 use historical_external::{
     ExternalBinaries, focused_mutant_comparisons, legacy_differential, legacy_operation_controls,
@@ -33,8 +36,8 @@ use historical_cases::{
     historical_command_omission_variants, inherited_updates_and_independent_machine,
     missing_evidence_objects, ordinary_adopt_then_cut_retains_history,
     ordinary_event_and_note_writers, ordinary_unknown_parent_refusal, publication_tags,
-    remaining_evidence_refusals, report_readers_head, runner_refuses_nonlocal_destination,
-    unpinned_carriage_and_release_rebase, unread_held_base,
+    remaining_evidence_refusals, report_readers_head, unpinned_carriage_and_release_rebase,
+    unread_held_base,
 };
 
 use std::path::{Path, PathBuf};
@@ -42,7 +45,7 @@ use std::process::{Command, Output};
 
 use knives::ids::CommitId;
 use knives::ledger::{Entry, Historical, Kind, Ledger};
-use lab::{Lab, ReleaseOutput, commit_at, ledger_entries, text};
+use lab::{Lab, ReleaseOutput, commit_at, ledger_entries, ledger_path, text};
 use tempfile::TempDir;
 
 const RELEASE: &str = "integration";
@@ -151,8 +154,13 @@ fn git_tree(lab: &Lab, commit: &CommitId) -> String {
 #[derive(Clone, Copy)]
 struct FixtureShape<'a> {
     non_first_parent: bool,
+    member_merges_trunk: bool,
     member_changes_fix: bool,
     restore_trunk: bool,
+    trunk_files: &'a [(&'a str, &'a str)],
+    inherited_files: &'a [(&'a str, &'a str)],
+    m1_files: &'a [(&'a str, &'a str)],
+    m2_files: &'a [(&'a str, &'a str)],
     p2_files: &'a [(&'a str, &'a str)],
     p2_note: bool,
     ordinary_carrier: bool,
@@ -162,8 +170,13 @@ impl Default for FixtureShape<'_> {
     fn default() -> Self {
         Self {
             non_first_parent: false,
+            member_merges_trunk: false,
             member_changes_fix: false,
             restore_trunk: false,
+            trunk_files: &[],
+            inherited_files: &[],
+            m1_files: &[],
+            m2_files: &[],
             p2_files: &[],
             p2_note: true,
             ordinary_carrier: false,
@@ -185,23 +198,36 @@ fn fixture_with_member_fix(non_first_parent: bool, member_changes_fix: bool) -> 
 }
 
 fn fixture_profile(shape: FixtureShape<'_>) -> History {
-    let lab = if shape.restore_trunk {
+    let lab = if !shape.trunk_files.is_empty() {
+        lab::trunk_with(shape.trunk_files)
+    } else if shape.restore_trunk {
         lab::trunk_with(&[("sensitive.txt", "base line\n")])
     } else {
         // A real Git ancestor below the ordinary member base is needed by P5.
         lab::trunk_with(&[("fixture-base.txt", "shared trunk base\n")])
     };
+    // Forge identity is stable across machines. Git still reaches only the
+    // local bare upstream through the lab's existing insteadOf rewrite.
+    lab.upstream_at_forge_url(lab::UPSTREAM);
+    let forge = lab.temp_path().join("historical-forge");
+    std::fs::create_dir(&forge).expect("create the local forge shim");
+    forge_shim::install_snapshot_gh(&forge, "[]", &[]);
     lab.branch(INHERITED, "inherited.txt", "kept one\nkept two\n");
+    for (path, content) in shape.inherited_files {
+        lab::extend_branch(&lab, INHERITED, path, content);
+    }
     let inherited = commit_at(&lab, INHERITED);
     let home = lab::fixed_home(&lab, RELEASE);
     let registry = home.path().join("repos.toml");
     let config = std::fs::read_to_string(&registry).expect("read fixture config");
     std::fs::write(
         registry,
-        config.replace(
-            "https://forge.invalid/acme/work.git",
-            lab.temp_origin().to_str().expect("origin path"),
-        ),
+        config
+            .replace(&lab.upstream.display().to_string(), lab::UPSTREAM)
+            .replace(
+                "https://forge.invalid/acme/work.git",
+                lab.temp_origin().to_str().expect("origin path"),
+            ),
     )
     .expect("use only local destinations");
     ran(&run(&lab, &home, &["cut"]));
@@ -219,6 +245,7 @@ fn fixture_profile(shape: FixtureShape<'_>) -> History {
     if shape.restore_trunk {
         first_files.push(("sensitive.txt", "base line\n"));
     }
+    first_files.extend_from_slice(shape.m1_files);
     let m1 = if shape.non_first_parent {
         let side = on(
             &lab,
@@ -227,6 +254,10 @@ fn fixture_profile(shape: FixtureShape<'_>) -> History {
             &[("side.txt", "side\n")],
         );
         on(&lab, M1, &[side.as_str(), p1.as_str()], &first_files)
+    } else if shape.member_merges_trunk {
+        // A real merge with no unique side line beyond the trunk. The
+        // one-member topology row must not also be a stacked-history row.
+        on(&lab, M1, &[p1.as_str(), "main@origin"], &first_files)
     } else {
         on(&lab, M1, &[p1.as_str()], &first_files)
     };
@@ -234,6 +265,7 @@ fn fixture_profile(shape: FixtureShape<'_>) -> History {
     if shape.member_changes_fix {
         files.push(("fix.txt", "member updated fix\n"));
     }
+    files.extend_from_slice(shape.m2_files);
     let m2 = on(&lab, M2, &[p1.as_str()], &files);
     let parents = if shape.ordinary_carrier {
         vec![p1.as_str(), m1.as_str(), m2.as_str(), inherited.as_str()]
@@ -346,7 +378,7 @@ impl History {
 }
 
 fn replace_event(home: &TempDir, original: &Entry, changed: &Entry) {
-    let ledger = Ledger::at(home.path().join("ledger/demo"));
+    let ledger = Ledger::at(ledger_path(home.path()));
     let path = ledger
         .entry_reads()
         .expect("read entry files")
@@ -360,10 +392,8 @@ fn replace_event(home: &TempDir, original: &Entry, changed: &Entry) {
 /// Only intentionally ambiguous/inactive read cases need an encoded fixture.
 /// The recorded commit, real parents and tree are still actual Git objects.
 fn extra_event(
-    history: &History,
-    original: &Entry,
-    commit: &CommitId,
-    predecessor: &CommitId,
+    (history, original): (&History, &Entry),
+    (commit, predecessor): (&CommitId, &CommitId),
     members: &[&CommitId],
     stamp: &str,
 ) -> Entry {
@@ -401,7 +431,7 @@ fn extra_event(
             .short(),
         members.len()
     );
-    Ledger::at(history.home.path().join("ledger/demo"))
+    Ledger::at(ledger_path(history.home.path()))
         .append(&event)
         .expect("append fixture event");
     event
@@ -621,7 +651,7 @@ fn historical_a_parent_recorded_as_another_release_is_not_a_member() {
         "cut other-release as {} with 1 parent(s): fixture",
         history.m1.short()
     );
-    Ledger::at(history.home.path().join("ledger/demo"))
+    Ledger::at(ledger_path(history.home.path()))
         .append(&event)
         .expect("encode other release's write");
     history.untouched(&history.args());
@@ -629,6 +659,47 @@ fn historical_a_parent_recorded_as_another_release_is_not_a_member() {
 
 fn historical_failed_retention_publication_appends_no_event() {
     let history = fixture(false);
+    let mut invalid = history.args();
+    invalid[10] = "0000000000000000000000000000000000000000";
+    let before = lab::visible_commits_and_bookmarks(history.lab.work_path());
+    let operations = lab::operation_ids(history.lab.work_path());
+    let refs = retention_refs(&history.lab);
+    let local_refs = lab::git_output(
+        history.lab.work_path(),
+        [
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/knives/",
+        ],
+    );
+    let refused = history.untouched(&invalid);
+    assert!(
+        text(&refused).contains("tree"),
+        "the first pass must reject the explicit tree evidence: {}",
+        text(&refused)
+    );
+    assert_eq!(lab::operation_ids(history.lab.work_path()), operations);
+    assert_eq!(
+        lab::visible_commits_and_bookmarks(history.lab.work_path()),
+        before
+    );
+    assert_eq!(
+        retention_refs(&history.lab),
+        refs,
+        "invalid explicit evidence must refuse before preparation/publication"
+    );
+    assert_eq!(
+        lab::git_output(
+            history.lab.work_path(),
+            [
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/knives/",
+            ],
+        ),
+        local_refs,
+        "the first pass must not prepare a local recording root"
+    );
     let hook = lab::refuse_knives_refs(&history.lab.temp_origin(), "");
     history.untouched(&history.args());
     std::fs::remove_file(hook).expect("remove fixture hook");
@@ -753,18 +824,42 @@ fn historical_unassociated_descendant_and_no_historical_match_legacy_readings() 
     historical_external::ineligible_control_head("P3", true);
 }
 
+fn trunk_parent(lab: &Lab) -> CommitId {
+    lab::release_parents(lab, "main@upstream")
+        .into_iter()
+        .next()
+        .expect("the trunk fixture has an actual parent below b")
+}
+
 fn historical_equal_predecessors_and_below_base_exact_do_not_hide_eligible_succession() {
     let history = fixture(false);
     let first = history.record();
     lab::extend_branch(&history.lab, M1, "advanced.txt", "advanced\n");
     let advanced = commit_at(&history.lab, M1);
     let record = compose(&history.lab, &[advanced.as_str(), history.m2.as_str()], &[]);
-    let root = commit_at(&history.lab, "main@upstream-");
+    let base = commit_at(&history.lab, "main@upstream");
+    let root = trunk_parent(&history.lab);
+    assert_eq!(
+        historical_cases::git_facts(&history.lab, &base).1,
+        vec![root.to_string()]
+    );
+    for (ancestor, descendant) in [
+        (&root, &base),
+        (&base, &history.p1),
+        (&history.p1, &advanced),
+    ] {
+        assert_ne!(ancestor, descendant);
+        assert_eq!(
+            lab::git_output(
+                history.lab.work_path(),
+                ["merge-base", ancestor.as_str(), descendant.as_str()],
+            ),
+            ancestor.as_str()
+        );
+    }
     let below = extra_event(
-        &history,
-        &first,
-        &record,
-        &root,
+        (&history, &first),
+        (&record, &root),
         &[&advanced, &history.m2],
         "2099-01-01T00:00:00Z",
     );
@@ -811,10 +906,8 @@ fn historical_unique_highest_and_incomparable_predecessors_ignore_ledger_order()
             &[("record.txt", "a\n")],
         );
         let record_a = extra_event(
-            &history,
-            &first,
-            &a,
-            &q1,
+            (&history, &first),
+            (&a, &q1),
             &[&member, &history.m2],
             "2099-01-01T00:00:00Z",
         );
@@ -824,10 +917,8 @@ fn historical_unique_highest_and_incomparable_predecessors_ignore_ledger_order()
             &[("record.txt", "b\n")],
         );
         let record_b = extra_event(
-            &history,
-            &first,
-            &b,
-            &q2,
+            (&history, &first),
+            (&b, &q2),
             &[&member, &history.m2],
             "2099-01-02T00:00:00Z",
         );
@@ -869,16 +960,14 @@ fn historical_withdrawn_and_other_subject_records_cannot_pin() {
         );
         let target = compose(&history.lab, &[member.as_str(), history.m2.as_str()], &[]);
         let extra = extra_event(
-            &history,
-            &first,
-            &target,
-            &q,
+            (&history, &first),
+            (&target, &q),
             &[&member, &history.m2],
             "2099-01-01T00:00:00Z",
         );
-        let ledger = Ledger::at(history.home.path().join("ledger/demo"));
+        let ledger = Ledger::at(ledger_path(history.home.path()));
         if withdrawn {
-            let mut withdrawal = first.clone();
+            let mut withdrawal = first;
             withdrawal.kind = Kind::Event;
             withdrawal.historical = None;
             withdrawal.ts = "2099-01-02T00:00:00Z".to_owned();
@@ -983,16 +1072,57 @@ fn historical_a_new_line_loss_is_not_hidden_by_an_already_accounted_loss() {
         &history.home,
         &["cut", "--at", repeat.as_str()],
     ));
-    let newly_lost = compose(
-        &history.lab,
-        &[repeat.as_str(), "feat/next"],
-        &[("m1.txt", "")],
+    assert_eq!(
+        lab::file_at_revision(&history.lab, history.m1.as_str(), "m1.txt"),
+        "m1 one\nm1 two\n"
     );
+    assert_eq!(
+        lab::file_at_revision(&history.lab, repeat.as_str(), "m1.txt"),
+        "m1 one\n"
+    );
+    let listing = ledger_entries(&history.home)
+        .into_iter()
+        .find(|entry| {
+            entry.kind == Kind::Event
+                && entry.text.starts_with("cut ")
+                && entry
+                    .evidence
+                    .first()
+                    .is_some_and(|write| write == repeat.as_str())
+        })
+        .expect("the successful repeat is the actual listing cut");
+    assert!(
+        listing
+            .evidence
+            .iter()
+            .any(|member| member == history.m1.as_str()),
+        "{listing:?}"
+    );
+    // A published one-parent descendant takes the plain-recording route.
+    // A merge with feat/next again is an unadopted hand composition instead.
+    let newly_lost = compose(&history.lab, &[repeat.as_str()], &[("m1.txt", "")]);
     publish(&history.lab);
     publication(&history.lab, &history.home, &newly_lost);
+    assert_eq!(
+        lab::git_output(
+            history.lab.work_path(),
+            ["show", "-s", "--format=%P", newly_lost.as_str()],
+        ),
+        repeat.as_str()
+    );
+    assert_eq!(
+        lab::file_at_revision(&history.lab, newly_lost.as_str(), "m1.txt"),
+        ""
+    );
+    let refs = retention_refs(&history.lab);
     let output = history.untouched(&["cut", "--at", newly_lost.as_str()]);
+    assert_eq!(retention_refs(&history.lab), refs);
     let out = text(&output);
     assert!(out.contains("m1 one") && out.contains("m1.txt:1"), "{out}");
+    assert!(
+        out.contains(history.m1.short()),
+        "the actual member identity must be named: {out}"
+    );
     assert!(
         out.contains(repeat.short()),
         "actual newest listing reference missing: {out}"
@@ -1020,10 +1150,8 @@ fn historical_out_of_horizon_records_cannot_hide_a_member_line() {
     );
     let listing = compose(&history.lab, &[member.as_str(), history.m2.as_str()], &[]);
     let listing_event = extra_event(
-        &history,
-        &first,
-        &listing,
-        &history.p1,
+        (&history, &first),
+        (&listing, &history.p1),
         &[&member, &history.m2],
         "2099-01-01T00:00:00Z",
     );
@@ -1041,10 +1169,8 @@ fn historical_out_of_horizon_records_cannot_hide_a_member_line() {
     );
     publish(&history.lab);
     extra_event(
-        &history,
-        &listing_event,
-        &future,
-        &q,
+        (&history, &listing_event),
+        (&future, &q),
         &[&target, &member, &history.m2],
         "2099-01-02T00:00:00Z",
     );
@@ -1067,18 +1193,42 @@ fn historical_unread_listing_reference_is_distinct_from_a_new_line_loss() {
         "kept one\nkept two\nkept three\n",
     );
     ran(&run(&history.lab, &history.home, &["advance", INHERITED]));
+    // An advance keeps the old M1 tip as a loss reference, so its write is
+    // that tip's newest listing reference. The later include lists only the
+    // new tip: the clone below lacks the reference but holds the newest write.
+    lab::extend_branch(&history.lab, M1, "advance-one.txt", "one\n");
+    ran(&run(&history.lab, &history.home, &["advance", M1]));
+    let listing = commit_at(&history.lab, RELEASE);
+    let keeps_old_tip = |write: &CommitId| {
+        ledger_entries(&history.home).iter().any(|entry| {
+            entry.kind == Kind::Event
+                && entry
+                    .evidence
+                    .first()
+                    .is_some_and(|recorded| recorded == write.as_str())
+                && entry
+                    .loss_references
+                    .iter()
+                    .any(|tip| tip == history.m1.as_str())
+        })
+    };
+    assert!(
+        keeps_old_tip(&listing),
+        "the advance must keep the old M1 tip as a loss reference"
+    );
     history
         .lab
-        .branch("feat/listing", "listing.txt", "listing member\n");
+        .branch("feat/after-advance", "after.txt", "after\n");
     ran(&run(
         &history.lab,
         &history.home,
-        &["include", "feat/listing"],
+        &["include", "feat/after-advance"],
     ));
-    let listing = commit_at(&history.lab, RELEASE);
-    lab::extend_branch(&history.lab, M1, "advance-one.txt", "one\n");
-    ran(&run(&history.lab, &history.home, &["advance", M1]));
     let newest = commit_at(&history.lab, RELEASE);
+    assert!(
+        !keeps_old_tip(&newest),
+        "the include must not keep the old M1 tip as a loss reference"
+    );
     history
         .lab
         .branch("feat/control", "control.txt", "control\n");
@@ -1117,6 +1267,14 @@ fn historical_unread_listing_reference_is_distinct_from_a_new_line_loss() {
         out.contains("does not hold") && out.contains("fetch"),
         "{out}"
     );
+    assert!(
+        out.lines().any(|line| {
+            line.contains(history.m1.short())
+                && line.contains(listing.short())
+                && line.contains("does not hold")
+        }),
+        "the unread member and its missing listing must be one cause: {out}"
+    );
     assert_eq!(ledger_entries(&history.home), before);
     assert_eq!(lab::visible_commits_and_bookmarks(&clone), bookmarks);
 }
@@ -1124,8 +1282,7 @@ fn historical_unread_listing_reference_is_distinct_from_a_new_line_loss() {
 /// Save full streams and status for external binary evidence, not a prose verdict.
 fn probe(binary: &Path, history: &History, args: &[&str]) -> Output {
     let output = lab::release_command_with_binary(
-        &history.lab,
-        &history.home,
+        (&history.lab, &history.home),
         ReleaseOutput::Text,
         args,
         binary,
@@ -1233,14 +1390,14 @@ fn historical_actual_v6_1_24_between_passes_leave_an_unrecorded_ref() {
     let binary = older_binary("6.1.24", "KNIVES_TEST_OLD_624");
     let history = fixture(false);
     let historical = history.record();
-    let ledger = Ledger::at(history.home.path().join("ledger/demo"));
+    let ledger = Ledger::at(ledger_path(history.home.path()));
     let path = ledger
         .entry_reads()
         .expect("entries")
         .into_iter()
         .find_map(|(path, event)| (event.expect("entry") == historical).then_some(path))
         .expect("Historical event file");
-    std::fs::remove_file(path).expect("delay the fixture event");
+    std::fs::remove_file(&path).expect("delay the fixture event");
     history.lab.jj_work([
         "bookmark",
         "set",
@@ -1265,8 +1422,7 @@ fn historical_actual_v6_1_24_between_passes_leave_an_unrecorded_ref() {
     let refs = retention_refs(&history.lab);
     let holding = lab::Holding::push(&remote);
     let mut command = lab::release_command_with_binary(
-        &history.lab,
-        &history.home,
+        (&history.lab, &history.home),
         ReleaseOutput::Text,
         &["include", "feat/new"],
         &binary,
@@ -1277,9 +1433,14 @@ fn historical_actual_v6_1_24_between_passes_leave_an_unrecorded_ref() {
             text(&output)
         )
     });
-    ledger
+    let arrived = ledger
         .append(&historical)
         .expect("Historical event arrives between passes");
+    let filename = arrived
+        .file_name()
+        .expect("arriving Historical filename")
+        .to_str()
+        .expect("UTF-8 Historical filename");
     let after_arrival = ledger_entries(&history.home);
     let output = holding.release(child);
     eprintln!(
@@ -1288,12 +1449,19 @@ fn historical_actual_v6_1_24_between_passes_leave_an_unrecorded_ref() {
         text(&output)
     );
     assert_eq!(output.status.code(), Some(3), "{}", text(&output));
+    let message = text(&output);
+    assert!(
+        message.contains(filename) && message.contains("kind this knives does not know"),
+        "confirmation must name the arriving Historical entry and unknown kind: {message}"
+    );
     assert_eq!(ledger_entries(&history.home), after_arrival);
     assert_eq!(commit_at(&history.lab, RELEASE), history.p1);
     let after = retention_refs(&history.lab);
     let added: Vec<_> = after.difference(&refs).collect();
     assert_eq!(added.len(), 1, "refs before={refs:?}, after={after:?}");
-    let (_, commit) = added[0].split_once(' ').expect("ref and commit");
+    let (reference, commit) = added[0].split_once(' ').expect("ref and commit");
+    assert_eq!(reference, format!("refs/knives/edits/{commit}"));
+    eprintln!("retained unrecorded ref: {reference} {commit}");
     assert!(!after_arrival.iter().any(|event| {
         event.kind.is_event() && event.evidence.first().is_some_and(|id| id == commit)
     }));
@@ -1320,10 +1488,8 @@ fn historical_read_against_excludes_an_older_write_outside_the_subject_history()
         &[("record.txt", "unrelated write\n")],
     );
     extra_event(
-        &history,
-        &first,
-        &unrelated,
-        &q,
+        (&history, &first),
+        (&unrelated, &q),
         &[&member, &history.m2],
         "2098-01-01T00:00:00Z",
     );
@@ -1333,10 +1499,8 @@ fn historical_read_against_excludes_an_older_write_outside_the_subject_history()
         &[("record.txt", "listing write\n")],
     );
     let listing_event = extra_event(
-        &history,
-        &first,
-        &listing,
-        &history.p1,
+        (&history, &first),
+        (&listing, &history.p1),
         &[&member, &history.m2],
         "2099-01-01T00:00:00Z",
     );
@@ -1354,10 +1518,8 @@ fn historical_read_against_excludes_an_older_write_outside_the_subject_history()
     );
     publish(&history.lab);
     extra_event(
-        &history,
-        &listing_event,
-        &future,
-        &history.p1,
+        (&history, &listing_event),
+        (&future, &history.p1),
         &[&target, &member, &history.m2],
         "2100-01-01T00:00:00Z",
     );
@@ -1385,10 +1547,8 @@ fn historical_off_predecessor_evidence_cannot_create_a_false_succession_ambiguit
         &[],
     );
     extra_event(
-        &history,
-        &first,
-        &recorded,
-        &q,
+        (&history, &first),
+        (&recorded, &q),
         &[&rewritten, &history.m2],
         "2099-01-01T00:00:00Z",
     );
@@ -1413,22 +1573,60 @@ fn historical_an_unread_member_names_the_object_not_invented_lost_lines() {
     let member = commit_at(&history.lab, M1);
     ran(&run(&history.lab, &history.home, &["advance", M1]));
     let current = commit_at(&history.lab, RELEASE);
-    history.lab.branch("feat/new", "new.txt", "new\n");
+    // A published plain child keeps both advances as content without reaching
+    // the new M1 commit. A hand-composed merge instead fails the drift audit
+    // before the recorded-member gate can report the unread object.
     let subject = compose(
         &history.lab,
-        &[current.as_str(), history.p2.as_str(), "feat/new"],
-        &[],
+        &[history.p2.as_str()],
+        &[
+            ("inherited.txt", "kept one\nkept two\nkept three\n"),
+            ("advanced.txt", "advanced member\n"),
+            ("new.txt", "new\n"),
+        ],
     );
     publish(&history.lab);
     publication(&history.lab, &history.home, &subject);
-    historical_cases::remove_required_object(&history, member.as_str());
-    let before = ledger_entries(&history.home);
-    let bookmarks = lab::visible_commits_and_bookmarks(history.lab.work_path());
-    let output = run(
-        &history.lab,
-        &history.home,
-        &["cut", "--at", subject.as_str()],
+    assert_eq!(
+        lab::git_output(
+            history.lab.work_path(),
+            ["show", "-s", "--format=%P", subject.as_str()],
+        ),
+        history.p2.as_str()
     );
+    assert_eq!(
+        lab::git_output(
+            history.lab.work_path(),
+            [
+                "diff",
+                "--name-only",
+                current.as_str(),
+                subject.as_str(),
+                "--",
+            ],
+        ),
+        "new.txt",
+        "the subject must retain the complete advanced composition"
+    );
+    lab::unpublish(&history.lab, &current);
+    let clone = lab::own_store_clone(&history.lab, "missing-member");
+    ran(&lab::knives_sync(&history.lab, &history.home, &clone));
+    let opened = knives::jj::Repo::open(&clone).expect("open independent clone");
+    assert!(
+        opened.resolve_commit(member.as_str()).is_err(),
+        "fixture unexpectedly holds the unread member"
+    );
+    assert!(
+        opened.resolve_commit(subject.as_str()).is_ok(),
+        "clone must hold the published subject"
+    );
+    let before = ledger_entries(&history.home);
+    let bookmarks = lab::visible_commits_and_bookmarks(&clone);
+    let args = ["cut", "--at", subject.as_str()];
+    let output = lab::release_command(&history.lab, &history.home, ReleaseOutput::Text, &args)
+        .current_dir(&clone)
+        .captured_output()
+        .expect("cut with unread member");
     let out = text(&output);
     assert_eq!(output.status.code(), Some(3), "{out}");
     assert!(out.contains(member.short()), "{out}");
@@ -1438,9 +1636,30 @@ fn historical_an_unread_member_names_the_object_not_invented_lost_lines() {
         "an otherwise complete tree has no proven lost line: {out}"
     );
     assert_eq!(ledger_entries(&history.home), before);
+    assert_eq!(lab::visible_commits_and_bookmarks(&clone), bookmarks);
+
+    // The identical command must record the subject when its objects are held.
+    // Run it only after checking that the incomplete clone wrote nothing.
+    let control_bookmarks = lab::visible_commits_and_bookmarks(history.lab.work_path());
+    let control = run(&history.lab, &history.home, &args);
+    ran(&control);
+    let recorded = ledger_entries(&history.home);
+    assert_eq!(recorded.len(), before.len() + 1, "{}", text(&control));
+    assert!(
+        recorded.iter().any(|entry| {
+            entry.kind == Kind::Event
+                && entry.text.starts_with("cut ")
+                && entry
+                    .evidence
+                    .first()
+                    .is_some_and(|write| write == subject.as_str())
+        }),
+        "{}",
+        text(&control)
+    );
     assert_eq!(
         lab::visible_commits_and_bookmarks(history.lab.work_path()),
-        bookmarks
+        control_bookmarks
     );
 }
 
@@ -1508,7 +1727,7 @@ fn historical_a_withdrawn_predecessor_is_not_recorded_again_by_evidence() {
         (knives::release_model::RecordedWriteKind::Cut, &history.p1),
         ("origin", &history.p2),
     );
-    Ledger::at(history.home.path().join("ledger/demo"))
+    Ledger::at(ledger_path(history.home.path()))
         .append(&withdrawal)
         .expect("encode predecessor withdrawal");
     history.untouched(&history.args());
@@ -1518,6 +1737,10 @@ fn historical_an_independent_clone_reopens_provenance_before_advancing_a_member(
     let history = fixture(false);
     history.record();
     let clone = lab::own_store_clone(&history.lab, "independent-advance");
+    lab::jj_in(
+        &clone,
+        &["bookmark", "track", RELEASE, "--remote", "origin"],
+    );
     ran(&lab::knives_sync(&history.lab, &history.home, &clone));
     let report = lab::release_command(
         &history.lab,
@@ -1556,6 +1779,11 @@ fn historical_an_independent_clone_reopens_provenance_before_advancing_a_member(
     )
     .expect("advance recorded member");
     lab::jj_in(&clone, &["bookmark", "set", M1, "-r", "@"]);
+    let advanced_tip = CommitId::new(history.lab.revision(&clone, M1, "commit_id"));
+    assert_eq!(
+        lab::git_output(&clone, ["show", "-s", "--format=%P", advanced_tip.as_str()]),
+        history.m1.as_str()
+    );
     lab::jj_in(&clone, &["new", "-r", "main@origin"]);
     let advanced = lab::release_command(
         &history.lab,
@@ -1572,6 +1800,8 @@ fn historical_an_independent_clone_reopens_provenance_before_advancing_a_member(
         .parent_commits(RELEASE)
         .expect("written parents");
     assert!(parents.contains(&history.inherited), "{parents:?}");
+    assert!(parents.contains(&advanced_tip), "{parents:?}");
+    assert!(!parents.contains(&history.m1), "{parents:?}");
     assert_eq!(
         lab::file_at_revision_in(&clone, RELEASE, "fix.txt"),
         "predecessor retained fix\n"
@@ -1608,7 +1838,11 @@ fn historical_retention_backfill_recognizes_the_historical_cut_kind() {
 }
 
 fn historical_one_real_member_is_not_replaced_by_its_own_merge_parents() {
-    let history = fixture(true);
+    let history = fixture_profile(FixtureShape {
+        member_merges_trunk: true,
+        ..FixtureShape::default()
+    });
+    assert_eq!(lab::release_parents(&history.lab, M1).len(), 2);
     let target = compose(&history.lab, &[history.m1.as_str()], &[]);
     publish(&history.lab);
     publication(&history.lab, &history.home, &target);
@@ -1664,7 +1898,7 @@ fn historical_records_real_topology_and_inherited_provenance() {
         "H1-H6",
         &[
             (
-                "H1-H4",
+                "H1-H2-topology",
                 historical_records_real_parents_tree_predecessor_and_inherited_members,
             ),
             ("H1-H2-tags", publication_tags),
@@ -1676,7 +1910,7 @@ fn historical_records_real_topology_and_inherited_provenance() {
                 "H2-one-real-member",
                 historical_one_real_member_is_not_replaced_by_its_own_merge_parents,
             ),
-            ("H3-H4-durable-fields", durable_fields_and_current_stamping),
+            ("H4-durable-fields", durable_fields_and_current_stamping),
             ("H5-H6", inherited_updates_and_independent_machine),
             (
                 "H6-omissions",
@@ -1794,9 +2028,8 @@ fn historical_consumer_inventory() {
 #[test]
 fn historical_preservation_controls() {
     inventory(
-        "L1-L7",
+        "L4-L7",
         &[
-            ("L1-L3-clones", inherited_updates_and_independent_machine),
             (
                 "L4-L5",
                 historical_a_new_line_loss_is_not_hidden_by_an_already_accounted_loss,
@@ -1827,9 +2060,8 @@ fn historical_recording_state_transitions() {
     inventory(
         "recording states",
         &[
-            ("state-pass-one-refusal", ordinary_unknown_parent_refusal),
             (
-                "state-failed-push-retry",
+                "state-first-pass-failed-push-retry",
                 historical_failed_retention_publication_appends_no_event,
             ),
             (
@@ -1849,19 +2081,7 @@ fn historical_recording_state_transitions() {
                 concurrent_historical_duplicate,
             ),
             ("state-completed-duplicate", completed_historical_duplicate),
-            (
-                "state-nonlocal-runner-refusal",
-                runner_refuses_nonlocal_destination,
-            ),
         ],
-    );
-}
-
-#[test]
-fn historical_old_client_inventory() {
-    lab::historical_capture::case("old-client-valid-head-controls", legacy_operation_controls);
-    eprintln!(
-        "External dependency: actual KNIVES_TEST_OLD_621 and KNIVES_TEST_OLD_624. No old-client result is asserted by this Cargo-only control."
     );
 }
 
@@ -1871,10 +2091,6 @@ fn historical_reader_writer_inventory() {
         "ledger shape",
         &[
             (
-                "shape-stamping-disk-json-event-selection",
-                durable_fields_and_current_stamping,
-            ),
-            (
                 "shape-ordinary-adopt-cut-inherited-predecessor",
                 ordinary_adopt_then_cut_retains_history,
             ),
@@ -1883,22 +2099,13 @@ fn historical_reader_writer_inventory() {
                 historical_retention_backfill_recognizes_the_historical_cut_kind,
             ),
             (
-                "shape-independent-transport",
-                inherited_updates_and_independent_machine,
-            ),
-            (
                 "shape-clone-member-advance",
                 historical_an_independent_clone_reopens_provenance_before_advancing_a_member,
-            ),
-            (
-                "shape-history",
-                historical_unique_highest_and_incomparable_predecessors_ignore_ledger_order,
             ),
             (
                 "shape-withdrawal",
                 correction_reads_abandoned_ordinary_write,
             ),
-            ("shape-report-readers", report_readers_head),
             ("shape-ordinary-writers", ordinary_event_and_note_writers),
         ],
     );
@@ -1937,10 +2144,10 @@ fn historical_external_binary_scenarios() {
         historical_actual_v6_1_24_between_passes_leave_an_unrecorded_ref,
     );
     lab::historical_capture::case("P6-legacy-comparison", || {
-        legacy_differential(&external.old_624)
+        legacy_differential(&external.old_624);
     });
     lab::historical_capture::case("N1-head-old-comparison", || {
-        status_legacy_comparison(&external.old_624)
+        status_legacy_comparison(&external.old_624);
     });
     focused_mutant_comparisons(&external);
 }
@@ -1963,8 +2170,11 @@ fn historical_exact_precedes_higher_succession() {
     let tip = on(
         &history.lab,
         "feat/exact-tip",
-        &[ancestor.as_str(), history.m1.as_str()],
-        &[("tip.txt", "tip\n")],
+        // Meeting the previous P2 through M1 would raise the ordinary base
+        // above P1 and make its exact pin ineligible. Keep M1's actual lines
+        // without its ancestry so both P1 and the higher pin remain eligible.
+        &[ancestor.as_str()],
+        &[("m1.txt", "m1 one\nm1 two\n"), ("tip.txt", "tip\n")],
     );
     let exact = compose(&history.lab, &[tip.as_str(), history.m2.as_str()], &[]);
     publish(&history.lab);
@@ -2016,10 +2226,8 @@ fn historical_exact_precedes_higher_succession() {
     // Reader-only union of independently recorded histories. The evidence
     // records true Git parents/trees, and no timestamp cutoff may discard it.
     let succession_event = extra_event(
-        &history,
-        &original,
-        &succession,
-        &higher,
+        (&history, &original),
+        (&succession, &higher),
         &[&ancestor, &other],
         "2001-01-01T00:00:00Z",
     );

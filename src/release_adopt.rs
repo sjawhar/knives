@@ -963,11 +963,10 @@ fn measure<'a>(
         // first-parent line its other parents give the member its base.
         let change_base = held.opened.change_base(tip, &trunk)?;
         let base = HeldBase::read(
-            &held.opened,
+            (&held.opened, &pins),
             (tip, &trunk),
             change_base,
             &held.parents,
-            &pins,
         )?;
         bases.extend(base.line(member, &held.name));
         if let Some(base) = base.into_commit() {
@@ -1010,8 +1009,7 @@ fn measure<'a>(
         super::release_recording::preserve_inherited_fixes(
             (fork, &held.opened),
             &mut release::CutSubject::Committed(&held.commit),
-            (adopting.ledger, baseline),
-            &members,
+            (adopting.ledger, baseline, &members),
             ("adopt", &held.name, Some(&changes)),
         )?;
     }
@@ -1088,7 +1086,7 @@ fn kept_member_losses<'a>(
     )?;
     for (label, member) in &provenance {
         let change_base = opened.change_base(member, trunk)?;
-        let base = HeldBase::read(opened, (member, trunk), change_base, &held.parents, pins)?;
+        let base = HeldBase::read((opened, pins), (member, trunk), change_base, &held.parents)?;
         kept.readings.extend(base.line(label, &held.name));
         let Some(base) = base.into_commit() else {
             continue;
@@ -1584,7 +1582,7 @@ fn adopt(
         }
         (Pass::Confirm(prepared), _) => (Cow::Borrowed(&prepared.carried), None),
     };
-    let event = adopt_event(&adopting, &adoption, &recorded);
+    let event = adopt_event(&adopting, &adoption, &recorded)?;
     let verdict = Verdict::default()
         .fact("the adopted commit", &held.commit)
         .fact("its publish remote's commit", &held.published)
@@ -1631,27 +1629,85 @@ fn adopt(
     })
 }
 
+/// Keep the replaced write's parent identities and branch labels, but order
+/// them as the adopted commit's actual parents. As in `matched_write`, exact
+/// identities are matched before same-change rewrites. Carriers keep their
+/// own labels, wherever a hand fast-forward put them among the members.
+fn adopted_parents(
+    held: &Held,
+    replaced: &Replaced,
+    carriers: &[CommitId],
+) -> anyhow::Result<Vec<RecordedParent>> {
+    let mut parents = Vec::with_capacity(held.parents.len());
+    parents.extend_from_slice(&replaced.parents);
+    parents.extend(carriers.iter().map(|carrier| RecordedParent {
+        commit: carrier.as_str().to_owned(),
+        branches: vec![carrier_label(&held.name)],
+    }));
+    anyhow::ensure!(
+        parents.len() == held.parents.len(),
+        "cannot record adopt of {}: its recorded and actual parent counts differ",
+        held.commit
+    );
+    for (at, commit) in held.parents.iter().enumerate() {
+        if parents
+            .get(at)
+            .is_some_and(|parent| parent.commit == commit.as_str())
+        {
+            continue;
+        }
+        if let Some(from) = parents
+            .iter()
+            .position(|parent| parent.commit == commit.as_str())
+        {
+            parents.swap(at, from);
+        }
+    }
+    for (at, commit) in held.parents.iter().enumerate() {
+        if parents
+            .get(at)
+            .is_some_and(|parent| parent.commit == commit.as_str())
+        {
+            continue;
+        }
+        let change = held.opened.change_id_of(commit.as_str())?;
+        let mut matched = None;
+        for (from, (parent, actual)) in parents.iter().zip(&held.parents).enumerate().skip(at) {
+            if parent.commit != actual.as_str()
+                && held.opened.change_id_of(&parent.commit)? == change
+            {
+                matched = Some(from);
+                break;
+            }
+        }
+        let from = matched.ok_or_else(|| {
+            anyhow::anyhow!(
+                "cannot record adopt of {}: no recorded parent matches actual parent {commit}",
+                held.commit
+            )
+        })?;
+        parents.swap(at, from);
+    }
+    Ok(parents)
+}
+
 /// The event that records `recorded`, the held commit or the copy whose
 /// parent lines adopt wrote again ([`write_parent_lines`]), as the name's
 /// newest write: an edit event, which `recorded_writes`, audit and every
 /// knives that reads edit events take with no change. Its evidence is that
 /// commit, then each parent it lists ([`Adoption::provenance`]). Its
-/// `parents` are the replaced write's, copied with the branches they were
-/// recorded under; then one per carrier, labelled. No reader takes a
-/// labelled parent for a member. Its `fix_files` list the files of its fix
-/// by hand ([`fix_files`]). It is built before anything lands, so the second
+/// `parents` keep the replaced write's recorded identities and branch labels
+/// in the corresponding Git parent order ([`adopted_parents`]), with each
+/// carrier labelled in its actual position. Its `fix_files` list the files of
+/// its fix by hand ([`fix_files`]). It is built before anything lands, so the second
 /// pass compares it whole before it appends it.
 fn adopt_event(
     adopting: &Adopting<'_, '_>,
     adoption: &Adoption<'_>,
     recorded: &CommitId,
-) -> EventDraft {
+) -> anyhow::Result<EventDraft> {
     let held = adopting.held;
-    let mut parents = adopting.replaced.parents.clone();
-    parents.extend(adoption.carriers.iter().map(|carrier| RecordedParent {
-        commit: carrier.as_str().to_owned(),
-        branches: vec![carrier_label(&held.name)],
-    }));
+    let parents = adopted_parents(held, adopting.replaced, &adoption.carriers)?;
     let mut evidence = std::iter::once(recorded)
         .chain(adoption.provenance.iter().map(|(_, commit)| commit))
         .map(ToString::to_string)
@@ -1671,7 +1727,7 @@ fn adopt_event(
         ),
     );
     text.push_str(&kept);
-    EventDraft {
+    Ok(EventDraft {
         subject: Some(held.name.clone()),
         historical: None,
         inherited_predecessor: adopting
@@ -1689,7 +1745,7 @@ fn adopt_event(
             .iter()
             .map(|tip| tip.as_str().to_owned())
             .collect(),
-    }
+    })
 }
 
 /// The adopt event's `fix_files`: the files `changes` resolved by hand,

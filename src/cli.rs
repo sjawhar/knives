@@ -939,12 +939,12 @@ pub enum ReleaseAction {
         /// and TREE and the complete real-parent set must match P2.
         /// Inherited members and hand fixes remain separate obligations.
         ///
-        /// This writes Historical. Knives v6 clients, including v6.1.21 and
-        /// v6.1.24, refuse release recording across that fork's ledger. Each
-        /// machine sharing it must update knives. This is not a universal
-        /// ref-write fence: an entry arriving between recording passes can
-        /// leave an already-pushed, unrecorded retention ref, but no successful
-        /// composition event or named-bookmark move.
+        /// This writes Historical. Clients without Historical support, including
+        /// the published v6.1.21 and v6.1.24 binaries, refuse release recording
+        /// across that fork's ledger. Each machine sharing it must update knives.
+        /// This is not a universal ref-write fence. An entry arriving between
+        /// recording passes can leave an already-pushed, unrecorded retention
+        /// ref, but no successful composition event or named-bookmark move.
         #[arg(long, value_name = "COMMIT", requires_all = ["at", "member", "tree"])]
         predecessor: Option<String>,
         /// One real Git parent of the historical composition. Repeat for every

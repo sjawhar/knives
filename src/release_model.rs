@@ -1068,21 +1068,19 @@ impl RecordedCut {
     ) -> Result<bool, jj::JjError> {
         write_lists(
             repo,
-            (&self.members, &self.parents),
-            self.predecessor.as_ref(),
+            (&self.members, &self.parents, self.predecessor.as_ref()),
             base,
             member,
         )
     }
 }
 
-/// Whether a write whose event records `members` and the parent list
-/// `parents` lists `member`, a commit this repository holds
-/// ([`RecordedCut::lists`]).
+/// Whether a write whose event records `members`, the parent list `parents`
+/// and the inherited `predecessor` ([`inherited_predecessor`]) lists
+/// `member`, a commit this repository holds ([`RecordedCut::lists`]).
 fn write_lists(
     repo: &Repo,
-    (members, parents): (&[CommitId], &[CommitId]),
-    predecessor: Option<&CommitId>,
+    (members, parents, predecessor): (&[CommitId], &[CommitId], Option<&CommitId>),
     base: Option<&CommitId>,
     member: &CommitId,
 ) -> Result<bool, jj::JjError> {
@@ -1528,10 +1526,12 @@ pub fn recorded_write_events<'a>(
         .filter(move |(_, write)| !withdrawn.withdraws(release, &write.commit))
 }
 
-/// The write `entry` records under `release`: a cut event's commit
-/// ([`cut_record`]), or that of an edit event, whose text begins `edited
-/// <release>` and whose evidence names the commit first. `None` for every
-/// other entry. A withdrawn write ([`Withdrawn`]) is still one here.
+/// The write `entry` records under `release`.
+///
+/// That is a cut event's commit ([`cut_record`]), or that of an edit event,
+/// whose text begins `edited <release>` and whose evidence names the commit
+/// first. `None` for every other entry. A withdrawn write ([`Withdrawn`]) is
+/// still one here.
 pub fn recorded_write(entry: &Entry, release: &str) -> Option<RecordedWrite> {
     if !entry.kind.is_event() || entry.subject.as_deref() != Some(release) {
         return None;
@@ -3293,7 +3293,8 @@ pub fn read_release(
 ///
 /// It reads as [`read_release`] reads it, its member parents first, then
 /// each member that the newest recorded write of `release` at `commit`
-/// keeps without merging it as a parent ([`recorded_members_at`]), as the
+/// keeps without merging it as a parent ([`recorded_write_events`] and
+/// [`recorded_write_members`]), as the
 /// record of a release that merges one member onto its carrier keeps the
 /// carrier's recorded members, which the release holds through that
 /// carrier ([`ReleaseReading::unmerged`]); except where `commit` is a
@@ -3378,17 +3379,7 @@ pub fn read_release_in_hand(
         }
     }
     if let Some(plain) = plain_record {
-        if let Some(predecessor) = &plain.inherited_predecessor {
-            repo.resolve_commit(predecessor.as_str())?;
-        }
-        let mut members = Vec::with_capacity(plain.members.len());
-        for member in &plain.members {
-            if repo.resolve_commit(member.as_str()).is_err()
-                || holds_kept_member(repo, [&plain.release.carrier], base, member)?
-            {
-                members.push(member.clone());
-            }
-        }
+        let members = plain_members(repo, (ledger, release), (writes, plain), base)?;
         return Ok(ReleaseReading {
             members,
             merged: 0,
@@ -3473,6 +3464,49 @@ pub fn read_release_in_hand(
     Ok(reading)
 }
 
+/// Editable members of a recorded release of plain commits
+/// ([`read_release_in_hand`]).
+///
+/// An inherited plain record continues its carrier's current members that
+/// its evidence keeps. Where the carrier and members are held, separate
+/// listing obligations are not editable members. Unheld evidence retains the
+/// ordinary reading, including unread IDs.
+fn plain_members(
+    repo: &Repo,
+    (ledger, release): (&[Entry], &str),
+    (writes, plain): (&EarlierWrites, &PlainRecord),
+    base: Option<&CommitId>,
+) -> Result<Vec<CommitId>, jj::JjError> {
+    if let Some(predecessor) = &plain.inherited_predecessor {
+        repo.resolve_commit(predecessor.as_str())?;
+        let carrier = &plain.release.carrier;
+        if carrier != &plain.release.commit
+            && repo.resolve_commit(carrier.as_str()).is_ok()
+            && plain
+                .members
+                .iter()
+                .all(|member| repo.resolve_commit(member.as_str()).is_ok())
+            && repo.is_ancestor(carrier, &plain.release.commit)?
+        {
+            let mut reading =
+                read_release_in_hand(repo, (ledger, release), (writes, carrier), base)?;
+            reading
+                .members
+                .retain(|member| plain.members.contains(member));
+            return Ok(reading.members);
+        }
+    }
+    let mut members = Vec::with_capacity(plain.members.len());
+    for member in &plain.members {
+        if repo.resolve_commit(member.as_str()).is_err()
+            || holds_kept_member(repo, [&plain.release.carrier], base, member)?
+        {
+            members.push(member.clone());
+        }
+    }
+    Ok(members)
+}
+
 /// The members that the writes of `carriers`, the carriers of a release
 /// that no event records yet, list ([`RecordedCut::lists`]) and that are not
 /// still removed: the newest recorded write of `release` is that carrier's
@@ -3508,8 +3542,7 @@ fn listed_by_carriers(
             }
             if !write_lists(
                 repo,
-                (&members, &parents),
-                predecessor.as_ref(),
+                (&members, &parents, predecessor.as_ref()),
                 base,
                 member,
             )? {
@@ -3518,8 +3551,11 @@ fn listed_by_carriers(
             if newest.commit == *carrier
                 || write_lists(
                     repo,
-                    (&newest_members, &newest_parents),
-                    newest_predecessor.as_ref(),
+                    (
+                        &newest_members,
+                        &newest_parents,
+                        newest_predecessor.as_ref(),
+                    ),
                     base,
                     member,
                 )?
