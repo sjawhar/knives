@@ -589,7 +589,6 @@ pub(crate) fn old_client_inventory(binary: &Path) {
         vec![
             "--json", "release", "--repo", "demo", "members", RELEASE, "--verify",
         ],
-        vec!["--text", "sync", "demo", "--no-github"],
         vec!["--text", "ledger", "sweep"],
     ] {
         let (history, payload) = legacy_baseline(binary, true);
@@ -600,6 +599,15 @@ pub(crate) fn old_client_inventory(binary: &Path) {
             text(&control)
         );
         let filename = insert_payload(&history, &payload);
+        let historical = payload
+            .get(Path::new(&filename))
+            .expect("Historical payload");
+        if args.contains(&"sweep") {
+            assert!(
+                !transport_contains(&history, &filename, historical),
+                "Historical bytes were already in the transport before old sweep"
+            );
+        }
         let before = raw_entries(history.home.path());
         let output = invoke(&history, binary, &args);
         assert!(
@@ -612,21 +620,92 @@ pub(crate) fn old_client_inventory(binary: &Path) {
             before,
             "old reader changed the unknown entry bytes"
         );
-        let historical = payload
-            .get(Path::new(&filename))
-            .expect("Historical payload");
         assert_eq!(
             std::fs::read(lab::ledger_path(history.home.path()).join(&filename))
                 .expect("unknown bytes remain"),
             *historical
         );
-        if args.contains(&"sweep") || args.contains(&"sync") {
+        if args.contains(&"sweep") {
             assert!(
                 transport_contains(&history, &filename, historical),
                 "old transport failed to retain/send the actual Historical bytes"
             );
         }
     }
+    lab::historical_capture::case("sync-receive", || {
+        let (history, payload) = legacy_baseline(binary, true);
+        let remote = history.lab.temp_path().join("historical-ledger.git");
+        let clone = lab::own_store_clone(&history.lab, "historical-old-sync-receiver");
+        let receiver = lab::second_machine(history.home.path());
+        lab::share(receiver.path(), "historical-old-receiver", &remote);
+        let sync = || {
+            lab::knives_command_with_binary(
+                &clone,
+                (receiver.path(), history.lab.temp_path()),
+                &["--text", "sync", "demo", "--no-github"],
+                binary,
+            )
+            .env("KNIVES_OWNER", "historical-recorder")
+            .env(
+                "PATH",
+                super::forge_shim::path_with_gh_shim(
+                    &history.lab.temp_path().join("historical-forge"),
+                ),
+            )
+            .env("XDG_CACHE_HOME", receiver.path().join("forge-cache"))
+            .captured_output()
+            .expect("run old sync on the receiver")
+        };
+        let control = sync();
+        assert!(
+            matches!(control.status.code(), Some(0 | 1)),
+            "invalid incoming sync control: {}",
+            text(&control)
+        );
+        let filename = insert_payload(&history, &payload);
+        let historical = payload
+            .get(Path::new(&filename))
+            .expect("Historical payload");
+        assert!(!lab::ledger_path(receiver.path()).join(&filename).exists());
+        let published = invoke(
+            &history,
+            &lab::knives_binary(),
+            &["--text", "ledger", "sweep"],
+        );
+        exact(&published, 0);
+        assert!(transport_contains(&history, &filename, historical));
+        assert!(!lab::ledger_path(receiver.path()).join(&filename).exists());
+        let pulled = sync();
+        assert!(
+            matches!(pulled.status.code(), Some(0 | 1 | 3)),
+            "invalid old incoming sync: {}",
+            text(&pulled)
+        );
+        let message = text(&pulled);
+        assert!(
+            message.contains(&filename) && message.contains("kind"),
+            "not the required UnknownKind finding: {message}"
+        );
+        assert_eq!(
+            std::fs::read(lab::ledger_path(receiver.path()).join(&filename))
+                .expect("old sync received actual Historical bytes"),
+            *historical
+        );
+        assert!(transport_contains(&history, &filename, historical));
+        let before_repeat = raw_entries(receiver.path());
+        let repeated = sync();
+        assert!(
+            matches!(repeated.status.code(), Some(0 | 1 | 3)),
+            "invalid repeated old sync: {}",
+            text(&repeated)
+        );
+        assert_eq!(raw_entries(receiver.path()), before_repeat);
+        assert_eq!(
+            std::fs::read(lab::ledger_path(receiver.path()).join(&filename))
+                .expect("unknown bytes remain after repeat sync"),
+            *historical
+        );
+    });
     // A physically separate fork with no Historical entry remains writable.
     ordinary_other_fork_control(binary);
 }
