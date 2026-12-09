@@ -2894,27 +2894,29 @@ fn inconclusive_tip_lab(same_lines: bool) -> InconclusiveTipLab {
     }
 }
 
-/// `cut` recorded `subject` with findings, exit 1, naming the old tip `old`
-/// as inconclusive, in the one event it added to `home`'s ledger, which held
-/// `before`; that event keeps `old` in its evidence, so the next gate reads
-/// it again.
+/// Record `fixture`'s subject with `cut --at` in `clone`: the cut exits 1,
+/// names the old tip as inconclusive and adds one event to the ledger, which
+/// keeps the old tip in its evidence, so the next gate reads it again. The
+/// cut's output.
 fn assert_recorded_inconclusive(
-    cut: &std::process::Output,
-    (home, before): (&tempfile::TempDir, &[knives::ledger::Entry]),
-    (old, subject): (&CommitId, &CommitId),
-) {
-    let out = both(cut);
-    assert_eq!(cut.status.code(), Some(1), "{out}");
-    assert!(
-        out.lines()
-            .any(|line| line.contains(old.short()) && line.contains("carry check inconclusive")),
-        "{out}"
+    fixture: &InconclusiveTipLab,
+    clone: &std::path::Path,
+) -> std::process::Output {
+    let before = entries(&fixture.home);
+    let cut = release_in(
+        &fixture.lab,
+        &fixture.home,
+        clone,
+        &["cut", "--at", fixture.subject.as_str()],
     );
+    let out = both(&cut);
+    assert_eq!(cut.status.code(), Some(1), "{out}");
+    assert!(lab::reports_inconclusive(&cut, &fixture.old), "{out}");
     assert!(
         !out.contains("refusing") && !out.contains("fetch "),
         "a recorded inconclusive member refuses nothing: {out}"
     );
-    let recorded: Vec<knives::ledger::Entry> = entries(home)
+    let recorded: Vec<knives::ledger::Entry> = entries(&fixture.home)
         .into_iter()
         .filter(|event| !before.contains(event))
         .collect();
@@ -2923,14 +2925,15 @@ fn assert_recorded_inconclusive(
     };
     assert!(
         event.text.starts_with("cut ")
-            && event.evidence.first().map(String::as_str) == Some(subject.as_str()),
+            && event.evidence.first().map(String::as_str) == Some(fixture.subject.as_str()),
         "{event:?}"
     );
     assert!(event.text.contains("unverified: "), "{event:?}");
     assert!(
-        event.evidence.iter().any(|sha| sha == old.as_str()),
+        records_member(event, &fixture.old),
         "the inconclusive old tip fell out of the baseline: {event:?}"
     );
+    cut
 }
 
 #[test]
@@ -2943,7 +2946,7 @@ fn an_absent_listing_write_leaves_an_inconclusive_old_tip_recorded() {
         home,
         old,
         listing,
-        subject,
+        ..
     } = &fixture;
     lab::unpublish(lab, listing);
     let clone = lab::own_store_clone(lab, "inconclusive-absent-listing");
@@ -2958,15 +2961,12 @@ fn an_absent_listing_write_leaves_an_inconclusive_old_tip_recorded() {
         repo.resolve_commit(old.as_str()).is_ok(),
         "fixture: the old tip is held"
     );
-    let before = entries(home);
 
     // When: the published subject is recorded there.
-    let cut = release_in(lab, home, &clone, &["cut", "--at", subject.as_str()]);
-
     // Then: as v6.1.24 records it, an inconclusive reading asks nothing of
     // L: the old tip is recorded as inconclusive with exit 1, not refused as
     // unread.
-    assert_recorded_inconclusive(&cut, (home, &before), (old, subject));
+    let cut = assert_recorded_inconclusive(&fixture, &clone);
     let out = both(&cut);
     assert!(
         !out.contains(knives::commands::release::UNREAD_REFERENCE),
@@ -2982,9 +2982,9 @@ fn a_held_listing_write_with_the_subjects_lines_leaves_an_old_tip_inconclusive()
     let InconclusiveTipLab {
         lab,
         home,
-        old,
         listing,
         subject,
+        ..
     } = &fixture;
     assert_eq!(
         lab::file_at_revision(lab, listing.as_str(), "alpha.txt"),
@@ -3001,15 +3001,12 @@ fn a_held_listing_write_with_the_subjects_lines_leaves_an_old_tip_inconclusive()
             .is_ok(),
         "fixture: L is held"
     );
-    let before = entries(home);
 
     // When: the published subject is recorded there.
-    let cut = release_in(lab, home, &clone, &["cut", "--at", subject.as_str()]);
-
     // Then: as v6.1.24 records it, the old tip is not carried forward from
     // L: the file it adds, which the subject holds another version of, stays
     // a person's to read, with exit 1, and the old tip stays in evidence.
-    assert_recorded_inconclusive(&cut, (home, &before), (old, subject));
+    assert_recorded_inconclusive(&fixture, &clone);
 }
 
 #[test]

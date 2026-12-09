@@ -816,13 +816,12 @@ pub(crate) fn legacy_differential(old: &Path) {
 fn legacy_inconclusive_differential(old: &Path) {
     // The third case grows the member's added file in the advance itself and
     // keeps that listing write: it holds the subject's non-blank lines there.
-    for (absent, same_lines) in [(false, false), (true, false), (false, true)] {
-        let name = if same_lines {
-            "inconclusive-listing-held-same-lines".to_owned()
-        } else {
-            format!("inconclusive-listing-absent-{absent}")
-        };
-        lab::historical_capture::case(&name, || {
+    for (name, absent, same_lines) in [
+        ("inconclusive-listing-absent-false", false, false),
+        ("inconclusive-listing-absent-true", true, false),
+        ("inconclusive-listing-held-same-lines", false, true),
+    ] {
+        lab::historical_capture::case(name, || {
             let (history, _) = legacy_baseline(old, false);
             let member = commit_at(&history.lab, M1);
             let trunk = commit_at(&history.lab, "main@upstream");
@@ -831,11 +830,12 @@ fn legacy_inconclusive_differential(old: &Path) {
                 ["merge-base", member.as_str(), trunk.as_str()],
             );
             let _ = git_facts(&history.lab, &member);
-            if same_lines {
-                lab::extend_branch(&history.lab, M1, "m1.txt", "m1 one\nm1 two\nm1 three\n");
+            let (advance_path, advance_text) = if same_lines {
+                ("m1.txt", "m1 one\nm1 two\nm1 three\n")
             } else {
-                lab::extend_branch(&history.lab, M1, "advance.txt", "ordinary advance\n");
-            }
+                ("advance.txt", "ordinary advance\n")
+            };
+            lab::extend_branch(&history.lab, M1, advance_path, advance_text);
             exact(&invoke_release(&history, old, &["advance", M1]), 0);
             let listing = commit_at(&history.lab, RELEASE);
             let listing_event = ledger_entries(&history.home)

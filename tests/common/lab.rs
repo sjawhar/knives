@@ -1647,6 +1647,13 @@ pub fn text(output: &Output) -> String {
     )
 }
 
+/// Whether a cut's `output` names the recorded member at `tip` as inconclusive.
+pub fn reports_inconclusive(output: &Output, tip: &knives::ids::CommitId) -> bool {
+    text(output)
+        .lines()
+        .any(|line| line.contains(tip.short()) && line.contains("carry check inconclusive"))
+}
+
 /// The standard output of `output` alone.
 pub fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()

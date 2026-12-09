@@ -14,7 +14,7 @@ use super::{
     CaptureCommand as _, FixtureShape, History, INHERITED, M1, M2, RELEASE, compose, fixture,
     fixture_profile, lab, ledger_entries, on, publication, publish, ran, replace_event, run, text,
 };
-use lab::{Lab, ReleaseOutput, commit_at};
+use lab::{Lab, ReleaseOutput, commit_at, reports_inconclusive};
 
 pub(crate) fn invoke(history: &History, binary: &Path, args: &[&str]) -> Output {
     lab::knives_command_with_binary(
@@ -586,21 +586,13 @@ fn command_in(history: &History, home: &TempDir, cwd: &Path, args: &[&str]) -> O
         .expect("run in the second machine")
 }
 
-/// Whether a cut's `output` reports the recorded member at `tip` as
-/// inconclusive: recorded with findings, not refused.
-fn reports_inconclusive(output: &Output, tip: &CommitId) -> bool {
-    text(output)
-        .lines()
-        .any(|line| line.contains(tip.short()) && line.contains("carry check inconclusive"))
-}
-
 pub(crate) fn inherited_updates_and_independent_machine() {
     let history = fixture(false);
     let remote = share_history(&history);
     let historical = history.record();
-    // K grows the file its old tip added and removes none of its lines, as the
-    // real helper update does: the next cut records the old tip inconclusive
-    // (exit 1), keeps it in evidence for the next gate, and refuses nothing.
+    // K grows the file its old tip added and removes none of its lines: the
+    // next cut records the old tip inconclusive (exit 1), keeps it in evidence
+    // for the next gate, and refuses nothing.
     lab::extend_branch(
         &history.lab,
         INHERITED,
@@ -842,8 +834,8 @@ pub(crate) fn inherited_updates_and_independent_machine() {
     .expect("second-machine publication evidence");
     exact(&note, 0);
     lab::jj_in(&clone, &["bookmark", "set", M2, "-r", history.m2.as_str()]);
-    // Both K tips that grew `inherited.txt` stay inconclusive: the cut is
-    // recorded with exit 1 and refuses nothing.
+    // Both K tips, whose added `inherited.txt` the subject holds a later version
+    // of, stay inconclusive: the cut is recorded with exit 1 and refuses nothing.
     let cut = command_in(&history, &second, &clone, &["cut", "--at", &recorded]);
     exact(&cut, 1);
     for tip in [&history.inherited, &advanced_k] {
@@ -884,7 +876,7 @@ pub(crate) fn inherited_updates_and_independent_machine() {
         .iter()
         .map(String::as_str)
         .collect();
-    assert_eq!(references, [advanced_m1.as_str()].into_iter().collect());
+    assert_eq!(references, std::iter::once(advanced_m1.as_str()).collect());
     let stable = Snapshot::take(&history);
     for (index, (file, content, cause, member)) in [
         (
