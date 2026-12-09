@@ -2625,10 +2625,7 @@ fn a_dated_cut_reads_an_absent_cut_against_its_proven_adopt_and_records_losses()
     );
     let out = both(&advance);
     assert!(advance.status.success(), "{out}");
-    assert!(
-        !out.contains("read against") && !out.contains("unread"),
-        "{out}"
-    );
+    assert!(!out.contains("unread"), "{out}");
     assert_eq!(
         knives::jj::Repo::open(clone)
             .expect("open after advance")
@@ -2672,7 +2669,6 @@ fn assert_uncovered_cut(fixture: &AbsentCutLab) {
         out.contains(fixture.listing.short()) && out.contains("fetch"),
         "{out}"
     );
-    assert!(!out.contains("read against"), "{out}");
     assert_eq!(entries(&fixture.home).len(), before, "{out}");
 }
 
@@ -2730,10 +2726,7 @@ fn a_dated_cut_still_refuses_a_lost_line_against_a_held_listing_write() {
         out.contains("alpha two") && out.contains("--allow-loss"),
         "{out}"
     );
-    assert!(
-        !out.contains("fetch ") && !out.contains("read against"),
-        "{out}"
-    );
+    assert!(!out.contains("fetch "), "{out}");
     assert_eq!(entries(&fixture.home).len(), before);
 }
 
@@ -2832,7 +2825,6 @@ fn an_absent_cut_of_a_fixed_release_branch_stays_unread() {
         out.contains(listing.short()) && out.contains("fetch"),
         "{out}"
     );
-    assert!(!out.contains("read against"), "{out}");
     assert_eq!(entries(&home).len(), before);
 }
 

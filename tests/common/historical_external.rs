@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use knives::ids::CommitId;
-use knives::ledger::Kind;
+use knives::ledger::{Entry, Kind};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -1258,6 +1258,13 @@ fn prepare_consumer(consumer: Consumer, gate: bool) -> Prepared {
             }
             let current = ordinary_sequence(&history);
             if !gate && !matches!(consumer, Consumer::ScopedHorizon) {
+                // K's ancestry would make the new tip look like a member advance.
+                // M1 and M2 keep its lines without its editable membership.
+                ran(&run(
+                    &history.lab,
+                    &history.home,
+                    &["drop", INHERITED, "--why", "fixture M1 and M2 retain K"],
+                ));
                 lab::edit_by_hand(
                     &history.lab,
                     RELEASE,
@@ -1649,7 +1656,7 @@ fn compare_prepared(prepared: &Prepared, mutant: &Mutant, consumer: Consumer, di
     let head = invoke_prepared(prepared, &lab::knives_binary());
     exact(&head, prepared.expected);
     let head_text = normalized_write_output(&head, &prepared.history, &identity);
-    assert_ineligible_charges(prepared, consumer, &head_text, &identity);
+    assert_ineligible_outcome(prepared, consumer, &head_text, (&identity, &before));
     let head_events =
         matches!(consumer, Consumer::Withdrawal).then(|| raw_entries(prepared.history.home.path()));
     let head_tree = matches!(consumer, Consumer::Drop).then(|| {
@@ -1667,7 +1674,7 @@ fn compare_prepared(prepared: &Prepared, mutant: &Mutant, consumer: Consumer, di
     );
     let control = invoke_prepared(prepared, &mutant.binary);
     let control_text = normalized_write_output(&control, &prepared.history, &identity);
-    assert_ineligible_charges(prepared, consumer, &control_text, &identity);
+    assert_ineligible_outcome(prepared, consumer, &control_text, (&identity, &before));
     let control_events =
         matches!(consumer, Consumer::Withdrawal).then(|| raw_entries(prepared.history.home.path()));
     if !different {
@@ -1945,15 +1952,12 @@ pub(crate) fn consumer_inventory() {
 fn assert_head_outcome(prepared: &Prepared, consumer: Consumer) {
     let before = raw_entries(prepared.history.home.path());
     let bookmarks = lab::visible_commits_and_bookmarks(prepared.history.lab.work_path());
+    let identity = matches!(consumer, Consumer::Unrelated | Consumer::ScopedHorizon)
+        .then(|| current_identity(&prepared.history, "commit_id"));
     let output = invoke_prepared(prepared, &lab::knives_binary());
     exact(&output, prepared.expected);
-    if matches!(consumer, Consumer::Unrelated | Consumer::ScopedHorizon) {
-        assert_ineligible_charges(
-            prepared,
-            consumer,
-            &text(&output),
-            current_identity(&prepared.history, "commit_id").as_str(),
-        );
+    if let Some(identity) = identity {
+        assert_ineligible_outcome(prepared, consumer, &text(&output), (&identity, &before));
     }
     if matches!(consumer, Consumer::DropSensitive) {
         assert_eq!(
@@ -1967,7 +1971,9 @@ fn assert_head_outcome(prepared: &Prepared, consumer: Consumer) {
         );
     }
     if prepared.expected == 3 || matches!(consumer, Consumer::Members) {
-        assert_eq!(raw_entries(prepared.history.home.path()), before);
+        if !matches!(consumer, Consumer::Unrelated | Consumer::ScopedHorizon) {
+            assert_eq!(raw_entries(prepared.history.home.path()), before);
+        }
         assert_eq!(
             lab::visible_commits_and_bookmarks(prepared.history.lab.work_path()),
             bookmarks
@@ -1976,17 +1982,7 @@ fn assert_head_outcome(prepared: &Prepared, consumer: Consumer) {
         let commit = commit_at(&prepared.history.lab, RELEASE);
         let (_, parents) = git_facts(&prepared.history.lab, &commit);
         let entries = ledger_entries(&prepared.history.home);
-        let recorded = entries
-            .iter()
-            .rev()
-            .find(|entry| {
-                entry.kind.is_event()
-                    && entry
-                        .evidence
-                        .first()
-                        .is_some_and(|id| id == commit.as_str())
-            })
-            .expect("actual resulting composition record");
+        let recorded = assert_recorded_composition(&entries, &commit, &parents);
         let historical = prepared
             .args
             .iter()
@@ -2000,14 +1996,6 @@ fn assert_head_outcome(prepared: &Prepared, consumer: Consumer) {
             }
         );
         assert_eq!(recorded.historical.is_some(), historical);
-        assert_eq!(
-            recorded
-                .parents
-                .iter()
-                .map(|parent| parent.commit.clone())
-                .collect::<Vec<_>>(),
-            parents
-        );
         if matches!(consumer, Consumer::Drop) {
             assert!(!parents.contains(&prepared.history.m2.to_string()));
         }
@@ -2026,11 +2014,7 @@ fn assert_head_outcome(prepared: &Prepared, consumer: Consumer) {
             );
             assert!(withdrawal.text.contains(prepared.target.short()));
             assert!(!recorded.evidence.contains(&prepared.target.to_string()));
-            assert!(
-                entry_file(prepared.history.home.path(), withdrawal)
-                    .file_name()
-                    .is_some_and(|name| !before.contains_key(Path::new(name)))
-            );
+            assert_new_entry_file(&prepared.history, withdrawal, &before);
         }
         if matches!(consumer, Consumer::Superseded) {
             let advanced = commit_at(&prepared.history.lab, M1);
@@ -2039,12 +2023,7 @@ fn assert_head_outcome(prepared: &Prepared, consumer: Consumer) {
                 recorded.loss_references,
                 vec![prepared.history.m1.to_string()]
             );
-            assert!(
-                entry_file(prepared.history.home.path(), recorded)
-                    .file_name()
-                    .is_some_and(|name| !before.contains_key(Path::new(name))),
-                "adopt must append the actual resulting record"
-            );
+            assert_new_entry_file(&prepared.history, recorded, &before);
             assert_eq!(
                 recorded.inherited_predecessor.as_deref(),
                 Some(prepared.history.p1.as_str())
@@ -2092,6 +2071,42 @@ fn assert_head_outcome(prepared: &Prepared, consumer: Consumer) {
     }
 }
 
+fn assert_recorded_composition<'a>(
+    entries: &'a [Entry],
+    commit: &CommitId,
+    parents: &[String],
+) -> &'a Entry {
+    let recorded = entries
+        .iter()
+        .rev()
+        .find(|entry| {
+            entry.kind.is_event()
+                && entry
+                    .evidence
+                    .first()
+                    .is_some_and(|id| id == commit.as_str())
+        })
+        .expect("actual resulting composition record");
+    assert!(
+        recorded
+            .parents
+            .iter()
+            .map(|parent| parent.commit.as_str())
+            .eq(parents.iter().map(String::as_str)),
+        "{recorded:?}"
+    );
+    recorded
+}
+
+fn assert_new_entry_file(history: &History, entry: &Entry, before: &BTreeMap<PathBuf, Vec<u8>>) {
+    assert!(
+        entry_file(history.home.path(), entry)
+            .file_name()
+            .is_some_and(|name| !before.contains_key(Path::new(name))),
+        "the record must append a new ledger file: {entry:?}"
+    );
+}
+
 fn assert_requested_base(prepared: &Prepared, consumer: Consumer, members: &Value) {
     let member = members
         .as_array()
@@ -2122,24 +2137,120 @@ fn line_charges(rendered: &str) -> Vec<&str> {
         .collect()
 }
 
-fn assert_ineligible_charges(
+fn assert_ineligible_outcome(
     prepared: &Prepared,
     consumer: Consumer,
     rendered: &str,
-    reference: &str,
+    (reference, before): (&str, &BTreeMap<PathBuf, Vec<u8>>),
 ) {
+    if matches!(
+        consumer,
+        Consumer::Unrelated
+            | Consumer::Below
+            | Consumer::Mixed
+            | Consumer::Scoped
+            | Consumer::ScopedWithdrawn
+            | Consumer::ScopedHorizon
+    ) && prepared.expected == 3
+    {
+        assert_eq!(raw_entries(prepared.history.home.path()), *before);
+        assert_eq!(current_identity(&prepared.history, "commit_id"), reference);
+    }
     match consumer {
-        Consumer::Unrelated => {
+        Consumer::Unrelated | Consumer::Scoped | Consumer::ScopedWithdrawn
+            if prepared.args[0] == "include" =>
+        {
+            let member = &prepared.args[1];
+            let expected_reference = format!("{member}: edit reference {RELEASE} at {reference}");
             assert_eq!(
                 line_charges(rendered),
                 vec!["fix.txt:1: added line lost ‹predecessor retained fix›"],
-                "the requested unrelated tip must reach edit_losses: {rendered}"
+                "the requested new tip must reach edit_losses: {rendered}"
             );
             assert!(
-                rendered.contains("fix.txt would lose feat/unrelated's lines")
-                    && rendered.contains(&format!("edit reference {RELEASE} at {reference}")),
+                rendered.contains(&format!("fix.txt would lose {member}'s lines"))
+                    && rendered.contains(&expected_reference),
                 "{rendered}"
             );
+        }
+        Consumer::Below | Consumer::Mixed if prepared.expected == 0 => {
+            assert!(line_charges(rendered).is_empty(), "{rendered}");
+            let commit = commit_at(&prepared.history.lab, RELEASE);
+            assert_ne!(commit.as_str(), reference, "{rendered}");
+            let after = raw_entries(prepared.history.home.path());
+            assert_eq!(after.len(), before.len() + 1);
+            for (path, bytes) in before {
+                assert_eq!(after.get(path), Some(bytes), "{path:?}");
+            }
+            let entries = ledger_entries(&prepared.history.home);
+            let (_, parents) = git_facts(&prepared.history.lab, &commit);
+            let recorded = assert_recorded_composition(&entries, &commit, &parents);
+            assert_eq!(recorded.kind, Kind::Event);
+            assert!(recorded.historical.is_none());
+            let member = &prepared.args[1];
+            assert!(recorded.text.contains(&format!("included {member}")));
+            assert_new_entry_file(&prepared.history, recorded, before);
+            let added = commit_at(&prepared.history.lab, member);
+            for member in [&prepared.target, &prepared.history.m2, &added] {
+                assert!(
+                    parents.iter().any(|id| id == member.as_str()),
+                    "{recorded:?}"
+                );
+            }
+            for (path, content) in [
+                ("new.txt", "new member\n"),
+                ("advanced.txt", "advanced\n"),
+                ("m1.txt", "m1 one\nm1 two\n"),
+                ("m2.txt", "m2 one\nm2 two\n"),
+                ("fix.txt", "predecessor retained fix\n"),
+            ] {
+                assert_eq!(
+                    lab::file_at_revision(&prepared.history.lab, RELEASE, path),
+                    content,
+                    "{path}"
+                );
+            }
+        }
+        Consumer::Below | Consumer::Mixed | Consumer::Scoped | Consumer::ScopedWithdrawn => {
+            let below = matches!(consumer, Consumer::Below | Consumer::Mixed);
+            let line = if below {
+                "m2.txt:2: added line lost ‹m2 two›"
+            } else {
+                "fix.txt:1: added line lost ‹predecessor retained fix›"
+            };
+            let charges = line_charges(rendered);
+            assert!(
+                !charges.is_empty() && charges.iter().all(|charge| charge.starts_with(line)),
+                "the cut must reach its applicable member-line gate: {rendered}"
+            );
+            let entries = ledger_entries(&prepared.history.home);
+            for (name, member) in [(M1, &prepared.history.m1), (M2, &prepared.history.m2)] {
+                if below && name == M1 {
+                    continue;
+                }
+                let listing = entries
+                    .iter()
+                    .rev()
+                    .find(|entry| {
+                        entry.kind.is_event()
+                            && entry.subject.as_deref() == Some(RELEASE)
+                            && entry
+                                .evidence
+                                .iter()
+                                .skip(1)
+                                .any(|id| id == member.as_str())
+                    })
+                    .and_then(|entry| entry.evidence.first())
+                    .expect("the applicable recorded member listing");
+                let listing = knives::ids::short_id(listing);
+                let label = format!("{name}@{}", member.short());
+                assert!(
+                    rendered
+                        .lines()
+                        .any(|row| row.contains(&label) && row.contains(listing)),
+                    "the charge must name its member and listing reference: {rendered}"
+                );
+            }
         }
         Consumer::ScopedHorizon => {
             let listing = ledger_entries(&prepared.history.home)
