@@ -1315,6 +1315,10 @@ fn prepare_consumer(consumer: Consumer, gate: bool) -> Prepared {
             if matches!(consumer, Consumer::Below) {
                 std::fs::remove_file(entry_file(history.home.path(), &first))
                     .expect("reader-only below-base context");
+                // No event records P2 now, so while it is integration@origin
+                // every edit refuses before it reads a member
+                // (`unrecorded_published_refusal`): publish the recorded advance.
+                publish(&history.lab);
             }
             let (_, reading) = history.audit(&advanced);
             let expected_base = if matches!(consumer, Consumer::Mixed) {
@@ -1338,6 +1342,9 @@ fn prepare_consumer(consumer: Consumer, gate: bool) -> Prepared {
                 );
                 publish(&history.lab);
                 publication(&history.lab, &history.home, &subject);
+                // `members --verify` does not read a carrier, and the subject
+                // merges `write` as one: the target is a member of `write`.
+                audit_revision = Some(write);
                 (vec!["cut".into(), "--at".into(), subject.to_string()], 3)
             } else {
                 (vec!["include".into(), "feat/change-fix".into()], 0)
@@ -1427,6 +1434,11 @@ fn prepare_consumer(consumer: Consumer, gate: bool) -> Prepared {
                 );
                 publish(&history.lab);
                 publication(&history.lab, &history.home, &target);
+                if gate {
+                    // `members --verify` does not read a carrier, and the cut
+                    // subject merges `current` as one: read M1 where P2 merges it.
+                    audit_revision = Some(history.p2.clone());
+                }
                 if matches!(consumer, Consumer::ScopedHorizon) {
                     let future = compose(
                         &history.lab,
@@ -1546,7 +1558,12 @@ fn prepare_withdrawal() -> Prepared {
     })
 }
 
+/// Every focused comparison row runs, whatever an earlier one did: each row
+/// builds its own fixture and only reads the binaries, and its capture case
+/// restores the capture scope as it unwinds. The test then fails naming each
+/// failed row with its panic message.
 pub(crate) fn focused_mutant_comparisons(external: &ExternalBinaries) {
+    let mut failed = Vec::new();
     for (patch, consumer, different) in [
         ("c1-audit-unpinned.patch", Consumer::Audit, true),
         ("c2-gate-unpinned.patch", Consumer::Gate, true),
@@ -1594,18 +1611,22 @@ pub(crate) fn focused_mutant_comparisons(external: &ExternalBinaries) {
             {
                 continue;
             }
-            lab::historical_capture::case(&format!("mutant-{consumer:?}-gate-{gate}"), || {
-                let prepared = prepare_consumer(consumer, gate);
-                let mutant = external.mutants.get(patch).expect("required named mutant");
-                compare_prepared(&prepared, mutant, consumer, different);
-                if matches!(consumer, Consumer::Drop) {
-                    let sensitive = prepare_consumer(Consumer::DropSensitive, false);
-                    compare_prepared(&sensitive, mutant, Consumer::DropSensitive, true);
-                }
-            });
+            comparison_row(
+                &mut failed,
+                &format!("mutant-{consumer:?}-gate-{gate}"),
+                || {
+                    let prepared = prepare_consumer(consumer, gate);
+                    let mutant = external.mutants.get(patch).expect("required named mutant");
+                    compare_prepared(&prepared, mutant, consumer, different);
+                    if matches!(consumer, Consumer::Drop) {
+                        let sensitive = prepare_consumer(Consumer::DropSensitive, false);
+                        compare_prepared(&sensitive, mutant, Consumer::DropSensitive, true);
+                    }
+                },
+            );
         }
     }
-    lab::historical_capture::case("mutant-C1-committed", || {
+    comparison_row(&mut failed, "mutant-C1-committed", || {
         let history = fixture(true);
         let args = history.args().into_iter().map(str::to_owned).collect();
         let target = history.m1.clone();
@@ -1622,6 +1643,28 @@ pub(crate) fn focused_mutant_comparisons(external: &ExternalBinaries) {
             .expect("C1 control");
         compare_prepared(&prepared, mutant, Consumer::Audit, true);
     });
+    assert!(
+        failed.is_empty(),
+        "{} focused comparison row(s) failed:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}
+
+/// Run one focused comparison row as its capture case `name`. A panic ends
+/// this row only: its message joins `failed`, and the caller runs the next.
+fn comparison_row(failed: &mut Vec<String>, name: &str, run: impl FnOnce()) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        lab::historical_capture::case(name, run);
+    }));
+    if let Err(payload) = outcome {
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("a panic with no text message");
+        failed.push(format!("{name}: {message}"));
+    }
 }
 
 fn recorded_texts(
@@ -1970,17 +2013,40 @@ fn compare_prepared(prepared: &Prepared, mutant: &Mutant, consumer: Consumer, di
                     .expect("requested member")
                     .clone()
             };
+            // The audit's finding keys that list the requested member by its
+            // label; `unresolved` lists it first in each pair.
+            let findings = |report: &Value| {
+                let member = select(report);
+                ["missing", "unexplained", "inconclusive", "unresolved"]
+                    .into_iter()
+                    .filter(|key| {
+                        report["audit"][*key]
+                            .as_array()
+                            .expect("audit finding list")
+                            .iter()
+                            .any(|entry| *entry == member["label"] || entry[0] == member["label"])
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let head_findings = findings(&head);
+            let control_findings = findings(&control);
             let head = select(&head);
             let control = select(&control);
             assert_eq!(head["fork_point"], prepared.history.p1.as_str());
             assert_ne!(head["fork_point"], control["fork_point"]);
             assert_eq!(head["lost"], serde_json::json!([]));
+            assert_eq!(head["reading"], "carried");
+            assert!(head_findings.is_empty(), "{head_findings:?}");
             assert!(control["lost"].as_array().expect("lost lines").iter().any(
                 |lost| lost["path"] == "fix.txt"
                     && lost["line"] == 1
                     && lost["text"] == "predecessor retained fix"
-                    && lost["carried_forward"] == false
             ));
+            // Either `carried_forward` value is the unpinned reader's own
+            // classification of its stale charge; the reading and the
+            // finding are what a consumer sees.
+            assert_ne!(control["reading"], "carried");
+            assert!(!control_findings.is_empty(), "{control}");
         }
         Consumer::Withdrawal => {
             let head = recorded_texts(
@@ -2466,9 +2532,15 @@ fn assert_ineligible_outcome(
                 .find(|event| event.kind == Kind::Event && event.text.starts_with("cut "))
                 .and_then(|event| event.evidence.into_iter().next())
                 .expect("the newest applicable ordinary listing write");
+            // The subject merges M1 through its carrier, so the gate names the
+            // line as lost in the subject itself (`lost_release_lines`).
+            let lost = format!(
+                "m1.txt:2: added line lost ‹m1 two› (lost in {})",
+                knives::ids::short_id(&prepared.args[2])
+            );
             assert_eq!(
                 line_charges(rendered),
-                vec!["m1.txt:2: added line lost ‹m1 two›"],
+                vec![lost.as_str()],
                 "the horizon-scoped gate must read the requested member: {rendered}"
             );
             assert!(
