@@ -731,7 +731,10 @@ members, not a carrier, with `cut --at P2 --predecessor P1 --member M1 --member 
 --tree TREE2`. `release_cut::checked_historical` checks both publications, the
 publish remote's hold of P2, P1's active recorded identity under that same name,
 its ancestry and newest-applicable-write position in every member's history,
-the exact parent set and the resolved Git tree. Both recording passes use
+the exact parent set and the resolved Git tree. It resolves every active recorded
+write of the name to its full id first, and refuses with exit `3`, naming the write,
+when the repository does not hold one: an unread write could be newer than P1 in a
+member's history. Both recording passes use
 `checked_committed_cut` and the ordinary composition gate. The record also checks
 that every actual member reading starts at the explicit predecessor.
 A failed retention-ref push appends no event.

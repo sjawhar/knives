@@ -1550,11 +1550,26 @@ fn checked_historical<'l>(
              `record: published` note of {name}"
         );
     }
-    // Keep unheld recorded identities. The index can still prove one is an
-    // ancestor; silently dropping it could accept an older predecessor.
-    let active: Vec<_> = knives::release_model::recorded_write_events(ledger, name)
-        .map(|(_, write)| write.commit)
-        .collect();
+    // Each active write of this name, newest first, by the full id this
+    // repository resolves it to, so one the ledger gives short is compared
+    // by its full id. A write this repository does not hold may be newer
+    // than the predecessor in a member's history, and nothing here can read
+    // whether it is: the record is refused, never read without it, which
+    // could accept a predecessor that write superseded.
+    let mut active = Vec::new();
+    for (_, write) in knives::release_model::recorded_write_events(ledger, name) {
+        let Ok(held) = opened.resolve_commit(write.commit.as_str()) else {
+            anyhow::bail!(
+                "refusing historical record {commit}: this repository does not hold {name}'s \
+                 active recorded {} {}, so it cannot tell whether that write is newer than \
+                 predecessor {predecessor} in a member's history; fetch the ledger's objects \
+                 with `knives sync`, then run the command again",
+                write.kind,
+                write.commit
+            );
+        };
+        active.push(held);
+    }
     anyhow::ensure!(
         active.contains(&predecessor),
         "refusing historical record {commit}: predecessor {predecessor} is no active recorded \

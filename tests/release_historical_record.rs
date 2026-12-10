@@ -657,6 +657,136 @@ fn historical_a_parent_recorded_as_another_release_is_not_a_member() {
     history.untouched(&history.args());
 }
 
+/// E11: a clone that does not hold an active write of this name newer than
+/// P1 cannot read whether a member's history holds it, so the record is
+/// refused, naming that write and its fetch, before anything is written.
+/// P2, recorded and then left by every ref of the publish remote, is that
+/// write; the members of the next record are beside it, so the clone holds
+/// everything else the record reads.
+fn historical_an_unheld_newer_write_refuses_naming_its_fetch() {
+    let history = fixture(false);
+    history.record();
+    let beside = on(
+        &history.lab,
+        "feat/beside",
+        &[history.p1.as_str()],
+        &[("beside.txt", "beside\n")],
+    );
+    let subject = compose(&history.lab, &[beside.as_str(), history.m2.as_str()], &[]);
+    publish(&history.lab);
+    publication(&history.lab, &history.home, &subject);
+    let tree = git_tree(&history.lab, &subject);
+    lab::unpublish(&history.lab, &history.p2);
+    let clone = lab::own_store_clone(&history.lab, "historical-without-newer-write");
+    assert!(
+        knives::jj::Repo::open(&clone)
+            .expect("open the clone")
+            .resolve_commit(history.p2.as_str())
+            .is_err(),
+        "fixture: the clone must not hold P2"
+    );
+    let entries = ledger_entries(&history.home);
+    let bookmarks = lab::visible_commits_and_bookmarks(&clone);
+    let refs = retention_refs(&history.lab);
+    let output = lab::release_command(
+        &history.lab,
+        &history.home,
+        ReleaseOutput::Text,
+        &[
+            "cut",
+            "--at",
+            subject.as_str(),
+            "--predecessor",
+            history.p1.as_str(),
+            "--member",
+            beside.as_str(),
+            "--member",
+            history.m2.as_str(),
+            "--tree",
+            &tree,
+        ],
+    )
+    .current_dir(&clone)
+    .env("KNIVES_OWNER", "historical-recorder")
+    .captured_output()
+    .expect("run the Historical command in the clone");
+    let message = text(&output);
+    assert_eq!(output.status.code(), Some(3), "{message}");
+    assert!(
+        message.contains(&format!(
+            "does not hold {RELEASE}'s active recorded cut {}",
+            history.p2
+        )),
+        "the refusal must name P2 as a write this clone does not hold: {message}"
+    );
+    assert!(
+        message.contains("fetch the ledger's objects with `knives sync`, then run"),
+        "the refusal must name the fetch and the rerun: {message}"
+    );
+    assert_eq!(ledger_entries(&history.home), entries, "{message}");
+    assert_eq!(
+        lab::visible_commits_and_bookmarks(&clone),
+        bookmarks,
+        "{message}"
+    );
+    assert_eq!(commit_at(&history.lab, RELEASE), subject, "{message}");
+    assert_eq!(retention_refs(&history.lab), refs, "{message}");
+}
+
+/// E6 with the newer write given short: a ledger may give a write by a
+/// short id, and the record reads one this repository holds by the full id
+/// it resolves to. P2, recorded and then stored short, is newer than P1 in
+/// the history of a member of the next record, which is refused naming P2
+/// in full.
+fn historical_a_short_newer_write_is_read_by_its_full_id() {
+    let history = fixture(false);
+    let recorded = history.record();
+    let after = on(
+        &history.lab,
+        "feat/after",
+        &[history.p2.as_str()],
+        &[("after.txt", "after\n")],
+    );
+    let beside = on(
+        &history.lab,
+        "feat/beside",
+        &[history.p1.as_str()],
+        &[("beside.txt", "beside\n")],
+    );
+    let subject = compose(&history.lab, &[after.as_str(), beside.as_str()], &[]);
+    publish(&history.lab);
+    publication(&history.lab, &history.home, &subject);
+    let tree = git_tree(&history.lab, &subject);
+    let mut short = recorded.clone();
+    short.evidence[0] = history.p2.short().to_owned();
+    replace_event(&history.home, &recorded, &short);
+    let output = history.untouched(&[
+        "cut",
+        "--at",
+        subject.as_str(),
+        "--predecessor",
+        history.p1.as_str(),
+        "--member",
+        after.as_str(),
+        "--member",
+        beside.as_str(),
+        "--tree",
+        &tree,
+    ]);
+    let message = text(&output);
+    assert!(
+        message.contains(&format!(
+            "{} is not the newest applicable recorded write in member {after}'s history ({})",
+            history.p1, history.p2
+        )),
+        "{message}"
+    );
+    assert!(
+        !message.contains(&format!("does not hold {RELEASE}'s active recorded")),
+        "a held write given short must be read, not refused as missing: {message}"
+    );
+}
+
 fn historical_failed_retention_publication_appends_no_event() {
     let history = fixture(false);
     let mut invalid = history.args();
@@ -1945,7 +2075,15 @@ fn historical_evidence_refusals() {
                 "E8-other-release-parent",
                 historical_a_parent_recorded_as_another_release_is_not_a_member,
             ),
+            (
+                "E6-short-newer-write",
+                historical_a_short_newer_write_is_read_by_its_full_id,
+            ),
             ("E11", missing_evidence_objects),
+            (
+                "E11-unheld-newer-write",
+                historical_an_unheld_newer_write_refuses_naming_its_fetch,
+            ),
         ],
     );
 }
