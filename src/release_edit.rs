@@ -20,7 +20,7 @@ use knives::forge::github::CliForge;
 use knives::ids::{BranchName, CommitId, ReleaseScheme, RepoName};
 use knives::ledger::{EventDraft, Ledger, inline_human_text, shell_word};
 use knives::ledger_retention::Namespace;
-use knives::own_lines::{Lost, LostKind, MemberLines};
+use knives::own_lines::{Lost, LostKind, MemberLines, Reading};
 use knives::release_model::{
     CompositionBaseline, EarlierWrites, MemberEvidence, MemberHistory, MemberLookup,
     MemberSuccession, RecordedCut, RecordedPlainRelease, SeriesFit, StackedHistoryContext,
@@ -121,7 +121,12 @@ struct ReleaseInHand {
     /// parents and its loss check read them ([`edit_parents`],
     /// [`edit_losses`]); each verb measures a branch's history against them.
     parents: Vec<knives::ids::CommitId>,
-    merged: usize,
+    /// The members of [`Self::parents`] that the release keeps without
+    /// merging them as parents
+    /// ([`knives::release_model::ReleaseReading::unmerged`]): the kept
+    /// members an edit reads against their listing references
+    /// ([`inherited_edit_losses`]).
+    unmerged: Vec<knives::ids::CommitId>,
     /// The parents that are earlier writes of the release
     /// ([`knives::release_model::EarlierWrites::carriers`]).
     carriers: Vec<knives::ids::CommitId>,
@@ -176,10 +181,11 @@ impl ReleaseInHand {
         let reading =
             read_release_in_hand(opened, (ledger, &name), (&writes, &commit), Some(&base))?;
         let through_carrier = reading.kept.is_none() && !reading.unmerged().is_empty();
+        let unmerged = reading.unmerged().to_vec();
         Ok(Self {
             name,
             commit,
-            merged: reading.merged,
+            unmerged,
             parents: reading.members,
             carriers: reading.carriers,
             kept: reading.kept,
@@ -1006,23 +1012,23 @@ fn apply_edit(
     // An advance loses the lines of each old tip that it replaces with a tip
     // built on it that the candidate lacks, beside R11's count of the new
     // tip: they join its losses, and the tips become loss references.
-    let mut baseline = None;
-    let references =
-        match replaced_tip_losses(context, &candidate, (&provenance, done), &mut baseline)? {
-            Ok(tips) => {
-                bases.extend(tips.readings);
-                losses.extend(tips.losses);
-                tips.references
+    let baseline = CompositionBaseline::read(context.ledger, context.entry, None);
+    let references = match replaced_tip_losses(context, &candidate, (&provenance, done), &baseline)?
+    {
+        Ok(tips) => {
+            bases.extend(tips.readings);
+            losses.extend(tips.losses);
+            tips.references
+        }
+        Err(refusal) => {
+            for line in refusal.into_iter().chain(bases) {
+                println!("{line}");
             }
-            Err(refusal) => {
-                for line in refusal.into_iter().chain(bases) {
-                    println!("{line}");
-                }
-                return Ok(Exit::Incomplete);
-            }
-        };
+            return Ok(Exit::Incomplete);
+        }
+    };
     let (inherited_losses, inherited_readings) =
-        inherited_edit_losses(context, &candidate, (&provenance, done), &mut baseline)?;
+        inherited_edit_losses(context, &candidate, (&provenance, done), &baseline)?;
     bases.extend(inherited_readings);
     for inherited in inherited_losses {
         if let Some(already) = losses
@@ -1043,16 +1049,17 @@ fn apply_edit(
             losses.push(inherited);
         }
     }
-    if !context.pins.is_empty() || release.inherited_predecessor.is_some() {
-        let baseline = baseline
-            .get_or_insert_with(|| CompositionBaseline::read(context.ledger, context.entry, None));
-        super::release_recording::preserve_inherited_fixes(
-            (fork, opened),
-            &mut candidate,
-            (context.ledger, baseline, &done.parents),
-            ("write", &release.name, None),
-        )?;
-    }
+    preserve_inherited_fixes(
+        (fork, opened),
+        (&mut candidate, &done.parents),
+        (
+            context.ledger,
+            &baseline,
+            context.pins,
+            release.inherited_predecessor.as_ref(),
+        ),
+        ("write", &release.name, None),
+    )?;
     if !losses.is_empty() && context.allow_loss.is_none() {
         for line in refusal_lines(repo, &release.name, &losses)
             .into_iter()
@@ -1449,70 +1456,59 @@ struct ReplacedTips {
 }
 
 /// R11 compares with the tree in hand. A Historical kept member also needs
-/// its recorded listing reference when a member rewrite changed that tree.
-fn inherited_edit_losses<'a>(
-    context: &EditContext<'a>,
+/// its recorded listing reference when a member rewrite changed that tree:
+/// each member the release keeps without merging it
+/// ([`ReleaseInHand::unmerged`]) that `done` keeps is read against it where
+/// the candidate loses a line of it ([`read_kept_members`]).
+fn inherited_edit_losses(
+    context: &EditContext<'_>,
     candidate: &knives::jj::EditCandidate<'_>,
     (provenance, done): (&[(String, CommitId)], &EditDone),
-    baseline: &mut Option<CompositionBaseline<'a>>,
+    baseline: &CompositionBaseline<'_>,
 ) -> anyhow::Result<(Vec<knives::jj::EditLoss>, Vec<String>)> {
     let release = context.release;
-    let (mut losses, mut readings) = (Vec::new(), Vec::new());
-    if release.inherited_predecessor.is_none() || release.merged == release.parents.len() {
-        return Ok((losses, readings));
+    if release.inherited_predecessor.is_none() || release.unmerged.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
     }
     let opened = context.opened;
     let trunk = opened.resolve_commit(&context.entry.trunk_ref())?;
-    for member in release.parents.iter().skip(release.merged) {
-        if !done.parents.contains(member) {
-            continue;
-        }
-        let label = provenance
-            .iter()
-            .find(|(_, tip)| tip == member)
-            .map_or_else(|| member.short(), |(label, _)| label.as_str());
-        let change_base = opened.change_base(member, &trunk)?;
-        let base = HeldBase::read(
-            (opened, context.pins),
-            (member, &trunk),
-            change_base,
+    let kept = release
+        .unmerged
+        .iter()
+        .filter(|member| done.parents.contains(member))
+        .map(|member| {
+            let label = provenance
+                .iter()
+                .find(|(_, tip)| tip == member)
+                .map_or_else(|| member.short(), |(label, _)| label.as_str());
+            (label, member)
+        });
+    read_kept_members(
+        (opened, context.pins, baseline),
+        (
+            &release.name,
+            &trunk,
             release.parents.iter().chain(&release.carriers),
-        )?;
-        readings.extend(base.line(label, &release.name));
-        let Some(base) = base.into_commit() else {
-            continue;
-        };
-        let mut lines = candidate.member_lines(label, (&base, member))?;
-        if !lines.lost.iter().any(lost_by_write) {
-            continue;
-        }
-        let baseline = baseline
-            .get_or_insert_with(|| CompositionBaseline::read(context.ledger, context.entry, None));
-        match release::read_against_reference(opened, baseline, (member, &base), &mut lines)? {
-            release::MemberReference::Held(write) => readings.push(format!(
-                "  {}@{}: kept member read against {} of {}",
-                inline_human_text(label),
-                member.short(),
-                inline_human_text(&release::described_write(&write.as_write())),
-                inline_human_text(&write.name)
-            )),
-            release::MemberReference::StandIn(stand_in) => {
-                readings.push(release::stand_in_line(member, stand_in));
-            }
-            release::MemberReference::Absent(write)
-            | release::MemberReference::AbsentNewest(write) => anyhow::bail!(
-                "kept member {member} cannot be read against {} of {}. {}",
-                release::described_write(&write.as_write()),
-                write.name,
-                release::UNREAD_REFERENCE
-            ),
-            release::MemberReference::Unlisted => {
-                anyhow::bail!("kept member {member} has no recorded listing reference")
-            }
-        }
-        losses.extend(tip_losses(label, &lines));
-    }
-    Ok((losses, readings))
+        ),
+        kept,
+        (
+            |label: &str, change: (&CommitId, &CommitId)| candidate.member_lines(label, change),
+            ReadReference::WhereLost,
+            |_: &str, member: &CommitId, write: Option<&RecordedCut>| {
+                write.map_or_else(
+                    || anyhow::anyhow!("kept member {member} has no recorded listing reference"),
+                    |write| {
+                        anyhow::anyhow!(
+                            "kept member {member} cannot be read against {} of {}. {}",
+                            release::described_write(&write.as_write()),
+                            write.name,
+                            release::UNREAD_REFERENCE
+                        )
+                    },
+                )
+            },
+        ),
+    )
 }
 
 /// Each line of an old tip O of a member that `done`, an `advance`,
@@ -1540,11 +1536,11 @@ fn inherited_edit_losses<'a>(
 /// composition: it names that write and its fetch, as the gate names an
 /// unread member, and no `--allow-loss` lets
 /// the write through ([`unread_tip_lines`]).
-fn replaced_tip_losses<'a>(
-    context: &EditContext<'a>,
+fn replaced_tip_losses(
+    context: &EditContext<'_>,
     candidate: &knives::jj::EditCandidate<'_>,
     (provenance, done): (&[(String, CommitId)], &EditDone),
-    baseline: &mut Option<CompositionBaseline<'a>>,
+    baseline: &CompositionBaseline<'_>,
 ) -> anyhow::Result<Result<ReplacedTips, Vec<String>>> {
     let opened = context.opened;
     let mut tips = ReplacedTips {
@@ -1561,7 +1557,6 @@ fn replaced_tip_losses<'a>(
         return Ok(Ok(tips));
     }
     let trunk = opened.resolve_commit(&context.entry.trunk_ref())?;
-    let read_baseline = || CompositionBaseline::read(context.ledger, context.entry, None);
     let mut read_tips = Vec::new();
     for (new, old) in replaced {
         if !opened.is_ancestor(old, new)? {
@@ -1581,28 +1576,26 @@ fn replaced_tip_losses<'a>(
         if !lines.lost.iter().any(lost_by_write) {
             continue;
         }
-        let baseline = baseline.get_or_insert_with(&read_baseline);
         let read = release::read_against_reference(opened, baseline, (old, &base), &mut lines)?;
-        let unread = match read {
-            release::MemberReference::Held(_) | release::MemberReference::Unlisted => None,
+        let listing = match read {
+            release::MemberReference::Held(write) => Some(write),
             release::MemberReference::StandIn(stand_in) => {
                 tips.readings.push(release::stand_in_line(old, stand_in));
-                None
+                Some(stand_in.listing)
             }
+            release::MemberReference::Unlisted => None,
             release::MemberReference::Absent(write)
-            | release::MemberReference::AbsentNewest(write) => Some(write),
+            | release::MemberReference::AbsentNewest(write) => {
+                return Ok(Err(unread_tip_lines(context, (&label, write), &lines)));
+            }
         };
-        if let Some(write) = unread {
-            return Ok(Err(unread_tip_lines(context, (&label, write), &lines)));
-        }
         if lines.lost.iter().any(lost_by_write)
-            && let Some(write) = baseline.listing_write(old)
+            && let Some(write) = listing
         {
             tips.readings.push(format!(
-                "  {}: read against {} of {}, its newest listing write",
+                "  {}: {}, its newest listing write",
                 inline_human_text(&label),
-                inline_human_text(&release::described_write(&write.as_write())),
-                inline_human_text(&write.name)
+                release::read_against_text(&write.as_write(), &write.name)
             ));
         }
         tips.losses.extend(tip_losses(&label, &lines));
@@ -1643,6 +1636,168 @@ pub(crate) fn tip_losses(label: &str, lines: &MemberLines) -> Vec<knives::jj::Ed
         }
     }
     losses
+}
+
+/// Where [`read_kept_members`] reads a kept member against its listing
+/// reference: the part of the reading where an edit and an `adopt` differ.
+#[derive(Clone, Copy)]
+pub(crate) enum ReadReference {
+    /// Where the subject loses a line of the member ([`lost_by_write`]), as
+    /// an edit reads it ([`inherited_edit_losses`]).
+    WhereLost,
+    /// Where the subject lacks the member's lines ([`Reading::Missing`]),
+    /// as an `adopt` reads it.
+    WhereMissing,
+}
+
+/// The lines that a subject loses of each of `kept`, by label: the members
+/// that a release with an inherited predecessor keeps without merging them
+/// as parents. Beside them, the lines that say where each was read from.
+///
+/// Each member is read from its base by spec R6 to its tip ([`HeldBase`]),
+/// on the trunk's first-parent line the base that one of `others`, the
+/// release's other parents, gives, by `read_lines`. Where `read_reference`
+/// says so, it is read against its listing reference too
+/// ([`release::read_against_reference`]): a line that reference already
+/// lacked is not lost again. Its lost lines are named as an old tip's
+/// ([`tip_losses`]). Where this repository does not hold that reference and
+/// no stand-in proves its composition, or no write lists the member, the
+/// reading fails with `refusal`'s error, given the member's label, its
+/// commit and that write, `None` where no write lists it. `name` is the
+/// release's name, and `trunk` its trunk.
+pub(crate) fn read_kept_members<'m, 'p>(
+    (opened, pins, baseline): (
+        &knives::jj::Repo,
+        &knives::release_pins::Pins,
+        &CompositionBaseline<'_>,
+    ),
+    (name, trunk, others): (
+        &str,
+        &CommitId,
+        impl IntoIterator<Item = &'p CommitId> + Clone,
+    ),
+    kept: impl IntoIterator<Item = (&'m str, &'m CommitId)>,
+    (read_lines, read_reference, refusal): (
+        impl Fn(&str, (&CommitId, &CommitId)) -> Result<MemberLines, knives::jj::JjError>,
+        ReadReference,
+        impl Fn(&str, &CommitId, Option<&RecordedCut>) -> anyhow::Error,
+    ),
+) -> anyhow::Result<(Vec<knives::jj::EditLoss>, Vec<String>)> {
+    let (mut losses, mut readings) = (Vec::new(), Vec::new());
+    for (label, member) in kept {
+        let change_base = opened.change_base(member, trunk)?;
+        let base = HeldBase::read((opened, pins), (member, trunk), change_base, others.clone())?;
+        readings.extend(base.line(label, name));
+        let Some(base) = base.into_commit() else {
+            continue;
+        };
+        let mut lines = read_lines(label, (&base, member))?;
+        let against_reference = match read_reference {
+            ReadReference::WhereLost => lines.lost.iter().any(lost_by_write),
+            ReadReference::WhereMissing => lines.reading == Reading::Missing,
+        };
+        if against_reference {
+            match release::read_against_reference(opened, baseline, (member, &base), &mut lines)? {
+                release::MemberReference::Held(write) => readings.push(format!(
+                    "  {}@{}: kept member {}",
+                    inline_human_text(label),
+                    member.short(),
+                    release::read_against_text(&write.as_write(), &write.name)
+                )),
+                release::MemberReference::StandIn(stand_in) => {
+                    readings.push(release::stand_in_line(member, stand_in));
+                }
+                release::MemberReference::Absent(write)
+                | release::MemberReference::AbsentNewest(write) => {
+                    return Err(refusal(label, member, Some(write)));
+                }
+                release::MemberReference::Unlisted => return Err(refusal(label, member, None)),
+            }
+        }
+        losses.extend(tip_losses(label, &lines));
+    }
+    Ok((losses, readings))
+}
+
+/// Preserve inherited fixes through member rewrites as cut does, for a
+/// release with active historical evidence: `pins`, or an inherited
+/// predecessor. An adopt may replace a fix only at a path its existing
+/// hand-change measure reviewed.
+pub(crate) fn preserve_inherited_fixes<'a>(
+    (fork, opened): (&Fork<'_>, &knives::jj::Repo),
+    (subject, members): (&mut impl knives::jj::CompositionTree, &[CommitId]),
+    (ledger, baseline, pins, inherited_predecessor): (
+        &'a [knives::ledger::Entry],
+        &CompositionBaseline<'a>,
+        &knives::release_pins::Pins,
+        Option<&CommitId>,
+    ),
+    (verb, name, reviewed): (&str, &str, Option<&knives::jj::ResolutionChanges>),
+) -> anyhow::Result<()> {
+    if pins.is_empty() && inherited_predecessor.is_none() {
+        return Ok(());
+    }
+    let tips = opened.bookmark_tips()?;
+    let writes = knives::release_model::series_writes(ledger, &fork.entry.release_scheme(), None);
+    let fixes = release::adopted_fixes(opened, fork.entry, (ledger, &tips), &writes)?;
+    let check = release::uncarried_recorded_fixes(
+        (opened, subject),
+        &fork.checkout.path,
+        (baseline, members, &fixes),
+        &tips,
+    )?;
+    if check.absent_write
+        && let Some(write) = &baseline.newest_write
+    {
+        anyhow::bail!(
+            "refusing to {verb} {name}: newest recorded reference {} of {} is not held here",
+            write.commit,
+            write.name
+        );
+    }
+    let measured = |path: &String| {
+        reviewed
+            .is_some_and(|changes| changes.resolved.contains(path) || changes.beyond.contains(path))
+    };
+    for fix in check.dropped_fixes {
+        for file in fix.files {
+            if measured(&file.path) {
+                continue;
+            }
+            let reference = match file.reference {
+                release::FixReference::Write(commit) => format!("recorded write {commit}"),
+                release::FixReference::Unread { name, commit } => {
+                    format!("unread recorded write {commit} of {name}")
+                }
+                release::FixReference::Conflicted => {
+                    "no unconflicted recorded reference".to_owned()
+                }
+            };
+            anyhow::bail!(
+                "refusing to {verb} {name}: retained fix {} of {} is not carried at {}. \
+                 Its reference is {reference}. No event was appended",
+                fix.commit,
+                fix.name,
+                file.path
+            );
+        }
+    }
+    for fix in check.undecided_fixes {
+        for file in fix.files {
+            if !measured(&file.path) {
+                let path = inline_human_text(&file.path);
+                let title = format!(
+                    "the fix by hand of {}'s adopt {}",
+                    inline_human_text(&fix.name),
+                    fix.commit
+                );
+                let reason =
+                    super::release_cut::undecided_line(&fork.name, (&path, &title), &file.why);
+                anyhow::bail!("refusing to {verb} {name}: {reason}. No event was appended");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The refusal of an `advance` whose old tip, `label`, lacks lines in the
@@ -1712,13 +1867,12 @@ fn refusal_lines(repo: &RepoName, release: &str, losses: &[knives::jj::EditLoss]
 /// for each path and member, that they are lost by this write, then each
 /// line; then how to put them back. Nothing where it lost none. Each text
 /// is read from the repository, so it is escaped.
-pub(crate) fn allowed_loss_lines<'a>(
+pub(crate) fn allowed_loss_lines(
     repo: &RepoName,
     release: &str,
-    losses: impl IntoIterator<Item = &'a knives::jj::EditLoss>,
+    losses: &[knives::jj::EditLoss],
 ) -> Vec<String> {
-    let mut losses = losses.into_iter().peekable();
-    if losses.peek().is_none() {
+    if losses.is_empty() {
         return Vec::new();
     }
     let mut lines = loss_lines(losses, |path, member| {
@@ -1735,8 +1889,8 @@ pub(crate) fn allowed_loss_lines<'a>(
 /// For each path and member of `losses`, the line `header` makes of the
 /// path and the member's label, each escaped, then each of the member's
 /// lines lost there ([`release::lost_lines`]).
-pub(crate) fn loss_lines<'a>(
-    losses: impl IntoIterator<Item = &'a knives::jj::EditLoss>,
+pub(crate) fn loss_lines(
+    losses: &[knives::jj::EditLoss],
     header: impl Fn(&str, &str) -> String,
 ) -> Vec<String> {
     let mut lines = Vec::new();
@@ -1758,13 +1912,9 @@ pub(crate) fn loss_lines<'a>(
 /// where it lost none, or where no reason allowed a loss. An edit's event
 /// holds it after its delta and before its parents ([`edit_event`]).
 /// The ledger keeps each text raw.
-pub(crate) fn loss_event_text<'a>(
-    losses: impl IntoIterator<Item = &'a knives::jj::EditLoss>,
-    reason: Option<&str>,
-) -> String {
+pub(crate) fn loss_event_text(losses: &[knives::jj::EditLoss], reason: Option<&str>) -> String {
     use std::fmt::Write as _;
-    let mut losses = losses.into_iter().peekable();
-    let Some(reason) = reason.filter(|_| losses.peek().is_some()) else {
+    let Some(reason) = reason.filter(|_| !losses.is_empty()) else {
         return String::new();
     };
     let mut text = String::new();

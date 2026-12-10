@@ -1476,6 +1476,17 @@ pub fn described_write(write: &RecordedWrite) -> String {
     format!("the recorded {} {}", write.kind, write.commit.short())
 }
 
+/// `read against the recorded edit 0123456789ab of <release>`: what a
+/// member's lines were read against, `write` of `release`. The write and
+/// the release are read from the ledger, so both are escaped.
+pub fn read_against_text(write: &RecordedWrite, release: &str) -> String {
+    format!(
+        "read against {} of {}",
+        inline_human_text(&described_write(write)),
+        inline_human_text(release)
+    )
+}
+
 /// The remedy for a release whose members match no recorded write: a write
 /// that changes the composition, which records it.
 const NO_MATCH_REMEDY: &str = "make the change with `knives release include`, `drop` or \
@@ -5989,7 +6000,7 @@ pub struct LostMember {
     /// The member, as a refusal and the cut event name it.
     pub member: RecordedMember,
     /// The actual newest listing write used for carry-forward, not the loss point.
-    pub reference: Option<(String, RecordedWrite)>,
+    pub reference: Option<ListingReference>,
     /// Each line, or path, of the member that the subject lacks and that
     /// the write it was read against held ([`Lost::carried_forward`]), in
     /// the reading's order.
@@ -5997,6 +6008,27 @@ pub struct LostMember {
     /// Each replaced range of the member's change that the word step did
     /// not follow, which [`lost_lines`] names once for its lines.
     pub word_step_skipped: Vec<SkippedRange>,
+}
+
+/// The newest recorded write that lists a member, with its release: what
+/// the member's lines are read against
+/// ([`CompositionBaseline::listing_write`], [`read_against_text`]).
+#[derive(Debug, PartialEq, Eq)]
+pub struct ListingReference {
+    /// The write's release, a ledger entry's subject.
+    pub release: String,
+    /// The write.
+    pub write: RecordedWrite,
+}
+
+impl ListingReference {
+    /// The listing reference that `write`, a write of the series, is.
+    pub fn of(write: &RecordedCut) -> Self {
+        Self {
+            release: write.name.clone(),
+            write: write.as_write(),
+        }
+    }
 }
 
 /// One line of a [`LostMember`], with the release that lost it.
@@ -6104,7 +6136,7 @@ pub struct CompositionCheck {
     /// the commit's successor to it too.
     pub held: Vec<CommitId>,
     /// Listing references actually used for member-line carry-forward.
-    pub references: Vec<(CommitId, String, RecordedWrite)>,
+    pub references: Vec<(CommitId, ListingReference)>,
 }
 
 impl CompositionCheck {
@@ -6939,7 +6971,7 @@ fn read_lacking_member(
     if let Some(write) = listing {
         check
             .references
-            .push((member.clone(), write.name.clone(), write.as_write()));
+            .push((member.clone(), ListingReference::of(write)));
     }
     match reference {
         MemberReference::Absent(write) => {

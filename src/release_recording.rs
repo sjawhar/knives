@@ -7,83 +7,11 @@ use std::fmt::Debug;
 use knives::bind::Fork;
 use knives::cli::Exit;
 use knives::ids::CommitId;
-use knives::jj::{Landed, Repo, ResolutionChanges, Staged, WriteFacts};
+use knives::jj::{Landed, Staged, WriteFacts};
 use knives::ledger::{Entry, Ledger, inline_human_text};
 use knives::ledger_retention::{Namespace, Publication};
 use knives::output::{self, Hold, Line};
-use knives::release_model::CompositionBaseline;
 use knives::store::ForkLock;
-
-/// Preserve inherited fixes through member rewrites as cut does. An adopt may
-/// replace a fix only at a path its existing hand-change measure reviewed.
-pub(crate) fn preserve_inherited_fixes<'a>(
-    (fork, opened): (&Fork<'_>, &Repo),
-    subject: &mut impl knives::jj::CompositionTree,
-    (ledger, baseline, members): (&'a [Entry], &CompositionBaseline<'a>, &[CommitId]),
-    (verb, name, reviewed): (&str, &str, Option<&ResolutionChanges>),
-) -> anyhow::Result<()> {
-    use knives::commands::release::{self, FixReference};
-
-    let tips = opened.bookmark_tips()?;
-    let writes = knives::release_model::series_writes(ledger, &fork.entry.release_scheme(), None);
-    let fixes = release::adopted_fixes(opened, fork.entry, (ledger, &tips), &writes)?;
-    let check = release::uncarried_recorded_fixes(
-        (opened, subject),
-        &fork.checkout.path,
-        (baseline, members, &fixes),
-        &tips,
-    )?;
-    if check.absent_write
-        && let Some(write) = &baseline.newest_write
-    {
-        anyhow::bail!(
-            "refusing to {verb} {name}: newest recorded reference {} of {} is not held here",
-            write.commit,
-            write.name
-        );
-    }
-    let measured = |path: &String| {
-        reviewed
-            .is_some_and(|changes| changes.resolved.contains(path) || changes.beyond.contains(path))
-    };
-    for fix in check.dropped_fixes {
-        for file in fix.files {
-            if measured(&file.path) {
-                continue;
-            }
-            let reference = match file.reference {
-                FixReference::Write(commit) => format!("recorded write {commit}"),
-                FixReference::Unread { name, commit } => {
-                    format!("unread recorded write {commit} of {name}")
-                }
-                FixReference::Conflicted => "no unconflicted recorded reference".to_owned(),
-            };
-            anyhow::bail!(
-                "refusing to {verb} {name}: retained fix {} of {} is not carried at {}. \
-                 Its reference is {reference}. No event was appended",
-                fix.commit,
-                fix.name,
-                file.path
-            );
-        }
-    }
-    for fix in check.undecided_fixes {
-        for file in fix.files {
-            if !measured(&file.path) {
-                let path = inline_human_text(&file.path);
-                let title = format!(
-                    "the fix by hand of {}'s adopt {}",
-                    inline_human_text(&fix.name),
-                    fix.commit
-                );
-                let reason =
-                    crate::release_cut::undecided_line(&fork.name, (&path, &title), &file.why);
-                anyhow::bail!("refusing to {verb} {name}: {reason}. No event was appended");
-            }
-        }
-    }
-    Ok(())
-}
 
 /// A fork lock that a command can release before asking the network again,
 /// through the shared reference that the driver and a refusal's read of the

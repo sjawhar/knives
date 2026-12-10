@@ -3680,7 +3680,7 @@ impl<'a> LossPass<'a> {
             .collect();
         let releases = self.losing_releases(after, (lines, &open))?;
         Ok(release::LostMember {
-            reference: reference.map(|write| (write.name.clone(), write.as_write())),
+            reference: reference.map(release::ListingReference::of),
             member,
             lines: open
                 .into_iter()
@@ -4112,16 +4112,15 @@ fn lacking_lines(check: &release::CompositionCheck, subject: &str) -> Vec<String
     for member in check.dropped.iter().chain(unread).chain(unproven) {
         let lost = check.lost_lines_of(&member.commit);
         if !lost.is_empty() {
-            if let Some((_, name, reference)) = check
+            if let Some((_, reference)) = check
                 .references
                 .iter()
-                .find(|(commit, _, _)| *commit == member.commit)
+                .find(|(commit, _)| *commit == member.commit)
             {
                 lines.push(format!(
-                    "    {}: read against {} of {}, its newest listing write",
+                    "    {}: {}, its newest listing write",
                     inline_human_text(&member.name),
-                    inline_human_text(&release::described_write(reference)),
-                    inline_human_text(name)
+                    release::read_against_text(&reference.write, &reference.release)
                 ));
             }
             lines.push(format!("    {}:", inline_human_text(&member.name)));
@@ -4185,13 +4184,7 @@ fn merged_loss_lines(
         .map(|lost| {
             let reference = lost.reference.as_ref().map_or_else(
                 || "no recorded write lists this member".to_owned(),
-                |(name, write)| {
-                    format!(
-                        "read against {} of {}",
-                        inline_human_text(&release::described_write(write)),
-                        inline_human_text(name)
-                    )
-                },
+                |reference| release::read_against_text(&reference.write, &reference.release),
             );
             format!("{} ({reference})", inline_human_text(&lost.member.name))
         })
