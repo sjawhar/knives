@@ -60,15 +60,15 @@ use knives::ledger::{
 use knives::ledger_retention::Namespace;
 use knives::own_lines::{ConflictAt, LostKind, MemberLines};
 use knives::release_model::{
-    ADOPTED_BEYOND, ADOPTED_RESOLVED, CompositionBaseline, EarlierWrites, RecordedCut,
-    RecordedWrite, carrier_label, matched_write, newest_release, recorded_members,
-    recorded_write_events,
+    ADOPTED_BEYOND, ADOPTED_RESOLVED, EarlierWrites, RecordedCut, RecordedWrite, carrier_label,
+    matched_write, newest_release, recorded_members, recorded_write_events,
 };
 
 use super::release_edit::{
-    HeldBase, ReadReference, allowed_loss_lines, edit_event_text, loss_event_text, loss_lines,
-    preserve_inherited_fixes, read_kept_members, recorded_parents, refuse_plan_problems,
-    refuse_unresolved_trunk, report_abandoned_earlier, report_hidden, tip_losses,
+    HeldBase, LazyCompositionBaseline, ReadReference, allowed_loss_lines, edit_event_text,
+    loss_event_text, loss_lines, preserve_inherited_fixes, read_kept_members, recorded_parents,
+    refuse_plan_problems, refuse_unresolved_trunk, report_abandoned_earlier, report_hidden,
+    tip_losses,
 };
 use super::release_recording::{Pass, Prepared, Recording, Verdict, record_in_two_passes};
 use super::scribe_for;
@@ -971,7 +971,7 @@ fn measure<'a>(
         }
     }
     let lost = lost_lines(&held.opened, &forked, (&held.commit, &changes))?;
-    let baseline = CompositionBaseline::read(adopting.ledger, entry, None);
+    let baseline = LazyCompositionBaseline::new(adopting.ledger, entry);
     let KeptMembers {
         members: kept_members,
         losses: kept_losses,
@@ -1040,7 +1040,7 @@ fn kept_member_losses(
     adopting: &Adopting<'_, '_>,
     (members, trunk): (&[CommitId], &CommitId),
     pins: &knives::release_pins::Pins,
-    baseline: &CompositionBaseline<'_>,
+    baseline: &LazyCompositionBaseline<'_>,
 ) -> anyhow::Result<KeptMembers> {
     let (held, replaced) = (adopting.held, adopting.replaced);
     let mut kept = KeptMembers::default();
@@ -1124,7 +1124,7 @@ fn superseded_tip_losses(
     adopting: &Adopting<'_, '_>,
     (provenance, trunk): (&[(String, CommitId)], &CommitId),
     pins: &knives::release_pins::Pins,
-    baseline: &CompositionBaseline<'_>,
+    baseline: &LazyCompositionBaseline<'_>,
 ) -> anyhow::Result<Vec<knives::jj::EditLoss>> {
     let (held, replaced) = (adopting.held, adopting.replaced);
     let mut losses = Vec::new();
@@ -1171,7 +1171,7 @@ fn superseded_tip_losses(
 fn carry_tip_losses(
     opened: &Repo,
     (base, tip): (&CommitId, &CommitId),
-    (write, baseline): (&CommitId, &CompositionBaseline<'_>),
+    (write, baseline): (&CommitId, &LazyCompositionBaseline<'_>),
     lines: &mut MemberLines,
 ) -> Result<(), JjError> {
     let written = match opened.member_lines(&lines.label, (base, tip), write) {
@@ -1180,7 +1180,7 @@ fn carry_tip_losses(
         Err(error) => return Err(error),
     };
     lines.carry_forward(&written);
-    let Some(earlier) = baseline.listing_write_before(tip, write) else {
+    let Some(earlier) = baseline.get().listing_write_before(tip, write) else {
         return Ok(());
     };
     for conflict in written.lost.iter().filter(|lost| {

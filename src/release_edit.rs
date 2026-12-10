@@ -121,12 +121,9 @@ struct ReleaseInHand {
     /// parents and its loss check read them ([`edit_parents`],
     /// [`edit_losses`]); each verb measures a branch's history against them.
     parents: Vec<knives::ids::CommitId>,
-    /// The members of [`Self::parents`] that the release keeps without
-    /// merging them as parents
-    /// ([`knives::release_model::ReleaseReading::unmerged`]): the kept
-    /// members an edit reads against their listing references
-    /// ([`inherited_edit_losses`]).
-    unmerged: Vec<knives::ids::CommitId>,
+    /// How many of [`Self::parents`], from the first, the release merges as
+    /// parents; the remaining members are [`Self::unmerged`].
+    merged: usize,
     /// The parents that are earlier writes of the release
     /// ([`knives::release_model::EarlierWrites::carriers`]).
     carriers: Vec<knives::ids::CommitId>,
@@ -181,11 +178,10 @@ impl ReleaseInHand {
         let reading =
             read_release_in_hand(opened, (ledger, &name), (&writes, &commit), Some(&base))?;
         let through_carrier = reading.kept.is_none() && !reading.unmerged().is_empty();
-        let unmerged = reading.unmerged().to_vec();
         Ok(Self {
             name,
             commit,
-            unmerged,
+            merged: reading.merged,
             parents: reading.members,
             carriers: reading.carriers,
             kept: reading.kept,
@@ -194,6 +190,15 @@ impl ReleaseInHand {
             writes,
             trunk_tips,
         })
+    }
+
+    /// The members of [`Self::parents`] that the release keeps without
+    /// merging them as parents
+    /// ([`knives::release_model::ReleaseReading::unmerged`]): the kept
+    /// members an edit reads against their listing references
+    /// ([`inherited_edit_losses`]).
+    fn unmerged(&self) -> &[CommitId] {
+        &self.parents[self.merged..]
     }
 
     /// The release's name for a terminal line: a name read from the
@@ -1012,7 +1017,7 @@ fn apply_edit(
     // An advance loses the lines of each old tip that it replaces with a tip
     // built on it that the candidate lacks, beside R11's count of the new
     // tip: they join its losses, and the tips become loss references.
-    let baseline = CompositionBaseline::read(context.ledger, context.entry, None);
+    let baseline = LazyCompositionBaseline::new(context.ledger, context.entry);
     let references = match replaced_tip_losses(context, &candidate, (&provenance, done), &baseline)?
     {
         Ok(tips) => {
@@ -1464,16 +1469,16 @@ fn inherited_edit_losses(
     context: &EditContext<'_>,
     candidate: &knives::jj::EditCandidate<'_>,
     (provenance, done): (&[(String, CommitId)], &EditDone),
-    baseline: &CompositionBaseline<'_>,
+    baseline: &LazyCompositionBaseline<'_>,
 ) -> anyhow::Result<(Vec<knives::jj::EditLoss>, Vec<String>)> {
     let release = context.release;
-    if release.inherited_predecessor.is_none() || release.unmerged.is_empty() {
+    if release.inherited_predecessor.is_none() || release.unmerged().is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
     let opened = context.opened;
     let trunk = opened.resolve_commit(&context.entry.trunk_ref())?;
     let kept = release
-        .unmerged
+        .unmerged()
         .iter()
         .filter(|member| done.parents.contains(member))
         .map(|member| {
@@ -1540,7 +1545,7 @@ fn replaced_tip_losses(
     context: &EditContext<'_>,
     candidate: &knives::jj::EditCandidate<'_>,
     (provenance, done): (&[(String, CommitId)], &EditDone),
-    baseline: &CompositionBaseline<'_>,
+    baseline: &LazyCompositionBaseline<'_>,
 ) -> anyhow::Result<Result<ReplacedTips, Vec<String>>> {
     let opened = context.opened;
     let mut tips = ReplacedTips {
@@ -1576,7 +1581,8 @@ fn replaced_tip_losses(
         if !lines.lost.iter().any(lost_by_write) {
             continue;
         }
-        let read = release::read_against_reference(opened, baseline, (old, &base), &mut lines)?;
+        let read =
+            release::read_against_reference(opened, baseline.get(), (old, &base), &mut lines)?;
         let listing = match read {
             release::MemberReference::Held(write) => Some(write),
             release::MemberReference::StandIn(stand_in) => {
@@ -1638,6 +1644,34 @@ pub(crate) fn tip_losses(label: &str, lines: &MemberLines) -> Vec<knives::jj::Ed
     losses
 }
 
+/// One edit's or adopt's composition baseline, shared by its loss and fix
+/// readers. The ledger is read at most once, only where a reader needs a
+/// recorded reference.
+pub(crate) struct LazyCompositionBaseline<'a> {
+    entries: &'a [knives::ledger::Entry],
+    entry: &'a knives::config::RepoEntry,
+    read: std::cell::OnceCell<CompositionBaseline<'a>>,
+}
+
+impl<'a> LazyCompositionBaseline<'a> {
+    pub(crate) const fn new(
+        entries: &'a [knives::ledger::Entry],
+        entry: &'a knives::config::RepoEntry,
+    ) -> Self {
+        Self {
+            entries,
+            entry,
+            read: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// Read the ledger on first use and share that baseline with every reader.
+    pub(crate) fn get(&self) -> &CompositionBaseline<'a> {
+        self.read
+            .get_or_init(|| CompositionBaseline::read(self.entries, self.entry, None))
+    }
+}
+
 /// Where [`read_kept_members`] reads a kept member against its listing
 /// reference: the part of the reading where an edit and an `adopt` differ.
 #[derive(Clone, Copy)]
@@ -1669,7 +1703,7 @@ pub(crate) fn read_kept_members<'m, 'p>(
     (opened, pins, baseline): (
         &knives::jj::Repo,
         &knives::release_pins::Pins,
-        &CompositionBaseline<'_>,
+        &LazyCompositionBaseline<'_>,
     ),
     (name, trunk, others): (
         &str,
@@ -1697,7 +1731,12 @@ pub(crate) fn read_kept_members<'m, 'p>(
             ReadReference::WhereMissing => lines.reading == Reading::Missing,
         };
         if against_reference {
-            match release::read_against_reference(opened, baseline, (member, &base), &mut lines)? {
+            match release::read_against_reference(
+                opened,
+                baseline.get(),
+                (member, &base),
+                &mut lines,
+            )? {
                 release::MemberReference::Held(write) => readings.push(format!(
                     "  {}@{}: kept member {}",
                     inline_human_text(label),
@@ -1728,7 +1767,7 @@ pub(crate) fn preserve_inherited_fixes<'a>(
     (subject, members): (&mut impl knives::jj::CompositionTree, &[CommitId]),
     (ledger, baseline, pins, inherited_predecessor): (
         &'a [knives::ledger::Entry],
-        &CompositionBaseline<'a>,
+        &LazyCompositionBaseline<'a>,
         &knives::release_pins::Pins,
         Option<&CommitId>,
     ),
@@ -1740,6 +1779,7 @@ pub(crate) fn preserve_inherited_fixes<'a>(
     let tips = opened.bookmark_tips()?;
     let writes = knives::release_model::series_writes(ledger, &fork.entry.release_scheme(), None);
     let fixes = release::adopted_fixes(opened, fork.entry, (ledger, &tips), &writes)?;
+    let baseline = baseline.get();
     let check = release::uncarried_recorded_fixes(
         (opened, subject),
         &fork.checkout.path,
