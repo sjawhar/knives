@@ -941,12 +941,20 @@ pub enum ReleaseAction {
         /// operation history must show WRITE visible before it became hidden.
         /// A fetched hidden write alone is not abandoned here. An incomplete
         /// history refuses the correction. With WRITE it withdraws each
-        /// earlier write that WRITE replaces, directly or through another
-        /// adopt, and that the publish remote never held, also where this
-        /// repository does not hold that
-        /// write's commit; a write the publish remote holds ends the chain
-        /// and stays recorded. The ledger keeps every event: no reader takes
-        /// a withdrawn write for a write of the branch again.
+        /// earlier write that WRITE replaces, directly or through the writes
+        /// below it, and that the publish remote never held. An `adopt`
+        /// names the write it replaces, which is withdrawn also where this
+        /// repository does not hold that write's commit. Below an edit by
+        /// `include`, `drop`, `advance` or `rebase`, the chain steps to the
+        /// next older recorded write, which may not be the write the edit was
+        /// made on: it is withdrawn only where this repository holds it and
+        /// its operation history shows it abandoned here. Any other write
+        /// there ends the chain and stays recorded, and the cut is held
+        /// against it. A write the publish remote holds ends the chain and
+        /// stays recorded, and the chain ends after a write that is neither
+        /// such an edit nor an `adopt` that names a write, such as a cut. The
+        /// ledger keeps every event: no reader takes a withdrawn write for a
+        /// write of the branch again.
         #[arg(long, value_name = "WRITE")]
         corrects: Option<String>,
     },

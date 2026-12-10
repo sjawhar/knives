@@ -1447,6 +1447,346 @@ fn a_fixed_cut_with_corrects_withdraws_the_write_never_pushed_and_records_the_pu
     assert!(plain_out.contains("nothing to cut"), "{plain_out}");
 }
 
+/// What [`unpushed_edit_chain_lab`] makes.
+struct UnpushedEditChain {
+    lab: Lab,
+    home: tempfile::TempDir,
+    /// The first cut, which the publish remote's history holds.
+    cut: knives::ids::CommitId,
+    /// The `include` of `feat/delta`, made on the first cut.
+    include: knives::ids::CommitId,
+    /// The commit of `feat/delta` that the include holds, which no bookmark
+    /// holds once the branch moves on.
+    included_delta: knives::ids::CommitId,
+    /// The `advance` of `feat/delta`, made on the include: the newest
+    /// recorded write.
+    advance: knives::ids::CommitId,
+    /// The commit of `feat/delta` that the advance holds, its tip.
+    advanced_delta: knives::ids::CommitId,
+    /// The publish remote's commit of `integration`, composed by hand.
+    published: knives::ids::CommitId,
+}
+
+/// [`first_fixed_cut`]; then two edits of `integration`, each made on the
+/// one before and neither pushed: `feat/delta` included, then extended and
+/// advanced. Then the branch moved back to the first cut, composed by hand
+/// of it, `feat/alpha`, `feat/beta` and `feat/gamma` ([`compose_by_hand`]),
+/// and pushed: the publish remote's commit is beside the edits and carries
+/// no commit of `feat/delta`. The work checkout made both edits and
+/// abandoned both: the advance abandoned the include it was written over,
+/// and the advance is abandoned by hand. The ledger's newest write is the
+/// advance, then the include, then the first cut.
+fn unpushed_edit_chain_lab() -> UnpushedEditChain {
+    let (lab, home, cut) = first_fixed_cut();
+    lab.branch("feat/delta", "delta.txt", "delta\n");
+    let included = knives_release(&lab, &home, &["include", "feat/delta"]);
+    assert!(included.status.success(), "{}", both_streams(&included));
+    let include = commit_at(&lab, "integration");
+    let included_delta = commit_at(&lab, "feat/delta");
+    lab::extend_branch(&lab, "feat/delta", "delta.txt", "delta\nmore\n");
+    let advanced = knives_release(&lab, &home, &["advance", "feat/delta"]);
+    assert!(advanced.status.success(), "{}", both_streams(&advanced));
+    let advance = commit_at(&lab, "integration");
+    let advanced_delta = commit_at(&lab, "feat/delta");
+    assert!(
+        !lab::is_visible(&lab, &include),
+        "fixture: the advance abandoned the include it was written over"
+    );
+    lab.jj_work([
+        "bookmark",
+        "set",
+        "integration",
+        "-r",
+        cut.as_str(),
+        "--allow-backwards",
+    ]);
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    let published = publish_a_release_made_by_hand(&lab);
+    lab.jj_work(["abandon", advance.as_str()]);
+    assert!(
+        !lab::is_visible(&lab, &advance),
+        "fixture: nothing keeps the advance visible"
+    );
+    assert_eq!(
+        integration_writes(&home),
+        [advance.clone(), include.clone(), cut.clone()],
+        "fixture: the advance, then the include, then the first cut"
+    );
+    UnpushedEditChain {
+        lab,
+        home,
+        cut,
+        include,
+        included_delta,
+        advance,
+        advanced_delta,
+        published,
+    }
+}
+
+#[test]
+fn a_fixed_cut_with_corrects_withdraws_a_chain_of_unpushed_edits() {
+    // Given: [`unpushed_edit_chain_lab`]: the newest recorded write is an
+    // `advance` made on an `include`, neither pushed, and the publish
+    // remote's commit is a composition by hand beside them.
+    let state = unpushed_edit_chain_lab();
+    let (lab, home, before) = (&state.lab, &state.home, ledger_len(&state.home));
+    let (published, advance, cut) = (&state.published, &state.advance, &state.cut);
+
+    // When: a plain cut runs.
+    let plain = knives_release(lab, home, &["cut"]);
+
+    // Then: it is refused, naming the advance and `--corrects` for it, and
+    // nothing is written.
+    let plain_out = both_streams(&plain);
+    assert_eq!(plain.status.code(), Some(3), "{plain_out}");
+    assert!(
+        plain_out.contains(&format!(
+            "demo: refusing to cut integration: its newest write, the recorded edit {a}, is \
+             abandoned and not in integration@origin ({p})'s history, so the publish remote never \
+             held it; `knives release cut --corrects {a}` withdraws it and records {p} in its \
+             place; nothing was written",
+            a = advance.short(),
+            p = published.short()
+        )),
+        "{plain_out}"
+    );
+    assert_eq!(ledger_len(home), before, "{plain_out}");
+
+    // When: the cut runs with --corrects naming the advance.
+    let corrected = knives_release(lab, home, &["cut", "--corrects", advance.as_str()]);
+
+    // Then: it is not refused for the include the advance was made on, and
+    // records the published commit after the first cut.
+    let out = both_streams(&corrected);
+    assert_ne!(
+        corrected.status.code(),
+        Some(3),
+        "{out}\nintegration's recorded writes, newest first: {:?}",
+        integration_writes(home)
+    );
+    assert!(
+        out.contains(&format!(
+            "demo: recorded published composition integration@origin ({}) as the cut; previous \
+             recorded cut integration was {}",
+            published.short(),
+            cut.short()
+        )),
+        "{out}"
+    );
+    // And: it prints the withdrawal of each edit, naming the commit of
+    // `feat/delta` that edit holds, which the published commit does not
+    // carry: the advance's with its bookmark, the include's, which no
+    // bookmark holds now, by its commit alone.
+    let tip = format!("feat/delta@{}", state.advanced_delta.short());
+    for (edit, delta) in [
+        (advance, tip.as_str()),
+        (&state.include, state.included_delta.short()),
+    ] {
+        assert!(
+            out.contains(&format!(
+                "demo: withdrew integration's recorded write (an edit) {}: integration@origin \
+                 never held it, and the cut of {p} records the published commit in its place; \
+                 {p} does not carry 1 member(s) of it: {delta}\n",
+                edit.short(),
+                p = published.short()
+            )),
+            "{out}"
+        );
+    }
+    // And: the ledger gains a withdrawal of each edit, the advance first,
+    // each with its edit first in its evidence, then the record of the
+    // published commit. Read again, the published commit is the newest
+    // write, over the first cut; the audit finds no drift, and the bookmark
+    // stays.
+    let entries = ledger_entries(home);
+    assert_eq!(entries.len(), before + 3, "{out}");
+    for (entry, edit) in entries[before..].iter().zip([advance, &state.include]) {
+        assert_eq!(
+            entry.evidence,
+            [edit.as_str().to_owned(), published.as_str().to_owned()],
+            "{}",
+            entry.text
+        );
+    }
+    assert_eq!(
+        entries[before + 2].evidence.first(),
+        Some(&published.as_str().to_owned()),
+        "{out}"
+    );
+    assert_eq!(integration_writes(home), [published.clone(), cut.clone()]);
+    let drifts = release_drifts(lab, home);
+    assert!(drifts.is_empty(), "{drifts:?}");
+    assert_eq!(commit_at(lab, "integration"), *published);
+
+    // When: the same correction runs again.
+    let events = ledger_len(home);
+    let again = knives_release(lab, home, &["cut", "--corrects", advance.as_str()]);
+
+    // Then: it is refused, as the record of the published commit is the
+    // newest write now, and nothing is written.
+    let again_out = both_streams(&again);
+    assert_eq!(again.status.code(), Some(3), "{again_out}");
+    assert!(
+        again_out.contains(&format!(
+            "integration's newest write is the recorded cut {}, and --corrects withdraws only \
+             that one",
+            published.short()
+        )),
+        "{again_out}"
+    );
+    assert_eq!(ledger_len(home), events, "{again_out}");
+}
+
+/// In the lab's second clone, as another session's machine, an `include`
+/// of `feat/peer`, a branch the work checkout pushes, over `feat/alpha` and
+/// `feat/beta`: recorded in `home`'s ledger in the shape `include` writes
+/// it, kept visible there under `peer-release` and never pushed, so the work
+/// checkout never holds it. Returns its commit.
+fn peer_include(lab: &Lab, home: &tempfile::TempDir) -> knives::ids::CommitId {
+    lab.branch("feat/peer", "peer.txt", "peer\n");
+    let members = [
+        ("feat/alpha", commit_at(lab, "feat/alpha")),
+        ("feat/beta", commit_at(lab, "feat/beta")),
+        ("feat/peer", commit_at(lab, "feat/peer")),
+    ];
+    for (branch, _) in &members {
+        lab.push_branch(branch);
+    }
+    let other = lab.second.as_path();
+    lab.jj_at(other, ["git", "fetch", "--remote", "origin"]);
+    let mut compose = vec!["new"];
+    for (_, member) in &members {
+        compose.extend(["-r", member.as_str()]);
+    }
+    compose.extend(["-m", "integration, a peer's include"]);
+    lab::jj_in(other, &compose);
+    lab.jj_at(other, ["bookmark", "create", "peer-release", "-r", "@"]);
+    lab.jj_at(other, ["new", "-r", "main@origin"]);
+    let peer = commit_in(other, "peer-release");
+    let delta = "included feat/peer (a member another session carries)";
+    append_edit_event((other, home), (&peer, delta), (&members, None));
+    peer
+}
+
+#[test]
+fn a_fixed_cut_with_corrects_keeps_a_peers_edit_between_its_own_edits_recorded() {
+    // Given: [`first_fixed_cut`]; then `feat/delta` included here; then a
+    // peer's include, recorded and never pushed ([`peer_include`]); then
+    // `feat/delta` extended and advanced here, on this clone's include. The
+    // ledger's writes, newest first, are the advance, the peer's include,
+    // this clone's include and the cut. Then the branch moved back to the
+    // cut, composed by hand and pushed beside them, and the advance
+    // abandoned.
+    let (lab, home, cut) = first_fixed_cut();
+    lab.branch("feat/delta", "delta.txt", "delta\n");
+    let included = knives_release(&lab, &home, &["include", "feat/delta"]);
+    assert!(included.status.success(), "{}", both_streams(&included));
+    let include = commit_at(&lab, "integration");
+    let peer = peer_include(&lab, &home);
+    lab::extend_branch(&lab, "feat/delta", "delta.txt", "delta\nmore\n");
+    let advanced = knives_release(&lab, &home, &["advance", "feat/delta"]);
+    assert!(advanced.status.success(), "{}", both_streams(&advanced));
+    let advance = commit_at(&lab, "integration");
+    lab.jj_work([
+        "bookmark",
+        "set",
+        "integration",
+        "-r",
+        cut.as_str(),
+        "--allow-backwards",
+    ]);
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    publish_a_release_made_by_hand(&lab);
+    lab.jj_work(["abandon", advance.as_str()]);
+    let work = Repo::open(lab.work_path()).expect("open the work checkout");
+    assert!(
+        work.resolve_commit(peer.as_str()).is_err(),
+        "fixture: this clone does not hold the peer's include"
+    );
+    let writes = [advance.clone(), peer.clone(), include, cut];
+    assert_eq!(
+        integration_writes(&home),
+        writes,
+        "fixture: the advance, the peer's include, this clone's include, the cut"
+    );
+    let before = ledger_len(&home);
+
+    // When: the cut runs with --corrects naming the advance.
+    let corrected = knives_release(&lab, &home, &["cut", "--corrects", advance.as_str()]);
+
+    // Then: the chain ends at the peer's include, which this clone does not
+    // hold, so neither it nor this clone's include below it is withdrawn;
+    // the record is held against the peer's include as the newest write and
+    // refused, naming it; nothing is written.
+    let out = both_streams(&corrected);
+    assert_eq!(corrected.status.code(), Some(3), "{out}");
+    assert!(out.contains(peer.short()), "{out}");
+    assert!(!out.contains("withdrew"), "{out}");
+    assert_eq!(ledger_len(&home), before, "{out}");
+    assert_eq!(integration_writes(&home), writes, "{out}");
+}
+
+#[test]
+fn a_fixed_cut_with_corrects_keeps_an_older_edit_this_clone_keeps_visible() {
+    // Given: [`first_fixed_cut`]; then `feat/delta` included, and that
+    // include kept visible by the bookmark `keep-delta`; then the branch
+    // moved back to the cut and `feat/epsilon` included on it, an edit made
+    // on an older write than the newest. Neither edit is pushed. Then the
+    // branch moved back to the cut again, composed by hand and pushed beside
+    // them, and only the newer include abandoned.
+    let (lab, home, cut) = first_fixed_cut();
+    lab.branch("feat/delta", "delta.txt", "delta\n");
+    let included = knives_release(&lab, &home, &["include", "feat/delta"]);
+    assert!(included.status.success(), "{}", both_streams(&included));
+    let older = commit_at(&lab, "integration");
+    let delta = commit_at(&lab, "feat/delta");
+    lab.jj_work(["bookmark", "create", "keep-delta", "-r", older.as_str()]);
+    let to_cut = [
+        "bookmark",
+        "set",
+        "integration",
+        "-r",
+        cut.as_str(),
+        "--allow-backwards",
+    ];
+    lab.jj_work(to_cut);
+    lab.branch("feat/epsilon", "epsilon.txt", "epsilon\n");
+    let included = knives_release(&lab, &home, &["include", "feat/epsilon"]);
+    assert!(included.status.success(), "{}", both_streams(&included));
+    let newer = commit_at(&lab, "integration");
+    lab.jj_work(to_cut);
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    publish_a_release_made_by_hand(&lab);
+    lab.jj_work(["abandon", newer.as_str()]);
+    assert!(
+        lab::is_visible(&lab, &older),
+        "fixture: `keep-delta` keeps the older include visible"
+    );
+    let writes = [newer.clone(), older.clone(), cut];
+    assert_eq!(
+        integration_writes(&home),
+        writes,
+        "fixture: the newer include, the older include, the cut"
+    );
+    let before = ledger_len(&home);
+
+    // When: the cut runs with --corrects naming the newer include.
+    let corrected = knives_release(&lab, &home, &["cut", "--corrects", newer.as_str()]);
+
+    // Then: the chain ends at the older include, which this clone keeps
+    // visible, so it stays recorded; the record is held against it and
+    // refused for `feat/delta`, which only it holds and no `--allow-drop`
+    // states; nothing is written, and the older include stays visible.
+    let out = both_streams(&corrected);
+    assert_eq!(corrected.status.code(), Some(3), "{out}");
+    assert!(out.contains(delta.short()), "{out}");
+    assert!(!out.contains("withdrew"), "{out}");
+    assert_eq!(ledger_len(&home), before, "{out}");
+    assert_eq!(integration_writes(&home), writes, "{out}");
+    assert!(lab::is_visible(&lab, &older), "{out}");
+}
+
 #[test]
 fn a_fixed_cut_with_corrects_whose_push_is_refused_appends_no_withdrawal_and_records_both_later() {
     // Given: [`unpushed_cut_lab`], and a publish remote whose pre-receive
