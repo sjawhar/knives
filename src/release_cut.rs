@@ -1501,7 +1501,12 @@ fn checked_historical<'l>(
     anyhow::ensure!(
         parents.len() == members.len() && members.iter().all(|member| parents.contains(member)),
         "refusing historical record {commit}: the supplied member set does not equal its real \
-         Git parents {parents:?}"
+         Git parents {}",
+        parents
+            .iter()
+            .map(CommitId::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
     );
     anyhow::ensure!(
         !members.is_empty()
@@ -1515,8 +1520,9 @@ fn checked_historical<'l>(
     anyhow::ensure!(
         tree.as_deref() == Some(input.tree),
         "refusing historical record {commit}: supplied tree {} does not equal its resolved \
-         Git tree {tree:?}",
-        input.tree
+         Git tree {}",
+        input.tree,
+        tree.as_deref().unwrap_or("none")
     );
     for member in &parents {
         anyhow::ensure!(
@@ -1534,7 +1540,8 @@ fn checked_historical<'l>(
         anyhow::ensure!(
             newest == Some(&predecessor),
             "refusing historical record {commit}: {predecessor} is not the newest applicable \
-             recorded write in member {member}'s history ({newest:?})"
+             recorded write in member {member}'s history ({})",
+            newest.map_or("none", CommitId::as_str)
         );
     }
     Ok(Some(HistoricalRecord {
