@@ -1629,21 +1629,13 @@ fn adopt(
     })
 }
 
-/// Keep the replaced write's parent identities and branch labels, but order
-/// them as the adopted commit's actual parents. As in `matched_write`, exact
-/// identities are matched before same-change rewrites. Carriers keep their
-/// own labels, wherever a hand fast-forward put them among the members.
-fn adopted_parents(
-    held: &Held,
-    replaced: &Replaced,
-    carriers: &[CommitId],
-) -> anyhow::Result<Vec<RecordedParent>> {
-    let mut parents = Vec::with_capacity(held.parents.len());
-    parents.extend_from_slice(&replaced.parents);
-    parents.extend(carriers.iter().map(|carrier| RecordedParent {
-        commit: carrier.as_str().to_owned(),
-        branches: vec![carrier_label(&held.name)],
-    }));
+/// Put `parents`, the replaced write's records then its carriers, in the
+/// adopted commit's actual parent order, each with its own branch labels.
+/// Only an adopt of a Historical record, or of a write that keeps its
+/// inherited predecessor, reorders them ([`adopt_event`]). As in
+/// `matched_write`, exact identities are matched before same-change rewrites,
+/// and a recorded parent this repository does not hold matches no rewrite.
+fn adopted_parents(held: &Held, parents: &mut [RecordedParent]) -> anyhow::Result<()> {
     anyhow::ensure!(
         parents.len() == held.parents.len(),
         "cannot record adopt of {}: its recorded and actual parent counts differ",
@@ -1674,6 +1666,7 @@ fn adopted_parents(
         let mut matched = None;
         for (from, (parent, actual)) in parents.iter().zip(&held.parents).enumerate().skip(at) {
             if parent.commit != actual.as_str()
+                && held.opened.resolve_commit(&parent.commit).is_ok()
                 && held.opened.change_id_of(&parent.commit)? == change
             {
                 matched = Some(from);
@@ -1688,7 +1681,7 @@ fn adopted_parents(
         })?;
         parents.swap(at, from);
     }
-    Ok(parents)
+    Ok(())
 }
 
 /// The event that records `recorded`, the held commit or the copy whose
@@ -1696,10 +1689,12 @@ fn adopted_parents(
 /// newest write: an edit event, which `recorded_writes`, audit and every
 /// knives that reads edit events take with no change. Its evidence is that
 /// commit, then each parent it lists ([`Adoption::provenance`]). Its
-/// `parents` keep the replaced write's recorded identities and branch labels
-/// in the corresponding Git parent order ([`adopted_parents`]), with each
-/// carrier labelled in its actual position. Its `fix_files` list the files of
-/// its fix by hand ([`fix_files`]). It is built before anything lands, so the second
+/// `parents` are the replaced write's, copied with the branches they were
+/// recorded under; then one per carrier, labelled. No reader takes a
+/// labelled parent for a member. After a Historical record, or a write that
+/// keeps its inherited predecessor, they take the adopted commit's Git parent
+/// order ([`adopted_parents`]). Its `fix_files` list the files of its fix
+/// by hand ([`fix_files`]). It is built before anything lands, so the second
 /// pass compares it whole before it appends it.
 fn adopt_event(
     adopting: &Adopting<'_, '_>,
@@ -1707,7 +1702,14 @@ fn adopt_event(
     recorded: &CommitId,
 ) -> anyhow::Result<EventDraft> {
     let held = adopting.held;
-    let parents = adopted_parents(held, adopting.replaced, &adoption.carriers)?;
+    let mut parents = adopting.replaced.parents.clone();
+    parents.extend(adoption.carriers.iter().map(|carrier| RecordedParent {
+        commit: carrier.as_str().to_owned(),
+        branches: vec![carrier_label(&held.name)],
+    }));
+    if adopting.replaced.inherited_predecessor.is_some() {
+        adopted_parents(held, &mut parents)?;
+    }
     let mut evidence = std::iter::once(recorded)
         .chain(adoption.provenance.iter().map(|(_, commit)| commit))
         .map(ToString::to_string)

@@ -13,9 +13,11 @@ What it records and refuses: `knives release adopt --help`. Run it after any han
 
 - After a hand `jj restore --from <commit> --into <name> <path>...`, adopt with `--why`, then cut.
 
-Parent records follow the corresponding Git parent order of the adopted commit.
-They retain each member's recorded identity and branch labels. A fast-forward's
-earlier write stays a labelled carrier in its actual position.
+An adopt records the replaced write's parents, then each earlier write a
+fast-forward added, labelled a carrier. Over a Historical record, or a write that
+carries an inherited predecessor, it records them in the adopted commit's Git
+parent order instead, with each member's recorded identity and branch labels and
+a fast-forward's earlier write as a labelled carrier in its actual position.
 
 After an advance, `adopt` reads each superseded tip the replaced write keeps as a loss reference. A line that write already lacks is not charged again. At a path it leaves conflicted, carry a line forward only where the tip's newest listing write before it, held here, lacks it too, and neither the merged content outside the conflict regions nor any side a region adds holds it. Bases do not count. Unreadable regions or an unreadable earlier write carry nothing forward there.
 

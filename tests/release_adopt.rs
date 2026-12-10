@@ -2,10 +2,10 @@
 //! knives write.
 //!
 //! A hand resolution of a conflict, a renumbered release log or a repair on the
-//! release commit is adopted as one edit event. Audit then reads the release as
-//! knives' own: no drift, no anonymous head. The event's parent records keep
-//! Git's actual order and the replaced write's branch labels, with each earlier
-//! write a fast-forward push added labelled a carrier. Refused: a plan with
+//! release commit is adopted as one edit event, after which audit reads the
+//! release as knives' own: no drift, no anonymous head. The event's parent set
+//! is the replaced write's, plus each earlier write of the name a
+//! fast-forward push added, labelled a carrier. Refused: a plan with
 //! problems, another series' name, an upstream trunk that does not resolve, a
 //! divergent or absent release, a name with no recorded write, members that
 //! match no recorded write (a child of the release included), conflicts, a
@@ -45,7 +45,7 @@
 mod lab;
 
 use knives::ids::CommitId;
-use knives::ledger::{Entry, Kind};
+use knives::ledger::{Entry, Kind, RecordedParent};
 use lab::{
     Lab, ReleaseOutput, commit_at, conflicts_of, extend_branch, false_lines_named,
     file_at_revision, home_after_first_cut, kept_false_line, knives_release, operation_ids,
@@ -1730,37 +1730,14 @@ fn a_fast_forward_carrier_is_adopted_and_labelled_as_no_member() {
         "{out}"
     );
 
-    // And: records follow the resulting Git parents exactly, while retaining
-    // every member's recorded labels and the carrier's separate label.
+    // And: the event's parents are the edit's, plus the carrier, labelled.
     let event = newest_event(&home, "integration");
-    let actual = lab::git_output(&lab.work, ["show", "-s", "--format=%P", written.as_str()]);
-    assert_eq!(
-        event
-            .parents
-            .iter()
-            .map(|parent| parent.commit.as_str())
-            .collect::<Vec<_>>(),
-        actual.split_whitespace().collect::<Vec<_>>()
-    );
-    assert_eq!(event.parents.len(), edit_event.parents.len() + 1);
-    for parent in &edit_event.parents {
-        assert_eq!(
-            event
-                .parents
-                .iter()
-                .find(|recorded| recorded.commit == parent.commit),
-            Some(parent)
-        );
-    }
-    let carrier = event
-        .parents
-        .iter()
-        .find(|parent| parent.commit == published.as_str())
-        .expect("the actual published parent is recorded as a carrier");
-    assert_eq!(
-        carrier.branches,
-        vec!["integration earlier write (carrier, not a member)".to_owned()]
-    );
+    let mut expected = edit_event.parents;
+    expected.push(RecordedParent {
+        commit: published.as_str().to_owned(),
+        branches: vec!["integration earlier write (carrier, not a member)".to_owned()],
+    });
+    assert_eq!(event.parents, expected);
 
     // And: the commit the release holds is the one recorded, and the audit
     // finds no drift.
