@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use knives::commands::release::{CarriedFrom, carried_row};
 use knives::ids::CommitId;
 use knives::ledger::{Entry, Kind};
 use serde::Deserialize;
@@ -1051,6 +1052,7 @@ pub(crate) fn status_legacy_comparison(old: &Path) {
 #[derive(Clone, Copy, Debug)]
 enum Consumer {
     Audit,
+    AuditCommitted,
     Gate,
     Include,
     Drop,
@@ -1092,7 +1094,9 @@ fn prepare_consumer(consumer: Consumer, gate: bool) -> Prepared {
                 ..super::FixtureShape::default()
             })
         }
-        Consumer::Audit | Consumer::Members => super::fixture_with_member_fix(false, true),
+        Consumer::Audit | Consumer::AuditCommitted | Consumer::Members => {
+            super::fixture_with_member_fix(false, true)
+        }
         _ => fixture(false),
     };
     let first = history.record();
@@ -1104,6 +1108,33 @@ fn prepare_consumer(consumer: Consumer, gate: bool) -> Prepared {
                 .lab
                 .jj_work(["bookmark", "forget", "--include-remotes", RELEASE]);
             (vec!["cut".into()], 0)
+        }
+        Consumer::AuditCommitted => {
+            // The committed path: `cut --at` of a published merge of P2, its
+            // carrier, M1 and M2, with P2's tree. P2 holds M1, so the unpinned
+            // reader does not lift M1's base to P1.
+            let subject = compose(
+                &history.lab,
+                &[
+                    history.p2.as_str(),
+                    history.m1.as_str(),
+                    history.m2.as_str(),
+                ],
+                &[],
+            );
+            let (tree, parents) = git_facts(&history.lab, &subject);
+            assert_eq!(tree, history.tree, "the subject must hold P2's tree");
+            assert_eq!(
+                parents,
+                [
+                    history.p2.as_str(),
+                    history.m1.as_str(),
+                    history.m2.as_str()
+                ]
+            );
+            publish(&history.lab);
+            publication(&history.lab, &history.home, &subject);
+            (vec!["cut".into(), "--at".into(), subject.to_string()], 0)
         }
         Consumer::Members => (vec!["members".into(), RELEASE.into(), "--verify".into()], 0),
         Consumer::Gate | Consumer::Replaced => {
@@ -1627,21 +1658,12 @@ pub(crate) fn focused_mutant_comparisons(external: &ExternalBinaries) {
         }
     }
     comparison_row(&mut failed, "mutant-C1-committed", || {
-        let history = fixture(true);
-        let args = history.args().into_iter().map(str::to_owned).collect();
-        let target = history.m1.clone();
-        let prepared = mark(Prepared {
-            history,
-            args,
-            target,
-            expected: 0,
-            audit_revision: None,
-        });
+        let prepared = prepare_consumer(Consumer::AuditCommitted, false);
         let mutant = external
             .mutants
             .get("c1-audit-unpinned.patch")
             .expect("C1 control");
-        compare_prepared(&prepared, mutant, Consumer::Audit, true);
+        compare_prepared(&prepared, mutant, Consumer::AuditCommitted, true);
     });
     assert!(
         failed.is_empty(),
@@ -1807,6 +1829,9 @@ fn compare_prepared(prepared: &Prepared, mutant: &Mutant, consumer: Consumer, di
         )
         .0
     });
+    if matches!(consumer, Consumer::AuditCommitted) {
+        assert_recorded_subject(prepared, &before);
+    }
     state.restore();
     assert_eq!(
         raw_entries(prepared.history.home.path()),
@@ -1827,28 +1852,16 @@ fn compare_prepared(prepared: &Prepared, mutant: &Mutant, consumer: Consumer, di
         );
         return;
     }
-    let explicit = prepared
-        .args
-        .iter()
-        .any(|argument| argument == "--predecessor");
     let expected_control = match consumer {
-        Consumer::Audit if explicit => 3,
         Consumer::Audit | Consumer::Adopt | Consumer::Members => 1,
-        Consumer::Drop | Consumer::DropSensitive | Consumer::Withdrawal => 0,
+        Consumer::AuditCommitted
+        | Consumer::Drop
+        | Consumer::DropSensitive
+        | Consumer::Withdrawal => 0,
         _ => 3,
     };
     exact(&control, expected_control);
     match consumer {
-        Consumer::Audit if explicit => {
-            assert!(
-                control_text.contains(prepared.target.as_str())
-                    && control_text.contains(prepared.history.p1.as_str())
-            );
-            assert!(
-                control_text.contains("not its explicit predecessor"),
-                "{control_text}"
-            );
-        }
         Consumer::Audit | Consumer::Include => {
             assert!(
                 control_text.contains(M1) && control_text.contains("fix.txt"),
@@ -2067,6 +2080,37 @@ fn compare_prepared(prepared: &Prepared, mutant: &Mutant, consumer: Consumer, di
                 head.matches(prepared.target.short()).count()
                     > control.matches(prepared.target.short()).count(),
                 "C9 must change the actual withdrawal's dropped member, not an incidental message"
+            );
+        }
+        // The committed path prints a row only for a member it does not read
+        // carried (`report_cut_audit`). Pinned at P1, M1 is carried. Read
+        // unpinned, it lacks P1's fix line, which P2, its listing write, lacks
+        // too, so the control carries that loss forward.
+        Consumer::AuditCommitted => {
+            assert_recorded_subject(prepared, &before);
+            for from in [
+                CarriedFrom::Recorded,
+                CarriedFrom::Unchecked,
+                CarriedFrom::Unledgered,
+                CarriedFrom::NewestWrite,
+                CarriedFrom::Followed,
+            ] {
+                let row = carried_row(M1, from);
+                assert!(
+                    !head_text.lines().any(|line| line == row),
+                    "the head must read {M1} carried, not {row:?}: {head_text}"
+                );
+            }
+            assert!(
+                !line_charges(&head_text)
+                    .iter()
+                    .any(|charge| charge.starts_with("fix.txt")),
+                "the head must charge no fix.txt line: {head_text}"
+            );
+            let carried = carried_row(M1, CarriedFrom::NewestWrite);
+            assert!(
+                control_text.lines().any(|line| line == carried),
+                "the control must carry {M1}'s unpinned fix.txt loss forward: {control_text}"
             );
         }
         _ => panic!("a non-discriminating row was marked discriminating"),
@@ -2340,6 +2384,41 @@ fn assert_recorded_composition<'a>(
         "{recorded:?}"
     );
     recorded
+}
+
+/// The record a committed `cut --at` makes of the subject it names
+/// (`prepared.args[2]`): the ledger's newest event, which the cut appended,
+/// an ordinary event of the release whose first evidence is the subject. It
+/// lists the subject's members, M1 and M2, then P2, its carrier (`cut_event`
+/// in src/release_cut.rs).
+fn assert_recorded_subject(prepared: &Prepared, before: &BTreeMap<PathBuf, Vec<u8>>) {
+    let history = &prepared.history;
+    let entries = ledger_entries(&history.home);
+    let recorded = entries
+        .iter()
+        .rev()
+        .find(|entry| entry.kind.is_event())
+        .expect("the record's event");
+    assert_eq!(
+        recorded.evidence.first(),
+        prepared.args.get(2),
+        "the newest event must record the subject: {recorded:?}"
+    );
+    assert_eq!(recorded.kind, Kind::Event, "{recorded:?}");
+    assert_eq!(recorded.subject.as_deref(), Some(RELEASE), "{recorded:?}");
+    assert!(
+        recorded
+            .parents
+            .iter()
+            .map(|parent| parent.commit.as_str())
+            .eq([
+                history.m1.as_str(),
+                history.m2.as_str(),
+                history.p2.as_str()
+            ]),
+        "{recorded:?}"
+    );
+    assert_new_entry_file(history, recorded, before);
 }
 
 fn assert_new_entry_file(history: &History, entry: &Entry, before: &BTreeMap<PathBuf, Vec<u8>>) {
