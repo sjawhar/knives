@@ -1113,25 +1113,15 @@ fn prepare_consumer(consumer: Consumer, gate: bool) -> Prepared {
             // The committed path: `cut --at` of a published merge of P2, its
             // carrier, M1 and M2, with P2's tree. P2 holds M1, so the unpinned
             // reader does not lift M1's base to P1.
-            let subject = compose(
-                &history.lab,
-                &[
-                    history.p2.as_str(),
-                    history.m1.as_str(),
-                    history.m2.as_str(),
-                ],
-                &[],
-            );
+            let merged = [
+                history.p2.as_str(),
+                history.m1.as_str(),
+                history.m2.as_str(),
+            ];
+            let subject = compose(&history.lab, &merged, &[]);
             let (tree, parents) = git_facts(&history.lab, &subject);
             assert_eq!(tree, history.tree, "the subject must hold P2's tree");
-            assert_eq!(
-                parents,
-                [
-                    history.p2.as_str(),
-                    history.m1.as_str(),
-                    history.m2.as_str()
-                ]
-            );
+            assert_eq!(parents, merged);
             publish(&history.lab);
             publication(&history.lab, &history.home, &subject);
             (vec!["cut".into(), "--at".into(), subject.to_string()], 0)
@@ -2017,20 +2007,18 @@ fn compare_prepared(prepared: &Prepared, mutant: &Mutant, consumer: Consumer, di
             let head: Value = serde_json::from_slice(&head.stdout).expect("head member JSON");
             let control: Value =
                 serde_json::from_slice(&control.stdout).expect("control member JSON");
+            // The requested member's reading, and the audit's finding keys
+            // that list it by its label; `unresolved` lists it first in each
+            // pair.
             let select = |report: &Value| {
-                report["audit"]["members"]
+                let member = report["audit"]["members"]
                     .as_array()
                     .expect("member readings")
                     .iter()
                     .find(|member| member["commit"] == prepared.target.as_str())
                     .expect("requested member")
-                    .clone()
-            };
-            // The audit's finding keys that list the requested member by its
-            // label; `unresolved` lists it first in each pair.
-            let findings = |report: &Value| {
-                let member = select(report);
-                ["missing", "unexplained", "inconclusive", "unresolved"]
+                    .clone();
+                let findings = ["missing", "inconclusive", "unresolved"]
                     .into_iter()
                     .filter(|key| {
                         report["audit"][*key]
@@ -2039,12 +2027,11 @@ fn compare_prepared(prepared: &Prepared, mutant: &Mutant, consumer: Consumer, di
                             .iter()
                             .any(|entry| *entry == member["label"] || entry[0] == member["label"])
                     })
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                (member, findings)
             };
-            let head_findings = findings(&head);
-            let control_findings = findings(&control);
-            let head = select(&head);
-            let control = select(&control);
+            let (head, head_findings) = select(&head);
+            let (control, control_findings) = select(&control);
             assert_eq!(head["fork_point"], prepared.history.p1.as_str());
             assert_ne!(head["fork_point"], control["fork_point"]);
             assert_eq!(head["lost"], serde_json::json!([]));

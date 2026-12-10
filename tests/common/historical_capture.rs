@@ -19,15 +19,15 @@ use sha2::{Digest as _, Sha256};
 thread_local! {
     static CASE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     static HELD: RefCell<BTreeMap<u32, Pending>> = const { RefCell::new(BTreeMap::new()) };
+    /// Fixture directories kept past their own drop until their capture case
+    /// ends ([`retained`]). Kept per thread, as `CASE` is, so that cases of
+    /// one name on two threads never remove each other's.
+    static RETAINED: RefCell<Vec<Retained>> = const { RefCell::new(Vec::new()) };
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 static BINARIES: LazyLock<Mutex<BTreeMap<PathBuf, Value>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
-
-/// Fixture directories kept past their own drop until their capture case
-/// ends ([`retained`]).
-static RETAINED: Mutex<Vec<Retained>> = Mutex::new(Vec::new());
 
 /// A fixture directory [`retained`] keeps: where it is, what made it, and
 /// the capture case whose end records and removes it.
@@ -85,7 +85,7 @@ pub fn case<R>(name: &str, run: impl FnOnce() -> R) -> R {
     let root = CASE
         .with(|case| case.borrow().as_ref().map(|root| root.join(name)))
         .unwrap_or_else(|| {
-            std::env::var_os("KNIVES_TEST_CAPTURE_DIR").map_or_else(
+            process_root().map_or_else(
                 || {
                     temporary
                         .insert(
@@ -97,11 +97,7 @@ pub fn case<R>(name: &str, run: impl FnOnce() -> R) -> R {
                         .path()
                         .join(name)
                 },
-                |root| {
-                    PathBuf::from(root)
-                        .join(format!("process-{}", std::process::id()))
-                        .join(name)
-                },
+                |root| root.join(name),
             )
         });
     std::fs::create_dir_all(&root).expect("create case captures");
@@ -235,12 +231,7 @@ fn snapshot(cwd: &Path, config: &Path, home: &Path) -> Result<Value, String> {
         ],
         &mut reads,
     )?;
-    // Only this query uses exit 1 to mean no matching configuration entries.
-    if !(rewrites.status.success()
-        || (rewrites.status.code() == Some(1)
-            && rewrites.stdout.is_empty()
-            && rewrites.stderr.is_empty()))
-    {
+    if !config_answered(&rewrites) {
         return Err(format!(
             "cannot read rehearsal URL rewrites ({}): {}",
             rewrites.status,
@@ -635,15 +626,18 @@ impl Drop for RecordBeforeRemoval<'_> {
     }
 }
 
+/// This process's part of the persistent capture path: independent nextest
+/// processes share `KNIVES_TEST_CAPTURE_DIR`, each in its own `process-<pid>`.
+fn process_root() -> Option<PathBuf> {
+    std::env::var_os("KNIVES_TEST_CAPTURE_DIR")
+        .map(|root| PathBuf::from(root).join(format!("process-{}", std::process::id())))
+}
+
 /// Where this process keeps its repository records: a journal of each
 /// fixture directory [`retained`] keeps and each record taken, and one file
 /// per record. Records are kept only on the persistent capture path.
 fn records_root() -> Option<PathBuf> {
-    std::env::var_os("KNIVES_TEST_CAPTURE_DIR").map(|root| {
-        PathBuf::from(root)
-            .join(format!("process-{}", std::process::id()))
-            .join("repository-records")
-    })
+    process_root().map(|root| root.join("repository-records"))
 }
 
 /// Keep the fixture directory `temp` until the capture case it is made in
@@ -662,10 +656,7 @@ pub fn retained(mut temp: tempfile::TempDir, owner: &'static str) -> tempfile::T
     if let Err(error) = journal(&records, &line) {
         panic!("cannot journal fixture {}: {error}", root.display());
     }
-    RETAINED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(Retained { root, owner, case });
+    RETAINED.with_borrow_mut(|retained| retained.push(Retained { root, owner, case }));
     temp
 }
 
@@ -676,18 +667,13 @@ fn remove_retained(case: &Path) {
     let Some(records) = records_root() else {
         return;
     };
-    let ended = {
-        let mut retained = RETAINED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (ended, open): (Vec<Retained>, Vec<Retained>) = std::mem::take(&mut *retained)
-            .into_iter()
-            .partition(|entry| entry.case.as_deref() == Some(case));
-        *retained = open;
-        ended
-    };
+    let ended: Vec<Retained> = RETAINED.with_borrow_mut(|retained| {
+        retained
+            .extract_if(.., |entry| entry.case.as_deref() == Some(case))
+            .collect()
+    });
     for entry in ended.into_iter().rev() {
-        let outcome = match record(&entry.root, entry.owner, Some(case)) {
+        let outcome = match record(&records, &entry.root, entry.owner, Some(case)) {
             Ok(true) => std::fs::remove_dir_all(&entry.root).map_err(|error| error.to_string()),
             Ok(false) => Err("incomplete record, kept for the final scan".to_owned()),
             Err(error) => Err(error),
@@ -706,11 +692,11 @@ fn remove_retained(case: &Path) {
 /// Record each git directory at or below `root` before fixture code itself
 /// removes `root`, or objects in it.
 pub fn record_before_removal(root: &Path, owner: &str) {
-    if records_root().is_none() {
+    let Some(records) = records_root() else {
         return;
-    }
+    };
     let case = CASE.with(|case| case.borrow().clone());
-    if let Err(error) = record(root, owner, case.as_deref()) {
+    if let Err(error) = record(&records, root, owner, case.as_deref()) {
         fatal(&format!("cannot record {}: {error}", root.display()));
     }
 }
@@ -739,11 +725,10 @@ fn journal(records: &Path, line: &Value) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-/// Write one record of each git directory at or below `root`, read now, and
-/// journal it: whether every read succeeded. An error is a record or a
-/// journal line that could not be written.
-fn record(root: &Path, owner: &str, case: Option<&Path>) -> Result<bool, String> {
-    let records = records_root().ok_or("no persistent capture path")?;
+/// Write one record of each git directory at or below `root`, read now, in
+/// `records`, and journal it there: whether every read succeeded. An error
+/// is a record or a journal line that could not be written.
+fn record(records: &Path, root: &Path, owner: &str, case: Option<&Path>) -> Result<bool, String> {
     let mut errors = Vec::new();
     let mut directories = Vec::new();
     if let Err(error) = git_directories(root, &mut directories) {
@@ -762,13 +747,13 @@ fn record(root: &Path, owner: &str, case: Option<&Path>) -> Result<bool, String>
         "errors": errors, "repositories": repositories,
     });
     let bytes = serde_json::to_vec(&document).map_err(|error| error.to_string())?;
-    std::fs::create_dir_all(&records).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(records).map_err(|error| error.to_string())?;
     std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
     let line = json!({
         "event": "recorded", "root": root, "owner": owner, "record": path,
         "complete": complete,
     });
-    journal(&records, &line)?;
+    journal(records, &line)?;
     Ok(complete)
 }
 
@@ -843,13 +828,18 @@ fn repository(git_dir: &Path) -> Value {
 /// The machine and remotes `git_dir`'s own configuration names.
 fn configuration(git_dir: &Path) -> Result<Vec<u8>, String> {
     let output = record_git(git_dir, &CONFIGURATION, b"")?;
-    // Exit 1, saying nothing, is git's answer that no such key is set.
-    let unset = output.status.code() == Some(1) && output.stderr.is_empty();
-    if output.status.success() || unset {
+    if config_answered(&output) {
         Ok(output.stdout)
     } else {
         Err(format!("{}: {}", git_dir.display(), output.status))
     }
+}
+
+/// Whether a `git config` query answered: exit 0, or exit 1 saying nothing,
+/// git's answer that no entry matches.
+fn config_answered(output: &Output) -> bool {
+    output.status.success()
+        || (output.status.code() == Some(1) && output.stdout.is_empty() && output.stderr.is_empty())
 }
 
 /// [`record_git`]'s standard output where git exits 0; otherwise nothing,
@@ -876,24 +866,32 @@ fn record_git(git_dir: &Path, args: &[&str], input: &[u8]) -> Result<Output, Str
     use std::io::Write as _;
 
     let failed = |error: std::io::Error| format!("git {args:?} in {}: {error}", git_dir.display());
-    let mut child = Command::new("git")
-        .arg("--git-dir")
-        .arg(git_dir)
-        .args(args)
+    let mut command = Command::new("git");
+    command.arg("--git-dir").arg(git_dir).args(args);
+    if input.is_empty() {
+        return command.output().map_err(failed);
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(failed)?;
     let mut stdin = child.stdin.take().ok_or("git has no standard input")?;
-    std::thread::scope(|scope| {
+    let (written, output) = std::thread::scope(|scope| {
         let writer = scope.spawn(move || stdin.write_all(input));
-        let output = child.wait_with_output().map_err(failed);
-        let written = writer
-            .join()
-            .map_err(|_| "input writer panicked".to_owned());
-        written.and_then(|done| done.map_err(failed)).and(output)
-    })
+        let output = child.wait_with_output();
+        (writer.join(), output)
+    });
+    let written = written.map_err(|_| "input writer panicked".to_owned())?;
+    let output = output.map_err(failed)?;
+    // A git that failed has usually closed its standard input too: its own
+    // status and stderr, which `read_git` records, say why, not the broken
+    // pipe (the order of `src/ledger_git/run.rs`).
+    if output.status.success() {
+        written.map_err(failed)?;
+    }
+    Ok(output)
 }
 
 /// Each object `git cat-file --batch` printed in `batch`, a commit or a tag:

@@ -40,17 +40,18 @@ impl Lab {
 
     pub(crate) fn with_trunk(trunk: &str) -> Self {
         let temp = TempDir::new().expect("create lab directory");
-        Self::build(historical_capture::retained(temp, "lab"), trunk)
+        Self::build(temp, trunk)
     }
 
     /// [`Self::new`] in a directory under `parent`, so that one scan root
     /// (`HOME`) holds the checkouts of several labs, each its own fork.
     pub(crate) fn new_in(parent: &Path) -> Self {
         let temp = TempDir::new_in(parent).expect("create lab directory");
-        Self::build(historical_capture::retained(temp, "lab"), "main")
+        Self::build(temp, "main")
     }
 
     fn build(temp: TempDir, trunk: &str) -> Self {
+        let temp = historical_capture::retained(temp, "lab");
         let upstream = temp.path().join("upstream.git");
         let origin = temp.path().join("origin.git");
         let seed = temp.path().join("seed");
