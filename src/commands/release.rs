@@ -2843,9 +2843,9 @@ pub fn gather_members(
     let writes = EarlierWrites::read(opened, release.as_str(), ledger, published)?;
     let mut notes = Vec::new();
     let historical = if verify
-        && crate::release_model::recorded_write_events(ledger, release.as_str()).any(
-            |(event, _)| event.kind == Kind::Historical || event.inherited_predecessor.is_some(),
-        ) {
+        && crate::release_model::recorded_write_events(ledger, release.as_str())
+            .any(|(event, _)| crate::release_model::inherited_predecessor(event).is_some())
+    {
         let base = trunk
             .as_ref()
             .map(|trunk| members_base(opened, &commit, trunk))

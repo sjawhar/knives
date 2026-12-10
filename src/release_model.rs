@@ -1750,26 +1750,6 @@ pub fn recorded_write_members(event: &Entry, release: &str) -> Vec<CommitId> {
     event_members(event, |parent| parent.branches.contains(&carrier))
 }
 
-/// The members that the newest recorded write of `release` at `commit`
-/// records ([`recorded_write_members`]).
-///
-/// A withdrawn write is no such write ([`recorded_write_events`]). The
-/// members are its member parents, and each member it keeps without
-/// merging it as a parent, as the record of a release that merges one
-/// member onto its carrier keeps that carrier's recorded members
-/// (`; keeps <n> recorded member(s) it does not merge`), which the release
-/// holds through the carrier. `None` where no recorded write of the name is
-/// `commit`: no event records it yet.
-pub fn recorded_members_at(
-    entries: &[Entry],
-    release: &str,
-    commit: &CommitId,
-) -> Option<Vec<CommitId>> {
-    recorded_write_events(entries, release)
-        .find(|(_, write)| write.commit == *commit)
-        .map(|(event, _)| recorded_write_members(event, release))
-}
-
 /// The parent list that `event`, a cut or edit event, records.
 ///
 /// It is its recorded parents ([`Entry::parents`]), a carrier among them
@@ -3354,34 +3334,20 @@ pub fn read_release(
 /// plain commit would be moved, dropped or named stale, and a composition
 /// on it would leave out each plain commit between it and the release; no
 /// plain commit is ever a member or a parent of such a write.
-#[allow(
-    clippy::too_many_lines,
-    reason = "legacy and inherited membership must use the same scoped recorded-write view"
-)]
 pub fn read_release_in_hand(
     repo: &Repo,
     (ledger, release): (&[Entry], &str),
     (writes, commit): (&EarlierWrites, &CommitId),
     base: Option<&CommitId>,
 ) -> Result<ReleaseReading, jj::JjError> {
-    let mut plain_record = writes
-        .plain
-        .iter()
-        .find(|plain| plain.release.commit == *commit);
-    if plain_record.is_none() {
-        for plain in &writes.plain {
-            if plain.inherited_predecessor.is_some()
-                && repo.resolve_commit(plain.release.commit.as_str()).is_ok()
-                && repo
-                    .standing_rewrites_of(&plain.release.commit)?
-                    .contains(commit)
-            {
-                plain_record = Some(plain);
-                break;
-            }
-        }
-    }
-    if let Some(plain) = plain_record {
+    let plain_records = writes.plain.iter().map(|plain| {
+        (
+            plain,
+            &plain.release.commit,
+            plain.inherited_predecessor.is_some(),
+        )
+    });
+    if let Some(plain) = record_in_hand(repo, commit, plain_records)? {
         let members = plain_members(repo, (ledger, release), (writes, plain), base)?;
         return Ok(ReleaseReading {
             members,
@@ -3395,40 +3361,38 @@ pub fn read_release_in_hand(
         });
     }
     let mut reading = read_release(repo, (writes, commit))?;
-    let mut own = recorded_write_events(ledger, release).find(|(_, write)| write.commit == *commit);
-    if own.is_none() {
-        for (event, write) in recorded_write_events(ledger, release) {
-            if (event.kind == Kind::Historical || event.inherited_predecessor.is_some())
-                && repo.resolve_commit(write.commit.as_str()).is_ok()
-                && repo.standing_rewrites_of(&write.commit)?.contains(commit)
-            {
-                own = Some((event, write));
-                break;
-            }
-        }
-    }
-    let mut predecessor = own
-        .as_ref()
-        .and_then(|(event, _)| inherited_predecessor(event));
+    let events: Vec<(&Entry, RecordedWrite)> = recorded_write_events(ledger, release).collect();
+    let own = record_in_hand(
+        repo,
+        commit,
+        events.iter().map(|(event, write)| {
+            (
+                *event,
+                &write.commit,
+                inherited_predecessor(event).is_some(),
+            )
+        }),
+    )?;
+    let mut predecessor = own.and_then(inherited_predecessor);
     if own.is_none() && predecessor.is_none() {
-        predecessor = recorded_write_events(ledger, release)
+        predecessor = events
+            .iter()
             .filter(|(_, write)| reading.carriers.contains(&write.commit))
             .find_map(|(event, _)| inherited_predecessor(event));
     }
     if let Some(predecessor) = &predecessor {
         repo.resolve_commit(predecessor.as_str())?;
     }
-    let candidates = match &own {
-        Some((event, _)) => recorded_write_members(event, release),
+    let candidates = match own {
+        Some(event) => recorded_write_members(event, release),
         None => listed_by_carriers(repo, (ledger, release), &reading.carriers, base)?,
     };
     // A rewrite preserves the written carrier's declared membership. This is
     // a listing reference, not an invented parent of the rewritten commit.
     let recorded_carriers: Vec<_> = own
-        .as_ref()
         .filter(|_| predecessor.is_some())
         .into_iter()
-        .flat_map(|(event, _)| recorded_write_parents(event))
+        .flat_map(recorded_write_parents)
         .filter(|parent| !candidates.contains(parent))
         .collect();
     let mut kept: Vec<CommitId> = Vec::new();
@@ -3465,6 +3429,32 @@ pub fn read_release_in_hand(
     reading.members.extend(kept);
     reading.inherited_predecessor = predecessor;
     Ok(reading)
+}
+
+/// The record of the release in hand at `commit` among `records`, each a
+/// record beside the commit it records and whether it keeps an inherited
+/// predecessor ([`inherited_predecessor`]): the first at `commit`; else the
+/// first that keeps one, whose commit this repository holds and that
+/// `commit` stands for as a rewrite ([`Repo::standing_rewrites_of`]), as a
+/// member rewrite after a Historical record moves the release
+/// ([`read_release_in_hand`]). `None` where no record is either.
+fn record_in_hand<'c, T>(
+    repo: &Repo,
+    commit: &CommitId,
+    records: impl Iterator<Item = (T, &'c CommitId, bool)> + Clone,
+) -> Result<Option<T>, jj::JjError> {
+    if let Some((record, _, _)) = records.clone().find(|(_, at, _)| *at == commit) {
+        return Ok(Some(record));
+    }
+    for (record, at, inherited) in records {
+        if inherited
+            && repo.resolve_commit(at.as_str()).is_ok()
+            && repo.standing_rewrites_of(at)?.contains(commit)
+        {
+            return Ok(Some(record));
+        }
+    }
+    Ok(None)
 }
 
 /// Editable members of a recorded release of plain commits
