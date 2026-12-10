@@ -2390,7 +2390,7 @@ fn assert_recorded_composition<'a>(
 /// (`prepared.args[2]`): the ledger's newest event, which the cut appended,
 /// an ordinary event of the release whose first evidence is the subject. It
 /// lists the subject's members, M1 and M2, then P2, its carrier (`cut_event`
-/// in src/release_cut.rs).
+/// in `src/release_cut.rs`).
 fn assert_recorded_subject(prepared: &Prepared, before: &BTreeMap<PathBuf, Vec<u8>>) {
     let history = &prepared.history;
     let entries = ledger_entries(&history.home);
