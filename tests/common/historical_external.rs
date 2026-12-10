@@ -1806,7 +1806,7 @@ fn compare_prepared(prepared: &Prepared, mutant: &Mutant, consumer: Consumer, di
                 "{control_text}"
             );
         }
-        Consumer::Audit | Consumer::Adopt | Consumer::Include => {
+        Consumer::Audit | Consumer::Include => {
             assert!(
                 control_text.contains(M1) && control_text.contains("fix.txt"),
                 "{control_text}"
@@ -1814,6 +1814,86 @@ fn compare_prepared(prepared: &Prepared, mutant: &Mutant, consumer: Consumer, di
             assert!(
                 control_text.contains("predecessor retained fix"),
                 "{control_text}"
+            );
+        }
+        // Unpinned, the control charges P1's fix.txt line to M1, and the adopt
+        // reporter summarizes that whole-file loss without the line's text.
+        Consumer::Adopt => {
+            assert!(
+                control_text.contains(M1) && control_text.contains("fix.txt"),
+                "{control_text}"
+            );
+            let p1 = prepared.history.p1.as_str();
+            let reading = format!("{M1}: read from historical predecessor {p1}");
+            assert!(
+                head_text.contains(&reading) && !control_text.contains(&reading),
+                "only the head reads {M1} from P1 {p1}:\n{head_text}\n{control_text}"
+            );
+            let work = prepared.history.lab.work_path();
+            let first_parent = format!("{p1}^1");
+            let diff = lab::git_output(
+                work,
+                [
+                    "diff",
+                    "--no-color",
+                    "--unified=0",
+                    &first_parent,
+                    p1,
+                    "--",
+                    "fix.txt",
+                ],
+            );
+            let added: Vec<&str> = diff
+                .lines()
+                .skip_while(|line| !line.starts_with("@@"))
+                .filter_map(|line| line.strip_prefix('+'))
+                .filter(|line| !line.trim().is_empty())
+                .collect();
+            assert!(
+                !added.is_empty(),
+                "P1 must add a fix.txt line over its first parent: {diff}"
+            );
+            let tip = prepared.history.m1.as_str();
+            let range = lab::git_output(work, ["diff", "--no-color", p1, tip, "--", "fix.txt"]);
+            assert!(
+                range.is_empty(),
+                "{M1}'s own range must add no fix.txt line: {range}"
+            );
+            let resolution = lab::file_at_revision(&prepared.history.lab, RELEASE, "fix.txt");
+            assert!(
+                !resolution.lines().any(|line| added.contains(&line)),
+                "the adopted fix.txt must hold none of {added:?}: {resolution:?}"
+            );
+            let n = added.len();
+            let commit = commit_at(&prepared.history.lab, RELEASE);
+            let (_, parents) = git_facts(&prepared.history.lab, &commit);
+            let entries = ledger_entries(&prepared.history.home);
+            let recorded = assert_recorded_composition(&entries, &commit, &parents);
+            assert_new_entry_file(&prepared.history, recorded, &before);
+            let fix: Vec<_> = recorded_losses(&recorded.text)
+                .into_iter()
+                .filter(|&(_, _, _, file)| file == "fix.txt")
+                .collect();
+            assert_eq!(
+                fix,
+                [(M1, n, n, "fix.txt")],
+                "the recorded adoption must charge {M1} all {n} of P1's fix.txt lines: {}",
+                recorded.text
+            );
+            let absent = " added line(s) of fix.txt absent from the resolution";
+            let summary = format!("!! {M1}: {n} of {n}{absent}");
+            assert!(
+                control_text
+                    .lines()
+                    .any(|line| line.trim().starts_with(&summary)),
+                "the control must summarize {M1}'s whole fix.txt loss: {control_text}"
+            );
+            let charged = format!("{M1}: ");
+            assert!(
+                !head_text
+                    .lines()
+                    .any(|line| line.contains(&charged) && line.contains(absent)),
+                "the head must charge {M1} no fix.txt loss: {head_text}"
             );
         }
         Consumer::Drop => {
@@ -2233,6 +2313,35 @@ fn line_charges(rendered: &str) -> Vec<&str> {
         .filter(|line| line.contains("added line lost") || line.contains("removed line put back"))
         .map(str::trim)
         .collect()
+}
+
+/// The member losses an adopt event's text records, as `adopted_text` in
+/// `src/release_adopt.rs` writes them: after `added lines absent: `, items
+/// `<member> <lost> of <counted> in <file>` joined by `, `, up to the next
+/// `;` or the line's end.
+fn recorded_losses(body: &str) -> Vec<(&str, usize, usize, &str)> {
+    let mut losses = Vec::new();
+    for line in body.lines() {
+        let Some((_, rest)) = line.split_once("added lines absent: ") else {
+            continue;
+        };
+        let listed = rest.split_once(';').map_or(rest, |(items, _)| items);
+        for item in listed.split(", ") {
+            let Some(parsed) = recorded_loss(item) else {
+                panic!("an unreadable recorded loss {item:?} in {body:?}");
+            };
+            losses.push(parsed);
+        }
+    }
+    losses
+}
+
+/// One `<member> <lost> of <counted> in <file>` item of [`recorded_losses`].
+fn recorded_loss(item: &str) -> Option<(&str, usize, usize, &str)> {
+    let (member_lost, tail) = item.split_once(" of ")?;
+    let (member, lost) = member_lost.rsplit_once(' ')?;
+    let (counted, file) = tail.split_once(" in ")?;
+    Some((member, lost.parse().ok()?, counted.parse().ok()?, file))
 }
 
 fn assert_ineligible_outcome(
