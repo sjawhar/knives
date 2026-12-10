@@ -198,7 +198,7 @@ impl ReleaseInHand {
     /// members an edit reads against their listing references
     /// ([`inherited_edit_losses`]).
     fn unmerged(&self) -> &[CommitId] {
-        &self.parents[self.merged..]
+        self.parents.get(self.merged..).unwrap_or_default()
     }
 
     /// The release's name for a terminal line: a name read from the
