@@ -62,6 +62,3 @@ This is not a universal ref-write fence. If the entry arrives between recording
 passes, a retention ref can already have been pushed. The confirming pass
 refuses without a successful event or named-bookmark move. That retained ref
 is unrecorded; transport, maintenance and tracking retain their actual semantics.
-Before release, run the [actual-binary probes](releases.md#historical-recording-compatibility-probes).
-No capability release establishes recovery of a real history or authorizes a
-loss override.

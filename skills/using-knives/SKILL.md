@@ -50,8 +50,6 @@ This is not a universal ref-write fence. A Historical entry arriving between
 passes can leave a pushed retention ref. Confirmation refuses without a
 successful composition event or named-bookmark move. Treat that ref as
 unrecorded. Transport, maintenance and tracking keep their actual semantics.
-Run the [actual-binary probes](references/releases.md#historical-recording-compatibility-probes)
-before release; source inspection is not compatibility proof.
 
 
 ## Which reference to read

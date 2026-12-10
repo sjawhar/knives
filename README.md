@@ -859,9 +859,6 @@ If it arrives between passes, a retention ref may already have been pushed.
 The confirming pass refuses without a successful composition event or a named
 bookmark move. The remote can retain that unrecorded ref. A ref alone records
 no composition. Transport, maintenance and tracking retain their own semantics.
-Actual older-binary probes, not source inspection, are required before release.
-The reproducible probe commands are in
-[releases.md](skills/using-knives/references/releases.md#historical-recording-compatibility-probes).
 
 
 ## For agents
