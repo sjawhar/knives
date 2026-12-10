@@ -455,8 +455,8 @@ pub(crate) fn run_release(
             return Ok(Exit::Incomplete);
         }
         // `--corrects` withdraws a recorded write the publish remote never
-        // held, with each earlier write it replaces that the publish remote
-        // never held either ([`correction`]). Every read below reads the
+        // held, with each earlier write below it that the correction can
+        // withdraw too ([`correction`]). Every read below reads the
         // ledger with the withdrawals in it; they are written only with the
         // record that follows them.
         let withdrawals = match corrects {
@@ -1647,7 +1647,7 @@ fn requested_cut<'a>(
 /// publish remote never held, which `cut --corrects` writes just before the
 /// event that records the branch's published commit in its place
 /// ([`knives::release_model::Withdrawn`]): one for the write it names, and
-/// one for each earlier write that write replaces ([`correction`]).
+/// one for each earlier write withdrawn with it ([`correction`]).
 struct Withdrawal {
     /// The fixed branch.
     name: String,
@@ -1835,11 +1835,13 @@ impl Withdrawal {
 /// nothing, and one clone never withdraws another clone's live write.
 ///
 /// With WRITE it withdraws each earlier write that WRITE replaces, directly
-/// or through another adopt, and that the publish remote never held
-/// ([`replaced_writes`]). Withdrawn alone, WRITE would leave the write it
-/// replaced as the newest recorded write; no clone of the fork holds a
-/// commit that an adopt replaced and nobody pushed, so no cut there could
-/// be held against it, and the record would be refused.
+/// or through the writes below it, and that the publish remote never held
+/// ([`replaced_writes`]): each write an `adopt` names, whether or not this
+/// repository holds it, and each write the chain steps to below an edit by
+/// `include`, `drop`, `advance` or `rebase` that this repository holds and
+/// abandoned. Withdrawn alone, WRITE would leave such a write as the newest
+/// recorded write, and the record would be refused. Any other write ends
+/// the chain and stays recorded.
 ///
 /// Each refusal of a write that this clone did not abandon says how to
 /// keep it, and the way on without it, each by a command that works in
@@ -2124,24 +2126,40 @@ impl CorrectionWords<'_> {
     }
 }
 
-/// The recorded writes of `name`, a fixed branch, that its newest recorded
-/// write in `ledger` replaces, directly or through another adopt, and that
-/// `published`, the publish remote's commit of the branch, never held: what
-/// `cut --corrects` withdraws with the newest write, the newest first, each
-/// beside its event.
+/// The recorded writes of `name`, a fixed branch, that `cut --corrects`
+/// withdraws with its newest recorded write in `ledger`: each earlier write
+/// that the newest write replaces, directly or through the writes below it,
+/// and that `published`, the publish remote's commit of the branch, never
+/// held, the newest first, each beside its event.
 ///
 /// An `adopt` event names the write it replaces
 /// ([`knives::release_model::adopt_replaces`]): the newest recorded write
 /// older than the adopt, in the order of `ledger`
 /// ([`knives::release_model::order_writes_by_history`]), whose commit begins
-/// as the event says. The chain goes on from that write's own event. It ends
-/// after a write whose event names none, a cut or an edit by `include`,
-/// `drop`, `advance` or `rebase`; where no older recorded write is the one
-/// an event names; and before a write this repository holds that
-/// `published` holds ([`published_holds`]), which stays recorded. A write
-/// this repository does not hold is in no history it holds, `published`'s
-/// among them, so it is withdrawn. A commit recorded twice, as an adopt of
-/// an older recorded write is, is withdrawn once, by its commit
+/// as the event says. That write is withdrawn whether or not this
+/// repository holds its commit: a write this repository does not hold is in
+/// no history it holds, `published`'s among them.
+///
+/// Below an edit by `include`, `drop`, `advance` or `rebase`
+/// ([`knives::release_model::composes_afresh`]), the chain steps to the next
+/// older recorded write in that order. Nothing proves that write is the one
+/// the edit was made on: another clone's write can sit between them in the
+/// ledger, and an edit can be made on an older write than the newest. So a
+/// write reached by that step is withdrawn only where this repository holds
+/// it and its operation log shows it abandoned here
+/// ([`knives::jj::Repo::local_abandonment`]), as `cut --corrects` requires
+/// of the newest write. Any other write ends the chain and stays recorded:
+/// another clone's write, one this clone still keeps visible, or one whose
+/// abandonment the walk cannot show. The composition gate then holds the
+/// record against it as the newest write.
+///
+/// The chain goes on from each withdrawn write's own event. It ends after a
+/// write whose event is neither an `adopt` that names a write nor such an
+/// edit, a cut among them; where no older recorded write is the one an
+/// `adopt` names, or no older write is left; and before a write this
+/// repository holds that `published` holds ([`published_holds`]), which
+/// stays recorded. A commit recorded twice, as an adopt of an older recorded
+/// write is, is withdrawn once, by its commit
 /// ([`knives::release_model::Withdrawn`]).
 fn replaced_writes<'a>(
     opened: &knives::jj::Repo,
@@ -2158,12 +2176,28 @@ fn replaced_writes<'a>(
         return Ok(Vec::new());
     };
     let mut chain = Vec::<(&knives::ledger::Entry, knives::release_model::RecordedWrite)>::new();
-    // Each search goes on from the adopt, so only an older write answers.
-    while let Some(replaced) = knives::release_model::adopt_replaces(link, name)
-        && let Some((event, write)) = writes.find(|(_, older)| older.commit.short() == replaced)
-    {
-        if opened.resolve_commit(write.commit.as_str()).is_ok()
-            && published_holds(opened, &write.commit, published)?
+    // Each search goes on from the last write reached, so only an older
+    // write answers.
+    loop {
+        let (replaced, stepped) = match knives::release_model::adopt_replaces(link, name) {
+            Some(prefix) => (
+                writes.find(|(_, older)| older.commit.short() == prefix),
+                false,
+            ),
+            None if knives::release_model::composes_afresh(link) => (writes.next(), true),
+            None => break,
+        };
+        let Some((event, write)) = replaced else {
+            break;
+        };
+        let held = opened.resolve_commit(write.commit.as_str()).is_ok();
+        if held && published_holds(opened, &write.commit, published)? {
+            break;
+        }
+        // A write reached by a step, not by an adopt's name, is withdrawn
+        // only where this clone holds it and abandoned it.
+        if stepped
+            && (!held || opened.local_abandonment(&write.commit)? != LocalAbandonment::Abandoned)
         {
             break;
         }

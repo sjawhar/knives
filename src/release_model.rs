@@ -2031,8 +2031,10 @@ pub fn adopted_fix_replaces<'a>(entry: &'a Entry, release: &str) -> Option<&'a s
 /// what the event's delta says after `adopted: replaces the recorded <kind> `,
 /// up to the `; ` that ends it. `cut --corrects` follows it from the adopt
 /// it withdraws to the write that adopt replaced, and so on down the chain.
-/// `None` for every other event: a cut, and an edit by `include`, `drop`,
-/// `advance` or `rebase`, name no write they replace.
+/// `None` for every other event, a cut and an edit by `include`, `drop`,
+/// `advance` or `rebase` among them: below such an edit `cut --corrects`
+/// steps to the next older recorded write instead, which it withdraws only
+/// where this clone holds it and abandoned it ([`composes_afresh`]).
 pub fn adopt_replaces<'a>(entry: &'a Entry, release: &str) -> Option<&'a str> {
     let replaced = adopt_replaced_text(entry, release)?;
     let (commit, _) = replaced.split_once("; ").unwrap_or((replaced, ""));
@@ -2289,13 +2291,14 @@ fn adopt_replaced_text<'a>(entry: &'a Entry, release: &str) -> Option<&'a str> {
 }
 
 /// Whether `event`, the event of a recorded write, records an edit that
-/// composes the release afresh from its members: an `include`, a `drop`
-/// (`rebase`'s drop of landed members among them), an `advance` or a
-/// `rebase`, whose delta begins `included `, `dropped `, `advanced ` or
-/// `rebased `. A cut and an `adopt` compose nothing afresh: a cut records
-/// its parents, and an `adopt` records a commit finished by hand
-/// ([`CompositionBaseline::left_out`]).
-fn composes_afresh(event: &Entry) -> bool {
+/// composes the release afresh from its members.
+///
+/// Such an edit is an `include`, a `drop` (`rebase`'s drop of landed members
+/// among them), an `advance` or a `rebase`, whose delta begins `included `,
+/// `dropped `, `advanced ` or `rebased `. A cut and an `adopt` compose
+/// nothing afresh: a cut records its parents, and an `adopt` records a
+/// commit finished by hand ([`CompositionBaseline::left_out`]).
+pub fn composes_afresh(event: &Entry) -> bool {
     event
         .text
         .strip_prefix("edited ")
