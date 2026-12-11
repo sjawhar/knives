@@ -340,18 +340,22 @@ impl<'l> PublishedNotes<'l> {
         })
     }
 
+    fn names_evidence(evidence: &str, commit: &CommitId) -> bool {
+        let evidence = evidence.trim();
+        evidence.len() >= 7
+            && evidence
+                .chars()
+                .all(|character| character.is_ascii_hexdigit())
+            && commit
+                .as_str()
+                .get(..evidence.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(evidence))
+    }
+
     fn names(note: &Entry, commit: &CommitId) -> bool {
-        note.evidence.iter().any(|evidence| {
-            let evidence = evidence.trim();
-            evidence.len() >= 7
-                && evidence
-                    .chars()
-                    .all(|character| character.is_ascii_hexdigit())
-                && commit
-                    .as_str()
-                    .get(..evidence.len())
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(evidence))
-        })
+        note.evidence
+            .iter()
+            .any(|evidence| Self::names_evidence(evidence, commit))
     }
 
     /// Keep the notes that are evidence for these commits, without another
@@ -372,6 +376,46 @@ impl<'l> PublishedNotes<'l> {
     /// every release scheme, a fixed release branch included: a tag is on it
     /// ([`Repo::tags_on`], read first), or one of these notes names it.
     pub fn tag_or_note_publishes(
+        &self,
+        repo: &Repo,
+        commit: &CommitId,
+    ) -> Result<bool, crate::jj::JjError> {
+        Ok(!repo.tags_on(commit)?.is_empty() || self.note_publishes(commit))
+    }
+}
+
+/// Owned evidence strings of `record: published` notes for one release, read
+/// once on the first supersession fallback for that release. Owning only these
+/// strings keeps [`CompositionBaseline`]'s cache free of the ledger borrow
+/// lifetime so [`CompositionBaseline`] stays covariant; ordinary
+/// [`PublishedNotes`] callers keep borrowing the ledger with no copy.
+#[derive(Debug)]
+pub(crate) struct CachedPublishedNotes(Vec<String>);
+
+impl CachedPublishedNotes {
+    /// Read `release`'s `record: published` notes from `ledger` through
+    /// [`PublishedNotes::read`] and retain only their evidence strings.
+    pub(crate) fn read(ledger: &[Entry], release: &str) -> Self {
+        Self(
+            PublishedNotes::read(ledger, release)
+                .0
+                .into_iter()
+                .flat_map(|note| note.evidence.iter().cloned())
+                .collect(),
+        )
+    }
+
+    /// Whether one of these cached notes names `commit` by the single
+    /// [`PublishedNotes`] evidence rule.
+    pub(crate) fn note_publishes(&self, commit: &CommitId) -> bool {
+        self.0
+            .iter()
+            .any(|evidence| PublishedNotes::names_evidence(evidence, commit))
+    }
+
+    /// Whether `commit` is published by a tag ([`Repo::tags_on`], read first)
+    /// or by one of these cached notes.
+    pub(crate) fn tag_or_note_publishes(
         &self,
         repo: &Repo,
         commit: &CommitId,
@@ -3002,6 +3046,7 @@ pub fn render_members(report: &MembersReport) -> String {
         lines.push(format!("- {} {description}", member.commit.short()));
     }
     if let Some(audit) = &report.audit {
+        lines.extend(audit.supersessions.lines());
         for name in &audit.carried {
             lines.push(carried_row(name, CarriedFrom::Followed));
         }
@@ -4970,6 +5015,12 @@ pub struct CutAudit {
     /// Evidence lines for members read through a proven stand-in.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stand_ins: Vec<String>,
+    /// Typed transient evidence for the qualified same-name fallbacks used.
+    #[serde(skip_serializing_if = "SupersessionEvidence::is_empty")]
+    pub supersessions: SupersessionEvidence,
+    /// The exact reference selected by the audit's member reader.
+    #[serde(skip)]
+    pub references: Vec<(CommitId, ListingReference)>,
     /// Each member's own lines against the cut, carried or not, each from its
     /// fork point with the upstream trunk ([`audit_cut`]): what the cut
     /// lacks of them, and the lines it holds only by their words.
@@ -5414,32 +5465,19 @@ pub fn audit_cut(
         // instead (`context.forward_members`): the newest recorded write
         // that lists it, so a line that write already lacked is carried
         // forward whichever write the subject follows. Where this repository
-        // does not hold that write, only the seven-condition stand-in rule
-        // can prove a held reference; otherwise a lacking member is unread.
-        let mut unread = None;
-        if matches!(lines.reading, Reading::Missing | Reading::Inconclusive) {
-            let reference = context
-                .forward_members
-                .map(|baseline| member_reference(&opened, baseline, tip))
-                .transpose()?;
-            let from = match reference {
-                None => context.previous,
-                Some(MemberReference::Held(write)) => Some(&write.commit),
-                Some(MemberReference::StandIn(stand_in)) => {
-                    audit.stand_ins.push(stand_in_line(tip, stand_in));
-                    Some(&stand_in.held.commit)
-                }
-                Some(MemberReference::Absent(write)) => {
-                    unread = Some(write.commit.clone());
-                    None
-                }
-                Some(MemberReference::AbsentNewest(_) | MemberReference::Unlisted) => None,
-            };
-            if let Some(from) = from
-                && opened.is_ancestor(tip, from)?
-            {
-                lines.carry_forward(&opened.member_lines(name, (&base, tip), from)?);
-            }
+        // does not hold that write, only the seven-condition stand-in rule or
+        // a later published write of its name ([`member_reference`]) can
+        // prove a held reference or the zero outcome; otherwise a lacking
+        // member is unread.
+        let (from, unread) = if matches!(lines.reading, Reading::Missing | Reading::Inconclusive) {
+            audit_reference(&opened, (tip, &context), &mut audit)?
+        } else {
+            (None, None)
+        };
+        if let Some(from) = from
+            && opened.is_ancestor(tip, from)?
+        {
+            lines.carry_forward(&opened.member_lines(name, (&base, tip), from)?);
         }
         let overlaps = if lines.reading == Reading::Missing {
             read_overlaps(&opened, (tip, &base), members, &mut lines)?
@@ -5483,6 +5521,50 @@ pub fn audit_cut(
             .collect();
     }
     Ok(audit)
+}
+
+/// What [`audit_cut`] carries the lines of `tip`, a member that lacks a
+/// line, forward from, and the write it is unread against: `context.previous`,
+/// or with `context.forward_members` the member's own reference
+/// ([`member_reference`]), whose listing, stand-in and same-name
+/// supersession evidence join `audit`. Supersession's zero outcome carries
+/// nothing forward and leaves the member missing, never unread.
+fn audit_reference<'a>(
+    opened: &Repo,
+    (tip, context): (&CommitId, &AuditContext<'a>),
+    audit: &mut CutAudit,
+) -> Result<(Option<&'a CommitId>, Option<CommitId>), jj::JjError> {
+    let Some(baseline) = context.forward_members else {
+        return Ok((context.previous, None));
+    };
+    let reference = member_reference(opened, baseline, tip)?;
+    if let Some(write) = reference.listing() {
+        audit
+            .references
+            .push((tip.clone(), ListingReference::of(write)));
+    }
+    Ok(match reference {
+        MemberReference::Held(write) => (Some(&write.commit), None),
+        MemberReference::StandIn(stand_in) => {
+            audit.stand_ins.push(stand_in_line(tip, stand_in));
+            (Some(&stand_in.held.commit), None)
+        }
+        MemberReference::Absent(write) => (None, Some(write.commit.clone())),
+        MemberReference::Superseded(resolved) => {
+            let effective = resolved.effective;
+            audit.supersessions.record(tip, resolved);
+            match effective {
+                EffectiveReference::Held(write) => (Some(&write.commit), None),
+                EffectiveReference::StandIn(stand_in) => {
+                    audit.stand_ins.push(stand_in_line(tip, stand_in));
+                    (Some(&stand_in.held.commit), None)
+                }
+                EffectiveReference::Absent(write) => (None, Some(write.commit.clone())),
+                EffectiveReference::Zero => (None, None),
+            }
+        }
+        MemberReference::AbsentNewest(_) | MemberReference::Unlisted => (None, None),
+    })
 }
 
 /// Where the own change of the member at `tip` starts in a subject with
@@ -6001,6 +6083,9 @@ pub struct LostMember {
     pub member: RecordedMember,
     /// The actual newest listing write used for carry-forward, not the loss point.
     pub reference: Option<ListingReference>,
+    /// This member's line comparison used qualified same-name supersession.
+    /// Only an accepted line loss with this provenance adds a loss reference.
+    pub supersession: bool,
     /// Each line, or path, of the member that the subject lacks and that
     /// the write it was read against held ([`Lost::carried_forward`]), in
     /// the reading's order.
@@ -6013,7 +6098,7 @@ pub struct LostMember {
 /// The newest recorded write that lists a member, with its release: what
 /// the member's lines are read against
 /// ([`CompositionBaseline::listing_write`], [`read_against_text`]).
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListingReference {
     /// The write's release, a ledger entry's subject.
     pub release: String,
@@ -6027,6 +6112,139 @@ impl ListingReference {
         Self {
             release: write.name.clone(),
             write: write.as_write(),
+        }
+    }
+}
+
+/// Report data only, never a ledger event: qualified W/R/P identities,
+/// deduplicated by release and full W, and each member's effective reference.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SupersessionEvidence {
+    pub superseded: Vec<crate::release_model::PublishedSupersession>,
+    pub references: Vec<SupersessionReading>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SupersessionReading {
+    pub member: CommitId,
+    pub listing: CommitId,
+    pub reference: SupersessionReference,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub enum SupersessionReference {
+    Held { release: String, commit: CommitId },
+    Unread { release: String, commit: CommitId },
+    Zero,
+}
+
+impl SupersessionEvidence {
+    pub const fn is_empty(&self) -> bool {
+        self.superseded.is_empty()
+    }
+
+    pub fn extend_writes(
+        &mut self,
+        writes: impl IntoIterator<Item = crate::release_model::PublishedSupersession>,
+    ) {
+        for write in writes {
+            if !self
+                .superseded
+                .iter()
+                .any(|seen| seen.release == write.release && seen.write == write.write)
+            {
+                self.superseded.push(write);
+            }
+        }
+    }
+
+    pub fn extend(&mut self, other: Self) {
+        self.extend_writes(other.superseded);
+        for reading in other.references {
+            if !self.references.contains(&reading) {
+                self.references.push(reading);
+            }
+        }
+    }
+
+    pub fn record(&mut self, member: &CommitId, resolved: SupersededReference<'_>) {
+        let reference = match resolved.effective {
+            EffectiveReference::Held(write) => SupersessionReference::Held {
+                release: write.name.clone(),
+                commit: write.commit.clone(),
+            },
+            EffectiveReference::StandIn(stand_in) => SupersessionReference::Held {
+                release: stand_in.held.name.clone(),
+                commit: stand_in.held.commit.clone(),
+            },
+            EffectiveReference::Absent(write) => SupersessionReference::Unread {
+                release: write.name.clone(),
+                commit: write.commit.clone(),
+            },
+            EffectiveReference::Zero => SupersessionReference::Zero,
+        };
+        self.extend_writes(resolved.skipped);
+        let reading = SupersessionReading {
+            member: member.clone(),
+            listing: resolved.listing.commit.clone(),
+            reference,
+        };
+        if !self.references.contains(&reading) {
+            self.references.push(reading);
+        }
+    }
+
+    pub fn used_for(&self, member: &CommitId) -> bool {
+        self.references
+            .iter()
+            .any(|reading| reading.member == *member)
+    }
+
+    /// The one formatter used by cut, audit, edit, adopt and correction.
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self
+            .superseded
+            .iter()
+            .map(|write| {
+                format!(
+                    "  {}: recorded write {} superseded by published {} on the same release",
+                    inline_human_text(&write.release),
+                    inline_human_text(write.write.short()),
+                    inline_human_text(write.published.short()),
+                )
+            })
+            .collect();
+        for reading in &self.references {
+            let member = inline_human_text(reading.member.short());
+            lines.push(match &reading.reference {
+                SupersessionReference::Held { release, commit } => format!(
+                    "  {member}: effective reference {} of {}",
+                    inline_human_text(commit.short()),
+                    inline_human_text(release),
+                ),
+                SupersessionReference::Unread { release, commit } => format!(
+                    "  {member}: unread older reference {} of {}",
+                    inline_human_text(commit.short()),
+                    inline_human_text(release),
+                ),
+                SupersessionReference::Zero => {
+                    format!("  {member}: zero carried-forward lines: no older listing reference")
+                }
+            });
+        }
+        lines
+    }
+}
+
+/// Preserve a writer's references and append only accepted lost members
+/// whose own comparison used qualified supersession.
+pub fn append_supersession_losses<'a>(
+    references: &mut Vec<CommitId>,
+    lost: impl IntoIterator<Item = &'a LostMember>,
+) {
+    for lost in lost {
+        if lost.supersession && !references.contains(&lost.member.commit) {
+            references.push(lost.member.commit.clone());
         }
     }
 }
@@ -6090,6 +6308,8 @@ pub struct CompositionCheck {
     pub unread: Vec<UnreadMember>,
     /// Evidence lines for members read through a proven stand-in.
     pub stand_ins: Vec<String>,
+    /// Typed evidence for every qualified reference or structural fallback.
+    pub supersessions: SupersessionEvidence,
     /// The recorded members that the subject lacks a line of, that no member
     /// of the release being checked is, stands for or holds, and whose drop
     /// nothing here proves, as whether a write left each out needs a member
@@ -6769,7 +6989,8 @@ pub struct CompositionDelta<'a> {
 /// A member that lacks a line where this repository does not hold that
 /// write, and that write is not the newest one, is unread
 /// ([`CompositionCheck::unread`]) unless the stand-in rule proves its
-/// composition. A recorded commit this repository cannot resolve counts as dropped:
+/// composition or a later published write of its name supersedes it
+/// ([`MemberReference::Superseded`]). A recorded commit this repository cannot resolve counts as dropped:
 /// unverifiable must not read as carried. So does the newest write itself:
 /// a subject held against a write this repository does not hold is refused
 /// ([`CompositionCheck::absent_write`]), never held to less.
@@ -6817,7 +7038,13 @@ pub fn uncarried_recorded_members(
             successors.push(repo.change_id_of(member.as_str())?);
         }
     }
-    for member in delta.baseline.members() {
+    let (additional, qualified) = delta.baseline.superseded_obligations(repo, |member| {
+        Ok(!delta.parents.contains(member)
+            && (repo.resolve_commit(member.as_str()).is_err()
+                || !successors.contains(&repo.change_id_of(member.as_str())?)))
+    })?;
+    check.supersessions.extend_writes(qualified);
+    for member in delta.baseline.members().chain(&additional) {
         if delta.parents.contains(member) {
             continue;
         }
@@ -6941,7 +7168,7 @@ fn read_lacking_member(
     check: &mut CompositionCheck,
 ) -> anyhow::Result<Option<(RecordedMember, MemberLines)>> {
     let baseline = delta.baseline;
-    match ledger_drop(repo, delta, member)? {
+    match ledger_drop(repo, delta, member, &mut check.supersessions)? {
         LedgerDrop::NoDrop => {}
         LedgerDrop::Drop => {
             check.removed.push(member.clone());
@@ -6961,35 +7188,42 @@ fn read_lacking_member(
         }
     }
     let reference = read_against_reference(repo, baseline, (member, base), &mut lines)?;
-    let listing = match &reference {
-        MemberReference::Held(write)
-        | MemberReference::Absent(write)
-        | MemberReference::AbsentNewest(write) => Some(*write),
-        MemberReference::StandIn(stand_in) => Some(stand_in.listing),
-        MemberReference::Unlisted => None,
-    };
-    if let Some(write) = listing {
+    if let Some(write) = reference.listing() {
         check
             .references
             .push((member.clone(), ListingReference::of(write)));
     }
-    match reference {
-        MemberReference::Absent(write) => {
-            check.unread.push(UnreadMember {
-                member: recorded,
-                release: write.name.clone(),
-                write: write.as_write(),
-            });
-            check.members.push(lines);
-            return Ok(None);
-        }
+    let unread = match reference {
+        MemberReference::Absent(write) => Some(write),
         MemberReference::StandIn(stand_in) => {
             check.stand_ins.push(stand_in_line(member, stand_in));
+            None
         }
-        // The gate refuses an absent newest write on its own
-        // (`CompositionCheck::absent_write`), so nothing is read here.
+        MemberReference::Superseded(resolved) => {
+            let effective = resolved.effective;
+            check.supersessions.record(member, resolved);
+            match effective {
+                EffectiveReference::Absent(write) => Some(write),
+                EffectiveReference::StandIn(stand_in) => {
+                    check.stand_ins.push(stand_in_line(member, stand_in));
+                    None
+                }
+                EffectiveReference::Held(_) | EffectiveReference::Zero => None,
+            }
+        }
+        // The gate refuses an absent newest write on its own.
         MemberReference::Held(_) | MemberReference::AbsentNewest(_) | MemberReference::Unlisted => {
+            None
         }
+    };
+    if let Some(write) = unread {
+        check.unread.push(UnreadMember {
+            member: recorded,
+            release: write.name.clone(),
+            write: write.as_write(),
+        });
+        check.members.push(lines);
+        return Ok(None);
     }
     Ok(Some((recorded, lines)))
 }
@@ -7053,6 +7287,7 @@ fn ledger_drop<'b>(
     repo: &Repo,
     delta: &CompositionDelta<'b>,
     member: &CommitId,
+    evidence: &mut SupersessionEvidence,
 ) -> Result<LedgerDrop<'b>, jj::JjError> {
     let baseline = delta.baseline;
     let mut listed = false;
@@ -7076,7 +7311,10 @@ fn ledger_drop<'b>(
     if delta.members.iter().any(|held| rewrites.contains(held)) {
         return Ok(LedgerDrop::NoDrop);
     }
-    Ok(match baseline.left_out(repo, (member, Some(delta.base)))? {
+    let (left_out, qualified) =
+        baseline.left_out_with_evidence(repo, (member, Some(delta.base)))?;
+    evidence.extend_writes(qualified);
+    Ok(match left_out {
         LeftOut::Kept | LeftOut::By { afresh: false, .. } => LedgerDrop::NoDrop,
         LeftOut::By { afresh: true, .. } => LedgerDrop::Drop,
         LeftOut::Unknown { write, parent } => LedgerDrop::Unproven { write, parent },
@@ -7098,8 +7336,9 @@ pub enum MemberReference<'b> {
     StandIn(crate::release_model::StandIn<'b>),
     /// That write, which this repository does not hold, and which is not the
     /// newest write: nothing here can tell which of the member's lines it
-    /// lacked, and no older write stands in for it, so the member is unread
-    /// and its reader refuses, naming that write.
+    /// lacked, no older write stands in for it, and no later published write
+    /// of its name supersedes it, so the member is unread and its reader
+    /// refuses, naming that write.
     Absent(&'b RecordedCut),
     /// That write, the newest recorded write
     /// ([`CompositionBaseline::newest_write`]), which this repository does
@@ -7109,35 +7348,165 @@ pub enum MemberReference<'b> {
     AbsentNewest(&'b RecordedCut),
     /// No recorded write lists the member: nothing is carried forward.
     Unlisted,
+    /// Qualified earlier writes were skipped. This is not `Unlisted`: its
+    /// evidenced zero outcome carries no lines forward and grants no allowance.
+    Superseded(SupersededReference<'b>),
 }
 
-/// What the recorded member at `member` is read against: the newest
-/// recorded write of `baseline` that lists it
-/// ([`CompositionBaseline::listing_write`]), chosen among every recorded
-/// write of the series whether or not this repository holds its commit, so
-/// a member is read against an older write only where the single stand-in
-/// rule proves that it names the absent cut's composition ([`MemberReference`]).
-fn member_reference<'b>(
+/// The selected listing, every qualified skipped write, and the effective
+/// result of the same ordered reference rule on the next older listings.
+#[derive(Debug)]
+pub struct SupersededReference<'b> {
+    pub listing: &'b RecordedCut,
+    pub skipped: Vec<crate::release_model::PublishedSupersession>,
+    pub effective: EffectiveReference<'b>,
+}
+
+/// A reference reached only after qualified supersession. An unqualified
+/// absent older listing stays unread; running out of listings is distinct.
+#[derive(Debug, Clone, Copy)]
+pub enum EffectiveReference<'b> {
+    Held(&'b RecordedCut),
+    StandIn(crate::release_model::StandIn<'b>),
+    Absent(&'b RecordedCut),
+    Zero,
+}
+
+impl<'b> MemberReference<'b> {
+    /// The held content reference, including an older held stand-in.
+    pub const fn held(&self) -> Option<&'b RecordedCut> {
+        match self {
+            Self::Held(write) => Some(*write),
+            Self::StandIn(stand_in) => Some(stand_in.held),
+            Self::Superseded(superseded) => superseded.effective.held(),
+            Self::Absent(_) | Self::AbsentNewest(_) | Self::Unlisted => None,
+        }
+    }
+
+    /// The listing identity used by existing reports and loss attribution.
+    /// Supersession uses the effective reference, never an absent skipped W.
+    pub const fn listing(&self) -> Option<&'b RecordedCut> {
+        match self {
+            Self::Held(write) | Self::Absent(write) | Self::AbsentNewest(write) => Some(*write),
+            Self::StandIn(stand_in) => Some(stand_in.listing),
+            Self::Superseded(superseded) => superseded.effective.listing(),
+            Self::Unlisted => None,
+        }
+    }
+}
+
+impl<'b> EffectiveReference<'b> {
+    pub const fn held(self) -> Option<&'b RecordedCut> {
+        match self {
+            Self::Held(write) => Some(write),
+            Self::StandIn(stand_in) => Some(stand_in.held),
+            Self::Absent(_) | Self::Zero => None,
+        }
+    }
+
+    pub const fn listing(self) -> Option<&'b RecordedCut> {
+        match self {
+            Self::Held(write) | Self::Absent(write) => Some(write),
+            Self::StandIn(stand_in) => Some(stand_in.held),
+            Self::Zero => None,
+        }
+    }
+}
+
+/// Resolve a member's newest listing, preserving the held, absent-newest and
+/// seven-condition stand-in paths before consulting published supersession.
+pub fn member_reference<'b>(
     repo: &Repo,
     baseline: &'b CompositionBaseline<'_>,
     member: &CommitId,
 ) -> Result<MemberReference<'b>, jj::JjError> {
-    let Some(write) = baseline.listing_write(member) else {
+    reference_from(repo, baseline, member, baseline.listing_write(member))
+}
+
+/// The same resolver at the horizon strictly older than `write`, for an
+/// adopt's conflicted superseded tip.
+pub fn member_reference_before<'b>(
+    repo: &Repo,
+    baseline: &'b CompositionBaseline<'_>,
+    member: &CommitId,
+    write: &CommitId,
+) -> Result<MemberReference<'b>, jj::JjError> {
+    reference_from(
+        repo,
+        baseline,
+        member,
+        baseline.listing_write_before(member, write),
+    )
+}
+
+fn reference_from<'b>(
+    repo: &Repo,
+    baseline: &'b CompositionBaseline<'_>,
+    member: &CommitId,
+    listing: Option<&'b RecordedCut>,
+) -> Result<MemberReference<'b>, jj::JjError> {
+    let Some(listing) = listing else {
         return Ok(MemberReference::Unlisted);
     };
-    Ok(if repo.resolve_commit(write.commit.as_str()).is_ok() {
-        MemberReference::Held(write)
-    } else if baseline
-        .newest_write
-        .as_ref()
-        .is_some_and(|newest| newest.commit == write.commit)
-    {
-        MemberReference::AbsentNewest(write)
-    } else if let Some(stand_in) = baseline.stand_in(repo, write)? {
-        MemberReference::StandIn(stand_in)
-    } else {
-        MemberReference::Absent(write)
-    })
+    let mut write = listing;
+    let mut skipped = Vec::new();
+    let effective = loop {
+        let error = match repo.resolve_commit(write.commit.as_str()) {
+            Ok(_) if skipped.is_empty() => return Ok(MemberReference::Held(write)),
+            Ok(_) => break EffectiveReference::Held(write),
+            Err(error) => error,
+        };
+        if baseline
+            .newest_write
+            .as_ref()
+            .is_some_and(|newest| newest.commit == write.commit)
+        {
+            if skipped.is_empty() {
+                return Ok(MemberReference::AbsentNewest(write));
+            }
+            break EffectiveReference::Absent(write);
+        }
+        if let Some(stand_in) = baseline.stand_in(repo, write)? {
+            if skipped.is_empty() {
+                return Ok(MemberReference::StandIn(stand_in));
+            }
+            break EffectiveReference::StandIn(stand_in);
+        }
+        let identity = baseline.write_identity(repo, &write.commit)?;
+        if repo.held_commit(identity.as_str())?.is_some() {
+            return Err(error);
+        }
+        let Some(qualified) = baseline.supersession(repo, write)? else {
+            if skipped.is_empty() {
+                return Ok(MemberReference::Absent(write));
+            }
+            break EffectiveReference::Absent(write);
+        };
+        if !skipped
+            .iter()
+            .any(|seen: &crate::release_model::PublishedSupersession| {
+                seen.release == qualified.release && seen.write == qualified.write
+            })
+        {
+            skipped.push(qualified);
+        }
+        let Some(at) = baseline
+            .writes
+            .iter()
+            .position(|recorded| std::ptr::eq(recorded, write))
+        else {
+            break EffectiveReference::Absent(write);
+        };
+        let Some(older) = baseline.older_listing(member, at) else {
+            break EffectiveReference::Zero;
+        };
+        write = older;
+    };
+    Ok(MemberReference::Superseded(SupersededReference {
+        listing,
+        skipped,
+        effective,
+    }))
 }
 
 /// Carry forward in `lines`, the reading of the recorded member at
@@ -7146,9 +7515,10 @@ fn member_reference<'b>(
 ///
 /// The reference is the newest recorded write of `baseline` that lists the
 /// member, read from the same base ([`member_reference`],
-/// [`MemberLines::carry_forward`]): a held write, or the held write that
-/// stands in for it, carries lines forward, and every other reference
-/// carries none. The one reading of a recorded member against its
+/// [`MemberLines::carry_forward`]): a held write, the held write that
+/// stands in for it, or the effective held reference that same-name
+/// supersession reaches ([`MemberReference::held`]), carries lines
+/// forward, and every other reference carries none. The one reading of a recorded member against its
 /// reference: the composition gate reads each member that a subject lacks
 /// a line of by it ([`read_lacking_member`]), and an `advance` reads the
 /// old tip of each member that it replaces with a tip built on it by it, so
@@ -7160,13 +7530,7 @@ pub fn read_against_reference<'b>(
     lines: &mut MemberLines,
 ) -> Result<MemberReference<'b>, jj::JjError> {
     let reference = member_reference(repo, baseline, member)?;
-    let held = match &reference {
-        MemberReference::Held(write) => Some(&write.commit),
-        MemberReference::StandIn(stand_in) => Some(&stand_in.held.commit),
-        MemberReference::Absent(_)
-        | MemberReference::AbsentNewest(_)
-        | MemberReference::Unlisted => None,
-    };
+    let held = reference.held().map(|write| &write.commit);
     if let Some(held) = held {
         lines.carry_forward(&repo.member_lines(&lines.label, (base, member), held)?);
     }
@@ -8357,6 +8721,8 @@ mod members_tests {
             unresolved: Vec::new(),
             unread: Vec::new(),
             stand_ins: Vec::new(),
+            supersessions: super::SupersessionEvidence::default(),
+            references: Vec::new(),
         };
 
         let rendered = render_members(&report(Some(audit)));
@@ -8454,6 +8820,8 @@ mod members_tests {
                 unresolved: Vec::new(),
                 unread: Vec::new(),
                 stand_ins: Vec::new(),
+                supersessions: super::SupersessionEvidence::default(),
+                references: Vec::new(),
             }),
             false_parent_lines: Vec::new(),
             notes: Vec::new(),

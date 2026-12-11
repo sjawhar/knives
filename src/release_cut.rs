@@ -33,8 +33,8 @@ use knives::release_model::{
     CompositionBaseline, EarlierWrites, RECORDED_OUTSIDE, RecordedCut, RecordedWriteKind,
     StackedHistoryContext, carried_branches, fix_title, members_event_text,
     not_held_against_adopts, not_held_against_write, previous_release_for_cut,
-    previous_release_for_record, read_release, read_release_in_hand, series_members,
-    trunk_positions, trunk_positions_in, trunk_reaches,
+    previous_release_for_record, published_holds, read_release, read_release_in_hand,
+    series_members, trunk_positions, trunk_positions_in, trunk_reaches,
 };
 use knives::store::BranchLock;
 use knives::{say as println, say_err as eprintln};
@@ -459,19 +459,22 @@ pub(crate) fn run_release(
         // withdraw too ([`correction`]). Every read below reads the
         // ledger with the withdrawals in it; they are written only with the
         // record that follows them.
-        let withdrawals = match corrects {
+        let Correction {
+            withdrawals,
+            supersessions: correction_supersessions,
+        } = match corrects {
             Some(corrects) => match correction(
                 (repo, &opened, entry, &tips),
                 (&name, corrects, at.is_some()),
                 (&ledger, previous.as_ref()),
             )? {
-                Ok(withdrawals) => {
-                    ledger.extend(withdrawals.iter().map(Withdrawal::entry));
-                    withdrawals
+                Ok(correction) => {
+                    ledger.extend(correction.withdrawals.iter().map(Withdrawal::entry));
+                    correction
                 }
                 Err(exit) => return Ok(exit),
             },
-            None => Vec::new(),
+            None => Correction::default(),
         };
         // A fixed branch's `--at` of a published release that a newer
         // recorded write descends from, or whose own record is an edit or an
@@ -959,8 +962,10 @@ pub(crate) fn run_release(
                 // carries nothing forward, as `cut --at` carries nothing; nor
                 // does a member of the newest write where this repository
                 // does not hold that write, which the gate refuses. Where it
-                // does not hold an older write that lists a member, nothing
-                // stands in for it: the member is unread. A release of plain
+                // does not hold an older write that lists a member, only the
+                // stand-in rule or a later published write of its name
+                // ([`release::member_reference`]) reads past it: otherwise
+                // the member is unread. A release of plain
                 // commits merges no member: the gate alone holds it to the
                 // members of the write they are on, and its whole change over
                 // that write is the fix by hand its record holds, so no drift
@@ -1008,7 +1013,7 @@ pub(crate) fn run_release(
                 // A plain record continues its carrier's current membership.
                 // The gate still checks older tips, but recording a superseded
                 // tip as a member would revive it at every later plain cut.
-                let loss_references = if matches!(route, FixedRoute::Plain(_))
+                let mut loss_references = if matches!(route, FixedRoute::Plain(_))
                     && in_hand_reading
                         .as_ref()
                         .is_some_and(|reading| reading.inherited_predecessor.is_some())
@@ -1020,6 +1025,10 @@ pub(crate) fn run_release(
                 } else {
                     Vec::new()
                 };
+                release::append_supersession_losses(
+                    &mut loss_references,
+                    checked.lost.iter().chain(&check.lost),
+                );
                 let completed = CompletedCut {
                     name: &name,
                     request: &request,
@@ -1095,6 +1104,14 @@ pub(crate) fn run_release(
                     )
                     .fact("the record's audit", audit)
                     .fact("the composition gate", check)
+                    .fact(
+                        "the same-name supersessions",
+                        &(&audit.supersessions, &check.supersessions),
+                    )
+                    .fact(
+                        "the correction's same-name supersessions",
+                        &correction_supersessions,
+                    )
                     .fact("the withdrawals", &withdrawal_events)
                     .fact("the cut event", &event)
                     .fact("the exit", &completed.exit());
@@ -1267,7 +1284,7 @@ pub(crate) fn run_release(
         // history, as a loss reference, never as a member
         // ([`knives::release_model::superseded_tips`]); a fixed branch's cut
         // keeps it in its evidence ([`kept_members`]).
-        let loss_references = if fixed_branch {
+        let mut loss_references = if fixed_branch {
             Vec::new()
         } else {
             knives::release_model::superseded_tips(
@@ -1276,6 +1293,7 @@ pub(crate) fn run_release(
                 &request.parents,
             )?
         };
+        release::append_supersession_losses(&mut loss_references, &check.lost);
         // The first pass stages the rebuilt cut and its name, which no head
         // shows; the second reads the staged write's facts and builds no
         // second write: its checks compare the content they read with the
@@ -1349,6 +1367,10 @@ pub(crate) fn run_release(
             )
             .fact("the cut's audit", &audit)
             .fact("the composition gate", &check)
+            .fact(
+                "the same-name supersessions",
+                &(&audit.supersessions, &check.supersessions),
+            )
             .fact("the cut event", &event)
             .fact("the exit", &completed.exit());
         if matches!(recording.pass(), Pass::Build) {
@@ -1486,17 +1508,24 @@ impl HistoricalRecord<'_> {
         (audit, check): (&release::CutAudit, &release::CompositionCheck),
     ) -> Result<(), knives::jj::JjError> {
         let readings = audit.members.iter().chain(&check.members);
-        let audit_references = audit.members.iter().filter_map(|reading| {
-            cut.context
-                .forward_members?
-                .listing_write(&reading.commit)
-                .map(|write| &write.commit)
-        });
-        let gate_references = check.members.iter().filter_map(|reading| {
-            gate.baseline
-                .listing_write(&reading.commit)
-                .map(|write| &write.commit)
-        });
+        // Each reading's tree reference is the shared resolver's effective
+        // reference: never an absent W that a later published write superseded.
+        let mut references = Vec::new();
+        for reading in &audit.members {
+            if let Some(baseline) = cut.context.forward_members
+                && let Some(write) =
+                    release::member_reference(gate.opened, baseline, &reading.commit)?.listing()
+            {
+                references.push(&write.commit);
+            }
+        }
+        for reading in &check.members {
+            if let Some(write) =
+                release::member_reference(gate.opened, &gate.baseline, &reading.commit)?.listing()
+            {
+                references.push(&write.commit);
+            }
+        }
         gate.opened.require_readable_trees(
             [
                 cut.commit,
@@ -1510,8 +1539,7 @@ impl HistoricalRecord<'_> {
             .chain(readings.flat_map(|reading| [&reading.commit, &reading.fork_point]))
             .chain(cut.context.previous)
             .chain(cut.context.drift_from.map(|(commit, _)| commit))
-            .chain(audit_references)
-            .chain(gate_references),
+            .chain(references),
         )
     }
 }
@@ -1754,6 +1782,14 @@ fn requested_cut<'a>(
     }
 }
 
+/// A correction's ordinary withdrawals and the transient qualification
+/// witnesses that authorized its new chain steps.
+#[derive(Default)]
+struct Correction {
+    withdrawals: Vec<Withdrawal>,
+    supersessions: release::SupersessionEvidence,
+}
+
 /// The withdrawal of a recorded write of a fixed release branch that the
 /// publish remote never held, which `cut --corrects` writes just before the
 /// event that records the branch's published commit in its place
@@ -1884,17 +1920,7 @@ impl Withdrawal {
             parents: self.parents.clone(),
             predecessor: None,
         };
-        let baseline = CompositionBaseline {
-            previous_cut: None,
-            writes: vec![write.clone()],
-            newest_write: Some(write),
-            read_against: None,
-            // No write follows the withdrawn one.
-            composes_afresh: Vec::new(),
-            // Only the write's own members are asked, each listed by it.
-            events: Vec::new(),
-            scheme: gate.entry.release_scheme(),
-        };
+        let baseline = CompositionBaseline::of_write(write, gate.entry.release_scheme());
         let check = release::uncarried_recorded_members(
             gate.opened,
             gate.path,
@@ -1966,10 +1992,10 @@ fn correction(
     ),
     (name, corrects, at): (&str, &str, bool),
     (ledger, previous): (&[knives::ledger::Entry], Option<&(BookmarkRef, CommitId)>),
-) -> anyhow::Result<Result<Vec<Withdrawal>, Exit>> {
+) -> anyhow::Result<Result<Correction, Exit>> {
     let remote = entry.publish_remote();
     let shown = inline_human_text(name);
-    let refuse = |why: String| -> anyhow::Result<Result<Vec<Withdrawal>, Exit>> {
+    let refuse = |why: String| -> anyhow::Result<Result<Correction, Exit>> {
         println!(
             "{repo}: refusing to cut {shown} --corrects {}: {why}; nothing was written",
             shell_word(corrects)
@@ -2003,17 +2029,25 @@ fn correction(
             inline_human_text(&release::described_write(&newest))
         ));
     }
-    if opened.resolve_commit(newest.commit.as_str()).is_err() {
+    let Ok(identity) = opened.resolve_commit(newest.commit.as_str()) else {
         return refuse(format!(
             "this repository does not hold {}, so nothing here can tell that the publish remote \
              never held it; fetch it with `knives sync` first",
             inline_human_text(newest.commit.short())
         ));
-    }
+    };
     if unpushed_newest_write(opened, (ledger, name), published)?.is_none() {
         return refuse(format!(
             "{shown}@{remote} ({}) holds that write or a rewrite of it, so it was published",
             published.short()
+        ));
+    }
+    let baseline = CompositionBaseline::read(ledger, entry, None);
+    if let Some(proof) = baseline.independent_publication(opened, name, &identity)? {
+        return refuse(format!(
+            "{} was published: {}; a correction never withdraws a published write",
+            identity.short(),
+            inline_human_text(&proof),
         ));
     }
     let evidence = opened.local_abandonment(&newest.commit)?;
@@ -2025,7 +2059,13 @@ fn correction(
     )? {
         return refuse(why);
     }
-    let replaced = replaced_writes(opened, (ledger, name), published)?;
+    let ReplacedWrites {
+        writes: replaced,
+        supersessions,
+    } = replaced_writes(opened, (ledger, name), &baseline, (&identity, published))?;
+    for line in supersessions.lines() {
+        println!("{line}");
+    }
     let withdrawals = std::iter::once((event, newest))
         .chain(replaced)
         .map(|(event, write)| Withdrawal {
@@ -2038,7 +2078,10 @@ fn correction(
             published: recorded.clone(),
         })
         .collect();
-    Ok(Ok(withdrawals))
+    Ok(Ok(Correction {
+        withdrawals,
+        supersessions,
+    }))
 }
 
 /// Why `cut --corrects` refuses `newest`, the newest recorded write of the
@@ -2237,11 +2280,23 @@ impl CorrectionWords<'_> {
     }
 }
 
+/// The writes [`replaced_writes`] withdraws, each beside its event, and the
+/// same-name supersession of each write that a compose-afresh step crossed
+/// only because a later recorded published write of the name supersedes it.
+#[derive(Default)]
+struct ReplacedWrites<'a> {
+    writes: Vec<(
+        &'a knives::ledger::Entry,
+        knives::release_model::RecordedWrite,
+    )>,
+    supersessions: release::SupersessionEvidence,
+}
+
 /// The recorded writes of `name`, a fixed branch, that `cut --corrects`
-/// withdraws with its newest recorded write in `ledger`: each earlier write
-/// that the newest write replaces, directly or through the writes below it,
-/// and that `published`, the publish remote's commit of the branch, never
-/// held, the newest first, each beside its event.
+/// withdraws with its newest recorded write in `ledger`, `newest` by its
+/// full identity: each earlier write that the newest write replaces,
+/// directly or through the writes below it, and that `published`, the
+/// publish remote's commit of the branch, never held, the newest first.
 ///
 /// An `adopt` event names the write it replaces
 /// ([`knives::release_model::adopt_replaces`]): the newest recorded write
@@ -2259,34 +2314,37 @@ impl CorrectionWords<'_> {
 /// write reached by that step is withdrawn only where this repository holds
 /// it and its operation log shows it abandoned here
 /// ([`knives::jj::Repo::local_abandonment`]), as `cut --corrects` requires
-/// of the newest write. Any other write ends the chain and stays recorded:
-/// another clone's write, one this clone still keeps visible, or one whose
-/// abandonment the walk cannot show. The composition gate then holds the
-/// record against it as the newest write.
+/// of the newest write, or where the shared same-name rule proves that a
+/// later recorded write of the name, held and published, supersedes it
+/// ([`CompositionBaseline::supersession`]) and this clone does not keep it
+/// visible: that needs neither its object nor its operation log. Any other
+/// write ends the chain and stays recorded: another clone's write, one this
+/// clone still keeps visible, or one whose abandonment the walk cannot
+/// show. The composition gate then holds the record against it as the
+/// newest write.
 ///
 /// The chain goes on from each withdrawn write's own event. It ends after a
 /// write whose event is neither an `adopt` that names a write nor such an
 /// edit, a cut among them; where no older recorded write is the one an
-/// `adopt` names, or no older write is left; and before a write this
-/// repository holds that `published` holds ([`published_holds`]), which
-/// stays recorded. A commit recorded twice, as an adopt of an older recorded
-/// write is, is withdrawn once, by its commit
+/// `adopt` names, or no older write is left; and before a published write,
+/// which stays recorded: one this repository holds that `published` holds
+/// ([`published_holds`]), or one that a tag or a `record: published` note
+/// names ([`CompositionBaseline::independent_publication`]). A commit
+/// recorded twice, as an adopt of an older recorded write is, or by a short
+/// and a full identity, is withdrawn once, by its commit
 /// ([`knives::release_model::Withdrawn`]).
 fn replaced_writes<'a>(
     opened: &knives::jj::Repo,
     (ledger, name): (&'a [knives::ledger::Entry], &'a str),
-    published: &CommitId,
-) -> anyhow::Result<
-    Vec<(
-        &'a knives::ledger::Entry,
-        knives::release_model::RecordedWrite,
-    )>,
-> {
+    baseline: &CompositionBaseline<'_>,
+    (newest, published): (&CommitId, &CommitId),
+) -> anyhow::Result<ReplacedWrites<'a>> {
     let mut writes = knives::release_model::recorded_write_events(ledger, name);
-    let Some((mut link, newest)) = writes.next() else {
-        return Ok(Vec::new());
+    let Some((mut link, _)) = writes.next() else {
+        return Ok(ReplacedWrites::default());
     };
-    let mut chain = Vec::<(&knives::ledger::Entry, knives::release_model::RecordedWrite)>::new();
+    let mut chain = ReplacedWrites::default();
+    let mut withdrawn = vec![newest.clone()];
     // Each search goes on from the last write reached, so only an older
     // write answers.
     loop {
@@ -2301,52 +2359,44 @@ fn replaced_writes<'a>(
         let Some((event, write)) = replaced else {
             break;
         };
-        let held = opened.resolve_commit(write.commit.as_str()).is_ok();
-        if held && published_holds(opened, &write.commit, published)? {
-            break;
-        }
-        // A write reached by a step, not by an adopt's name, is withdrawn
-        // only where this clone holds it and abandoned it.
-        if stepped
-            && (!held || opened.local_abandonment(&write.commit)? != LocalAbandonment::Abandoned)
+        let held = opened.resolve_commit(write.commit.as_str()).ok();
+        let is_held = held.is_some();
+        let identity = held.map_or_else(|| baseline.write_identity(opened, &write.commit), Ok)?;
+        if (is_held && published_holds(opened, &identity, published)?)
+            || baseline
+                .independent_publication(opened, name, &identity)?
+                .is_some()
         {
             break;
         }
-        link = event;
-        if write.commit != newest.commit
-            && chain
+        let qualified = if stepped
+            && (!is_held || opened.local_abandonment(&identity)? != LocalAbandonment::Abandoned)
+        {
+            let Some(recorded) = baseline
+                .writes
                 .iter()
-                .all(|(_, earlier)| earlier.commit != write.commit)
-        {
-            chain.push((event, write));
+                .find(|recorded| recorded.name == name && recorded.commit == write.commit)
+            else {
+                break;
+            };
+            let Some(proof) = baseline.supersession(opened, recorded)? else {
+                break;
+            };
+            if is_held && opened.is_visible(&identity)? {
+                break;
+            }
+            Some(proof)
+        } else {
+            None
+        };
+        link = event;
+        if !withdrawn.contains(&identity) {
+            withdrawn.push(identity);
+            chain.supersessions.extend_writes(qualified);
+            chain.writes.push((event, write));
         }
     }
     Ok(chain)
-}
-
-/// Whether `published`, the publish remote's commit of a fixed branch,
-/// holds `write`, a recorded write of the branch that this repository
-/// holds: `published` is the write, a descendant of it or of a rewrite that
-/// stands for it ([`knives::jj::Repo::standing_rewrites_of`]), or a rewrite
-/// of it (the same change). A write reworded or re-signed, then published
-/// and built on, was published: its recorded id is hidden, and only its
-/// rewrite is in `published`'s history.
-fn published_holds(
-    opened: &knives::jj::Repo,
-    write: &CommitId,
-    published: &CommitId,
-) -> anyhow::Result<bool> {
-    if opened.is_ancestor(write, published)?
-        || opened.change_id_of(write.as_str())? == opened.change_id_of(published.as_str())?
-    {
-        return Ok(true);
-    }
-    for rewrite in opened.standing_rewrites_of(write)? {
-        if opened.is_ancestor(&rewrite, published)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// The newest recorded write of `name`, a fixed branch, in `ledger`, which
@@ -2940,6 +2990,9 @@ fn report_cut_audit(
     for line in &audit.stand_ins {
         println!("{line}");
     }
+    for line in audit.supersessions.lines() {
+        println!("{line}");
+    }
     for name in &audit.carried {
         println!("{}", release::carried_row(name, carried_from));
     }
@@ -3500,6 +3553,9 @@ fn recorded_composition_check(
     for line in &check.stand_ins {
         println!("{line}");
     }
+    for line in check.supersessions.lines() {
+        println!("{line}");
+    }
     if let Some((name, in_hand)) = gate.in_hand {
         sort_out_losses(
             gate,
@@ -3589,7 +3645,15 @@ fn sort_out_losses(
             check.dropped.push(member);
             continue;
         }
-        check.lost.push(pass.lost_member((member, lines))?);
+        let reference = check
+            .references
+            .iter()
+            .find(|(commit, _)| *commit == member.commit)
+            .map(|(_, reference)| reference);
+        let supersession = check.supersessions.used_for(&member.commit);
+        check
+            .lost
+            .push(pass.lost_member((member, lines), (reference, supersession))?);
     }
     Ok(())
 }
@@ -3642,7 +3706,7 @@ struct LossPass<'a> {
     /// For each write a member was read after, or `None`: that write where
     /// this repository holds it, and the merges past the trunk and it, oldest
     /// first.
-    merges: std::collections::BTreeMap<Option<&'a CommitId>, (Option<&'a CommitId>, Vec<CommitId>)>,
+    merges: std::collections::BTreeMap<Option<CommitId>, (Option<CommitId>, Vec<CommitId>)>,
 }
 
 impl<'a> LossPass<'a> {
@@ -3663,16 +3727,17 @@ impl<'a> LossPass<'a> {
     /// `member`, whose reading against the subject is `lines`, as a member
     /// whose lines the subject lost ([`release::LostMember`]): each line
     /// that the reading did not carry forward, with the release that lost
-    /// it, read after the newest recorded write that lists the member
-    /// ([`CompositionBaseline::listing_write`], [`Self::losing_releases`]),
-    /// else [`Self::subject`].
+    /// it, read after `reference`, the reference its reader selected
+    /// ([`release::member_reference`]), which after same-name supersession
+    /// is the effective one, never an absent superseded write
+    /// ([`Self::losing_releases`]), else [`Self::subject`]. `supersession`
+    /// says whether that comparison used qualified supersession.
     fn lost_member(
         &mut self,
         (member, lines): (release::RecordedMember, &MemberLines),
+        (reference, supersession): (Option<&release::ListingReference>, bool),
     ) -> anyhow::Result<release::LostMember> {
-        let gate = self.gate;
-        let reference = gate.baseline.listing_write(&member.commit);
-        let after = reference.map(|write| &write.commit);
+        let after = reference.map(|reference| &reference.write.commit);
         let open: Vec<&Lost> = lines
             .lost
             .iter()
@@ -3680,7 +3745,8 @@ impl<'a> LossPass<'a> {
             .collect();
         let releases = self.losing_releases(after, (lines, &open))?;
         Ok(release::LostMember {
-            reference: reference.map(release::ListingReference::of),
+            reference: reference.cloned(),
+            supersession,
             member,
             lines: open
                 .into_iter()
@@ -3715,7 +3781,7 @@ impl<'a> LossPass<'a> {
     /// are read past the trunk alone.
     fn losing_releases(
         &mut self,
-        after: Option<&'a CommitId>,
+        after: Option<&CommitId>,
         (lines, open): (&MemberLines, &[&Lost]),
     ) -> anyhow::Result<Vec<Option<CommitId>>> {
         let (gate, name, merged_by) = (self.gate, self.name, self.merged_by);
@@ -3732,7 +3798,7 @@ impl<'a> LossPass<'a> {
                 .get_or_init(|| release::PublishedNotes::read(gate.ledger, name))
                 .tag_or_note_publishes(opened, candidate)
         };
-        let (after, merges) = &*match self.merges.entry(after) {
+        let (after, merges) = &*match self.merges.entry(after.cloned()) {
             std::collections::btree_map::Entry::Occupied(found) => found.into_mut(),
             std::collections::btree_map::Entry::Vacant(slot) => {
                 let held = after.filter(|after| opened.resolve_commit(after.as_str()).is_ok());
@@ -3744,7 +3810,7 @@ impl<'a> LossPass<'a> {
                     .map(|(merge, _)| merge)
                     .collect();
                 merges.reverse();
-                slot.insert((held, merges))
+                slot.insert((held.cloned(), merges))
             }
         };
         for candidate in merges {
@@ -3757,7 +3823,7 @@ impl<'a> LossPass<'a> {
             {
                 continue;
             }
-            if let Some(after) = *after
+            if let Some(after) = after.as_ref()
                 && !opened.is_ancestor(after, candidate)?
             {
                 continue;
@@ -5484,7 +5550,13 @@ fn lost_parents(
             commit: lines.commit.clone(),
             name: format!("{label}@{}", lines.commit.short()),
         };
-        lost.push(pass.lost_member((member, lines))?);
+        let reference = audit
+            .references
+            .iter()
+            .find(|(commit, _)| *commit == member.commit)
+            .map(|(_, reference)| reference);
+        let supersession = audit.supersessions.used_for(&member.commit);
+        lost.push(pass.lost_member((member, lines), (reference, supersession))?);
     }
     for member in &lost {
         allow_drop.mark_merged(&member.member.commit);
@@ -5683,6 +5755,10 @@ fn record_hand_cut(
         .fact("the publish remote's commit of the name", &held.published)
         .fact("the record's audit", &checked.audit)
         .fact("the composition gate", &checked.check)
+        .fact(
+            "the same-name supersessions",
+            &(&checked.audit.supersessions, &checked.check.supersessions),
+        )
         .fact("the cut event", &event)
         .fact("the exit", &cut.exit());
     if matches!(recording.pass(), Pass::Build) {
@@ -5730,11 +5806,13 @@ fn hand_cut_loss_references(
     members: &[(String, CommitId)],
 ) -> anyhow::Result<Vec<CommitId>> {
     let parents: Vec<CommitId> = members.iter().map(|(_, member)| member.clone()).collect();
-    Ok(knives::release_model::superseded_tips(
+    let mut references = knives::release_model::superseded_tips(
         opened,
         check.lost.iter().map(|lost| &lost.member.commit),
         &parents,
-    )?)
+    )?;
+    release::append_supersession_losses(&mut references, &check.lost);
+    Ok(references)
 }
 
 /// The writes of `cut NAME --at REV` once its second pass agreed and its

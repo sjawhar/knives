@@ -356,21 +356,28 @@ pub struct Entry {
     /// knives wrote: a reader then reads the files from the text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fix_files: Vec<FixFile>,
-    /// The superseded tips a release write keeps as loss references. A
-    /// dated or series cut keeps each member whose lines it records as lost
-    /// (`; lost: …` in its text) that is no member parent of the cut but
-    /// that a member parent holds in its history. An `advance` keeps each
-    /// old tip its pass reads because the new tip holds it, whether or not
-    /// it records a lost line. An `adopt` reads the tips the write it
-    /// replaces keeps against the adopted tree and keeps each here too.
-    /// Each is a full commit id, never a member of the write: no reader of
-    /// the members of a release reads it, and it is in neither the evidence
-    /// nor the parents. The listing-write rule takes this write as one that
-    /// lists the tip ([`crate::release_model::CompositionBaseline::listing_write`]),
+    /// The superseded tips and accepted lost members a release write keeps
+    /// as loss references. A dated or series cut keeps each member whose
+    /// lines it records as lost (`; lost: …` in its text) that is no member
+    /// parent of the cut but that a member parent holds in its history.
+    /// An `advance` keeps each old tip its pass reads because the new tip
+    /// holds it, whether or not it records a lost line. An `adopt` reads the
+    /// tips the write it replaces keeps against the adopted tree and keeps
+    /// each here too.
+    ///
+    /// Every affected writer also appends each accepted lost member whose
+    /// line comparison used qualified same-name published supersession.
+    /// This includes fixed cuts and preserves each writer's computed
+    /// references, with each identity recorded once. Carried-forward losses
+    /// and drops add none through this rule.
+    ///
+    /// Each is a full commit id. Adding a loss reference changes no member,
+    /// evidence or parent role. An existing role may independently name the
+    /// same commit. The listing-write rule takes this write as one that
+    /// lists the commit ([`crate::release_model::CompositionBaseline::listing_write`]),
     /// so a later write is not charged again for lines this write already
-    /// lacked. Empty on every other entry, on a fixed release branch's cut,
-    /// which keeps such a member in its evidence, and on every entry an
-    /// older knives wrote. An older knives ignores the field.
+    /// lacked. Empty on every other entry and on every entry an older
+    /// knives wrote. An older knives ignores the field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub loss_references: Vec<String>,
     /// What happened to the claim on the subject, as [`ClaimChange`] words it;

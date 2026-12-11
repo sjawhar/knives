@@ -1018,24 +1018,35 @@ fn apply_edit(
     // built on it that the candidate lacks, beside R11's count of the new
     // tip: they join its losses, and the tips become loss references.
     let baseline = LazyCompositionBaseline::new(context.ledger, context.entry);
-    let references = match replaced_tip_losses(context, &candidate, (&provenance, done), &baseline)?
-    {
-        Ok(tips) => {
-            bases.extend(tips.readings);
-            losses.extend(tips.losses);
-            tips.references
-        }
-        Err(refusal) => {
-            for line in refusal.into_iter().chain(bases) {
-                println!("{line}");
+    let mut supersessions = release::SupersessionEvidence::default();
+    let mut references =
+        match replaced_tip_losses(context, &candidate, (&provenance, done), &baseline)? {
+            Ok(tips) => {
+                bases.extend(tips.readings);
+                losses.extend(tips.losses);
+                supersessions.extend(tips.supersessions);
+                tips.references
             }
-            return Ok(Exit::Incomplete);
-        }
-    };
-    let (inherited_losses, inherited_readings) =
+            Err(refusal) => {
+                for line in refusal.into_iter().chain(bases) {
+                    println!("{line}");
+                }
+                return Ok(Exit::Incomplete);
+            }
+        };
+    let inherited_reading =
         inherited_edit_losses(context, &candidate, (&provenance, done), &baseline)?;
-    bases.extend(inherited_readings);
-    for inherited in inherited_losses {
+    bases.extend(inherited_reading.readings);
+    supersessions.extend(inherited_reading.supersessions);
+    // A kept member keeps its member role; an accepted line it lost against
+    // a reference that only same-name supersession reached also makes it a
+    // loss reference, so the next read does not charge that line again.
+    for member in inherited_reading.superseded {
+        if !references.contains(&member) {
+            references.push(member);
+        }
+    }
+    for inherited in inherited_reading.losses {
         if let Some(already) = losses
             .iter_mut()
             .find(|loss| loss.path == inherited.path && loss.label == inherited.label)
@@ -1054,6 +1065,7 @@ fn apply_edit(
             losses.push(inherited);
         }
     }
+    bases.extend(supersessions.lines());
     preserve_inherited_fixes(
         (fork, opened),
         (&mut candidate, &done.parents),
@@ -1126,6 +1138,7 @@ fn apply_edit(
         .fact("its publish remote's commit", &published)
         .fact("the edit losses", &losses)
         .fact("the member baselines", &bases)
+        .fact("the same-name supersessions", &supersessions)
         .fact("the edit event", &event);
     match recording.pass() {
         Pass::Build => {
@@ -1458,6 +1471,24 @@ struct ReplacedTips {
     references: Vec<CommitId>,
     /// Evidence lines of old tips read through the shared stand-in rule.
     readings: Vec<String>,
+    /// The same-name supersessions the old tips' references used.
+    supersessions: release::SupersessionEvidence,
+}
+
+/// What [`read_kept_members`] read of the members a release keeps without
+/// merging them.
+#[derive(Default)]
+pub(crate) struct KeptReadings {
+    /// The lines the subject loses of them, by label ([`tip_losses`]).
+    pub(crate) losses: Vec<knives::jj::EditLoss>,
+    /// The lines that say where each was read from.
+    pub(crate) readings: Vec<String>,
+    /// Each kept member that loses a line read against a reference only
+    /// same-name supersession reached, once: a write that accepts that loss
+    /// keeps it as a loss reference too.
+    pub(crate) superseded: Vec<CommitId>,
+    /// The same-name supersessions those references used.
+    pub(crate) supersessions: release::SupersessionEvidence,
 }
 
 /// R11 compares with the tree in hand. A Historical kept member also needs
@@ -1470,10 +1501,10 @@ fn inherited_edit_losses(
     candidate: &knives::jj::EditCandidate<'_>,
     (provenance, done): (&[(String, CommitId)], &EditDone),
     baseline: &LazyCompositionBaseline<'_>,
-) -> anyhow::Result<(Vec<knives::jj::EditLoss>, Vec<String>)> {
+) -> anyhow::Result<KeptReadings> {
     let release = context.release;
     if release.inherited_predecessor.is_none() || release.unmerged().is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(KeptReadings::default());
     }
     let opened = context.opened;
     let trunk = opened.resolve_commit(&context.entry.trunk_ref())?;
@@ -1537,9 +1568,10 @@ fn inherited_edit_losses(
 /// as one that `--from` names for a branch rebuilt with `jj duplicate`, is
 /// not read and is no loss reference: no member of the write carries it.
 /// `Err` is the refusal where this
-/// repository does not hold O's reference and no stand-in proves its
-/// composition: it names that write and its fetch, as the gate names an
-/// unread member, and no `--allow-loss` lets
+/// repository does not hold O's reference, no stand-in proves its
+/// composition, and no later published write of its name supersedes it
+/// ([`release::MemberReference::Superseded`]): it names that write and its
+/// fetch, as the gate names an unread member, and no `--allow-loss` lets
 /// the write through ([`unread_tip_lines`]).
 fn replaced_tip_losses(
     context: &EditContext<'_>,
@@ -1552,6 +1584,7 @@ fn replaced_tip_losses(
         losses: Vec::new(),
         references: Vec::new(),
         readings: Vec::new(),
+        supersessions: release::SupersessionEvidence::default(),
     };
     let replaced: Vec<(&CommitId, &CommitId)> = done
         .brought
@@ -1563,6 +1596,7 @@ fn replaced_tip_losses(
     }
     let trunk = opened.resolve_commit(&context.entry.trunk_ref())?;
     let mut read_tips = Vec::new();
+    let mut superseded = Vec::new();
     for (new, old) in replaced {
         if !opened.is_ancestor(old, new)? {
             continue;
@@ -1583,18 +1617,36 @@ fn replaced_tip_losses(
         }
         let read =
             release::read_against_reference(opened, baseline.get(), (old, &base), &mut lines)?;
-        let listing = match read {
-            release::MemberReference::Held(write) => Some(write),
+        let (listing, unread) = match read {
+            release::MemberReference::Held(write) => (Some(write), None),
             release::MemberReference::StandIn(stand_in) => {
                 tips.readings.push(release::stand_in_line(old, stand_in));
-                Some(stand_in.listing)
+                (Some(stand_in.listing), None)
             }
-            release::MemberReference::Unlisted => None,
+            release::MemberReference::Unlisted => (None, None),
             release::MemberReference::Absent(write)
-            | release::MemberReference::AbsentNewest(write) => {
-                return Ok(Err(unread_tip_lines(context, (&label, write), &lines)));
+            | release::MemberReference::AbsentNewest(write) => (None, Some(write)),
+            // The evidence names the effective reference itself.
+            release::MemberReference::Superseded(resolved) => {
+                let effective = resolved.effective;
+                tips.supersessions.record(old, resolved);
+                match effective {
+                    release::EffectiveReference::Held(_) | release::EffectiveReference::Zero => {
+                        (None, None)
+                    }
+                    release::EffectiveReference::StandIn(stand_in) => {
+                        tips.readings.push(release::stand_in_line(old, stand_in));
+                        (None, None)
+                    }
+                    release::EffectiveReference::Absent(write) => (None, Some(write)),
+                }
             }
         };
+        if let Some(write) = unread {
+            let mut refusal = unread_tip_lines(context, (&label, write), &lines);
+            refusal.extend(tips.supersessions.lines());
+            return Ok(Err(refusal));
+        }
         if lines.lost.iter().any(lost_by_write)
             && let Some(write) = listing
         {
@@ -1604,9 +1656,18 @@ fn replaced_tip_losses(
                 release::read_against_text(&write.as_write(), &write.name)
             ));
         }
-        tips.losses.extend(tip_losses(&label, &lines));
+        let lost = tip_losses(&label, &lines);
+        if !lost.is_empty() && tips.supersessions.used_for(old) {
+            superseded.push(old.clone());
+        }
+        tips.losses.extend(lost);
     }
     tips.references = knives::release_model::superseded_tips(opened, read_tips, &done.parents)?;
+    for tip in superseded {
+        if !tips.references.contains(&tip) {
+            tips.references.push(tip);
+        }
+    }
     Ok(Ok(tips))
 }
 
@@ -1694,11 +1755,13 @@ pub(crate) enum ReadReference {
 /// says so, it is read against its listing reference too
 /// ([`release::read_against_reference`]): a line that reference already
 /// lacked is not lost again. Its lost lines are named as an old tip's
-/// ([`tip_losses`]). Where this repository does not hold that reference and
-/// no stand-in proves its composition, or no write lists the member, the
+/// ([`tip_losses`]). Where this repository does not hold that reference, no
+/// stand-in proves its composition and no later published write of its
+/// name supersedes it, or no write lists the member, the
 /// reading fails with `refusal`'s error, given the member's label, its
-/// commit and that write, `None` where no write lists it. `name` is the
-/// release's name, and `trunk` its trunk.
+/// commit and that write, `None` where no write lists it. Same-name
+/// supersession's zero outcome is no such refusal: it carries nothing
+/// forward. `name` is the release's name, and `trunk` its trunk.
 pub(crate) fn read_kept_members<'m, 'p>(
     (opened, pins, baseline): (
         &knives::jj::Repo,
@@ -1716,12 +1779,12 @@ pub(crate) fn read_kept_members<'m, 'p>(
         ReadReference,
         impl Fn(&str, &CommitId, Option<&RecordedCut>) -> anyhow::Error,
     ),
-) -> anyhow::Result<(Vec<knives::jj::EditLoss>, Vec<String>)> {
-    let (mut losses, mut readings) = (Vec::new(), Vec::new());
+) -> anyhow::Result<KeptReadings> {
+    let mut read = KeptReadings::default();
     for (label, member) in kept {
         let change_base = opened.change_base(member, trunk)?;
         let base = HeldBase::read((opened, pins), (member, trunk), change_base, others.clone())?;
-        readings.extend(base.line(label, name));
+        read.readings.extend(base.line(label, name));
         let Some(base) = base.into_commit() else {
             continue;
         };
@@ -1731,31 +1794,62 @@ pub(crate) fn read_kept_members<'m, 'p>(
             ReadReference::WhereMissing => lines.reading == Reading::Missing,
         };
         if against_reference {
-            match release::read_against_reference(
+            let unread = match release::read_against_reference(
                 opened,
                 baseline.get(),
                 (member, &base),
                 &mut lines,
             )? {
-                release::MemberReference::Held(write) => readings.push(format!(
-                    "  {}@{}: kept member {}",
-                    inline_human_text(label),
-                    member.short(),
-                    release::read_against_text(&write.as_write(), &write.name)
-                )),
+                release::MemberReference::Held(write) => {
+                    read.readings.push(format!(
+                        "  {}@{}: kept member {}",
+                        inline_human_text(label),
+                        member.short(),
+                        release::read_against_text(&write.as_write(), &write.name)
+                    ));
+                    None
+                }
                 release::MemberReference::StandIn(stand_in) => {
-                    readings.push(release::stand_in_line(member, stand_in));
+                    read.readings.push(release::stand_in_line(member, stand_in));
+                    None
                 }
                 release::MemberReference::Absent(write)
-                | release::MemberReference::AbsentNewest(write) => {
-                    return Err(refusal(label, member, Some(write)));
+                | release::MemberReference::AbsentNewest(write) => Some(Some(write)),
+                release::MemberReference::Unlisted => Some(None),
+                // The evidence names the effective reference; the zero
+                // outcome carries nothing forward and is no `Unlisted`.
+                release::MemberReference::Superseded(resolved) => {
+                    let effective = resolved.effective;
+                    read.supersessions.record(member, resolved);
+                    match effective {
+                        release::EffectiveReference::Held(_)
+                        | release::EffectiveReference::Zero => None,
+                        release::EffectiveReference::StandIn(stand_in) => {
+                            read.readings.push(release::stand_in_line(member, stand_in));
+                            None
+                        }
+                        release::EffectiveReference::Absent(write) => Some(Some(write)),
+                    }
                 }
-                release::MemberReference::Unlisted => return Err(refusal(label, member, None)),
+            };
+            if let Some(write) = unread {
+                // What the reading proved stays visible beside the refusal.
+                for line in read.supersessions.lines() {
+                    println!("{line}");
+                }
+                return Err(refusal(label, member, write));
             }
         }
-        losses.extend(tip_losses(label, &lines));
+        let lost = tip_losses(label, &lines);
+        if !lost.is_empty()
+            && read.supersessions.used_for(member)
+            && !read.superseded.contains(member)
+        {
+            read.superseded.push(member.clone());
+        }
+        read.losses.extend(lost);
     }
-    Ok((losses, readings))
+    Ok(read)
 }
 
 /// Preserve inherited fixes through member rewrites as cut does, for a

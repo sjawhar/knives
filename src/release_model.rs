@@ -2771,6 +2771,14 @@ pub struct CompositionBaseline<'a> {
     pub events: Vec<&'a Entry>,
     /// The selected release scheme: a fixed branch never has a stand-in.
     pub scheme: ReleaseScheme,
+    /// Publication notes share this exact ledger horizon, never a global read.
+    ledger: &'a [Entry],
+    publish_remote: String,
+    /// Owned note evidence for this immutable ledger alone, keeping the cache
+    /// free of `'a` so [`CompositionBaseline`] stays covariant. Repository
+    /// evidence is read again from the caller's snapshot on every fallback.
+    publication_notes:
+        std::cell::RefCell<BTreeMap<String, crate::commands::release::CachedPublishedNotes>>,
 }
 
 impl<'a> CompositionBaseline<'a> {
@@ -2802,7 +2810,141 @@ impl<'a> CompositionBaseline<'a> {
             composes_afresh: afresh,
             events,
             scheme,
+            ledger: entries,
+            publish_remote: entry.publish_remote().to_owned(),
+            publication_notes: std::cell::RefCell::default(),
         }
+    }
+
+    /// A check of one withdrawn write alone. No event supplies publication
+    /// evidence, and no later write can supersede it.
+    pub fn of_write(write: RecordedCut, scheme: ReleaseScheme) -> Self {
+        Self {
+            previous_cut: None,
+            newest_write: Some(write.clone()),
+            writes: vec![write],
+            read_against: None,
+            composes_afresh: Vec::new(),
+            events: Vec::new(),
+            scheme,
+            ledger: &[],
+            publish_remote: String::new(),
+            publication_notes: std::cell::RefCell::default(),
+        }
+    }
+
+    /// The full identity of an active recorded write. A ledger prefix uses
+    /// the withdrawal convention (at least twelve hex digits), and must name
+    /// exactly one active full identity or native ref target.
+    pub fn write_identity(&self, repo: &Repo, write: &CommitId) -> Result<CommitId, jj::JjError> {
+        repo.recorded_commit_id(write, self.writes.iter().map(|write| &write.commit))
+    }
+
+    /// Independent evidence that `write`, a full recorded identity of a
+    /// write of `name`, was itself published: a tag names it, read by its
+    /// identity so an object this repository does not hold is answered too
+    /// ([`Repo::tags_naming`]), or a `record: published` note of `name` names
+    /// it. The way it was published, for a refusal to name; `None` where
+    /// neither does. Automatic supersession never crosses such a write, and
+    /// a correction never withdraws one.
+    pub fn independent_publication(
+        &self,
+        repo: &Repo,
+        name: &str,
+        write: &CommitId,
+    ) -> Result<Option<String>, jj::JjError> {
+        if let Some(tag) = repo.tags_naming(write)?.first() {
+            return Ok(Some(format!("tag {tag} names it")));
+        }
+        Ok(self
+            .with_notes(name, |notes| notes.note_publishes(write))
+            .then(|| format!("a record: published note of {name} names it")))
+    }
+
+    /// Read `release`'s `record: published` notes from this baseline's own
+    /// ledger horizon once, on the first supersession question about it.
+    fn with_notes<T>(
+        &self,
+        release: &str,
+        read: impl FnOnce(&crate::commands::release::CachedPublishedNotes) -> T,
+    ) -> T {
+        if let Some(notes) = self.publication_notes.borrow().get(release) {
+            return read(notes);
+        }
+        read(
+            self.publication_notes
+                .borrow_mut()
+                .entry(release.to_owned())
+                .or_insert_with(|| {
+                    crate::commands::release::CachedPublishedNotes::read(self.ledger, release)
+                }),
+        )
+    }
+
+    /// The one qualification rule for a recorded W and a later held,
+    /// published P on exactly W's name. Callers preserve their ordinary held,
+    /// newest and stand-in decisions before asking this fallback.
+    pub fn supersession(
+        &self,
+        repo: &Repo,
+        write: &RecordedCut,
+    ) -> Result<Option<PublishedSupersession>, jj::JjError> {
+        let Some(at) = self.writes.iter().position(|recorded| recorded == write) else {
+            return Ok(None);
+        };
+        if at == 0 || self.events.get(at).is_none() {
+            return Ok(None);
+        }
+        let identity = self.write_identity(repo, &write.commit)?;
+        let held = repo.held_commit(identity.as_str())?;
+        let published = repo.publish_ref(&write.name, &self.publish_remote)?;
+        if published.as_ref() == Some(&identity)
+            || self
+                .independent_publication(repo, &write.name, &identity)?
+                .is_some()
+        {
+            return Ok(None);
+        }
+        if let (Some(held), Some(published)) = (&held, &published)
+            && published_holds(repo, held, published)?
+        {
+            return Ok(None);
+        }
+        for (newer_at, newer) in self.writes.iter().enumerate().take(at) {
+            if newer.name != write.name
+                || self
+                    .read_against
+                    .as_ref()
+                    .is_some_and(|kept| kept.get(newer_at) != Some(&true))
+            {
+                continue;
+            }
+            let newer = self.write_identity(repo, &newer.commit)?;
+            if newer == identity {
+                continue;
+            }
+            let Some(newer) = repo.held_commit(newer.as_str())? else {
+                continue;
+            };
+            if !crate::commands::release::publish_remote_holds(repo, &newer, published.as_ref())?
+                && !self.with_notes(&write.name, |notes| {
+                    notes.tag_or_note_publishes(repo, &newer)
+                })?
+            {
+                continue;
+            }
+            if let Some(held) = &held
+                && published_holds(repo, held, &newer)?
+            {
+                return Ok(None);
+            }
+            return Ok(Some(PublishedSupersession {
+                release: write.name.clone(),
+                write: identity,
+                published: newer,
+            }));
+        }
+        Ok(None)
     }
 
     /// Each member that either record holds, once: the previous cut's in its
@@ -2818,6 +2960,78 @@ impl<'a> CompositionBaseline<'a> {
                 .flat_map(|write| &write.members)
                 .filter(move |member| !cut.contains(member)),
         )
+    }
+
+    /// The obligations of each qualified intermediate write: the members a
+    /// write after the previous cut and before the newest write lists, where
+    /// this repository does not hold that write and a later published write
+    /// of its name supersedes it ([`Self::supersession`]), that neither
+    /// record lists ([`Self::members`]), beside each such qualification for
+    /// the caller's report. With no previous cut, scan older writes in this
+    /// scoped baseline; a previous cut outside its writes keeps the empty
+    /// horizon. A qualified write never silently erases an obligation: each
+    /// is held to the subject by the gate's ordinary succession and allowance
+    /// rules. A recorded write is never a member, and a write this repository
+    /// holds adds nothing new here.
+    pub fn superseded_obligations(
+        &self,
+        repo: &Repo,
+        needed: impl Fn(&CommitId) -> Result<bool, jj::JjError>,
+    ) -> Result<(Vec<CommitId>, Vec<PublishedSupersession>), jj::JjError> {
+        let end = match self.previous_cut.as_ref().map(|cut| {
+            self.writes
+                .iter()
+                .position(|write| write.commit == cut.commit)
+        }) {
+            None => self.writes.len(),
+            Some(Some(end)) => end,
+            Some(None) => return Ok((Vec::new(), Vec::new())),
+        };
+        if end <= 1 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let mut obligations: Vec<CommitId> = Vec::new();
+        let mut qualified: Vec<PublishedSupersession> = Vec::new();
+        for (at, write) in self.writes.iter().enumerate().take(end).skip(1) {
+            if self
+                .read_against
+                .as_ref()
+                .is_some_and(|kept| kept.get(at) != Some(&true))
+            {
+                continue;
+            }
+            let mut supplied = false;
+            for member in &write.members {
+                if self.members().any(|recorded| recorded == member)
+                    || obligations.contains(member)
+                    || self.writes.iter().any(|write| write.commit == *member)
+                    || !needed(member)?
+                {
+                    continue;
+                }
+                if !supplied {
+                    let Err(error) = repo.resolve_commit(write.commit.as_str()) else {
+                        break;
+                    };
+                    let identity = self.write_identity(repo, &write.commit)?;
+                    if repo.held_commit(identity.as_str())?.is_some() {
+                        return Err(error);
+                    }
+                    let Some(proof) = self.supersession(repo, write)? else {
+                        break;
+                    };
+                    if !qualified
+                        .iter()
+                        .any(|seen| seen.release == proof.release && seen.write == proof.write)
+                    {
+                        qualified.push(proof);
+                    }
+                    supplied = true;
+                }
+                obligations.push(member.clone());
+            }
+        }
+        Ok((obligations, qualified))
     }
 
     /// The newest recorded write that lists `member`: the first of
@@ -2855,10 +3069,17 @@ impl<'a> CompositionBaseline<'a> {
             .writes
             .iter()
             .position(|recorded| recorded.commit == *write)?;
+        self.older_listing(member, newer)
+    }
+
+    /// The next older listing of `member` than the write at `at` of
+    /// [`Self::writes`], by position, so duplicate events and short/full
+    /// aliases cannot restart a reference walk.
+    pub(crate) fn older_listing(&self, member: &CommitId, at: usize) -> Option<&RecordedCut> {
         self.writes
             .iter()
             .enumerate()
-            .skip(newer + 1)
+            .skip(at + 1)
             .find(|(at, _)| self.lists_at(*at, member))
             .map(|(_, write)| write)
     }
@@ -3041,8 +3262,20 @@ impl<'a> CompositionBaseline<'a> {
     pub fn left_out(
         &self,
         repo: &Repo,
-        (member, base): (&CommitId, Option<&CommitId>),
+        member: (&CommitId, Option<&CommitId>),
     ) -> Result<LeftOut<'_>, jj::JjError> {
+        self.left_out_with_evidence(repo, member)
+            .map(|(left_out, _)| left_out)
+    }
+
+    /// [`Self::left_out`] with each qualification used to reconstruct an
+    /// absent native Cut's history, for the caller's report and confirming pass.
+    pub fn left_out_with_evidence(
+        &self,
+        repo: &Repo,
+        (member, base): (&CommitId, Option<&CommitId>),
+    ) -> Result<(LeftOut<'_>, Vec<PublishedSupersession>), jj::JjError> {
+        let mut evidence = Vec::new();
         let mut listed = None;
         for (at, write) in self.writes.iter().enumerate() {
             if write.lists(repo, base, member)? {
@@ -3051,32 +3284,121 @@ impl<'a> CompositionBaseline<'a> {
             }
         }
         let Some(listed) = listed else {
-            return Ok(LeftOut::Kept);
+            return Ok((LeftOut::Kept, evidence));
         };
         for (at, write) in self.writes.iter().enumerate().take(listed).rev() {
             let mut absent = None;
             let mut holds = false;
             for parent in write.member_parents() {
-                if repo.resolve_commit(parent.as_str()).is_err() {
-                    absent.get_or_insert(parent);
-                } else if repo.is_ancestor(member, parent)? {
-                    holds = true;
-                    break;
+                let history = if repo.resolve_commit(parent.as_str()).is_ok() {
+                    Some(repo.is_ancestor(member, parent)?)
+                } else {
+                    self.reconstructed_history(
+                        repo,
+                        (member, parent),
+                        (&mut Vec::new(), &mut evidence),
+                    )?
+                };
+                match history {
+                    Some(true) => {
+                        holds = true;
+                        break;
+                    }
+                    Some(false) => {}
+                    None => {
+                        absent.get_or_insert(parent);
+                    }
                 }
             }
             if !holds {
-                return Ok(absent.map_or_else(
+                let left_out = absent.map_or_else(
                     || LeftOut::By {
                         write,
                         afresh: self.composes_afresh.get(at) == Some(&true),
                     },
                     |parent| LeftOut::Unknown { write, parent },
-                ));
+                );
+                return Ok((left_out, evidence));
             }
         }
-        Ok(LeftOut::Kept)
+        Ok((LeftOut::Kept, evidence))
     }
 
+    /// History of an absent member parent is known only through a qualified
+    /// ordinary native Cut with its explicit actual parents. An adopt's
+    /// copied parent list, or a legacy evidence fallback, proves no ancestry.
+    fn reconstructed_history(
+        &self,
+        repo: &Repo,
+        (member, parent): (&CommitId, &CommitId),
+        (visited, evidence): (&mut Vec<CommitId>, &mut Vec<PublishedSupersession>),
+    ) -> Result<Option<bool>, jj::JjError> {
+        if !repo.is_full_commit_id(parent.as_str()) || visited.contains(parent) {
+            return Ok(None);
+        }
+        if repo.held_commit(parent.as_str())?.is_some() {
+            return Ok(Some(repo.is_ancestor(member, parent)?));
+        }
+        let Some((at, write)) = self
+            .writes
+            .iter()
+            .enumerate()
+            .find(|(_, write)| write.commit == *parent)
+        else {
+            return Ok(None);
+        };
+        let Some(event) = self.events.get(at) else {
+            return Ok(None);
+        };
+        if !native_cut(repo, write, event) {
+            return Ok(None);
+        }
+        let Some(qualified) = self.supersession(repo, write)? else {
+            return Ok(None);
+        };
+        if !evidence
+            .iter()
+            .any(|seen| seen.release == qualified.release && seen.write == qualified.write)
+        {
+            evidence.push(qualified);
+        }
+        visited.push(parent.clone());
+        let mut unknown = false;
+        for parent in &event.parents {
+            let parent = CommitId::new(parent.commit.as_str());
+            match self.reconstructed_history(repo, (member, &parent), (visited, evidence))? {
+                Some(true) => return Ok(Some(true)),
+                Some(false) => {}
+                None => unknown = true,
+            }
+        }
+        visited.pop();
+        Ok((!unknown).then_some(false))
+    }
+}
+
+/// Whether `event`, the event of `write`, is a proven native Cut: an ordinary
+/// Event recognized as a Cut of its exact release with no outside-composition
+/// mark, no plain record, no Historical or inherited-history field, and an
+/// explicit nonempty parent list of full commit ids with no carrier label.
+/// `cut_event` stores exactly the commit's actual parents in that shape; every
+/// other shape, an adopt's copied parents among them, proves no ancestry.
+fn native_cut(repo: &Repo, write: &RecordedCut, event: &Entry) -> bool {
+    let carrier = carrier_label(&write.name);
+    event.kind == Kind::Event
+        && write.kind == RecordedWriteKind::Cut
+        && cut_record(event).is_some_and(|cut| cut == *write)
+        && !event.text.contains(RECORDED_OUTSIDE)
+        && plain_commits_carrier(event, &write.name).is_none()
+        && event.historical.is_none()
+        && event.inherited_predecessor.is_none()
+        && !event.parents.is_empty()
+        && event.parents.iter().all(|parent| {
+            repo.is_full_commit_id(&parent.commit) && !parent.branches.contains(&carrier)
+        })
+}
+
+impl CompositionBaseline<'_> {
     /// Read each member against the writes in `commit`'s history alone
     /// ([`Self::read_against`]), so that the record of `commit`, a release
     /// the ledger missed that a newer recorded write descends from or whose
@@ -3112,6 +3434,36 @@ pub struct StandIn<'a> {
     pub held: &'a RecordedCut,
     /// Whether another exact-parent write required the recorded fix check.
     pub fix_checked: bool,
+}
+
+/// A later active recorded write, held and published on exactly the same
+/// release name, which supersedes an independently unpublished earlier write.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PublishedSupersession {
+    pub release: String,
+    pub write: CommitId,
+    pub published: CommitId,
+}
+
+/// Whether a published commit holds a held write, a descendant, the same
+/// change, or a standing rewrite of that write. Corrections and automatic
+/// qualification share this publication protection.
+pub fn published_holds(
+    repo: &Repo,
+    write: &CommitId,
+    published: &CommitId,
+) -> Result<bool, jj::JjError> {
+    if repo.is_ancestor(write, published)?
+        || repo.change_id_of(write.as_str())? == repo.change_id_of(published.as_str())?
+    {
+        return Ok(true);
+    }
+    for rewrite in repo.standing_rewrites_of(write)? {
+        if repo.is_ancestor(&rewrite, published)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Which recorded write left a recorded member out of the writes of a series

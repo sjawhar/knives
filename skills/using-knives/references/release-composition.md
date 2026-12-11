@@ -18,13 +18,13 @@ The release model, the verbs and the release-log conflict union: `knives release
 
 The refusal names the remedy. Before you run an edit again with `--allow-loss`, read the lines it named.
 
-An `advance` over a rewrite of the member's own lines is refused for each line of the old tip that the release would lose. A dated or series cut is refused for each line of a recorded member that a member of the cut holds, such as an old tip under its new one. `--allow-loss <reason>` records those lines and keeps the old tip as a loss reference, so the next cut charges none of them; `--allow-drop` does not state them. A refusal that names a write this repository does not hold, and its fetch, takes the fetch, never a waiver: `knives sync` brings every write the publish remote keeps ([releases.md](releases.md#when-a-refusal-names-a-write-this-clone-does-not-hold)).
+An `advance` over a rewrite of the member's own lines is refused for each line of the old tip that the release would lose. A dated or series cut is refused for each line of a recorded member that a member of the cut holds, such as an old tip under its new one. `--allow-loss <reason>` records those lines and keeps the old tip as a loss reference, so the next cut charges none of them; `--allow-drop` does not state them. A refusal that still names an unread write takes the fetch, never a waiver: `knives sync` brings every write the publish remote keeps ([releases.md](releases.md#when-a-refusal-names-a-write-this-clone-does-not-hold)).
 
-An advance keeps every old tip its pass reads as a loss reference, whether or not it records a lost line. It leaves conflicted paths for a person, and `adopt` reads those tips against the person's resolution ([releases.md](releases.md#knives-release-adopt)). A tip the pass does not read, as under `advance --from` with a new tip that does not hold it, gets no reference. A loss reference is no member.
+An advance keeps every old tip its pass reads as a loss reference, whether or not it records a lost line. It leaves conflicted paths for a person, and `adopt` reads those tips against the person's resolution ([releases.md](releases.md#knives-release-adopt)). A tip the pass does not read, as under `advance --from` with a new tip that does not hold it, gets no reference. A loss reference adds no membership.
 
 An edit or cut whose `refs/knives/…` push the publish remote refuses writes and records nothing, and moves no bookmark. Make the remote take the push and run the same command again ([releases.md](releases.md#when-a-writes-push-is-refused)).
 
-A dated or series cut can read an absent listing cut against a held stand-in only from the [seven evidence conditions](releases.md#an-absent-listing-cut). A later loss still needs a reason. A descendant-only listing is not a stand-in.
+Absent listing writes follow the shared [stand-in and same-name published supersession rule](releases.md#an-absent-listing-cut), without waiving a loss or drop.
 
 `--allow-loss` and the cut's `--allow-drop` differ (`knives release include --help`, `knives release cut --help`). Each needs a stated intent; neither is a way past a refusal you have not read. Keep the reason and its dependency effects.
 
@@ -48,8 +48,8 @@ evidence refuses. Without evidence, the ordinary unknown-parent refusal stays.
 P1 is inherited history, not a fabricated parent or a carrier-labelled member.
 Its kept members and hand fixes remain obligations alongside each real
 member's own change and separate old-tip references. Later ordinary records
-keep Event semantics and carry `inherited_predecessor`. A loss reference is
-still not a member. Review each member, listing reference, path and lost line;
+keep Event semantics and carry `inherited_predecessor`. A loss reference
+adds no membership. Review each member, listing reference, path and lost line;
 fetch unread evidence instead of using a waiver.
 
 The compatibility cost is permanent and fork-wide. Clients without Historical
