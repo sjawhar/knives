@@ -6959,24 +6959,26 @@ fn toml_string(value: &str) -> String {
     toml::Value::String(value.to_owned()).to_string()
 }
 
-/// Keep the revset out of argv: Linux limits each argument independently.
-/// The temporary command-layer alias leaves the repository's config untouched.
+/// The revset alias [`revset_file`] defines and callers pass to `-r`.
+const QUERY_ALIAS: &str = "knives_internal_query()";
+
+/// A temporary jj config file defining [`QUERY_ALIAS`] as `revset`, for
+/// `--config-file`: it keeps the revset out of argv, where Linux limits each
+/// argument, and leaves the repository's config untouched.
 fn revset_file(revset: &str) -> Result<tempfile::NamedTempFile, JjError> {
-    let file = tempfile::NamedTempFile::new().map_err(|error| JjError::Process {
-        program: "create jj revset file".to_owned(),
-        detail: error.to_string(),
-    })?;
-    std::fs::write(
-        file.path(),
-        format!(
-            "[revset-aliases]\n\"knives_internal_query()\" = {}\n",
-            toml_string(revset)
-        ),
+    use std::io::Write as _;
+    let write_error = |error: std::io::Error| JjError::Process {
+        program: "jj".to_owned(),
+        detail: format!("could not write the revset file: {error}"),
+    };
+    let mut file = tempfile::NamedTempFile::new().map_err(write_error)?;
+    writeln!(
+        file,
+        "[revset-aliases]\n{} = {}",
+        toml_string(QUERY_ALIAS),
+        toml_string(revset)
     )
-    .map_err(|error| JjError::Process {
-        program: "write jj revset file".to_owned(),
-        detail: error.to_string(),
-    })?;
+    .map_err(write_error)?;
     Ok(file)
 }
 
@@ -7019,8 +7021,8 @@ impl Repo {
             .collect::<Vec<_>>()
             .join(" | ");
         let revset = format!("({roots}) & ::(immutable_heads() | root())");
-        let revset_file = revset_file(&revset)?;
-        let revset_path = path(revset_file.path());
+        let query_file = revset_file(&revset)?;
+        let query_path = path(query_file.path());
         let mut args = vec![
             "--repository",
             repo_path.as_str(),
@@ -7028,7 +7030,7 @@ impl Repo {
             "--at-operation",
             operation.as_str(),
             "--config-file",
-            revset_path.as_str(),
+            query_path.as_str(),
         ];
         if let Some(rule) = &rule {
             args.extend(["--config", rule.as_str()]);
@@ -7037,7 +7039,7 @@ impl Repo {
             "log",
             "--no-graph",
             "-r",
-            "knives_internal_query()",
+            QUERY_ALIAS,
             "-T",
             "commit_id ++ \"\\n\"",
         ]);
@@ -7239,37 +7241,15 @@ fn guard_bookmark_motion(
 /// commit id in a revset resurrects it into the resolution (even through
 /// `all() & <id>`, verified); callers asking about visibility must list a
 /// visibility-scoped revset and test membership themselves.
+///
+/// The revset reaches jj as an alias in a temporary config file
+/// (`--config-file`), never in argv: Linux refuses any one argument over
+/// 131,072 bytes, and callers such as `orphaned_commits` list thousands of
+/// commit ids.
 pub fn commits_matching(repo: &Path, revset: &str) -> Result<Vec<CommitId>, JjError> {
     let repo_path = path(repo);
-    let output = command(
-        "jj",
-        [
-            "--repository",
-            &repo_path,
-            "--ignore-working-copy",
-            "log",
-            "--no-graph",
-            "-r",
-            revset,
-            "-T",
-            "commit_id ++ \"\\n\"",
-        ],
-    )?;
-    Ok(output
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| CommitId::new(line.trim()))
-        .collect())
-}
-
-/// Evaluate a revset whose size can exceed the operating system's argv limit.
-pub(crate) fn commits_matching_in_file(
-    repo: &Path,
-    revset: &str,
-) -> Result<Vec<CommitId>, JjError> {
-    let repo_path = path(repo);
-    let revset_file = revset_file(revset)?;
-    let revset_path = path(revset_file.path());
+    let query_file = revset_file(revset)?;
+    let query_path = path(query_file.path());
     let output = command(
         "jj",
         [
@@ -7277,11 +7257,11 @@ pub(crate) fn commits_matching_in_file(
             &repo_path,
             "--ignore-working-copy",
             "--config-file",
-            &revset_path,
+            &query_path,
             "log",
             "--no-graph",
             "-r",
-            "knives_internal_query()",
+            QUERY_ALIAS,
             "-T",
             "commit_id ++ \"\\n\"",
         ],

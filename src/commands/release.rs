@@ -809,7 +809,7 @@ pub fn orphaned_commits(
         keepers,
         previous.as_str(),
     );
-    crate::jj::commits_matching_in_file(repo_path, &revset)
+    crate::jj::commits_matching(repo_path, &revset)
 }
 
 /// Commit identities currently named by our strict dated release references,
