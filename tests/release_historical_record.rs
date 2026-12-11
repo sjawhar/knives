@@ -1314,6 +1314,13 @@ fn historical_out_of_horizon_records_cannot_hide_a_member_line() {
 }
 
 fn historical_unread_listing_reference_is_distinct_from_a_new_line_loss() {
+    use knives::commands::release::{
+        MemberReference, PublishedNotes, member_reference, publish_remote_holds,
+    };
+    use knives::release_model::{
+        CompositionBaseline, order_writes_by_history, recorded_write_events,
+    };
+
     let history = fixture(false);
     history.record();
     lab::extend_branch(
@@ -1362,17 +1369,62 @@ fn historical_unread_listing_reference_is_distinct_from_a_new_line_loss() {
     history
         .lab
         .branch("feat/control", "control.txt", "control\n");
-    let subject = compose(
-        &history.lab,
-        &[newest.as_str(), history.p2.as_str(), "feat/control"],
-        &[("m1.txt", "m1 one\n")],
+    let control = commit_at(&history.lab, "feat/control");
+    let mut parent_ids = knives::jj::Repo::open(history.lab.work_path())
+        .expect("open the newest recorded write's repository")
+        .parent_commits(newest.as_str())
+        .expect("the newest recorded write's actual Git parents");
+    for parent in [&history.p2, &control] {
+        if !parent_ids.contains(parent) {
+            parent_ids.push(parent.clone());
+        }
+    }
+    assert!(
+        !parent_ids.contains(&newest),
+        "the unrecorded subject must not parent the newest recorded write"
     );
+    // Keep P visible through an ordinary non-release bookmark. A retention
+    // import alone would conceal this newest write as NeverVisible.
+    history.lab.jj_work([
+        "bookmark",
+        "create",
+        "held-newest-control",
+        "-r",
+        newest.as_str(),
+    ]);
+    history.lab.push_branch("held-newest-control");
+    // Recompose from P's parents, not P: publishing a descendant of P would
+    // qualify the absent listing through the exact release's publish ref.
+    let parents: Vec<_> = parent_ids.iter().map(CommitId::as_str).collect();
+    let subject = compose(&history.lab, &parents, &[("m1.txt", "m1 one\n")]);
     publish(&history.lab);
     publication(&history.lab, &history.home, &subject);
     lab::unpublish(&history.lab, &listing);
     let clone = lab::own_store_clone(&history.lab, "missing-listing");
     ran(&lab::knives_sync(&history.lab, &history.home, &clone));
     let opened = knives::jj::Repo::open(&clone).expect("open independent clone");
+    assert_eq!(
+        opened
+            .resolve_commit(&format!("{RELEASE}@origin"))
+            .expect("the exact release's published subject"),
+        subject
+    );
+    assert_eq!(
+        opened
+            .parent_commits(subject.as_str())
+            .expect("the unrecorded subject's actual Git parents"),
+        parent_ids
+    );
+    assert_eq!(
+        lab::file_at_revision(&history.lab, subject.as_str(), "m1.txt"),
+        "m1 one\n"
+    );
+    assert_eq!(
+        opened
+            .held_commit(listing.as_str())
+            .expect("missing listing presence, not a read failure"),
+        None
+    );
     assert!(
         opened.resolve_commit(listing.as_str()).is_err(),
         "fixture unexpectedly holds the missing reference"
@@ -1380,6 +1432,97 @@ fn historical_unread_listing_reference_is_distinct_from_a_new_line_loss() {
     assert!(
         opened.resolve_commit(history.m1.as_str()).is_ok(),
         "the member must remain readable; only its newest listing is missing"
+    );
+    for commit in [&history.m1, &newest] {
+        assert_eq!(
+            opened
+                .held_commit(commit.as_str())
+                .expect("held member and newest recorded write"),
+            Some(commit.clone())
+        );
+    }
+    assert_eq!(
+        opened
+            .resolve_commit("held-newest-control@origin")
+            .expect("the ordinary bookmark keeps the newest write"),
+        newest
+    );
+    assert_eq!(
+        opened
+            .local_abandonment(&newest)
+            .expect("the newest recorded write's local visibility"),
+        knives::jj::LocalAbandonment::Visible
+    );
+    let mut active = ledger_entries(&history.home);
+    let entry = history.lab.repo_entry_with_release_branch(RELEASE);
+    order_writes_by_history(&opened, &entry.release_scheme(), &mut active)
+        .expect("the fixed release's native active write order");
+    assert!(
+        recorded_write_events(&active, RELEASE).all(|(_, write)| write.commit != subject),
+        "publishing S must not create a recorded write"
+    );
+    let notes = PublishedNotes::read(&active, RELEASE);
+    assert!(
+        notes.note_publishes(&subject),
+        "the unrecorded subject keeps its ordinary publication note"
+    );
+    let baseline = CompositionBaseline::read(&active, &entry, None);
+    assert_eq!(
+        baseline
+            .newest_write
+            .as_ref()
+            .expect("the newest active recorded write")
+            .commit,
+        newest
+    );
+    assert_eq!(
+        baseline
+            .listing_write(&history.m1)
+            .expect("the old M1 tip's newest listing")
+            .commit,
+        listing
+    );
+    let listing_at = baseline
+        .writes
+        .iter()
+        .position(|write| write.commit == listing)
+        .expect("the missing listing remains active");
+    assert!(
+        baseline
+            .writes
+            .iter()
+            .take(listing_at)
+            .any(|write| write.name == RELEASE && write.commit == newest),
+        "P must actually be a later active same-name write than W"
+    );
+    for write in baseline
+        .writes
+        .iter()
+        .take(listing_at)
+        .filter(|write| write.name == RELEASE)
+    {
+        assert!(
+            !publish_remote_holds(&opened, &write.commit, Some(&subject))
+                .expect("read each later write's exact-release publication"),
+            "the published subject must not hold later recorded write {write:?}"
+        );
+        assert_eq!(
+            opened
+                .tags_on(&write.commit)
+                .expect("read each later write's tags"),
+            [] as [String; 0],
+            "a tag must not publish later recorded write {write:?}"
+        );
+        assert!(
+            !notes.note_publishes(&write.commit),
+            "no R publication note may publish later recorded write {write:?}"
+        );
+    }
+    let reference =
+        member_reference(&opened, &baseline, &history.m1).expect("resolve M1's shared reference");
+    assert!(
+        matches!(&reference, MemberReference::Absent(write) if write.commit == listing),
+        "M1 must stay unread against W, not absent-newest, superseded or stood in: {reference:?}"
     );
     let before = ledger_entries(&history.home);
     let bookmarks = lab::visible_commits_and_bookmarks(&clone);
