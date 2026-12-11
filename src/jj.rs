@@ -8204,6 +8204,7 @@ mod tests {
         assert!(import.status.success(), "{import:?}");
         let listing = Command::new("jj")
             .args([
+                "--color=never",
                 "--ignore-working-copy",
                 "log",
                 "--no-graph",
