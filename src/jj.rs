@@ -8107,6 +8107,33 @@ mod tests {
 
     const FAKE_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
+    #[test]
+    fn immutable_root_past_the_argument_limit() {
+        use jj_lib::object_id::ObjectId as _;
+
+        let directory = tempfile::tempdir().expect("create repository directory");
+        let output = std::process::Command::new("jj")
+            .args(["git", "init", "--colocate"])
+            .current_dir(directory.path())
+            .output()
+            .expect("initialize jj repository");
+        assert!(output.status.success(), "{output:?}");
+        let repo = super::Repo::open(directory.path()).expect("open repository");
+        let root = super::JjCommitId::try_from_hex("0000000000000000000000000000000000000000")
+            .expect("root commit id");
+        let small = repo
+            .immutable_root(std::slice::from_ref(&root), None)
+            .expect("small immutable root query");
+        assert!(small.is_some(), "the root is immutable");
+        let roots = vec![root; 3_300];
+        assert!(roots.iter().map(|id| id.hex().len() + 3).sum::<usize>() > 131_072);
+        assert_eq!(
+            repo.immutable_root(&roots, None)
+                .expect("large immutable root query"),
+            small
+        );
+    }
+
     /// Run one fetch through its normal command layer with fake `git` and `jj`
     /// binaries. Each fetch invocation fails with `stderr`, suffixed with
     /// ` (attempt N)` so the last error is told from earlier ones, until
