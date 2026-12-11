@@ -1779,6 +1779,7 @@ fn p1_recorded_then_alpha_dropped() -> (Lab, tempfile::TempDir, CommitId, Commit
     publish(&lab);
     let recorded_p1 = cut_allowing_loss_fixture(&lab, &home, "fixture: P1 dropped alpha two");
     assert_eq!(recorded_p1, p1, "fixture: P1 recorded");
+    record_publication(&lab, &home, ("integration", &p1));
     let dropped = knives_release(&lab, &home, &["drop", "feat/alpha", "--why", "withdrawn"]);
     assert_ne!(
         dropped.status.code(),
@@ -1811,6 +1812,98 @@ fn member_absent_in_previous_cut_then_edit(
     let p2 = compose(&lab, &[edit_commit.as_str(), "feat/eta"], edit);
     publish(&lab);
     (lab, home, p1, p2, alpha)
+}
+
+/// Prove that P1's publication note protects the absent listing even though
+/// the later recorded edit is held and published on the exact same name.
+fn assert_p1_listing_stays_unread(
+    home: &tempfile::TempDir,
+    directory: &std::path::Path,
+    (p1, subject, alpha): (&CommitId, &CommitId, &CommitId),
+) {
+    use knives::commands::release::{
+        MemberReference, PublishedNotes, member_reference, publish_remote_holds,
+    };
+    use knives::release_model::{CompositionBaseline, RecordedWriteKind, order_writes_by_history};
+
+    let opened = knives::jj::Repo::open(directory).expect("open second clone");
+    assert_eq!(
+        opened.held_commit(p1.as_str()).expect("P1's index entry"),
+        None,
+        "fixture: second clone must not hold P1"
+    );
+    assert!(
+        opened.resolve_commit(p1.as_str()).is_err(),
+        "fixture: second clone must not resolve P1"
+    );
+    let entry = s11_entry(home);
+    let mut active = entries(home);
+    order_writes_by_history(&opened, &entry.release_scheme(), &mut active)
+        .expect("integration's native active write order");
+    let baseline = CompositionBaseline::read(&active, &entry, None);
+    let newest = baseline
+        .newest_write
+        .as_ref()
+        .expect("recorded drop edit P");
+    assert_eq!(newest.name, "integration");
+    assert_eq!(newest.kind, RecordedWriteKind::Edit);
+    for commit in [alpha, &newest.commit] {
+        assert_eq!(
+            opened
+                .held_commit(commit.as_str())
+                .expect("held member and later recorded edit"),
+            Some(commit.clone())
+        );
+    }
+    assert_eq!(
+        opened
+            .publish_ref("integration", entry.publish_remote())
+            .expect("integration's exact publish ref"),
+        Some(subject.clone())
+    );
+    assert!(
+        publish_remote_holds(&opened, &newest.commit, Some(subject))
+            .expect("P's positive publication proof on integration")
+    );
+    let listing = baseline.listing_write(alpha).expect("P1 lists feat/alpha");
+    assert_eq!(listing.name, "integration");
+    assert_eq!(listing.commit, *p1);
+    assert_eq!(listing.kind, RecordedWriteKind::Cut);
+    let listing_at = baseline
+        .writes
+        .iter()
+        .position(|write| write == listing)
+        .expect("P1 remains active");
+    assert!(
+        baseline
+            .writes
+            .iter()
+            .take(listing_at)
+            .any(|write| write.name == "integration" && write.commit == newest.commit),
+        "fixture: P is a later active write on P1's exact name"
+    );
+    assert!(
+        PublishedNotes::read(&active, "integration").note_publishes(p1),
+        "fixture: P1's native publication note requires no P1 object"
+    );
+    assert!(
+        baseline
+            .stand_in(&opened, listing)
+            .expect("P1's stand-in check")
+            .is_none()
+    );
+    assert_eq!(
+        baseline
+            .supersession(&opened, listing)
+            .expect("P1's independent publication protects it"),
+        None
+    );
+    let reference =
+        member_reference(&opened, &baseline, alpha).expect("resolve feat/alpha's shared reference");
+    assert!(
+        matches!(&reference, MemberReference::Absent(write) if write.commit == *p1),
+        "P1 must stay the unread listing, not superseded, absent-newest or stood in: {reference:?}"
+    );
 }
 
 /// `knives --json audit demo --no-github`, parsed, against the lab's own
@@ -2186,17 +2279,13 @@ fn a_cut_whose_members_listing_write_this_clone_lacks_is_refused_naming_its_fetc
     // holds the newest write overall (the drop's edit) and P2, and
     // `feat/alpha`, while lacking P1's commit (P1 was never an ancestor of
     // the pushed edit or P2).
-    let (lab, home, p1, _p2, _alpha) = member_absent_in_previous_cut_then_edit(|_| {});
+    let (lab, home, p1, p2, alpha) = member_absent_in_previous_cut_then_edit(|_| {});
     lab.push_branch("feat/alpha");
     // P1 was recorded before knives published its writes: origin keeps no ref of it.
     lab::unpublish(&lab, &p1);
     let clone = fresh_clone(&lab, "without-p1");
-    let clone_repo = knives::jj::Repo::open(&clone).expect("open second clone");
-    assert!(
-        clone_repo.resolve_commit(p1.as_str()).is_err(),
-        "fixture: second clone must not hold P1"
-    );
-    let before = entries(&home).len();
+    assert_p1_listing_stays_unread(&home, &clone, (&p1, &p2, &alpha));
+    let before = s06_snapshot(&home, &clone);
 
     // When: a plain cut runs in the second clone.
     let cut = release_in(&lab, &home, &clone, &["cut"]);
@@ -2210,7 +2299,13 @@ fn a_cut_whose_members_listing_write_this_clone_lacks_is_refused_naming_its_fetc
         p1.short()
     );
     assert_eq!(cut.status.code(), Some(3), "{out}");
-    assert_eq!(entries(&home).len(), before, "{out}");
+    assert_eq!(entries(&home).len(), before.entries.len(), "{out}");
+    s06_unchanged(
+        &before,
+        (&home, &clone),
+        "integration",
+        std::slice::from_ref(&p1),
+    );
 }
 
 #[test]
@@ -2283,7 +2378,7 @@ fn a_published_parent_read_against_a_listing_write_this_clone_lacks_is_refused_n
     // and a second clone that holds P2, the edit and `feat/alpha`, but not
     // P1.
     let (lab, home, p1, edit_commit, alpha) = p1_recorded_then_alpha_dropped();
-    compose(&lab, &[edit_commit.as_str(), "feat/alpha"], |work| {
+    let p2 = compose(&lab, &[edit_commit.as_str(), "feat/alpha"], |work| {
         std::fs::write(work.join("alpha.txt"), "alpha one\n").expect("write alpha.txt");
     });
     publish(&lab);
@@ -2291,12 +2386,8 @@ fn a_published_parent_read_against_a_listing_write_this_clone_lacks_is_refused_n
     // P1 was recorded before knives published its writes: origin keeps no ref of it.
     lab::unpublish(&lab, &p1);
     let clone = fresh_clone(&lab, "parent-without-p1");
-    let clone_repo = knives::jj::Repo::open(&clone).expect("open second clone");
-    assert!(
-        clone_repo.resolve_commit(p1.as_str()).is_err(),
-        "fixture: second clone must not hold P1"
-    );
-    let before = entries(&home).len();
+    assert_p1_listing_stays_unread(&home, &clone, (&p1, &p2, &alpha));
+    let before = s06_snapshot(&home, &clone);
     let row = |line: &str| {
         line.starts_with("  !! ")
             && line.contains(&format!(
@@ -2324,7 +2415,17 @@ fn a_published_parent_read_against_a_listing_write_this_clone_lacks_is_refused_n
         // `feat/alpha` against, and its fetch; nothing is written.
         assert!(out.lines().any(row), "{args:?}: {out}");
         assert_eq!(cut.status.code(), Some(3), "{args:?}: {out}");
-        assert_eq!(entries(&home).len(), before, "{args:?}: {out}");
+        assert_eq!(
+            entries(&home).len(),
+            before.entries.len(),
+            "{args:?}: {out}"
+        );
+        s06_unchanged(
+            &before,
+            (&home, &clone),
+            "integration",
+            std::slice::from_ref(&p1),
+        );
     }
 }
 
@@ -8102,8 +8203,160 @@ fn a_member_kept_through_a_carrier_an_older_include_lists_unlabelled_is_no_drop(
     assert!(!records_lost(&event, &alpha), "{event:?}");
 }
 
+fn assert_unproven_drop_before_fetch(
+    (opened, baseline): (
+        &knives::jj::Repo,
+        &knives::release_model::CompositionBaseline<'_>,
+    ),
+    (e2, a): (&CommitId, &CommitId),
+    (alpha, x): (&CommitId, &CommitId),
+) {
+    use knives::release_model::{LeftOut, RecordedWriteKind};
+
+    for commit in [e2, x] {
+        assert_eq!(
+            opened
+                .held_commit(commit.as_str())
+                .expect("absent edit and member, not a read failure"),
+            None,
+            "fixture: the second clone must not hold {commit}"
+        );
+    }
+    assert_eq!(
+        opened.held_commit(a.as_str()).expect("held published A"),
+        Some(a.clone())
+    );
+    assert_eq!(
+        opened
+            .publish_ref("integration", "origin")
+            .expect("A's exact integration publication"),
+        Some(a.clone())
+    );
+    let listing = baseline.listing_write(x).expect("E2 lists feat/x");
+    assert_eq!(listing.name, "integration");
+    assert_eq!(listing.kind, RecordedWriteKind::Edit);
+    assert_eq!(listing.commit, *e2);
+    assert_eq!(
+        baseline.newest_write.as_ref().expect("recorded A").commit,
+        *a
+    );
+    let (obligations, supersessions) = baseline
+        .superseded_obligations(opened, |_| Ok(true))
+        .expect("E2's intermediate-write obligation");
+    assert_eq!(obligations.as_slice(), std::slice::from_ref(x));
+    assert_eq!(supersessions.len(), 1);
+    let proof = supersessions.first().expect("E2 qualifies through A");
+    assert_eq!(proof.release, "integration");
+    assert_eq!(proof.write, *e2);
+    assert_eq!(proof.published, *a);
+    assert!(
+        matches!(
+            baseline
+                .left_out(opened, (alpha, None))
+                .expect("alpha's unproven drop"),
+            LeftOut::Unknown { write, parent } if write.commit == *e2 && parent == x
+        ),
+        "fixture: E2 needs feat/x's history before alpha's drop is proven"
+    );
+}
+
+fn assert_unproven_drop_refusal(
+    (refused, out): (&std::process::Output, &str),
+    (e1, e2, x): (&CommitId, &CommitId, &CommitId),
+    args: &[&str],
+) {
+    assert_eq!(refused.status.code(), Some(3), "{args:?}: {out}");
+    assert!(
+        out.lines()
+            .any(|line| line.contains(e2.short()) && line.contains(x.short())),
+        "{args:?}: {out}"
+    );
+    assert!(
+        out.lines()
+            .any(|line| line.contains("fetch") && line.contains(x.short())),
+        "{args:?}: {out}"
+    );
+    assert!(!out.contains(e1.short()), "{args:?}: {out}");
+    assert!(
+        out.lines()
+            .filter(|line| line.contains(e2.short()))
+            .all(|line| !line.contains("removed")),
+        "{args:?}: {out}"
+    );
+}
+
+fn assert_unproven_drop_after_fetch(
+    (opened, baseline): (
+        &knives::jj::Repo,
+        &knives::release_model::CompositionBaseline<'_>,
+    ),
+    e2: &CommitId,
+    (alpha, x): (&CommitId, &CommitId),
+) {
+    use knives::release_model::LeftOut;
+
+    assert_eq!(
+        opened.held_commit(x.as_str()).expect("readable fetched X"),
+        Some(x.clone())
+    );
+    assert_eq!(
+        opened
+            .held_commit(e2.as_str())
+            .expect("E2 remains absent after the ordinary fetch"),
+        None
+    );
+    assert!(
+        !opened
+            .is_ancestor(alpha, x)
+            .expect("read fetched X's history")
+    );
+    assert!(
+        matches!(
+            baseline
+                .left_out(opened, (alpha, None))
+                .expect("alpha's proven drop"),
+            LeftOut::By { write, afresh: true } if write.commit == *e2
+        ),
+        "fixture: X's readable history proves E2 left alpha out without fetching E2"
+    );
+}
+
+fn assert_unproven_drop_event(
+    event: &knives::ledger::Entry,
+    (a, gamma, delta): (&CommitId, &CommitId, &CommitId),
+    members: [&CommitId; 2],
+) {
+    assert_eq!(event.kind, knives::ledger::Kind::Event, "{event:?}");
+    assert_eq!(event.subject.as_deref(), Some("integration"), "{event:?}");
+    assert!(event.text.starts_with("cut integration as "), "{event:?}");
+    assert!(
+        event.historical.is_none() && event.inherited_predecessor.is_none(),
+        "{event:?}"
+    );
+    assert_eq!(
+        event.evidence,
+        [a.as_str(), gamma.as_str(), delta.as_str()],
+        "{event:?}"
+    );
+    for member in members {
+        assert!(records_dropped(event, member), "{event:?}");
+        assert!(!records_member(event, member), "{event:?}");
+        assert!(!records_lost(event, member), "{event:?}");
+    }
+    assert!(event.loss_references.is_empty(), "{event:?}");
+    assert!(
+        !event
+            .text
+            .split("; ")
+            .any(|part| part.starts_with("lost: ")),
+        "{event:?}"
+    );
+}
+
 #[test]
 fn an_unproven_drop_names_the_later_edit_that_left_the_member_out() {
+    use knives::release_model::{CompositionBaseline, order_writes_by_history};
+
     // Given: [`older_include_over_a_kept_member`] with P whole: P's record
     // keeps `feat/alpha` through its carrier W0 and holds both its lines;
     // E1, the older `include feat/delta`, takes `alpha two` out, and its
@@ -8111,8 +8364,9 @@ fn an_unproven_drop_names_the_later_edit_that_left_the_member_out() {
     // off the trunk, and E2, `include feat/x`; E3, `drop feat/x`;
     // releases.md's fast-forward recipe, which adopts A and pushes it; a
     // second clone, which fetches A; then `feat/x` pushed, which that clone
-    // does not fetch.
-    let (lab, home, [_w0, e1], [alpha, _, _]) = older_include_over_a_kept_member(false);
+    // does not fetch. E2 qualifies through published A, so its omitted
+    // `feat/x` remains an intermediate-write obligation too.
+    let (lab, home, [_, e1], [alpha, gamma, delta]) = older_include_over_a_kept_member(false);
     lab.branch("feat/x", "x.txt", "x\n");
     let x = commit_at(&lab, "feat/x");
     let included = knives_release(&lab, &home, &["include", "feat/x"]);
@@ -8144,72 +8398,59 @@ fn an_unproven_drop_names_the_later_edit_that_left_the_member_out() {
     );
     let clone = fresh_clone(&lab, "without-feat-x");
     lab.push_branch("feat/x");
-    let holds = |commit: &CommitId| {
-        knives::jj::Repo::open(&clone)
-            .expect("open second clone")
-            .resolve_commit(commit.as_str())
-            .is_ok()
-    };
-    assert!(
-        holds(&a) && !holds(&x),
-        "fixture: the second clone holds A and not `feat/x`'s commit"
-    );
-    let before = entries(&home).len();
-    let stated = ["cut", "--allow-drop", alpha.short()];
+    let opened = knives::jj::Repo::open(&clone).expect("open second clone");
+    let entry = s11_entry(&home);
+    let mut active = entries(&home);
+    order_writes_by_history(&opened, &entry.release_scheme(), &mut active)
+        .expect("integration's native active write order");
+    let baseline = CompositionBaseline::read(&active, &entry, None);
+    assert_unproven_drop_before_fetch((&opened, &baseline), (&e2, &a), (&alpha, &x));
+    let before = s06_snapshot(&home, &clone);
+    let stated = [
+        "cut",
+        "--allow-drop",
+        alpha.short(),
+        "--allow-drop",
+        x.short(),
+    ];
 
-    // When: a plain cut runs in the second clone, then the cut with
-    // `--allow-drop <feat/alpha>`.
-    let refused = release_in(&lab, &home, &clone, &["cut"]);
-    let out = both(&refused);
-    let refused_stated = release_in(&lab, &home, &clone, &stated);
-    let stated_out = both(&refused_stated);
+    // When: a plain cut runs in the second clone, then the cut with both
+    // `--allow-drop <feat/alpha>` and `--allow-drop <feat/x>`.
+    for args in [&["cut"][..], stated.as_slice()] {
+        let refused = release_in(&lab, &home, &clone, args);
+        let out = both(&refused);
 
-    // Then: E1 did not leave `feat/alpha` out, since its member parent W0
-    // holds it, and whether E2 did needs `feat/x`'s history, which the clone
-    // does not hold. The plain cut is refused: it names E2 as the write whose
-    // member parent `feat/x` must be fetched, names `feat/x`'s commit and its
-    // fetch, names E1 nowhere, and does not say that E2 removed
-    // `feat/alpha`. `--allow-drop` does not waive it: that cut is refused
-    // too. Nothing is written.
-    assert_eq!(refused.status.code(), Some(3), "{out}");
-    assert!(
-        out.lines()
-            .any(|line| line.contains(e2.short()) && line.contains(x.short())),
-        "{out}"
-    );
-    assert!(
-        out.lines()
-            .any(|line| line.contains("fetch") && line.contains(x.short())),
-        "{out}"
-    );
-    assert!(!out.contains(e1.short()), "{out}");
-    assert!(
-        out.lines()
-            .filter(|line| line.contains(e2.short()))
-            .all(|line| !line.contains("removed")),
-        "{out}"
-    );
-    assert_eq!(refused_stated.status.code(), Some(3), "{stated_out}");
-    assert_eq!(entries(&home).len(), before, "{out}\n{stated_out}");
+        // Then: E1 did not leave `feat/alpha` out, since its member parent W0
+        // holds it, and whether E2 did needs `feat/x`'s history, which the clone
+        // does not hold. Each cut is refused: it names E2 as the write whose
+        // member parent `feat/x` must be fetched, names `feat/x`'s commit and its
+        // fetch, names E1 nowhere, and does not say that E2 removed
+        // `feat/alpha`. Naming both drops does not waive unread history.
+        assert_unproven_drop_refusal((&refused, &out), (&e1, &e2, &x), args);
+        assert_eq!(
+            entries(&home).len(),
+            before.entries.len(),
+            "{args:?}: {out}"
+        );
+        s06_unchanged(&before, (&home, &clone), "integration", &[]);
+    }
 
-    // When: the second clone fetches `feat/x`, and the cut with
-    // `--allow-drop <feat/alpha>` runs again.
+    // When: the second clone fetches `feat/x`, and the same fully stated
+    // cut runs again, still without E2's object.
     lab.jj_at(&clone, ["git", "fetch", "--all-remotes"]);
-    assert!(holds(&x), "fixture: the second clone fetched `feat/x`");
+    let opened = knives::jj::Repo::open(&clone).expect("open clone after fetching feat/x");
+    assert_unproven_drop_after_fetch((&opened, &baseline), &e2, (&alpha, &x));
     let recorded = release_in(&lab, &home, &clone, &stated);
     let out = both(&recorded);
 
     // Then: `feat/x`'s history does not hold `feat/alpha`, so E2, an edit,
-    // left it out: it is a drop, which `--allow-drop` states. A is recorded,
-    // naming `feat/alpha` dropped.
+    // left it out. One ordinary cut records A with both intended drops,
+    // without adding either member, a loss reference or a lost line.
     assert!(went_ahead(&recorded), "{out}");
-    let event = newest_event(&home);
-    assert_eq!(
-        event.evidence.first(),
-        Some(&a.as_str().to_owned()),
-        "{out}"
-    );
-    assert!(records_dropped(&event, &alpha), "{event:?}");
+    let after = entries(&home);
+    assert_eq!(after.len(), before.entries.len() + 1, "{out}");
+    let event = after.last().expect("one cut event");
+    assert_unproven_drop_event(event, (&a, &gamma, &delta), [&alpha, &x]);
 }
 
 /// W0, the first cut of `feat/alpha`, pushed; then `include feat/beta` and
