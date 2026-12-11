@@ -930,6 +930,30 @@ pub enum ReleaseAction {
         /// nor the exit.
         #[arg(long, value_name = "REV")]
         at: Option<String>,
+        /// The recorded, published predecessor inherited by the historical
+        /// composition at REV. Requires --member and --tree on a fixed branch.
+        ///
+        /// Use: `knives release cut --at P2 --predecessor P1 --member M1
+        /// --member M2 --tree TREE`. Both releases must be published, P1 must
+        /// be the newest active recorded write in every member's history,
+        /// and TREE and the complete real-parent set must match P2.
+        /// Inherited members and hand fixes remain separate obligations.
+        ///
+        /// This writes Historical. Clients without Historical support, including
+        /// the published v6.1.21 and v6.1.24 binaries, refuse release recording
+        /// across that fork's ledger. Each machine sharing it must update knives.
+        /// This is not a universal ref-write fence. An entry arriving between
+        /// recording passes can leave an already-pushed, unrecorded retention
+        /// ref, but no successful composition event or named-bookmark move.
+        #[arg(long, value_name = "COMMIT", requires_all = ["at", "member", "tree"])]
+        predecessor: Option<String>,
+        /// One real Git parent of the historical composition. Repeat for every
+        /// parent. No parent is a carrier or an inferred release.
+        #[arg(long, value_name = "COMMIT", requires_all = ["at", "predecessor", "tree"])]
+        member: Vec<String>,
+        /// The full Git tree id of the historical published commit.
+        #[arg(long, value_name = "TREE", requires_all = ["at", "predecessor", "member"])]
+        tree: Option<String>,
         /// On a fixed release branch, withdraw WRITE, the branch's newest
         /// recorded write, which the publish remote never held, and record
         /// the published commit (or `--at`'s) in its place, by the same rule

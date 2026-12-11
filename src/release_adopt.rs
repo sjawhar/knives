@@ -60,12 +60,13 @@ use knives::ledger::{
 use knives::ledger_retention::Namespace;
 use knives::own_lines::{ConflictAt, LostKind, MemberLines};
 use knives::release_model::{
-    ADOPTED_BEYOND, ADOPTED_RESOLVED, CompositionBaseline, EarlierWrites, RecordedWrite,
-    carrier_label, matched_write, newest_release, recorded_members, recorded_write_events,
+    ADOPTED_BEYOND, ADOPTED_RESOLVED, EarlierWrites, RecordedCut, RecordedWrite, carrier_label,
+    matched_write, newest_release, recorded_members, recorded_write_events,
 };
 
 use super::release_edit::{
-    HeldBase, allowed_loss_lines, edit_event_text, loss_event_text, loss_lines, recorded_parents,
+    HeldBase, LazyCompositionBaseline, ReadReference, allowed_loss_lines, edit_event_text,
+    loss_event_text, loss_lines, preserve_inherited_fixes, read_kept_members, recorded_parents,
     refuse_plan_problems, refuse_unresolved_trunk, report_abandoned_earlier, report_hidden,
     tip_losses,
 };
@@ -374,6 +375,9 @@ struct Replaced {
     /// Each superseded tip its event keeps as a loss reference, read against
     /// the adopted tree and kept by this adopt too ([`superseded_tip_losses`]).
     loss_references: Vec<CommitId>,
+    /// Kept members are not parent or superseded-tip records.
+    kept_members: Vec<CommitId>,
+    inherited_predecessor: Option<CommitId>,
 }
 
 impl Replaced {
@@ -418,12 +422,27 @@ impl Replaced {
         };
         let here = opened.resolve_commit(write.commit.as_str()).is_ok();
         let composed = release::baseline_write(opened, (writes, (event, &write.commit)))?;
+        let inherited_predecessor = knives::release_model::inherited_predecessor(event);
+        let kept_members = if inherited_predecessor.is_some() {
+            knives::release_model::recorded_write_members(event, &held.name)
+                .into_iter()
+                .filter(|member| {
+                    !parents
+                        .iter()
+                        .any(|parent| parent.commit == member.as_str())
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(Some(Self {
             write,
             here,
             equal,
             composed,
             parents,
+            kept_members,
+            inherited_predecessor,
             loss_references: event
                 .loss_references
                 .iter()
@@ -865,8 +884,11 @@ struct Adoption<'a> {
     /// of it added.
     lost: Vec<LostLines>,
     /// The lines of the replaced write's superseded tips the adopted tree
-    /// loses, not already lost by that write ([`superseded_tip_losses`]).
+    /// loses, not already lost by that write ([`superseded_tip_losses`]),
+    /// then those of its Historical inherited members ([`kept_member_losses`]).
     tip_losses: Vec<knives::jj::EditLoss>,
+    /// Historical inherited members kept without fabricating Git parents.
+    kept_members: Vec<CommitId>,
     /// The reason that states those losses, where there are any.
     allow_loss: Option<&'a str>,
     /// The line for each member that the trunk holds on its first-parent
@@ -927,6 +949,7 @@ fn measure<'a>(
     // The trunk resolved before the release was read
     // (`refuse_unresolved_trunk`).
     let trunk = held.opened.resolve_commit(&entry.trunk_ref())?;
+    let pins = knives::release_pins::Pins::for_release(adopting.ledger, &held.name);
     let mut forked = Vec::new();
     let mut bases = Vec::new();
     for (member, tip) in provenance
@@ -936,20 +959,54 @@ fn measure<'a>(
         // The commit holds the member as a parent; on the trunk's
         // first-parent line its other parents give the member its base.
         let change_base = held.opened.change_base(tip, &trunk)?;
-        let base = HeldBase::read(&held.opened, (tip, &trunk), change_base, &held.parents)?;
+        let base = HeldBase::read(
+            (&held.opened, &pins),
+            (tip, &trunk),
+            change_base,
+            &held.parents,
+        )?;
         bases.extend(base.line(member, &held.name));
         if let Some(base) = base.into_commit() {
             forked.push((member.as_str(), tip, base));
         }
     }
     let lost = lost_lines(&held.opened, &forked, (&held.commit, &changes))?;
-    let tip_losses = superseded_tip_losses(adopting, (&provenance, &trunk))?;
+    let baseline = LazyCompositionBaseline::new(adopting.ledger, entry);
+    let KeptMembers {
+        members: kept_members,
+        losses: kept_losses,
+        readings: kept_readings,
+    } = kept_member_losses(adopting, (&members, &trunk), &pins, &baseline)?;
+    let mut tip_losses = superseded_tip_losses(adopting, (&provenance, &trunk), &pins, &baseline)?;
+    let superseded = !tip_losses.is_empty();
+    tip_losses.extend(kept_losses);
     if !tip_losses.is_empty() && allow_loss.is_none() {
-        for line in tip_loss_refusal(&fork.name, &held.name, &tip_losses) {
+        if superseded {
+            println!(
+                "  superseded tips {}",
+                release::read_against_text(&replaced.write, &held.name)
+            );
+        }
+        for line in &kept_readings {
+            println!("{line}");
+        }
+        for line in member_loss_refusal(&fork.name, &held.name, &tip_losses) {
             println!("{line}");
         }
         return Ok(None);
     }
+    bases.extend(kept_readings);
+    preserve_inherited_fixes(
+        (fork, &held.opened),
+        (&mut release::CutSubject::Committed(&held.commit), &members),
+        (
+            adopting.ledger,
+            &baseline,
+            &pins,
+            replaced.inherited_predecessor.as_ref(),
+        ),
+        ("adopt", &held.name, Some(&changes)),
+    )?;
     Ok(Some(Adoption {
         change: held.opened.change_id_of(held.commit.as_str())?,
         carriers,
@@ -959,10 +1016,103 @@ fn measure<'a>(
         why,
         lost,
         tip_losses,
+        kept_members,
         allow_loss,
         bases,
         against_write: replaced.is_baseline(),
     }))
+}
+
+/// Inherited kept members are neither real parents nor superseded tips.
+#[derive(Default)]
+struct KeptMembers {
+    members: Vec<CommitId>,
+    losses: Vec<knives::jj::EditLoss>,
+    readings: Vec<String>,
+}
+
+/// Read kept members against their listing references, not just the paths an
+/// automerge changed. A member rewrite off the predecessor must not hide a
+/// newly lost inherited line from adopt's ordinary baseline comparison. Each
+/// is read against its reference where the adopted commit lacks its lines
+/// ([`read_kept_members`]).
+fn kept_member_losses(
+    adopting: &Adopting<'_, '_>,
+    (members, trunk): (&[CommitId], &CommitId),
+    pins: &knives::release_pins::Pins,
+    baseline: &LazyCompositionBaseline<'_>,
+) -> anyhow::Result<KeptMembers> {
+    let (held, replaced) = (adopting.held, adopting.replaced);
+    let mut kept = KeptMembers::default();
+    let Some(predecessor) = &replaced.inherited_predecessor else {
+        return Ok(kept);
+    };
+    if replaced.kept_members.is_empty() {
+        return Ok(kept);
+    }
+    let opened = &held.opened;
+    let base = release::members_base(opened, &held.commit, trunk)?;
+    for member in &replaced.kept_members {
+        if members.contains(member)
+            || !knives::release_model::holds_kept_member(
+                opened,
+                [predecessor],
+                Some(&base),
+                member,
+            )?
+            || opened
+                .standing_rewrites_of(member)?
+                .iter()
+                .any(|rewrite| members.contains(rewrite))
+        {
+            continue;
+        }
+        kept.members.push(member.clone());
+    }
+    let provenance = release::parent_sources(
+        opened,
+        adopting.fork.entry,
+        &adopting.fork.entry.release_scheme(),
+        &kept.members,
+    )?;
+    (kept.losses, kept.readings) = read_kept_members(
+        (opened, pins, baseline),
+        (&held.name, trunk, &held.parents),
+        provenance
+            .iter()
+            .map(|(label, member)| (label.as_str(), member)),
+        (
+            |label: &str, change: (&CommitId, &CommitId)| {
+                opened.member_lines(label, change, &held.commit)
+            },
+            ReadReference::WhereMissing,
+            |label: &str, member: &CommitId, write: Option<&RecordedCut>| {
+                write.map_or_else(
+                    || {
+                        anyhow::anyhow!(
+                            "refusing to adopt {}: kept member {}@{} has no recorded listing \
+                             reference",
+                            held.name,
+                            label,
+                            member
+                        )
+                    },
+                    |write| {
+                        anyhow::anyhow!(
+                            "refusing to adopt {}: kept member {}@{} is read against {} of {}. {}",
+                            held.name,
+                            label,
+                            member,
+                            release::described_write(&write.as_write()),
+                            write.name,
+                            release::UNREAD_REFERENCE
+                        )
+                    },
+                )
+            },
+        ),
+    )?;
+    Ok(kept)
 }
 
 /// The lines of each superseded tip O that the write W this adopt replaces
@@ -973,6 +1123,8 @@ fn measure<'a>(
 fn superseded_tip_losses(
     adopting: &Adopting<'_, '_>,
     (provenance, trunk): (&[(String, CommitId)], &CommitId),
+    pins: &knives::release_pins::Pins,
+    baseline: &LazyCompositionBaseline<'_>,
 ) -> anyhow::Result<Vec<knives::jj::EditLoss>> {
     let (held, replaced) = (adopting.held, adopting.replaced);
     let mut losses = Vec::new();
@@ -980,7 +1132,6 @@ fn superseded_tip_losses(
         return Ok(losses);
     }
     let opened = &held.opened;
-    let mut baseline = None;
     for tip in &replaced.loss_references {
         let mut label = tip.short().to_owned();
         for (source, parent) in provenance {
@@ -989,12 +1140,12 @@ fn superseded_tip_losses(
                 break;
             }
         }
-        let base = opened.member_base(tip, trunk, &held.parents)?;
+        let ordinary = opened.unpinned_member_base(tip, trunk, &held.parents)?;
+        let base = pins
+            .member_base(opened, (tip, trunk), &ordinary)?
+            .unwrap_or(ordinary);
         let mut lines = opened.member_lines(&label, (&base, tip), &held.commit)?;
         if !lines.lost.is_empty() {
-            let baseline = baseline.get_or_insert_with(|| {
-                CompositionBaseline::read(adopting.ledger, adopting.fork.entry, None)
-            });
             carry_tip_losses(
                 opened,
                 (&base, tip),
@@ -1020,7 +1171,7 @@ fn superseded_tip_losses(
 fn carry_tip_losses(
     opened: &Repo,
     (base, tip): (&CommitId, &CommitId),
-    (write, baseline): (&CommitId, &CompositionBaseline<'_>),
+    (write, baseline): (&CommitId, &LazyCompositionBaseline<'_>),
     lines: &mut MemberLines,
 ) -> Result<(), JjError> {
     let written = match opened.member_lines(&lines.label, (base, tip), write) {
@@ -1029,7 +1180,7 @@ fn carry_tip_losses(
         Err(error) => return Err(error),
     };
     lines.carry_forward(&written);
-    let Some(earlier) = baseline.listing_write_before(tip, write) else {
+    let Some(earlier) = baseline.get().listing_write_before(tip, write) else {
         return Ok(());
     };
     for conflict in written.lost.iter().filter(|lost| {
@@ -1062,10 +1213,11 @@ fn carry_tip_losses(
     Ok(())
 }
 
-/// An adopt's refusal for the superseded tips' lines its tree loses: each
-/// path, tip and line, as an advance names them, then the remedy. The
-/// release's name and every loss are repository text, so each is escaped.
-fn tip_loss_refusal(
+/// An adopt's refusal for the superseded tips' and kept members' lines its
+/// tree loses: each path, tip and line, as an advance names them, then the
+/// remedy. The release's name and every loss are repository text, so each
+/// is escaped.
+fn member_loss_refusal(
     repo: &RepoName,
     release: &str,
     losses: &[knives::jj::EditLoss],
@@ -1413,7 +1565,7 @@ fn adopt(
         }
         (Pass::Confirm(prepared), _) => (Cow::Borrowed(&prepared.carried), None),
     };
-    let event = adopt_event(&adopting, &adoption, &recorded);
+    let event = adopt_event(&adopting, &adoption, &recorded)?;
     let verdict = Verdict::default()
         .fact("the adopted commit", &held.commit)
         .fact("its publish remote's commit", &held.published)
@@ -1460,6 +1612,61 @@ fn adopt(
     })
 }
 
+/// Put `parents`, the replaced write's records then its carriers, in the
+/// adopted commit's actual parent order, each with its own branch labels.
+/// Only an adopt of a Historical record, or of a write that keeps its
+/// inherited predecessor, reorders them ([`adopt_event`]). As in
+/// `matched_write`, exact identities are matched before same-change rewrites,
+/// and a recorded parent this repository does not hold matches no rewrite.
+fn adopted_parents(held: &Held, parents: &mut [RecordedParent]) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        parents.len() == held.parents.len(),
+        "cannot record adopt of {}: its recorded and actual parent counts differ",
+        held.commit
+    );
+    for (at, commit) in held.parents.iter().enumerate() {
+        if parents
+            .get(at)
+            .is_some_and(|parent| parent.commit == commit.as_str())
+        {
+            continue;
+        }
+        if let Some(from) = parents
+            .iter()
+            .position(|parent| parent.commit == commit.as_str())
+        {
+            parents.swap(at, from);
+        }
+    }
+    for (at, commit) in held.parents.iter().enumerate() {
+        if parents
+            .get(at)
+            .is_some_and(|parent| parent.commit == commit.as_str())
+        {
+            continue;
+        }
+        let change = held.opened.change_id_of(commit.as_str())?;
+        let mut matched = None;
+        for (from, (parent, actual)) in parents.iter().zip(&held.parents).enumerate().skip(at) {
+            if parent.commit != actual.as_str()
+                && held.opened.resolve_commit(&parent.commit).is_ok()
+                && held.opened.change_id_of(&parent.commit)? == change
+            {
+                matched = Some(from);
+                break;
+            }
+        }
+        let from = matched.ok_or_else(|| {
+            anyhow::anyhow!(
+                "cannot record adopt of {}: no recorded parent matches actual parent {commit}",
+                held.commit
+            )
+        })?;
+        parents.swap(at, from);
+    }
+    Ok(())
+}
+
 /// The event that records `recorded`, the held commit or the copy whose
 /// parent lines adopt wrote again ([`write_parent_lines`]), as the name's
 /// newest write: an edit event, which `recorded_writes`, audit and every
@@ -1467,36 +1674,51 @@ fn adopt(
 /// commit, then each parent it lists ([`Adoption::provenance`]). Its
 /// `parents` are the replaced write's, copied with the branches they were
 /// recorded under; then one per carrier, labelled. No reader takes a
-/// labelled parent for a member. Its `fix_files` list the files of its fix
+/// labelled parent for a member. After a Historical record, or a write that
+/// keeps its inherited predecessor, they take the adopted commit's Git parent
+/// order ([`adopted_parents`]). Its `fix_files` list the files of its fix
 /// by hand ([`fix_files`]). It is built before anything lands, so the second
 /// pass compares it whole before it appends it.
 fn adopt_event(
     adopting: &Adopting<'_, '_>,
     adoption: &Adoption<'_>,
     recorded: &CommitId,
-) -> EventDraft {
+) -> anyhow::Result<EventDraft> {
     let held = adopting.held;
     let mut parents = adopting.replaced.parents.clone();
     parents.extend(adoption.carriers.iter().map(|carrier| RecordedParent {
         commit: carrier.as_str().to_owned(),
         branches: vec![carrier_label(&held.name)],
     }));
-    EventDraft {
-        subject: Some(held.name.clone()),
-        text: edit_event_text(
-            &held.name,
-            (recorded, &adoption.change),
-            &adoption.provenance,
-            &format!(
-                "adopted: {}{}",
-                adopted_text(adopting.replaced, adoption),
-                loss_event_text(&adoption.tip_losses, adoption.allow_loss)
-            ),
+    if adopting.replaced.inherited_predecessor.is_some() {
+        adopted_parents(held, &mut parents)?;
+    }
+    let mut evidence = std::iter::once(recorded)
+        .chain(adoption.provenance.iter().map(|(_, commit)| commit))
+        .map(ToString::to_string)
+        .collect();
+    let kept = super::release_cut::keep_recorded_members(&adoption.kept_members, &mut evidence);
+    let mut text = edit_event_text(
+        &held.name,
+        (recorded, &adoption.change),
+        &adoption.provenance,
+        &format!(
+            "adopted: {}{}",
+            adopted_text(adopting.replaced, adoption),
+            loss_event_text(&adoption.tip_losses, adoption.allow_loss)
         ),
-        evidence: std::iter::once(recorded)
-            .chain(adoption.provenance.iter().map(|(_, commit)| commit))
-            .map(|commit| commit.as_str().to_owned())
-            .collect(),
+    );
+    text.push_str(&kept);
+    Ok(EventDraft {
+        subject: Some(held.name.clone()),
+        historical: None,
+        inherited_predecessor: adopting
+            .replaced
+            .inherited_predecessor
+            .as_ref()
+            .map(ToString::to_string),
+        text,
+        evidence,
         parents,
         fix_files: fix_files(&adoption.changes),
         loss_references: adopting
@@ -1505,7 +1727,7 @@ fn adopt_event(
             .iter()
             .map(|tip| tip.as_str().to_owned())
             .collect(),
-    }
+    })
 }
 
 /// The adopt event's `fix_files`: the files `changes` resolved by hand,

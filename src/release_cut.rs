@@ -57,6 +57,9 @@ pub(crate) enum ReleaseInvocation {
         /// The commit `--at` records `name` at: a release cut outside knives,
         /// or on a fixed branch a commit its publish remote holds.
         at: Option<String>,
+        predecessor: Option<String>,
+        member: Vec<String>,
+        tree: Option<String>,
         /// The recorded write `--corrects` withdraws as the fixed branch's
         /// published commit is recorded in its place.
         corrects: Option<String>,
@@ -337,6 +340,7 @@ pub(crate) fn run_release(
         allow_drop,
         at,
         corrects,
+        historical,
     } = match requested_cut(invocation, &scheme, entry) {
         Ok(request) => request,
         Err(exit) => return Ok(exit),
@@ -506,17 +510,44 @@ pub(crate) fn run_release(
             )?,
             None => EarlierWrites::default(),
         };
-        // A fixed branch's published release of plain commits on a recorded
-        // write is recorded as a cut whose carrier is that write; a merge no
-        // event records below it refuses it first ([`plain_release`]).
-        let plain = match &previous {
-            Some((_, commit)) if fixed_branch => {
+        // A fixed branch's record of the composition in hand takes one
+        // route, chosen here once ([`FixedRoute`]): explicit historical
+        // evidence, checked first ([`checked_historical`]); a published
+        // release of plain commits on a recorded write, recorded as a cut
+        // whose carrier is that write, a merge no event records below it
+        // refusing it first ([`plain_release`]); or an ordinary record.
+        let route = match (historical, &previous) {
+            (Some(evidence), Some((_, commit))) => {
+                let Some(checked) = checked_historical(
+                    (repo, &opened, entry),
+                    (&ledger, &previous_writes),
+                    (&name, commit, evidence),
+                )?
+                else {
+                    return Ok(Exit::Incomplete);
+                };
+                FixedRoute::Historical(checked)
+            }
+            // Evidence comes only with a fixed branch's `--at`
+            // ([`requested_cut`]), which reads a composition in hand
+            // ([`fixed_record_at`]); evidence with none to check is refused,
+            // never dropped for an ordinary record.
+            (Some(_), None) => {
+                println!(
+                    "{repo}: refusing to cut {name}: --predecessor, --member and --tree are \
+                     evidence of a composition in hand, and this cut reads none; nothing was \
+                     written"
+                );
+                return Ok(Exit::Incomplete);
+            }
+            (None, Some((_, commit))) if fixed_branch => {
                 match plain_release(repo, (&opened, &ledger), (&name, commit), &previous_writes)? {
-                    Ok(plain) => plain,
+                    Ok(Some(plain)) => FixedRoute::Plain(plain),
+                    Ok(None) => FixedRoute::Ordinary,
                     Err(exit) => return Ok(exit),
                 }
             }
-            _ => None,
+            (None, _) => FixedRoute::Ordinary,
         };
         let (previous_carriers, previous_members) = match &previous {
             Some((_, commit)) => {
@@ -534,9 +565,9 @@ pub(crate) fn run_release(
         // A release of plain commits is none of these: its record measures
         // the change of its commits over the write they are on, whole, and
         // holds it as a fix by hand.
-        let (carried_from, unchecked) = match &previous {
-            Some(_) if plain.is_some() => (release::CarriedFrom::Recorded, String::new()),
-            Some((reference, commit)) => {
+        let (carried_from, unchecked) = match (&previous, &route) {
+            (Some(_), FixedRoute::Plain(_)) => (release::CarriedFrom::Recorded, String::new()),
+            (Some((reference, commit)), _) => {
                 let in_hand = release::InHand {
                     repo: &opened,
                     ledger: &ledger,
@@ -562,9 +593,14 @@ pub(crate) fn run_release(
                          yet the cut of {name} reached its carried rows over one; this is a bug"
                     ),
                 };
-                (from, announce_unchecked(repo, &in_hand, &standing))
+                match &route {
+                    FixedRoute::Historical(_) => (release::CarriedFrom::Recorded, String::new()),
+                    FixedRoute::Ordinary | FixedRoute::Plain(_) => {
+                        (from, announce_unchecked(repo, &in_hand, &standing))
+                    }
+                }
             }
-            None => (release::CarriedFrom::Unledgered, String::new()),
+            (None, _) => (release::CarriedFrom::Unledgered, String::new()),
         };
         let (carried, audit_base) = if let Some((_, previous)) = &previous {
             let carried = release::parent_sources(&opened, entry, &scheme, &previous_members)?;
@@ -619,7 +655,7 @@ pub(crate) fn run_release(
         // A release of plain commits is recorded as it is, never made again,
         // and neither is its record, whose commit merges no member: neither
         // has a member parent to build a candidate on.
-        let candidate = if plain.is_some() || request.parents.is_empty() {
+        let candidate = if matches!(route, FixedRoute::Plain(_)) || request.parents.is_empty() {
             None
         } else {
             Some(release::candidate_cut(
@@ -657,6 +693,10 @@ pub(crate) fn run_release(
         {
             baseline.read_against_history_of(&opened, commit)?;
         }
+        let mut member_pins = knives::release_pins::Pins::of_baseline(&baseline);
+        if let FixedRoute::Historical(historical) = &route {
+            member_pins.pending(&historical.predecessor, &historical.members);
+        }
         // The members of the release being checked, by the rule of the
         // members of the release in hand, read at its base, which the drop
         // rule reads alone ([`release::CompositionDelta::members`]): the
@@ -672,7 +712,7 @@ pub(crate) fn run_release(
             .as_ref()
             .map(|(reference, commit)| {
                 let release = (ledger.as_slice(), reference.branch().as_str());
-                let read = plain.as_ref().map_or(commit, |plain| &plain.carrier);
+                let read = route.plain().map_or(commit, |plain| &plain.carrier);
                 read_release_in_hand(
                     &opened,
                     release,
@@ -683,6 +723,7 @@ pub(crate) fn run_release(
             .transpose()?;
         let gate = CompositionGate {
             baseline,
+            pins: member_pins,
             record: None,
             in_hand: previous.as_ref().map(|(reference, commit)| {
                 let release = if fixed_branch {
@@ -743,6 +784,7 @@ pub(crate) fn run_release(
                 .map(|write| &write.commit)
                 .or(previous_commit.as_ref()),
             forward_members: newest_elsewhere.is_some().then_some(&gate.baseline),
+            pins: &gate.pins,
             upstream_trunk: &trunk,
             trunk_parents: &[],
             trunk_parent_base: None,
@@ -887,20 +929,28 @@ pub(crate) fn run_release(
                 }
                 let parents = opened.parent_commits(published.as_str())?;
                 // A release of plain commits carries the write they are on,
-                // its own parent only where it is the one commit on it.
-                let carriers = plain.as_ref().map_or_else(
-                    || previous_writes.carriers(&parents),
-                    |plain| vec![plain.carrier.clone()],
-                );
-                if carriers.is_empty()
-                    && refuse_unknown_release_parents(
-                        (repo, &opened),
-                        (&name, published),
-                        (&parents, &previous_writes),
-                    )?
-                {
-                    return Ok(Exit::Incomplete);
-                }
+                // its own parent only where it is the one commit on it. An
+                // ordinary record with no carrier refuses each parent that
+                // no event records ([`refuse_unknown_release_parents`]); a
+                // historical record's checked evidence names each parent's
+                // role.
+                let carriers = match &route {
+                    FixedRoute::Plain(plain) => vec![plain.carrier.clone()],
+                    FixedRoute::Historical(_) => previous_writes.carriers(&parents),
+                    FixedRoute::Ordinary => {
+                        let carriers = previous_writes.carriers(&parents);
+                        if carriers.is_empty()
+                            && refuse_unknown_release_parents(
+                                (repo, &opened),
+                                (&name, published),
+                                (&parents, &previous_writes),
+                            )?
+                        {
+                            return Ok(Exit::Incomplete);
+                        }
+                        carriers
+                    }
+                };
                 // The published commit is read against the recorded writes
                 // before it, never against itself: a line of a member that it
                 // lacks is carried forward only where the newest recorded
@@ -918,7 +968,11 @@ pub(crate) fn run_release(
                 let committed = CommittedCut {
                     commit: published,
                     parents: &parents,
-                    members: if plain.is_some() { &[] } else { &carried },
+                    members: if matches!(route, FixedRoute::Plain(_)) {
+                        &[]
+                    } else {
+                        &carried
+                    },
                     context: release::AuditContext {
                         previous: followed.map(|write| &write.commit),
                         forward_members: Some(&gate.baseline),
@@ -928,13 +982,18 @@ pub(crate) fn run_release(
                         drift_from: carriers
                             .first()
                             .or_else(|| followed.map(|write| &write.commit))
-                            .filter(|_| plain.is_none())
+                            .filter(|_| !matches!(route, FixedRoute::Plain(_)))
                             .map(|from| (from, release::DriftBase::PreviousRelease)),
                         ..context
                     },
                     carried_from: release::CarriedFrom::NewestWrite,
                 };
-                let checked = match checked_committed_cut(repo, &committed, (&gate, &allow_drop))? {
+                let checked = match checked_committed_cut(
+                    repo,
+                    &committed,
+                    (&gate, &allow_drop),
+                    route.historical(),
+                )? {
                     Ok(checked) => checked,
                     Err(exit) => return Ok(exit),
                 };
@@ -945,7 +1004,22 @@ pub(crate) fn run_release(
                 // lost line `--allow-drop` waived and that the commit's history
                 // holds, but a drop for the release being checked
                 // ([`release::CompositionCheck::removed`], [`kept_members`]).
-                let kept = kept_members(&opened, check, std::slice::from_ref(published))?;
+                let mut kept = kept_members(&opened, check, std::slice::from_ref(published))?;
+                // A plain record continues its carrier's current membership.
+                // The gate still checks older tips, but recording a superseded
+                // tip as a member would revive it at every later plain cut.
+                let loss_references = if matches!(route, FixedRoute::Plain(_))
+                    && in_hand_reading
+                        .as_ref()
+                        .is_some_and(|reading| reading.inherited_predecessor.is_some())
+                {
+                    let references =
+                        knives::release_model::superseded_tips(&opened, &kept, gate.members)?;
+                    kept.retain(|member| !references.contains(member));
+                    references
+                } else {
+                    Vec::new()
+                };
                 let completed = CompletedCut {
                     name: &name,
                     request: &request,
@@ -959,14 +1033,16 @@ pub(crate) fn run_release(
                     lost: &checked.lost,
                     loss: allow_drop.loss(),
                     kept_members: &kept,
-                    // A fixed branch's record keeps a lost member in its
-                    // evidence, never as a loss reference.
-                    loss_references: &[],
+                    loss_references: &loss_references,
                     // Recorded as published, not written: knives unioned nothing.
                     unions: &[],
                     unchecked: &unchecked,
                     composition: None,
-                    plain: plain.as_ref(),
+                    plain: route.plain(),
+                    historical: route.historical().map(|record| &record.evidence),
+                    inherited_predecessor: in_hand_reading
+                        .as_ref()
+                        .and_then(|reading| reading.inherited_predecessor.as_ref()),
                 };
                 // Each withdrawal's line names each member of the write it
                 // withdraws that the published commit does not carry, read
@@ -979,7 +1055,7 @@ pub(crate) fn run_release(
                 // merges the members its record keeps, never its first plain
                 // commit ([`Withdrawal::drops`]).
                 let carried: Vec<CommitId>;
-                let (parents, members) = if plain.is_some() {
+                let (parents, members) = if matches!(route, FixedRoute::Plain(_)) {
                     (kept.as_slice(), kept.as_slice())
                 } else {
                     let mut each = gate.parents.to_vec();
@@ -1022,6 +1098,14 @@ pub(crate) fn run_release(
                     .fact("the withdrawals", &withdrawal_events)
                     .fact("the cut event", &event)
                     .fact("the exit", &completed.exit());
+                let verdict = if let FixedRoute::Historical(historical) = &route {
+                    verdict.fact(
+                        "the historical publication evidence",
+                        &(&historical.publication_tags, &historical.publication_notes),
+                    )
+                } else {
+                    verdict
+                };
                 if matches!(recording.pass(), Pass::Build) {
                     recording.prepare(Prepared {
                         writes: vec![(Namespace::Cuts, published.clone())],
@@ -1061,7 +1145,7 @@ pub(crate) fn run_release(
                 {
                     println!("{line}");
                 }
-                if let Some(plain) = &plain {
+                if let FixedRoute::Plain(plain) = &route {
                     println!("{}", plain.line(repo, (&name, published)));
                 }
                 release::report_repeated_headings(path, published);
@@ -1249,6 +1333,10 @@ pub(crate) fn run_release(
             unchecked: &unchecked,
             composition: None,
             plain: None,
+            historical: None,
+            inherited_predecessor: in_hand_reading
+                .as_ref()
+                .and_then(|reading| reading.inherited_predecessor.as_ref()),
         };
         let event = cut_event(entry, &opened, &completed, &written)?;
         let verdict = Verdict::default()
@@ -1306,6 +1394,273 @@ pub(crate) fn run_release(
     })
 }
 
+/// The route by which a fixed branch's record of the composition in hand
+/// is made, chosen once from what the cut was given and what it reads
+/// ([`run_release`]). Every other cut takes the ordinary route.
+enum FixedRoute<'l> {
+    /// Neither route below: the cut or record every other cut makes.
+    Ordinary,
+    /// A published release of plain commits on a recorded write, recorded
+    /// as a cut whose carrier is that write ([`plain_release`]).
+    Plain(PlainRelease),
+    /// A composition recorded from explicit evidence that every check
+    /// agreed with ([`checked_historical`]).
+    Historical(HistoricalRecord<'l>),
+}
+
+impl<'l> FixedRoute<'l> {
+    /// The release of plain commits this route records, if it is one.
+    const fn plain(&self) -> Option<&PlainRelease> {
+        match self {
+            Self::Plain(plain) => Some(plain),
+            Self::Ordinary | Self::Historical(_) => None,
+        }
+    }
+
+    /// The historical evidence this route records, if it is one.
+    const fn historical(&self) -> Option<&HistoricalRecord<'l>> {
+        match self {
+            Self::Historical(record) => Some(record),
+            Self::Ordinary | Self::Plain(_) => None,
+        }
+    }
+}
+
+/// One complete CLI evidence object. Absence keeps the ordinary recording route.
+#[derive(Clone, Copy)]
+struct HistoricalInput<'a> {
+    predecessor: &'a str,
+    members: &'a [String],
+    tree: &'a str,
+}
+
+/// Resolved evidence, checked anew under each pass's fork lock.
+#[derive(Debug)]
+struct HistoricalRecord<'l> {
+    evidence: knives::ledger::Historical,
+    predecessor: CommitId,
+    members: Vec<CommitId>,
+    publication_tags: [Vec<String>; 2],
+    publication_notes: release::PublishedNotes<'l>,
+}
+
+impl HistoricalRecord<'_> {
+    /// Hold the audit of `commit`, the recorded commit, to the evidence: it
+    /// read every real member, each from the explicit predecessor, which it
+    /// says for each member as it holds it. Called in both passes, before
+    /// any other reader of the audit.
+    fn require_predecessor_bases(
+        &self,
+        commit: &CommitId,
+        audit: &release::CutAudit,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            audit.members.len() == self.members.len(),
+            "refusing historical record {commit}: not every real member was read"
+        );
+        for reading in &audit.members {
+            anyhow::ensure!(
+                reading.fork_point == self.predecessor,
+                "refusing historical record {commit}: member {} was read from {}, not its \
+                 explicit predecessor {}; nothing was recorded",
+                reading.commit,
+                reading.fork_point,
+                self.predecessor
+            );
+            println!(
+                "  {}@{}: own change read from Historical predecessor {}",
+                inline_human_text(&reading.label),
+                reading.commit.short(),
+                reading.fork_point
+            );
+        }
+        Ok(())
+    }
+
+    /// Check the evidence and the bases/references the actual preservation
+    /// readers selected. Called in both passes before accepting the record.
+    fn require_readable_objects(
+        &self,
+        gate: &CompositionGate<'_>,
+        cut: &CommittedCut<'_>,
+        (audit, check): (&release::CutAudit, &release::CompositionCheck),
+    ) -> Result<(), knives::jj::JjError> {
+        let readings = audit.members.iter().chain(&check.members);
+        let audit_references = audit.members.iter().filter_map(|reading| {
+            cut.context
+                .forward_members?
+                .listing_write(&reading.commit)
+                .map(|write| &write.commit)
+        });
+        let gate_references = check.members.iter().filter_map(|reading| {
+            gate.baseline
+                .listing_write(&reading.commit)
+                .map(|write| &write.commit)
+        });
+        gate.opened.require_readable_trees(
+            [
+                cut.commit,
+                &self.predecessor,
+                gate.base,
+                gate.trunk,
+                cut.context.drift_trunk,
+            ]
+            .into_iter()
+            .chain(self.members.iter())
+            .chain(readings.flat_map(|reading| [&reading.commit, &reading.fork_point]))
+            .chain(cut.context.previous)
+            .chain(cut.context.drift_from.map(|(commit, _)| commit))
+            .chain(audit_references)
+            .chain(gate_references),
+        )
+    }
+}
+
+/// Validate explicit roles against publications, active writes and Git objects.
+/// Neither bookmark names nor parent order establish a member or a predecessor.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the historical evidence object is accepted only after all its checks agree"
+)]
+fn checked_historical<'l>(
+    (repo, opened, entry): (&RepoName, &knives::jj::Repo, &knives::config::RepoEntry),
+    (ledger, writes): (&'l [knives::ledger::Entry], &EarlierWrites),
+    (name, commit, input): (&str, &CommitId, HistoricalInput<'_>),
+) -> anyhow::Result<Option<HistoricalRecord<'l>>> {
+    let predecessor = opened.resolve_commit(input.predecessor)?;
+    let trunk = opened.resolve_commit(&entry.trunk_ref())?;
+    anyhow::ensure!(
+        opened.shares_history(commit, &trunk)?,
+        "refusing historical record {commit}: it shares no history with the upstream trunk"
+    );
+    if super::release_adopt::refuse_unfinished_commit(
+        repo,
+        opened,
+        (name, commit),
+        ("record", "recorded"),
+    )? {
+        return Ok(None);
+    }
+    let notes = release::PublishedNotes::read(ledger, name);
+    let publication_tags = [opened.tags_on(&predecessor)?, opened.tags_on(commit)?];
+    for (published, tags) in [&predecessor, commit].into_iter().zip(&publication_tags) {
+        anyhow::ensure!(
+            !tags.is_empty() || notes.note_publishes(published),
+            "refusing historical record {commit}: {published} is not published by a tag or a \
+             `record: published` note of {name}"
+        );
+    }
+    // Each active write of this name, newest first, by the full id this
+    // repository resolves it to, so one the ledger gives short is compared
+    // by its full id. A write this repository does not hold may be newer
+    // than the predecessor in a member's history, and nothing here can read
+    // whether it is: the record is refused, never read without it, which
+    // could accept a predecessor that write superseded.
+    let mut active = Vec::new();
+    for (_, write) in knives::release_model::recorded_write_events(ledger, name) {
+        let Ok(held) = opened.resolve_commit(write.commit.as_str()) else {
+            anyhow::bail!(
+                "refusing historical record {commit}: this repository does not hold {name}'s \
+                 active recorded {} {}, so it cannot tell whether that write is newer than \
+                 predecessor {predecessor} in a member's history; fetch the ledger's objects \
+                 with `knives sync`, then run the command again",
+                write.kind,
+                write.commit
+            );
+        };
+        active.push(held);
+    }
+    anyhow::ensure!(
+        active.contains(&predecessor),
+        "refusing historical record {commit}: predecessor {predecessor} is no active recorded \
+         write of {name}; record it first"
+    );
+    // Parent-role validation also excludes active writes of another name.
+    // This does not supply Pins, which use only the reader's scoped events.
+    let withdrawn = knives::release_model::Withdrawn::read(ledger);
+    let other_writes: Vec<_> = ledger
+        .iter()
+        .filter_map(|event| {
+            let subject = event
+                .subject
+                .as_deref()
+                .filter(|subject| *subject != name)?;
+            let write = knives::release_model::recorded_write(event, subject)?;
+            if withdrawn.withdraws(subject, &write.commit) {
+                return None;
+            }
+            opened.resolve_commit(write.commit.as_str()).ok()
+        })
+        .collect();
+    let parents = opened.parent_commits(commit.as_str())?;
+    let mut members = Vec::with_capacity(input.members.len());
+    for member in input.members {
+        let member = opened.resolve_commit(member)?;
+        anyhow::ensure!(
+            !members.contains(&member),
+            "refusing historical record {commit}: member {member} was supplied twice"
+        );
+        members.push(member);
+    }
+    anyhow::ensure!(
+        parents.len() == members.len() && members.iter().all(|member| parents.contains(member)),
+        "refusing historical record {commit}: the supplied member set does not equal its real \
+         Git parents {}",
+        parents
+            .iter()
+            .map(CommitId::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    anyhow::ensure!(
+        !members.is_empty()
+            && parents
+                .iter()
+                .all(|parent| !writes.contains(parent) && !other_writes.contains(parent)),
+        "refusing historical record {commit}: each real parent must be a member, not a carrier \
+         or recorded write"
+    );
+    let tree = opened.resolved_tree(commit)?;
+    anyhow::ensure!(
+        tree.as_deref() == Some(input.tree),
+        "refusing historical record {commit}: supplied tree {} does not equal its resolved \
+         Git tree {}",
+        input.tree,
+        tree.as_deref().unwrap_or("none")
+    );
+    for member in &parents {
+        anyhow::ensure!(
+            predecessor != *member && opened.is_ancestor(&predecessor, member)?,
+            "refusing historical record {commit}: predecessor {predecessor} is not strictly \
+             before real member {member}"
+        );
+        let mut newest = None;
+        for write in &active {
+            if opened.is_resolved_ancestor(write, member)? {
+                newest = Some(write);
+                break;
+            }
+        }
+        anyhow::ensure!(
+            newest == Some(&predecessor),
+            "refusing historical record {commit}: {predecessor} is not the newest applicable \
+             recorded write in member {member}'s history ({})",
+            newest.map_or("none", CommitId::as_str)
+        );
+    }
+    Ok(Some(HistoricalRecord {
+        evidence: knives::ledger::Historical {
+            predecessor: predecessor.as_str().to_owned(),
+            tree: input.tree.to_owned(),
+        },
+        publication_tags,
+        publication_notes: notes.for_commits(&[&predecessor, commit]),
+        predecessor,
+        // Preserve Git's order. Supplied order does not fabricate parent roles.
+        members: parents,
+    }))
+}
+
 /// What a release invocation asks a cut to do ([`requested_cut`]).
 struct RequestedCut<'a> {
     /// The name a cut takes; `None` for a plan.
@@ -1316,6 +1671,7 @@ struct RequestedCut<'a> {
     at: Option<&'a str>,
     /// The recorded write `--corrects` withdraws.
     corrects: Option<&'a str>,
+    historical: Option<HistoricalInput<'a>>,
 }
 
 /// The name a cut takes, `--allow-drop` with `--allow-loss`, the commit
@@ -1332,6 +1688,7 @@ fn requested_cut<'a>(
             allow_drop: AllowDrop::new(Vec::new(), None),
             at: None,
             corrects: None,
+            historical: None,
         }),
         ReleaseInvocation::Cut {
             name,
@@ -1339,7 +1696,31 @@ fn requested_cut<'a>(
             allow_loss,
             at,
             corrects,
+            predecessor,
+            member,
+            tree,
         } => {
+            let historical = match (predecessor.as_deref(), member.as_slice(), tree.as_deref()) {
+                (None, [], None) => None,
+                (Some(predecessor), members, Some(tree))
+                    if !members.is_empty()
+                        && at.is_some()
+                        && matches!(scheme, ReleaseScheme::Fixed(_)) =>
+                {
+                    Some(HistoricalInput {
+                        predecessor,
+                        members,
+                        tree,
+                    })
+                }
+                _ => {
+                    eprintln!(
+                        "--predecessor, repeated --member, and --tree are one evidence object \
+                         for fixed-branch `cut --at`; supply all of them with --at"
+                    );
+                    return Err(Exit::Usage);
+                }
+            };
             if corrects.is_some() && !matches!(scheme, ReleaseScheme::Fixed(_)) {
                 eprintln!(
                     "--corrects withdraws a recorded write of a fixed release branch as a plain \
@@ -1362,6 +1743,7 @@ fn requested_cut<'a>(
                     allow_drop: AllowDrop::new(allow_drop.clone(), allow_loss.clone()),
                     at: at.as_deref(),
                     corrects: corrects.as_deref(),
+                    historical,
                 }),
                 Err(message) => {
                     eprintln!("{message}");
@@ -1443,6 +1825,8 @@ impl Withdrawal {
             email: None,
             subject: Some(self.name.clone()),
             kind: Kind::Event,
+            historical: None,
+            inherited_predecessor: None,
             disposition: None,
             statement: None,
             text: self.text(),
@@ -1498,6 +1882,7 @@ impl Withdrawal {
             commit: self.write.clone(),
             members: self.members.clone(),
             parents: self.parents.clone(),
+            predecessor: None,
         };
         let baseline = CompositionBaseline {
             previous_cut: None,
@@ -1516,6 +1901,7 @@ impl Withdrawal {
             &mut release::CutSubject::Committed(&self.published),
             &release::CompositionDelta {
                 baseline: &baseline,
+                pins: &gate.pins,
                 parents,
                 members,
                 base: gate.base,
@@ -1533,6 +1919,8 @@ impl Withdrawal {
     fn event(&self, drops: &[release::RecordedMember]) -> EventDraft {
         EventDraft {
             subject: Some(self.name.clone()),
+            historical: None,
+            inherited_predecessor: None,
             text: self.recorded_text(drops),
             evidence: self.evidence(),
             parents: Vec::new(),
@@ -2649,6 +3037,7 @@ struct CompositionGate<'a> {
     /// What the cut subject is held against, read from the fork's ledger
     /// ([`Self::read_baseline`]).
     baseline: CompositionBaseline<'a>,
+    pins: knives::release_pins::Pins,
     /// The release cut outside knives that `cut NAME --at` records: NAME and
     /// the commit it is recorded at. `None` for a cut knives writes, and for
     /// the fixed branch's published composition that a cut records.
@@ -3099,6 +3488,7 @@ fn recorded_composition_check(
         subject,
         &release::CompositionDelta {
             baseline: &gate.baseline,
+            pins: &gate.pins,
             parents: gate.parents,
             members: gate.members,
             base: gate.base,
@@ -3281,10 +3671,8 @@ impl<'a> LossPass<'a> {
         (member, lines): (release::RecordedMember, &MemberLines),
     ) -> anyhow::Result<release::LostMember> {
         let gate = self.gate;
-        let after = gate
-            .baseline
-            .listing_write(&member.commit)
-            .map(|write| &write.commit);
+        let reference = gate.baseline.listing_write(&member.commit);
+        let after = reference.map(|write| &write.commit);
         let open: Vec<&Lost> = lines
             .lost
             .iter()
@@ -3292,6 +3680,7 @@ impl<'a> LossPass<'a> {
             .collect();
         let releases = self.losing_releases(after, (lines, &open))?;
         Ok(release::LostMember {
+            reference: reference.map(release::ListingReference::of),
             member,
             lines: open
                 .into_iter()
@@ -3723,6 +4112,17 @@ fn lacking_lines(check: &release::CompositionCheck, subject: &str) -> Vec<String
     for member in check.dropped.iter().chain(unread).chain(unproven) {
         let lost = check.lost_lines_of(&member.commit);
         if !lost.is_empty() {
+            if let Some((_, reference)) = check
+                .references
+                .iter()
+                .find(|(commit, _)| *commit == member.commit)
+            {
+                lines.push(format!(
+                    "    {}: {}, its newest listing write",
+                    inline_human_text(&member.name),
+                    release::read_against_text(&reference.write, &reference.release)
+                ));
+            }
             lines.push(format!("    {}:", inline_human_text(&member.name)));
             lines.extend(lost);
         }
@@ -3781,7 +4181,13 @@ fn merged_loss_lines(
 ) -> Vec<String> {
     let names: Vec<String> = lost
         .iter()
-        .map(|lost| inline_human_text(&lost.member.name))
+        .map(|lost| {
+            let reference = lost.reference.as_ref().map_or_else(
+                || "no recorded write lists this member".to_owned(),
+                |reference| release::read_against_text(&reference.write, &reference.release),
+            );
+            format!("{} ({reference})", inline_human_text(&lost.member.name))
+        })
         .collect();
     if allowed {
         return vec![format!(
@@ -3886,7 +4292,7 @@ fn undecided_lines(
 /// members that change the file, then that `--allow-drop` does not settle
 /// it. Each member's name, a bookmark read from the repository, is escaped
 /// ([`inline_human_text`]).
-fn undecided_line(
+pub(crate) fn undecided_line(
     repo: &RepoName,
     (path, title): (&str, &str),
     why: &knives::jj::Undecided,
@@ -4508,18 +4914,16 @@ struct CompletedCut<'a> {
     /// merge, through a carrier or a rewrite
     /// ([`release::CompositionCheck::held`]), and each it merges whose lines
     /// it lost ([`release::CompositionCheck::lost`]): the event keeps each
-    /// in its evidence, so the next record is held to it as the gate held
-    /// this one, and a later loss of its lines is named.
+    /// in its evidence. An inherited plain record keeps superseded tips
+    /// separately in [`Self::loss_references`].
     kept_members: &'a [CommitId],
-    /// The superseded tips of a dated or series cut: each recorded member
-    /// whose lines it records as lost, which no member parent of the cut is
-    /// and one holds in its history
-    /// ([`knives::release_model::superseded_tips`]). The event keeps each
-    /// as a loss reference ([`knives::ledger::Entry::loss_references`]),
-    /// never in its evidence, so no reader takes it for a member, and the
-    /// next reading of it is held to this cut, which lacks those lines.
-    /// Empty for a fixed branch's cut, which keeps such a member in its
-    /// evidence ([`Self::kept_members`]).
+    /// The superseded tips whose lines the cut checked: each recorded member
+    /// whose lines a dated or series cut records as lost, or which an inherited
+    /// plain record keeps outside its carrier's current members. No current
+    /// member is a superseded tip, and a current member holds each in its
+    /// history ([`knives::release_model::superseded_tips`]). The event keeps each
+    /// as a loss reference ([`knives::ledger::Entry::loss_references`]), never
+    /// in its evidence. A later reading uses this write as its listing reference.
     loss_references: &'a [CommitId],
     scheme: &'a ReleaseScheme,
     /// The records the cut was held against ([`CompositionGate::held`]), for
@@ -4545,6 +4949,8 @@ struct CompletedCut<'a> {
     /// parent, the write as its carrier, and the change of those commits as
     /// its fix by hand. `None` for every other cut.
     plain: Option<&'a PlainRelease>,
+    historical: Option<&'a knives::ledger::Historical>,
+    inherited_predecessor: Option<&'a CommitId>,
 }
 
 impl CompletedCut<'_> {
@@ -4618,6 +5024,12 @@ fn cut_event(
     let members_text = cut
         .plain
         .map_or_else(|| members_event_text(&members), PlainRelease::event_text);
+    let historical = cut.historical.map_or_else(String::new, |evidence| {
+        format!(
+            "; historical predecessor {}, tree {}",
+            evidence.predecessor, evidence.tree
+        )
+    });
     let carried_writes = if cut.carriers.is_empty() {
         String::new()
     } else {
@@ -4659,9 +5071,11 @@ fn cut_event(
     );
     Ok(EventDraft {
         subject: Some(cut.name.to_owned()),
+        historical: cut.historical.cloned(),
+        inherited_predecessor: cut.inherited_predecessor.map(ToString::to_string),
         text: format!(
             "cut {} as {} (change {}) with {} parent(s): \
-             {members_text}{carried_writes}{kept_text}{lost}{delta}{}{}{}",
+             {members_text}{historical}{carried_writes}{kept_text}{lost}{delta}{}{}{}",
             cut.name,
             cut.created.short(),
             change.short(),
@@ -4724,7 +5138,7 @@ fn kept_members(
 /// waived, stays a recorded member, as an edit event keeps every member: a
 /// record that listed only the commit's parents would drop it from every
 /// later gate.
-fn keep_recorded_members(held: &[CommitId], evidence: &mut Vec<String>) -> String {
+pub(crate) fn keep_recorded_members(held: &[CommitId], evidence: &mut Vec<String>) -> String {
     let kept: Vec<&CommitId> = held
         .iter()
         .filter(|member| !evidence.iter().any(|sha| sha == member.as_str()))
@@ -4982,6 +5396,7 @@ fn checked_committed_cut(
     repo: &RepoName,
     cut: &CommittedCut<'_>,
     (gate, allow_drop): (&CompositionGate<'_>, &AllowDrop),
+    historical: Option<&HistoricalRecord<'_>>,
 ) -> anyhow::Result<Result<CheckedCut, Exit>> {
     let mut audit = release::audit_cut(
         gate.path,
@@ -4989,6 +5404,9 @@ fn checked_committed_cut(
         release::CutSubject::Committed(cut.commit),
         cut.context,
     )?;
+    if let Some(historical) = historical {
+        historical.require_predecessor_bases(cut.commit, &audit)?;
+    }
     audit.leave_fixes_to_gate(&gate.fixes);
     let mut lost = match gate.in_hand {
         Some((name, _)) if gate.record.is_none() => {
@@ -5019,6 +5437,10 @@ fn checked_committed_cut(
     };
     if let Some(exit) = allow_drop.settle(repo) {
         return Ok(Err(exit));
+    }
+    if let Some(historical) = historical {
+        // Equality proves carriage, not readability of the required objects.
+        historical.require_readable_objects(gate, cut, (&audit, &check))?;
     }
     let message = gate.opened.description_of(cut.commit.as_str())?;
     for line in release::read_parent_block(&message, cut.parents).false_lines {
@@ -5178,6 +5600,7 @@ fn record_hand_cut(
     let (baseline, fixes) =
         CompositionGate::read_baseline((opened, entry), (&ledger, &tips), record)?;
     let gate = CompositionGate {
+        pins: knives::release_pins::Pins::of_baseline(&baseline),
         baseline,
         record,
         // A release cut outside knives is a dated or series release's: a
@@ -5211,6 +5634,7 @@ fn record_hand_cut(
         context: release::AuditContext {
             previous: None,
             forward_members: None,
+            pins: &gate.pins,
             upstream_trunk: &trunk,
             trunk_parents: &composed.bases,
             trunk_parent_base: Some(&composed.base),
@@ -5221,7 +5645,7 @@ fn record_hand_cut(
         },
         carried_from: release::CarriedFrom::Unledgered,
     };
-    let checked = match checked_committed_cut(repo, &committed, (&gate, allow_drop))? {
+    let checked = match checked_committed_cut(repo, &committed, (&gate, allow_drop), None)? {
         Ok(checked) => checked,
         Err(exit) => return Ok(Err(exit)),
     };
@@ -5248,6 +5672,8 @@ fn record_hand_cut(
         unchecked: "",
         composition: Some(&composed.members),
         plain: None,
+        historical: None,
+        inherited_predecessor: None,
     };
     let unpushed = held.published.is_none();
     let event = cut_event(entry, opened, &cut, &opened.write_facts(commit)?)?;
@@ -6452,16 +6878,16 @@ mod tests {
         })
     }
 
-    #[test]
-    fn a_recorded_cut_from_the_ledger_reaches_the_terminal_escaped() {
-        // Each record's name is a ledger entry's subject and its commit the
-        // entry's first evidence string: a pulled peer ledger writes both.
+    /// Each record's name is a ledger entry's subject and its commit the
+    /// entry's first evidence string: a pulled peer ledger writes both.
+    fn hostile_recorded_writes() -> (RecordedCut, RecordedCut) {
         let cut = RecordedCut {
             kind: RecordedWriteKind::Cut,
             name: format!("release/{HOSTILE}"),
             commit: CommitId::new(HOSTILE),
             members: vec![CommitId::new(HOSTILE), CommitId::new("aaaa")],
             parents: Vec::new(),
+            predecessor: None,
         };
         let write = RecordedCut {
             kind: RecordedWriteKind::Edit,
@@ -6469,6 +6895,12 @@ mod tests {
             members: vec![CommitId::new(HOSTILE), CommitId::new("abab")],
             ..cut.clone()
         };
+        (cut, write)
+    }
+
+    #[test]
+    fn a_recorded_cut_from_the_ledger_reaches_the_terminal_escaped() {
+        let (cut, write) = hostile_recorded_writes();
         let repo = RepoName::new("demo");
         let check = CompositionCheck {
             dropped: vec![
@@ -6572,6 +7004,7 @@ mod tests {
             commit: CommitId::new(HOSTILE),
             members: Vec::new(),
             parents: Vec::new(),
+            predecessor: None,
         };
         let check = CompositionCheck {
             dropped_fixes: vec![LackedFix {
@@ -6642,6 +7075,7 @@ mod tests {
             commit: CommitId::new("bbbb"),
             members: Vec::new(),
             parents: Vec::new(),
+            predecessor: None,
         };
         let unread = FixReference::Unread {
             name: format!("release/{HOSTILE}.2"),
@@ -6768,6 +7202,7 @@ mod tests {
             commit: CommitId::new("bbbb"),
             members: vec![CommitId::new("abab")],
             parents: Vec::new(),
+            predecessor: None,
         };
         let previous = RecordedCut {
             kind: RecordedWriteKind::Cut,
@@ -6775,6 +7210,7 @@ mod tests {
             commit: CommitId::new("cccc"),
             members: vec![CommitId::new("cdcd")],
             parents: Vec::new(),
+            predecessor: None,
         };
         let at = CommitId::new("eeee");
         let record = HeldRecords {
@@ -6877,6 +7313,7 @@ mod tests {
             commit: CommitId::new("dddd"),
             members: vec![gamma.clone()],
             parents: Vec::new(),
+            predecessor: None,
         };
         let write = RecordedCut {
             kind: RecordedWriteKind::Edit,
@@ -6884,6 +7321,7 @@ mod tests {
             commit: CommitId::new("eeee"),
             members: vec![gamma.clone(), beta.clone()],
             parents: Vec::new(),
+            predecessor: None,
         };
         let check = CompositionCheck {
             dropped: vec![
@@ -6944,6 +7382,7 @@ mod tests {
             commit: CommitId::new("dddd"),
             members: vec![gamma.clone()],
             parents: Vec::new(),
+            predecessor: None,
         };
         let write = RecordedCut {
             kind: RecordedWriteKind::Edit,
@@ -6951,6 +7390,7 @@ mod tests {
             commit: CommitId::new("eeee"),
             members: vec![gamma.clone()],
             parents: Vec::new(),
+            predecessor: None,
         };
         let check = CompositionCheck {
             dropped: vec![RecordedMember {
@@ -7009,6 +7449,7 @@ mod tests {
             commit: CommitId::new("bbbb"),
             members: Vec::new(),
             parents: Vec::new(),
+            predecessor: None,
         };
         let published = CommitId::new("9999");
         let refuse = |past: Option<PublishedPast<'_>>| {
@@ -7163,6 +7604,7 @@ mod tests {
             commit: CommitId::new("bbbb"),
             members: Vec::new(),
             parents: Vec::new(),
+            predecessor: None,
         };
         let at = CommitId::new("eeee");
         let held = HeldRecords {
@@ -7202,6 +7644,7 @@ mod tests {
             commit: CommitId::new("dddd"),
             members: vec![alpha.clone(), gamma.clone()],
             parents: Vec::new(),
+            predecessor: None,
         };
         let write = RecordedCut {
             kind: RecordedWriteKind::Edit,
@@ -7209,6 +7652,7 @@ mod tests {
             commit: CommitId::new("eeee"),
             members: vec![alpha, gamma.clone(), beta.clone()],
             parents: Vec::new(),
+            predecessor: None,
         };
         let check = CompositionCheck {
             dropped: vec![
@@ -7255,6 +7699,7 @@ mod tests {
             commit: CommitId::new("dddd"),
             members: Vec::new(),
             parents: Vec::new(),
+            predecessor: None,
         };
         let check = CompositionCheck {
             dropped_fixes: vec![LackedFix {

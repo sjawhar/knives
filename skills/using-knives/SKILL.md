@@ -25,6 +25,33 @@ Run `knives ledger migrate` once on each machine. Read [references/ledger.md](re
 10. After any hand change on a release commit, run `knives release adopt <name>` before the next release write.
 11. Before a raw `jj rebase` of a branch, run fork-work's bidirectional gate (§7).
 
+## Recording a published historical composition
+
+On a fixed release branch, record P1 first, then supply complete evidence:
+
+```sh
+knives release cut --at "$P1"
+knives release cut --at "$P2" --predecessor "$P1" \
+  --member "$M1" --member "$M2" --tree "$TREE2"
+```
+
+Use P2's full Git tree ID and every real parent exactly once. Both releases
+must be published. P1 must be the newest active recorded write of this name
+in each member's history. Keep inherited members, hand fixes and old-tip
+obligations. Missing evidence is not permission to waive a loss.
+
+Historical has a permanent fork-wide compatibility cost. Clients without
+Historical support, including the published v6.1.21 and v6.1.24 binaries, refuse
+release recording on that ledger. Each machine sharing it MUST update knives.
+NEVER change the kind for an unsupported client.
+Ordinary later records remain Event and retain `inherited_predecessor`.
+
+This is not a universal ref-write fence. A Historical entry arriving between
+passes can leave a pushed retention ref. Confirmation refuses without a
+successful composition event or named-bookmark move. Treat that ref as
+unrecorded. Transport, maintenance and tracking keep their actual semantics.
+
+
 ## Which reference to read
 
 - Read [references/reports.md](references/reports.md) when you read `repos` or `audit` output.

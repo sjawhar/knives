@@ -21,6 +21,9 @@ use tempfile::TempDir;
 #[path = "isolation.rs"]
 mod isolation;
 
+#[path = "historical_capture.rs"]
+pub mod historical_capture;
+
 pub struct Lab {
     temp: TempDir,
     trunk: String,
@@ -36,19 +39,19 @@ impl Lab {
     }
 
     pub(crate) fn with_trunk(trunk: &str) -> Self {
-        Self::build(TempDir::new().expect("create lab directory"), trunk)
+        let temp = TempDir::new().expect("create lab directory");
+        Self::build(temp, trunk)
     }
 
     /// [`Self::new`] in a directory under `parent`, so that one scan root
     /// (`HOME`) holds the checkouts of several labs, each its own fork.
     pub(crate) fn new_in(parent: &Path) -> Self {
-        Self::build(
-            TempDir::new_in(parent).expect("create lab directory"),
-            "main",
-        )
+        let temp = TempDir::new_in(parent).expect("create lab directory");
+        Self::build(temp, "main")
     }
 
     fn build(temp: TempDir, trunk: &str) -> Self {
+        let temp = historical_capture::retained(temp, "lab");
         let upstream = temp.path().join("upstream.git");
         let origin = temp.path().join("origin.git");
         let seed = temp.path().join("seed");
@@ -633,6 +636,7 @@ pub fn release_test_home_pinned(
         &format!("work = {{ git = \"https://forge.invalid/acme/work.git\", {origin_pin} }}\n"),
     );
     let home = tempfile::tempdir().expect("create config home");
+    let home = historical_capture::retained(home, "config-home");
     std::fs::write(
         home.path().join("repos.toml"),
         format!(
@@ -791,7 +795,18 @@ pub fn release_command(
     output: ReleaseOutput,
     args: &[&str],
 ) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_knives"));
+    release_command_with_binary((lab, home), output, args, &knives_binary())
+}
+
+/// The same isolated release command, borrowing its lab and configuration home
+/// together and using an actual supplied binary.
+pub fn release_command_with_binary(
+    (lab, home): (&Lab, &tempfile::TempDir),
+    output: ReleaseOutput,
+    args: &[&str],
+    binary: &Path,
+) -> Command {
+    let mut command = Command::new(binary);
     command.args([output.flag(), "release", "--repo", "demo"]);
     let local_consumer = home.path().join("local-consumer");
     if local_consumer.exists() {
@@ -810,7 +825,7 @@ pub fn release_command(
 /// `knives start <branch> --repo demo --why test` from the work checkout, for
 /// callers that add an environment variable before running it.
 pub fn start_command(lab: &Lab, home: &tempfile::TempDir, branch: &str) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_knives"));
+    let mut command = Command::new(knives_binary());
     command
         .args(["--text", "start", branch, "--repo", "demo", "--why", "test"])
         .current_dir(&lab.work)
@@ -821,15 +836,12 @@ pub fn start_command(lab: &Lab, home: &tempfile::TempDir, branch: &str) -> Comma
 
 /// Run `knives start <branch> --repo demo --why test` from the work checkout.
 pub fn knives_start(lab: &Lab, home: &tempfile::TempDir, branch: &str) -> std::process::Output {
-    start_command(lab, home, branch)
-        .output()
-        .expect("run knives start")
+    historical_capture::output(&mut start_command(lab, home, branch)).expect("run knives start")
 }
 
 /// Run the knives binary's release command for the `demo` repo in `lab`.
 pub fn knives_release(lab: &Lab, home: &tempfile::TempDir, args: &[&str]) -> std::process::Output {
-    release_command(lab, home, ReleaseOutput::Text, args)
-        .output()
+    historical_capture::output(&mut release_command(lab, home, ReleaseOutput::Text, args))
         .expect("run knives release")
 }
 
@@ -960,6 +972,7 @@ pub fn git_bare_repository(root: &Path) {
 /// whatever machines share it.
 pub fn bare_remote() -> (TempDir, PathBuf) {
     let root = tempfile::tempdir().expect("remote directory");
+    let root = historical_capture::retained(root, "bare-remote");
     let remote = root.path().join("ledger.git");
     git_bare_repository(&remote);
     (root, remote)
@@ -970,6 +983,7 @@ pub fn bare_remote() -> (TempDir, PathBuf) {
 /// a broken one, could send.
 pub fn push_as_peer(remote: &Path, machine: &str, path: &str, contents: &str) {
     let scratch = tempfile::tempdir().expect("peer checkout");
+    let scratch = historical_capture::retained(scratch, "peer-checkout");
     let root = scratch.path().join("peer");
     git_repository(&root, &[]);
     let file = root.join(path);
@@ -1025,9 +1039,7 @@ pub fn is_entry(path: &str) -> bool {
 /// git's trimmed stdout in `directory`, with the lab's identity pinned as
 /// every lab git is; the command must succeed.
 pub fn git_output<const N: usize>(directory: &Path, args: [&str; N]) -> String {
-    let output = git_command(directory, "main")
-        .args(args)
-        .output()
+    let output = historical_capture::tool_output(git_command(directory, "main").args(args))
         .expect("run git");
     assert!(
         output.status.success(),
@@ -1108,7 +1120,18 @@ pub fn with_git_rule<'c>(command: &'c mut Command, key: &str, value: &str) -> &'
 /// unrun so a caller can add an environment variable (`KNIVES_OWNER`, say)
 /// before `.output()`.
 pub fn knives_command(cwd: &Path, config_home: &Path, scan_home: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_knives"));
+    knives_command_with_binary(cwd, (config_home, scan_home), args, &knives_binary())
+}
+
+/// The same isolated command with paired configuration/scan roots and an
+/// explicit per-call executable.
+pub fn knives_command_with_binary(
+    cwd: &Path,
+    (config_home, scan_home): (&Path, &Path),
+    args: &[&str],
+    binary: &Path,
+) -> Command {
+    let mut command = Command::new(binary);
     command
         .args(args)
         .current_dir(cwd)
@@ -1117,11 +1140,23 @@ pub fn knives_command(cwd: &Path, config_home: &Path, scan_home: &Path, args: &[
     command
 }
 
+/// A released-binary rehearsal can use the same real CLI fixtures.
+pub fn knives_binary() -> PathBuf {
+    std::env::var_os("KNIVES_TEST_BINARY").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_knives")),
+        PathBuf::from,
+    )
+}
+
 /// [`knives_command`] from the lab's work checkout, run to completion.
 pub fn knives(lab: &Lab, home: &tempfile::TempDir, args: &[&str]) -> std::process::Output {
-    knives_command(&lab.work, home.path(), lab.temp_path(), args)
-        .output()
-        .expect("run knives")
+    historical_capture::output(&mut knives_command(
+        &lab.work,
+        home.path(),
+        lab.temp_path(),
+        args,
+    ))
+    .expect("run knives")
 }
 
 /// Whether the process `pid` has the file at `path` open, as Linux's `/proc`
@@ -1292,17 +1327,22 @@ impl Holding {
         if let Held::Program(path) = &self.held {
             command.env("PATH", path).env("LAB_HOLD_GATE", self.gate());
         }
+        let capture = historical_capture::begin(command).expect("capture held command inputs");
         let mut child = command
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
             .expect("spawn the held command");
+        historical_capture::holding(child.id(), capture);
         for _ in 0..12_000 {
             if self.waiting().exists() {
                 return Ok(child);
             }
             if child.try_wait().expect("poll the held command").is_some() {
-                return Err(child.wait_with_output().expect("collect the held command"));
+                let pid = child.id();
+                let output = child.wait_with_output().expect("collect the held command");
+                historical_capture::held_output(pid, &output);
+                return Err(output);
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -1317,8 +1357,11 @@ impl Holding {
 
     /// Open the gate, and collect `child`.
     pub fn release(&self, child: std::process::Child) -> Output {
+        let pid = child.id();
         self.open();
-        child.wait_with_output().expect("collect the held command")
+        let output = child.wait_with_output().expect("collect the held command");
+        historical_capture::held_output(pid, &output);
+        output
     }
 }
 
@@ -1473,13 +1516,14 @@ pub fn state_on_ledger(
 }
 
 fn jj_output<const N: usize>(directory: &Path, args: [&str; N]) -> String {
-    let output = Command::new("jj")
-        .args(args)
-        .current_dir(directory)
-        .env("JJ_USER", "Knives Lab")
-        .env("JJ_EMAIL", "knives-lab@example.test")
-        .output()
-        .expect("run jj");
+    let output = historical_capture::tool_output(
+        Command::new("jj")
+            .args(args)
+            .current_dir(directory)
+            .env("JJ_USER", "Knives Lab")
+            .env("JJ_EMAIL", "knives-lab@example.test"),
+    )
+    .expect("run jj");
     assert!(
         output.status.success(),
         "jj command failed: {}",
@@ -1562,10 +1606,15 @@ pub fn extend_branch(lab: &Lab, branch: &str, file: &str, content: &str) {
 }
 
 pub fn file_at_revision(lab: &Lab, revision: &str, file: &str) -> String {
+    file_at_revision_in(&lab.work, revision, file)
+}
+
+/// The same byte reading in an independent checkout of the fixture.
+pub fn file_at_revision_in(repository: &Path, revision: &str, file: &str) -> String {
     let output = Command::new("jj")
         .args([
             "--repository",
-            lab.work.to_str().expect("utf-8 repository path"),
+            repository.to_str().expect("utf-8 repository path"),
             "--ignore-working-copy",
             "file",
             "show",
@@ -1599,6 +1648,13 @@ pub fn text(output: &Output) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     )
+}
+
+/// Whether a cut's `output` names the recorded member at `tip` as inconclusive.
+pub fn reports_inconclusive(output: &Output, tip: &knives::ids::CommitId) -> bool {
+    text(output)
+        .lines()
+        .any(|line| line.contains(tip.short()) && line.contains("carry check inconclusive"))
 }
 
 /// The standard output of `output` alone.
@@ -1687,10 +1743,10 @@ pub fn release_ran(lab: &Lab, home: &TempDir, args: &[&str]) -> String {
 
 /// [`release_ran`] from `cwd`, a workspace of the work checkout, say.
 pub fn release_ran_in(lab: &Lab, home: &TempDir, cwd: &Path, args: &[&str]) -> String {
-    let output = release_command(lab, home, ReleaseOutput::Text, args)
-        .current_dir(cwd)
-        .output()
-        .expect("run knives release");
+    let output = historical_capture::output(
+        release_command(lab, home, ReleaseOutput::Text, args).current_dir(cwd),
+    )
+    .expect("run knives release");
     assert!(
         matches!(output.status.code(), Some(0 | 1)),
         "{args:?}: {}",
@@ -1749,6 +1805,7 @@ pub fn share(home: &Path, machine: &str, remote: &Path) {
 /// A second machine's config home: the same registry, nothing else yet.
 pub fn second_machine(first: &Path) -> TempDir {
     let home = tempfile::tempdir().expect("second config home");
+    let home = historical_capture::retained(home, "second-config-home");
     std::fs::copy(first.join("repos.toml"), home.path().join("repos.toml"))
         .expect("copy the registry");
     home
@@ -1758,6 +1815,7 @@ pub fn second_machine(first: &Path) -> TempDir {
 /// branch `branch`, with an empty local consumer.
 pub fn fixed_home(lab: &Lab, branch: &str) -> TempDir {
     let home = tempfile::tempdir().expect("create config home");
+    let home = historical_capture::retained(home, "config-home");
     std::fs::write(
         home.path().join("repos.toml"),
         format!(
@@ -2146,9 +2204,18 @@ pub fn unpublish(lab: &Lab, commit: &knives::ids::CommitId) {
     }
 }
 
+/// The demo fork's namespace, derived from its actual registry identity.
+pub fn ledger_path(home: &Path) -> PathBuf {
+    let source = std::fs::read_to_string(home.join("repos.toml")).expect("read fixture registry");
+    let registry: knives::config::Registry = toml::from_str(&source).expect("fixture registry");
+    let entry = registry.repos.get("demo").expect("demo fixture entry");
+    home.join("ledger")
+        .join(entry.upstream_name("demo").as_str())
+}
+
 /// The fork's ledger entries, read anew.
 pub fn ledger_entries(home: &TempDir) -> Vec<knives::ledger::Entry> {
-    knives::ledger::Ledger::at(home.path().join("ledger").join("demo"))
+    knives::ledger::Ledger::at(ledger_path(home.path()))
         .read()
         .expect("read ledger")
         .entries
@@ -2189,7 +2256,11 @@ pub fn clone_publish_remote(lab: &Lab, name: &str) -> PathBuf {
 pub fn own_store_clone(lab: &Lab, name: &str) -> PathBuf {
     let clone = clone_publish_remote(lab, name);
     configure_jj_repo_identity(&clone);
-    let upstream = lab.upstream.display().to_string();
+    let upstream = git_output(lab.work_path(), ["config", "--get", "remote.upstream.url"]);
+    if upstream != lab.upstream.to_string_lossy() {
+        let rewrite = format!("url.{}.insteadOf", lab.upstream.display());
+        git_output(&clone, ["config", &rewrite, &upstream]);
+    }
     jj(
         &clone,
         ["git", "remote", "add", "upstream", upstream.as_str()],
@@ -2202,13 +2273,12 @@ pub fn own_store_clone(lab: &Lab, name: &str) -> PathBuf {
 /// of the fork, every remote and the release writes its publish remote
 /// keeps, with no forge asked.
 pub fn knives_sync(lab: &Lab, home: &TempDir, directory: &Path) -> Output {
-    knives_command(
+    historical_capture::output(&mut knives_command(
         directory,
         home.path(),
         lab.temp_path(),
         &["--text", "sync", "demo", "--no-github"],
-    )
-    .output()
+    ))
     .expect("run knives sync")
 }
 

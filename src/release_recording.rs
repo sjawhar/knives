@@ -8,7 +8,7 @@ use knives::bind::Fork;
 use knives::cli::Exit;
 use knives::ids::CommitId;
 use knives::jj::{Landed, Staged, WriteFacts};
-use knives::ledger::{Entry, Kind, Ledger, inline_human_text};
+use knives::ledger::{Entry, Ledger, inline_human_text};
 use knives::ledger_retention::{Namespace, Publication};
 use knives::output::{self, Hold, Line};
 use knives::store::ForkLock;
@@ -408,7 +408,7 @@ fn publication_status(writes: &[(Namespace, CommitId)], ledger: Option<&[Entry]>
 
 /// Whether an event's first evidence records exactly this commit.
 fn event_records(event: &Entry, commit: &CommitId) -> bool {
-    event.kind == Kind::Event
+    event.kind.is_event()
         && event
             .evidence
             .first()

@@ -527,6 +527,7 @@ fn stage_rebase(
             shed,
             before: &before_rebase,
             shed_unions,
+            inherited_predecessor: reading.inherited_predecessor.as_ref(),
         },
         unchecked,
     )?;
@@ -1700,6 +1701,7 @@ fn drop_event(
             unions: &written.unions,
             unchecked,
             loss_references: &[],
+            inherited_predecessor: plan.reading.inherited_predecessor.as_ref(),
         },
     )
 }
@@ -1859,6 +1861,7 @@ struct RebasedRelease<'a> {
     before: &'a knives::ids::CommitId,
     /// The release logs the shed write unioned before the rebase.
     shed_unions: Vec<knives::jj::UnionedFile>,
+    inherited_predecessor: Option<&'a knives::ids::CommitId>,
 }
 
 /// Re-describe the rebased release so the recorded provenance names the
@@ -1946,6 +1949,7 @@ fn report_rebased_release(
             unions: &unions,
             unchecked,
             loss_references: &[],
+            inherited_predecessor: rebased.inherited_predecessor,
         },
     )?;
     Ok((described, written, event, conflicted))

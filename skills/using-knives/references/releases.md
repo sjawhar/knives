@@ -13,6 +13,12 @@ What it records and refuses: `knives release adopt --help`. Run it after any han
 
 - After a hand `jj restore --from <commit> --into <name> <path>...`, adopt with `--why`, then cut.
 
+An adopt records the replaced write's parents, then each earlier write a
+fast-forward added, labelled a carrier. Over a Historical record, or a write that
+carries an inherited predecessor, it records them in the adopted commit's Git
+parent order instead, with each member's recorded identity and branch labels and
+a fast-forward's earlier write as a labelled carrier in its actual position.
+
 After an advance, `adopt` reads each superseded tip the replaced write keeps as a loss reference. A line that write already lacks is not charged again. At a path it leaves conflicted, carry a line forward only where the tip's newest listing write before it, held here, lacks it too, and neither the merged content outside the conflict regions nor any side a region adds holds it. Bases do not count. Unreadable regions or an unreadable earlier write carry nothing forward there.
 
 Without `--allow-loss`, a lost line refuses the adopt (exit `3`, nothing written), naming each line. Review them, then put them back or use `adopt --allow-loss <reason>` to record the losses as `include --allow-loss` does. The reason must not be empty or only whitespace. It is separate from `--why`, which explains changes beyond the conflicts. The adopt keeps each tip in its own `loss_references`, also through another adopt, so the next cut charges none of the recorded lines again. A loss reference is no member; `--allow-drop` does not state these lines.
@@ -144,3 +150,58 @@ git push <publish-remote> "$(jj log -r <name> --no-graph -T commit_id):refs/head
 - Change the author only with `jj metaedit`. Git plumbing drops jj's `change-id` header, and another machine then cannot read the pushed copy as a carrier.
 - Push with no `+` and no `--force`, and stop when git refuses. Never `jj git push` here: it moves the remote branch whenever it is where jj last fetched it, which hides the non-fast-forward refusal.
 - Record each release before the next is published on it. How to record a release published by hand: `knives release cut --help`.
+
+## Historical recording on a fixed branch
+
+Use this only for an already published composition with explicit, frozen evidence.
+Do not infer a parent's role from its position, bookmark or ancestry.
+
+1. Fetch all required member, predecessor, reference and hand-fix objects.
+2. Confirm publication of both releases by tags or the fixed branch's `record: published` notes.
+3. Record the predecessor with `knives release cut --at <P1>`.
+4. Read P2's real parent set and its Git tree ID.
+5. Record P2 without changing its commit or tree:
+
+```sh
+knives release cut --at <P2> --predecessor <P1> \
+  --member <M1> --member <M2> --tree <full-Git-tree-id>
+```
+
+Repeat `--member` for every real parent, exactly once. Each must be a member,
+not a recorded write or carrier. P1 must be the newest active recorded write
+of this fixed name in each member's history. The publish remote must hold P2.
+`--predecessor`, `--member` and `--tree` form one evidence object and require fixed-branch `--at`.
+Without it, ordinary unknown-parent refusals remain unchanged.
+
+Both recording passes read the required commits, trees and blobs, including
+selected member bases and listing references. Equal object IDs are not a
+readability check. A successful retention push does not replace these reads.
+
+The Historical record keeps real parents separate from the inherited predecessor.
+Member-own-line readers use eligible predecessor pins from their own active history.
+The predecessor's inherited members and hand fixes remain separate obligations.
+Later ordinary records remain `kind = "event"`. Their optional
+`inherited_predecessor` retains the history link without adding a Git parent.
+The original Historical entry remains part of the ledger.
+
+An inherited plain record continues its carrier's current members. The gate
+checks superseded tips before recording them separately in `loss_references`.
+They are listing obligations, not extra editable members. Later reads use that
+record as their reference, so a legitimate member advance does not revive an old tip.
+
+Review each refusal against its named member and listing reference. A line charge
+includes its path and lines. A missing object or reference is not a genuine-loss
+classification. Do not use a loss or drop override to fill an evidence gap.
+
+Historical records have a permanent fork-wide compatibility cost. Clients without
+Historical support include the published v6.1.21 and v6.1.24 binaries.
+Their release recording must refuse even for another release name or series.
+Each machine sharing that ledger must update knives. Do not change Historical
+into Event for an unsupported client. There is no all-machines-updated prerequisite.
+
+This does not fence all ref writes. When the unknown entry is present in the
+first recording pass, refusal precedes preparation and publication. When it arrives
+between passes, the remote may already hold a pushed retention ref. The second
+pass must refuse without a successful composition event or named-bookmark move.
+That retained, unrecorded ref is not a successful composition. Transport,
+maintenance and tracking keep their actual semantics.

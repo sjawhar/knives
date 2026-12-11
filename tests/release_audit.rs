@@ -29,9 +29,12 @@ use std::process::Command;
 /// `trunk`, carried forward from `previous` and its drift measured from it,
 /// where there is one.
 fn context<'a>(trunk: &'a CommitId, previous: Option<&'a CommitId>) -> AuditContext<'a> {
+    static PINS: std::sync::LazyLock<knives::release_pins::Pins> =
+        std::sync::LazyLock::new(knives::release_pins::Pins::default);
     AuditContext {
         previous,
         forward_members: None,
+        pins: &PINS,
         upstream_trunk: trunk,
         trunk_parents: &[],
         trunk_parent_base: None,
