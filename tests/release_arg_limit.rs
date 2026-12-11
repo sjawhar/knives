@@ -31,7 +31,7 @@ fn orphaned_commits_past_the_argument_limit() {
     assert!(!small.contains(&kept), "keeper was reported: {small:?}");
 
     // Repeated ids are semantically the same set but produce a revset longer
-    // than Linux MAX_ARG_STRLEN on the old implementation.
+    // than Linux MAX_ARG_STRLEN.
     let large = vec![kept; 3_300];
     assert!(large.iter().map(|id| id.as_str().len() + 1).sum::<usize>() > 131_072);
     assert_eq!(query(&large).expect("large query"), small);
