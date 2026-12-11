@@ -729,8 +729,9 @@ above, else `conflicted` or `NOT carried`.
 
 Before cutting, the orphan gate looks for commits that only the previous release or its descendants reach. These keep a commit: a local bookmark, a bookmark of `origin` or of the publish remote (tracked or not), each target of such a bookmark that is conflicted, a parent of the previous release, and the upstream trunk. A bookmark with a release name keeps nothing. On a fork with a fixed release branch, a release name is that branch's name alone. On any other fork, it is a name that starts with `release/`. A bookmark of `upstream` other than the upstream trunk, or of any other remote, keeps nothing either, because its owner can delete it. When a commit that nothing keeps would be stranded, the cut refuses (exit `3`) and lists each such commit ID. Pass `--allow-drop <commit>` for each of them when dropping it is intentional. The published remedy lists the commits that a cut would drop through the same keepers.
 
-The orphan check reads its keeper and dated-release commit lists without putting the lists in a
-single command-line argument, so the operating system's argument-length limit does not cap them.
+The orphan check gives jj its keeper and dated-release commit lists in a temporary jj config file,
+as a revset alias, never as a command-line argument: Linux refuses any one argument longer than
+131,072 bytes, and a list of a few thousand commit IDs is longer.
 
 `--allow-drop DROP` lets a cut or record go without the one drop that DROP names, and only that one; repeat it for each. DROP is a commit, by at least its first 12 characters (a member the gate names as a drop, one that an edit left out and no member of the release being checked holds, or that the commit's history does not hold, a commit the orphan gate names, or the newest recorded write where this repository does not hold it, or, on a fixed release branch's plain cut, holds it only as another clone's write that it never kept visible and the publish remote does not hold, below), or a file of a fix by hand, by its path for every adopt that lacks it there or as `ADOPT:PATH` for one adopt. A drop that no DROP names still refuses, and a DROP that names no drop refuses the write (exit `3`, nothing written). Each refusal ends with `  name each drop: --allow-drop …`, giving the flag of every drop it lists.
 
