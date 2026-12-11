@@ -844,7 +844,14 @@ by its words (`own_lines::words`, with `own_lines::difflib`, a port of
 Python's `difflib.SequenceMatcher`). It is held when the release's replaced range holds at least
 one of its words and every word that the member's change added to it, and does not hold again, at
 that line, all the words that the change removed from it. A line that the member changed only in
-whitespace is held only where the line diff keeps it byte for byte. A range of more than 30000
+whitespace is held only where the line diff keeps it byte for byte. The rule follows a line by its
+place, not by its text: a line that another change moved, word for word, to another place in the
+same file is lost where the survival diff deletes it at its old place (`own_lines`'s `judge` loses
+a tip line whose survival hunk inserts nothing), and only a move into a replaced range lets the
+word step hold it by its words. Which block of a file reads as moved therefore depends on the line
+diff. A loss recorded with `--allow-loss` is carried forward by `MemberLines::carry_forward`, whose
+key (`carry_key`) is the entry's kind, path and line in the member's tip, never its text, so a later
+release that also deletes the line at its new place is not refused for it. A range of more than 30000
 words on either side (`own_lines::WORD_LIMIT`) is not followed by words: its lines count as lost,
 and the reading names the range. The word step builds a range's word diff before it asks for a
 line's pair, so the pairing of a member hunk's removed and added lines (`words::pair_hunk`) runs
