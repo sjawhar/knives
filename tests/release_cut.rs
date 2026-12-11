@@ -1254,13 +1254,13 @@ fn a_fixed_cut_records_a_composition_with_more_keepers_than_one_argument_can_hol
         newest_integration_event(&home).evidence.first(),
         Some(&published.as_str().to_owned())
     );
-    assert_large_orphan_sets(&lab, &tips, published);
+    assert_large_orphan_sets(&lab, &tips, &published);
 }
 
 fn assert_large_orphan_sets(
     lab: &Lab,
     tips: &knives::detect::BookmarkTips,
-    published: knives::ids::CommitId,
+    published: &knives::ids::CommitId,
 ) {
     use knives::commands::release::{OrphanedCommitInput, orphaned_commits};
     use knives::ids::{BookmarkRef, BranchName};
@@ -1282,9 +1282,9 @@ fn assert_large_orphan_sets(
             publish_remote: "origin",
         })
     };
-    let small_keepers = query_keepers(std::slice::from_ref(&published)).expect("small keepers");
+    let small_keepers = query_keepers(std::slice::from_ref(published)).expect("small keepers");
     assert!(small_keepers.contains(&orphan));
-    assert!(!small_keepers.contains(&published));
+    assert!(!small_keepers.contains(published));
     let mut many_keepers: Vec<_> = tips
         .iter()
         .filter_map(|(reference, commit)| match reference {
@@ -1316,10 +1316,10 @@ fn assert_large_orphan_sets(
         })
     };
     let without_dates = query(&dated).expect("query without dated releases");
-    assert!(without_dates.contains(&published));
+    assert!(without_dates.contains(published));
     dated.insert(published_ref, published.clone());
     let small = query(&dated).expect("query with one dated release");
-    assert!(!small.contains(&published));
+    assert!(!small.contains(published));
     for (reference, commit) in tips {
         if let BookmarkRef::Local(branch) = reference
             && let Some(number) = branch.as_str().strip_prefix("keeper-")
