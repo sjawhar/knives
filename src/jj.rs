@@ -6963,13 +6963,15 @@ fn toml_string(value: &str) -> String {
 const QUERY_ALIAS: &str = "knives_internal_query()";
 
 /// A temporary jj config file defining [`QUERY_ALIAS`] as `revset`, for
-/// `--config-file`: it keeps the revset out of argv, where Linux limits each
-/// argument, and leaves the repository's config untouched.
+/// `--config-file`: it keeps the revset out of argv, where Linux refuses any
+/// one argument over 131,072 bytes and callers such as `orphaned_commits`
+/// list thousands of commit ids, and leaves the repository's config
+/// untouched.
 fn revset_file(revset: &str) -> Result<tempfile::NamedTempFile, JjError> {
     use std::io::Write as _;
     let write_error = |error: std::io::Error| JjError::Process {
-        program: "jj".to_owned(),
-        detail: format!("could not write the revset file: {error}"),
+        program: "write the revset file".to_owned(),
+        detail: error.to_string(),
     };
     let mut file = tempfile::NamedTempFile::new().map_err(write_error)?;
     writeln!(
@@ -6980,6 +6982,32 @@ fn revset_file(revset: &str) -> Result<tempfile::NamedTempFile, JjError> {
     )
     .map_err(write_error)?;
     Ok(file)
+}
+
+/// `jj log`'s output of the id of each commit `revset` holds, one per line,
+/// read in `repo` with `options` among jj's global options. The revset
+/// reaches jj in a [`revset_file`], which lives until jj exits.
+fn log_commit_ids(repo: &Path, options: &[&str], revset: &str) -> Result<String, JjError> {
+    let repo_path = path(repo);
+    let query_file = revset_file(revset)?;
+    let query_path = path(query_file.path());
+    let mut args = vec![
+        "--repository",
+        repo_path.as_str(),
+        "--ignore-working-copy",
+        "--config-file",
+        query_path.as_str(),
+    ];
+    args.extend_from_slice(options);
+    args.extend([
+        "log",
+        "--no-graph",
+        "-r",
+        QUERY_ALIAS,
+        "-T",
+        "commit_id ++ \"\\n\"",
+    ]);
+    command_args("jj", &args)
 }
 
 impl Repo {
@@ -7006,7 +7034,6 @@ impl Repo {
         roots: &[JjCommitId],
         rule: Option<&str>,
     ) -> Result<Option<CommitId>, JjError> {
-        let repo_path = path(&self.path);
         let operation = self.repo.op_id().hex();
         let rule = rule.map(|rule| {
             format!(
@@ -7021,29 +7048,11 @@ impl Repo {
             .collect::<Vec<_>>()
             .join(" | ");
         let revset = format!("({roots}) & ::(immutable_heads() | root())");
-        let query_file = revset_file(&revset)?;
-        let query_path = path(query_file.path());
-        let mut args = vec![
-            "--repository",
-            repo_path.as_str(),
-            "--ignore-working-copy",
-            "--at-operation",
-            operation.as_str(),
-            "--config-file",
-            query_path.as_str(),
-        ];
+        let mut options = vec!["--at-operation", operation.as_str()];
         if let Some(rule) = &rule {
-            args.extend(["--config", rule.as_str()]);
+            options.extend(["--config", rule.as_str()]);
         }
-        args.extend([
-            "log",
-            "--no-graph",
-            "-r",
-            QUERY_ALIAS,
-            "-T",
-            "commit_id ++ \"\\n\"",
-        ]);
-        Ok(command_args("jj", &args)?
+        Ok(log_commit_ids(&self.path, &options, &revset)?
             .lines()
             .map(str::trim)
             .find(|line| !line.is_empty())
@@ -7243,30 +7252,9 @@ fn guard_bookmark_motion(
 /// visibility-scoped revset and test membership themselves.
 ///
 /// The revset reaches jj as an alias in a temporary config file
-/// (`--config-file`), never in argv: Linux refuses any one argument over
-/// 131,072 bytes, and callers such as `orphaned_commits` list thousands of
-/// commit ids.
+/// (`--config-file`), never in argv.
 pub fn commits_matching(repo: &Path, revset: &str) -> Result<Vec<CommitId>, JjError> {
-    let repo_path = path(repo);
-    let query_file = revset_file(revset)?;
-    let query_path = path(query_file.path());
-    let output = command(
-        "jj",
-        [
-            "--repository",
-            &repo_path,
-            "--ignore-working-copy",
-            "--config-file",
-            &query_path,
-            "log",
-            "--no-graph",
-            "-r",
-            QUERY_ALIAS,
-            "-T",
-            "commit_id ++ \"\\n\"",
-        ],
-    )?;
-    Ok(output
+    Ok(log_commit_ids(repo, &[], revset)?
         .lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| CommitId::new(line.trim()))

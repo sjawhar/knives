@@ -944,6 +944,20 @@ fn a_bare_rebase_whose_drop_fails_writes_nothing_and_its_rerun_names_a_heading_h
     );
 }
 
+/// The lines of a `jj` shim that print `message` to stderr and exit 1 when
+/// the file after a `--config-file` argument holds
+/// `immutable_heads() | root()`: the read of which roots of a move that
+/// rule holds.
+fn refusing_the_immutable_roots_read(message: &str) -> String {
+    format!(
+        "next=0\nfor argument in \"$@\"; do\n  \
+         if [ \"$next\" = 1 ]; then\n    \
+         if grep -Fq 'immutable_heads() | root()' \"$argument\"; then\n      \
+         echo '{message}' >&2; exit 1\n    fi\n    next=0\n  fi\n  \
+         if [ \"$argument\" = --config-file ]; then next=1; fi\ndone\n"
+    )
+}
+
 /// Put a `jj` in `shim`, ahead of the real one on `PATH`, that refuses the
 /// read the move of a rebase makes before it moves anything: which of the
 /// roots it moves `::(immutable_heads() | root())` holds. That read comes
@@ -958,11 +972,8 @@ fn install_jj_refusing_the_move(shim: &std::path::Path) {
     std::fs::write(
         &jj,
         format!(
-            "#!/bin/sh\nnext=0\nfor argument in \"$@\"; do\n  \
-             if [ \"$next\" = 1 ]; then\n    \
-             if grep -Fq 'immutable_heads() | root()' \"$argument\"; then\n      \
-             echo 'planted: the move is refused' >&2; exit 1\n    fi\n    next=0\n  fi\n  \
-             if [ \"$argument\" = --config-file ]; then next=1; fi\ndone\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\n{}exec '{}' \"$@\"\n",
+            refusing_the_immutable_roots_read("planted: the move is refused"),
             real.display()
         ),
     )
@@ -1074,13 +1085,9 @@ fn install_jj_refusing_the_read_after(shim: &std::path::Path, marker: &std::path
     std::fs::write(
         &jj,
         format!(
-            "#!/bin/sh\nif [ -e '{}' ]; then\n  next=0\n  for argument in \"$@\"; do\n    \
-             if [ \"$next\" = 1 ]; then\n      \
-             if grep -Fq 'immutable_heads() | root()' \"$argument\"; then\n        \
-             echo 'planted: the read after the push fails' >&2; exit 1\n      fi\n      \
-             next=0\n    fi\n    if [ \"$argument\" = --config-file ]; then next=1; fi\n  \
-             done\nfi\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\nif [ -e '{}' ]; then\n{}fi\nexec '{}' \"$@\"\n",
             marker.display(),
+            refusing_the_immutable_roots_read("planted: the read after the push fails"),
             lab::on_path("jj").display()
         ),
     )
