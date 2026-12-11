@@ -11,11 +11,15 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 output() { printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"; }
 sha256() { local value; value=$(sha256sum "$1"); printf '%s\n' "${value%% *}"; }
 
-record() {
-  local archive="knives-v${VERSION}-linux-x86_64.tar.gz" digest
-  digest=$(sha256 "$archive")
+emit_producer() {
   printf 'source=%s\nrun=%s\nattempt=%s\nversion=%s\narchive=%s\nsha256=%s\n' \
-    "$SOURCE_SHA" "$RUN_ID" "$BUILD_ATTEMPT" "$VERSION" "$archive" "$digest" > release.producer
+    "$SOURCE_SHA" "$RUN_ID" "$BUILD_ATTEMPT" "$VERSION" "$archive" "$1"
+}
+
+record() {
+  local digest
+  digest=$(sha256 "$archive")
+  emit_producer "$digest" > release.producer
   output archive_sha256 "$digest"
   output attempt "$BUILD_ATTEMPT"
 }
@@ -24,8 +28,7 @@ validate_producer() {
   # EXPECTED_ARCHIVE_SHA256 is a retained Build JOB OUTPUT, not a value trusted
   # from the downloaded sidecar. Rewriting both an archive and its sidecar fails.
   printf 'Checking producer binding: source=%s run=%s attempt=%s\n' "$SOURCE_SHA" "$RUN_ID" "$BUILD_ATTEMPT"
-  printf 'source=%s\nrun=%s\nattempt=%s\nversion=%s\narchive=%s\nsha256=%s\n' \
-    "$SOURCE_SHA" "$RUN_ID" "$BUILD_ATTEMPT" "$VERSION" "$archive" "$EXPECTED_ARCHIVE_SHA256" > "$scratch/expected.producer"
+  emit_producer "$EXPECTED_ARCHIVE_SHA256" > "$scratch/expected.producer"
   cmp -s "$scratch/expected.producer" "$ARTIFACT_DIR/release.producer" || fail 'producer binding mismatch'
   [[ $(sha256 "$ARTIFACT_DIR/$archive") == "$EXPECTED_ARCHIVE_SHA256" ]] || fail 'original Build archive digest mismatch'
 }
@@ -223,7 +226,8 @@ publish() {
     # Create as a draft: uploads must succeed before anything becomes published.
     gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
       --title "$tag" --generate-notes "$ARTIFACT_DIR/$archive" "$ARTIFACT_DIR/SHA256SUMS"
-    release_state=draft
+    read_release || fail 'created release or asset read/validation failed'
+    [[ "$release_state" != absent ]] || fail 'created release could not be read'
   else
     local assets=()
     [[ "$missing_archive" == false ]] || assets+=("$ARTIFACT_DIR/$archive")
@@ -234,17 +238,21 @@ publish() {
     fi
   fi
   if [[ "$release_state" == draft ]]; then
-    gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
+    # GitHub defaults newly published releases to latest. Its legacy policy
+    # uses creation date and semantic version, so late recovery cannot demote
+    # a newer installer release while first/newer releases still become latest.
+    gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" \
+      -F draft=false -f make_latest=legacy > /dev/null
   fi
 }
 
 main() {
   [[ ${VERSION:-} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'invalid release version'
   [[ ${SOURCE_SHA:-} =~ ^[0-9a-f]{40}$ && ${RUN_ID:-} =~ ^[0-9]+$ && ${BUILD_ATTEMPT:-} =~ ^[0-9]+$ ]] || fail 'invalid producer identity inputs'
+  archive="knives-v${VERSION}-linux-x86_64.tar.gz"
   if [[ ${1:-} == record ]]; then record; return; fi
   [[ ${EXPECTED_ARCHIVE_SHA256:-} =~ ^[0-9a-f]{64}$ ]] || fail 'missing original Build digest output'
   : "${GITHUB_REPOSITORY:?}" "${GITHUB_OUTPUT:?}" "${ARTIFACT_DIR:?}"
-  archive="knives-v${VERSION}-linux-x86_64.tar.gz"
   tag="v$VERSION"
   scratch=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:?}}/release-publication.XXXXXXXX")
   trap 'rm -rf -- "$scratch"' EXIT

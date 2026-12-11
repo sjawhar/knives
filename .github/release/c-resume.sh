@@ -25,8 +25,17 @@ refs() { git --git-dir="$CASE_DIR/remote.git" show-ref --dereference | LC_ALL=C 
 asset_map() {
   jq -S . "$CASE_DIR/github/release.json"
   jq -S . "$CASE_DIR/github/assets.json"
+  jq -S . "$CASE_DIR/github/other-releases.json"
   find "$CASE_DIR/github/bytes" -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum
 }
+snapshot_latest() {
+  local phase=$1 rc=0
+  printf 'gh api %q\n' "repos/$GITHUB_REPOSITORY/releases/latest" >> "$CASE_DIR/argv"
+  gh api "repos/$GITHUB_REPOSITORY/releases/latest" > "$CASE_DIR/latest.$phase.stdout" 2> "$CASE_DIR/latest.$phase.stderr" || rc=$?
+  printf '%s\n' "$rc" > "$CASE_DIR/latest.$phase.rc"
+  cp "$CASE_DIR/github/latest.json" "$CASE_DIR/latest.$phase.json"
+}
+
 commit() { git -c commit.gpgsign=false commit --quiet -m "$1"; }
 set_versions() {
   # Independent fixture construction: five known fixture layouts, not production
@@ -79,7 +88,7 @@ setup_case() {
     b|d|e-*) base_version=$VERSION ;;
   esac
   case "$case_name" in
-    c|c-ahead|d|e-*|f-*|g-*|h-filename-tag|h-executable-tag|i-source-tag|i-run-tag|j|k-tag|asset-*|digest-tag|digest-bytes-tag) own=true ;;
+    c|c-ahead|d|e-*|f-*|g-*|h-filename-tag|h-executable-tag|i-source-tag|i-run-tag|j|k-tag|asset-*|digest-tag|digest-bytes-tag|latest-older-*|created-*) own=true ;;
   esac
   mkdir -p "$CASE_DIR/github/bytes" "$CASE_DIR/bin" "$CASE_DIR/runner" "$CASE_DIR/scratch" "$CASE_DIR/build"
   : > "$CASE_DIR/gh.calls"; : > "$CASE_DIR/events"; : > "$CASE_DIR/writes"
@@ -87,6 +96,8 @@ setup_case() {
   : > "$CASE_DIR/executable.calls"
   printf 'null\n' > "$CASE_DIR/github/release.json"
   printf '[]\n' > "$CASE_DIR/github/assets.json"
+  printf '[]\n' > "$CASE_DIR/github/other-releases.json"
+  printf 'null\n' > "$CASE_DIR/github/latest.json"
   cp "$HERE/fixture-gh.sh" "$CASE_DIR/bin/gh"
   chmod +x "$CASE_DIR/bin/gh"
   git init --quiet --bare "$CASE_DIR/remote.git"
@@ -98,8 +109,9 @@ setup_case() {
   mkdir -p .claude-plugin fuzz
   printf 'source content\n' > unrelated
   set_versions "$base_version"
-  SOURCE_SHA=$(fixture_commit 'source')
+  SOURCE_SHA=$(GIT_AUTHOR_DATE=2026-01-01T00:00:00Z GIT_COMMITTER_DATE=2026-01-01T00:00:00Z fixture_commit 'source')
   export SOURCE_SHA
+  export GIT_AUTHOR_DATE=2026-01-02T00:00:00Z GIT_COMMITTER_DATE=2026-01-02T00:00:00Z
   local source_tree
   source_tree=$(git rev-parse HEAD:)
   set_versions "$VERSION"
@@ -113,7 +125,7 @@ setup_case() {
     intended=$(printf 'fixture version commit\n' | git commit-tree "$expected_tree" -p "$SOURCE_SHA")
   fi
   git restore --source="$SOURCE_SHA" --staged --worktree .
-  local main=$SOURCE_SHA target=$intended other
+  local main=$SOURCE_SHA target=$intended other previous_tag='' previous_oid=''
   case "$case_name" in
     c-ahead) ahead=true ;;
     g-two-parents)
@@ -146,6 +158,21 @@ setup_case() {
   if [[ "$case_name" == j ]]; then
     main=$(printf 'rewritten main\n' | git commit-tree "$source_tree")
   fi
+  case "$case_name" in
+    a-bump)
+      previous_tag=v7.2.2 previous_oid=$SOURCE_SHA
+      git push --quiet "$CASE_DIR/remote.git" "$previous_oid:refs/tags/$previous_tag"
+      ;;
+    latest-older-*|created-*)
+      set_versions 7.2.4
+      git add Cargo.toml Cargo.lock fuzz/Cargo.lock package.json .claude-plugin/plugin.json
+      other=$(git write-tree)
+      main=$(printf 'newer published release\n' | GIT_AUTHOR_DATE=2026-01-03T00:00:00Z GIT_COMMITTER_DATE=2026-01-03T00:00:00Z git commit-tree "$other" -p "$main")
+      git restore --source="$SOURCE_SHA" --staged --worktree .
+      previous_tag=v7.2.4 previous_oid=$main
+      git push --quiet "$CASE_DIR/remote.git" "$previous_oid:refs/tags/$previous_tag"
+      ;;
+  esac
   git push --quiet "$CASE_DIR/remote.git" "$main:refs/heads/main"
   git --git-dir="$CASE_DIR/remote.git" symbolic-ref HEAD refs/heads/main
   git remote add origin "$CASE_DIR/remote.git"
@@ -207,11 +234,18 @@ setup_case() {
     fi
   fi
   case "$case_name" in
-    e-*|f-*|asset-*)
-      local draft=false subset=both
-      [[ "$case_name" != e-draft-* ]] || draft=true
-      case "$case_name" in *-none) subset=none ;; *-archive) subset=archive ;; *-sums) subset=sums ;; esac
-      jq -n --arg tag "v$VERSION" --argjson draft "$draft" '{id:10, tag_name:$tag, draft:$draft}' > "$CASE_DIR/github/release.json"
+    e-*|f-*|asset-*|latest-older-draft|latest-older-published-missing|latest-older-complete)
+      local draft=false subset=both created_at
+      case "$case_name" in e-draft-*|latest-older-draft) draft=true ;; esac
+      case "$case_name" in
+        *-none) subset=none ;;
+        *-archive|latest-older-draft|latest-older-published-missing) subset=archive ;;
+        *-sums) subset=sums ;;
+      esac
+      created_at=$(git show -s --format=%cI "$target")
+      jq -n --arg tag "v$VERSION" --argjson draft "$draft" --arg created "$created_at" \
+        '{id:10, tag_name:$tag, draft:$draft, prerelease:false, created_at:$created,
+          published_at:(if $draft then null else "2026-01-02T12:00:00Z" end)}' > "$CASE_DIR/github/release.json"
       # Force expected assets onto a later API page in the full subset cases.
       if [[ "$subset" == both ]]; then
         jq -n '[range(100) | {id:(. + 2000), name:("unrelated-" + tostring)}]' > "$CASE_DIR/github/assets.json"
@@ -227,10 +261,23 @@ setup_case() {
       esac
       if [[ "$draft" == true ]]; then : > "$CASE_DIR/github/release-page-two"; fi
       ;;
-    k-no-tag|k-tag) : > "$CASE_DIR/github/read-error" ;;
-    k-list-error) : > "$CASE_DIR/github/list-error" ;;
-    k-page-error) : > "$CASE_DIR/github/release-page-two"; : > "$CASE_DIR/github/page-error" ;;
+    k-no-tag|k-tag) : > "$CASE_DIR/github/read-error-once" ;;
+    k-list-error) : > "$CASE_DIR/github/list-error-once" ;;
+    k-page-error) : > "$CASE_DIR/github/release-page-two"; : > "$CASE_DIR/github/page-error-once" ;;
+    created-list-error) : > "$CASE_DIR/github/list-after-create-error" ;;
+    created-still-absent) : > "$CASE_DIR/github/absent-after-create" ;;
   esac
+  if [[ -n "$previous_tag" ]]; then
+    printf 'existing archive for %s\n' "$previous_tag" > "$CASE_DIR/github/bytes/901"
+    printf '%s  ./knives-%s-linux-x86_64.tar.gz\n' "$(hash "$CASE_DIR/github/bytes/901")" "$previous_tag" > "$CASE_DIR/github/bytes/902"
+    jq -n --arg tag "$previous_tag" --arg created "$(git show -s --format=%cI "$previous_oid")" \
+      '[{id:20, tag_name:$tag, draft:false, prerelease:false, created_at:$created,
+        published_at:"2026-01-03T12:00:00Z",
+        assets:[{id:901, name:("knives-" + $tag + "-linux-x86_64.tar.gz")}, {id:902, name:"SHA256SUMS"}]}]' > "$CASE_DIR/github/other-releases.json"
+    jq '.[0]' "$CASE_DIR/github/other-releases.json" > "$CASE_DIR/github/latest.json"
+  elif [[ $(jq '. != null and .draft == false' "$CASE_DIR/github/release.json") == true ]]; then
+    cp "$CASE_DIR/github/release.json" "$CASE_DIR/github/latest.json"
+  fi
   export RUN_ID=12345 GITHUB_REPOSITORY=fixture/knives
   export ARTIFACT_DIR=artifacts RUNNER_TEMP="$CASE_DIR/scratch" GITHUB_OUTPUT="$CASE_DIR/GITHUB_OUTPUT"
   export PATH="$CASE_DIR/bin:$PATH" VERSION CASE_DIR
@@ -243,6 +290,9 @@ setup_case() {
     printf 'executable_version=%s\n' "$reported"
   } > "$CASE_DIR/identities"
   cp artifacts/release.producer "$CASE_DIR/producer.before"
+  cp "$CASE_DIR/github/release.json" "$CASE_DIR/release.before.json"
+  cp "$CASE_DIR/github/other-releases.json" "$CASE_DIR/other-releases.before.json"
+  snapshot_latest before
   refs > "$CASE_DIR/refs.before"
   git show-ref --dereference | LC_ALL=C sort > "$CASE_DIR/local-refs.before"
   asset_map > "$CASE_DIR/assets.before"
@@ -293,10 +343,15 @@ run_actual() {
   cp artifacts/release.producer "$CASE_DIR/producer.after"
   cat "$CASE_DIR/github/release.json" > "$CASE_DIR/release.after.json"
   cat "$CASE_DIR/github/assets.json" > "$CASE_DIR/release-assets.after.json"
+  cp "$CASE_DIR/github/other-releases.json" "$CASE_DIR/other-releases.after.json"
+  snapshot_latest after
   {
     printf 'case=%s\nhelper_rc=%s\n' "$name" "$rc"
     printf 'refs_changed=%s\n' "$(if cmp -s "$CASE_DIR/refs.before" "$CASE_DIR/refs.after"; then echo false; else echo true; fi)"
     printf 'uploads=%s\n' "$(grep -c '^upload ' "$CASE_DIR/writes" || true)"
+    printf 'latest_before=%s\nlatest_after=%s\n' \
+      "$(jq -r '.tag_name // "none"' "$CASE_DIR/latest.before.stdout")" \
+      "$(jq -r '.tag_name // "none"' "$CASE_DIR/latest.after.stdout")"
     cat "$GITHUB_OUTPUT"
   } > "$CASE_DIR/observed"
 }
@@ -304,6 +359,8 @@ run_actual() {
 assert_unchanged() {
   check cmp -s "$CASE_DIR/refs.before" "$CASE_DIR/refs.after"
   check cmp -s "$CASE_DIR/assets.before" "$CASE_DIR/assets.after"
+  check cmp -s "$CASE_DIR/latest.before.stdout" "$CASE_DIR/latest.after.stdout"
+  check cmp -s "$CASE_DIR/latest.before.rc" "$CASE_DIR/latest.after.rc"
   check test ! -s "$CASE_DIR/writes"
 }
 
@@ -311,6 +368,14 @@ assert_published() {
   local id count name expected
   check test "$(cat "$CASE_DIR/rc")" = 0
   check test "$(jq '.draft' "$CASE_DIR/github/release.json")" = false
+  check test "$(cat "$CASE_DIR/latest.after.rc")" = 0
+  if [[ "$1" == latest-older-* ]]; then
+    check jq -e '.id == 20 and .tag_name == "v7.2.4"' "$CASE_DIR/latest.after.stdout"
+    check cmp -s "$CASE_DIR/latest.before.stdout" "$CASE_DIR/latest.after.stdout"
+  else
+    check jq -e --arg tag "v$VERSION" '.id == 10 and .tag_name == $tag' "$CASE_DIR/latest.after.stdout"
+  fi
+  check cmp -s "$CASE_DIR/other-releases.before.json" "$CASE_DIR/other-releases.after.json"
   for name in "$ARCHIVE" SHA256SUMS; do
     count=$(jq --arg name "$name" '[.[] | select(.name == $name)] | length' "$CASE_DIR/github/assets.json")
     check test "$count" = 1
@@ -330,7 +395,7 @@ assert_published() {
   done < "$CASE_DIR/asset-bytes.before"
   if [[ -s "$CASE_DIR/writes" ]]; then
     check test -s "$CASE_DIR/attestation.bundle"
-    check awk '/^attest / { attested=1 } /^gh release (create|upload|edit) / && !attested { exit 1 }' "$CASE_DIR/events"
+    check awk '/^attest / { attested=1 } /^gh release (create|upload|edit) / && !attested { exit 1 } /^gh api --method PATCH / && !attested { exit 1 }' "$CASE_DIR/events"
     check awk '/^publish / { published=1; next } /^upload / && published { exit 1 }' "$CASE_DIR/writes"
   fi
 }
@@ -358,6 +423,35 @@ assert_case() {
         check test "$(grep -c ' refs/' "$CASE_DIR/hook.batches")" = 2
       fi
       ;;
+    created-*)
+      check test "$rc" -ne 0
+      check cmp -s "$CASE_DIR/refs.before" "$CASE_DIR/refs.after"
+      check test ! -s "$CASE_DIR/hook.batches"
+      check jq -e '.id == 10 and .draft == true' "$CASE_DIR/github/release.json"
+      check test "$(grep -c '^create ' "$CASE_DIR/writes")" = 1
+      check test "$(grep -c '^upload ' "$CASE_DIR/writes")" = 2
+      check test "$(grep -c '^publish ' "$CASE_DIR/writes" || true)" = 0
+      check test -s "$CASE_DIR/attestation.bundle"
+      check test "$(jq 'length' "$CASE_DIR/github/assets.json")" = 2
+      local asset_id asset_name asset_expected
+      for asset_name in "$ARCHIVE" SHA256SUMS; do
+        asset_id=$(jq -r --arg name "$asset_name" '.[] | select(.name == $name) | .id' "$CASE_DIR/github/assets.json")
+        asset_expected="$CASE_DIR/expected.SHA256SUMS"
+        [[ "$asset_name" != "$ARCHIVE" ]] || asset_expected="artifacts/$ARCHIVE"
+        check cmp -s "$asset_expected" "$CASE_DIR/github/bytes/$asset_id"
+      done
+      check cmp -s "$CASE_DIR/other-releases.before.json" "$CASE_DIR/other-releases.after.json"
+      while read -r digest path; do check test "$(hash "$path")" = "$digest"; done < "$CASE_DIR/asset-bytes.before"
+      check test "$(cat "$CASE_DIR/latest.before.rc")" = 0
+      check test "$(cat "$CASE_DIR/latest.after.rc")" = 0
+      check jq -e '.id == 20 and .tag_name == "v7.2.4"' "$CASE_DIR/latest.after.stdout"
+      check cmp -s "$CASE_DIR/latest.before.stdout" "$CASE_DIR/latest.after.stdout"
+      if [[ "$name" == created-still-absent ]]; then
+        check grep -Fq 'created release could not be read' "$CASE_DIR/stderr"
+      else
+        check grep -Fq 'created release or asset read/validation failed' "$CASE_DIR/stderr"
+      fi
+      ;;
     l)
       check test "$rc" = 0
       check file_has "$GITHUB_OUTPUT" outcome=step-aside
@@ -366,12 +460,14 @@ assert_case() {
       check test ! -s "$CASE_DIR/attestation.bundle"
       ;;
     *)
-      assert_published
+      assert_published "$name"
       target=$(git --git-dir="$CASE_DIR/remote.git" rev-parse "refs/tags/v$VERSION^{commit}")
       tree=$(git rev-parse "$target^{tree}")
       check test "$tree" = "$expected_tree"
       case "$name" in
         a-bump)
+          check test "$(cat "$CASE_DIR/latest.before.rc")" = 0
+          check jq -e '.id == 20 and .tag_name == "v7.2.2"' "$CASE_DIR/latest.before.stdout"
           parent=$(git show -s --format=%P "$target")
           check test "$parent" = "$SOURCE_SHA"
           check test "$(git --git-dir="$CASE_DIR/remote.git" rev-parse refs/heads/main)" = "$target"
@@ -382,6 +478,8 @@ assert_case() {
           check grep -q " refs/tags/v$VERSION$" "$CASE_DIR/hook.batches"
           ;;
         b)
+          check test "$(cat "$CASE_DIR/latest.before.rc")" -ne 0
+          check jq -e '. == null' "$CASE_DIR/latest.before.json"
           check test "$target" = "$SOURCE_SHA"
           check test "$(git --git-dir="$CASE_DIR/remote.git" rev-parse refs/heads/main)" = "$SOURCE_SHA"
           ;;
@@ -403,6 +501,25 @@ assert_case() {
             check test ! -s "$CASE_DIR/attestation.bundle"
           fi
           ;;
+        latest-older-*)
+          check test "$(cat "$CASE_DIR/latest.before.rc")" = 0
+          check jq -e '.id == 20 and .tag_name == "v7.2.4"' "$CASE_DIR/latest.before.stdout"
+          check cmp -s "$CASE_DIR/latest.before.stdout" "$CASE_DIR/latest.after.stdout"
+          uploads=$(grep -c '^upload ' "$CASE_DIR/writes" || true)
+          case "$name" in
+            latest-older-absent) check test "$uploads" = 2 ;;
+            latest-older-draft|latest-older-published-missing)
+              check test "$uploads" = 1
+              check test "$(grep -c "^upload $ARCHIVE$" "$CASE_DIR/writes" || true)" = 0
+              ;;
+            latest-older-complete)
+              assert_unchanged
+              check file_has "$GITHUB_OUTPUT" outcome=complete
+              check file_has "$GITHUB_OUTPUT" publish=false
+              check test ! -s "$CASE_DIR/attestation.bundle"
+              ;;
+          esac
+          ;;
       esac
       ;;
   esac
@@ -416,7 +533,9 @@ normal_cases=(a-bump a-reject-tag b c c-ahead d
   i-source-no-tag i-source-tag i-run-no-tag i-run-tag
   j k-no-tag k-tag k-list-error k-page-error l
   asset-list-error asset-download-error asset-page-error
-  digest-no-tag digest-tag digest-bytes-no-tag digest-bytes-tag)
+  digest-no-tag digest-tag digest-bytes-no-tag digest-bytes-tag
+  latest-older-absent latest-older-draft latest-older-published-missing latest-older-complete
+  created-list-error created-still-absent)
 
 if [[ ${1:-} == --run-case ]]; then
   name=$2 CASE_DIR=$3 HELPER=$4 ARCHIVED=${5:-false}
@@ -483,6 +602,26 @@ control_effect() {
         check git --git-dir="$dir/remote.git" rev-parse --verify "refs/tags/v$VERSION"
       fi
       ;;
+    default-latest)
+      check test "$rc" = 0
+      check test "$(jq '.draft' "$dir/github/release.json")" = false
+      check test -s "$dir/attestation.bundle"
+      check test "$(grep -c '^publish ' "$dir/writes")" = 1
+      check test "$(cat "$dir/latest.before.rc")" = 0
+      check test "$(cat "$dir/latest.after.rc")" = 0
+      check jq -e '.id == 20 and .tag_name == "v7.2.4"' "$dir/latest.before.stdout"
+      check jq -e --arg tag "v$VERSION" '.id == 10 and .tag_name == $tag' "$dir/latest.after.stdout"
+      check cmp -s "$dir/refs.before" "$dir/refs.after"
+      check cmp -s "$dir/other-releases.before.json" "$dir/other-releases.after.json"
+      while read -r digest path; do check test "$(hash "$path")" = "$digest"; done < "$dir/asset-bytes.before"
+      local asset_id asset_name asset_expected
+      for asset_name in "$ARCHIVE" SHA256SUMS; do
+        asset_id=$(jq -r --arg name "$asset_name" '.[] | select(.name == $name) | .id' "$dir/github/assets.json")
+        asset_expected="$dir/expected.SHA256SUMS"
+        [[ "$asset_name" != "$ARCHIVE" ]] || asset_expected="$dir/runner/artifacts/$ARCHIVE"
+        check cmp -s "$asset_expected" "$dir/github/bytes/$asset_id"
+      done
+      ;;
     *) fail "unknown control variant: $variant" ;;
   esac
 }
@@ -530,7 +669,7 @@ if [[ "$selection" == all || "$selection" == controls ]]; then
   # Scratch-only code mutants override exactly the behavior named by Verification.
   # Generation is NOT the assertion: each is run against the same effect oracle
   # as the normal helper, on fresh repositories and independent gh state.
-  for mutant in any-tag ignore-producer two-pushes non-atomic filename-only validate-late failed-read-absent; do
+  for mutant in any-tag ignore-producer two-pushes non-atomic filename-only validate-late failed-read-absent default-latest; do
     path="$batch/mutants/$mutant.sh"
     # Place overrides before the actual dispatch. No source-text pass/fail oracle.
     sed '$d' "$PRODUCTION" > "$path"
@@ -560,6 +699,10 @@ if [[ "$selection" == all || "$selection" == controls ]]; then
         printf '\neval "$(declare -f read_release | sed '\''1s/read_release/original_read_release/'\'')"\n' >> "$path"
         printf 'read_release() { original_read_release || { release_state=absent; missing_archive=true; missing_checksums=true; return 0; }; }\n' >> "$path"
         cases=(k-no-tag k-tag k-list-error k-page-error) ;;
+      default-latest)
+        sed 's/-F draft=false -f make_latest=legacy/-F draft=false/' "$path" > "$path.next"
+        mv "$path.next" "$path"
+        cases=(latest-older-absent latest-older-draft) ;;
     esac
     printf '\nmain "$@"\n' >> "$path"
     for name in "${cases[@]}"; do run_one "$name" "$mutant" "$path" fail; done

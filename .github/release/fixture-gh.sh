@@ -30,27 +30,67 @@ add_assets() {
   done
 }
 
+publish_release() {
+  local was_draft
+  was_draft=$(jq '.draft' "$state/release.json")
+  if [[ "$was_draft" == true ]]; then
+    jq '.draft = false | .published_at = "2026-01-04T00:00:00Z"' "$state/release.json" > "$state/next.json"
+    json_update release.json
+    case "$make_latest" in
+      true) cp "$state/release.json" "$state/latest.json" ;;
+      false) ;;
+      legacy)
+        jq -s '[.[0], .[1][]] | map(select(. != null and .draft == false and .prerelease != true)) |
+          sort_by([.created_at, (.tag_name | ltrimstr("v") | split(".") | map(tonumber))]) |
+          last // null' "$state/release.json" "$state/other-releases.json" > "$state/latest.json"
+        ;;
+    esac
+  fi
+  printf 'publish %s\n' "$(jq -r '.tag_name' "$state/release.json")" >> "$CASE_DIR/writes"
+}
+
 if [[ ${1:-} == api ]]; then
   shift
-  include=false paginate=false slurp=false endpoint=''
+  include=false paginate=false slurp=false endpoint='' method=GET draft='' make_latest=true
   while [[ $# != 0 ]]; do
     case "$1" in
       --include) include=true; shift ;;
       --paginate) paginate=true; shift ;;
       --slurp) slurp=true; shift ;;
+      --method|-X) method=$2; shift 2 ;;
+      -F) [[ "$2" == draft=false ]] || error "unexpected typed field: $2"; draft=false; shift 2 ;;
+      -f)
+        case "$2" in
+          make_latest=true|make_latest=false|make_latest=legacy) make_latest=${2#*=} ;;
+          *) error "unexpected field: $2" ;;
+        esac
+        shift 2
+        ;;
       -H) [[ "$2" == 'Accept: application/octet-stream' ]] || error 'unexpected header'; shift 2 ;;
       repos/*) endpoint=$1; shift ;;
       *) error "unexpected api argument: $1" ;;
     esac
   done
   case "$endpoint" in
+    */releases/latest)
+      [[ "$method" == GET ]] || error 'latest is read-only'
+      if [[ $(jq 'type' "$state/latest.json") == '"object"' ]]; then
+        if [[ "$include" == true ]]; then printf 'HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n'; fi
+        cat "$state/latest.json"
+      else
+        if [[ "$include" == true ]]; then printf 'HTTP/2.0 404 Not Found\r\nContent-Type: application/json\r\n\r\n'; fi
+        printf '{"message":"Not Found"}\n'
+        error 'gh: Not Found (HTTP 404)'
+      fi
+      ;;
     */releases/tags/*)
       [[ "$include" == true ]] || error 'expected status-aware release read'
-      if [[ -e "$state/read-error" ]]; then
+      if [[ -e "$state/read-error" || -e "$state/read-error-once" ]]; then
+        rm -f -- "$state/read-error-once"
         printf 'HTTP/2.0 503 Service Unavailable\r\nContent-Type: application/json\r\n\r\n{"message":"unavailable"}\n'
         error 'gh: Service Unavailable (HTTP 503)'
       fi
-      if [[ $(jq 'type == "object" and .draft == false' "$state/release.json") == true ]]; then
+      if [[ $(jq --arg tag "${endpoint##*/}" 'type == "object" and .draft == false and .tag_name == $tag' "$state/release.json") == true ]]; then
         printf 'HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n'
         cat "$state/release.json"
       else
@@ -59,7 +99,10 @@ if [[ ${1:-} == api ]]; then
       fi
       ;;
     */releases\?per_page=100)
-      if [[ -e "$state/list-error" ]]; then error 'gh: release listing unavailable (HTTP 502)'; fi
+      if [[ -e "$state/list-error" || -e "$state/list-error-once" ]]; then
+        rm -f -- "$state/list-error-once"
+        error 'gh: release listing unavailable (HTTP 502)'
+      fi
       # Return real page-shaped data. Targets on page two disappear if callers
       # omit --paginate; an error on a later page cannot become absence.
       if [[ -e "$state/release-page-two" ]]; then
@@ -67,11 +110,19 @@ if [[ ${1:-} == api ]]; then
       else
         printf '[]\n' > "$state/page-one.json"
       fi
-      if [[ "$paginate" == true && "$slurp" == true ]]; then
-        [[ ! -e "$state/page-error" ]] || error 'gh: page two unavailable (HTTP 500)'
-        jq -s '.[0] as $page | .[1] as $release | if ($page | length) == 100 then [$page, (if $release == null then [] else [$release] end)] else [(if $release == null then [] else [$release] end)] end' "$state/page-one.json" "$state/release.json"
+      if [[ -e "$state/hidden-release" ]]; then
+        cp "$state/other-releases.json" "$state/release-list.json"
       else
-        if [[ -e "$state/release-page-two" ]]; then cat "$state/page-one.json"; else jq 'if . == null then [] else [.] end' "$state/release.json"; fi
+        jq -s '([.[0]] | map(select(. != null))) + .[1]' "$state/release.json" "$state/other-releases.json" > "$state/release-list.json"
+      fi
+      if [[ "$paginate" == true && "$slurp" == true ]]; then
+        if [[ -e "$state/page-error" || -e "$state/page-error-once" ]]; then
+          rm -f -- "$state/page-error-once"
+          error 'gh: page two unavailable (HTTP 500)'
+        fi
+        jq -s '.[0] as $page | .[1] as $releases | if ($page | length) == 100 then [$page, $releases] else [$releases] end' "$state/page-one.json" "$state/release-list.json"
+      else
+        if [[ -e "$state/release-page-two" ]]; then cat "$state/page-one.json"; else cat "$state/release-list.json"; fi
       fi
       ;;
     */releases/*/assets\?per_page=100)
@@ -89,6 +140,14 @@ if [[ ${1:-} == api ]]; then
       [[ -f "$state/bytes/$id" ]] || error 'gh: asset not found (HTTP 404)'
       cat "$state/bytes/$id"
       ;;
+    */releases/*)
+      id=${endpoint##*/}
+      [[ "$method" == PATCH && "$draft" == false && "$id" =~ ^[0-9]+$ ]] || error 'expected final draft publication by ID'
+      [[ $(jq -r '.id' "$state/release.json") == "$id" ]] || error 'release ID not found'
+      [[ -s "$CASE_DIR/attestation.bundle" ]] || error 'write before required attestation'
+      publish_release
+      cat "$state/release.json"
+      ;;
     *) error "unexpected endpoint: $endpoint" ;;
   esac
   exit 0
@@ -98,7 +157,7 @@ fi
 action=$2
 tag=$3
 shift 3
-files=() draft='' verify=false
+files=() draft='' verify=false make_latest=true
 while [[ $# != 0 ]]; do
   case "$1" in
     --repo|--title) shift 2 ;;
@@ -106,6 +165,8 @@ while [[ $# != 0 ]]; do
     --verify-tag) verify=true; shift ;;
     --draft) draft=true; shift ;;
     --draft=false) draft=false; shift ;;
+    --latest|--latest=true) make_latest=true; shift ;;
+    --latest=false) make_latest=false; shift ;;
     --*) error "unexpected release option: $1" ;;
     *) files+=("$1"); shift ;;
   esac
@@ -117,9 +178,13 @@ case "$action" in
     [[ $(jq 'type' "$state/release.json") == '"null"' ]] || error 'release already exists'
     [[ "$verify" == true && "$draft" == true ]] || error 'create must verify tag and remain draft until uploaded'
     git --git-dir="$CASE_DIR/remote.git" rev-parse --verify "refs/tags/$tag" >/dev/null || error 'tag missing'
-    jq -n --arg tag "$tag" '{id: 10, tag_name: $tag, draft: true}' > "$state/release.json"
+    created_at=$(git --git-dir="$CASE_DIR/remote.git" show -s --format=%cI "refs/tags/$tag^{commit}")
+    jq -n --arg tag "$tag" --arg created "$created_at" \
+      '{id: 10, tag_name: $tag, draft: true, prerelease: false, created_at: $created, published_at: null}' > "$state/release.json"
     printf 'create %s draft\n' "$tag" >> "$CASE_DIR/writes"
     add_assets "${files[@]}"
+    if [[ -e "$state/list-after-create-error" ]]; then : > "$state/list-error"; fi
+    if [[ -e "$state/absent-after-create" ]]; then : > "$state/hidden-release"; fi
     ;;
   upload)
     find_release
@@ -128,9 +193,7 @@ case "$action" in
   edit)
     find_release
     [[ "$draft" == false ]] || error 'expected final draft publication'
-    jq '.draft = false' "$state/release.json" > "$state/next.json"
-    json_update release.json
-    printf 'publish %s\n' "$tag" >> "$CASE_DIR/writes"
+    publish_release
     ;;
   *) error "unexpected release command: $action" ;;
 esac
