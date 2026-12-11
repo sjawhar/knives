@@ -373,9 +373,6 @@ assert_unchanged() {
   check test ! -s "$CASE_DIR/writes"
 }
 
-# Shared oracles, each parameterised by case directory: the run-case driver and
-# control_effect both call them.
-# Exactly one release asset per expected name, holding the expected bytes.
 assert_release_assets() {
   local dir=$1 name id expected
   for name in "$ARCHIVE" SHA256SUMS; do
@@ -387,7 +384,6 @@ assert_release_assets() {
   done
 }
 
-# Every seeded asset file still exists with its BEFORE digest.
 assert_seeded_bytes() {
   local dir=$1 digest path
   while read -r digest path; do
@@ -396,7 +392,6 @@ assert_seeded_bytes() {
   done < "$dir/asset-bytes.before"
 }
 
-# The newer published v7.2.4 (id 20) is latest before and after, unchanged.
 assert_latest_kept() {
   local dir=$1 phase
   for phase in before after; do
@@ -679,8 +674,8 @@ run_one() {
   printf '%s %s/%s assertion_rc=%s expected=%s\n' "$result" "$label" "$name" "$rc" "$expected"
 }
 
-# Apply one sed edit to a mutant. An edit that leaves the helper unchanged fails
-# the batch instead of running an unmutated copy as a control.
+# An edit that leaves the helper unchanged fails the batch instead of running
+# an unmutated copy as a control.
 mutate() {
   local path=$1 expression=$2
   sed "$expression" "$path" > "$path.next"

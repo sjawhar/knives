@@ -31,8 +31,10 @@ add_assets() {
 }
 
 # GitHub's draft rule: a publishing PATCH that omits tag_name drops the draft's
-# tag, so the release goes out as untagged-<id> and GitHub creates that tag at
-# the released commit. A different tag_name would retag the release: refused.
+# tag, so the release goes out as untagged-<id> and GitHub creates that tag from
+# the release's target_commitish (the default branch). The stub uses the release
+# tag's commit, which is main's head in the cases that reach this rule. A
+# different tag_name would retag the release: refused.
 publish_release() {
   local current_tag released_commit
   [[ $(jq '.draft' "$state/release.json") == true ]] || error 'expected draft publication'
