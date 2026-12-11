@@ -35,6 +35,14 @@ snapshot_latest() {
   printf '%s\n' "$rc" > "$CASE_DIR/latest.$phase.rc"
   cp "$CASE_DIR/github/latest.json" "$CASE_DIR/latest.$phase.json"
 }
+snapshot_by_tag() {
+  local rc=0
+  printf 'gh api --include %q\n' "repos/$GITHUB_REPOSITORY/releases/tags/v$VERSION" >> "$CASE_DIR/argv"
+  gh api --include "repos/$GITHUB_REPOSITORY/releases/tags/v$VERSION" > "$CASE_DIR/by-tag.after.http" 2> "$CASE_DIR/by-tag.after.stderr" || rc=$?
+  printf '%s\n' "$rc" > "$CASE_DIR/by-tag.after.rc"
+  awk 'NR == 1 { print $2 }' "$CASE_DIR/by-tag.after.http" > "$CASE_DIR/by-tag.after.status"
+  awk 'body { print } /^\r?$/ { body = 1 }' "$CASE_DIR/by-tag.after.http" > "$CASE_DIR/by-tag.after.json"
+}
 
 commit() { git -c commit.gpgsign=false commit --quiet -m "$1"; }
 set_versions() {
@@ -265,7 +273,7 @@ setup_case() {
     k-list-error) : > "$CASE_DIR/github/list-error-once" ;;
     k-page-error) : > "$CASE_DIR/github/release-page-two"; : > "$CASE_DIR/github/page-error-once" ;;
     created-list-error) : > "$CASE_DIR/github/list-after-create-error" ;;
-    created-still-absent) : > "$CASE_DIR/github/absent-after-create" ;;
+    created-still-absent) : > "$CASE_DIR/github/hidden-release" ;;
   esac
   if [[ -n "$previous_tag" ]]; then
     printf 'existing archive for %s\n' "$previous_tag" > "$CASE_DIR/github/bytes/901"
@@ -345,6 +353,7 @@ run_actual() {
   cat "$CASE_DIR/github/assets.json" > "$CASE_DIR/release-assets.after.json"
   cp "$CASE_DIR/github/other-releases.json" "$CASE_DIR/other-releases.after.json"
   snapshot_latest after
+  snapshot_by_tag
   {
     printf 'case=%s\nhelper_rc=%s\n' "$name" "$rc"
     printf 'refs_changed=%s\n' "$(if cmp -s "$CASE_DIR/refs.before" "$CASE_DIR/refs.after"; then echo false; else echo true; fi)"
@@ -364,38 +373,65 @@ assert_unchanged() {
   check test ! -s "$CASE_DIR/writes"
 }
 
+# Shared oracles, each parameterised by case directory: the run-case driver and
+# control_effect both call them.
+# Exactly one release asset per expected name, holding the expected bytes.
+assert_release_assets() {
+  local dir=$1 name id expected
+  for name in "$ARCHIVE" SHA256SUMS; do
+    check test "$(jq --arg name "$name" '[.[] | select(.name == $name)] | length' "$dir/github/assets.json")" = 1
+    id=$(jq -r --arg name "$name" '.[] | select(.name == $name) | .id' "$dir/github/assets.json")
+    expected="$dir/expected.SHA256SUMS"
+    [[ "$name" != "$ARCHIVE" ]] || expected="$dir/runner/artifacts/$ARCHIVE"
+    check cmp -s "$expected" "$dir/github/bytes/$id"
+  done
+}
+
+# Every seeded asset file still exists with its BEFORE digest.
+assert_seeded_bytes() {
+  local dir=$1 digest path
+  while read -r digest path; do
+    check test -f "$path"
+    check test "$(hash "$path")" = "$digest"
+  done < "$dir/asset-bytes.before"
+}
+
+# The newer published v7.2.4 (id 20) is latest before and after, unchanged.
+assert_latest_kept() {
+  local dir=$1 phase
+  for phase in before after; do
+    check test "$(cat "$dir/latest.$phase.rc")" = 0
+    check jq -e '.id == 20 and .tag_name == "v7.2.4"' "$dir/latest.$phase.stdout"
+  done
+  check cmp -s "$dir/latest.before.stdout" "$dir/latest.after.stdout"
+}
+
 assert_published() {
-  local id count name expected
   check test "$(cat "$CASE_DIR/rc")" = 0
   check test "$(jq '.draft' "$CASE_DIR/github/release.json")" = false
-  check test "$(cat "$CASE_DIR/latest.after.rc")" = 0
+  # The published release keeps its tag, and the status-aware by-tag read that
+  # release_by_tag makes returns it.
+  check jq -e --arg tag "v$VERSION" '.id == 10 and .tag_name == $tag' "$CASE_DIR/github/release.json"
+  check test "$(cat "$CASE_DIR/by-tag.after.rc")" = 0
+  check test "$(cat "$CASE_DIR/by-tag.after.status")" = 200
+  check jq -e --arg tag "v$VERSION" '.id == 10 and .tag_name == $tag and .draft == false' "$CASE_DIR/by-tag.after.json"
   if [[ "$1" == latest-older-* ]]; then
-    check jq -e '.id == 20 and .tag_name == "v7.2.4"' "$CASE_DIR/latest.after.stdout"
-    check cmp -s "$CASE_DIR/latest.before.stdout" "$CASE_DIR/latest.after.stdout"
+    assert_latest_kept "$CASE_DIR"
   else
+    check test "$(cat "$CASE_DIR/latest.after.rc")" = 0
     check jq -e --arg tag "v$VERSION" '.id == 10 and .tag_name == $tag' "$CASE_DIR/latest.after.stdout"
   fi
   check cmp -s "$CASE_DIR/other-releases.before.json" "$CASE_DIR/other-releases.after.json"
-  for name in "$ARCHIVE" SHA256SUMS; do
-    count=$(jq --arg name "$name" '[.[] | select(.name == $name)] | length' "$CASE_DIR/github/assets.json")
-    check test "$count" = 1
-    id=$(jq -r --arg name "$name" '.[] | select(.name == $name) | .id' "$CASE_DIR/github/assets.json")
-    expected="$CASE_DIR/expected.SHA256SUMS"
-    [[ "$name" != "$ARCHIVE" ]] || expected="artifacts/$ARCHIVE"
-    check cmp -s "$expected" "$CASE_DIR/github/bytes/$id"
-  done
+  assert_release_assets "$CASE_DIR"
   # Existing matching assets retain both IDs and bytes; unrelated assets also
   # survive. The oracle reads the BEFORE snapshot, not a self-comparison.
   check jq -e --slurpfile before "$CASE_DIR/assets.metadata.before.json" \
     '. as $after | all($before[0][]; . as $old | any($after[]; .id == $old.id and .name == $old.name))' \
     "$CASE_DIR/github/assets.json"
-  while read -r digest path; do
-    check test -f "$path"
-    check test "$(hash "$path")" = "$digest"
-  done < "$CASE_DIR/asset-bytes.before"
+  assert_seeded_bytes "$CASE_DIR"
   if [[ -s "$CASE_DIR/writes" ]]; then
     check test -s "$CASE_DIR/attestation.bundle"
-    check awk '/^attest / { attested=1 } /^gh release (create|upload|edit) / && !attested { exit 1 } /^gh api --method PATCH / && !attested { exit 1 }' "$CASE_DIR/events"
+    check awk '/^attest / { attested=1 } /^gh release (create|upload) / && !attested { exit 1 } /^gh api --method PATCH / && !attested { exit 1 }' "$CASE_DIR/events"
     check awk '/^publish / { published=1; next } /^upload / && published { exit 1 }' "$CASE_DIR/writes"
   fi
 }
@@ -433,19 +469,10 @@ assert_case() {
       check test "$(grep -c '^publish ' "$CASE_DIR/writes" || true)" = 0
       check test -s "$CASE_DIR/attestation.bundle"
       check test "$(jq 'length' "$CASE_DIR/github/assets.json")" = 2
-      local asset_id asset_name asset_expected
-      for asset_name in "$ARCHIVE" SHA256SUMS; do
-        asset_id=$(jq -r --arg name "$asset_name" '.[] | select(.name == $name) | .id' "$CASE_DIR/github/assets.json")
-        asset_expected="$CASE_DIR/expected.SHA256SUMS"
-        [[ "$asset_name" != "$ARCHIVE" ]] || asset_expected="artifacts/$ARCHIVE"
-        check cmp -s "$asset_expected" "$CASE_DIR/github/bytes/$asset_id"
-      done
+      assert_release_assets "$CASE_DIR"
       check cmp -s "$CASE_DIR/other-releases.before.json" "$CASE_DIR/other-releases.after.json"
-      while read -r digest path; do check test "$(hash "$path")" = "$digest"; done < "$CASE_DIR/asset-bytes.before"
-      check test "$(cat "$CASE_DIR/latest.before.rc")" = 0
-      check test "$(cat "$CASE_DIR/latest.after.rc")" = 0
-      check jq -e '.id == 20 and .tag_name == "v7.2.4"' "$CASE_DIR/latest.after.stdout"
-      check cmp -s "$CASE_DIR/latest.before.stdout" "$CASE_DIR/latest.after.stdout"
+      assert_seeded_bytes "$CASE_DIR"
+      assert_latest_kept "$CASE_DIR"
       if [[ "$name" == created-still-absent ]]; then
         check grep -Fq 'created release could not be read' "$CASE_DIR/stderr"
       else
@@ -502,9 +529,6 @@ assert_case() {
           fi
           ;;
         latest-older-*)
-          check test "$(cat "$CASE_DIR/latest.before.rc")" = 0
-          check jq -e '.id == 20 and .tag_name == "v7.2.4"' "$CASE_DIR/latest.before.stdout"
-          check cmp -s "$CASE_DIR/latest.before.stdout" "$CASE_DIR/latest.after.stdout"
           uploads=$(grep -c '^upload ' "$CASE_DIR/writes" || true)
           case "$name" in
             latest-older-absent) check test "$uploads" = 2 ;;
@@ -613,14 +637,24 @@ control_effect() {
       check jq -e --arg tag "v$VERSION" '.id == 10 and .tag_name == $tag' "$dir/latest.after.stdout"
       check cmp -s "$dir/refs.before" "$dir/refs.after"
       check cmp -s "$dir/other-releases.before.json" "$dir/other-releases.after.json"
-      while read -r digest path; do check test "$(hash "$path")" = "$digest"; done < "$dir/asset-bytes.before"
-      local asset_id asset_name asset_expected
-      for asset_name in "$ARCHIVE" SHA256SUMS; do
-        asset_id=$(jq -r --arg name "$asset_name" '.[] | select(.name == $name) | .id' "$dir/github/assets.json")
-        asset_expected="$dir/expected.SHA256SUMS"
-        [[ "$asset_name" != "$ARCHIVE" ]] || asset_expected="$dir/runner/artifacts/$ARCHIVE"
-        check cmp -s "$asset_expected" "$dir/github/bytes/$asset_id"
-      done
+      assert_seeded_bytes "$dir"
+      assert_release_assets "$dir"
+      ;;
+    missing-tag-name)
+      # GitHub's draft rule: the PATCH succeeds, but the release goes out as
+      # untagged-*, GitHub adds that stray tag, and v$VERSION no longer names it.
+      local stray released
+      check test "$rc" = 0
+      check test -s "$dir/attestation.bundle"
+      check jq -e '.id == 10 and .draft == false and (.tag_name | startswith("untagged-"))' "$dir/github/release.json"
+      stray=$(jq -r '.tag_name' "$dir/github/release.json")
+      check test "$(grep -c "^publish $stray$" "$dir/writes")" = 1
+      if grep -q ' refs/tags/untagged-' "$dir/refs.before"; then fail 'stray tag existed before publication'; fi
+      check grep -q " refs/tags/$stray$" "$dir/refs.after"
+      released=$(git --git-dir="$dir/remote.git" rev-parse --verify "refs/tags/v$VERSION^{commit}") || fail "v$VERSION is missing"
+      check test "$(git --git-dir="$dir/remote.git" rev-parse --verify "refs/tags/$stray")" = "$released"
+      check test "$(cat "$dir/by-tag.after.rc")" -ne 0
+      check test "$(cat "$dir/by-tag.after.status")" = 404
       ;;
     *) fail "unknown control variant: $variant" ;;
   esac
@@ -643,6 +677,15 @@ run_one() {
   printf 'variant=%s\nexpected_assertion=%s\nassertion_rc=%s\nresult=%s\n' "$label" "$expected" "$rc" "$result" >> "$dir/result"
   printf '%s\t%s\t%s\t%s\t%s\n' "$name" "$label" "$expected" "$rc" "$result" >> "$batch/results.tsv"
   printf '%s %s/%s assertion_rc=%s expected=%s\n' "$result" "$label" "$name" "$rc" "$expected"
+}
+
+# Apply one sed edit to a mutant. An edit that leaves the helper unchanged fails
+# the batch instead of running an unmutated copy as a control.
+mutate() {
+  local path=$1 expression=$2
+  sed "$expression" "$path" > "$path.next"
+  if cmp -s "$path" "$path.next"; then fail "mutant edit changed nothing: $expression"; fi
+  mv "$path.next" "$path"
 }
 
 if [[ "$selection" != controls ]]; then
@@ -669,7 +712,7 @@ if [[ "$selection" == all || "$selection" == controls ]]; then
   # Scratch-only code mutants override exactly the behavior named by Verification.
   # Generation is NOT the assertion: each is run against the same effect oracle
   # as the normal helper, on fresh repositories and independent gh state.
-  for mutant in any-tag ignore-producer two-pushes non-atomic filename-only validate-late failed-read-absent default-latest; do
+  for mutant in any-tag ignore-producer two-pushes non-atomic filename-only validate-late failed-read-absent default-latest missing-tag-name; do
     path="$batch/mutants/$mutant.sh"
     # Place overrides before the actual dispatch. No source-text pass/fail oracle.
     sed '$d' "$PRODUCTION" > "$path"
@@ -700,9 +743,11 @@ if [[ "$selection" == all || "$selection" == controls ]]; then
         printf 'read_release() { original_read_release || { release_state=absent; missing_archive=true; missing_checksums=true; return 0; }; }\n' >> "$path"
         cases=(k-no-tag k-tag k-list-error k-page-error) ;;
       default-latest)
-        sed 's/-F draft=false -f make_latest=legacy/-F draft=false/' "$path" > "$path.next"
-        mv "$path.next" "$path"
+        mutate "$path" 's/-F draft=false -f make_latest=legacy/-F draft=false/'
         cases=(latest-older-absent latest-older-draft) ;;
+      missing-tag-name)
+        mutate "$path" 's/ -f tag_name="\$tag"//'
+        cases=(b e-draft-none) ;;
     esac
     printf '\nmain "$@"\n' >> "$path"
     for name in "${cases[@]}"; do run_one "$name" "$mutant" "$path" fail; done

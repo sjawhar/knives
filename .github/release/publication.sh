@@ -241,8 +241,10 @@ publish() {
     # GitHub defaults newly published releases to latest. Its legacy policy
     # uses creation date and semantic version, so late recovery cannot demote
     # a newer installer release while first/newer releases still become latest.
+    # A draft PATCH without tag_name drops the tag: GitHub would publish it as
+    # untagged-* and create that tag. Repeat the validated tag, as gh release edit does.
     gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" \
-      -F draft=false -f make_latest=legacy > /dev/null
+      -F draft=false -f make_latest=legacy -f tag_name="$tag" > /dev/null
   fi
 }
 

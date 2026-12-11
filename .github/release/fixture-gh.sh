@@ -30,38 +30,49 @@ add_assets() {
   done
 }
 
+# GitHub's draft rule: a publishing PATCH that omits tag_name drops the draft's
+# tag, so the release goes out as untagged-<id> and GitHub creates that tag at
+# the released commit. A different tag_name would retag the release: refused.
 publish_release() {
-  local was_draft
-  was_draft=$(jq '.draft' "$state/release.json")
-  if [[ "$was_draft" == true ]]; then
-    jq '.draft = false | .published_at = "2026-01-04T00:00:00Z"' "$state/release.json" > "$state/next.json"
-    json_update release.json
-    case "$make_latest" in
-      true) cp "$state/release.json" "$state/latest.json" ;;
-      false) ;;
-      legacy)
-        jq -s '[.[0], .[1][]] | map(select(. != null and .draft == false and .prerelease != true)) |
-          sort_by([.created_at, (.tag_name | ltrimstr("v") | split(".") | map(tonumber))]) |
-          last // null' "$state/release.json" "$state/other-releases.json" > "$state/latest.json"
-        ;;
-    esac
+  local current_tag released_commit
+  [[ $(jq '.draft' "$state/release.json") == true ]] || error 'expected draft publication'
+  current_tag=$(jq -r '.tag_name' "$state/release.json")
+  if [[ "$tag_name_supplied" == true ]]; then
+    [[ "$tag_name" == "$current_tag" ]] || error 'publication tag differs from release tag'
+  else
+    released_commit=$(git --git-dir="$CASE_DIR/remote.git" rev-parse --verify "refs/tags/$current_tag^{commit}") || error 'release tag missing'
+    tag_name="untagged-$(jq -r '.id' "$state/release.json")"
+    git --git-dir="$CASE_DIR/remote.git" update-ref "refs/tags/$tag_name" "$released_commit" ''
   fi
-  printf 'publish %s\n' "$(jq -r '.tag_name' "$state/release.json")" >> "$CASE_DIR/writes"
+  jq --arg tag "$tag_name" '.tag_name = $tag | .draft = false | .published_at = "2026-01-04T00:00:00Z"' "$state/release.json" > "$state/next.json"
+  json_update release.json
+  case "$make_latest" in
+    true) cp "$state/release.json" "$state/latest.json" ;;
+    false) ;;
+    legacy)
+      # Non-semver names such as untagged-<id> sort as version 0.
+      jq -s '[.[0], .[1][]] | map(select(. != null and .draft == false and .prerelease != true)) |
+        sort_by([.created_at, (.tag_name | ltrimstr("v") | split(".") | map(tonumber? // 0))]) |
+        last // null' "$state/release.json" "$state/other-releases.json" > "$state/latest.json"
+      ;;
+  esac
+  printf 'publish %s\n' "$tag_name" >> "$CASE_DIR/writes"
 }
 
 if [[ ${1:-} == api ]]; then
   shift
-  include=false paginate=false slurp=false endpoint='' method=GET draft='' make_latest=true
+  include=false paginate=false slurp=false endpoint='' method=GET draft='' make_latest=true tag_name='' tag_name_supplied=false
   while [[ $# != 0 ]]; do
     case "$1" in
       --include) include=true; shift ;;
       --paginate) paginate=true; shift ;;
       --slurp) slurp=true; shift ;;
-      --method|-X) method=$2; shift 2 ;;
+      --method) method=$2; shift 2 ;;
       -F) [[ "$2" == draft=false ]] || error "unexpected typed field: $2"; draft=false; shift 2 ;;
       -f)
         case "$2" in
           make_latest=true|make_latest=false|make_latest=legacy) make_latest=${2#*=} ;;
+          tag_name=*) tag_name=${2#*=}; tag_name_supplied=true ;;
           *) error "unexpected field: $2" ;;
         esac
         shift 2
@@ -73,19 +84,17 @@ if [[ ${1:-} == api ]]; then
   done
   case "$endpoint" in
     */releases/latest)
-      [[ "$method" == GET ]] || error 'latest is read-only'
+      [[ "$method" == GET && "$include" == false ]] || error 'expected plain latest read'
       if [[ $(jq 'type' "$state/latest.json") == '"object"' ]]; then
-        if [[ "$include" == true ]]; then printf 'HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n'; fi
         cat "$state/latest.json"
       else
-        if [[ "$include" == true ]]; then printf 'HTTP/2.0 404 Not Found\r\nContent-Type: application/json\r\n\r\n'; fi
         printf '{"message":"Not Found"}\n'
         error 'gh: Not Found (HTTP 404)'
       fi
       ;;
     */releases/tags/*)
       [[ "$include" == true ]] || error 'expected status-aware release read'
-      if [[ -e "$state/read-error" || -e "$state/read-error-once" ]]; then
+      if [[ -e "$state/read-error-once" ]]; then
         rm -f -- "$state/read-error-once"
         printf 'HTTP/2.0 503 Service Unavailable\r\nContent-Type: application/json\r\n\r\n{"message":"unavailable"}\n'
         error 'gh: Service Unavailable (HTTP 503)'
@@ -116,7 +125,7 @@ if [[ ${1:-} == api ]]; then
         jq -s '([.[0]] | map(select(. != null))) + .[1]' "$state/release.json" "$state/other-releases.json" > "$state/release-list.json"
       fi
       if [[ "$paginate" == true && "$slurp" == true ]]; then
-        if [[ -e "$state/page-error" || -e "$state/page-error-once" ]]; then
+        if [[ -e "$state/page-error-once" ]]; then
           rm -f -- "$state/page-error-once"
           error 'gh: page two unavailable (HTTP 500)'
         fi
@@ -157,16 +166,13 @@ fi
 action=$2
 tag=$3
 shift 3
-files=() draft='' verify=false make_latest=true
+files=() draft='' verify=false
 while [[ $# != 0 ]]; do
   case "$1" in
     --repo|--title) shift 2 ;;
     --generate-notes) shift ;;
     --verify-tag) verify=true; shift ;;
     --draft) draft=true; shift ;;
-    --draft=false) draft=false; shift ;;
-    --latest|--latest=true) make_latest=true; shift ;;
-    --latest=false) make_latest=false; shift ;;
     --*) error "unexpected release option: $1" ;;
     *) files+=("$1"); shift ;;
   esac
@@ -184,16 +190,10 @@ case "$action" in
     printf 'create %s draft\n' "$tag" >> "$CASE_DIR/writes"
     add_assets "${files[@]}"
     if [[ -e "$state/list-after-create-error" ]]; then : > "$state/list-error"; fi
-    if [[ -e "$state/absent-after-create" ]]; then : > "$state/hidden-release"; fi
     ;;
   upload)
     find_release
     add_assets "${files[@]}"
-    ;;
-  edit)
-    find_release
-    [[ "$draft" == false ]] || error 'expected final draft publication'
-    publish_release
     ;;
   *) error "unexpected release command: $action" ;;
 esac
