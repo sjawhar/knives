@@ -958,9 +958,11 @@ fn install_jj_refusing_the_move(shim: &std::path::Path) {
     std::fs::write(
         &jj,
         format!(
-            "#!/bin/sh\nfor argument in \"$@\"; do\n  case \"$argument\" in\n    \
-             *'immutable_heads() | root()'*) echo 'planted: the move is refused' >&2; exit 1 \
-             ;;\n  esac\ndone\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\nnext=0\nfor argument in \"$@\"; do\n  \
+             if [ \"$next\" = 1 ]; then\n    \
+             if grep -Fq 'immutable_heads() | root()' \"$argument\"; then\n      \
+             echo 'planted: the move is refused' >&2; exit 1\n    fi\n    next=0\n  fi\n  \
+             if [ \"$argument\" = --config-file ]; then next=1; fi\ndone\nexec '{}' \"$@\"\n",
             real.display()
         ),
     )
@@ -1072,9 +1074,12 @@ fn install_jj_refusing_the_read_after(shim: &std::path::Path, marker: &std::path
     std::fs::write(
         &jj,
         format!(
-            "#!/bin/sh\nif [ -e '{}' ]; then\n  for argument in \"$@\"; do\n    case \
-             \"$argument\" in\n      *'immutable_heads() | root()'*) echo 'planted: the read \
-             after the push fails' >&2; exit 1 ;;\n    esac\n  done\nfi\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\nif [ -e '{}' ]; then\n  next=0\n  for argument in \"$@\"; do\n    \
+             if [ \"$next\" = 1 ]; then\n      \
+             if grep -Fq 'immutable_heads() | root()' \"$argument\"; then\n        \
+             echo 'planted: the read after the push fails' >&2; exit 1\n      fi\n      \
+             next=0\n    fi\n    if [ \"$argument\" = --config-file ]; then next=1; fi\n  \
+             done\nfi\nexec '{}' \"$@\"\n",
             marker.display(),
             lab::on_path("jj").display()
         ),
