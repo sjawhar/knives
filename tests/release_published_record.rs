@@ -5430,7 +5430,8 @@ fn a_drop_the_clone_cannot_prove_is_refused_naming_the_fetch() {
     // `feat/x`; a second clone, which fetches A and C; then `feat/x` pushed,
     // which that clone does not fetch. `feat/x`'s commit is a remaining
     // recorded parent of E2, the edit that dropped `feat/m`: its history is
-    // what proves that drop.
+    // what proves that drop. X is also an intermediate-write obligation:
+    // E1 lists it even though the later edits and A omit it.
     let (lab, home, [_e1, a], [m, x]) = member_dropped_by_an_edit(true);
     let clone = fresh_clone(&lab, "without-feat-x");
     lab.push_branch("feat/x");
@@ -5444,19 +5445,22 @@ fn a_drop_the_clone_cannot_prove_is_refused_naming_the_fetch() {
         holds(&a) && !holds(&x),
         "fixture: the second clone holds A and not `feat/x`'s commit"
     );
-    let before = entries(&home).len();
-    let stated = ["cut", "--allow-drop", m.short()];
+    let [n, carrier]: [CommitId; 2] = release_parents(&lab, "integration")
+        .try_into()
+        .expect("fixture: A's member and carrier parents");
+    let before = s06_snapshot(&home, &clone);
+    let stated = ["cut", "--allow-drop", m.short(), "--allow-drop", x.short()];
 
-    // When: the cut with `--allow-drop <feat/m>` runs in the second clone.
+    // When: the cut names both intended drops in the second clone.
     let refused = release_in(&lab, &home, &clone, &stated);
     let out = both(&refused);
 
-    // Then: nothing proves the drop, and `--allow-drop` does not waive
-    // that: refused, naming the fetch of `feat/x`'s commit; nothing is
-    // written.
+    // Then: nothing proves M's drop, and naming both drops does not waive
+    // that: refused, naming the fetch of `feat/x`'s commit; the ledger and
+    // named bookmarks are unchanged.
     assert_eq!(refused.status.code(), Some(3), "{out}");
     assert!(out.contains("fetch") && out.contains(x.short()), "{out}");
-    assert_eq!(entries(&home).len(), before, "{out}");
+    s06_unchanged(&before, (&home, &clone), "integration", &[]);
 
     // When: the second clone fetches `feat/x`, and the same cut runs again.
     lab.jj_at(&clone, ["git", "fetch", "--all-remotes"]);
@@ -5464,15 +5468,37 @@ fn a_drop_the_clone_cannot_prove_is_refused_naming_the_fetch() {
     let recorded = release_in(&lab, &home, &clone, &stated);
     let out = both(&recorded);
 
-    // Then: A is recorded, naming `feat/m` dropped.
-    assert_ne!(recorded.status.code(), Some(3), "{out}");
-    let event = newest_event(&home);
-    assert_eq!(
-        event.evidence.first(),
-        Some(&a.as_str().to_owned()),
-        "{out}"
+    // Then: one ordinary cut records A with the same member and carrier
+    // parents, naming M and X dropped, without reviving either as a member
+    // or loss reference or recording any lost line.
+    assert!(went_ahead(&recorded), "{out}");
+    let after = entries(&home);
+    assert_eq!(after.len(), before.entries.len() + 1, "{out}");
+    let event = after.last().expect("one cut event");
+    assert_eq!(event.kind, knives::ledger::Kind::Event, "{event:?}");
+    assert_eq!(event.subject.as_deref(), Some("integration"), "{event:?}");
+    assert!(event.text.starts_with("cut integration as "), "{event:?}");
+    assert!(
+        event.historical.is_none() && event.inherited_predecessor.is_none(),
+        "{event:?}"
     );
-    assert!(records_dropped(&event, &m), "{event:?}");
+    assert_eq!(event.evidence, [a.as_str(), n.as_str()], "{event:?}");
+    assert!(records_carrier(event, &carrier), "{event:?}");
+    assert_eq!(
+        knives::release_model::recorded_write_parents(event),
+        [n, carrier],
+        "{event:?}"
+    );
+    assert!(records_dropped(event, &m), "{event:?}");
+    assert!(records_dropped(event, &x), "{event:?}");
+    assert!(event.loss_references.is_empty(), "{event:?}");
+    assert!(
+        !event
+            .text
+            .split("; ")
+            .any(|part| part.starts_with("lost: ")),
+        "{event:?}"
+    );
 }
 
 #[test]
