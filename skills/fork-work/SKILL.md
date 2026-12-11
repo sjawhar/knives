@@ -49,12 +49,12 @@ Read-only investigation is exempt. Placement is your judgment, not a question fo
 
 ## 4. Ship the fork member, and open the upstream PR alongside
 
-1. Push one signed commit on the release's shared base to the fork remote. Record it with `knives notch`.
+1. Push one commit on the release's shared base to the fork remote. Record it with `knives notch`.
 2. Give the tip and the red→green evidence to the release-claim holder, who includes it in the release in hand and publishes. Nobody holds the release claim: do this yourself (`maintaining-fork-release`).
 3. The consumer pins the published name and deploys.
 
 - A release member is a branch on the fork remote. Record its review by branch and exact SHA, not as a PR: pull requests target `upstream` only, never the fork. Only `knives release` puts a member in a release.
-- The release owner's process opens the upstream PR (`pr-preflight`) from a signed commit with an `Omp-Session` trailer, once the `placement:` notch says UPSTREAM. It gates nothing: not the release, the pin or the deploy. Ask nobody; wait for no approval.
+- The release owner's process opens the upstream PR (`pr-preflight`) from a commit with an `Omp-Session` trailer, once the `placement:` notch says UPSTREAM. It gates nothing: not the release, the pin or the deploy. Ask nobody; wait for no approval.
 - After it opens, its review rounds, body edits, rebases and close are the owning session's work, not a human's.
 
 ## 5. Get your workspace with `knives start`
