@@ -12776,12 +12776,24 @@ fn supersession_lab(
         let version = supersession_tool(lab.temp_path(), tool, &["--version"]);
         assert!(version.status.success(), "{}", both(&version));
     }
-    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
-    lab.branch("feat/beta", "beta.txt", "beta\n");
+    if series {
+        // Give the two series distinct fork points before creating members,
+        // as two_base_lab and branch_on do in release_series.
+        lab.upstream_branch("other-main", "other-main.txt", "another series base\n");
+        lab.advance_upstream("same-name series main base\n");
+    }
+    let make_member = |name: &str, path: &str, content: &str| {
+        if series {
+            commit_files(&lab, name, "main@upstream", &[(path, content)]);
+        } else {
+            lab.branch(name, path, content);
+        }
+    };
+    make_member("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    make_member("feat/beta", "beta.txt", "beta\n");
     let member = commit_at(&lab, "feat/alpha");
     let (home, _) = release_test_home(&lab);
     if series {
-        lab.upstream_branch("other-main", "other-main.txt", "another series base\n");
         let registry = home.path().join("repos.toml");
         let mut config = std::fs::read_to_string(&registry).expect("read registry");
         config
@@ -12804,7 +12816,7 @@ fn supersession_lab(
     let cut = run(&["cut", release]);
     assert!(cut.status.success(), "fixture W1: {}", both(&cut));
     let w1 = commit_at(&lab, release);
-    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    make_member("feat/gamma", "gamma.txt", "gamma\n");
     let edit = run(&["include", "feat/gamma"]);
     assert!(edit.status.success(), "fixture W2: {}", both(&edit));
     let w2 = commit_at(&lab, release);
@@ -14306,4 +14318,6010 @@ fn every_reference_resolution_consumer_shares_same_name_supersession_rule() {
         "native consumer failures:\n{}",
         failures.join("\n")
     );
+}
+
+// ---- BET-2661 S2 S3 S4 S5 S12 S16 ----
+
+fn s02_variants(scenario: &str, variants: &[&str], run: impl Fn(&str)) {
+    let mut failures = Vec::new();
+    for &id in variants {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(id);
+        }));
+        match result {
+            Ok(()) => println!("PASS {scenario} {id}"),
+            Err(error) => {
+                let message = error
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| error.downcast_ref::<&str>().copied())
+                    .unwrap_or("native variant panicked without a string");
+                failures.push(format!("{id}: {message}"));
+            }
+        }
+    }
+    assert_eq!(
+        failures,
+        [] as [String; 0],
+        "native scenario failures:\n{}",
+        failures.join("\n")
+    );
+}
+
+fn s02_entry(home: &tempfile::TempDir) -> knives::config::RepoEntry {
+    let registry: knives::config::Registry = toml::from_str(
+        &std::fs::read_to_string(home.path().join("repos.toml")).expect("read native registry"),
+    )
+    .expect("parse native registry");
+    registry.repos["demo"].clone()
+}
+
+fn s02_capture(
+    lab: &Lab,
+    home: &tempfile::TempDir,
+    directory: &std::path::Path,
+    identities: &[&CommitId],
+) {
+    for tool in ["git", "jj"] {
+        let version = supersession_tool(directory, tool, &["--version"]);
+        assert!(version.status.success(), "{}", both(&version));
+    }
+    for identity in identities {
+        let _observation = supersession_tool(
+            directory,
+            "jj",
+            &["--ignore-working-copy", "log", "--no-graph", "-r", identity.as_str(), "-T", "commit_id"],
+        );
+    }
+    let refs = supersession_tool(directory, "git", &["show-ref", "--heads", "--tags"]);
+    assert!(refs.status.success(), "{}", both(&refs));
+    for (path, event) in knives::ledger::Ledger::at(lab::ledger_path(home.path()))
+        .entry_reads().expect("native ledger receipt")
+    {
+        event.expect("receipt event parses");
+        println!("ledger {}:\n{}", path.display(),
+            std::fs::read_to_string(&path).expect("ordinary encoded event bytes"));
+    }
+    assert!(directory.starts_with(lab.temp_path()), "capture only this native lab");
+}
+
+fn s02_remove_producer(lab: &Lab, reader: &std::path::Path) {
+    assert_ne!(
+        std::fs::canonicalize(reader.join(".jj/repo/op_store")).expect("reader operation store"),
+        std::fs::canonicalize(lab.work_path().join(".jj/repo/op_store"))
+            .expect("producer operation store")
+    );
+    lab::historical_capture::record_before_removal(lab.work_path(), "S2 dead producer");
+    std::fs::remove_dir_all(lab.work_path()).expect("remove only this lab's producer");
+    assert!(!lab.work_path().exists());
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "the fixed native writes and independent dead-producer reader form one fixture"
+)]
+fn s02_fixed_lab() -> SupersessionLab {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let member = commit_at(&lab, "feat/alpha");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "fixture H: {}", both(&first));
+    let held = publish(&lab);
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    let included = knives_release(&lab, &home, &["include", "feat/gamma"]);
+    assert!(included.status.success(), "fixture W: {}", both(&included));
+    let listing = commit_at(&lab, "integration");
+    lab::extend_branch(&lab, "feat/alpha", "alpha.txt", "alpha one\nalpha TWO\n");
+    let replacement = commit_at(&lab, "feat/alpha");
+    let advanced = knives_release(
+        &lab,
+        &home,
+        &["advance", "feat/alpha", "--allow-loss", "the old advance rewrote alpha two"],
+    );
+    assert!(advanced.status.success(), "fixture P: {}", both(&advanced));
+    let published = commit_at(&lab, "integration");
+    legacy_advance_event(&home, &published);
+    assert_eq!(publish(&lab), published);
+    for branch in ["feat/alpha", "feat/beta", "feat/gamma"] {
+        lab.push_branch(branch);
+    }
+    lab::unpublish(&lab, &listing);
+    let reader = fresh_clone(&lab, "s02-fixed-reader");
+    let sync = lab::knives_sync(&lab, &home, &reader);
+    assert!(matches!(sync.status.code(), Some(0 | 1)), "{}", both(&sync));
+    let opened = knives::jj::Repo::open(&reader).expect("open fixed reader");
+    assert_eq!(opened.held_commit(listing.as_str()).expect("W presence"), None);
+    for commit in [&held, &published, &member, &replacement] {
+        assert_eq!(
+            opened.held_commit(commit.as_str()).expect("held fixture object"),
+            Some(commit.clone())
+        );
+    }
+    assert_eq!(opened.resolve_commit("integration@origin").expect("published R"), published);
+    assert_supersession_alpha_loss(&opened, &member, &published);
+    let mut all = entries(&home);
+    let entry = s02_entry(&home);
+    knives::release_model::order_writes_by_history(&opened, &entry.release_scheme(), &mut all)
+        .expect("native fixed write order");
+    let baseline = knives::release_model::CompositionBaseline::read(&all, &entry, None);
+    let write = baseline.listing_write(&member).expect("M's listing");
+    assert_eq!(write.commit, listing);
+    assert_eq!(write.kind, knives::release_model::RecordedWriteKind::Edit);
+    assert_eq!(baseline.previous_cut.as_ref().expect("H cut").commit, held);
+    assert_eq!(baseline.newest_write.as_ref().expect("P newest").commit, published);
+    assert!(baseline.stand_in(&opened, write).expect("fixed stand-in").is_none());
+    assert!(
+        !knives::commands::release::PublishedNotes::read(&all, "integration")
+            .note_publishes(&listing)
+    );
+    drop(opened);
+    s02_remove_producer(&lab, &reader);
+    SupersessionLab {
+        lab,
+        home,
+        reader,
+        release: "integration",
+        next: "integration",
+        series: false,
+        writes: vec![listing],
+        held,
+        published,
+        member,
+        replacement,
+    }
+}
+
+fn s02_fixed_cut() {
+    let fixture = s02_fixed_lab();
+    let before = entries(&fixture.home);
+    let names = lab::visible_commits_and_bookmarks(&fixture.reader).1;
+    s02_capture(&fixture.lab, &fixture.home, &fixture.reader,
+        &[&fixture.writes[0], &fixture.held, &fixture.published, &fixture.member]);
+    let refused = supersession_release(
+        (&fixture.lab, &fixture.home), &fixture.reader, false, &["cut"],
+    );
+    let refusal = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{refusal}");
+    assert_eq!(entries(&fixture.home), before);
+    assert_eq!(lab::visible_commits_and_bookmarks(&fixture.reader).1, names);
+    let cut = supersession_release(
+        (&fixture.lab, &fixture.home),
+        &fixture.reader,
+        false,
+        &["cut", "--allow-loss", "reviewed alpha two on the published fixed branch"],
+    );
+    let out = both(&cut);
+    if cut.status.code() == Some(3) {
+        assert!(
+            out.contains("this repository does not hold that commit")
+                && out.contains("fetch ")
+                && out.contains(fixture.writes[0].short()),
+            "S2 must reach the absent Edit, not a setup refusal: {out}"
+        );
+    }
+    assert_eq!(cut.status.code(), Some(0), "{out}");
+    assert_supersession_evidence(&out, &fixture);
+    assert_supersession_evidence(&refusal, &fixture);
+    assert!(refusal.contains("--allow-loss"), "{refusal}");
+    for text in [&out, &refusal] {
+        let lost: Vec<_> = text.lines().filter(|line| line.contains("added line lost")).collect();
+        assert_eq!(lost.len(), 1, "{text}");
+        assert!(lost[0].contains("alpha.txt:2: added line lost ‹alpha two›"), "{text}");
+        assert!(!text.contains("fetch "), "{text}");
+    }
+    s02_assert_fixed_event(&fixture, &before, &names, &out);
+}
+
+fn s02_assert_fixed_event(
+    fixture: &SupersessionLab,
+    before: &[knives::ledger::Entry],
+    names: &str,
+    out: &str,
+) {
+    let after = entries(&fixture.home);
+    s02_capture(&fixture.lab, &fixture.home, &fixture.reader,
+        &[&fixture.published]);
+    assert_eq!(&after[..before.len()], before);
+    assert_eq!(after.len(), before.len() + 1, "{out}");
+    let event = after.last().expect("fixed cut event");
+    assert_eq!(event.kind, knives::ledger::Kind::Event);
+    assert_eq!(event.subject.as_deref(), Some("integration"));
+    assert_eq!(event.evidence.first().map(String::as_str), Some(fixture.published.as_str()));
+    assert_eq!(event.loss_references, [fixture.member.as_str()]);
+    assert!(records_member(event, &fixture.member), "{event:?}");
+    assert!(event.parents.iter().any(|parent| parent.commit == fixture.replacement.as_str()));
+    assert!(
+        after.iter().skip(before.len()).all(|event|
+            knives::release_model::withdrawn_write(event, "integration").is_none())
+    );
+    assert_eq!(lab::visible_commits_and_bookmarks(&fixture.reader).1, names);
+}
+
+struct S02Correction {
+    lab: Lab,
+    home: tempfile::TempDir,
+    reader: std::path::PathBuf,
+    cut: CommitId,
+    listing: CommitId,
+    bridge: CommitId,
+    published: CommitId,
+    newest: CommitId,
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "the native adopt must skip P by naming E before E's compose-afresh step reaches absent W"
+)]
+fn s02_correction_lab() -> S02Correction {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "fixture H: {}", both(&first));
+    let cut = publish(&lab);
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    let include = knives_release(&lab, &home, &["include", "feat/gamma"]);
+    assert!(include.status.success(), "fixture W: {}", both(&include));
+    let listing = commit_at(&lab, "integration");
+    lab.branch("feat/delta", "delta.txt", "delta\n");
+    let include = knives_release(&lab, &home, &["include", "feat/delta"]);
+    assert!(include.status.success(), "fixture E: {}", both(&include));
+    let bridge = commit_at(&lab, "integration");
+    lab.branch("feat/epsilon", "epsilon.txt", "epsilon\n");
+    let include = knives_release(&lab, &home, &["include", "feat/epsilon"]);
+    assert!(include.status.success(), "fixture P: {}", both(&include));
+    let published = publish(&lab);
+    for branch in ["feat/alpha", "feat/beta", "feat/gamma", "feat/delta", "feat/epsilon"] {
+        lab.push_branch(branch);
+    }
+    lab::unpublish(&lab, &listing);
+    let reader = fresh_clone(&lab, "s02-correction-reader");
+    let sync = lab::knives_sync(&lab, &home, &reader);
+    assert!(matches!(sync.status.code(), Some(0 | 1)), "{}", both(&sync));
+    let opened = knives::jj::Repo::open(&reader).expect("open chain reader");
+    assert_eq!(opened.held_commit(listing.as_str()).expect("absent W"), None);
+    assert_eq!(opened.held_commit(bridge.as_str()).expect("held E"), Some(bridge.clone()));
+    assert_eq!(opened.held_commit(published.as_str()).expect("held P"), Some(published.clone()));
+    drop(opened);
+    s02_remove_producer(&lab, &reader);
+    // E is made visible in this reader, then metadata-rewritten and adopted.
+    // Native adopt names E, skipping P; E's next older write is absent W.
+    lab.jj_at(&reader, ["bookmark", "set", "integration", "-r", bridge.as_str(), "--allow-backwards"]);
+    lab.jj_at(&reader, ["describe", "-r", "integration", "-m", "an older composition reviewed again"]);
+    let adopted = supersession_release((&lab, &home), &reader, false, &["adopt", "integration"]);
+    assert!(adopted.status.success(), "fixture newest adopt: {}", both(&adopted));
+    let opened = knives::jj::Repo::open(&reader).expect("adopted reader");
+    let newest = opened.resolve_commit("integration").expect("N adopted here");
+    assert_ne!(newest, bridge);
+    let event = supersession_event(&home, &newest);
+    assert_eq!(knives::release_model::adopt_replaces(&event, "integration"), Some(bridge.short()));
+    drop(opened);
+    lab.jj_at(&reader, ["bookmark", "set", "integration", "-r", published.as_str(), "--allow-backwards"]);
+    lab.jj_at(&reader, ["abandon", newest.as_str()]);
+    let opened = knives::jj::Repo::open(&reader).expect("abandoned newest reader");
+    assert_eq!(opened.local_abandonment(&newest).expect("N history"), knives::jj::LocalAbandonment::Abandoned);
+    assert_eq!(opened.local_abandonment(&bridge).expect("E history"), knives::jj::LocalAbandonment::Abandoned);
+    assert_eq!(opened.held_commit(listing.as_str()).expect("W stays absent"), None);
+    assert_eq!(opened.resolve_commit("integration@origin").expect("P on exact R"), published);
+    let mut all = entries(&home);
+    let entry = s02_entry(&home);
+    knives::release_model::order_writes_by_history(&opened, &entry.release_scheme(), &mut all)
+        .expect("chain native order");
+    let ordered: Vec<_> = knives::release_model::recorded_writes(&all, "integration")
+        .map(|write| write.commit).collect();
+    assert_eq!(ordered, [newest.clone(), published.clone(), bridge.clone(), listing.clone(), cut.clone()]);
+    assert!(knives::release_model::composes_afresh(&supersession_event(&home, &bridge)));
+    assert!(knives::release_model::composes_afresh(&supersession_event(&home, &listing)));
+    let notes = knives::commands::release::PublishedNotes::read(&all, "integration");
+    assert!(!notes.note_publishes(&listing));
+    assert!(!notes.note_publishes(&bridge));
+    assert_eq!(opened.tags_on(&bridge).expect("E tags"), [] as [String; 0]);
+    S02Correction { lab, home, reader, cut, listing, bridge, published, newest }
+}
+
+fn s02_correction_chain() {
+    let fixture = s02_correction_lab();
+    let before = entries(&fixture.home);
+    let names = lab::visible_commits_and_bookmarks(&fixture.reader).1;
+    s02_capture(&fixture.lab, &fixture.home, &fixture.reader,
+        &[&fixture.listing, &fixture.bridge, &fixture.newest, &fixture.published]);
+    let corrected = supersession_release(
+        (&fixture.lab, &fixture.home), &fixture.reader, false,
+        &["cut", "--corrects", fixture.newest.as_str()],
+    );
+    let out = both(&corrected);
+    assert_eq!(corrected.status.code(), Some(0), "{out}");
+    s02_assert_correction(&fixture, &before, &names, &out);
+}
+
+fn s02_assert_correction(
+    fixture: &S02Correction,
+    before: &[knives::ledger::Entry],
+    names: &str,
+    out: &str,
+) {
+    assert!(
+        out.lines().any(|line| {
+            line.to_ascii_lowercase().contains("supersed")
+                && line.contains("integration")
+                && line.contains(fixture.listing.short())
+                && line.contains(fixture.published.short())
+        }),
+        "missing the qualified absent W/R/P supersession fact: {out}"
+    );
+    let after = entries(&fixture.home);
+    s02_capture(&fixture.lab, &fixture.home, &fixture.reader,
+        &[&fixture.published]);
+    assert_eq!(&after[..before.len()], before);
+    let appended = &after[before.len()..];
+    let withdrawn: Vec<_> = appended.iter()
+        .filter_map(|event| knives::release_model::withdrawn_write(event, "integration"))
+        .collect();
+    assert_eq!(
+        withdrawn,
+        [fixture.newest.clone(), fixture.bridge.clone(), fixture.listing.clone()],
+        "the compose-afresh step must cross W without its object or op log: {out}"
+    );
+    assert_eq!(appended.len(), 4, "{out}");
+    for (event, write) in appended.iter().take(3).zip(&withdrawn) {
+        assert_eq!(event.kind, knives::ledger::Kind::Event);
+        assert_eq!(event.subject.as_deref(), Some("integration"));
+        assert!(
+            out.lines().any(|line| line.contains(write.short())
+                && line.contains("integration")
+                && line.contains(fixture.published.short())),
+            "the ordinary withdrawal reports W/R/P: {out}"
+        );
+        assert_eq!(event.evidence, [write.as_str(), fixture.published.as_str()]);
+        assert_eq!(event.parents, [] as [knives::ledger::RecordedParent; 0]);
+        assert_eq!(event.loss_references, [] as [String; 0]);
+    }
+    let recorded = appended.last().expect("cut after the three withdrawals");
+    assert!(recorded.text.starts_with("cut integration as "), "{recorded:?}");
+    assert_eq!(recorded.evidence.first().map(String::as_str), Some(fixture.published.as_str()));
+    assert_eq!(recorded.loss_references, [] as [String; 0]);
+    let active: Vec<_> = knives::release_model::recorded_writes(&after, "integration")
+        .map(|write| write.commit).collect();
+    assert!(active.contains(&fixture.published));
+    assert!(active.contains(&fixture.cut));
+    assert!(!active.contains(&fixture.listing));
+    assert!(!active.contains(&fixture.bridge));
+    assert!(!active.contains(&fixture.newest));
+    assert_eq!(lab::visible_commits_and_bookmarks(&fixture.reader).1, names);
+}
+
+#[test]
+fn same_name_supersession_s02_fixed_and_correction() {
+    s02_variants("S2", &["fixed-cut", "correction-chain"], |id| match id {
+        "fixed-cut" => s02_fixed_cut(),
+        "correction-chain" => s02_correction_chain(),
+        _ => panic!("unknown S2 variant"),
+    });
+}
+
+fn s03_traced(
+    lab: &Lab,
+    home: &tempfile::TempDir,
+    binary: &std::path::Path,
+    directory: &std::path::Path,
+) -> (std::process::Output, Vec<Vec<String>>) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let trace = tempfile::Builder::new().prefix("s03-argv-").tempdir_in(lab.temp_path())
+        .expect("private argv capture");
+    let log = trace.path().join("argv");
+    std::fs::write(&log, []).expect("empty measured argv log");
+    for tool in ["git", "jj"] {
+        let real = lab::on_path(tool);
+        let script = trace.path().join(tool);
+        std::fs::write(&script, format!(
+            "#!/bin/sh\nprintf '%s\\000' '{tool}' \"$@\" '' >> \"$S03_ARGV_LOG\"\nexec '{}' \"$@\"\n",
+            real.display(),
+        )).expect("write forwarding argv logger");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("executable argv logger");
+    }
+    let path = std::env::join_paths(std::iter::once(trace.path().to_path_buf())
+        .chain(std::env::split_paths(&std::env::var_os("PATH").expect("native PATH"))))
+        .expect("prepend measured wrappers");
+    let mut command = lab::release_command_with_binary(
+        (lab, home), lab::ReleaseOutput::Text, &["cut", EVIDENCE_NEXT], binary,
+    );
+    command.current_dir(directory).env("PATH", path).env("S03_ARGV_LOG", &log);
+    let output = command.output().expect("measure only the knives invocation");
+    supersession_output(&["cut", EVIDENCE_NEXT], &output);
+    let bytes = std::fs::read(log).expect("captured argv bytes");
+    let mut calls = Vec::new();
+    let mut call = Vec::new();
+    for argument in bytes.split(|byte| *byte == 0) {
+        if argument.is_empty() {
+            if !call.is_empty() {
+                calls.push(std::mem::take(&mut call));
+            }
+        } else {
+            call.push(String::from_utf8(argument.to_vec()).expect("fixture argv is UTF-8"));
+        }
+    }
+    assert_eq!(call, [] as [String; 0], "complete NUL-delimited argv receipt");
+    (output, calls)
+}
+
+fn s03_normalized(
+    calls: &[Vec<String>],
+    lab: &Lab,
+    identities: &[(String, CommitId)],
+) -> Vec<Vec<String>> {
+    calls.iter().map(|call| call.iter().map(|argument| {
+        let mut normalized = argument.replace(&lab.temp_path().display().to_string(), "$LAB");
+        for (name, commit) in identities {
+            normalized = normalized.replace(commit.as_str(), name);
+            normalized = normalized.replace(commit.short(), name);
+        }
+        normalized
+    }).collect()).collect()
+}
+
+fn s03_held_reference(fixture: &AbsentCutLab) -> CommitId {
+    let directory = fixture.lab.work_path();
+    let before = entries(&fixture.home);
+    let entry = s02_entry(&fixture.home);
+    let baseline = knives::release_model::CompositionBaseline::read(&before, &entry, None);
+    let opened = knives::jj::Repo::open(directory).expect("held-listing control");
+    for write in &baseline.writes {
+        assert_eq!(opened.held_commit(write.commit.as_str()).expect("every listing held"), Some(write.commit.clone()));
+    }
+    let listing = baseline.listing_write(&fixture.old).expect("old alpha listing");
+    assert_eq!(listing.commit, fixture.listing);
+    let subject = opened.resolve_commit(ABSENT_RELEASE).expect("held subject");
+    let trunk = opened.resolve_commit("main@upstream").expect("held trunk");
+    let base = opened.fork_point_of(std::slice::from_ref(&fixture.old), &trunk).expect("member base");
+    let mut lines = opened.member_lines("feat/alpha", (&base, &fixture.old), &subject)
+        .expect("ordinary held member reading");
+    let reference = knives::commands::release::read_against_reference(
+        &opened, &baseline, (&fixture.old, &base), &mut lines,
+    ).expect("ordinary held reference");
+    assert!(matches!(reference, knives::commands::release::MemberReference::Held(write)
+        if write.commit == fixture.listing));
+    assert_eq!(lines.reading, knives::own_lines::Reading::Missing);
+    assert_eq!(lines.lost.len(), 1, "{lines:?}");
+    assert_eq!(lines.lost[0].path, "alpha.txt");
+    assert_eq!(lines.lost[0].line, Some(2));
+    assert_eq!(lines.lost[0].text.as_deref(), Some("alpha two"));
+    assert!(!lines.lost[0].carried_forward);
+    println!("S3_HELD_READING {}", serde_json::to_string(&lines).expect("reading receipt"));
+    subject
+}
+
+fn s03_held_listing() {
+    let fixture = absent_cut_lab(false);
+    let subject = s03_held_reference(&fixture);
+    let directory = fixture.lab.work_path();
+    let before = entries(&fixture.home);
+    let names = lab::visible_commits_and_bookmarks(directory).1;
+    let identities = s03_identities(&fixture, &subject);
+    s02_capture(&fixture.lab, &fixture.home, directory,
+        &[&fixture.listing, &fixture.held, &fixture.old, &subject]);
+    let control = std::env::var_os("KNIVES_BASE_BIN").map(|binary| {
+        let (output, calls) = s03_traced(&fixture.lab, &fixture.home, std::path::Path::new(&binary), directory);
+        assert_eq!(output.status.code(), Some(3), "{}", both(&output));
+        assert_eq!(entries(&fixture.home), before);
+        (output, s03_normalized(&calls, &fixture.lab, &identities))
+    });
+    let (output, calls) = s03_traced(&fixture.lab, &fixture.home, &lab::knives_binary(), directory);
+    let out = both(&output);
+    let normalized = s03_normalized(&calls, &fixture.lab, &identities);
+    println!("S3_ARGV_RECEIPT_BEGIN\n{}\nS3_ARGV_RECEIPT_END",
+        serde_json::to_string(&normalized).expect("stable measured argv receipt"));
+    s03_assert_no_publication(&calls);
+    if let Some((base_output, base_calls)) = control {
+        assert_eq!(normalized, base_calls, "candidate adds no git/jj subprocess or argv");
+        assert_eq!(output.status.code(), base_output.status.code());
+        assert_eq!(output.stdout, base_output.stdout);
+        assert_eq!(output.stderr, base_output.stderr);
+    }
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(out.contains("alpha.txt:2: added line lost ‹alpha two›") && out.contains("--allow-loss"), "{out}");
+    assert!(!out.contains("fetch ") && !out.to_ascii_lowercase().contains("supersed"), "{out}");
+    assert_eq!(entries(&fixture.home), before);
+    assert_eq!(lab::visible_commits_and_bookmarks(directory).1, names);
+}
+
+#[test]
+fn same_name_supersession_s03_held_listing_unchanged() {
+    s02_variants("S3", &["held-no-extra-process"], |_| s03_held_listing());
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "a native stand-in needs its exact adopt, duplicate cut and unpublished descendant"
+)]
+fn s04_unpublished_stand_in() -> AbsentCutLab {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _) = release_test_home(&lab);
+    let first = knives_release(&lab, &home, &["cut", EVIDENCE_RELEASE]);
+    assert!(first.status.success(), "fixture first cut: {}", both(&first));
+    let old = commit_at(&lab, "feat/alpha");
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    let include = knives_release(&lab, &home, &["include", "feat/gamma"]);
+    assert!(include.status.success(), "fixture include: {}", both(&include));
+    lab::edit_by_hand(&lab, EVIDENCE_RELEASE, &[("fix.txt", "fixed by hand\n")]);
+    let adopt = knives_release(&lab, &home, &["adopt", EVIDENCE_RELEASE, "--why", "preserve the hand fix"]);
+    assert!(adopt.status.success(), "fixture H: {}", both(&adopt));
+    let held = publish_dated(&lab, &home, EVIDENCE_RELEASE);
+    lab::extend_branch(&lab, "feat/alpha", "alpha.txt", "alpha one\nalpha TWO\n");
+    let cut = knives_release(&lab, &home, &["cut", ABSENT_RELEASE]);
+    assert!(matches!(cut.status.code(), Some(0 | 1)), "fixture W: {}", both(&cut));
+    let listing = commit_at(&lab, ABSENT_RELEASE);
+    let advance = knives_release(&lab, &home, &["advance", "feat/alpha", "--allow-loss", "alpha two rewritten"]);
+    assert!(advance.status.success(), "fixture unpublished P: {}", both(&advance));
+    let newest = commit_at(&lab, ABSENT_RELEASE);
+    legacy_advance_event(&home, &newest);
+    for branch in ["feat/alpha", "feat/beta", "feat/gamma"] {
+        lab.push_branch(branch);
+    }
+    lab::unpublish(&lab, &listing);
+    let clone = fresh_clone(&lab, "s04-unpublished-reader");
+    let sync = lab::knives_sync(&lab, &home, &clone);
+    assert!(matches!(sync.status.code(), Some(0 | 1)), "{}", both(&sync));
+    lab.jj_at(&clone, ["bookmark", "set", ABSENT_RELEASE, "-r", newest.as_str()]);
+    AbsentCutLab { lab, home, clone, listing, held, old }
+}
+
+fn s04_lab(published: bool) -> AbsentCutLab {
+    let fixture = if published { absent_cut_lab(false) } else { s04_unpublished_stand_in() };
+    let before = entries(&fixture.home);
+    let opened = knives::jj::Repo::open(&fixture.clone).expect("stand-in reader");
+    let entry = s02_entry(&fixture.home);
+    let baseline = knives::release_model::CompositionBaseline::read(&before, &entry, None);
+    let listing = baseline.listing_write(&fixture.old).expect("M's absent W");
+    assert_eq!(listing.commit, fixture.listing);
+    assert_eq!(opened.held_commit(fixture.listing.as_str()).expect("W absent"), None);
+    let stand_in = baseline.stand_in(&opened, listing).expect("seven-condition stand-in").expect("valid H");
+    assert_eq!(stand_in.held.commit, fixture.held);
+    assert!(stand_in.fix_checked);
+    let newest = &baseline.newest_write.as_ref().expect("later P").commit;
+    assert_eq!(opened.held_commit(newest.as_str()).expect("held P"), Some(newest.clone()));
+    let notes = knives::commands::release::PublishedNotes::read(&before, ABSENT_RELEASE);
+    assert_eq!(notes.note_publishes(newest), published);
+    assert_eq!(
+        opened.resolve_commit(&format!("{ABSENT_RELEASE}@origin")).ok(),
+        published.then(|| newest.clone())
+    );
+    assert_eq!(opened.tags_on(newest).expect("P tags"), [] as [String; 0]);
+    s02_capture(&fixture.lab, &fixture.home, &fixture.clone,
+        &[&fixture.listing, &fixture.held, &fixture.old, newest]);
+    fixture
+}
+
+fn s04_stand_in(published: bool) {
+    let fixture = s04_lab(published);
+    let before = entries(&fixture.home);
+    let names = lab::visible_commits_and_bookmarks(&fixture.clone).1;
+    let cut = supersession_release(
+        (&fixture.lab, &fixture.home), &fixture.clone, false, &["cut", EVIDENCE_NEXT],
+    );
+    let out = both(&cut);
+    assert_eq!(cut.status.code(), Some(3), "{out}");
+    asserts_stand_in(&out, &fixture);
+    assert!(!out.to_ascii_lowercase().contains("supersed"), "{out}");
+    assert!(!out.contains("fetch ") && !out.contains("unread"), "{out}");
+    assert!(out.contains("--allow-loss"), "{out}");
+    let lost: Vec<_> = out.lines().filter(|line| line.contains("added line lost")).collect();
+    assert_eq!(lost.len(), 1, "{out}");
+    assert!(lost[0].contains("alpha.txt:2: added line lost ‹alpha two›"), "{out}");
+    assert_eq!(entries(&fixture.home), before);
+    assert_eq!(lab::visible_commits_and_bookmarks(&fixture.clone).1, names);
+}
+
+#[test]
+fn same_name_supersession_s04_stand_in_first() {
+    s02_variants("S4", &["stand-in-unpublished", "stand-in-published-overlap"], |id| {
+        s04_stand_in(id == "stand-in-published-overlap");
+    });
+}
+
+struct S05Live {
+    lab: Lab,
+    home: tempfile::TempDir,
+    published: CommitId,
+    newest: CommitId,
+}
+
+fn s05_live_lab() -> S05Live {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let home = fixed_home(&lab);
+    let cut = knives_release(&lab, &home, &["cut"]);
+    assert!(cut.status.success(), "fixture cut: {}", both(&cut));
+    let published = publish(&lab);
+    record_publication(&lab, &home, ("integration", &published));
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    let included = knives_release(&lab, &home, &["include", "feat/gamma"]);
+    assert!(included.status.success(), "fixture live W: {}", both(&included));
+    let newest = commit_at(&lab, "integration");
+    lab.jj_work(["bookmark", "set", "integration", "-r", published.as_str(), "--allow-backwards"]);
+    assert!(lab::is_visible(&lab, &newest), "the producer still owns a live newest W");
+    S05Live { lab, home, published, newest }
+}
+
+fn s05_refuses(fixture: &S05Live, directory: &std::path::Path, cause: &str) {
+    let before = entries(&fixture.home);
+    let names = lab::visible_commits_and_bookmarks(directory).1;
+    s02_capture(&fixture.lab, &fixture.home, directory,
+        &[&fixture.newest, &fixture.published]);
+    let opened = knives::jj::Repo::open(directory).expect("live-write reader");
+    let entry = s02_entry(&fixture.home);
+    let baseline = knives::release_model::CompositionBaseline::read(&before, &entry, None);
+    assert_eq!(baseline.newest_write.as_ref().expect("newest W").commit, fixture.newest);
+    assert_eq!(opened.resolve_commit("integration@origin").expect("older publication"), fixture.published);
+    assert!(
+        !knives::commands::release::PublishedNotes::read(&before, "integration")
+            .note_publishes(&fixture.newest)
+    );
+    match cause {
+        "absent" => assert_eq!(opened.held_commit(fixture.newest.as_str()).expect("absent W"), None),
+        "visible" => assert_eq!(opened.local_abandonment(&fixture.newest).expect("live W"), knives::jj::LocalAbandonment::Visible),
+        "import" => assert_eq!(opened.local_abandonment(&fixture.newest).expect("hidden import"), knives::jj::LocalAbandonment::NeverVisible),
+        _ => panic!("unknown live-write cause"),
+    }
+    for allowances in [false, true] {
+        let mut args = vec!["cut", "--corrects", fixture.newest.as_str()];
+        if allowances {
+            args.extend(["--allow-loss", "a reason cannot withdraw live work", "--allow-drop", fixture.newest.as_str()]);
+        }
+        let output = supersession_release((&fixture.lab, &fixture.home), directory, false, &args);
+        let out = both(&output);
+        assert_eq!(output.status.code(), Some(3), "{out}");
+        assert!(out.contains(fixture.newest.short()) && out.contains("nothing was written"), "{out}");
+        s05_assert_cause(&out, cause);
+        assert!(!out.to_ascii_lowercase().contains("supersed"), "{out}");
+        assert_eq!(entries(&fixture.home), before);
+        assert_eq!(lab::visible_commits_and_bookmarks(directory).1, names);
+    }
+}
+
+#[test]
+fn same_name_supersession_s05_live_newest_refuses() {
+    s02_variants("S5", &["absent-live-newest", "held-live-newest"], |id| {
+        let fixture = s05_live_lab();
+        if id == "held-live-newest" {
+            s05_refuses(&fixture, fixture.lab.work_path(), "visible");
+        } else {
+            let reader = fresh_clone(&fixture.lab, "s05-absent-live-reader");
+            s05_refuses(&fixture, &reader, "absent");
+            let sync = lab::knives_sync(&fixture.lab, &fixture.home, &reader);
+            assert!(matches!(sync.status.code(), Some(0 | 1)), "{}", both(&sync));
+            assert!(lab::is_visible(&fixture.lab, &fixture.newest));
+            s05_refuses(&fixture, &reader, "import");
+        }
+    });
+}
+
+fn s12_absent_newest() {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let (home, _) = release_test_home(&lab);
+    let cut = knives_release(&lab, &home, &["cut", EVIDENCE_RELEASE]);
+    assert!(cut.status.success(), "fixture older cut: {}", both(&cut));
+    let published = publish_dated(&lab, &home, EVIDENCE_RELEASE);
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    // A dated publication cannot be edited. Its next dated name supplies
+    // an unpublished cut followed by the newest unpublished include.
+    let next = knives_release(&lab, &home, &["cut", ABSENT_RELEASE]);
+    assert!(next.status.success(), "fixture next cut: {}", both(&next));
+    let older = commit_at(&lab, ABSENT_RELEASE);
+    lab.push_branch(ABSENT_RELEASE);
+    let include = knives_release(&lab, &home, &["include", "feat/gamma"]);
+    assert!(include.status.success(), "fixture absent newest: {}", both(&include));
+    let newest = commit_at(&lab, ABSENT_RELEASE);
+    record_publication(&lab, &home, (ABSENT_RELEASE, &older));
+    lab::unpublish(&lab, &newest);
+    let reader = fresh_clone(&lab, "s12-absent-newest-reader");
+    let opened = knives::jj::Repo::open(&reader).expect("absent-newest reader");
+    assert_eq!(opened.held_commit(newest.as_str()).expect("newest absent"), None);
+    assert_eq!(opened.held_commit(older.as_str()).expect("older same-name held"), Some(older.clone()));
+    assert_eq!(opened.held_commit(published.as_str()).expect("older series held"), Some(published));
+    let before = entries(&home);
+    let entry = s02_entry(&home);
+    let baseline = knives::release_model::CompositionBaseline::read(&before, &entry, None);
+    assert_eq!(baseline.newest_write.as_ref().expect("absent newest").commit, newest);
+    let notes = knives::commands::release::PublishedNotes::read(&before, ABSENT_RELEASE);
+    assert!(notes.note_publishes(&older));
+    assert!(!notes.note_publishes(&newest));
+    let names = lab::visible_commits_and_bookmarks(&reader).1;
+    s02_capture(&lab, &home, &reader, &[&newest, &older]);
+    let output = supersession_release((&lab, &home), &reader, false, &["cut", EVIDENCE_NEXT]);
+    s12_assert_refusal(&output, &newest, (&home, &before), (&reader, &names));
+}
+
+fn s12_assert_refusal(
+    output: &std::process::Output,
+    newest: &CommitId,
+    (home, before): (&tempfile::TempDir, &[knives::ledger::Entry]),
+    snapshot: (&std::path::Path, &str),
+) {
+    let out = both(output);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(out.contains(newest.short()) && out.contains("cannot be held against"), "{out}");
+    assert!(out.contains("this repository does not hold that commit") && out.contains("knives sync"), "{out}");
+    assert!(!out.to_ascii_lowercase().contains("supersed"), "{out}");
+    assert_eq!(entries(home).as_slice(), before);
+    assert_eq!(lab::visible_commits_and_bookmarks(snapshot.0).1, snapshot.1);
+}
+
+#[test]
+fn same_name_supersession_s12_absent_newest_refuses() {
+    s02_variants("S12", &["absent-newest"], |_| s12_absent_newest());
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "native dated writes separate a missing exact listing from held descendant-only releases"
+)]
+fn s16_descendant_only() {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let member = commit_at(&lab, "feat/alpha");
+    let (home, _) = release_test_home(&lab);
+    let first = knives_release(&lab, &home, &["cut", EVIDENCE_RELEASE]);
+    assert!(first.status.success(), "fixture H: {}", both(&first));
+    let held = commit_at(&lab, EVIDENCE_RELEASE);
+    lab.push_branch(EVIDENCE_RELEASE);
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    let include = knives_release(&lab, &home, &["include", "feat/gamma"]);
+    assert!(include.status.success(), "fixture W: {}", both(&include));
+    let listing = commit_at(&lab, EVIDENCE_RELEASE);
+    lab::extend_branch(&lab, "feat/alpha", "alpha.txt", "alpha one\nalpha two\nalpha three\n");
+    let descendant = commit_at(&lab, "feat/alpha");
+    let advance = knives_release(&lab, &home, &["advance", "feat/alpha"]);
+    assert!(advance.status.success(), "fixture unpublished descendant: {}", both(&advance));
+    let unpublished = commit_at(&lab, EVIDENCE_RELEASE);
+    legacy_advance_event(&home, &unpublished);
+    let next = knives_release(&lab, &home, &["cut", ABSENT_RELEASE]);
+    assert!(matches!(next.status.code(), Some(0 | 1)), "fixture other release: {}", both(&next));
+    let other = commit_at(&lab, ABSENT_RELEASE);
+    publish_dated(&lab, &home, ABSENT_RELEASE);
+    lab::extend_branch(&lab, "feat/alpha", "alpha.txt", "alpha one\nalpha TWO\nalpha three\n");
+    let replacement = commit_at(&lab, "feat/alpha");
+    for branch in ["feat/alpha", "feat/beta", "feat/gamma"] {
+        lab.push_branch(branch);
+    }
+    lab::unpublish(&lab, &listing);
+    let reader = fresh_clone(&lab, "s16-descendant-only-reader");
+    let sync = lab::knives_sync(&lab, &home, &reader);
+    assert!(matches!(sync.status.code(), Some(0 | 1)), "{}", both(&sync));
+    // Read an old member through the ordinary advance consumer, while the
+    // ledger still knows the newer release's descendant-only composition.
+    lab.jj_at(&reader, ["bookmark", "forget", "--include-remotes", ABSENT_RELEASE]);
+    lab.jj_at(&reader, ["bookmark", "set", EVIDENCE_RELEASE, "-r", held.as_str(), "--allow-backwards"]);
+    lab.jj_at(&reader, ["bookmark", "track", "feat/alpha@origin"]);
+    let opened = knives::jj::Repo::open(&reader).expect("descendant-only reader");
+    assert_eq!(opened.held_commit(listing.as_str()).expect("W absent"), None);
+    for commit in [&held, &other, &member, &descendant, &replacement, &unpublished] {
+        assert_eq!(opened.held_commit(commit.as_str()).expect("native held object"), Some(commit.clone()));
+    }
+    assert!(opened.is_ancestor(&member, &descendant).expect("descendant history"));
+    assert_eq!(opened.resolve_commit(&format!("{EVIDENCE_RELEASE}@origin")).expect("R publication"), held);
+    let before = entries(&home);
+    let entry = s02_entry(&home);
+    let baseline = knives::release_model::CompositionBaseline::read(&before, &entry, None);
+    let write = baseline.listing_write(&member).expect("exact M listing");
+    assert_eq!(write.commit, listing);
+    assert_eq!(write.name, EVIDENCE_RELEASE);
+    assert!(baseline.stand_in(&opened, write).expect("no stand-in").is_none());
+    assert_eq!(baseline.listing_write(&descendant).expect("descendant listing").name, ABSENT_RELEASE);
+    let notes = knives::commands::release::PublishedNotes::read(&before, EVIDENCE_RELEASE);
+    assert!(!notes.note_publishes(&unpublished));
+    assert_eq!(opened.tags_on(&unpublished).expect("unpublished tags"), [] as [String; 0]);
+    assert_supersession_alpha_loss(&opened, &member, &replacement);
+    let names = lab::visible_commits_and_bookmarks(&reader).1;
+    s02_capture(&lab, &home, &reader,
+        &[&listing, &held, &other, &member, &descendant, &replacement]);
+    let output = supersession_release(
+        (&lab, &home), &reader, false,
+        &["advance", "feat/alpha", "--allow-loss", "a descendant is not an exact listing reference"],
+    );
+    let out = both(&output);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(out.contains(listing.short()) && out.contains(member.short()), "{out}");
+    assert!(out.contains("this repository does not hold that commit") && out.contains("fetch "), "{out}");
+    assert!(!out.to_ascii_lowercase().contains("supersed"), "{out}");
+    assert!(!out.contains("parents in order"), "{out}");
+    assert!(out.contains("alpha.txt:2: added line lost ‹alpha two›"), "{out}");
+    assert_eq!(entries(&home), before);
+    assert_eq!(lab::visible_commits_and_bookmarks(&reader).1, names);
+}
+
+#[test]
+fn same_name_supersession_s16_descendant_only_stays_unread() {
+    s02_variants("S16", &["descendant-only"], |_| s16_descendant_only());
+}
+
+fn s03_assert_no_publication(calls: &[Vec<String>]) {
+    for call in calls {
+        assert!(
+            !call.iter().any(|arg| matches!(arg.as_str(), "ls-remote" | "for-each-ref" | "tag" | "notes")),
+            "held reads must add no publication subprocess: {call:?}"
+        );
+        assert!(
+            call.first().is_some_and(|tool| tool == "git" || tool == "jj"),
+            "the measured wrappers forward only their own native binary: {call:?}"
+        );
+    }
+}
+
+fn s05_assert_cause(out: &str, cause: &str) {
+    match cause {
+        "absent" => assert!(out.contains("this repository does not hold") && out.contains("knives sync"), "{out}"),
+        "visible" => assert!(out.contains("visible") && out.contains("not abandoned"), "{out}"),
+        "import" => assert!(out.contains("another clone's write") && out.contains("never kept visible"), "{out}"),
+        _ => panic!("unknown live-write cause"),
+    }
+}
+
+fn s03_identities(fixture: &AbsentCutLab, subject: &CommitId) -> Vec<(String, CommitId)> {
+    let opened = knives::jj::Repo::open(fixture.lab.work_path()).expect("receipt identities");
+    let mut identities = vec![
+        ("$W".to_owned(), fixture.listing.clone()),
+        ("$H".to_owned(), fixture.held.clone()),
+        ("$M".to_owned(), fixture.old.clone()),
+        ("$P".to_owned(), subject.clone()),
+        ("$TRUNK".to_owned(), opened.resolve_commit("main@upstream").expect("receipt trunk")),
+    ];
+    for (event_index, event) in entries(&fixture.home).iter().enumerate() {
+        for (identity_index, identity) in event.evidence.iter()
+            .chain(event.parents.iter().map(|parent| &parent.commit))
+            .chain(&event.loss_references)
+            .enumerate()
+        {
+            if identity.len() == 40 && identity.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && !identities.iter().any(|(_, known)| known.as_str() == identity)
+            {
+                identities.push((
+                    format!("$EVENT_{event_index}_IDENTITY_{identity_index}"),
+                    CommitId::new(identity),
+                ));
+            }
+        }
+    }
+    identities
+}
+
+// ---- BET-2661 S11 ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum S11Shape {
+    Native,
+    Adopt,
+    Edit,
+    MissingParents,
+    EmptyParents,
+    Historical,
+    Inherited,
+    Plain,
+    Outside,
+    Carrier,
+    ShortParent,
+    HistoricalField,
+}
+
+struct S11Lab {
+    lab: Lab,
+    home: tempfile::TempDir,
+    reader: std::path::PathBuf,
+    held: CommitId,
+    cut: CommitId,
+    parent: CommitId,
+    bridge: CommitId,
+    omitting: CommitId,
+    published: CommitId,
+    member: CommitId,
+    parents: Vec<CommitId>,
+    qualified: bool,
+    parent_held: bool,
+}
+
+fn s11_entry(home: &tempfile::TempDir) -> knives::config::RepoEntry {
+    let registry: knives::config::Registry = toml::from_str(
+        &std::fs::read_to_string(home.path().join("repos.toml")).expect("S11 registry"),
+    )
+    .expect("parse S11 registry");
+    registry.repos["demo"].clone()
+}
+
+fn s11_event_file(home: &tempfile::TempDir, commit: &CommitId) -> std::path::PathBuf {
+    knives::ledger::Ledger::at(lab::ledger_path(home.path()))
+        .entry_reads()
+        .expect("S11 ledger files")
+        .into_iter()
+        .find_map(|(path, event)| {
+            let event = event.expect("parse S11 event");
+            (event.kind.is_event()
+                && event.evidence.first().is_some_and(|id| id == commit.as_str()))
+            .then_some(path)
+        })
+        .expect("S11 canonical CLI event file")
+}
+
+fn s11_header(raw: &str) -> &str {
+    raw.strip_prefix("+++\n")
+        .expect("S11 opening frontmatter")
+        .split_once("+++\n")
+        .expect("S11 closing frontmatter")
+        .0
+}
+
+fn s11_explicit_empty_parents(home: &tempfile::TempDir, commit: &CommitId, explicit: bool) {
+    let path = s11_event_file(home, commit);
+    let missing = std::fs::read_to_string(&path).expect("read encoded S11 missing parents");
+    let empty = missing.replacen("+++\n", "+++\nparents = []\n", 1);
+    let missing_header: toml::Value =
+        toml::from_str(s11_header(&missing)).expect("parse missing-parent header");
+    let empty_header: toml::Value =
+        toml::from_str(s11_header(&empty)).expect("parse explicit-empty-parent header");
+    assert!(missing_header.get("parents").is_none(), "{missing}");
+    assert_eq!(
+        empty_header.get("parents").and_then(toml::Value::as_array),
+        Some(&Vec::<toml::Value>::new()),
+        "{empty}"
+    );
+    assert_ne!(s11_header(&missing), s11_header(&empty));
+    assert_eq!(empty.replacen("parents = []\n", "", 1), missing);
+    println!(
+        "S11 distinct raw headers before CLI:\nmissing:\n{}\nexplicit empty:\n{}",
+        s11_header(&missing),
+        s11_header(&empty)
+    );
+    if explicit {
+        std::fs::write(&path, &empty).expect("insert explicit empty parents after encoding");
+    }
+    let selected = std::fs::read_to_string(path).expect("read selected S11 parent shape");
+    assert_eq!(selected, if explicit { empty } else { missing });
+}
+
+fn s11_exclude_shape(
+    (lab, home): (&Lab, &tempfile::TempDir),
+    (parent, held): (&CommitId, &CommitId),
+    shape: S11Shape,
+) {
+    change_evidence_event(home, parent, |event| match shape {
+        S11Shape::MissingParents | S11Shape::EmptyParents => event.parents.clear(),
+        S11Shape::Historical | S11Shape::HistoricalField => {
+            let tree = lab::git_output(
+                &lab.temp_origin(),
+                ["rev-parse", &format!("{}^{{tree}}", parent.as_str())],
+            );
+            event.historical = Some(knives::ledger::Historical {
+                predecessor: held.as_str().to_owned(),
+                tree,
+            });
+            if shape == S11Shape::Historical {
+                event.kind = knives::ledger::Kind::Historical;
+            }
+        }
+        S11Shape::Inherited => {
+            event.inherited_predecessor = Some(held.as_str().to_owned());
+        }
+        S11Shape::Plain => {
+            event.parents = vec![knives::ledger::RecordedParent {
+                commit: held.as_str().to_owned(),
+                branches: vec![knives::release_model::carrier_label(ABSENT_RELEASE)],
+            }];
+        }
+        S11Shape::Outside => event.text.push_str(knives::release_model::RECORDED_OUTSIDE),
+        S11Shape::Carrier => {
+            event.parents.last_mut().expect("second native parent").branches =
+                vec![knives::release_model::carrier_label(ABSENT_RELEASE)];
+        }
+        S11Shape::ShortParent => {
+            event.parents.last_mut().expect("second native parent").commit.truncate(12);
+        }
+        S11Shape::Native | S11Shape::Adopt | S11Shape::Edit => {
+            panic!("S11 native events must not be synthesized");
+        }
+    });
+    if matches!(shape, S11Shape::MissingParents | S11Shape::EmptyParents) {
+        s11_explicit_empty_parents(home, parent, shape == S11Shape::EmptyParents);
+    }
+    let event = supersession_event(home, parent);
+    assert!(event.evidence.len() >= 3, "usable evidence-only members: {event:?}");
+    if shape == S11Shape::Plain {
+        assert_eq!(
+            knives::release_model::plain_commits_carrier(&event, ABSENT_RELEASE),
+            Some(held.clone())
+        );
+    }
+    let path = s11_event_file(home, parent);
+    println!(
+        "S11 canonical excluded event {}:\n{}",
+        path.display(),
+        std::fs::read_to_string(&path).expect("capture S11 excluded event bytes")
+    );
+}
+
+/// H is published on the older name. W is the sole native Cut on R, or a
+/// native adopt/edit after that Cut. An advance explicitly replaces M by W
+/// while the other members remain, and records W without a carrier label.
+/// P drops W and has no Git path to it. Only test-owned retention refs are
+/// removed; the reader has its own object store.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the native Cut, member-parent advance, publication and independent clone are one fixture"
+)]
+fn s11_lab(shape: S11Shape, nested: bool, qualified: bool, parent_held: bool) -> S11Lab {
+    let lab = Lab::new();
+    for tool in ["jj", "git"] {
+        let version = supersession_tool(lab.temp_path(), tool, &["--version"]);
+        assert!(version.status.success(), "{}", both(&version));
+    }
+    lab.branch("feat/s11-m", "m.txt", "m one\nm two\n");
+    lab.branch("feat/s11-n", "n.txt", "n\n");
+    let member = commit_at(&lab, "feat/s11-m");
+    let (home, _) = release_test_home(&lab);
+    let run = |args: &[&str]| supersession_release((&lab, &home), lab.work_path(), false, args);
+    let first = run(&["cut", EVIDENCE_RELEASE]);
+    assert_eq!(first.status.code(), Some(0), "fixture H: {}", both(&first));
+    let held = publish_dated(&lab, &home, EVIDENCE_RELEASE);
+    let made = run(&["cut", ABSENT_RELEASE]);
+    assert_eq!(made.status.code(), Some(0), "fixture Cut W: {}", both(&made));
+    let cut = commit_at(&lab, ABSENT_RELEASE);
+    if shape == S11Shape::Adopt {
+        lab.jj_work(["describe", "-r", "feat/s11-n", "-m", "rewritten n metadata"]);
+        let adopted = run(&["adopt", ABSENT_RELEASE]);
+        assert_eq!(
+            adopted.status.code(),
+            Some(0),
+            "fixture native adopt W: {}",
+            both(&adopted)
+        );
+    } else if shape == S11Shape::Edit {
+        lab.branch("feat/s11-extra", "extra.txt", "extra\n");
+        let included = run(&["include", "feat/s11-extra"]);
+        assert_eq!(included.status.code(), Some(0), "{}", both(&included));
+        lab.push_branch("feat/s11-extra");
+    }
+    let parent = commit_at(&lab, ABSENT_RELEASE);
+    let parent_event = supersession_event(&home, &parent);
+    let actual = knives::jj::Repo::open(lab.work_path())
+        .expect("S11 producer")
+        .parent_commits(parent.as_str())
+        .expect("W actual Git parents");
+    let stored: Vec<_> = parent_event
+        .parents
+        .iter()
+        .map(|recorded| CommitId::new(&recorded.commit))
+        .collect();
+    if shape == S11Shape::Adopt {
+        assert!(parent_event.text.contains("adopted:"), "{parent_event:?}");
+        assert_ne!(stored, actual, "adopt must copy the replaced parents");
+    } else {
+        assert_eq!(stored, actual, "native W must store its actual parents");
+    }
+    assert!(
+        knives::jj::Repo::open(lab.work_path())
+            .expect("S11 producer ancestry")
+            .is_ancestor(&member, &parent)
+            .expect("W holds M through its actual parents")
+    );
+    if nested {
+        // A release tip that still joins two lines past upstream is not a
+        // legal member. Land W's other parents first, leaving only M past
+        // upstream, so the real --from advance can admit this native W.
+        lab.publish_pull("feat/s11-n", 11);
+        lab.merge_pull_with_merge_commit(11);
+        if shape == S11Shape::Edit {
+            lab.publish_pull("feat/s11-extra", 12);
+            lab.merge_pull_with_merge_commit(12);
+        }
+        let opened = knives::jj::Repo::open(lab.work_path()).expect("S11 landed parents");
+        let trunk = opened.resolve_commit("main@upstream").expect("S11 advanced upstream");
+        assert_eq!(
+            opened.merges_between(&[trunk], &parent).expect("W's remaining member line"),
+            [] as [CommitId; 0]
+        );
+    }
+    lab.jj_work(["bookmark", "create", "feat/s11-parent", "-r", parent.as_str()]);
+    lab.branch("feat/s11-x", "x.txt", "x\n");
+    let included = run(&["include", "feat/s11-x"]);
+    assert_eq!(included.status.code(), Some(0), "fixture later edit: {}", both(&included));
+    let bridge = if nested {
+        let advanced = run(&[
+            "advance",
+            "feat/s11-parent",
+            "--from",
+            member.as_str(),
+        ]);
+        assert_eq!(
+            advanced.status.code(),
+            Some(0),
+            "fixture W as a member parent: {}",
+            both(&advanced)
+        );
+        let bridge = commit_at(&lab, ABSENT_RELEASE);
+        let event = supersession_event(&home, &bridge);
+        assert!(
+            event.parents.iter().any(|recorded| {
+                recorded.commit == parent.as_str()
+                    && !recorded
+                        .branches
+                        .contains(&knives::release_model::carrier_label(ABSENT_RELEASE))
+            }),
+            "the later write needs W as an unlabelled member parent: {event:?}"
+        );
+        bridge
+    } else {
+        commit_at(&lab, ABSENT_RELEASE)
+    };
+    let target = if nested { parent.as_str() } else { member.as_str() };
+    let dropped = run(&["drop", target, "--why", "S11 deliberate composition drop"]);
+    assert_eq!(dropped.status.code(), Some(0), "fixture P: {}", both(&dropped));
+    let omitting = commit_at(&lab, ABSENT_RELEASE);
+    if nested {
+        // W is a native carrier of the bridge in hand, even though that
+        // bridge's event records it as an unlabelled member parent. The
+        // ordinary edit preserves the carrier's tree delta. Finish P by
+        // recording its deliberate removal, not by fabricating an event.
+        lab.jj_work(["edit", ABSENT_RELEASE]);
+        std::fs::remove_file(lab.work_path().join("m.txt"))
+            .expect("remove the content the carrier delta preserved");
+        lab.jj_work(["new", "-r", "main@origin"]);
+        let adopted = run(&[
+            "adopt",
+            ABSENT_RELEASE,
+            "--why",
+            "S11 remove the content preserved from the dropped carrier",
+        ]);
+        assert_eq!(
+            adopted.status.code(),
+            Some(0),
+            "fixture final P: {}",
+            both(&adopted)
+        );
+    }
+    let published = commit_at(&lab, ABSENT_RELEASE);
+    let parents = release_parents(&lab, ABSENT_RELEASE);
+    let opened = knives::jj::Repo::open(lab.work_path()).expect("S11 final producer");
+    assert!(!opened.is_ancestor(&parent, &published).expect("P excludes W"));
+    assert!(!opened.is_ancestor(&member, &published).expect("P excludes M"));
+    drop(opened);
+    for branch in ["feat/s11-n", "feat/s11-x"] {
+        lab.push_branch(branch);
+    }
+    if qualified {
+        assert_eq!(publish_dated(&lab, &home, ABSENT_RELEASE), published);
+    }
+    if !matches!(shape, S11Shape::Native | S11Shape::Adopt | S11Shape::Edit) {
+        s11_exclude_shape((&lab, &home), (&parent, &held), shape);
+    }
+    for event in entries(&home) {
+        if event.kind.is_event()
+            && event.subject.as_deref() == Some(ABSENT_RELEASE)
+            && let Some(id) = event.evidence.first()
+            && id != published.as_str()
+            && id != omitting.as_str()
+            && (!parent_held || id != parent.as_str())
+        {
+            lab::unpublish(&lab, &CommitId::new(id));
+        }
+    }
+    let reader = fresh_clone(&lab, "s11-reader");
+    let sync = lab::knives_sync(&lab, &home, &reader);
+    supersession_output(&["sync", "demo", "--no-github"], &sync);
+    assert!(matches!(sync.status.code(), Some(0 | 1)), "{}", both(&sync));
+    for branch in ["feat/s11-n", "feat/s11-x"] {
+        lab.jj_at(&reader, ["bookmark", "track", &format!("{branch}@origin")]);
+    }
+    lab.jj_at(&reader, ["bookmark", "set", ABSENT_RELEASE, "-r", published.as_str()]);
+    assert_ne!(
+        std::fs::canonicalize(reader.join(".jj/repo/op_store")).expect("reader op store"),
+        std::fs::canonicalize(lab.work_path().join(".jj/repo/op_store"))
+            .expect("producer op store")
+    );
+    lab::historical_capture::record_before_removal(lab.work_path(), "S11 producer");
+    std::fs::remove_dir_all(lab.work_path()).expect("remove S11 producer operation log");
+    let fixture = S11Lab {
+        lab,
+        home,
+        reader,
+        held,
+        cut,
+        parent,
+        bridge,
+        omitting,
+        published,
+        member,
+        parents,
+        qualified,
+        parent_held,
+    };
+    s11_capture(&fixture);
+    fixture
+}
+
+fn s11_capture(fixture: &S11Lab) {
+    for commit in [
+        &fixture.parent,
+        &fixture.held,
+        &fixture.published,
+        &fixture.member,
+    ] {
+        let output = supersession_tool(
+            &fixture.reader,
+            "jj",
+            &["log", "--no-graph", "-r", commit.as_str(), "-T", "commit_id"],
+        );
+        let held = commit != &fixture.parent || fixture.parent_held;
+        assert_eq!(output.status.success(), held, "{}", both(&output));
+        if held {
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), commit.as_str());
+        }
+    }
+    let refs = supersession_tool(&fixture.reader, "git", &["show-ref", "--heads", "--tags"]);
+    assert!(refs.status.success(), "{}", both(&refs));
+    for (path, event) in knives::ledger::Ledger::at(lab::ledger_path(fixture.home.path()))
+        .entry_reads()
+        .expect("S11 encoded ledger")
+    {
+        event.expect("S11 readable canonical event");
+        println!(
+            "S11 ledger {}:\n{}",
+            path.display(),
+            std::fs::read_to_string(&path).expect("capture S11 entry bytes")
+        );
+    }
+}
+
+fn s11_assert_omitted_lines(opened: &knives::jj::Repo, fixture: &S11Lab) {
+    let trunk = opened.resolve_commit("main@upstream").expect("S11 member trunk");
+    let base = opened
+        .fork_point_of(std::slice::from_ref(&fixture.member), &trunk)
+        .expect("S11 member base");
+    let lines = opened
+        .member_lines("feat/s11-m", (&base, &fixture.member), &fixture.published)
+        .expect("native omitted member lines");
+    let lost: Vec<_> = lines
+        .lost
+        .iter()
+        .map(|line| {
+            (
+                line.path.as_str(),
+                line.line,
+                line.text.as_deref(),
+                line.carried_forward,
+            )
+        })
+        .collect();
+    assert_eq!(
+        lost,
+        [
+            ("m.txt", Some(1), Some("m one"), false),
+            ("m.txt", Some(2), Some("m two"), false),
+        ]
+    );
+}
+
+fn s11_assert_fixture(fixture: &S11Lab) {
+    let opened = knives::jj::Repo::open(&fixture.reader).expect("S11 reader");
+    assert_eq!(
+        opened.held_commit(fixture.parent.as_str()).expect("read W presence"),
+        fixture.parent_held.then(|| fixture.parent.clone())
+    );
+    for commit in [&fixture.member, &fixture.held, &fixture.published] {
+        assert_eq!(
+            opened.held_commit(commit.as_str()).expect("read held identity"),
+            Some(commit.clone())
+        );
+    }
+    s11_assert_omitted_lines(&opened, fixture);
+    let all = entries(&fixture.home);
+    let entry = s11_entry(&fixture.home);
+    let baseline = knives::release_model::CompositionBaseline::read(&all, &entry, None);
+    assert_eq!(
+        baseline
+            .writes
+            .iter()
+            .filter(|write| write.name == ABSENT_RELEASE
+                && write.kind == knives::release_model::RecordedWriteKind::Cut)
+            .count(),
+        1,
+        "W's name has only one structural Cut"
+    );
+    assert_eq!(
+        baseline.previous_cut.as_ref().expect("sole Cut of R").commit,
+        fixture.cut
+    );
+    assert_eq!(
+        baseline.newest_write.as_ref().expect("P newest write").commit,
+        fixture.published
+    );
+    let parent = baseline
+        .writes
+        .iter()
+        .find(|write| write.commit == fixture.parent)
+        .expect("active W");
+    assert_eq!(parent.name, ABSENT_RELEASE);
+    assert!(baseline.stand_in(&opened, parent).expect("stand-in read").is_none());
+    assert!(
+        baseline.writes.iter().position(|write| write.commit == fixture.published)
+            < baseline.writes.iter().position(|write| write.commit == fixture.parent)
+    );
+    assert!(baseline.listing_write(&fixture.member).is_some());
+    let notes = knives::commands::release::PublishedNotes::read(&all, ABSENT_RELEASE);
+    assert_eq!(notes.note_publishes(&fixture.published), fixture.qualified);
+    assert!(!notes.note_publishes(&fixture.parent));
+    assert_eq!(opened.tags_on(&fixture.published).expect("P tags"), [] as [String; 0]);
+    if fixture.qualified {
+        assert_eq!(
+            opened.resolve_commit(&format!("{ABSENT_RELEASE}@origin")).expect("R publish ref"),
+            fixture.published
+        );
+    } else {
+        assert!(opened.resolve_commit(&format!("{ABSENT_RELEASE}@origin")).is_err());
+    }
+}
+
+fn s11_refused(fixture: &S11Lab, args: &[&str]) -> String {
+    s11_assert_fixture(fixture);
+    let before = entries(&fixture.home);
+    let refs = lab::visible_commits_and_bookmarks(&fixture.reader);
+    let output = supersession_release(
+        (&fixture.lab, &fixture.home),
+        &fixture.reader,
+        false,
+        args,
+    );
+    let out = both(&output);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert_eq!(entries(&fixture.home), before, "{out}");
+    assert_eq!(lab::visible_commits_and_bookmarks(&fixture.reader), refs, "{out}");
+    out
+}
+
+fn s11_assert_recorded_exit(
+    fixture: &S11Lab,
+    output: &std::process::Output,
+    out: &str,
+) {
+    let opened = knives::jj::Repo::open(&fixture.reader).expect("S11 upstream finding");
+    let trunk = opened
+        .resolve_commit("main@upstream")
+        .expect("S11 upstream trunk");
+    let contains_trunk = opened
+        .is_ancestor(&trunk, &fixture.published)
+        .expect("S11 published composition's upstream ancestry");
+    assert_eq!(
+        output.status.code(),
+        Some(if contains_trunk { 0 } else { 1 }),
+        "{out}"
+    );
+    if !contains_trunk {
+        assert!(
+            out.lines().any(|line| {
+                line.contains(ABSENT_RELEASE)
+                    && line.contains(trunk.short())
+                    && line.contains("does not contain the upstream trunk")
+            }),
+            "{out}"
+        );
+    }
+}
+
+fn s11_assert_reaped_names(
+    fixture: &S11Lab,
+    (mut before, created): (knives::detect::stale_parents::BookmarkTips, &CommitId),
+    out: &str,
+) {
+    for (release, commit) in [
+        (EVIDENCE_RELEASE, &fixture.held),
+        (ABSENT_RELEASE, &fixture.published),
+    ] {
+        assert!(
+            out.lines().any(|line| {
+                line.starts_with(&format!("demo: reaped {release} "))
+                    && line.contains("refs forgotten everywhere")
+            }),
+            "{out}"
+        );
+        before.retain(|reference, recorded| {
+            if reference.branch().as_str() == release {
+                assert_eq!(*recorded, *commit);
+                false
+            } else {
+                true
+            }
+        });
+    }
+    assert_eq!(
+        before.insert(
+            knives::ids::BookmarkRef::Local(knives::ids::BranchName::new(EVIDENCE_NEXT)),
+            created.clone(),
+        ),
+        None
+    );
+    assert_eq!(
+        before.insert(
+            knives::ids::BookmarkRef::Remote {
+                branch: knives::ids::BranchName::new(EVIDENCE_NEXT),
+                remote: knives::ids::RemoteName::new("git"),
+            },
+            created.clone(),
+        ),
+        None
+    );
+    let names = knives::jj::Repo::open(&fixture.reader)
+        .expect("S11 refs after")
+        .bookmark_tips()
+        .expect("S11 named refs after");
+    assert_eq!(names, before, "{out}");
+}
+
+fn s11_recorded(fixture: &S11Lab, args: &[&str]) -> (String, S11StructuralAnswer) {
+    s11_assert_fixture(fixture);
+    let before = entries(&fixture.home);
+    println!("S11 names before: {}", lab::visible_commits_and_bookmarks(&fixture.reader).1);
+    let old = knives::jj::Repo::open(&fixture.reader)
+        .expect("S11 refs before")
+        .bookmark_tips()
+        .expect("S11 named refs before");
+    let output = supersession_release(
+        (&fixture.lab, &fixture.home),
+        &fixture.reader,
+        false,
+        args,
+    );
+    let out = both(&output);
+    s11_assert_recorded_exit(fixture, &output, &out);
+    let structural = s11_structural_answer_at(fixture, &before, false);
+    let after = entries(&fixture.home);
+    assert_eq!(&after[..before.len()], before.as_slice(), "{out}");
+    assert_eq!(after.len(), before.len() + 1, "{out}");
+    let event = after.last().expect("S11 accepted cut");
+    assert_eq!(event.kind, knives::ledger::Kind::Event);
+    assert_eq!(event.subject.as_deref(), Some(EVIDENCE_NEXT));
+    assert!(event.text.starts_with(&format!("cut {EVIDENCE_NEXT} as ")), "{event:?}");
+    assert!(records_dropped(event, &fixture.member), "{event:?}");
+    assert!(!records_lost(event, &fixture.member), "{event:?}");
+    assert_eq!(event.loss_references, [] as [String; 0]);
+    let recorded_parents: Vec<_> = event
+        .parents
+        .iter()
+        .map(|parent| CommitId::new(&parent.commit))
+        .collect();
+    assert_eq!(recorded_parents, fixture.parents, "{event:?}");
+    let created = knives::jj::Repo::open(&fixture.reader)
+        .expect("S11 accepted reader")
+        .resolve_commit(EVIDENCE_NEXT)
+        .expect("new named cut");
+    let mut evidence = vec![created.as_str().to_owned()];
+    evidence.extend(fixture.parents.iter().map(ToString::to_string));
+    assert_eq!(event.evidence, evidence, "{event:?}");
+    assert!(!event.text.contains("; why lost: "), "{event:?}");
+    println!("S11 names after: {}", lab::visible_commits_and_bookmarks(&fixture.reader).1);
+    s11_assert_reaped_names(fixture, (old, &created), &out);
+    (out, structural)
+}
+
+type S11StructuralAnswer = (Vec<bool>, String, bool);
+
+fn s11_structural_answer(fixture: &S11Lab, unknown: bool) -> S11StructuralAnswer {
+    s11_structural_answer_at(fixture, &entries(&fixture.home), unknown)
+}
+
+fn s11_structural_answer_at(
+    fixture: &S11Lab,
+    all: &[knives::ledger::Entry],
+    unknown: bool,
+) -> S11StructuralAnswer {
+    let opened = knives::jj::Repo::open(&fixture.reader).expect("S11 structural reader");
+    let entry = s11_entry(&fixture.home);
+    let baseline = knives::release_model::CompositionBaseline::read(all, &entry, None);
+    let base = opened.resolve_commit("main@upstream").expect("S11 base");
+    let listed = baseline
+        .previous_cut
+        .iter()
+        .chain(&baseline.newest_write)
+        .map(|write| write.lists(&opened, Some(&base), &fixture.member).expect("structural listed"))
+        .collect::<Vec<_>>();
+    assert_eq!(listed, [true, false]);
+    match baseline.left_out(&opened, (&fixture.member, Some(&base))).expect("S11 left_out") {
+        knives::release_model::LeftOut::By { write, afresh } => {
+            assert!(!unknown, "excluded W supplied an ancestry proof");
+            assert_eq!(write.commit, fixture.omitting);
+            assert!(afresh);
+            (listed, write.name.clone(), afresh)
+        }
+        knives::release_model::LeftOut::Unknown { write, parent } => {
+            assert!(unknown, "qualified native Cut stayed structurally unread");
+            assert_eq!(write.commit, fixture.bridge);
+            assert_eq!(*parent, fixture.parent);
+            (listed, write.name.clone(), false)
+        }
+        knives::release_model::LeftOut::Kept => panic!("S11 P deliberately leaves M out"),
+    }
+}
+
+fn s11_unproven(fixture: &S11Lab) {
+    s11_structural_answer(fixture, true);
+    let out = s11_refused(
+        fixture,
+        &[
+            "cut",
+            EVIDENCE_NEXT,
+            "--allow-loss",
+            "S11 neither allowance proves ancestry",
+            "--allow-drop",
+            fixture.member.short(),
+        ],
+    );
+    assert!(out.contains("nothing proves the drop"), "{out}");
+    assert!(out.contains("fetch") && out.contains(fixture.parent.short()), "{out}");
+    assert!(out.contains(fixture.member.short()) && out.contains(ABSENT_RELEASE), "{out}");
+    assert!(out.contains(fixture.bridge.short()), "{out}");
+}
+
+fn s11_afresh(allowed: bool) {
+    let fixture = s11_lab(S11Shape::Native, false, true, false);
+    s11_structural_answer(&fixture, false);
+    let out = if allowed {
+        s11_recorded(
+            &fixture,
+            &["cut", EVIDENCE_NEXT, "--allow-drop", fixture.member.short()],
+        )
+        .0
+    } else {
+        let out = s11_refused(&fixture, &["cut", EVIDENCE_NEXT]);
+        assert!(out.contains(&format!("--allow-drop {}", fixture.member.short())), "{out}");
+        assert!(!out.contains("fetch "), "{out}");
+        out
+    };
+    assert!(!out.to_ascii_lowercase().contains("supersed"), "{out}");
+    assert!(!out.contains("--allow-loss"), "{out}");
+}
+
+fn s11_supersession_refusal(fixture: &SupersessionLab, args: &[&str]) -> String {
+    let opened = knives::jj::Repo::open(&fixture.reader).expect("S11 omission reader");
+    for write in &fixture.writes {
+        assert_eq!(opened.held_commit(write.as_str()).expect("W absence"), None);
+    }
+    assert_eq!(
+        opened.held_commit(fixture.published.as_str()).expect("held P"),
+        Some(fixture.published.clone())
+    );
+    let all = entries(&fixture.home);
+    let notes = knives::commands::release::PublishedNotes::read(&all, fixture.release);
+    assert!(notes.note_publishes(&fixture.published));
+    let entry = s11_entry(&fixture.home);
+    let baseline = knives::release_model::CompositionBaseline::read(&all, &entry, None);
+    let listing = baseline.listing_write(&fixture.member).expect("omitted M listing");
+    assert_eq!(listing.commit, *fixture.writes.last().expect("absent W3"));
+    assert!(baseline.stand_in(&opened, listing).expect("stand-in").is_none());
+    let before = entries(&fixture.home);
+    let refs = lab::visible_commits_and_bookmarks(&fixture.reader);
+    let output = supersession_release(
+        (&fixture.lab, &fixture.home),
+        &fixture.reader,
+        false,
+        args,
+    );
+    let out = both(&output);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert_eq!(entries(&fixture.home), before, "{out}");
+    assert_eq!(lab::visible_commits_and_bookmarks(&fixture.reader), refs, "{out}");
+    assert_supersession_evidence(&out, fixture);
+    out
+}
+
+fn s11_omission_subject(fixture: &SupersessionLab, history_holds: bool) -> CommitId {
+    if !history_holds {
+        fixture.lab.jj_at(
+            &fixture.reader,
+            ["new", "-r", "main@origin", "-m", "independent S11 replacement"],
+        );
+        std::fs::write(fixture.reader.join("alpha.txt"), "alpha one\nalpha TWO\n")
+            .expect("write independent replacement");
+        fixture.lab.jj_at(
+            &fixture.reader,
+            ["bookmark", "create", "feat/s11-independent", "-r", "@"],
+        );
+    }
+    let replacement = if history_holds {
+        fixture.replacement.as_str()
+    } else {
+        "feat/s11-independent"
+    };
+    fixture.lab.jj_at(
+        &fixture.reader,
+        [
+            "new",
+            "-r",
+            replacement,
+            "-r",
+            "feat/beta",
+            "-r",
+            "feat/gamma",
+            "-m",
+            "S11 hand cut with the old member omitted as a parent",
+        ],
+    );
+    fixture.lab.jj_at(
+        &fixture.reader,
+        ["bookmark", "create", "s11-hand-subject", "-r", "@"],
+    );
+    fixture.lab.jj_at(&fixture.reader, ["new", "-r", "main@origin"]);
+    let opened = knives::jj::Repo::open(&fixture.reader).expect("S11 hand subject");
+    let subject = opened.resolve_commit("s11-hand-subject").expect("native subject");
+    assert_eq!(
+        opened.is_ancestor(&fixture.member, &subject).expect("native M history"),
+        history_holds
+    );
+    assert_supersession_alpha_loss(&opened, &fixture.member, &subject);
+    subject
+}
+
+fn s11_assert_omission_event(
+    (fixture, subject): (&SupersessionLab, &CommitId),
+    history_holds: bool,
+    before: &[knives::ledger::Entry],
+    out: &str,
+) -> CommitId {
+    let after = entries(&fixture.home);
+    assert_eq!(&after[..before.len()], before);
+    assert_eq!(after.len(), before.len() + 1, "{out}");
+    let event = after.last().expect("S11 omission event");
+    assert_eq!(event.subject.as_deref(), Some(fixture.next));
+    assert_eq!(
+        event.loss_references,
+        if history_holds {
+            vec![fixture.member.to_string()]
+        } else {
+            Vec::new()
+        },
+        "{event:?}"
+    );
+    assert_eq!(records_lost(event, &fixture.member), history_holds, "{event:?}");
+    assert_eq!(records_dropped(event, &fixture.member), !history_holds, "{event:?}");
+    assert_eq!(event.kind, knives::ledger::Kind::Event);
+    if history_holds {
+        assert!(event.text.contains("alpha.txt:2"), "{event:?}");
+    }
+    assert!(!event.parents.iter().any(|parent| parent.commit == fixture.member.as_str()));
+    let reader = knives::jj::Repo::open(&fixture.reader).expect("accepted omission");
+    let created = reader.resolve_commit(fixture.next).expect("new named ref");
+    assert_eq!(created, *subject);
+    let parents = reader.parent_commits(subject.as_str()).expect("hand cut actual parents");
+    assert_eq!(
+        event
+            .parents
+            .iter()
+            .map(|parent| CommitId::new(&parent.commit))
+            .collect::<Vec<_>>(),
+        parents
+    );
+    let mut expected_evidence = vec![subject.to_string()];
+    expected_evidence.extend(parents.iter().map(ToString::to_string));
+    assert_eq!(event.evidence, expected_evidence, "{event:?}");
+    created
+}
+
+fn s11_omission(history_holds: bool) {
+    let fixture = supersession_lab(false, SupersessionPublication::Note(8), false);
+    let subject = s11_omission_subject(&fixture, history_holds);
+    let opened = knives::jj::Repo::open(&fixture.reader).expect("S11 omission history");
+    assert_eq!(
+        opened.is_ancestor(&fixture.member, &subject).expect("subject history"),
+        history_holds
+    );
+    assert_supersession_alpha_loss(&opened, &fixture.member, &subject);
+    let mut args = vec!["cut", fixture.next, "--at", subject.as_str()];
+    let mut wrong = args.clone();
+    wrong.extend(if history_holds {
+        ["--allow-drop", fixture.member.short()]
+    } else {
+        ["--allow-loss", "S11 cannot waive a drop as a loss"]
+    });
+    let refused = s11_supersession_refusal(&fixture, &wrong);
+    if history_holds {
+        assert!(refused.contains("--allow-loss") && refused.contains("alpha two"), "{refused}");
+        assert!(
+            refused.lines().any(|line| line.contains("alpha.txt:2")
+                && line.contains("alpha two")),
+            "{refused}"
+        );
+        args.extend(["--allow-loss", "S11 reviewed history-held omitted member"]);
+    } else {
+        assert!(
+            refused.contains(&format!("--allow-drop {}", fixture.member.short())),
+            "{refused}"
+        );
+        args.extend(["--allow-drop", fixture.member.short()]);
+    }
+    let before = entries(&fixture.home);
+    println!("S11 omission names before: {}", lab::visible_commits_and_bookmarks(&fixture.reader).1);
+    let old = knives::jj::Repo::open(&fixture.reader)
+        .expect("omission refs before")
+        .bookmark_tips()
+        .expect("omission named refs before");
+    let accepted = supersession_release(
+        (&fixture.lab, &fixture.home),
+        &fixture.reader,
+        false,
+        &args,
+    );
+    let out = both(&accepted);
+    assert_eq!(accepted.status.code(), Some(0), "{out}");
+    assert_supersession_evidence(&out, &fixture);
+    if history_holds {
+        assert!(
+            out.lines()
+                .any(|line| line.contains("alpha.txt:2") && line.contains("alpha two")),
+            "{out}"
+        );
+    }
+    let created = s11_assert_omission_event((&fixture, &subject), history_holds, &before, &out);
+    let reader = knives::jj::Repo::open(&fixture.reader).expect("omission refs after");
+    println!("S11 omission names after: {}", lab::visible_commits_and_bookmarks(&fixture.reader).1);
+    let mut names = reader.bookmark_tips().expect("omission named refs after");
+    assert_eq!(
+        names.remove(&knives::ids::BookmarkRef::Local(knives::ids::BranchName::new(
+            fixture.next
+        ))),
+        Some(created)
+    );
+    assert_eq!(names, old);
+}
+
+fn s11_structural_parity(shape: S11Shape) {
+    let control = s11_lab(shape, true, true, true);
+    let (_, expected) = s11_recorded(
+        &control,
+        &["cut", EVIDENCE_NEXT, "--allow-drop", control.member.short()],
+    );
+    let absent = s11_lab(shape, true, true, false);
+    if shape == S11Shape::Adopt {
+        s11_unproven(&absent);
+    } else {
+        let (out, actual) = s11_recorded(
+            &absent,
+            &["cut", EVIDENCE_NEXT, "--allow-drop", absent.member.short()],
+        );
+        assert!(
+            out.lines().any(|line| line.contains(absent.parent.short())
+                && line.contains(ABSENT_RELEASE)
+                && line.contains(absent.published.short())
+                && line.to_ascii_lowercase().contains("supersed")),
+            "{out}"
+        );
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn same_name_supersession_s11_drop_precedence() {
+    let variants = [
+        "afresh-drop-refused",
+        "afresh-drop-allowed",
+        "omission-history-holds",
+        "omission-history-lacks",
+        "native-cut-structural-parity",
+        "unqualified-parent-unproven",
+        "adopt-parent-mismatch-unproven",
+        "s11-cut-parents-field-missing",
+        "s11-cut-parents-empty",
+        "s11-edit-not-adopt",
+        "s11-historical-entry",
+        "s11-cut-inherited-predecessor",
+        "s11-plain-record",
+        "s11-recorded-outside",
+        "s11-cut-carrier-parent",
+        "s11-cut-short-parent-id",
+        "s11-event-with-historical-field",
+    ];
+    let mut failures = Vec::new();
+    for id in variants {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match id {
+            "afresh-drop-refused" => s11_afresh(false),
+            "afresh-drop-allowed" => s11_afresh(true),
+            "omission-history-holds" => s11_omission(true),
+            "omission-history-lacks" => s11_omission(false),
+            "native-cut-structural-parity" => s11_structural_parity(S11Shape::Native),
+            "adopt-parent-mismatch-unproven" => s11_structural_parity(S11Shape::Adopt),
+            _ => {
+                let shape = match id {
+                    "unqualified-parent-unproven" => S11Shape::Native,
+                    "s11-cut-parents-field-missing" => S11Shape::MissingParents,
+                    "s11-cut-parents-empty" => S11Shape::EmptyParents,
+                    "s11-edit-not-adopt" => S11Shape::Edit,
+                    "s11-historical-entry" => S11Shape::Historical,
+                    "s11-cut-inherited-predecessor" => S11Shape::Inherited,
+                    "s11-plain-record" => S11Shape::Plain,
+                    "s11-recorded-outside" => S11Shape::Outside,
+                    "s11-cut-carrier-parent" => S11Shape::Carrier,
+                    "s11-cut-short-parent-id" => S11Shape::ShortParent,
+                    "s11-event-with-historical-field" => S11Shape::HistoricalField,
+                    _ => panic!("S11 manifest has an unknown variant"),
+                };
+                let fixture = s11_lab(shape, true, id != "unqualified-parent-unproven", false);
+                s11_unproven(&fixture);
+            }
+        }));
+        match result {
+            Ok(()) => println!("PASS S11 {id}"),
+            Err(error) => {
+                let message = error
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| error.downcast_ref::<&str>().copied())
+                    .unwrap_or("native S11 variant panicked without a string");
+                failures.push(format!("{id}: {message}"));
+            }
+        }
+    }
+    assert_eq!(failures, [] as [String; 0], "S11 native failures");
+}
+
+// ---- BET-2661 S13 S14 ----
+
+/// Produce the chain with native writers before deleting its only producing
+/// checkout. The optional earlier publication is recorded before every W.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the ordered native writes and independent clone are one fixture"
+)]
+fn s13_lab(length: usize, publication_before_writes: bool) -> SupersessionLab {
+    assert!((1..=3).contains(&length));
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    for tool in ["jj", "git"] {
+        let version = supersession_tool(lab.temp_path(), tool, &["--version"]);
+        assert!(version.status.success(), "{}", both(&version));
+    }
+    let member = commit_at(&lab, "feat/alpha");
+    let (home, _) = release_test_home(&lab);
+    let run = |args: &[&str]| supersession_release((&lab, &home), lab.work_path(), false, args);
+    let initial = run(&["cut", EVIDENCE_RELEASE]);
+    assert!(initial.status.success(), "H: {}", both(&initial));
+    let held = publish_dated(&lab, &home, EVIDENCE_RELEASE);
+    let cut = run(&["cut", ABSENT_RELEASE]);
+    assert!(cut.status.success(), "initial R: {}", both(&cut));
+    let first = commit_at(&lab, ABSENT_RELEASE);
+    let mut writes = Vec::new();
+    if publication_before_writes {
+        lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+        let included = run(&["include", "feat/gamma"]);
+        assert!(included.status.success(), "W1: {}", both(&included));
+        writes.push(commit_at(&lab, ABSENT_RELEASE));
+    } else {
+        writes.push(first.clone());
+    }
+    if length >= 2 {
+        if publication_before_writes {
+            lab.jj_work([
+                "describe",
+                "-r",
+                ABSENT_RELEASE,
+                "-m",
+                "later unpublished metadata",
+            ]);
+            let adopted = run(&["adopt", ABSENT_RELEASE]);
+            assert!(adopted.status.success(), "W2: {}", both(&adopted));
+        } else {
+            lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+            let included = run(&["include", "feat/gamma"]);
+            assert!(included.status.success(), "W2: {}", both(&included));
+        }
+        writes.push(commit_at(&lab, ABSENT_RELEASE));
+    }
+    if length == 3 {
+        lab.jj_work([
+            "describe",
+            "-r",
+            ABSENT_RELEASE,
+            "-m",
+            "last unpublished metadata",
+        ]);
+        let adopted = run(&["adopt", ABSENT_RELEASE]);
+        assert!(adopted.status.success(), "W3: {}", both(&adopted));
+        writes.push(commit_at(&lab, ABSENT_RELEASE));
+    }
+    lab::extend_branch(&lab, "feat/alpha", "alpha.txt", "alpha one\nalpha TWO\n");
+    let replacement = commit_at(&lab, "feat/alpha");
+    let advanced = run(&[
+        "advance",
+        "feat/alpha",
+        "--allow-loss",
+        "the publication deliberately replaces alpha two",
+    ]);
+    assert!(advanced.status.success(), "final Edit: {}", both(&advanced));
+    let newest = commit_at(&lab, ABSENT_RELEASE);
+    legacy_advance_event(&home, &newest);
+    let published = if publication_before_writes {
+        first
+    } else {
+        newest.clone()
+    };
+    record_publication(&lab, &home, (ABSENT_RELEASE, &published));
+    for branch in ["feat/alpha", "feat/beta"] {
+        lab.push_branch(branch);
+    }
+    if length >= 2 || publication_before_writes {
+        lab.push_branch("feat/gamma");
+    }
+    for write in &writes {
+        lab::unpublish(&lab, write);
+    }
+    let reader = fresh_clone(&lab, "s13-independent-reader");
+    let sync = lab::knives_sync(&lab, &home, &reader);
+    supersession_output(&["sync", "demo", "--no-github"], &sync);
+    assert!(matches!(sync.status.code(), Some(0 | 1)), "{}", both(&sync));
+    for branch in ["feat/alpha", "feat/beta"] {
+        lab.jj_at(&reader, ["bookmark", "track", &format!("{branch}@origin")]);
+    }
+    if length >= 2 || publication_before_writes {
+        lab.jj_at(&reader, ["bookmark", "track", "feat/gamma@origin"]);
+    }
+    lab.jj_at(
+        &reader,
+        ["bookmark", "set", ABSENT_RELEASE, "-r", newest.as_str()],
+    );
+    let fixture = SupersessionLab {
+        lab,
+        home,
+        reader,
+        release: ABSENT_RELEASE,
+        next: EVIDENCE_NEXT,
+        series: false,
+        writes,
+        held,
+        published,
+        member,
+        replacement,
+    };
+    s13_assert_native_state(&fixture, publication_before_writes);
+    lab::historical_capture::record_before_removal(fixture.lab.work_path(), "S13 producer");
+    std::fs::remove_dir_all(fixture.lab.work_path()).expect("delete producer operation history");
+    assert!(!fixture.lab.work_path().exists(), "producer operation history is unavailable");
+    fixture
+}
+
+fn s13_registry(fixture: &SupersessionLab) -> knives::config::Registry {
+    toml::from_str(
+        &std::fs::read_to_string(fixture.home.path().join("repos.toml")).expect("fixture registry"),
+    )
+    .expect("parse fixture registry")
+}
+
+fn s13_capture_commit(fixture: &SupersessionLab, commit: &CommitId, held: bool) {
+    let output = supersession_tool(
+        &fixture.reader,
+        "jj",
+        &["log", "--no-graph", "-r", commit.as_str(), "-T", "commit_id"],
+    );
+    assert_eq!(output.status.success(), held, "native index observation: {}", both(&output));
+    if held {
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            commit.as_str()
+        );
+    }
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "the native fixture checks active order, absence, stand-in exclusion and publication together"
+)]
+fn s13_assert_native_state(fixture: &SupersessionLab, publication_before_writes: bool) {
+    let opened = knives::jj::Repo::open(&fixture.reader).expect("open independent S13 reader");
+    let all = entries(&fixture.home);
+    let registry = s13_registry(fixture);
+    let baseline =
+        knives::release_model::CompositionBaseline::read(&all, &registry.repos["demo"], None);
+    let position = |commit: &CommitId| {
+        baseline
+            .writes
+            .iter()
+            .position(|write| write.commit == *commit)
+            .expect("native active write")
+    };
+    assert_eq!(
+        baseline.listing_write(&fixture.member).expect("listing W").commit,
+        *fixture.writes.last().expect("last W")
+    );
+    for write in &fixture.writes {
+        assert_eq!(opened.held_commit(write.as_str()).expect("absence, not error"), None);
+        s13_capture_commit(fixture, write, false);
+        let recorded = baseline
+            .writes
+            .iter()
+            .find(|recorded| recorded.commit == *write)
+            .expect("active W");
+        assert_eq!(recorded.name, fixture.release);
+        assert!(baseline.stand_in(&opened, recorded).expect("stand-in check").is_none());
+        if publication_before_writes {
+            assert!(position(&fixture.published) > position(write));
+        } else {
+            assert!(position(&fixture.published) < position(write));
+        }
+    }
+    for held in [&fixture.held, &fixture.published, &fixture.member, &fixture.replacement] {
+        assert_eq!(
+            opened.held_commit(held.as_str()).expect("held object"),
+            Some(held.clone())
+        );
+        s13_capture_commit(fixture, held, true);
+    }
+    assert!(
+        knives::commands::release::PublishedNotes::read(&all, fixture.release)
+            .note_publishes(&fixture.published)
+    );
+    assert_eq!(
+        opened.tags_on(&fixture.published).expect("native tag state"),
+        [] as [String; 0]
+    );
+    assert!(
+        opened.resolve_commit(&format!("{}@origin", fixture.release)).is_err(),
+        "publication is note-only"
+    );
+    assert_supersession_alpha_loss(&opened, &fixture.member, &fixture.replacement);
+    assert_ne!(
+        opened.change_id_of(fixture.member.as_str()).expect("old change"),
+        opened.change_id_of(fixture.replacement.as_str()).expect("new change")
+    );
+    let refs = supersession_tool(&fixture.reader, "git", &["show-ref", "--heads", "--tags"]);
+    assert!(matches!(refs.status.code(), Some(0 | 1)), "{}", both(&refs));
+}
+
+fn s13_note(fixture: &SupersessionLab, commit: &CommitId) {
+    let args = [
+        "--text",
+        "notch",
+        fixture.release,
+        "--repo",
+        "demo",
+        "-m",
+        "record: published S13 native replacement",
+        "--evidence",
+        commit.as_str(),
+    ];
+    let output = lab::knives_command(
+        &fixture.reader,
+        fixture.home.path(),
+        fixture.lab.temp_path(),
+        &args,
+    )
+    .output()
+    .expect("record native publication note");
+    supersession_output(&args, &output);
+    assert_eq!(output.status.code(), Some(0), "{}", both(&output));
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "two native replacements, their active order and independent proofs are one fixture"
+)]
+fn s13_two_replacements() -> (SupersessionLab, CommitId) {
+    let mut fixture = s13_lab(3, false);
+    let old = fixture.published.clone();
+    // Both are already recorded, but a publication note would prohibit an
+    // in-place edit. Remove only that test-owned attestation while building
+    // P_new, then attest both real native writes.
+    let note = s14_note_path(&fixture, &old);
+    std::fs::remove_file(note).expect("temporarily remove fixture publication note");
+    fixture.lab.jj_at(
+        &fixture.reader,
+        ["new", "-r", "main@origin", "-m", "second replacement member"],
+    );
+    std::fs::write(fixture.reader.join("neutral.txt"), "second replacement\n")
+        .expect("write neutral member");
+    fixture.lab.jj_at(
+        &fixture.reader,
+        ["bookmark", "create", "feat/neutral", "-r", "@"],
+    );
+    fixture.lab.jj_at(&fixture.reader, ["new", "-r", "main@origin"]);
+    let included = supersession_release(
+        (&fixture.lab, &fixture.home),
+        &fixture.reader,
+        false,
+        &["include", "feat/neutral"],
+    );
+    assert_eq!(included.status.code(), Some(0), "{}", both(&included));
+    fixture.published = knives::jj::Repo::open(&fixture.reader)
+        .expect("new replacement reader")
+        .resolve_commit(fixture.release)
+        .expect("P_new");
+    assert_ne!(fixture.published, old);
+    s13_note(&fixture, &old);
+    s13_note(&fixture, &fixture.published);
+    s13_assert_native_state(&fixture, false);
+    let opened = knives::jj::Repo::open(&fixture.reader).expect("two held replacements");
+    assert_eq!(opened.held_commit(old.as_str()).expect("held P_old"), Some(old.clone()));
+    assert!(
+        knives::commands::release::PublishedNotes::read(&entries(&fixture.home), fixture.release)
+            .note_publishes(&old)
+    );
+    let all = entries(&fixture.home);
+    let registry = s13_registry(&fixture);
+    let baseline =
+        knives::release_model::CompositionBaseline::read(&all, &registry.repos["demo"], None);
+    let new_position = baseline
+        .writes
+        .iter()
+        .position(|write| write.commit == fixture.published)
+        .expect("P_new active");
+    let old_position = baseline
+        .writes
+        .iter()
+        .position(|write| write.commit == old)
+        .expect("P_old active");
+    assert!(new_position < old_position);
+    (fixture, old)
+}
+
+fn s13_withdraw(fixture: &SupersessionLab, write: &CommitId) {
+    let event = supersession_event(&fixture.home, write);
+    let kind = knives::release_model::recorded_write(&event, fixture.release)
+        .expect("native recorded write")
+        .kind;
+    let replacement = if *write == fixture.published {
+        &fixture.held
+    } else {
+        &fixture.published
+    };
+    let text = knives::release_model::withdrawal_text(
+        fixture.release,
+        (kind, write),
+        ("origin", replacement),
+    );
+    knives::ledger::Scribe::new(
+        knives::ledger::Ledger::at(lab::ledger_path(fixture.home.path())),
+        knives::ids::UpstreamName::new("demo"),
+        fixture.reader.clone(),
+        "S13 encoded withdrawal boundary".to_owned(),
+    )
+    .record(&knives::ledger::Draft {
+        evidence: vec![write.as_str().to_owned(), replacement.as_str().to_owned()],
+        ..knives::ledger::Draft::event(Some(fixture.release), text, None)
+    })
+    .expect("encode ordinary withdrawal boundary");
+}
+
+fn s13_assert_loss_refusal(fixture: &SupersessionLab) -> String {
+    let before = entries(&fixture.home);
+    let names = lab::visible_commits_and_bookmarks(&fixture.reader).1;
+    let output = supersession_release(
+        (&fixture.lab, &fixture.home),
+        &fixture.reader,
+        false,
+        &["cut", fixture.next],
+    );
+    let out = both(&output);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(out.contains("--allow-loss") && out.contains(fixture.member.short()), "{out}");
+    let lost: Vec<_> = out.lines().filter(|line| line.contains("added line lost")).collect();
+    assert_eq!(lost.len(), 1, "{out}");
+    assert!(lost[0].contains("alpha.txt:2") && lost[0].contains("alpha two"), "{out}");
+    assert_eq!(entries(&fixture.home), before, "{out}");
+    assert_eq!(lab::visible_commits_and_bookmarks(&fixture.reader).1, names, "{out}");
+    out
+}
+
+fn s13_assert_report(
+    out: &str,
+    fixture: &SupersessionLab,
+    superseded: &[CommitId],
+    rejected_replacement: Option<&CommitId>,
+) {
+    for write in superseded {
+        let lines: Vec<_> = out
+            .lines()
+            .filter(|line| {
+                line.to_ascii_lowercase().contains("supersed")
+                    && line.contains(fixture.release)
+                    && line.contains(write.short())
+                    && line.contains(fixture.published.short())
+            })
+            .collect();
+        assert_eq!(lines.len(), 1, "one evidence record per full W: {out}");
+        if let Some(old) = rejected_replacement {
+            assert!(!lines[0].contains(old.short()), "newest P must win: {out}");
+        }
+    }
+    if superseded.is_empty() {
+        assert!(!out.to_ascii_lowercase().contains("supersed"), "{out}");
+    }
+    assert!(
+        out.lines().any(|line| line.contains(fixture.held.short())
+            && (line.contains("reference") || line.contains("read against"))),
+        "effective H: {out}"
+    );
+    let lost: Vec<_> = out.lines().filter(|line| line.contains("added line lost")).collect();
+    assert_eq!(lost.len(), 1, "{out}");
+    assert!(lost[0].contains("alpha.txt:2") && lost[0].contains("alpha two"), "{out}");
+}
+
+fn s13_assert_refs_after_reap(
+    fixture: &SupersessionLab,
+    before: &knives::detect::BookmarkTips,
+    created: &CommitId,
+    out: &str,
+) {
+    let registry = s13_registry(fixture);
+    let entry = &registry.repos["demo"];
+    let mut with_next = before.clone();
+    assert_eq!(
+        with_next.insert(
+            knives::ids::BookmarkRef::Local(knives::ids::BranchName::new(fixture.next)),
+            created.clone(),
+        ),
+        None,
+        "the successful cut creates a new dated name"
+    );
+    // Use the ordinary reaper's same-series/newest-name/remote rules.
+    // Only names it actually reports forgetting may lose refs. Forgetting
+    // removes all local tracking refs of that name, including jj's @git.
+    let reaped: std::collections::BTreeSet<_> =
+        knives::commands::release::superseded_dated_releases(
+            &with_next,
+            &entry.dated_scheme(),
+            entry.publish_remote(),
+        )
+        .into_iter()
+        .map(|(reference, _)| reference.branch().as_str().to_owned())
+        .filter(|name| {
+            out.lines().any(|line| {
+                line.starts_with(&format!("demo: reaped {name} (refs forgotten everywhere"))
+            })
+        })
+        .collect();
+    let mut expected = before.clone();
+    expected.retain(|reference, _| !reaped.contains(reference.branch().as_str()));
+    let mut actual = knives::jj::Repo::open(&fixture.reader)
+        .expect("after-cut named refs")
+        .bookmark_tips()
+        .expect("after-cut bookmarks");
+    actual.retain(|reference, _| reference.branch().as_str() != fixture.next);
+    assert_eq!(
+        actual, expected,
+        "only reported superseded dated names may be forgotten; every other ref stays unchanged"
+    );
+}
+
+fn s13_assert_success(
+    fixture: &SupersessionLab,
+    superseded: &[CommitId],
+    rejected_replacement: Option<&CommitId>,
+) {
+    let _loss_refusal = s13_assert_loss_refusal(fixture);
+    let _raw_inputs = s14_raw_ledger(fixture);
+    let before = entries(&fixture.home);
+    let names = lab::visible_commits_and_bookmarks(&fixture.reader).1;
+    let before_tips = knives::jj::Repo::open(&fixture.reader)
+        .expect("before-cut named refs")
+        .bookmark_tips()
+        .expect("before-cut bookmarks");
+    let output = supersession_release(
+        (&fixture.lab, &fixture.home),
+        &fixture.reader,
+        false,
+        &["cut", fixture.next, "--allow-loss", "reviewed exact alpha two loss"],
+    );
+    let out = both(&output);
+    assert_eq!(output.status.code(), Some(0), "{out}");
+    s13_assert_report(&out, fixture, superseded, rejected_replacement);
+    let after = entries(&fixture.home);
+    assert_eq!(&after[..before.len()], before.as_slice(), "{out}");
+    assert_eq!(after.len(), before.len() + 1, "{out}");
+    let event = after.last().expect("single native cut event");
+    assert_eq!(event.kind, knives::ledger::Kind::Event);
+    assert_eq!(event.subject.as_deref(), Some(fixture.next));
+    assert_eq!(event.loss_references, [fixture.member.as_str()]);
+    assert!(records_lost(event, &fixture.member) && !records_dropped(event, &fixture.member));
+    assert!(event.parents.iter().any(|parent| parent.commit == fixture.replacement.as_str()));
+    assert!(!event.parents.iter().any(|parent| parent.commit == fixture.member.as_str()));
+    assert_eq!(
+        after.iter().filter(|event| event.text.starts_with("withdrew ")).count(),
+        before.iter().filter(|event| event.text.starts_with("withdrew ")).count(),
+        "automatic references emit no withdrawals"
+    );
+    assert_eq!(
+        event.evidence.iter().skip(1).map(String::as_str).collect::<Vec<_>>(),
+        event.parents.iter().map(|parent| parent.commit.as_str()).collect::<Vec<_>>(),
+        "the dated cut's exact evidence roles are its actual member parents"
+    );
+    let id = event.evidence.first().expect("cut identity");
+    s13_assert_refs_after_reap(fixture, &before_tips, &CommitId::new(id), &out);
+    let after_names = lab::visible_commits_and_bookmarks(&fixture.reader).1;
+    assert_ne!(after_names, names, "successful cut must name its new commit");
+    assert_eq!(
+        knives::jj::Repo::open(&fixture.reader)
+            .expect("recorded cut reader")
+            .resolve_commit(fixture.next)
+            .expect("new named cut"),
+        CommitId::new(id)
+    );
+}
+
+fn s13_assert_refusal(fixture: &SupersessionLab) {
+    let _raw_inputs = s14_raw_ledger(fixture);
+    let before = entries(&fixture.home);
+    let names = lab::visible_commits_and_bookmarks(&fixture.reader).1;
+    let output = supersession_release(
+        (&fixture.lab, &fixture.home),
+        &fixture.reader,
+        false,
+        &["cut", fixture.next, "--allow-loss", "cannot waive an unread reference"],
+    );
+    let out = both(&output);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(
+        fixture.writes.iter().any(|write| out.contains(write.short()))
+            && (out.contains("does not hold") || out.contains("fetch ")),
+        "{out}"
+    );
+    assert!(!out.to_ascii_lowercase().contains("supersed"), "{out}");
+    assert_eq!(entries(&fixture.home), before, "{out}");
+    assert_eq!(lab::visible_commits_and_bookmarks(&fixture.reader).1, names, "{out}");
+}
+
+fn s13_withdrawn_writes() {
+    let fixture = s13_lab(3, false);
+    let before = entries(&fixture.home).len();
+    for write in &fixture.writes {
+        s13_withdraw(&fixture, write);
+    }
+    let all = entries(&fixture.home);
+    assert_eq!(all.len(), before + fixture.writes.len());
+    for (event, write) in all[before..].iter().zip(&fixture.writes) {
+        assert_eq!(event.evidence, [write.as_str(), fixture.published.as_str()]);
+        assert_eq!(
+            knives::release_model::withdrawn_write(event, fixture.release),
+            Some(write.clone())
+        );
+    }
+    let registry = s13_registry(&fixture);
+    let baseline =
+        knives::release_model::CompositionBaseline::read(&all, &registry.repos["demo"], None);
+    assert_eq!(
+        baseline.listing_write(&fixture.member).expect("held listing after withdrawals").commit,
+        fixture.held
+    );
+    assert!(fixture.writes.iter().all(|write| !baseline.writes.iter()
+        .any(|active| active.commit == *write)));
+    s13_assert_success(&fixture, &[], None);
+}
+
+fn s13_duplicate_alias() {
+    let fixture = s13_lab(3, false);
+    let write = fixture.writes.last().expect("W3");
+    let ledger = knives::ledger::Ledger::at(lab::ledger_path(fixture.home.path()));
+    let mut event = supersession_event(&fixture.home, write);
+    ledger.append(&event).expect("duplicate genuine native event");
+    event.evidence[0] = write.short().to_owned();
+    ledger.append(&event).expect("legacy short alias of the same native event");
+    let all = entries(&fixture.home);
+    assert!(all.iter().any(|entry| entry.evidence.first() == Some(&write.as_str().to_owned())));
+    assert!(all.iter().any(|entry| entry.evidence.first() == Some(&write.short().to_owned())));
+    let full: std::collections::BTreeSet<_> =
+        knives::release_model::recorded_write_events(&all, fixture.release)
+            .map(|(_, recorded)| recorded.commit)
+            .filter(|id| id.as_str().len() == write.as_str().len()
+                && id.as_str().starts_with(write.short()))
+            .collect();
+    assert_eq!(full, std::collections::BTreeSet::from([write.clone()]));
+    s13_assert_success(&fixture, &fixture.writes, None);
+}
+
+fn s13_variant(id: &str) {
+    match id {
+        "chain-1" | "chain-2" | "chain-3" => {
+            let length = match id {
+                "chain-1" => 1,
+                "chain-2" => 2,
+                _ => 3,
+            };
+            let fixture = s13_lab(length, false);
+            assert_eq!(fixture.writes.len(), length);
+            s13_assert_success(&fixture, &fixture.writes, None);
+        }
+        "P-before-W" => s13_assert_refusal(&s13_lab(2, true)),
+        "P-withdrawn" => {
+            let fixture = s13_lab(3, false);
+            s13_withdraw(&fixture, &fixture.published);
+            let all = entries(&fixture.home);
+            assert!(knives::release_model::Withdrawn::read(&all)
+                .withdraws(fixture.release, &fixture.published));
+            assert!(!knives::release_model::recorded_write_events(&all, fixture.release)
+                .any(|(_, write)| write.commit == fixture.published));
+            s13_assert_refusal(&fixture);
+        }
+        "W-withdrawn" => s13_withdrawn_writes(),
+        "duplicate-alias" => s13_duplicate_alias(),
+        "s13-two-eligible-replacements" => {
+            let (fixture, old) = s13_two_replacements();
+            s13_assert_success(&fixture, &fixture.writes, Some(&old));
+        }
+        _ => panic!("unknown S13 manifest variant: {id}"),
+    }
+}
+
+fn s13_run_variants(scenario: &str, ids: &[&str], run: fn(&str)) {
+    let mut failures = Vec::new();
+    for id in ids {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(id))) {
+            Ok(()) => println!("PASS {scenario} {id}"),
+            Err(error) => {
+                let message = error
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| error.downcast_ref::<&str>().copied())
+                    .unwrap_or("native variant panicked without a string");
+                failures.push(format!("{id}: {message}"));
+            }
+        }
+    }
+    assert_eq!(failures, [] as [String; 0], "{scenario} native failures");
+}
+
+#[test]
+fn same_name_supersession_s13_chain_and_order_boundaries() {
+    s13_run_variants(
+        "S13",
+        &[
+            "chain-1",
+            "chain-2",
+            "chain-3",
+            "P-before-W",
+            "P-withdrawn",
+            "W-withdrawn",
+            "duplicate-alias",
+            "s13-two-eligible-replacements",
+        ],
+        s13_variant,
+    );
+}
+
+fn s14_note_path(fixture: &SupersessionLab, commit: &CommitId) -> std::path::PathBuf {
+    knives::ledger::Ledger::at(lab::ledger_path(fixture.home.path()))
+        .entry_reads()
+        .expect("native ledger paths")
+        .into_iter()
+        .find_map(|(path, entry)| {
+            let entry = entry.expect("native entry");
+            (entry.kind == knives::ledger::Kind::Note
+                && entry.subject.as_deref() == Some(fixture.release)
+                && entry.text.starts_with("record: published")
+                && entry.evidence == [commit.as_str()])
+                .then_some(path)
+        })
+        .expect("publication note for exact native P")
+}
+
+fn s14_raw_ledger(fixture: &SupersessionLab) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut files: Vec<_> = std::fs::read_dir(lab::ledger_path(fixture.home.path()))
+        .expect("list test-owned ledger")
+        .map(|entry| entry.expect("ledger directory entry").path())
+        .filter(|path| path.is_file())
+        .map(|path| {
+            let bytes = std::fs::read(&path).expect("capture raw ledger input");
+            println!("S13/S14 ledger {}:\n{}", path.display(), String::from_utf8_lossy(&bytes));
+            (path, bytes)
+        })
+        .collect();
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    files
+}
+
+/// Replace a test-owned path, keeping its exact original bytes or directory
+/// beside it. Restoration also runs during a caught variant panic.
+struct S14FilesystemFault {
+    path: std::path::PathBuf,
+    saved: std::path::PathBuf,
+    directory: bool,
+}
+
+impl S14FilesystemFault {
+    fn s14_install(path: std::path::PathBuf, directory: bool) -> Self {
+        let saved = path.with_file_name(format!(
+            "{}.s14-original",
+            path.file_name().expect("fault path name").to_string_lossy()
+        ));
+        assert!(!saved.exists());
+        std::fs::rename(&path, &saved).expect("save native fixture state");
+        if directory {
+            std::fs::create_dir(&path).expect("empty fixture object store");
+        } else {
+            std::fs::write(&path, "S14 deliberately unreadable native state\n")
+                .expect("replace test-owned path with invalid native input");
+        }
+        Self { path, saved, directory }
+    }
+}
+
+impl Drop for S14FilesystemFault {
+    fn drop(&mut self) {
+        if self.directory {
+            std::fs::remove_dir(&self.path).expect("remove empty replacement object store");
+        } else {
+            std::fs::remove_file(&self.path).expect("remove invalid fixture input");
+        }
+        std::fs::rename(&self.saved, &self.path).expect("restore exact native fixture state");
+    }
+}
+
+fn s14_objects(fixture: &SupersessionLab) -> std::path::PathBuf {
+    let result = supersession_tool(&fixture.reader, "git", &["rev-parse", "--git-path", "objects"]);
+    assert!(result.status.success(), "{}", both(&result));
+    let path = std::path::PathBuf::from(String::from_utf8(result.stdout).expect("object path").trim());
+    if path.is_absolute() { path } else { fixture.reader.join(path) }
+}
+
+fn s14_cut(fixture: &SupersessionLab) -> std::process::Output {
+    supersession_release(
+        (&fixture.lab, &fixture.home),
+        &fixture.reader,
+        false,
+        &["cut", fixture.next, "--allow-loss", "a read error grants no loss waiver"],
+    )
+}
+
+fn s14_assert_unchanged(
+    fixture: &SupersessionLab,
+    before: &[knives::ledger::Entry],
+    names: &str,
+    output: &std::process::Output,
+) {
+    let out = both(output);
+    assert!(!output.status.success(), "{out}");
+    assert_eq!(entries(&fixture.home), before, "{out}");
+    assert_eq!(lab::visible_commits_and_bookmarks(&fixture.reader).1, names, "{out}");
+}
+
+fn s14_ledger_failure(id: &str) {
+    let fixture = s13_lab(3, false);
+    let before = entries(&fixture.home);
+    let names = lab::visible_commits_and_bookmarks(&fixture.reader).1;
+    let path = if id == "corrupt-ledger" {
+        s14_note_path(&fixture, &fixture.published)
+    } else {
+        lab::ledger_path(fixture.home.path())
+    };
+    let fault = S14FilesystemFault::s14_install(path.clone(), false);
+    let error = knives::ledger::Ledger::at(lab::ledger_path(fixture.home.path()))
+        .read()
+        .expect_err("the real ledger read must fail");
+    println!("S14 native ledger cause: {error}");
+    let raw = (id == "corrupt-ledger").then(|| s14_raw_ledger(&fixture));
+    let output = s14_cut(&fixture);
+    let out = both(&output);
+    assert!(out.contains(&path.display().to_string()), "{out}");
+    if id == "corrupt-ledger" {
+        assert!(out.contains("not a ledger entry") || out.contains("frontmatter"), "{out}");
+        assert_eq!(s14_raw_ledger(&fixture), raw.expect("captured corrupt ledger"));
+    } else {
+        assert!(out.to_ascii_lowercase().contains("not a directory"), "{out}");
+        assert!(path.is_file());
+    }
+    drop(fault);
+    s14_assert_unchanged(&fixture, &before, &names, &output);
+}
+
+fn s14_known_object_failure() {
+    let fixture = s13_lab(3, false);
+    let before = entries(&fixture.home);
+    let raw = s14_raw_ledger(&fixture);
+    let names = lab::visible_commits_and_bookmarks(&fixture.reader).1;
+    let fault = S14FilesystemFault::s14_install(s14_objects(&fixture), true);
+    let opened = knives::jj::Repo::open(&fixture.reader).expect("index and native view remain readable");
+    let error = opened
+        .held_commit(fixture.published.as_str())
+        .expect_err("a known indexed object's store read fails, not absence");
+    assert!(matches!(error, knives::jj::JjError::Read { .. }), "{error}");
+    println!("S14 native known-object cause: {error}");
+    drop(opened);
+    let output = s14_cut(&fixture);
+    assert!(both(&output).to_ascii_lowercase().contains("object"), "{}", both(&output));
+    assert_eq!(s14_raw_ledger(&fixture), raw);
+    drop(fault);
+    s14_assert_unchanged(&fixture, &before, &names, &output);
+}
+
+fn s14_native_tag_view_failure() {
+    let fixture = s13_lab(3, false);
+    fixture.lab.jj_at(
+        &fixture.reader,
+        ["tag", "set", "s14-native-publication", "-r", fixture.published.as_str()],
+    );
+    let opened = knives::jj::Repo::open(&fixture.reader).expect("read native tag before fault");
+    assert_eq!(
+        opened.tags_on(&fixture.published).expect("native tag"),
+        ["s14-native-publication"]
+    );
+    drop(opened);
+    let before = entries(&fixture.home);
+    let raw = s14_raw_ledger(&fixture);
+    let names = lab::visible_commits_and_bookmarks(&fixture.reader).1;
+    // Tags are in the native view. There is no fallible per-tag I/O after
+    // loading it: this deliberately tests that view's ingestion, not an
+    // imaginary failure in tags_on's in-memory iterator.
+    let fault = S14FilesystemFault::s14_install(fixture.reader.join(".jj/repo/op_store/views"), false);
+    let error = knives::jj::Repo::open(&fixture.reader).expect_err("native tag view cannot be read");
+    println!("S14 native tag-containing view cause: {error}");
+    let output = s14_cut(&fixture);
+    let out = both(&output);
+    assert!(out.to_ascii_lowercase().contains("view"), "{out}");
+    assert!(!out.to_ascii_lowercase().contains("supersed"), "{out}");
+    assert_eq!(s14_raw_ledger(&fixture), raw);
+    drop(fault);
+    s14_assert_unchanged(&fixture, &before, &names, &output);
+}
+
+/// Create a real, held remote target separate from P. Its new loose object
+/// can fail independently while P's object, tag and note remain readable.
+fn s14_publish_target(fixture: &SupersessionLab) -> (CommitId, std::path::PathBuf) {
+    fixture.lab.jj_at(
+        &fixture.reader,
+        ["new", "-r", "main@origin", "-m", "native publish-state target"],
+    );
+    std::fs::write(fixture.reader.join("s14-target.txt"), "native publish target\n")
+        .expect("write native remote-target commit");
+    fixture.lab.jj_at(
+        &fixture.reader,
+        ["bookmark", "create", "s14/proof-target", "-r", "@"],
+    );
+    fixture.lab.jj_at(&fixture.reader, ["new", "-r", "main@origin"]);
+    let opened = knives::jj::Repo::open(&fixture.reader).expect("new native publish target");
+    let target = opened.resolve_commit("s14/proof-target").expect("target commit");
+    drop(opened);
+    let destination = format!("{}:refs/heads/{}", target.as_str(), fixture.release);
+    let push = supersession_tool(&fixture.reader, "git", &["push", "origin", &destination]);
+    assert!(push.status.success(), "{}", both(&push));
+    fixture.lab.jj_at(&fixture.reader, ["git", "fetch", "--remote", "origin"]);
+    let opened = knives::jj::Repo::open(&fixture.reader).expect("native fetched publish target");
+    assert_eq!(
+        opened.resolve_commit(&format!("{}@origin", fixture.release)).expect("exact-name ref"),
+        target
+    );
+    assert_eq!(opened.resolve_commit(fixture.release).expect("unchanged local R"), fixture.published);
+    assert_eq!(opened.held_commit(target.as_str()).expect("held target"), Some(target.clone()));
+    assert!(
+        !knives::commands::release::publish_remote_holds(&opened, &fixture.published, Some(&target))
+            .expect("independent target does not publish P")
+    );
+    let object = s14_objects(fixture).join(&target.as_str()[..2]).join(&target.as_str()[2..]);
+    assert!(object.is_file(), "new jj commit must have a loose native Git object: {}", object.display());
+    (target, object)
+}
+
+fn s14_publish_read_failure() {
+    let fixture = s13_lab(3, false);
+    let (target, object) = s14_publish_target(&fixture);
+    let before = entries(&fixture.home);
+    let raw = s14_raw_ledger(&fixture);
+    let names = lab::visible_commits_and_bookmarks(&fixture.reader).1;
+    let fault = S14FilesystemFault::s14_install(object, false);
+    let opened = knives::jj::Repo::open(&fixture.reader).expect("readable native view and P");
+    assert_eq!(
+        opened.held_commit(fixture.published.as_str()).expect("P object stays held"),
+        Some(fixture.published.clone())
+    );
+    assert!(opened.held_commit(target.as_str()).is_err());
+    assert!(opened.resolve_commit(&format!("{}@origin", fixture.release)).is_err());
+    assert!(
+        knives::commands::release::PublishedNotes::read(&before, fixture.release)
+            .note_publishes(&fixture.published)
+    );
+    drop(opened);
+    let output = s14_cut(&fixture);
+    let out = both(&output);
+    assert!(
+        out.to_ascii_lowercase().contains("object") || out.to_ascii_lowercase().contains("store"),
+        "{out}"
+    );
+    assert!(!out.contains("this repository does not hold that commit"), "failed read is not absence: {out}");
+    assert_eq!(s14_raw_ledger(&fixture), raw);
+    drop(fault);
+    s14_assert_unchanged(&fixture, &before, &names, &output);
+}
+
+fn s14_make_invalid_identity(fixture: &SupersessionLab, invalid: &str) {
+    let write = fixture.writes.last().expect("native absent listing");
+    if invalid == "ambiguous" {
+        let ledger = knives::ledger::Ledger::at(lab::ledger_path(fixture.home.path()));
+        let mut other = supersession_event(&fixture.home, write);
+        let suffix = if write.as_str().ends_with('0') { '1' } else { '0' };
+        other.evidence[0] = format!("{}{suffix}", &write.as_str()[..write.as_str().len() - 1]);
+        ledger.append(&other).expect("conflicting full identity in test-owned legacy event");
+        let mut alias = supersession_event(&fixture.home, write);
+        alias.evidence[0] = write.short().to_owned();
+        let path = ledger.append(&alias).expect("ambiguous short identity");
+        // Keep the native timestamp; sort the ambiguous alias after both
+        // full IDs at that instant so it is the actual selected listing.
+        let filename = path.file_name().expect("encoded entry name").to_string_lossy();
+        let (timestamp, _) = filename.rsplit_once('-').expect("native ledger suffix");
+        let newest = path.with_file_name(format!("{timestamp}-ffff.md"));
+        if newest != path {
+            assert!(!newest.exists(), "private fixture suffix must be unused");
+            std::fs::rename(path, newest).expect("order ambiguous alias after both full IDs");
+        }
+    } else {
+        change_evidence_event(&fixture.home, write, |event| {
+            event.evidence[0] = invalid.to_owned();
+        });
+    }
+}
+
+fn s14_invalid_identity() {
+    for invalid in ["", "not-a-commit", "ambiguous"] {
+        let fixture = s13_lab(3, false);
+        let write = fixture.writes.last().expect("native absent listing");
+        s14_make_invalid_identity(&fixture, invalid);
+        let all = entries(&fixture.home);
+        let registry = s13_registry(&fixture);
+        let baseline =
+            knives::release_model::CompositionBaseline::read(&all, &registry.repos["demo"], None);
+        let listing = baseline.listing_write(&fixture.member).expect("invalid listing is not erased");
+        if invalid == "ambiguous" {
+            assert_eq!(listing.commit.as_str(), write.short());
+            let full: std::collections::BTreeSet<_> = baseline.writes.iter()
+                .filter(|entry| entry.commit.as_str().len() == write.as_str().len()
+                    && entry.commit.as_str().starts_with(write.short()))
+                .map(|entry| &entry.commit)
+                .collect();
+            assert_eq!(full.len(), 2, "two distinct full IDs match the actual selected short W");
+        } else {
+            assert_eq!(listing.commit.as_str(), invalid);
+        }
+        let raw = s14_raw_ledger(&fixture);
+        let names = lab::visible_commits_and_bookmarks(&fixture.reader).1;
+        let output = s14_cut(&fixture);
+        let out = both(&output);
+        assert!(
+            if invalid == "ambiguous" {
+                out.to_ascii_lowercase().contains("ambiguous")
+                    || out.to_ascii_lowercase().contains("identity")
+            } else {
+                out.to_ascii_lowercase().contains("hex")
+                    || out.to_ascii_lowercase().contains("identity")
+                    || out.to_ascii_lowercase().contains("invalid")
+                    || out.to_ascii_lowercase().contains("malformed")
+            },
+            "{invalid:?}: invalid identity must fail as identity, not ordinary absence: {out}"
+        );
+        assert!(!out.contains("this repository does not hold that commit"), "{invalid:?}: {out}");
+        assert!(!out.to_ascii_lowercase().contains("supersed"), "{invalid:?}: {out}");
+        assert_eq!(s14_raw_ledger(&fixture), raw);
+        s14_assert_unchanged(&fixture, &all, &names, &output);
+    }
+}
+
+fn s14_retention_refs(fixture: &SupersessionLab) -> std::collections::BTreeSet<String> {
+    lab::git_output(
+        &fixture.lab.temp_origin(),
+        ["for-each-ref", "--format=%(refname) %(objectname)", "refs/knives/"],
+    )
+    .lines()
+    .map(str::to_owned)
+    .collect()
+}
+
+fn s14_assert_unrecorded_push(
+    fixture: &SupersessionLab,
+    before: &std::collections::BTreeSet<String>,
+    out: &str,
+) {
+    let after = s14_retention_refs(fixture);
+    let added: Vec<_> = after.difference(before).collect();
+    assert_eq!(added.len(), 1, "first pass must reach the real retention push: {out}");
+    let (reference, commit) = added[0].split_once(' ').expect("native retention ref and object");
+    assert!(reference.starts_with("refs/knives/cuts/"), "{reference}");
+    assert!(reference.ends_with(commit), "{reference}");
+    assert!(out.contains(reference), "{out}");
+    assert!(out.contains("no event records") && out.contains("moved no bookmark")
+        && out.contains("appended no event"), "{out}");
+    assert!(!entries(&fixture.home).iter().any(|event| {
+        event.kind.is_event() && event.evidence.first().is_some_and(|id| id == commit)
+    }), "pushed write must be unrecorded");
+}
+
+fn s14_shell_path(path: &std::path::Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+}
+
+fn s14_proof_change_hook(
+    fixture: &SupersessionLab,
+    marker: &std::path::Path,
+    id: &str,
+) -> String {
+    if id == "confirm-P-proof-removed" {
+        fixture.lab.jj_at(
+            &fixture.reader,
+            ["tag", "set", "s14-sole-P-proof", "-r", fixture.published.as_str()],
+        );
+        std::fs::remove_file(s14_note_path(fixture, &fixture.published))
+            .expect("sole proof for this variant is the real native local tag");
+        let opened = knives::jj::Repo::open(&fixture.reader).expect("sole native tag proof");
+        assert_eq!(opened.tags_on(&fixture.published).expect("P's only tag"), ["s14-sole-P-proof"]);
+        assert!(!knives::commands::release::PublishedNotes::read(&entries(&fixture.home), fixture.release)
+            .note_publishes(&fixture.published));
+        lab::jj_once_from_hook(&fixture.reader, marker, "tag delete s14-sole-P-proof")
+    } else {
+        // Only the real CLI writes this independent publication note. W
+        // remains absent: a note is evidence, never an imported object.
+        format!(
+            "touch {marker}; (unset GIT_DIR GIT_QUARANTINE_PATH GIT_OBJECT_DIRECTORY \
+             GIT_ALTERNATE_OBJECT_DIRECTORIES; cd {reader} && {binary} --text notch \
+             {release} --repo demo -m 'record: published W during retention push' \
+             --evidence {write}) || exit 1",
+            marker = s14_shell_path(marker),
+            reader = s14_shell_path(&fixture.reader),
+            binary = s14_shell_path(&lab::knives_binary()),
+            release = fixture.release,
+            write = fixture.writes.last().expect("W3").as_str(),
+        )
+    }
+}
+
+fn s14_confirm_note_change(id: &str) {
+    let fixture = s13_lab(3, false);
+    let marker = fixture.lab.temp_path().join("s14-confirmation-hook");
+    let body = s14_proof_change_hook(&fixture, &marker, id);
+    let mut expected = entries(&fixture.home);
+    let _hook = lab::take_knives_refs_after(&fixture.lab.temp_origin(), &body);
+    let names = lab::visible_commits_and_bookmarks(&fixture.reader).1;
+    let retained = s14_retention_refs(&fixture);
+    let output = s14_cut(&fixture);
+    let out = both(&output);
+    assert!(marker.is_file(), "valid first pass must reach pre-receive hook: {out}");
+    if id == "confirm-W-published" {
+        let all = entries(&fixture.home);
+        let added: Vec<_> = all.iter().filter(|entry| !expected.contains(entry)).collect();
+        assert_eq!(added.len(), 1, "{out}");
+        assert_eq!(added[0].kind, knives::ledger::Kind::Note);
+        assert_eq!(added[0].evidence, [fixture.writes.last().expect("W3").as_str()]);
+        assert!(knives::commands::release::PublishedNotes::read(&all, fixture.release)
+            .note_publishes(fixture.writes.last().expect("W3")));
+        expected.push(added[0].clone());
+        expected.sort_by(|left, right| left.ts.cmp(&right.ts));
+        assert_eq!(
+            knives::jj::Repo::open(&fixture.reader).expect("reader after note")
+                .held_commit(fixture.writes.last().expect("W3").as_str()).expect("absent W"),
+            None
+        );
+    } else {
+        assert!(!knives::commands::release::PublishedNotes::read(&entries(&fixture.home), fixture.release)
+            .note_publishes(&fixture.published));
+        assert_eq!(
+            knives::jj::Repo::open(&fixture.reader).expect("reader after proof removal")
+                .tags_on(&fixture.published).expect("native tag state after hook"),
+            [] as [String; 0]
+        );
+    }
+    s14_assert_unchanged(&fixture, &expected, &names, &output);
+    assert!(out.contains("the fork changed while"), "{out}");
+    s14_assert_unrecorded_push(&fixture, &retained, &out);
+}
+
+fn s14_assert_required_read_fault(fixture: &SupersessionLab, target: &CommitId) {
+    let opened = knives::jj::Repo::open(&fixture.reader).expect("native view remains readable");
+    assert_eq!(
+        opened.held_commit(fixture.published.as_str()).expect("P still held"),
+        Some(fixture.published.clone())
+    );
+    assert_eq!(
+        opened.tags_on(&fixture.published).expect("P's positive tag"),
+        ["s14-second-positive-proof"]
+    );
+    assert!(
+        knives::commands::release::PublishedNotes::read(&entries(&fixture.home), fixture.release)
+            .note_publishes(&fixture.published)
+    );
+    assert!(
+        opened.held_commit(target.as_str()).is_err(),
+        "required publish object must really fail"
+    );
+}
+
+fn s14_confirm_required_read_failure() {
+    let fixture = s13_lab(3, false);
+    let (target, object) = s14_publish_target(&fixture);
+    fixture.lab.jj_at(
+        &fixture.reader,
+        ["tag", "set", "s14-second-positive-proof", "-r", fixture.published.as_str()],
+    );
+    let before = entries(&fixture.home);
+    let raw = s14_raw_ledger(&fixture);
+    let names = lab::visible_commits_and_bookmarks(&fixture.reader).1;
+    let retained = s14_retention_refs(&fixture);
+    let saved = object.with_extension("s14-original");
+    let marker = fixture.lab.temp_path().join("s14-required-read-failed");
+    let _hook = lab::take_knives_refs_after(
+        &fixture.lab.temp_origin(),
+        &format!(
+            "touch {}; mv -- {} {}; printf 'S14 corrupt required publish object\\n' > {}",
+            s14_shell_path(&marker), s14_shell_path(&object),
+            s14_shell_path(&saved), s14_shell_path(&object),
+        ),
+    );
+    let output = s14_cut(&fixture);
+    let out = both(&output);
+    assert!(marker.is_file(), "valid first pass must reach its retention push: {out}");
+    s14_assert_required_read_fault(&fixture, &target);
+    std::fs::remove_file(&object).expect("remove corrupted target object");
+    std::fs::rename(&saved, &object).expect("restore native target object");
+    s14_assert_unchanged(&fixture, &before, &names, &output);
+    assert_eq!(s14_raw_ledger(&fixture), raw);
+    assert!(out.contains("stopped on an error after") && !out.contains("the fork changed while"),
+        "a read error is not a changed answer: {out}");
+    assert!(out.to_ascii_lowercase().contains("object") || out.to_ascii_lowercase().contains("store"),
+        "{out}");
+    s14_assert_unrecorded_push(&fixture, &retained, &out);
+}
+
+fn s14_assert_fallback_inputs(fixture: &SupersessionLab, old: &CommitId) {
+    let opened = knives::jj::Repo::open(&fixture.reader).expect("unchanged fallback objects");
+    for replacement in [old, &fixture.published] {
+        assert_eq!(
+            opened.held_commit(replacement.as_str()).expect("held P"),
+            Some(replacement.clone())
+        );
+        let event = supersession_event(&fixture.home, replacement);
+        assert!(!event.evidence.iter().any(|id| id == fixture.member.as_str()));
+        assert_eq!(event.loss_references, [] as [String; 0]);
+    }
+    assert_supersession_alpha_loss(&opened, &fixture.member, &fixture.replacement);
+    let all = entries(&fixture.home);
+    let registry = s13_registry(fixture);
+    let baseline =
+        knives::release_model::CompositionBaseline::read(&all, &registry.repos["demo"], None);
+    assert_eq!(
+        baseline.listing_write(&fixture.member).expect("same W").commit,
+        *fixture.writes.last().expect("W3")
+    );
+    assert_eq!(
+        baseline.listing_write_before(&fixture.member, &fixture.writes[0])
+            .expect("same effective older H").commit,
+        fixture.held
+    );
+}
+
+fn s14_confirm_replacement_changes() {
+    let (fixture, old) = s13_two_replacements();
+    let first = s13_assert_loss_refusal(&fixture);
+    assert_supersession_evidence(&first, &fixture);
+    let note = s14_note_path(&fixture, &fixture.published);
+    let mut expected = entries(&fixture.home);
+    expected.retain(|entry| !(entry.kind == knives::ledger::Kind::Note
+        && entry.subject.as_deref() == Some(fixture.release)
+        && entry.evidence == [fixture.published.as_str()]));
+    let marker = fixture.lab.temp_path().join("s14-newest-proof-removed");
+    // As in the existing correction race, this real publish-remote
+    // pre-receive hook changes input only while the fork lock is released.
+    let _hook = lab::take_knives_refs_after(
+        &fixture.lab.temp_origin(),
+        &format!("touch {}; rm -- {}", s14_shell_path(&marker), s14_shell_path(&note)),
+    );
+    s14_assert_fallback_inputs(&fixture, &old);
+    let names = lab::visible_commits_and_bookmarks(&fixture.reader).1;
+    let retained = s14_retention_refs(&fixture);
+    let output = s14_cut(&fixture);
+    let out = both(&output);
+    assert!(marker.is_file(), "first pass must reach its real retention push: {out}");
+    let all = entries(&fixture.home);
+    let notes = knives::commands::release::PublishedNotes::read(&all, fixture.release);
+    assert!(notes.note_publishes(&old), "P_old's independent proof stays positive");
+    assert!(!notes.note_publishes(&fixture.published));
+    s14_assert_fallback_inputs(&fixture, &old);
+    for write in &fixture.writes {
+        assert!(out.lines().any(|line| line.to_ascii_lowercase().contains("supersed")
+            && line.contains(write.short()) && line.contains(fixture.release)
+            && line.contains(old.short()) && !line.contains(fixture.published.short())),
+            "confirmation must still qualify through P_old: {out}");
+    }
+    s14_assert_unchanged(&fixture, &expected, &names, &output);
+    assert!(out.contains("the fork changed while"), "{out}");
+    assert!(out.to_ascii_lowercase().contains("supersession"),
+        "only the selected supersession fact changes, not H, losses or proposed event: {out}");
+    for unchanged in [
+        "the write's parents changed",
+        "the write's tree changed",
+        "the write's message changed",
+        "the cut event changed",
+    ] {
+        assert!(!out.contains(unchanged), "only supersession evidence changes: {out}");
+    }
+    s14_assert_unrecorded_push(&fixture, &retained, &out);
+}
+
+fn s14_variant(id: &str) {
+    match id {
+        "corrupt-ledger" | "unreadable-ledger" => s14_ledger_failure(id),
+        "known-object-store-failure" => s14_known_object_failure(),
+        "tag-read-failure" => s14_native_tag_view_failure(),
+        "publish-read-failure" => s14_publish_read_failure(),
+        "invalid-recorded-identity" => s14_invalid_identity(),
+        "confirm-P-proof-removed" | "confirm-W-published" => s14_confirm_note_change(id),
+        "confirm-read-fails-with-proof" => s14_confirm_required_read_failure(),
+        "s14-second-pass-replacement-changes" => s14_confirm_replacement_changes(),
+        _ => panic!("unknown S14 manifest variant: {id}"),
+    }
+}
+
+#[test]
+fn same_name_supersession_s14_operational_failures() {
+    s13_run_variants(
+        "S14",
+        &[
+            "corrupt-ledger",
+            "unreadable-ledger",
+            "known-object-store-failure",
+            "tag-read-failure",
+            "publish-read-failure",
+            "invalid-recorded-identity",
+            "confirm-P-proof-removed",
+            "confirm-W-published",
+            "confirm-read-fails-with-proof",
+            "s14-second-pass-replacement-changes",
+        ],
+        s14_variant,
+    );
+}
+
+// ---- BET-2661 S6 S7 S8 S9 ----
+
+fn s06_variants(scenario: &str, variants: &[&str], run: fn(&str)) {
+    let mut failures = Vec::new();
+    for &variant in variants {
+        match std::panic::catch_unwind(|| run(variant)) {
+            Ok(()) => println!("PASS {scenario} {variant}"),
+            Err(error) => {
+                let message = error
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| error.downcast_ref::<&str>().copied())
+                    .unwrap_or("native variant panicked without a string");
+                failures.push(format!("{variant}: {message}"));
+            }
+        }
+    }
+    assert_eq!(
+        failures,
+        [] as [String; 0],
+        "{scenario} native failures:\n{}",
+        failures.join("\n")
+    );
+}
+
+fn s06_note(
+    (lab, home): (&Lab, &tempfile::TempDir),
+    directory: &std::path::Path,
+    (repo, release): (&str, &str),
+    evidence: Option<&str>,
+) {
+    let mut args = vec![
+        "--text",
+        "notch",
+        release,
+        "--repo",
+        repo,
+        "-m",
+        "record: published native publication-boundary fixture",
+    ];
+    if let Some(evidence) = evidence {
+        args.extend(["--evidence", evidence]);
+    }
+    let output = lab::knives_command(directory, home.path(), lab.temp_path(), &args)
+        .output()
+        .expect("write publication note through the real CLI");
+    supersession_output(&args, &output);
+    assert!(output.status.success(), "native note: {}", both(&output));
+}
+
+fn s06_ledger_bytes(home: &tempfile::TempDir) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut files: Vec<_> = knives::ledger::Ledger::at(lab::ledger_path(home.path()))
+        .entry_reads()
+        .expect("read native ledger paths")
+        .into_iter()
+        .map(|(path, entry)| {
+            entry.expect("read ordinary encoded ledger entry");
+            let bytes = std::fs::read(&path).expect("read encoded ledger bytes");
+            println!("ledger {}:\n{}", path.display(), String::from_utf8_lossy(&bytes));
+            (path, bytes)
+        })
+        .collect();
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    files
+}
+
+struct S06Snapshot {
+    entries: Vec<knives::ledger::Entry>,
+    bytes: Vec<(std::path::PathBuf, Vec<u8>)>,
+    names: String,
+}
+
+fn s06_snapshot(home: &tempfile::TempDir, directory: &std::path::Path) -> S06Snapshot {
+    S06Snapshot {
+        entries: entries(home),
+        bytes: s06_ledger_bytes(home),
+        names: lab::visible_commits_and_bookmarks(directory).1,
+    }
+}
+
+fn s06_unchanged(
+    snapshot: &S06Snapshot,
+    (home, directory): (&tempfile::TempDir, &std::path::Path),
+    release: &str,
+    writes: &[CommitId],
+) {
+    let after = entries(home);
+    assert_eq!(after, snapshot.entries, "refusal appended an event");
+    assert_eq!(s06_ledger_bytes(home), snapshot.bytes, "ledger bytes changed");
+    assert_eq!(
+        lab::visible_commits_and_bookmarks(directory).1,
+        snapshot.names,
+        "refusal moved a named ref"
+    );
+    let withdrawn = knives::release_model::Withdrawn::read(&after);
+    for write in writes {
+        assert!(!withdrawn.withdraws(release, write), "withdrew {release} {write}");
+    }
+}
+
+fn s06_entry(fixture: &SupersessionLab) -> knives::config::RepoEntry {
+    let registry: knives::config::Registry = toml::from_str(
+        &std::fs::read_to_string(fixture.home.path().join("repos.toml")).expect("native registry"),
+    )
+    .expect("parse native registry");
+    let entry = registry.repos["demo"].clone();
+    if fixture.series {
+        entry.for_series("same-name").expect("same-name series")
+    } else {
+        entry
+    }
+}
+
+fn s06_assert_listing(fixture: &SupersessionLab) {
+    let opened = knives::jj::Repo::open(&fixture.reader).expect("native publication reader");
+    let all = entries(&fixture.home);
+    let entry = s06_entry(fixture);
+    let baseline = knives::release_model::CompositionBaseline::read(&all, &entry, None);
+    let listing = baseline.listing_write(&fixture.member).expect("W lists M");
+    assert_eq!(
+        listing.commit,
+        *fixture.writes.last().expect("absent newest listing")
+    );
+    assert_eq!(listing.name, fixture.release);
+    assert!(baseline.stand_in(&opened, listing).expect("stand-in").is_none());
+    for write in &fixture.writes {
+        assert_eq!(opened.held_commit(write.as_str()).expect("W index"), None);
+    }
+    for commit in [&fixture.published, &fixture.held, &fixture.member] {
+        assert_eq!(
+            opened.held_commit(commit.as_str()).expect("held fixture object"),
+            Some(commit.clone())
+        );
+    }
+    assert_eq!(
+        baseline.newest_write.as_ref().expect("held newest P").commit,
+        fixture.published
+    );
+    assert_ne!(listing.commit, fixture.published);
+    assert_supersession_alpha_loss(&opened, &fixture.member, &fixture.published);
+}
+
+fn s06_refuse_unread(fixture: &SupersessionLab) -> String {
+    s06_assert_listing(fixture);
+    let before = s06_snapshot(&fixture.home, &fixture.reader);
+    let output = supersession_release(
+        (&fixture.lab, &fixture.home),
+        &fixture.reader,
+        fixture.series,
+        &[
+            "cut",
+            fixture.next,
+            "--allow-loss",
+            "a reason cannot waive unread publication evidence",
+        ],
+    );
+    let out = both(&output);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    for identity in [
+        fixture.release,
+        fixture.member.short(),
+        fixture.writes.last().expect("W").short(),
+    ] {
+        assert!(out.contains(identity), "missing {identity}: {out}");
+    }
+    assert!(
+        out.contains("this repository does not hold that commit")
+            || (out.contains("published") && out.contains("refus")),
+        "must refuse the real unread or independently published W: {out}"
+    );
+    assert!(
+        out.contains("fetch") || out.contains("published"),
+        "must name W's actual cause and remedy: {out}"
+    );
+    assert!(!out.to_ascii_lowercase().contains("supersed"), "{out}");
+    s06_unchanged(
+        &before,
+        (&fixture.home, &fixture.reader),
+        fixture.release,
+        &fixture.writes,
+    );
+    out
+}
+
+fn s06_unpublished_variant(variant: &str) {
+    let fixture = supersession_lab(false, SupersessionPublication::None, false);
+    let evidence = match variant {
+        "unpublished" | "empty-note" => None,
+        "note-6" => Some(&fixture.published.as_str()[..6]),
+        "malformed-note" => Some("not-a-hex-commit"),
+        _ => panic!("unknown S6 variant"),
+    };
+    if variant != "unpublished" {
+        // An empty evidence vector is a native note with no --evidence.
+        // The CLI deliberately refuses a blank --evidence argument.
+        s06_note(
+            (&fixture.lab, &fixture.home),
+            &fixture.reader,
+            ("demo", fixture.release),
+            evidence,
+        );
+        let all = entries(&fixture.home);
+        let note = all.last().expect("real publication note");
+        assert_eq!(note.kind, knives::ledger::Kind::Note);
+        assert_eq!(note.subject.as_deref(), Some(fixture.release));
+        assert_eq!(
+            note.evidence,
+            evidence.into_iter().map(str::to_owned).collect::<Vec<_>>()
+        );
+    }
+    let all = entries(&fixture.home);
+    let notes = knives::commands::release::PublishedNotes::read(&all, fixture.release);
+    let opened = knives::jj::Repo::open(&fixture.reader).expect("unpublished reader");
+    assert!(!notes.note_publishes(&fixture.published));
+    assert!(
+        !notes
+            .tag_or_note_publishes(&opened, &fixture.published)
+            .expect("read native P proofs")
+    );
+    assert_eq!(
+        opened
+            .bookmark_tips()
+            .expect("native bookmark targets")
+            .get(&knives::ids::BookmarkRef::Remote {
+                branch: knives::ids::BranchName::new(fixture.release),
+                remote: knives::ids::RemoteName::new("origin"),
+            }),
+        None
+    );
+    let out = s06_refuse_unread(&fixture);
+    assert!(out.contains("this repository does not hold that commit"), "{out}");
+    assert!(out.contains("fetch"), "{out}");
+}
+
+#[test]
+fn same_name_supersession_s06_unpublished_replacement_refuses() {
+    s06_variants(
+        "S6",
+        &["unpublished", "empty-note", "note-6", "malformed-note"],
+        s06_unpublished_variant,
+    );
+}
+
+fn s07_other_name(fixture: &SupersessionLab) {
+    // P is already held and recorded later than W on R. Its sole positive
+    // publication proof is a real note on the later-spelled R2. No R2
+    // bookmark redirects the measured command away from R's unread W.
+    let other = "release/same-name/2026-08-07";
+    s06_note(
+        (&fixture.lab, &fixture.home),
+        &fixture.reader,
+        ("demo", other),
+        Some(fixture.published.as_str()),
+    );
+    let all = entries(&fixture.home);
+    let opened = knives::jj::Repo::open(&fixture.reader).expect("other-name note reader");
+    let entry = s06_entry(fixture);
+    let scheme = entry.release_scheme();
+    assert!(scheme.cut_key(other) > scheme.cut_key(fixture.release));
+    let baseline = knives::release_model::CompositionBaseline::read(&all, &entry, None);
+    let position = |commit: &CommitId| {
+        baseline
+            .writes
+            .iter()
+            .position(|write| write.commit == *commit)
+            .expect("active recorded write on exact R")
+    };
+    for write in &fixture.writes {
+        assert!(position(&fixture.published) < position(write));
+    }
+    assert!(
+        knives::commands::release::PublishedNotes::read(&all, other)
+            .note_publishes(&fixture.published)
+    );
+    let exact = knives::commands::release::PublishedNotes::read(&all, fixture.release);
+    assert!(!exact.note_publishes(&fixture.published));
+    assert_eq!(
+        knives::release_model::recorded_write_events(&all, other).count(),
+        0,
+        "R2 supplies only publication evidence, never the composition in hand"
+    );
+    assert_eq!(
+        opened.tips_of(other),
+        [] as [(knives::ids::BookmarkRef, CommitId); 0],
+        "R2 must not redirect the CLI"
+    );
+    assert!(
+        opened.resolve_commit(&format!("{}@origin", fixture.release)).is_err(),
+        "there is no exact-R publish ref"
+    );
+    assert_eq!(
+        opened.tags_on(&fixture.published).expect("P has no tag"),
+        [] as [String; 0]
+    );
+    let refs = supersession_tool(&fixture.reader, "git", &["show-ref", "--heads", "--tags"]);
+    assert!(refs.status.success(), "{}", both(&refs));
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "two real repositories share one registry but keep separate native ledgers and publication proofs"
+)]
+fn s07_other_repository(fixture: &SupersessionLab) {
+    use std::fmt::Write as _;
+    let other = Lab::new();
+    other.origin_at_forge_url("https://forge.invalid/acme/other.git");
+    other.branch("feat/foreign", "foreign.txt", "another repository\n");
+    let path = fixture.home.path().join("repos.toml");
+    let mut source = std::fs::read_to_string(&path).expect("shared registry");
+    writeln!(
+        source,
+        "\n[repos.other]\nupstream = \"{}\"\norigin = \"https://forge.invalid/acme/other.git\"",
+        other.upstream.display()
+    )
+    .expect("format the other repository's registry entry");
+    std::fs::write(path, source).expect("register the second native repository");
+    let args = ["--text", "release", "--repo", "other", "cut", fixture.release];
+    let cut = lab::knives_command(
+        other.work_path(),
+        fixture.home.path(),
+        other.temp_path(),
+        &args,
+    )
+    .output()
+    .expect("cut the same R in the other repository");
+    supersession_output(&args, &cut);
+    assert!(cut.status.success(), "other repository setup: {}", both(&cut));
+    other.push_branch(fixture.release);
+    let published = commit_at(&other, fixture.release);
+    s06_note(
+        (&other, &fixture.home),
+        other.work_path(),
+        ("other", fixture.release),
+        Some(published.as_str()),
+    );
+    let registry: knives::config::Registry = toml::from_str(
+        &std::fs::read_to_string(fixture.home.path().join("repos.toml")).expect("registry"),
+    )
+    .expect("parse both repository identities");
+    let foreign_path = fixture
+        .home
+        .path()
+        .join("ledger")
+        .join(registry.repos["other"].upstream_name("other").as_str());
+    assert_ne!(foreign_path, lab::ledger_path(fixture.home.path()));
+    let foreign = knives::ledger::Ledger::at(foreign_path)
+        .read()
+        .expect("other repository's native ledger")
+        .entries;
+    assert!(
+        knives::release_model::recorded_write_events(&foreign, fixture.release)
+            .any(|(_, write)| write.commit == published)
+    );
+    assert!(
+        knives::commands::release::PublishedNotes::read(&foreign, fixture.release)
+            .note_publishes(&published)
+    );
+    let opened = knives::jj::Repo::open(other.work_path()).expect("foreign native repository");
+    assert_eq!(
+        opened.resolve_commit(&format!("{}@origin", fixture.release)).expect("foreign publication"),
+        published
+    );
+    let own = entries(&fixture.home);
+    let notes = knives::commands::release::PublishedNotes::read(&own, fixture.release);
+    assert!(!notes.note_publishes(&published));
+    assert!(!notes.note_publishes(&fixture.published));
+    assert_eq!(
+        knives::jj::Repo::open(&fixture.reader)
+            .expect("isolated reader")
+            .held_commit(published.as_str())
+            .expect("foreign object absence"),
+        None
+    );
+    let refs = supersession_tool(other.work_path(), "git", &["show-ref", "--heads", "--tags"]);
+    assert!(refs.status.success(), "{}", both(&refs));
+}
+
+fn s07_isolation_variant(variant: &str) {
+    let fixture = supersession_lab(
+        variant == "other-release-name",
+        SupersessionPublication::None,
+        false,
+    );
+    match variant {
+        "other-release-name" => s07_other_name(&fixture),
+        "other-repository" => s07_other_repository(&fixture),
+        _ => panic!("unknown S7 variant"),
+    }
+    let out = s06_refuse_unread(&fixture);
+    assert!(out.contains("this repository does not hold that commit"), "{out}");
+    assert!(out.contains("fetch"), "{out}");
+}
+
+#[test]
+fn same_name_supersession_s07_name_isolation() {
+    s06_variants(
+        "S7",
+        &["other-release-name", "other-repository"],
+        s07_isolation_variant,
+    );
+}
+
+fn s08_block_on<F: Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    loop {
+        if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut context) {
+            return value;
+        }
+        std::thread::yield_now();
+    }
+}
+
+fn s08_native_repo(directory: &std::path::Path) -> std::sync::Arc<jj_lib::repo::ReadonlyRepo> {
+    let settings = jj_lib::settings::UserSettings::from_config(
+        jj_lib::config::StackedConfig::with_defaults(),
+    )
+    .expect("native jj settings");
+    let loader = jj_lib::repo::RepoLoader::init_from_file_system(
+        &settings,
+        &directory.join(".jj/repo"),
+        &jj_lib::default_backend_factories::default_backend_factories(),
+    )
+    .expect("load the pinned native jj repository");
+    s08_block_on(loader.load_at_head()).expect("read the native operation head")
+}
+
+fn s08_tag_target(directory: &std::path::Path, name: &str, target: &CommitId) {
+    let opened = s08_native_repo(directory);
+    let id = jj_lib::backend::CommitId::try_from_hex(target.as_str()).expect("real full W id");
+    let mut transaction = opened.start_transaction();
+    transaction.repo_mut().set_local_tag_target(
+        jj_lib::ref_name::RefName::new(name),
+        jj_lib::op_store::RefTarget::normal(id.clone()),
+    );
+    let committed = s08_block_on(transaction.commit("S8 native tag view at recorded W"))
+        .expect("commit a native jj tag target without importing its missing object");
+    assert_eq!(
+        committed.view().get_local_tag(jj_lib::ref_name::RefName::new(name)).as_normal(),
+        Some(&id)
+    );
+    assert_eq!(
+        s08_native_repo(directory)
+            .view()
+            .get_local_tag(jj_lib::ref_name::RefName::new(name))
+            .as_normal(),
+        Some(&id),
+        "the persisted native snapshot, not a failed git import, names W"
+    );
+    println!("native tag {name} -> {target}");
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "each fixed-branch control proves the distinct publication relationship before requesting a real correction"
+)]
+fn s08_held_variant(variant: &str) {
+    use knives::jj::LocalAbandonment;
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let member = commit_at(&lab, "feat/alpha");
+    let home = fixed_home(&lab);
+    let cut = supersession_release((&lab, &home), lab.work_path(), false, &["cut"]);
+    assert!(cut.status.success(), "W setup: {}", both(&cut));
+    let write = commit_at(&lab, "integration");
+    let mut rewrite = None;
+    match variant {
+        "equal-write" => {}
+        "ancestor" => {
+            lab.branch("feat/beta", "beta.txt", "beta\n");
+            compose(&lab, &[write.as_str(), "feat/beta"], |_| {});
+        }
+        "same-change" | "standing-rewrite" => {
+            lab.jj_work(["describe", "-r", "integration", "-m", "published rewrite of W"]);
+            rewrite = Some(commit_at(&lab, "integration"));
+            if variant == "standing-rewrite" {
+                lab.branch("feat/beta", "beta.txt", "beta\n");
+                compose(
+                    &lab,
+                    &[rewrite.as_ref().expect("standing rewrite").as_str(), "feat/beta"],
+                    |_| {},
+                );
+            }
+        }
+        "held-tag-only" | "held-note-only" => {
+            lab.branch("feat/beta", "beta.txt", "beta\n");
+            compose(&lab, &["feat/alpha", "feat/beta"], |_| {});
+            lab.jj_work(["abandon", write.as_str()]);
+        }
+        _ => panic!("unknown held S8 variant"),
+    }
+    let published = publish(&lab);
+    if variant == "held-tag-only" {
+        // The pinned transaction API adds only the native tag target; it
+        // does not resurrect an abandoned W as a visible head.
+        s08_tag_target(lab.work_path(), "s08-independent-W", &write);
+    } else if variant == "held-note-only" {
+        s06_note(
+            (&lab, &home),
+            lab.work_path(),
+            ("demo", "integration"),
+            Some(write.as_str()),
+        );
+    }
+    let all = entries(&home);
+    let newest = knives::release_model::recorded_write_events(&all, "integration")
+        .next()
+        .expect("newest native W")
+        .1;
+    assert_eq!(newest.commit, write, "must not reach the newest-only guard");
+    let opened = knives::jj::Repo::open(lab.work_path()).expect("published W control");
+    for commit in [&write, &published, &member] {
+        assert_eq!(
+            opened.held_commit(commit.as_str()).expect("held control object"),
+            Some(commit.clone())
+        );
+        let observed = supersession_tool(
+            lab.work_path(),
+            "jj",
+            &["log", "--no-graph", "-r", commit.as_str(), "-T", "commit_id"],
+        );
+        assert!(observed.status.success(), "{}", both(&observed));
+        assert_eq!(String::from_utf8_lossy(&observed.stdout).trim(), commit.as_str());
+    }
+    assert_eq!(opened.resolve_commit("integration").expect("in hand"), published);
+    assert_eq!(opened.resolve_commit("integration@origin").expect("publish ref"), published);
+    let notes = knives::commands::release::PublishedNotes::read(&all, "integration");
+    match variant {
+        "equal-write" => assert_eq!(write, published),
+        "ancestor" => {
+            assert_ne!(write, published);
+            assert!(opened.is_ancestor(&write, &published).expect("published ancestry"));
+        }
+        "same-change" => {
+            assert_ne!(write, published);
+            assert!(!opened.is_ancestor(&write, &published).expect("not ancestry"));
+            assert_eq!(
+                opened.change_id_of(write.as_str()).expect("W change"),
+                opened.change_id_of(published.as_str()).expect("P change")
+            );
+        }
+        "standing-rewrite" => {
+            let rewrite = rewrite.as_ref().expect("published standing rewrite");
+            assert!(!opened.is_ancestor(&write, &published).expect("not ancestry"));
+            assert_ne!(
+                opened.change_id_of(write.as_str()).expect("W change"),
+                opened.change_id_of(published.as_str()).expect("P change")
+            );
+            assert!(
+                opened
+                    .standing_rewrites_of(&write)
+                    .expect("standing rewrites")
+                    .contains(rewrite)
+            );
+            assert!(
+                opened
+                    .is_ancestor(rewrite, &published)
+                    .expect("P holds standing rewrite")
+            );
+        }
+        "held-tag-only" | "held-note-only" => {
+            assert!(!opened.is_ancestor(&write, &published).expect("P does not hold W"));
+            assert_ne!(
+                opened.change_id_of(write.as_str()).expect("W change"),
+                opened.change_id_of(published.as_str()).expect("unrelated P change")
+            );
+            assert_eq!(
+                opened.standing_rewrites_of(&write).expect("no rewrite"),
+                [] as [CommitId; 0]
+            );
+            assert_eq!(
+                opened.local_abandonment(&write).expect("native abandoned W"),
+                LocalAbandonment::Abandoned,
+                "must not refuse at the live-local guard"
+            );
+            assert_eq!(
+                notes.note_publishes(&write),
+                variant == "held-note-only"
+            );
+            assert_eq!(
+                opened.tags_on(&write).expect("independent native tags"),
+                if variant == "held-tag-only" {
+                    vec!["s08-independent-W".to_owned()]
+                } else {
+                    Vec::new()
+                }
+            );
+        }
+        _ => panic!("unknown held S8 invariant"),
+    }
+    let refs = supersession_tool(lab.work_path(), "git", &["show-ref", "--heads", "--tags"]);
+    assert!(refs.status.success(), "{}", both(&refs));
+    drop(opened);
+    let before = s06_snapshot(&home, lab.work_path());
+    let output = supersession_release(
+        (&lab, &home),
+        lab.work_path(),
+        false,
+        &["cut", "--corrects", write.as_str()],
+    );
+    let out = both(&output);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    for identity in ["integration", write.short()] {
+        assert!(out.contains(identity), "{out}");
+    }
+    assert!(out.contains("published"), "must reach publication protection: {out}");
+    if matches!(variant, "equal-write" | "ancestor" | "same-change" | "standing-rewrite") {
+        assert!(out.contains(published.short()), "{out}");
+        assert!(
+            out.contains("holds that write or a rewrite of it"),
+            "must mirror the published_holds correction control: {out}"
+        );
+    } else {
+        assert!(
+            out.contains("tag") || out.contains("note") || out.contains("record:"),
+            "must identify W's independent publication proof: {out}"
+        );
+    }
+    for wrong_cause in [
+        "withdraws only that one",
+        "still visible",
+        "does not hold that commit",
+        "never visible",
+    ] {
+        assert!(!out.contains(wrong_cause), "wrong guard {wrong_cause}: {out}");
+    }
+    assert!(!out.to_ascii_lowercase().contains("supersed"), "{out}");
+    s06_unchanged(&before, (&home, lab.work_path()), "integration", &[write]);
+}
+
+fn s08_refuse_absent_tag(fixture: &SupersessionLab, before: &S06Snapshot) {
+    s06_assert_listing(fixture);
+    let native = s08_native_repo(&fixture.reader);
+    let named_before = native.view().store_view().clone();
+    drop(native);
+    // Capture the native bookmark view without jj's automatic colocated
+    // import, then use exact native ref IDs, not formatting, for atomicity.
+    supersession_tool(
+        &fixture.reader,
+        "jj",
+        &[
+            "--ignore-working-copy",
+            "bookmark",
+            "list",
+            "--all-remotes",
+            fixture.release,
+        ],
+    );
+    let output = supersession_release(
+        (&fixture.lab, &fixture.home),
+        &fixture.reader,
+        false,
+        &["cut", fixture.next, "--allow-loss", "a tag cannot waive unread W"],
+    );
+    let native = s08_native_repo(&fixture.reader);
+    let named_after = native.view().store_view();
+    assert_eq!(named_after.local_bookmarks, named_before.local_bookmarks);
+    assert_eq!(named_after.local_tags, named_before.local_tags);
+    assert_eq!(named_after.remote_views, named_before.remote_views);
+    assert_eq!(named_after.git_refs, named_before.git_refs);
+    let write = fixture.writes.last().expect("independently tagged W");
+    let tag = jj_lib::ref_name::RefName::new("s08-absent-W");
+    assert_eq!(
+        native.view().get_local_tag(tag).as_normal(),
+        Some(&jj_lib::backend::CommitId::try_from_hex(write.as_str()).expect("W id"))
+    );
+    let mut transaction = native.start_transaction();
+    transaction
+        .repo_mut()
+        .set_local_tag_target(tag, jj_lib::op_store::RefTarget::absent());
+    s08_block_on(transaction.commit("S8 remove only the test-owned dangling tag after capture"))
+        .expect("restore readable fixture tag view after comparing exact native names");
+    let out = both(&output);
+    assert!(!output.status.success(), "{out}");
+    assert!(out.contains(write.short()), "must refuse the actual tagged W: {out}");
+    assert!(
+        out.contains("published")
+            || out.contains("does not hold")
+            || out.contains("fetch")
+            || out.contains("read")
+            || out.contains("resolve")
+            || out.contains("object"),
+        "must reject publication of absent W or fail closed reading W: {out}"
+    );
+    assert!(!out.to_ascii_lowercase().contains("supersed"), "{out}");
+    s06_unchanged(
+        before,
+        (&fixture.home, &fixture.reader),
+        fixture.release,
+        &fixture.writes,
+    );
+}
+
+fn s08_absent_variant(variant: &str) {
+    let fixture = supersession_lab(false, SupersessionPublication::Note(7), false);
+    if variant == "absent-tag" {
+        // Default prefix formatting traverses immutable_heads(), including
+        // tags. Keep presentation from failing before W's publication read.
+        fixture.lab.jj_at(
+            &fixture.reader,
+            ["config", "set", "--repo", "revsets.short-prefixes", "all()"],
+        );
+    }
+    let write = fixture.writes.last().expect("absent listing W");
+    // The normal listing is captured before adding a tag whose object is
+    // deliberately unavailable. The still-tagged native view is compared
+    // immediately after knives, before this fixture removes its tag.
+    let before_tag = (variant == "absent-tag")
+        .then(|| s06_snapshot(&fixture.home, &fixture.reader));
+    match variant {
+        "absent-note" => s06_note(
+            (&fixture.lab, &fixture.home),
+            &fixture.reader,
+            ("demo", fixture.release),
+            Some(write.as_str()),
+        ),
+        "absent-tag" => s08_tag_target(&fixture.reader, "s08-absent-W", write),
+        _ => panic!("unknown absent S8 variant"),
+    }
+    let all = entries(&fixture.home);
+    let notes = knives::commands::release::PublishedNotes::read(&all, fixture.release);
+    let opened = knives::jj::Repo::open(&fixture.reader).expect("protected absent W reader");
+    assert_eq!(opened.held_commit(write.as_str()).expect("absent W"), None);
+    assert_eq!(
+        opened.held_commit(fixture.published.as_str()).expect("held published P"),
+        Some(fixture.published.clone())
+    );
+    assert!(notes.note_publishes(&fixture.published));
+    assert_eq!(notes.note_publishes(write), variant == "absent-note");
+    assert!(
+        opened.resolve_commit(&format!("{}@origin", fixture.release)).is_err(),
+        "P is independently published by a real R note"
+    );
+    if variant == "absent-tag" {
+        use jj_lib::repo::Repo as _;
+        let native = s08_native_repo(&fixture.reader);
+        let id = jj_lib::backend::CommitId::try_from_hex(write.as_str()).expect("full W identity");
+        assert_eq!(
+            native.view().get_local_tag(jj_lib::ref_name::RefName::new("s08-absent-W")).as_normal(),
+            Some(&id)
+        );
+        assert!(native.store().get_commit(&id).is_err(), "W's object itself must be unavailable");
+    }
+    let missing = supersession_tool(
+        &fixture.reader,
+        "jj",
+        &["log", "--no-graph", "-r", write.as_str(), "-T", "commit_id"],
+    );
+    assert!(!missing.status.success(), "W unexpectedly resolves: {}", both(&missing));
+    if let Some(before) = &before_tag {
+        s08_refuse_absent_tag(&fixture, before);
+    } else {
+        s06_refuse_unread(&fixture);
+    }
+}
+
+fn s08_protected_variant(variant: &str) {
+    for tool in ["jj", "git"] {
+        let version = supersession_tool(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+            tool,
+            &["--version"],
+        );
+        assert!(version.status.success(), "{}", both(&version));
+    }
+    match variant {
+        "absent-note" | "absent-tag" => s08_absent_variant(variant),
+        _ => s08_held_variant(variant),
+    }
+}
+
+#[test]
+fn same_name_supersession_s08_published_write_protected() {
+    s06_variants(
+        "S8",
+        &[
+            "equal-write",
+            "ancestor",
+            "same-change",
+            "standing-rewrite",
+            "held-tag-only",
+            "held-note-only",
+            "absent-note",
+            "absent-tag",
+        ],
+        s08_protected_variant,
+    );
+}
+
+fn s09_publish_target(
+    directory: &std::path::Path,
+    release: &str,
+    target: &jj_lib::op_store::RefTarget,
+) {
+    let opened = s08_native_repo(directory);
+    let mut transaction = opened.start_transaction();
+    let symbol = jj_lib::ref_name::RefName::new(release)
+        .to_remote_symbol(jj_lib::ref_name::RemoteName::new("origin"));
+    transaction.repo_mut().set_remote_bookmark(
+        symbol,
+        jj_lib::op_store::RemoteRef {
+            target: target.clone(),
+            state: if target.is_absent() {
+                jj_lib::op_store::RemoteRefState::New
+            } else {
+                jj_lib::op_store::RemoteRefState::Tracked
+            },
+        },
+    );
+    let native = s08_block_on(transaction.commit("S9 native required publish-ref target"))
+        .expect("persist native remote-bookmark target");
+    assert_eq!(&native.view().get_remote_bookmark(symbol).target, target);
+    assert_eq!(&s08_native_repo(directory).view().get_remote_bookmark(symbol).target, target);
+    println!("native {release}@origin target: {target:?}");
+}
+
+fn s09_unheld_note() {
+    let mut fixture = supersession_lab(false, SupersessionPublication::Note(7), false);
+    lab::unpublish(&fixture.lab, &fixture.published);
+    fixture.reader = fresh_clone(&fixture.lab, "s09-unheld-P-reader");
+    let sync = lab::knives_sync(&fixture.lab, &fixture.home, &fixture.reader);
+    supersession_output(&["sync", "demo", "--no-github"], &sync);
+    assert!(matches!(sync.status.code(), Some(0 | 1)), "{}", both(&sync));
+    let opened = knives::jj::Repo::open(&fixture.reader).expect("reader without P");
+    for commit in fixture.writes.iter().chain([&fixture.published]) {
+        assert_eq!(opened.held_commit(commit.as_str()).expect("absent native object"), None);
+        let observed = supersession_tool(
+            &fixture.reader,
+            "jj",
+            &["log", "--no-graph", "-r", commit.as_str(), "-T", "commit_id"],
+        );
+        assert!(!observed.status.success(), "{}", both(&observed));
+    }
+    assert_eq!(
+        opened.held_commit(fixture.held.as_str()).expect("held H"),
+        Some(fixture.held.clone())
+    );
+    let all = entries(&fixture.home);
+    let notes = knives::commands::release::PublishedNotes::read(&all, fixture.release);
+    assert!(notes.note_publishes(&fixture.published));
+    let entry = s06_entry(&fixture);
+    let baseline = knives::release_model::CompositionBaseline::read(&all, &entry, None);
+    assert_eq!(
+        baseline.newest_write.as_ref().expect("recorded P").commit,
+        fixture.published
+    );
+    assert_eq!(
+        baseline.listing_write(&fixture.member).expect("absent W lists M").commit,
+        *fixture.writes.last().expect("W")
+    );
+    let before = s06_snapshot(&fixture.home, &fixture.reader);
+    let output = supersession_release(
+        (&fixture.lab, &fixture.home),
+        &fixture.reader,
+        false,
+        &["cut", fixture.next, "--allow-loss", "a note cannot supply an object"],
+    );
+    let out = both(&output);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(out.contains(fixture.release), "{out}");
+    assert!(out.contains(fixture.published.short()), "{out}");
+    assert!(
+        out.contains("does not hold") || out.contains("absent") || out.contains("not hold"),
+        "must refuse the actual unheld P, not invalid setup: {out}"
+    );
+    assert!(out.contains("fetch") || out.contains("sync"), "{out}");
+    assert!(!out.to_ascii_lowercase().contains("supersed"), "{out}");
+    s06_unchanged(
+        &before,
+        (&fixture.home, &fixture.reader),
+        fixture.release,
+        &fixture.writes,
+    );
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "native absent, unreadable and conflicted remote targets need distinct invariants and exact restoration of the unreadable object"
+)]
+fn s09_required_ref(variant: &str) {
+    let fixture = supersession_lab(false, SupersessionPublication::Note(7), false);
+    let mut removed = None;
+    let target = match variant {
+        "unresolved-publish-target" => {
+            let other = Lab::new();
+            other.branch("feat/unheld-target", "unheld-target.txt", "real foreign commit\n");
+            let commit = commit_at(&other, "feat/unheld-target");
+            assert_eq!(
+                knives::jj::Repo::open(&fixture.reader)
+                    .expect("unresolved-target reader")
+                    .held_commit(commit.as_str())
+                    .expect("foreign target absent"),
+                None
+            );
+            jj_lib::op_store::RefTarget::normal(
+                jj_lib::backend::CommitId::try_from_hex(commit.as_str()).expect("real target id"),
+            )
+        }
+        "unreadable-publish-ref" => {
+            fixture.lab.jj_at(
+                &fixture.reader,
+                ["new", "-r", "main@origin", "-m", "native unreadable publication target"],
+            );
+            std::fs::write(fixture.reader.join("s09-target.txt"), "required publication target\n")
+                .expect("write native target content");
+            fixture.lab.jj_at(
+                &fixture.reader,
+                ["bookmark", "create", "s09-unreadable-target", "-r", "@"],
+            );
+            let commit = knives::jj::Repo::open(&fixture.reader)
+                .expect("native target reader")
+                .resolve_commit("s09-unreadable-target")
+                .expect("new held publication target");
+            fixture.lab.jj_at(&fixture.reader, ["new", "-r", "main@origin"]);
+            fixture
+                .lab
+                .jj_at(&fixture.reader, ["bookmark", "forget", "s09-unreadable-target"]);
+            fixture.lab.jj_at(&fixture.reader, ["abandon", commit.as_str()]);
+            let observed = supersession_tool(
+                &fixture.reader,
+                "jj",
+                &["log", "--no-graph", "-r", commit.as_str(), "-T", "commit_id"],
+            );
+            assert!(observed.status.success(), "{}", both(&observed));
+            let objects = lab::git_output(&fixture.reader, ["rev-parse", "--git-path", "objects"]);
+            let root = if std::path::Path::new(&objects).is_absolute() {
+                std::path::PathBuf::from(objects)
+            } else {
+                fixture.reader.join(objects)
+            };
+            let id = commit.as_str();
+            let path = root.join(&id[..2]).join(&id[2..]);
+            assert!(path.is_file(), "native target must be loose: {}", path.display());
+            let bytes =
+                std::fs::read(&path).expect("save test-owned target object for ref comparison");
+            removed = Some((path, bytes, commit.clone()));
+            jj_lib::op_store::RefTarget::normal(
+                jj_lib::backend::CommitId::try_from_hex(id).expect("real held target id"),
+            )
+        }
+        "conflicted-ref-with-proof" => jj_lib::op_store::RefTarget::from_legacy_form(
+            [jj_lib::backend::CommitId::try_from_hex(fixture.held.as_str()).expect("base id")],
+            [
+                jj_lib::backend::CommitId::try_from_hex(fixture.published.as_str()).expect("P id"),
+                jj_lib::backend::CommitId::try_from_hex(fixture.replacement.as_str())
+                    .expect("other side"),
+            ],
+        ),
+        _ => panic!("unknown S9 required-ref variant"),
+    };
+    s06_assert_listing(&fixture);
+    // Capture the ordinary human-readable names before installing a ref
+    // whose target deliberately cannot be formatted. Below, compare every
+    // native named-ref map while that required target is still in place.
+    let before = s06_snapshot(&fixture.home, &fixture.reader);
+    s09_publish_target(&fixture.reader, fixture.release, &target);
+    let native = s08_native_repo(&fixture.reader);
+    let symbol = jj_lib::ref_name::RefName::new(fixture.release)
+        .to_remote_symbol(jj_lib::ref_name::RemoteName::new("origin"));
+    assert_eq!(native.view().get_remote_bookmark(symbol).target, target);
+    let named_before = native.view().store_view().clone();
+    if variant == "conflicted-ref-with-proof" {
+        assert!(target.has_conflict());
+        assert_eq!(target.added_ids().count(), 2);
+        assert_eq!(target.as_normal(), None);
+        let capture = supersession_tool(
+            &fixture.reader,
+            "jj",
+            &[
+                "--ignore-working-copy",
+                "bookmark",
+                "list",
+                "--all-remotes",
+                fixture.release,
+            ],
+        );
+        assert!(capture.status.success(), "native conflicting bookmark: {}", both(&capture));
+        assert!(both(&capture).to_ascii_lowercase().contains("conflict"), "{}", both(&capture));
+        assert_eq!(
+            s08_native_repo(&fixture.reader)
+                .view()
+                .get_remote_bookmark(symbol)
+                .target,
+            target,
+            "the readonly native capture must preserve the remote conflict before knives"
+        );
+        assert_eq!(
+            knives::jj::Repo::open(&fixture.reader)
+                .expect("conflict-filtering control")
+                .bookmark_tips()
+                .expect("native normal-only tips")
+                .get(&knives::ids::BookmarkRef::Remote {
+                    branch: knives::ids::BranchName::new(fixture.release),
+                    remote: knives::ids::RemoteName::new("origin"),
+                }),
+            None,
+            "the required read must not use this conflict-filtering map"
+        );
+    }
+    drop(native);
+    if let Some((path, _, commit)) = &removed {
+        std::fs::remove_file(path).expect("make only the required publication target unreadable");
+        let observed =
+            supersession_tool(&fixture.reader, "git", &["cat-file", "-e", commit.as_str()]);
+        assert!(!observed.status.success(), "target still readable: {}", both(&observed));
+        assert!(
+            knives::jj::Repo::open(&fixture.reader)
+                .expect("repository still opens")
+                .held_commit(commit.as_str())
+                .is_err(),
+            "indexed target read must fail, never answer absence"
+        );
+    } else if variant == "unresolved-publish-target" {
+        let id = target.as_normal().expect("unresolved normal target").to_string();
+        assert_eq!(
+            knives::jj::Repo::open(&fixture.reader)
+                .expect("unresolved native view")
+                .held_commit(&id)
+                .expect("unheld target is real absence"),
+            None
+        );
+    }
+    let all = entries(&fixture.home);
+    let notes = knives::commands::release::PublishedNotes::read(&all, fixture.release);
+    let opened = knives::jj::Repo::open(&fixture.reader).expect("P proof remains readable");
+    assert!(notes.note_publishes(&fixture.published));
+    assert!(
+        notes
+            .tag_or_note_publishes(&opened, &fixture.published)
+            .expect("independent positive P proof"),
+        "a short-circuit on P's proof would wrongly permit this required read"
+    );
+    drop(opened);
+    let output = supersession_release(
+        (&fixture.lab, &fixture.home),
+        &fixture.reader,
+        false,
+        &["cut", fixture.next, "--allow-loss", "cannot waive a required publication read"],
+    );
+    // Restore only the bytes this fixture removed, before assertions that
+    // use jj's human-readable bookmark listing. Native ref IDs must not
+    // have changed while their commit could not be read.
+    let after_native = s08_native_repo(&fixture.reader);
+    assert_eq!(after_native.view().get_remote_bookmark(symbol).target, target);
+    let named_after = after_native.view().store_view();
+    assert_eq!(named_after.local_bookmarks, named_before.local_bookmarks);
+    assert_eq!(named_after.local_tags, named_before.local_tags);
+    assert_eq!(named_after.remote_views, named_before.remote_views);
+    assert_eq!(named_after.git_refs, named_before.git_refs);
+    drop(after_native);
+    if let Some((path, bytes, _)) = removed {
+        std::fs::write(path, bytes).expect("restore only the test-owned target object");
+    }
+    // This is fixture teardown after comparing the still-broken native
+    // view, not a repair performed by knives. It permits the same ordinary
+    // bookmark-list capture used by the other refusal controls.
+    s09_publish_target(
+        &fixture.reader,
+        fixture.release,
+        &jj_lib::op_store::RefTarget::absent(),
+    );
+    let out = both(&output);
+    assert!(!output.status.success(), "{out}");
+    if variant == "conflicted-ref-with-proof" {
+        assert!(
+            out.contains(&format!("{}@origin", fixture.release))
+                || (out.contains(fixture.release) && out.contains("origin")),
+            "must name the required publish ref: {out}"
+        );
+        assert!(out.to_ascii_lowercase().contains("conflict"), "{out}");
+    } else {
+        // The approved cause is the required publication target itself.
+        // Base reads it while carrying the in-hand release, before the
+        // composition gate, and fails closed naming that exact commit.
+        let id = target.as_normal().expect("failed normal ref target").to_string();
+        assert!(out.contains(&id[..12]), "must name the unread target {id}: {out}");
+        assert!(
+            out.contains("doesn't exist")
+                || out.contains("read")
+                || out.contains("resolve")
+                || out.contains("object")
+                || out.contains("not found"),
+            "must report the actual publication-target read failure: {out}"
+        );
+    }
+    assert!(!out.to_ascii_lowercase().contains("supersed"), "{out}");
+    s06_unchanged(
+        &before,
+        (&fixture.home, &fixture.reader),
+        fixture.release,
+        &fixture.writes,
+    );
+}
+
+fn s09_unread_variant(variant: &str) {
+    match variant {
+        "unheld-P-note" => s09_unheld_note(),
+        _ => s09_required_ref(variant),
+    }
+}
+
+#[test]
+fn same_name_supersession_s09_unread_publication_refuses() {
+    s06_variants(
+        "S9",
+        &[
+            "unheld-P-note",
+            "unresolved-publish-target",
+            "unreadable-publish-ref",
+            "conflicted-ref-with-proof",
+        ],
+        s09_unread_variant,
+    );
+}
+
+// ---- BET-2661 S10 S17 S18 S19 ----
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum S10Scheme {
+    Dated,
+    Series,
+    Fixed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum S10Older {
+    Held,
+    HeldNoFix,
+    Zero,
+    Absent,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum S10Member {
+    Replacement,
+    Unrelated,
+    SameChange,
+    DisconnectedEditOnly,
+    EditOnly,
+}
+
+struct S10LossLab {
+    native: SupersessionLab,
+    older: S10Older,
+    prior: Vec<CommitId>,
+    path: &'static str,
+    old_line: &'static str,
+    remaining: &'static str,
+    before_write: Option<CommitId>,
+}
+
+fn s10_run(fixture: &S10LossLab, args: &[&str]) -> std::process::Output {
+    let native = &fixture.native;
+    supersession_release(
+        (&native.lab, &native.home),
+        &native.reader,
+        native.series,
+        args,
+    )
+}
+
+fn s10_entry(fixture: &S10LossLab) -> knives::config::RepoEntry {
+    let config: knives::config::Registry = toml::from_str(
+        &std::fs::read_to_string(fixture.native.home.path().join("repos.toml"))
+            .expect("read loss fixture registry"),
+    )
+    .expect("parse loss fixture registry");
+    let entry = config.repos["demo"].clone();
+    if fixture.native.series {
+        entry.for_series("same-name").expect("select loss series")
+    } else {
+        entry
+    }
+}
+
+fn s10_variants(scenario: &str, ids: &[&str], run: impl Fn(&str)) {
+    let mut failures = Vec::new();
+    for &id in ids {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(id)));
+        match result {
+            Ok(()) => println!("PASS {scenario} {id}"),
+            Err(error) => {
+                let message = error
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| error.downcast_ref::<&str>().copied())
+                    .unwrap_or("native loss variant panicked without a string");
+                failures.push(format!("{id}: {message}"));
+            }
+        }
+    }
+    assert_eq!(failures, [] as [String; 0], "{scenario} native variants");
+}
+
+fn s10_native_on(
+    fixture: &S10LossLab,
+    name: &str,
+    parents: &[&str],
+    files: &[(&str, &str)],
+) -> CommitId {
+    let native = &fixture.native;
+    let mut args = vec!["new"];
+    for parent in parents {
+        args.extend(["-r", *parent]);
+    }
+    args.extend(["-m", name]);
+    lab::jj_in(&native.reader, &args);
+    for (path, content) in files {
+        std::fs::write(native.reader.join(path), content).expect("write native loss subject");
+    }
+    native.lab.jj_at(
+        &native.reader,
+        ["bookmark", "set", name, "-r", "@", "--allow-backwards"],
+    );
+    native
+        .lab
+        .jj_at(&native.reader, ["new", "-r", "main@origin"]);
+    knives::jj::Repo::open(&native.reader)
+        .expect("open loss subject")
+        .resolve_commit(name)
+        .expect("resolve loss subject")
+}
+
+fn s10_assert_native(fixture: &S10LossLab) {
+    let native = &fixture.native;
+    let opened = knives::jj::Repo::open(&native.reader).expect("open native loss fixture");
+    let all = entries(&native.home);
+    let entry = s10_entry(fixture);
+    let baseline = knives::release_model::CompositionBaseline::read(&all, &entry, None);
+    let listing = fixture.before_write.as_ref().map_or_else(
+        || baseline.listing_write(&native.member),
+        |write| baseline.listing_write_before(&native.member, write),
+    ).expect("listing M at the consumer's actual horizon");
+    assert_eq!(listing.commit, *native.writes.last().expect("W listing M"));
+    let published_at = baseline.writes.iter()
+        .position(|write| write.commit == native.published)
+        .expect("P is an active recorded write of this baseline");
+    for write in &native.writes {
+        let at = baseline.writes.iter().position(|recorded| recorded.commit == *write)
+            .expect("W remains in active order");
+        assert!(published_at < at, "P must be later than W on the exact same name");
+        assert_eq!(
+            opened.held_commit(write.as_str()).expect("read W absence"),
+            None,
+            "fixture must exercise missing W, not a held fast path"
+        );
+        let recorded = baseline
+            .writes
+            .iter()
+            .find(|recorded| recorded.commit == *write)
+            .expect("W remains structurally recorded");
+        assert_eq!(recorded.name, native.release);
+        assert!(
+            baseline
+                .stand_in(&opened, recorded)
+                .expect("read stand-in")
+                .is_none()
+        );
+    }
+    for commit in [&native.member, &native.replacement, &native.published] {
+        assert_eq!(
+            opened.held_commit(commit.as_str()).expect("read held member/P"),
+            Some(commit.clone())
+        );
+    }
+    let published = knives::commands::release::PublishedNotes::read(&all, native.release);
+    let remote = opened
+        .bookmark_tips()
+        .expect("native publication bookmarks")
+        .get(&knives::ids::BookmarkRef::Remote {
+            branch: knives::ids::BranchName::new(native.release),
+            remote: knives::ids::RemoteName::new("origin"),
+        })
+        .cloned();
+    assert!(
+        published.note_publishes(&native.published)
+            || knives::commands::release::publish_remote_holds(
+                &opened,
+                &native.published,
+                remote.as_ref(),
+            )
+            .expect("read P publication")
+    );
+    s10_assert_older(fixture, &opened, &baseline);
+}
+
+fn s10_evidence(out: &str, fixture: &S10LossLab) {
+    let native = &fixture.native;
+    for write in &native.writes {
+        assert!(
+            out.lines().any(|line| line.contains(write.short())
+                && line.contains(native.release)
+                && line.contains(native.published.short())
+                && line.to_ascii_lowercase().contains("supersed")),
+            "missing exact W/R/P evidence: {out}"
+        );
+    }
+    if fixture.older == S10Older::Zero {
+        assert!(
+            out.lines().any(|line| {
+                let line = line.to_ascii_lowercase();
+                (line.contains("zero") && (line.contains("carri") || line.contains("reference")))
+                    || line.contains("0 carried")
+                    || line.contains("carried forward: 0")
+                    || line.contains("no older listing")
+            }),
+            "zero carried-forward lines must be distinguished from Unlisted: {out}"
+        );
+    } else if matches!(fixture.older, S10Older::Held | S10Older::HeldNoFix) {
+        assert!(
+            out.lines().any(|line| line.contains(native.held.short())
+                && (line.contains("reference") || line.contains("read against"))),
+            "missing effective H: {out}"
+        );
+    }
+    assert!(!out.contains("parents in order"), "{out}");
+}
+
+fn s10_unchanged(
+    fixture: &S10LossLab,
+    before: &[knives::ledger::Entry],
+    names: &str,
+    output: &std::process::Output,
+) {
+    assert_eq!(entries(&fixture.native.home), before, "{}", both(output));
+    assert_eq!(
+        lab::visible_commits_and_bookmarks(&fixture.native.reader).1,
+        names,
+        "{}",
+        both(output)
+    );
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "native H/W/P, an independent reader, and the unrelated retained tip are one fixture"
+)]
+fn s10_loss_lab(
+    scheme: S10Scheme,
+    older: S10Older,
+    member_kind: S10Member,
+    hold_writes: bool,
+) -> S10LossLab {
+    let lab = Lab::new();
+    let series = scheme == S10Scheme::Series;
+    if series {
+        lab.upstream_branch("other-main", "other-main.txt", "default series base\n");
+        lab.advance_upstream("same-name loss series main base\n");
+    }
+    let make_member = |name: &str, files: &[(&str, &str)]| {
+        let base = if series { "main@upstream" } else { "main@origin" };
+        commit_files(&lab, name, base, files);
+    };
+    make_member(
+        "feat/alpha",
+        &[
+            ("alpha.txt", "alpha one\nalpha two\n"),
+            ("alpha-retired.txt", "alpha retired\n"),
+        ],
+    );
+    make_member("feat/beta", &[("beta.txt", "beta one\nbeta two\n")]);
+    make_member(
+        "feat/reference",
+        &[("reference.txt", "reference one\nreference two\n")],
+    );
+    let alpha = commit_at(&lab, "feat/alpha");
+    let beta = commit_at(&lab, "feat/beta");
+    let prior = commit_at(&lab, "feat/reference");
+    let home = if scheme == S10Scheme::Fixed {
+        fixed_home(&lab)
+    } else {
+        release_test_home(&lab).0
+    };
+    if scheme == S10Scheme::Series {
+        let registry = home.path().join("repos.toml");
+        let mut source = std::fs::read_to_string(&registry).expect("read series registry");
+        source.push_str("base = \"other-main\"\n\n[repos.demo.series.same-name]\nbase = \"main\"\n");
+        std::fs::write(registry, source).expect("configure loss series");
+    }
+    let (older_name, release, next) = match scheme {
+        S10Scheme::Dated => (EVIDENCE_RELEASE, ABSENT_RELEASE, EVIDENCE_NEXT),
+        S10Scheme::Series => (
+            "release/same-name/2026-08-04",
+            "release/same-name/2026-08-05",
+            "release/same-name/2026-08-06",
+        ),
+        S10Scheme::Fixed => ("integration", "integration", "integration"),
+    };
+    let run = |args: &[&str]| supersession_release((&lab, &home), lab.work_path(), series, args);
+    let held = if older == S10Older::Zero {
+        None
+    } else {
+        let cut = if scheme == S10Scheme::Fixed {
+            run(&["cut"])
+        } else {
+            run(&["cut", older_name])
+        };
+        assert!(went_ahead(&cut), "fixture initial H: {}", both(&cut));
+        if older == S10Older::Held {
+            // H's accepted absence is a separate file of the same member, so
+            // replacing alpha.txt cannot collide with that hand fix.
+            lab::edit_by_hand(&lab, older_name, &[("alpha-retired.txt", "")]);
+            let adopted = run(&["adopt", older_name, "--why", "retire only alpha retired"]);
+            assert!(went_ahead(&adopted), "fixture H adopt: {}", both(&adopted));
+            // A second native adopt prevents H's older exact-parent Cut from
+            // satisfying stand_in's single-direct-replacement condition.
+            lab.jj_work(["describe", "-r", older_name, "-m", "older release final metadata"]);
+            let final_h = run(&["adopt", older_name]);
+            assert!(went_ahead(&final_h), "fixture final H: {}", both(&final_h));
+        }
+        let h = commit_at(&lab, older_name);
+        record_publication(&lab, &home, (older_name, &h));
+        if older != S10Older::Absent {
+            lab.push_branch(older_name);
+        }
+        Some(h)
+    };
+    if scheme == S10Scheme::Fixed && held.is_some() {
+        lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+        let included = run(&["include", "feat/gamma"]);
+        assert!(went_ahead(&included), "fixture W1: {}", both(&included));
+    } else {
+        let cut = run(&["cut", release]);
+        assert!(went_ahead(&cut), "fixture W1: {}", both(&cut));
+    }
+    let w1 = commit_at(&lab, release);
+    if scheme == S10Scheme::Fixed {
+        lab.jj_work(["describe", "-r", release, "-m", "intermediate native metadata"]);
+        let adopted = run(&["adopt", release]);
+        assert!(went_ahead(&adopted), "fixture W2: {}", both(&adopted));
+    } else {
+        make_member("feat/gamma", &[("gamma.txt", "gamma one\ngamma two\n")]);
+        let included = run(&["include", "feat/gamma"]);
+        assert!(went_ahead(&included), "fixture W2: {}", both(&included));
+    }
+    let w2 = commit_at(&lab, release);
+    if scheme == S10Scheme::Fixed {
+        lab.branch("feat/delta", "delta.txt", "delta\n");
+        let included = run(&["include", "feat/delta"]);
+        assert!(went_ahead(&included), "fixture W3: {}", both(&included));
+    } else {
+        lab.jj_work(["describe", "-r", release, "-m", "last intermediate metadata"]);
+        let adopted = run(&["adopt", release]);
+        assert!(went_ahead(&adopted), "fixture W3: {}", both(&adopted));
+    }
+    let w3 = commit_at(&lab, release);
+    let (member, branch, path, replacement_text, old_line, remaining) =
+        if member_kind == S10Member::Unrelated {
+            (beta, "feat/beta", "beta.txt", "beta one\nbeta TWO\n", "beta two", "beta one\n")
+        } else if matches!(member_kind, S10Member::EditOnly | S10Member::DisconnectedEditOnly) {
+            (
+                commit_at(&lab, "feat/gamma"),
+                "feat/gamma",
+                "gamma.txt",
+                "gamma one\ngamma TWO\n",
+                "gamma two",
+                "gamma one\n",
+            )
+        } else {
+            (alpha, "feat/alpha", "alpha.txt", "alpha one\nalpha TWO\n", "alpha two", "alpha one\n")
+        };
+    let replacement_files = [(path, replacement_text)];
+    match member_kind {
+        S10Member::SameChange => {
+            lab.jj_work(["edit", branch, "--ignore-immutable"]);
+            for (file, content) in &replacement_files {
+                std::fs::write(lab.work_path().join(file), content)
+                    .expect("rewrite same change while retaining H's separate file");
+            }
+            lab.jj_work(["new", "-r", "main@origin", "--ignore-immutable"]);
+            lab.jj_work([
+                "bookmark", "set", release, "-r", w3.as_str(), "--allow-backwards",
+            ]);
+        }
+        S10Member::DisconnectedEditOnly => {
+            let base = if series { "main@upstream" } else { "main@origin" };
+            commit_files(&lab, branch, base, &replacement_files);
+        }
+        S10Member::Replacement | S10Member::Unrelated | S10Member::EditOnly => {
+            commit_files(&lab, branch, branch, &replacement_files);
+        }
+    }
+    let replacement = commit_at(&lab, branch);
+    let mut args = vec!["advance", branch, "--allow-loss", "fixture replacement before P"];
+    if member_kind == S10Member::DisconnectedEditOnly {
+        args.extend(["--from", member.as_str()]);
+    }
+    let advanced = run(&args);
+    assert!(went_ahead(&advanced), "fixture replacement: {}", both(&advanced));
+    let advance = commit_at(&lab, release);
+    // Use the existing legacy fixture conversion, exactly as supersession_lab
+    // does: old advances predate retained-tip fields.
+    legacy_advance_event(&home, &advance);
+    lab::extend_branch(
+        &lab,
+        "feat/reference",
+        "reference.txt",
+        "reference one\nreference TWO\n",
+    );
+    let reference_advance = run(&[
+        "advance", "feat/reference", "--allow-loss", "fixture unrelated accepted loss",
+    ]);
+    assert!(went_ahead(&reference_advance), "fixture prior reference: {}", both(&reference_advance));
+    lab.jj_work(["describe", "-r", release, "-m", "published native composition"]);
+    let adopted = run(&["adopt", release]);
+    assert!(went_ahead(&adopted), "fixture P: {}", both(&adopted));
+    let published = commit_at(&lab, release);
+    assert_eq!(
+        supersession_event(&home, &published).loss_references,
+        [prior.as_str()]
+    );
+    assert_eq!(lab::conflicts_of(&lab, release), [] as [String; 0]);
+    if branch == "feat/alpha" {
+        assert_eq!(
+            lab::file_at_revision(&lab, member.as_str(), "alpha-retired.txt"),
+            "alpha retired\n"
+        );
+        assert_eq!(
+            lab::file_at_revision(&lab, published.as_str(), "alpha-retired.txt"),
+            if older == S10Older::Held { "" } else { "alpha retired\n" }
+        );
+        if let Some(h) = &held {
+            assert_eq!(
+                lab::file_at_revision(&lab, h.as_str(), "alpha-retired.txt"),
+                if older == S10Older::Held { "" } else { "alpha retired\n" }
+            );
+        }
+    }
+    for branch in ["feat/alpha", "feat/beta", "feat/gamma", "feat/reference"] {
+        lab.push_branch(branch);
+    }
+    if scheme == S10Scheme::Fixed {
+        lab.push_branch("feat/delta");
+        lab.push_branch(release);
+    } else {
+        record_publication(&lab, &home, (release, &published));
+    }
+    if member_kind == S10Member::DisconnectedEditOnly {
+        let target = format!("{}:refs/heads/s10-held-original", member.as_str());
+        let pushed = supersession_tool(lab.work_path(), "git", &["push", "origin", &target]);
+        assert!(pushed.status.success(), "{}", both(&pushed));
+    }
+    if !hold_writes {
+        for write in [&w1, &w2, &w3, &advance] {
+            lab::unpublish(&lab, write);
+        }
+    }
+    if older == S10Older::Absent {
+        let h = held.as_ref().expect("absent H was recorded");
+        // The next native cut reaps the old name. Keep using H's recorded
+        // identity, and remove only its test-owned retention roots.
+        for event in entries(&home) {
+            if event.subject.as_deref() == Some(older_name)
+                && event.kind.is_event()
+                && let Some(id) = event.evidence.first()
+            {
+                lab::unpublish(&lab, &CommitId::new(id));
+            }
+        }
+        assert_eq!(
+            knives::jj::Repo::open(lab.work_path()).expect("producer still holds H")
+                .held_commit(h.as_str()).expect("H's recorded object"),
+            Some(h.clone())
+        );
+    }
+    let reader = fresh_clone(&lab, "s10-loss-reader");
+    let synced = lab::knives_sync(&lab, &home, &reader);
+    supersession_output(&["sync", "demo", "--no-github"], &synced);
+    assert!(went_ahead(&synced), "fixture sync: {}", both(&synced));
+    for branch in ["feat/alpha", "feat/beta", "feat/gamma", "feat/reference"] {
+        lab.jj_at(&reader, ["bookmark", "track", &format!("{branch}@origin")]);
+    }
+    if scheme == S10Scheme::Fixed {
+        lab.jj_at(&reader, ["bookmark", "track", "feat/delta@origin"]);
+    }
+    lab.jj_at(&reader, ["bookmark", "set", release, "-r", published.as_str()]);
+    let opened = knives::jj::Repo::open(&reader).expect("open independent loss reader");
+    assert_eq!(
+        opened.change_id_of(member.as_str()).expect("M change")
+            == opened.change_id_of(replacement.as_str()).expect("replacement change"),
+        member_kind == S10Member::SameChange
+    );
+    assert_eq!(
+        opened.is_ancestor(&member, &replacement).expect("replacement history"),
+        matches!(member_kind, S10Member::Replacement | S10Member::Unrelated | S10Member::EditOnly)
+    );
+    if !hold_writes {
+        for write in [&w1, &w2, &w3] {
+            assert_eq!(opened.held_commit(write.as_str()).expect("W absence"), None);
+        }
+    }
+    drop(opened);
+    lab::historical_capture::record_before_removal(lab.work_path(), "S10-S19 native producer");
+    std::fs::remove_dir_all(lab.work_path()).expect("remove producer operation history");
+    let result = S10LossLab {
+        native: SupersessionLab {
+            lab,
+            home,
+            reader,
+            release,
+            next,
+            series,
+            writes: if matches!(member_kind, S10Member::EditOnly | S10Member::DisconnectedEditOnly) {
+                vec![w2, w3]
+            } else {
+                vec![w1.clone(), w2, w3]
+            },
+            held: held.unwrap_or(w1),
+            published,
+            member,
+            replacement,
+        },
+        older,
+        prior: vec![prior],
+        path,
+        old_line,
+        remaining,
+        before_write: None,
+    };
+    if !hold_writes {
+        s10_assert_native(&result);
+    }
+    s10_capture(&result);
+    result
+}
+
+#[test]
+fn same_name_supersession_s10_loss_still_requires_reason() {
+    s10_variants(
+        "S10",
+        &["replacement-loss-H", "unrelated-loss", "same-change-held-control"],
+        |id| {
+            let kind = match id {
+                "unrelated-loss" => S10Member::Unrelated,
+                "same-change-held-control" => S10Member::SameChange,
+                _ => S10Member::Replacement,
+            };
+            let fixture = s10_loss_lab(S10Scheme::Dated, S10Older::Held, kind, false);
+            let before = entries(&fixture.native.home);
+            let names = lab::visible_commits_and_bookmarks(&fixture.native.reader).1;
+            s10_assert_native(&fixture);
+            let output = s10_run(&fixture, &["cut", fixture.native.next]);
+            let out = both(&output);
+            if kind == S10Member::SameChange {
+                let control = s10_loss_lab(S10Scheme::Dated, S10Older::Held, kind, true);
+                let opened = knives::jj::Repo::open(&control.native.reader).expect("held-W control");
+                for write in &control.native.writes {
+                    assert_eq!(
+                        opened.held_commit(write.as_str()).expect("control W held"),
+                        Some(write.clone())
+                    );
+                }
+                let comparison = s10_run(&control, &["cut", control.native.next]);
+                assert_eq!(output.status.code(), comparison.status.code(), "{out}\n{}", both(&comparison));
+                assert_eq!(output.status.code(), Some(0), "{out}");
+                for report in [&out, &both(&comparison)] {
+                    assert!(!report.to_ascii_lowercase().contains("supersed"), "{report}");
+                    assert!(!report.contains("added line lost"), "{report}");
+                    assert!(!report.contains("--allow-loss"), "{report}");
+                }
+                assert_eq!(entries(&fixture.native.home).len(), before.len() + 1);
+            } else {
+                assert_eq!(output.status.code(), Some(3), "{out}");
+                s10_unchanged(&fixture, &before, &names, &output);
+                s10_evidence(&out, &fixture);
+                assert!(out.contains(fixture.native.member.short()), "{out}");
+                assert!(out.contains(fixture.path) && out.contains(fixture.old_line), "{out}");
+                assert!(out.contains("--allow-loss"), "{out}");
+                let charged: Vec<_> = out.lines().filter(|line| line.contains("added line lost")).collect();
+                assert_eq!(charged.len(), 1, "{out}");
+                assert!(charged[0].contains(fixture.old_line), "{out}");
+                assert!(!charged[0].contains("alpha retired"), "{out}");
+            }
+        },
+    );
+}
+
+#[test]
+fn same_name_supersession_s17_zero_older_listing() {
+    s10_variants(
+        "S17",
+        &[
+            "zero-no-reason",
+            "zero-history-holds",
+            "zero-history-lacks",
+            "zero-blank-reason",
+        ],
+        s17_variant,
+    );
+}
+
+fn s18_remove_older_tree(fixture: &S10LossLab) -> String {
+    use std::io::Write as _;
+    let native = &fixture.native;
+    let tree = lab::git_output(
+        &native.reader,
+        ["rev-parse", &format!("{}^{{tree}}", native.held)],
+    );
+    let objects = lab::git_output(&native.reader, ["rev-parse", "--git-path", "objects"]);
+    let objects = native.reader.join(objects);
+    let listed = supersession_tool(
+        &native.reader,
+        "git",
+        &["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"],
+    );
+    assert!(listed.status.success(), "{}", both(&listed));
+    let ids = String::from_utf8(listed.stdout).expect("native object identities");
+    assert!(ids.lines().any(|id| id == tree));
+    let scratch = tempfile::Builder::new()
+        .prefix("s18-tree-")
+        .tempdir_in(native.lab.temp_path())
+        .expect("private native pack scratch");
+    let prefix = scratch.path().join("without-older-tree");
+    let mut child = std::process::Command::new("git")
+        .current_dir(&native.reader)
+        .arg("pack-objects")
+        .arg(&prefix)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("pack all native objects except H tree");
+    {
+        let mut input = child.stdin.take().expect("native pack input");
+        for id in ids.lines().filter(|id| *id != tree) {
+            writeln!(input, "{id}").expect("write native object identity");
+        }
+    }
+    let packed = child.wait_with_output().expect("finish native pack");
+    supersession_output(&["git", "pack-objects", "<all objects except H tree>"], &packed);
+    assert!(packed.status.success(), "{}", both(&packed));
+    let hash = String::from_utf8(packed.stdout).expect("pack hash");
+    let hash = hash.trim();
+    assert_eq!(hash.len(), 40);
+    let saved = scratch.path().join("original-objects");
+    std::fs::rename(&objects, &saved).expect("save only this test reader's object database");
+    std::fs::create_dir_all(objects.join("pack")).expect("new native object directory");
+    for extension in ["pack", "idx"] {
+        std::fs::copy(
+            prefix.with_file_name(format!("without-older-tree-{hash}.{extension}")),
+            objects.join("pack").join(format!("pack-{hash}.{extension}")),
+        )
+        .expect("install complete native pack minus only H tree");
+    }
+    let opened = knives::jj::Repo::open(&native.reader).expect("open tree-damaged native reader");
+    assert_eq!(
+        opened.held_commit(native.held.as_str()).expect("H commit is still held"),
+        Some(native.held.clone())
+    );
+    let absent_tree = supersession_tool(&native.reader, "git", &["cat-file", "-e", &tree]);
+    assert!(!absent_tree.status.success(), "H tree must really be unreadable");
+    for commit in [&native.member, &native.replacement, &native.published] {
+        let readable = supersession_tool(
+            &native.reader,
+            "git",
+            &["cat-file", "-e", &format!("{commit}^{{tree}}")],
+        );
+        assert!(readable.status.success(), "damage must be restricted to H: {}", both(&readable));
+    }
+    tree
+}
+
+#[test]
+fn same_name_supersession_s18_older_reference_unread() {
+    s10_variants("S18", &["older-absent", "older-tree-unreadable"], |id| {
+        let fixture = s10_loss_lab(
+            S10Scheme::Dated,
+            if id == "older-absent" { S10Older::Absent } else { S10Older::HeldNoFix },
+            S10Member::Replacement,
+            false,
+        );
+        let missing_tree = if id == "older-tree-unreadable" {
+            Some(s18_remove_older_tree(&fixture))
+        } else {
+            None
+        };
+        s10_assert_native(&fixture);
+        let before = entries(&fixture.native.home);
+        let names = lab::visible_commits_and_bookmarks(&fixture.native.reader).1;
+        let output = s10_run(&fixture, &[
+            "cut", fixture.native.next, "--allow-loss", "a reason cannot replace an unread H",
+        ]);
+        let out = both(&output);
+        s10_unchanged(&fixture, &before, &names, &output);
+        assert!(!output.status.success(), "{out}");
+        assert!(!out.to_ascii_lowercase().contains("zero carried"), "{out}");
+        if id == "older-absent" {
+            assert_eq!(output.status.code(), Some(3), "{out}");
+            assert!(out.contains(fixture.native.held.short()), "{out}");
+            assert!(out.contains("this repository does not hold that commit") && out.contains("fetch "), "{out}");
+        } else {
+            let tree = missing_tree.expect("the held older tree was removed natively");
+            let lower = out.to_ascii_lowercase();
+            assert_eq!(output.status.code(), Some(3), "{out}");
+            assert!(
+                out.contains(&tree) && lower.contains("tree")
+                    && (lower.contains("not found") || lower.contains("read")
+                        || lower.contains("error")),
+                "the held older tree must fail as a read, never as zero: {out}"
+            );
+        }
+    });
+}
+
+struct S19Route {
+    fixture: S10LossLab,
+    args: Vec<String>,
+    parents: Vec<knives::ledger::RecordedParent>,
+    evidence_members: Vec<CommitId>,
+    references: Vec<CommitId>,
+    inherited_predecessor: Option<String>,
+    recorded: Option<CommitId>,
+    ordinary_loss: Option<CommitId>,
+    next_cut: Option<Vec<String>>,
+    refusal: S19Refusal,
+}
+
+struct S19Refusal {
+    branch: &'static str,
+    path: &'static str,
+    content: String,
+    line: &'static str,
+    location: &'static str,
+}
+
+impl S19Refusal {
+    fn new(
+        branch: &'static str,
+        (path, content): (&'static str, String),
+        (line, location): (&'static str, &'static str),
+    ) -> Self {
+        Self { branch, path, content, line, location }
+    }
+}
+
+fn s19_existing(native: SupersessionLab, path: &'static str, old_line: &'static str) -> S10LossLab {
+    let before_write = if path == "f" {
+        let all = entries(&native.home);
+        let entry = lab::lab_entry(&native.lab);
+        let baseline = knives::release_model::CompositionBaseline::read(&all, &entry, None);
+        Some(baseline.listing_write(&native.member).expect("C retains the old tip").commit.clone())
+    } else {
+        None
+    };
+    let fixture = S10LossLab {
+        native,
+        older: S10Older::Held,
+        prior: Vec::new(),
+        path,
+        old_line,
+        remaining: if path == "f" { "let l1 = 1\n" } else { "alpha one\n" },
+        before_write,
+    };
+    s10_capture(&fixture);
+    fixture
+}
+
+fn s19_reading(fixture: &S10LossLab) -> knives::release_model::ReleaseReading {
+    let native = &fixture.native;
+    let opened = knives::jj::Repo::open(&native.reader).expect("open writer reading");
+    let all = entries(&native.home);
+    let current = opened.resolve_commit(native.release).expect("writer in hand");
+    let writes = knives::release_model::EarlierWrites::read(
+        &opened,
+        native.release,
+        &all,
+        Some(&native.published),
+    )
+    .expect("native earlier writes");
+    let entry = s10_entry(fixture);
+    let trunk = opened.resolve_commit(&entry.trunk_ref()).expect("writer trunk");
+    let base = knives::commands::release::members_base(&opened, &current, &trunk)
+        .expect("writer members base");
+    knives::release_model::read_release_in_hand(
+        &opened,
+        (&all, native.release),
+        (&writes, &current),
+        Some(&base),
+    )
+    .expect("native in-hand writer roles")
+}
+
+fn s19_publish(fixture: &S10LossLab, name: &str, subject: &CommitId) {
+    let native = &fixture.native;
+    let remote = format!("{name}@origin");
+    let tracked = supersession_tool(&native.reader, "jj", &["bookmark", "track", &remote]);
+    assert!(
+        tracked.status.success() || both(&tracked).contains("already tracked"),
+        "native publish ref tracking: {}",
+        both(&tracked)
+    );
+    // Tracking can merge the remote's old target into the local name. The
+    // recorded subject is the exact commit this native push publishes.
+    native.lab.jj_at(
+        &native.reader,
+        ["bookmark", "set", name, "-r", subject.as_str(), "--allow-backwards"],
+    );
+    let output = supersession_tool(
+        &native.reader,
+        "jj",
+        &["git", "push", "--remote", "origin", "--bookmark", name],
+    );
+    assert!(output.status.success(), "native record subject publication: {}", both(&output));
+    let opened = knives::jj::Repo::open(&native.reader).expect("published subject reader");
+    assert_eq!(opened.resolve_commit(&remote).expect("exact publish ref"), *subject);
+}
+
+fn s19_note_publication(fixture: &S10LossLab, commit: &CommitId) {
+    let native = &fixture.native;
+    let args = [
+        "notch", native.release, "--repo", "demo", "-m",
+        "record: published before the subsequent fixed record",
+        "--evidence", commit.as_str(),
+    ];
+    let output = lab::knives_command(
+        &native.reader,
+        native.home.path(),
+        native.lab.temp_path(),
+        &args,
+    )
+    .output()
+    .expect("native publication note in independent reader");
+    supersession_output(&args, &output);
+    assert!(output.status.success(), "{}", both(&output));
+}
+
+fn s19_parent_roles(
+    fixture: &S10LossLab,
+    parents: &[CommitId],
+    carriers: &[CommitId],
+) -> Vec<knives::ledger::RecordedParent> {
+    let opened = knives::jj::Repo::open(&fixture.native.reader).expect("parent-role reader");
+    let entry = s10_entry(fixture);
+    let mut recorded = knives::release_model::parents_with_branches(
+        &opened.bookmark_tips().expect("native parent labels"),
+        entry.trunk(),
+        &entry.release_scheme(),
+        parents,
+    );
+    recorded.extend(carriers.iter().map(|carrier| knives::ledger::RecordedParent {
+        commit: carrier.to_string(),
+        branches: vec![knives::release_model::carrier_label(fixture.native.release)],
+    }));
+    recorded
+}
+
+fn s19_fixed_kept(
+    fixture: &S10LossLab,
+    lost: &[CommitId],
+    members: &mut Vec<CommitId>,
+) {
+    let all = entries(&fixture.native.home);
+    let entry = s10_entry(fixture);
+    let baseline = knives::release_model::CompositionBaseline::read(&all, &entry, None);
+    // The fixture holds every baseline member in its subject history. Keep
+    // ordinary held-member order, followed by accepted losses, just as the
+    // existing writer does; adding a reference must not change that order.
+    for member in baseline.members().filter(|member| !lost.contains(member)) {
+        if !members.contains(member) {
+            members.push(member.clone());
+        }
+    }
+    for member in lost {
+        if !members.contains(member) {
+            members.push(member.clone());
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "each approved writer route has a distinct native subject and frozen event roles"
+)]
+fn s19_route(id: &str) -> S19Route {
+    let inherited = matches!(
+        id,
+        "record-fixed-plain-inherited"
+            | "edit-advance-inherited-kept"
+            | "edit-include-inherited-kept"
+            | "edit-drop-inherited-kept"
+            | "adopt-kept-member"
+    );
+    let fixed = matches!(
+        id,
+        "candidate-fixed"
+            | "record-fixed-ordinary"
+            | "record-fixed-plain-no-inherited"
+            | "candidate-fixed-mixed-provenance"
+            | "record-fixed-ordinary-mixed-provenance"
+    );
+    let fixture = if inherited {
+        s19_existing(inherited_supersession_lab(true), "alpha.txt", "alpha two")
+    } else if id == "adopt-superseded-tip" {
+        s19_existing(conflicted_supersession_lab(true), "f", "compare_fix ()")
+    } else if id == "edit-advance-old-tip" {
+        s19_existing(
+            supersession_lab(false, SupersessionPublication::Ref, true),
+            "alpha.txt",
+            "alpha two",
+        )
+    } else if id == "candidate-dated-H" {
+        s19_existing(
+            supersession_lab(false, SupersessionPublication::Note(7), false),
+            "alpha.txt",
+            "alpha two",
+        )
+    } else {
+        s10_loss_lab(
+            if fixed { S10Scheme::Fixed } else if id == "candidate-series-zero" {
+                S10Scheme::Series
+            } else {
+                S10Scheme::Dated
+            },
+            match id {
+                "candidate-series-zero" => S10Older::Zero,
+                // A hand cut audits its parents with no previous release.
+                // Keep its route free of an unrelated hand-fix carriage check.
+                "record-dated-hand" => S10Older::HeldNoFix,
+                _ => S10Older::Held,
+            },
+            if id == "candidate-series-zero" { S10Member::EditOnly } else { S10Member::Replacement },
+            false,
+        )
+    };
+    let mixed = matches!(
+        id,
+        "candidate-fixed-mixed-provenance" | "record-fixed-ordinary-mixed-provenance"
+    );
+    let ordinary_loss = if mixed {
+        let opened = knives::jj::Repo::open(&fixture.native.reader).expect("mixed fixture");
+        let old = opened.resolve_commit("feat/beta").expect("ordinary N");
+        drop(opened);
+        s10_native_on(
+            &fixture,
+            "feat/beta",
+            &[old.as_str()],
+            &[("beta.txt", "beta one\nbeta TWO\n")],
+        );
+        let advanced = s10_run(&fixture, &[
+            "advance", "feat/beta", "--allow-loss", "ordinary held-listing fixture loss",
+        ]);
+        assert!(went_ahead(&advanced), "mixed native setup: {}", both(&advanced));
+        let current = knives::jj::Repo::open(&fixture.native.reader)
+            .expect("mixed advance")
+            .resolve_commit(fixture.native.release)
+            .expect("mixed native write");
+        legacy_advance_event(&fixture.native.home, &current);
+        let all = entries(&fixture.native.home);
+        let entry = s10_entry(&fixture);
+        let baseline = knives::release_model::CompositionBaseline::read(&all, &entry, None);
+        let listing = baseline.listing_write(&old).expect("ordinary N listing");
+        assert_eq!(listing.commit, fixture.native.published);
+        assert_eq!(
+            knives::jj::Repo::open(&fixture.native.reader)
+                .expect("ordinary N held reader")
+                .held_commit(listing.commit.as_str())
+                .expect("ordinary N listing held"),
+            Some(listing.commit.clone())
+        );
+        Some(old)
+    } else {
+        None
+    };
+    // Each writer's own computed set as at the base, plus accepted M once.
+    // No writer newly copies P's unrelated carried-forward reference.
+    let mut references = Vec::new();
+    let parents;
+    let mut evidence_members;
+    let mut inherited_predecessor = None;
+    let mut recorded = None;
+    let mut next_cut = None;
+    let following = fixture.native.next.replace("2026-08-06", "2026-08-07");
+    let mut refusal = S19Refusal::new(
+        "feat/alpha",
+        ("alpha.txt", String::new()),
+        ("alpha one", "alpha.txt:1:"),
+    );
+    let args: Vec<String>;
+    match id {
+        "candidate-dated-H" | "candidate-series-zero" | "candidate-fixed"
+        | "candidate-fixed-mixed-provenance" => {
+            if fixed {
+                supersession_distinct_candidate(&fixture.native);
+            }
+            let reading = s19_reading(&fixture);
+            let raw = knives::jj::Repo::open(&fixture.native.reader)
+                .expect("candidate role reader")
+                .parent_commits(fixture.native.release)
+                .expect("candidate parents");
+            assert_eq!(raw, reading.members, "candidate is a flat recorded composition");
+            parents = s19_parent_roles(&fixture, &raw, &[]);
+            evidence_members = raw;
+            inherited_predecessor = reading.inherited_predecessor.map(|id| id.to_string());
+            if fixed {
+                let mut lost = vec![fixture.native.member.clone()];
+                lost.extend(ordinary_loss.iter().cloned());
+                s19_fixed_kept(&fixture, &lost, &mut evidence_members);
+                next_cut = Some(vec!["cut".to_owned()]);
+            } else {
+                next_cut = Some(vec!["cut".to_owned(), following]);
+            }
+            references.push(fixture.native.member.clone());
+            if id == "candidate-series-zero" {
+                refusal = S19Refusal::new(
+                    "feat/gamma",
+                    ("gamma.txt", String::new()),
+                    ("gamma one", "gamma.txt:1:"),
+                );
+                let all = entries(&fixture.native.home);
+                let first = all.iter().find(|event| event.text.starts_with("cut ")
+                    && event.subject.as_deref() == Some(fixture.native.release))
+                    .expect("native first Cut");
+                assert!(
+                    !knives::release_model::recorded_write_members(first, fixture.native.release)
+                        .contains(&fixture.native.member),
+                    "M must be an Edit-only intermediate-write obligation"
+                );
+                assert!(supersession_event(
+                    &fixture.native.home,
+                    fixture.native.writes.first().expect("including Edit W"),
+                ).text.starts_with("edited "));
+            }
+            args = ["cut", fixture.native.next, "--allow-loss", "reviewed supersession-dependent loss"]
+                .into_iter().map(str::to_owned).collect();
+        }
+        "record-fixed-ordinary" | "record-fixed-ordinary-mixed-provenance"
+        | "record-fixed-plain-no-inherited" | "record-fixed-plain-inherited" => {
+            s19_note_publication(&fixture, &fixture.native.published);
+            let opened = knives::jj::Repo::open(&fixture.native.reader).expect("record carrier reader");
+            let carrier = opened.resolve_commit(fixture.native.release).expect("current recorded carrier");
+            // The inherited fixture deliberately leaves rewritten H in hand.
+            // A plain record must sit on recorded P, not that unrecorded rewrite.
+            let carrier = if inherited { fixture.native.published.clone() } else { carrier };
+            drop(opened);
+            let plain = id.contains("plain");
+            let subject = if plain {
+                s10_native_on(
+                    &fixture,
+                    fixture.native.release,
+                    &[carrier.as_str()],
+                    if inherited {
+                        &[("alpha.txt", "alpha one\n")]
+                    } else {
+                        &[("plain.txt", "plain fixed record\n")]
+                    },
+                )
+            } else {
+                let neutral = s10_native_on(
+                    &fixture, "feat/record-neutral", &["main@origin"],
+                    &[("record-neutral.txt", "ordinary fixed record\n")],
+                );
+                s10_native_on(
+                    &fixture, fixture.native.release, &[carrier.as_str(), neutral.as_str()], &[],
+                )
+            };
+            let raw = knives::jj::Repo::open(&fixture.native.reader)
+                .expect("committed record role reader")
+                .parent_commits(subject.as_str())
+                .expect("committed subject parents");
+            assert_eq!(raw.first(), Some(&carrier));
+            assert_eq!(raw.len(), if plain { 1 } else { 2 }, "writer route must be native Plain/Ordinary");
+            let members: Vec<_> = raw.iter().filter(|parent| **parent != carrier).cloned().collect();
+            parents = s19_parent_roles(&fixture, &members, std::slice::from_ref(&carrier));
+            evidence_members = members;
+            let mut lost = vec![fixture.native.member.clone()];
+            lost.extend(ordinary_loss.iter().cloned());
+            s19_fixed_kept(&fixture, &lost, &mut evidence_members);
+            if plain {
+                s19_note_publication(&fixture, &subject);
+                assert!(
+                    knives::commands::release::PublishedNotes::read(
+                        &entries(&fixture.native.home),
+                        fixture.native.release,
+                    ).note_publishes(&subject),
+                    "plain_release requires the subject's tag or note, not only its publish ref"
+                );
+            } else {
+                next_cut = Some(vec!["cut".to_owned()]);
+            }
+            s19_publish(&fixture, fixture.native.release, &subject);
+            if inherited {
+                let (predecessor, old_tips) =
+                    s19_plain_inherited_tips(&fixture, (&carrier, &subject), &evidence_members);
+                inherited_predecessor = Some(predecessor);
+                // The existing branch removes its superseded tips from the
+                // kept members and records exactly those as references.
+                evidence_members.retain(|member| !old_tips.contains(member));
+                references = old_tips;
+            }
+            if !references.contains(&fixture.native.member) {
+                references.push(fixture.native.member.clone());
+            }
+            recorded = Some(subject.clone());
+            args = ["cut", "--at", subject.as_str(), "--allow-loss", "reviewed fixed record losses"]
+                .into_iter().map(str::to_owned).collect();
+        }
+        "record-dated-hand" => {
+            let opened = knives::jj::Repo::open(&fixture.native.reader).expect("hand-cut member reader");
+            let raw = opened.parent_commits(fixture.native.release).expect("flat hand-cut members");
+            drop(opened);
+            let borrowed: Vec<_> = raw.iter().map(CommitId::as_str).collect();
+            let subject = s10_native_on(&fixture, fixture.native.next, &borrowed, &[]);
+            assert_eq!(
+                lab::file_at_revision_in(&fixture.native.reader, subject.as_str(), "alpha-retired.txt"),
+                "alpha retired\n",
+                "the hand subject has no unrelated recorded hand fix to carry"
+            );
+            parents = s19_parent_roles(&fixture, &raw, &[]);
+            evidence_members = raw;
+            references.push(fixture.native.member.clone());
+            recorded = Some(subject.clone());
+            next_cut = Some(vec!["cut".to_owned(), following]);
+            args = ["cut", fixture.native.next, "--at", subject.as_str(), "--allow-loss", "reviewed hand-cut loss"]
+                .into_iter().map(str::to_owned).collect();
+        }
+        "edit-advance-old-tip" => {
+            let native = &fixture.native;
+            native.lab.jj_at(&native.reader, [
+                "bookmark", "set", native.release, "-r", native.held.as_str(), "--allow-backwards",
+            ]);
+            let opened = knives::jj::Repo::open(&native.reader).expect("old-tip role reader");
+            let beta = opened.resolve_commit("feat/beta").expect("unrelated ordinary old tip");
+            let raw = opened.parent_commits(native.release).expect("held same-name Cut parents");
+            assert!(raw.contains(&native.member));
+            drop(opened);
+            let new_beta = s10_native_on(
+                &fixture, "feat/beta", &[beta.as_str()], &[("beta-more.txt", "ordinary advance\n")],
+            );
+            let raw: Vec<_> = raw.into_iter().map(|member| {
+                if member == fixture.native.member { fixture.native.replacement.clone() }
+                else if member == beta { new_beta.clone() } else { member }
+            }).collect();
+            parents = s19_parent_roles(&fixture, &raw, &[]);
+            evidence_members = raw;
+            // Union: both old tips are replaced_tip_losses references. Dedup:
+            // the supersession-dependent M is not appended a second time.
+            references = vec![fixture.native.member.clone(), beta];
+            args = ["advance", "feat/alpha", "feat/beta", "--allow-loss", "reviewed old-tip loss"]
+                .into_iter().map(str::to_owned).collect();
+        }
+        "edit-advance-inherited-kept" | "edit-include-inherited-kept"
+        | "edit-drop-inherited-kept" | "adopt-kept-member" => {
+            let reading = s19_reading(&fixture);
+            assert!(reading.unmerged().contains(&fixture.native.member), "must reach inherited kept-member branch");
+            inherited_predecessor = reading.inherited_predecessor.map(|id| id.to_string());
+            assert!(inherited_predecessor.is_some());
+            let mut raw = reading.members;
+            refusal = S19Refusal::new("feat/m1", ("m1.txt", String::new()), ("m1", "m1.txt:1:"));
+            if id == "edit-advance-inherited-kept" {
+                let opened = knives::jj::Repo::open(&fixture.native.reader).expect("inherited advance reader");
+                let old = opened.resolve_commit("feat/m2").expect("ordinary unrelated old tip");
+                drop(opened);
+                let new = s10_native_on(
+                    &fixture, "feat/m2", &[old.as_str()], &[("m2-more.txt", "advance inherited peer\n")],
+                );
+                for member in &mut raw {
+                    if *member == old { *member = new.clone(); }
+                }
+                // Union with the ordinary old m2 tip this advance computes.
+                references.push(old);
+                args = ["advance", "feat/m2", "--allow-loss", "reviewed inherited loss"]
+                    .into_iter().map(str::to_owned).collect();
+            } else if id == "edit-include-inherited-kept" {
+                let incoming = knives::jj::Repo::open(&fixture.native.reader)
+                    .expect("inherited include reader").resolve_commit("feat/incoming").expect("incoming");
+                raw.push(incoming);
+                args = ["include", "feat/incoming", "--allow-loss", "reviewed inherited loss"]
+                    .into_iter().map(str::to_owned).collect();
+            } else if id == "edit-drop-inherited-kept" {
+                let removed = knives::jj::Repo::open(&fixture.native.reader)
+                    .expect("inherited drop reader").resolve_commit("feat/m2").expect("dropped peer");
+                raw.retain(|member| *member != removed);
+                args = ["drop", "feat/m2", "--why", "m1 retains the predecessor", "--allow-loss", "reviewed inherited loss"]
+                    .into_iter().map(str::to_owned).collect();
+            } else {
+                raw = knives::jj::Repo::open(&fixture.native.reader)
+                    .expect("kept-member adopt reader").parent_commits(fixture.native.release).expect("adopt parents");
+                fixture.native.lab.jj_at(&fixture.native.reader, ["edit", fixture.native.release]);
+                std::fs::write(fixture.native.reader.join("s19-adopt.txt"), "real hand edit\n").expect("adopt hand change");
+                fixture.native.lab.jj_at(&fixture.native.reader, ["new", "-r", "main@origin"]);
+                args = ["adopt", fixture.native.release, "--why", "review inherited hand edit", "--allow-loss", "reviewed inherited loss"]
+                    .into_iter().map(str::to_owned).collect();
+            }
+            if id == "adopt-kept-member" {
+                // adopt_event copies the replaced Historical write's recorded
+                // parents in actual order; M stays a kept member in evidence.
+                parents = supersession_event(&fixture.native.home, &fixture.native.held).parents;
+                evidence_members = raw;
+                evidence_members.push(fixture.native.member.clone());
+            } else {
+                parents = s19_parent_roles(&fixture, &raw, &[]);
+                assert!(raw.contains(&fixture.native.member), "inherited edits compose from members");
+                evidence_members = raw;
+            }
+            references.push(fixture.native.member.clone());
+        }
+        "adopt-superseded-tip" => {
+            // The existing native C retains M once. H already lacks M's
+            // line 6; discard line 5 as a new, real accepted loss as well.
+            let native = &fixture.native;
+            native.lab.jj_at(&native.reader, ["edit", native.release]);
+            std::fs::write(
+                native.reader.join("f"),
+                lab::f_with(&[(5, "other_fix ()"), (6, "new_six ()")]),
+            ).expect("native resolution loses only one additional old-tip line");
+            native.lab.jj_at(&native.reader, ["new", "-r", "main@origin"]);
+            let opened = knives::jj::Repo::open(&native.reader).expect("conflict adopt role reader");
+            let raw = opened.parent_commits(native.release).expect("resolved C parents");
+            drop(opened);
+            let conflict = fixture.before_write.as_ref().expect("C retaining M");
+            // adopt_event copies the replaced C's recorded parents.
+            parents = supersession_event(&native.home, conflict).parents;
+            evidence_members = raw;
+            // Dedup: C's copied reference and the supersession-dependent tip
+            // are the same identity.
+            references = supersession_event(&native.home, conflict)
+                .loss_references
+                .iter()
+                .map(|id| CommitId::new(id.as_str()))
+                .collect();
+            assert_eq!(references, [native.member.clone()]);
+            refusal = S19Refusal::new(
+                "feat/d",
+                ("f", lab::f_with(&[(5, "other_fix ()"), (6, "newer_six ()")])),
+                ("new_six ()", "f:6:"),
+            );
+            args = ["adopt", native.release, "--why", "resolve native conflict", "--allow-loss", "reviewed new old-tip line loss"]
+                .into_iter().map(str::to_owned).collect();
+        }
+        _ => panic!("S19 writer route is not in the approved manifest"),
+    }
+    // Edit and adopt parents are in actual order. A committed Cut appends
+    // carrier-labelled parents after its member parents, as cut_event does.
+    assert_eq!(
+        parents.iter().map(|parent| &parent.commit).collect::<std::collections::BTreeSet<_>>().len(),
+        parents.len(),
+        "fixture parents are distinct"
+    );
+    assert!(!parents.iter().any(|parent| parent.commit == fixture.native.member.as_str()
+        && !evidence_members.contains(&fixture.native.member)));
+    if let Some(target) = &recorded {
+        let opened = knives::jj::Repo::open(&fixture.native.reader).expect("record target still held");
+        assert_eq!(opened.held_commit(target.as_str()).expect("record target"), Some(target.clone()));
+    }
+    S19Route {
+        fixture,
+        args,
+        parents,
+        evidence_members,
+        references,
+        inherited_predecessor,
+        recorded,
+        ordinary_loss,
+        next_cut,
+        refusal,
+    }
+}
+
+/// The existing Plain-inherited branch's inputs, read as `run_release`
+/// reads them after the native publish: the carrier's in-hand reading and
+/// `superseded_tips(kept, reading.members)`.
+fn s19_plain_inherited_tips(
+    fixture: &S10LossLab,
+    (carrier, subject): (&CommitId, &CommitId),
+    kept: &[CommitId],
+) -> (String, Vec<CommitId>) {
+    let native = &fixture.native;
+    let opened = knives::jj::Repo::open(&native.reader).expect("plain inherited role reader");
+    let all = entries(&native.home);
+    let entry = s10_entry(fixture);
+    let trunk = opened.resolve_commit(&entry.trunk_ref()).expect("plain inherited trunk");
+    let writes = knives::release_model::EarlierWrites::read(&opened, native.release, &all, Some(subject))
+        .expect("plain inherited earlier writes");
+    let base = knives::commands::release::members_base(&opened, subject, &trunk)
+        .expect("plain inherited members base");
+    let reading = knives::release_model::read_release_in_hand(
+        &opened,
+        (&all, native.release),
+        (&writes, carrier),
+        Some(&base),
+    )
+    .expect("plain inherited carrier reading");
+    let predecessor = reading
+        .inherited_predecessor
+        .as_ref()
+        .map(ToString::to_string)
+        .expect("Plain inherited branch must actually be selected");
+    let tips = knives::release_model::superseded_tips(&opened, kept, &reading.members)
+        .expect("existing Plain inherited superseded-tip computation");
+    (predecessor, tips)
+}
+
+fn s19_read_after_record(route: &S19Route, event: &knives::ledger::Entry, name: &str) {
+    let fixture = &route.fixture;
+    let native = &fixture.native;
+    let before = entries(&native.home);
+    assert!(
+        lab::file_at_revision_in(&native.reader, name, fixture.path).starts_with(fixture.remaining),
+        "the accepted write must still hold a different line"
+    );
+    let opened = knives::jj::Repo::open(&native.reader).expect("read-back listing");
+    let entry = s10_entry(fixture);
+    let baseline = knives::release_model::CompositionBaseline::read(&before, &entry, None);
+    let listing = baseline.listing_write(&native.member).expect("accepted loss is a listing");
+    assert_eq!(listing.commit.as_str(), event.evidence[0]);
+    assert_eq!(
+        opened.held_commit(listing.commit.as_str()).expect("accepted listing held"),
+        Some(listing.commit.clone())
+    );
+    let subject = opened.resolve_commit(name).expect("accepted native subject");
+    let trunk = opened.resolve_commit(&entry.trunk_ref()).expect("read-back trunk");
+    let reads = std::iter::once(&native.member)
+        .chain(route.ordinary_loss.iter())
+        .chain(fixture.prior.iter());
+    for member in reads {
+        let base = opened.fork_point_of(std::slice::from_ref(member), &trunk)
+            .expect("native member's ordinary base");
+        let mut lines = opened.member_lines("persisted member", (&base, member), &subject)
+            .expect("read the actual accepted missing lines");
+        assert_ne!(lines.lost, [] as [knives::own_lines::Lost; 0]);
+        let reference = knives::commands::release::read_against_reference(
+            &opened, &baseline, (member, &base), &mut lines,
+        ).expect("read next ordinary listing reference");
+        // N, P's unrelated reference, stays in P unless the writer keeps it
+        // as an existing member; the new event never newly copies it.
+        let expected = if fixture.prior.contains(member)
+            && !event.evidence.iter().any(|id| id == member.as_str())
+        {
+            native.published.to_string()
+        } else {
+            event.evidence[0].clone()
+        };
+        match reference {
+            knives::commands::release::MemberReference::Held(write) => {
+                assert_eq!(write.commit.as_str(), expected);
+            }
+            other => panic!("the next reader must find the exact held listing: {other:?}"),
+        }
+        assert!(
+            lines.lost.iter().all(|line| line.carried_forward),
+            "neither M, ordinary N nor P's reference may be charged again: {lines:?}"
+        );
+    }
+    drop(opened);
+    s19_followup_adopt(route, event, name);
+    s19_next_cut(route);
+    s19_refuse_new_line(route);
+}
+
+fn s19_followup_adopt(route: &S19Route, event: &knives::ledger::Entry, name: &str) {
+    let fixture = &route.fixture;
+    let native = &fixture.native;
+    let before = entries(&native.home);
+    // A neutral real hand change forces adopt through the retained-tip
+    // readers even when the fixed record itself is already published.
+    native.lab.jj_at(&native.reader, ["edit", name, "--ignore-immutable"]);
+    std::fs::write(native.reader.join("s19-readback.txt"), "no member line changes\n")
+        .expect("neutral hand change for the next applicable read");
+    native.lab.jj_at(&native.reader, ["new", "-r", "main@origin", "--ignore-immutable"]);
+    let tips = knives::jj::Repo::open(&native.reader)
+        .expect("metadata names before read").bookmark_tips().expect("metadata names");
+    let output = s10_run(fixture, &["adopt", name, "--why", "neutral hand change; no additional lost line"]);
+    let out = both(&output);
+    assert!(went_ahead(&output), "next applicable read must not charge the accepted line again: {out}");
+    assert!(!out.lines().any(|line| line.contains("added line lost")), "{out}");
+    let after = entries(&native.home);
+    assert_eq!(&after[..before.len()], before.as_slice());
+    assert_eq!(after.len(), before.len() + 1, "{out}");
+    let next = after.last().expect("follow-up adopt event");
+    assert_eq!(next.loss_references, event.loss_references, "{next:?}");
+    assert!(
+        !next.parents.iter().any(|parent| parent.commit == route.fixture.native.member.as_str())
+            || event.parents.iter().any(|parent| parent.commit == route.fixture.native.member.as_str()),
+        "a copied reference must not become a parent: {next:?}"
+    );
+    assert_eq!(next.inherited_predecessor, event.inherited_predecessor);
+    let next_tips = knives::jj::Repo::open(&native.reader)
+        .expect("metadata names after read").bookmark_tips().expect("metadata names");
+    for (reference, commit) in tips {
+        if matches!(reference, knives::ids::BookmarkRef::Remote { .. }) {
+            assert_eq!(next_tips.get(&reference), Some(&commit), "a read cannot publish a name");
+        }
+    }
+}
+
+/// The next cut over the accepted write, with no allowance: neither M, an
+/// ordinary N, nor P's unrelated reference is charged again.
+fn s19_next_cut(route: &S19Route) {
+    if let Some(args) = &route.next_cut {
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        s19_following_cut(&route.fixture, &args);
+    }
+}
+
+fn s19_following_cut(fixture: &S10LossLab, args: &[&str]) {
+    let native = &fixture.native;
+    let published_before = supersession_event(&native.home, &native.published);
+    let fixed_subject = (native.release == "integration").then(|| {
+        // A fixed branch's published record cannot be cut identically.
+        // Record a real published plain child with unchanged member content.
+        let current = knives::jj::Repo::open(&native.reader)
+            .expect("next fixed cut reader").resolve_commit(native.release)
+            .expect("accepted fixed write");
+        let subject = s10_native_on(
+            fixture,
+            native.release,
+            &[current.as_str()],
+            &[("s19-next-cut.txt", "next cut changes no member line\n")],
+        );
+        s19_note_publication(fixture, &native.published);
+        s19_note_publication(fixture, &subject);
+        s19_publish(fixture, native.release, &subject);
+        subject.to_string()
+    });
+    let selected: Vec<&str> = fixed_subject
+        .as_deref()
+        .map_or_else(|| args.to_vec(), |subject| vec!["cut", "--at", subject]);
+    let before = entries(&native.home);
+    let output = s10_run(fixture, &selected);
+    let out = both(&output);
+    assert!(went_ahead(&output), "the next applicable cut must not charge again: {out}");
+    assert!(!out.lines().any(|line| line.contains("added line lost")), "{out}");
+    assert!(!out.contains("--allow-loss"), "{out}");
+    let after = entries(&native.home);
+    assert_eq!(&after[..before.len()], before.as_slice());
+    assert_eq!(after.len(), before.len() + 1, "{out}");
+    let next = after.last().expect("next applicable cut event");
+    assert_eq!(next.loss_references, [] as [String; 0], "{next:?}");
+    for member in std::iter::once(&native.member).chain(fixture.prior.iter()) {
+        assert!(!records_lost(next, member), "{next:?}");
+    }
+    assert_eq!(
+        supersession_event(&native.home, &native.published),
+        published_before,
+        "the next cut must leave P's event and all its fields unchanged"
+    );
+}
+
+fn s19_refuse_new_line(route: &S19Route) {
+    let fixture = &route.fixture;
+    let native = &fixture.native;
+    let refusal = &route.refusal;
+    let opened = knives::jj::Repo::open(&native.reader).expect("next member tip");
+    let current = opened.resolve_commit(refusal.branch).expect("current branch for a genuinely new loss");
+    drop(opened);
+    s10_native_on(
+        fixture,
+        refusal.branch,
+        &[current.as_str()],
+        &[(refusal.path, refusal.content.as_str())],
+    );
+    let before = entries(&native.home);
+    let names = lab::visible_commits_and_bookmarks(&native.reader).1;
+    let refused = s10_run(fixture, &["advance", refusal.branch]);
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "a different new loss still needs its own allowance: {out}");
+    assert!(out.contains("--allow-loss"), "{out}");
+    let charged: Vec<_> = out.lines().filter(|line| line.contains("added line lost")).collect();
+    assert!(
+        charged.iter().any(|line| line.contains(refusal.location) && line.contains(refusal.line)),
+        "the different new line must be the refused loss: {out}"
+    );
+    assert!(
+        !charged.iter().any(|line| line.contains(fixture.old_line)),
+        "the earlier accepted loss must not be charged with the new one: {out}"
+    );
+    s10_unchanged(fixture, &before, &names, &refused);
+}
+
+fn s19_loss_route(id: &str) {
+    let route = s19_route(id);
+    let fixture = &route.fixture;
+    let native = &fixture.native;
+    let args: Vec<_> = route.args.iter().map(String::as_str).collect();
+    let flag = args.iter().position(|arg| *arg == "--allow-loss").expect("every S19 success accepts its actual loss");
+    let mut no_reason = args.clone();
+    no_reason.drain(flag..flag + 2);
+    s10_assert_native(fixture);
+    let p_event = supersession_event(&native.home, &native.published);
+    let before = entries(&native.home);
+    let names = lab::visible_commits_and_bookmarks(&native.reader).1;
+    let refused = s10_run(fixture, &no_reason);
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{id}: {out}");
+    s10_unchanged(fixture, &before, &names, &refused);
+    s10_evidence(&out, fixture);
+    assert!(out.contains("--allow-loss") && out.contains(fixture.old_line), "{id}: {out}");
+    s19_assert_charges(&route, &out);
+    if let Some(ordinary) = &route.ordinary_loss {
+        assert!(out.contains(ordinary.short()) && out.contains("beta two"), "{out}");
+    }
+    s10_assert_native(fixture);
+    let tips_before = knives::jj::Repo::open(&native.reader)
+        .expect("before writer names").bookmark_tips().expect("before names");
+    let output = s10_run(fixture, &args);
+    let out = both(&output);
+    assert!(went_ahead(&output), "{id}: {out}");
+    s10_evidence(&out, fixture);
+    let after = entries(&native.home);
+    assert_eq!(&after[..before.len()], before.as_slice(), "historical event bytes changed");
+    assert_eq!(
+        supersession_event(&native.home, &native.published),
+        p_event,
+        "P's event and fields stay unchanged"
+    );
+    assert_eq!(after.len(), before.len() + 1, "{out}");
+    let event = after.last().expect("one complete writer event");
+    let name = if id.starts_with("candidate-") || id == "record-dated-hand" { native.next } else { native.release };
+    s19_assert_event_roles(&route, event, name);
+    s19_assert_event_references(&route, event, id);
+    let written = event.evidence.first().expect("writer commit");
+    let tips_after = knives::jj::Repo::open(&native.reader)
+        .expect("after writer names").bookmark_tips().expect("after names");
+    for (reference, commit) in tips_before {
+        let stable = match &reference {
+            knives::ids::BookmarkRef::Remote { .. } => true,
+            knives::ids::BookmarkRef::Local(branch) => branch.as_str().starts_with("feat/"),
+        };
+        if stable {
+            assert_eq!(tips_after.get(&reference), Some(&commit), "writer moved an unrelated named ref");
+        }
+    }
+    assert_eq!(
+        knives::jj::Repo::open(&native.reader)
+            .expect("written bookmark reader").resolve_commit(name).expect("written name").as_str(),
+        written
+    );
+    s19_read_after_record(&route, event, name);
+}
+
+#[test]
+fn same_name_supersession_s19_loss_references_persist() {
+    s10_variants(
+        "S19",
+        &[
+            "candidate-dated-H",
+            "candidate-series-zero",
+            "candidate-fixed",
+            "record-fixed-ordinary",
+            "record-fixed-plain-no-inherited",
+            "record-fixed-plain-inherited",
+            "record-dated-hand",
+            "edit-advance-old-tip",
+            "edit-advance-inherited-kept",
+            "edit-include-inherited-kept",
+            "edit-drop-inherited-kept",
+            "adopt-kept-member",
+            "adopt-superseded-tip",
+            "candidate-fixed-mixed-provenance",
+            "record-fixed-ordinary-mixed-provenance",
+        ],
+        s19_loss_route,
+    );
+}
+
+fn s10_capture(fixture: &S10LossLab) {
+    let native = &fixture.native;
+    for tool in ["jj", "git"] {
+        let version = supersession_tool(&native.reader, tool, &["--version"]);
+        assert!(version.status.success(), "{}", both(&version));
+    }
+    let opened = knives::jj::Repo::open(&native.reader).expect("capture native held identities");
+    for commit in native.writes.iter().chain([
+        &native.member, &native.replacement, &native.published, &native.held,
+    ]) {
+        let held = opened.held_commit(commit.as_str()).expect("capture index/store distinction");
+        let output = supersession_tool(
+            &native.reader, "jj",
+            &["log", "--no-graph", "-r", commit.as_str(), "-T", "commit_id"],
+        );
+        assert_eq!(output.status.success(), held.is_some(), "{}", both(&output));
+        if held.is_some() {
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), commit.as_str());
+        }
+    }
+    let refs = supersession_tool(&native.reader, "git", &["show-ref", "--heads", "--tags"]);
+    assert!(refs.status.success(), "{}", both(&refs));
+    for (path, event) in knives::ledger::Ledger::at(lab::ledger_path(native.home.path()))
+        .entry_reads().expect("capture encoded native ledger")
+    {
+        event.expect("parse captured native entry");
+        println!(
+            "ledger {}:\n{}",
+            path.display(),
+            std::fs::read_to_string(&path).expect("native encoded ledger bytes"),
+        );
+    }
+}
+
+fn s10_assert_older(
+    fixture: &S10LossLab,
+    opened: &knives::jj::Repo,
+    baseline: &knives::release_model::CompositionBaseline<'_>,
+) {
+    let native = &fixture.native;
+    let oldest = native.writes.first().expect("oldest qualified listing");
+    let listing = baseline.listing_write_before(&native.member, oldest);
+    match fixture.older {
+        S10Older::Held | S10Older::HeldNoFix => {
+            assert_eq!(listing.expect("older H listing").commit, native.held);
+            assert_eq!(
+                opened.held_commit(native.held.as_str()).expect("H object"),
+                Some(native.held.clone())
+            );
+        }
+        S10Older::Zero => assert!(
+            listing.is_none(),
+            "zero is no older listing, not an unread older listing"
+        ),
+        S10Older::Absent => {
+            let older = listing.expect("absent older listing must not disappear");
+            assert_eq!(older.commit, native.held);
+            assert_ne!(older.name, native.release);
+            assert_eq!(opened.held_commit(native.held.as_str()).expect("older absence"), None);
+        }
+    }
+}
+
+fn s19_assert_event_roles(route: &S19Route, event: &knives::ledger::Entry, name: &str) {
+    assert_eq!(event.subject.as_deref(), Some(name));
+    assert_eq!(event.kind, knives::ledger::Kind::Event);
+    assert!(event.historical.is_none());
+    assert_eq!(event.inherited_predecessor, route.inherited_predecessor);
+    assert_eq!(
+        event.parents, route.parents,
+        "references must not change native parent identities, order or labels"
+    );
+    let written = event.evidence.first().expect("writer commit");
+    if let Some(recorded) = &route.recorded {
+        assert_eq!(
+            written, recorded.as_str(),
+            "the committed record must make no replacement commit"
+        );
+    }
+    let expected: Vec<_> = std::iter::once(written.clone())
+        .chain(route.evidence_members.iter().map(ToString::to_string))
+        .collect();
+    assert_eq!(
+        event.evidence, expected,
+        "references must not promote or demote member evidence"
+    );
+}
+
+fn s19_assert_event_references(route: &S19Route, event: &knives::ledger::Entry, id: &str) {
+    let fixture = &route.fixture;
+    let native = &fixture.native;
+    assert_eq!(
+        event.loss_references,
+        route.references.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "{id}: exact existing-reference union plus M: {event:?}"
+    );
+    assert_eq!(
+        event.loss_references.iter().filter(|id| *id == native.member.as_str()).count(),
+        1
+    );
+    for prior in &fixture.prior {
+        assert_eq!(
+            event.loss_references.iter().filter(|id| *id == prior.as_str()).count(),
+            usize::from(route.references.contains(prior)),
+            "only the writer's own computed references are preserved"
+        );
+        assert!(!records_lost(event, prior), "P's reference must not be charged again: {event:?}");
+    }
+    if let Some(ordinary) = &route.ordinary_loss {
+        assert!(
+            !event.loss_references.contains(&ordinary.to_string()),
+            "ordinary N is not supersession-dependent"
+        );
+        assert!(event.evidence.contains(&ordinary.to_string()), "N keeps its member role");
+        assert!(event.evidence.contains(&native.member.to_string()), "M keeps its member role");
+        assert!(records_lost(event, ordinary) && records_lost(event, &native.member), "{event:?}");
+    }
+    assert!(event.text.contains("; lost: ") && event.text.contains("; why lost: "), "{event:?}");
+    assert!(!records_dropped(event, &native.member));
+    if id == "record-dated-hand" {
+        assert!(event.text.contains("; recorded: composed outside knives"), "{event:?}");
+    }
+}
+
+fn s17_variant(id: &str) {
+    let fixture = s10_loss_lab(
+        S10Scheme::Dated,
+        S10Older::Zero,
+        if id == "zero-history-lacks" {
+            S10Member::DisconnectedEditOnly
+        } else {
+            S10Member::Replacement
+        },
+        false,
+    );
+    if id == "zero-blank-reason" {
+        s17_blank_reasons(&fixture);
+        return;
+    }
+    let native = &fixture.native;
+    let before = entries(&native.home);
+    let names = lab::visible_commits_and_bookmarks(&native.reader).1;
+    let mut args = vec!["cut", native.next];
+    if id != "zero-no-reason" {
+        args.extend(["--allow-loss", "review all zero-baseline losses"]);
+    }
+    s10_assert_native(&fixture);
+    let output = s10_run(&fixture, &args);
+    let out = both(&output);
+    if id == "zero-history-holds" {
+        s10_evidence(&out, &fixture);
+        s17_record(&fixture, &before, &output, false);
+        assert!(out.contains("alpha two"), "{out}");
+        assert!(
+            !out.lines().filter(|line| line.contains("added line lost"))
+                .any(|line| line.contains("alpha retired") || line.contains("reference two")),
+            "{out}"
+        );
+        return;
+    }
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    s10_unchanged(&fixture, &before, &names, &output);
+    s10_evidence(&out, &fixture);
+    assert!(out.contains(native.member.short()), "{out}");
+    if id == "zero-no-reason" {
+        assert!(out.contains("--allow-loss"), "{out}");
+        let charged: Vec<_> = out.lines().filter(|line| line.contains("added line lost")).collect();
+        assert_eq!(charged.len(), 1, "{out}");
+        assert!(
+            charged.iter().any(|line| line.contains("alpha.txt:2") && line.contains("alpha two")),
+            "{out}"
+        );
+        assert!(
+            !charged.iter().any(|line| line.contains("alpha retired")
+                || line.contains("reference two")),
+            "{out}"
+        );
+    } else {
+        assert!(out.contains("--allow-drop"), "{out}");
+        s10_assert_native(&fixture);
+        let allowed = s10_run(&fixture, &["cut", native.next, "--allow-drop", native.member.as_str()]);
+        s17_record(&fixture, &before, &allowed, true);
+    }
+}
+
+fn s17_blank_reasons(fixture: &S10LossLab) {
+    let before = entries(&fixture.native.home);
+    let names = lab::visible_commits_and_bookmarks(&fixture.native.reader).1;
+    for blank in ["", " \t "] {
+        s10_assert_native(fixture);
+        let output = s10_run(fixture, &["cut", fixture.native.next, "--allow-loss", blank]);
+        let out = both(&output);
+        assert_eq!(output.status.code(), Some(2), "{out}");
+        assert!(
+            out.contains("--allow-loss") && (out.contains("empty") || out.contains("whitespace")),
+            "{out}"
+        );
+        s10_unchanged(fixture, &before, &names, &output);
+    }
+}
+
+fn s17_record(
+    fixture: &S10LossLab,
+    before: &[knives::ledger::Entry],
+    output: &std::process::Output,
+    dropped: bool,
+) {
+    let native = &fixture.native;
+    let out = both(output);
+    assert_eq!(output.status.code(), Some(0), "{out}");
+    let after = entries(&native.home);
+    assert_eq!(&after[..before.len()], before);
+    assert_eq!(after.len(), before.len() + 1, "{out}");
+    let event = after.last().expect("zero-baseline write");
+    let mut references = Vec::new();
+    if !dropped {
+        references.push(native.member.to_string());
+    }
+    assert_eq!(event.loss_references, references, "{event:?}");
+    assert_eq!(event.subject.as_deref(), Some(native.next));
+    assert_eq!(event.kind, knives::ledger::Kind::Event);
+    assert!(event.historical.is_none());
+    assert_eq!(records_dropped(event, &native.member), dropped, "{event:?}");
+    assert_eq!(records_lost(event, &native.member), !dropped, "{event:?}");
+    assert!(!event.parents.iter().any(|parent| parent.commit == native.member.as_str()));
+    assert!(event.parents.iter().any(|parent| parent.commit == native.replacement.as_str()));
+    assert_eq!(
+        event.evidence[0],
+        knives::jj::Repo::open(&native.reader).expect("zero-cut name reader")
+            .resolve_commit(native.next).expect("zero-cut name").as_str()
+    );
+    for prior in &fixture.prior {
+        assert!(!event.loss_references.contains(&prior.to_string()), "{event:?}");
+        assert!(!records_lost(event, prior), "{event:?}");
+    }
+    let before_p = before.iter().find(|event| {
+        event.kind.is_event()
+            && event.evidence.first().is_some_and(|id| id == native.published.as_str())
+    }).expect("P's original event");
+    assert_eq!(&supersession_event(&native.home, &native.published), before_p);
+    s17_prior_carried(fixture, event);
+    if !dropped {
+        let following = native.next.replace("2026-08-06", "2026-08-07");
+        s19_following_cut(fixture, &["cut", following.as_str()]);
+        assert_eq!(&supersession_event(&native.home, &native.published), before_p);
+    }
+}
+
+fn s19_assert_charges(route: &S19Route, out: &str) {
+    let fixture = &route.fixture;
+    let charged: Vec<_> = out.lines()
+        .filter(|line| line.contains("added line lost"))
+        .collect();
+    assert_eq!(charged.len(), 1 + usize::from(route.ordinary_loss.is_some()), "{out}");
+    let location = format!("{}:{}:", fixture.path, if fixture.path == "f" { 5 } else { 2 });
+    assert!(
+        charged.iter().any(|line| line.contains(&location) && line.contains(fixture.old_line)),
+        "the charged line must be the exact new loss of M: {out}"
+    );
+    assert!(
+        !charged.iter().any(|line| line.contains("alpha retired")
+            || line.contains("d809_only")
+            || line.contains("reference two")),
+        "H's or the existing reference's accepted absence must carry forward: {out}"
+    );
+    if route.ordinary_loss.is_some() {
+        assert!(
+            charged.iter().any(|line| line.contains("beta.txt:2:") && line.contains("beta two")),
+            "the same invocation must also charge ordinary N: {out}"
+        );
+    }
+}
+
+fn s17_prior_carried(fixture: &S10LossLab, event: &knives::ledger::Entry) {
+    let native = &fixture.native;
+    let opened = knives::jj::Repo::open(&native.reader).expect("S17 prior reference reader");
+    let all = entries(&native.home);
+    let entry = s10_entry(fixture);
+    let baseline = knives::release_model::CompositionBaseline::read(&all, &entry, None);
+    let trunk = opened.resolve_commit(&entry.trunk_ref()).expect("S17 trunk");
+    let subject = CommitId::new(&event.evidence[0]);
+    for member in &fixture.prior {
+        let base = opened.fork_point_of(std::slice::from_ref(member), &trunk)
+            .expect("prior reference base");
+        let mut lines = opened.member_lines("P's existing loss reference", (&base, member), &subject)
+            .expect("read P's real already-absent line");
+        assert_ne!(lines.lost, [] as [knives::own_lines::Lost; 0]);
+        let reference = knives::commands::release::read_against_reference(
+            &opened, &baseline, (member, &base), &mut lines,
+        ).expect("find the reference in P through lists_at");
+        match reference {
+            knives::commands::release::MemberReference::Held(write) => {
+                assert_eq!(write.commit, native.published);
+            }
+            other => panic!("P must remain the held listing: {other:?}"),
+        }
+        assert!(lines.lost.iter().all(|line| line.carried_forward), "{lines:?}");
+    }
 }
