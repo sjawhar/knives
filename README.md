@@ -880,16 +880,28 @@ refusal with real git and jj calls. To compare two builds, set
 `KNIVES_TEST_BASE_BIN` and `KNIVES_TEST_BASE_SOURCE_SHA` for the retained base,
 and `KNIVES_TEST_BINARY` and `KNIVES_TEST_CANDIDATE_SOURCE_SHA` for the candidate.
 The source identities must be distinct, full lowercase 40-character commit IDs.
-The executable paths must name separate files.
+The executable paths must name separate files. The capture wrapper requires
+`python3` on `PATH`.
 
 Without a base control, the test checks only the candidate and prints
 `S3_COMPARISON_NOT_RUN`. That run emits neither a completed differential receipt
 nor `PASS S3 held-no-extra-process`.
 
 With both builds, the test retains labelled binary hashes and source identities,
-raw stdout/stderr, ordered raw and normalized git/jj argument vectors, and
-before/after ledger entries and named bookmarks. The completed S3 receipt
-requires equal command results and argument vectors, with unchanged state.
+raw stdout/stderr, complete ordered raw and fixture-normalized git/jj argument
+vectors, and before/after ledger entries and named bookmarks. Only values
+immediately after exact `--config-file` flags may differ, at matching call and
+argument positions. Each invocation gets a fresh, private, initially empty
+native temporary root. Its captures must name owned, readable, regular
+non-symlink files directly in that root and retain complete bytes, SHA-256
+digests and file identities before and after forwarding, while the CLI still
+holds the files alive. Missing, failed, changed or misbound captures fail.
+The comparator uses typed complete-payload identities, not string tokens or
+digests alone; every other argument, command result and state must match.
+The original fixture-only normalization remains separately reproducible.
+The `S3_METHOD_CASES` receipt contains explicitly synthetic comparator cases
+that both Rust and the independent Python validator must exercise; it is not
+native success evidence and does not add native variants.
 A successful candidate-only test is not evidence of before/after parity.
 
 ## For agents

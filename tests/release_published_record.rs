@@ -15847,30 +15847,709 @@ fn same_name_supersession_s02_fixed_and_correction() {
     });
 }
 
+// The wrapper keeps the CLI blocked until both snapshots have been written.
+// Its NUL-framed argv log retains every original argument without normalization.
+const S03_CONFIG_FORWARDER: &str = r"import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import stat
+import subprocess
+import sys
+
+tool, executable = sys.argv[1:3]
+arguments = [tool, *sys.argv[3:]]
+with open(os.environ['S03_ARGV_LOG'], 'r+b') as log:
+    fcntl.flock(log, fcntl.LOCK_EX)
+    fields = log.read().split(b'\0')
+    cursor = call_index = 0
+    while cursor < len(fields) - 1:
+        cursor += int(fields[cursor]) + 2
+        call_index += 1
+    log.write(b'\0'.join([str(len(arguments) - 1).encode(),
+                          *(os.fsencode(arg) for arg in arguments)]) + b'\0')
+    log.flush()
+
+root = json.loads(os.environ['S03_CONFIG_ROOT'])
+
+def metadata(info):
+    return dict(device=info.st_dev, inode=info.st_ino, mode=info.st_mode,
+                uid=info.st_uid, size=info.st_size)
+
+def snapshot(path):
+    directory = Path(root['path'])
+    info = directory.lstat()
+    if (info.st_dev, info.st_ino, info.st_mode, info.st_uid) != (
+            root['device'], root['inode'], root['mode'], root['uid']):
+        raise ValueError('temporary root changed')
+    if path != str(directory / Path(path).name) or Path(path).name in ('', '.', '..'):
+        raise ValueError('config path is not directly in the private temporary root')
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != root['uid'] or not info.st_mode & 0o444:
+        raise ValueError('config is not a readable owned regular non-symlink file')
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as stream:
+        if metadata(os.fstat(stream.fileno())) != metadata(info):
+            raise ValueError('config changed before open')
+        payload = stream.read()
+        if metadata(os.fstat(stream.fileno())) != metadata(info):
+            raise ValueError('config changed during read')
+    if metadata(os.lstat(path)) != metadata(info) or len(payload) != info.st_size:
+        raise ValueError('config changed after read')
+    return dict(bytes=list(payload), sha256=hashlib.sha256(payload).hexdigest(),
+                metadata=metadata(info))
+
+captures = []
+for index, argument in enumerate(arguments):
+    if argument != '--config-file':
+        continue
+    row = dict(call_index=call_index, arg_index=index + 1,
+               path=arguments[index + 1] if index + 1 < len(arguments) else None,
+               before=None, after=None, error=None)
+    captures.append(row)
+    try:
+        row['before'] = snapshot(row['path'])
+    except (OSError, ValueError, TypeError) as error:
+        row['error'] = str(error)
+
+status = 125
+try:
+    if all(row['error'] is None for row in captures):
+        status = subprocess.run([executable, *arguments[1:]], check=False).returncode
+except OSError as error:
+    for row in captures:
+        row['error'] = 'forwarding failed: ' + str(error)
+    print('S3 forwarding failed: ' + str(error), file=sys.stderr)
+finally:
+    for row in captures:
+        if row['error'] is None:
+            try:
+                row['after'] = snapshot(row['path'])
+            except (OSError, ValueError, TypeError) as error:
+                row['error'] = str(error)
+    (Path(os.environ['S03_CAPTURE_LOG']) / f'{call_index}.json').write_text(json.dumps(captures))
+if status < 0:
+    signal.signal(-status, signal.SIG_DFL)
+    signal.raise_signal(-status)
+sys.exit(status)
+";
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct S03ConfigRoot {
+    path: String,
+    device: u64,
+    inode: u64,
+    uid: u32,
+    mode: u32,
+    initially_empty: bool,
+    created_for_invocation: bool,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct S03ConfigMetadata {
+    device: u64,
+    inode: u64,
+    mode: u32,
+    uid: u32,
+    size: u64,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct S03ConfigSnapshot {
+    bytes: Vec<u8>,
+    sha256: String,
+    metadata: S03ConfigMetadata,
+}
+
+impl S03ConfigSnapshot {
+    fn validate(&self, root: &S03ConfigRoot) -> Result<(), String> {
+        s03_require(
+            self.sha256 == lab::historical_capture::sha256(&self.bytes),
+            "S3: config digest mismatch",
+        )?;
+        s03_require(
+            self.metadata.mode & 0o170_000 == 0o100_000
+                && self.metadata.mode & 0o444 != 0
+                && self.metadata.device == root.device
+                && self.metadata.inode != root.inode
+                && self.metadata.uid == root.uid
+                && self.metadata.size == self.bytes.len() as u64,
+            "S3: config file provenance",
+        )
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct S03ConfigCapture {
+    call_index: usize,
+    arg_index: usize,
+    path: String,
+    before: serde_json::Value,
+    after: serde_json::Value,
+    error: serde_json::Value,
+}
+
+impl S03ConfigCapture {
+    fn payload(
+        &self,
+        root: &S03ConfigRoot,
+        position: (usize, usize, &str),
+    ) -> Result<Vec<u8>, String> {
+        use serde::Deserialize as _;
+        s03_require(
+            (self.call_index, self.arg_index, self.path.as_str()) == position,
+            "S3: config capture binding",
+        )?;
+        s03_require(self.error.is_null(), "S3: config capture failed")?;
+        let path = std::path::Path::new(&self.path);
+        let name = self
+            .path
+            .strip_prefix(root.path.as_str())
+            .and_then(|suffix| suffix.strip_prefix('/'));
+        s03_require(
+            name.is_some_and(|name| {
+                !name.is_empty() && !name.contains('/') && name != "." && name != ".."
+            }) && path.parent() == Some(std::path::Path::new(&root.path)),
+            "S3: config path provenance",
+        )?;
+        let before = S03ConfigSnapshot::deserialize(&self.before)
+            .map_err(|error| format!("S3: partial config snapshot: {error}"))?;
+        let after = S03ConfigSnapshot::deserialize(&self.after)
+            .map_err(|error| format!("S3: partial config snapshot: {error}"))?;
+        before.validate(root)?;
+        after.validate(root)?;
+        s03_require(before == after, "S3: config changed during call")?;
+        Ok(before.bytes)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum S03Argument<'a> {
+    Argument(&'a str),
+    ConfigPayload(Vec<u8>),
+}
+
+fn s03_require(condition: bool, message: &str) -> Result<(), String> {
+    if condition {
+        Ok(())
+    } else {
+        Err(message.to_owned())
+    }
+}
+
+fn s03_content_calls(receipt: &serde_json::Value) -> Result<Vec<Vec<S03Argument<'_>>>, String> {
+    use serde::Deserialize as _;
+    let root = S03ConfigRoot::deserialize(&receipt["config_root"])
+        .map_err(|error| format!("S3: partial config root: {error}"))?;
+    let path = std::path::Path::new(&root.path);
+    s03_require(
+        path.is_absolute()
+            && !root.path.contains("//")
+            && !root.path.contains("/./")
+            && !root.path.ends_with("/.")
+            && !root.path.ends_with('/')
+            && path.components().all(|part| {
+                matches!(
+                    part,
+                    std::path::Component::RootDir | std::path::Component::Normal(_)
+                )
+            })
+            && root.mode == 0o040_700
+            && root.initially_empty
+            && root.created_for_invocation,
+        "S3: config root provenance",
+    )?;
+    s03_require(
+        receipt["capture_errors"] == serde_json::json!([]),
+        "S3: config capture failed",
+    )?;
+    let captures = Vec::<S03ConfigCapture>::deserialize(&receipt["config_captures"])
+        .map_err(|error| format!("S3: partial config capture: {error}"))?;
+    let mut captures = captures.into_iter();
+    let calls = Vec::<Vec<&str>>::deserialize(&receipt["raw_calls"])
+        .map_err(|error| format!("S3: invalid config raw calls: {error}"))?;
+    s03_require(!calls.is_empty(), "S3: empty config raw calls")?;
+    let mut view = Vec::with_capacity(calls.len());
+    for (call_index, call) in calls.iter().enumerate() {
+        s03_require(
+            call.first()
+                .is_some_and(|tool| matches!(*tool, "git" | "jj")),
+            "S3: invalid config raw calls",
+        )?;
+        let mut row: Vec<_> = call
+            .iter()
+            .map(|argument| S03Argument::Argument(argument))
+            .collect();
+        for (index, argument) in call.iter().enumerate() {
+            if *argument == "--config-file" {
+                let path = call
+                    .get(index + 1)
+                    .ok_or("S3: config capture binding: dangling flag")?;
+                let capture = captures
+                    .next()
+                    .ok_or("S3: config capture binding: missing record")?;
+                row[index + 1] = S03Argument::ConfigPayload(
+                    capture.payload(&root, (call_index, index + 1, path))?,
+                );
+            }
+        }
+        view.push(row);
+    }
+    s03_require(
+        captures.next().is_none(),
+        "S3: config capture binding: extra record",
+    )?;
+    Ok(view)
+}
+
+// These are isolated comparator inputs, not measured native success evidence.
+// Every negative starts from a complete pairing accepted by this same comparator.
+const S03_METHOD_CASES: &[(&str, &str)] = &[
+    ("ordinary", ""),
+    ("empty", ""),
+    ("two-payloads", ""),
+    ("empty-versus-missing", "config capture binding"),
+    ("changed-payload", "differential raw_calls mismatch"),
+    ("changed-during-call", "config changed during call"),
+    ("missing-capture", "config capture binding"),
+    ("unreadable", "config capture failed"),
+    ("failed", "config capture failed"),
+    ("deleted", "config capture failed"),
+    ("unpaired-path", "config capture binding"),
+    ("extra", "config capture binding"),
+    ("duplicate", "config capture binding"),
+    ("reordered", "config capture binding"),
+    ("swapped", "differential raw_calls mismatch"),
+    ("nontemporary", "config path provenance"),
+    ("out-of-root", "config path provenance"),
+    ("preexisting", "config root provenance"),
+    ("not-created", "config root provenance"),
+    ("unprotected-root", "config root provenance"),
+    ("symlink", "config file provenance"),
+    ("nonregular", "config file provenance"),
+    ("wrong-owner", "config file provenance"),
+    ("changed-nonconfig", "differential raw_calls mismatch"),
+    ("bad-digest", "config digest"),
+    ("missing-digest", "partial config snapshot"),
+    ("truncated", "config digest"),
+    ("partial", "partial config snapshot"),
+    ("capture-error", "config capture failed"),
+    ("dangling-flag", "config capture binding"),
+    ("extra-call", "differential raw_calls mismatch"),
+    ("fewer-calls", "config capture binding"),
+    ("call-order", "config capture binding"),
+    ("string-collision", "differential raw_calls mismatch"),
+];
+
+fn s03_method_payload(snapshot: &mut serde_json::Value, payload: &[u8]) {
+    snapshot["bytes"] = serde_json::json!(payload);
+    snapshot["sha256"] = serde_json::json!(lab::historical_capture::sha256(payload));
+    snapshot["metadata"]["size"] = serde_json::json!(payload.len());
+}
+
+fn s03_method_fixture(
+    label: &str,
+    payloads: &[&[u8]],
+    mapping: &serde_json::Value,
+) -> serde_json::Value {
+    let root = format!("/synthetic-s03-{label}");
+    let mut calls = Vec::new();
+    let mut captures = Vec::new();
+    for (index, payload) in payloads.iter().enumerate() {
+        let path = format!("{root}/synthetic-{index}");
+        calls.push(vec![
+            "jj".to_owned(),
+            "--config-file".to_owned(),
+            path.clone(),
+        ]);
+        let snapshot = serde_json::json!({
+            "bytes": payload,
+            "sha256": lab::historical_capture::sha256(payload),
+            "metadata": {
+                "device": 7, "inode": 20 + index, "mode": 0o100_600,
+                "uid": 1000, "size": payload.len(),
+            },
+        });
+        captures.push(serde_json::json!({
+            "call_index": index, "arg_index": 2, "path": path,
+            "before": snapshot, "after": snapshot, "error": null,
+        }));
+    }
+    if calls.is_empty() {
+        calls.push(vec!["git".to_owned(), "status".to_owned()]);
+    }
+    let mut receipt = serde_json::json!({
+        "raw_calls": calls, "normalized_calls": [], "normalization": mapping,
+        "config_root": {
+            "path": root, "device": 7, "inode": 11, "uid": 1000, "mode": 0o040_700,
+            "initially_empty": true, "created_for_invocation": true,
+        },
+        "config_captures": captures, "capture_errors": [],
+    });
+    s03_method_normalize(&mut receipt);
+    receipt
+}
+
+fn s03_method_normalize(receipt: &mut serde_json::Value) {
+    use serde::Deserialize as _;
+    let calls = Vec::<Vec<String>>::deserialize(&receipt["raw_calls"]).expect("method argv");
+    let mapping = Vec::<(String, String)>::deserialize(&receipt["normalization"])
+        .expect("method fixture mapping");
+    receipt["normalized_calls"] = serde_json::json!(s03_normalized(&calls, &mapping));
+}
+
+fn s03_method_payload_mutation(receipt: &mut serde_json::Value, mode: &str) {
+    use serde::Deserialize as _;
+    let captures = receipt["config_captures"]
+        .as_array_mut()
+        .expect("method captures");
+    match mode {
+        "changed-payload" | "changed-during-call" => {
+            for phase in ["before", "after"] {
+                if mode == "changed-payload" || phase == "after" {
+                    s03_method_payload(&mut captures[0][phase], b"changed complete payload");
+                }
+            }
+        }
+        "swapped" => {
+            let first =
+                Vec::<u8>::deserialize(&captures[0]["before"]["bytes"]).expect("first bytes");
+            let second =
+                Vec::<u8>::deserialize(&captures[1]["before"]["bytes"]).expect("second bytes");
+            assert_ne!(first, second, "a swap must exchange two different payloads");
+            for phase in ["before", "after"] {
+                s03_method_payload(&mut captures[0][phase], &second);
+                s03_method_payload(&mut captures[1][phase], &first);
+            }
+        }
+        "bad-digest" => captures[0]["before"]["sha256"] = serde_json::json!("0".repeat(64)),
+        "missing-digest" => {
+            let _ = captures[0]["before"]
+                .as_object_mut()
+                .expect("snapshot")
+                .remove("sha256");
+        }
+        "truncated" => {
+            captures[0]["before"]["bytes"]
+                .as_array_mut()
+                .expect("payload")
+                .pop()
+                .expect("nonempty");
+        }
+        "partial" => {
+            let _ = captures[0]["after"]
+                .as_object_mut()
+                .expect("snapshot")
+                .remove("bytes");
+        }
+        _ => panic!("unknown payload method control: {mode}"),
+    }
+}
+
+fn s03_method_provenance_mutation(receipt: &mut serde_json::Value, mode: &str) {
+    match mode {
+        "nontemporary" | "out-of-root" => {
+            let path = if mode == "nontemporary" {
+                "/not-temporary/config".to_owned()
+            } else {
+                format!(
+                    "{}/../outside",
+                    receipt["config_root"]["path"].as_str().expect("root")
+                )
+            };
+            receipt["raw_calls"][0][2] = serde_json::json!(path);
+            receipt["config_captures"][0]["path"] = serde_json::json!(path);
+        }
+        "preexisting" => receipt["config_root"]["initially_empty"] = serde_json::json!(false),
+        "not-created" => {
+            receipt["config_root"]["created_for_invocation"] = serde_json::json!(false);
+        }
+        "unprotected-root" => receipt["config_root"]["mode"] = serde_json::json!(0o040_755),
+        "symlink" | "nonregular" | "wrong-owner" => {
+            for phase in ["before", "after"] {
+                let metadata = &mut receipt["config_captures"][0][phase]["metadata"];
+                if mode == "wrong-owner" {
+                    metadata["uid"] = serde_json::json!(1001);
+                } else {
+                    metadata["mode"] = serde_json::json!(if mode == "symlink" {
+                        0o120_777
+                    } else {
+                        0o010_600
+                    });
+                }
+            }
+        }
+        _ => panic!("unknown provenance method control: {mode}"),
+    }
+}
+
+fn s03_method_binding_mutation(receipt: &mut serde_json::Value, mode: &str) {
+    match mode {
+        "empty-versus-missing" | "missing-capture" => {
+            receipt["config_captures"]
+                .as_array_mut()
+                .expect("captures")
+                .remove(0);
+        }
+        "extra" | "duplicate" => {
+            let mut capture = receipt["config_captures"][0].clone();
+            if mode == "extra" {
+                capture["arg_index"] = serde_json::json!(3);
+            }
+            receipt["config_captures"]
+                .as_array_mut()
+                .expect("captures")
+                .push(capture);
+        }
+        "reordered" => receipt["config_captures"]
+            .as_array_mut()
+            .expect("captures")
+            .reverse(),
+        "unreadable" | "failed" | "deleted" => {
+            receipt["config_captures"][0]["error"] = serde_json::json!(mode);
+            let phase = if mode == "deleted" { "after" } else { "before" };
+            receipt["config_captures"][0][phase] = serde_json::Value::Null;
+        }
+        "capture-error" => {
+            receipt["capture_errors"] = serde_json::json!(["capture log unreadable"]);
+        }
+        "unpaired-path" | "dangling-flag" | "changed-nonconfig" => {
+            let unpaired = (mode == "unpaired-path").then(|| {
+                format!(
+                    "{}/unpaired",
+                    receipt["config_root"]["path"].as_str().expect("root")
+                )
+            });
+            let call = receipt["raw_calls"][0].as_array_mut().expect("argv");
+            if mode == "changed-nonconfig" {
+                call.push(serde_json::json!("/scratch/tmp/another-temporary-path"));
+            } else {
+                call.push(serde_json::json!("--config-file"));
+                if let Some(path) = unpaired {
+                    call.push(serde_json::json!(path));
+                }
+            }
+        }
+        "extra-call" => receipt["raw_calls"]
+            .as_array_mut()
+            .expect("calls")
+            .push(serde_json::json!(["git", "status"])),
+        "fewer-calls" => {
+            let _ = receipt["raw_calls"].as_array_mut().expect("calls").pop();
+        }
+        "call-order" => receipt["raw_calls"]
+            .as_array_mut()
+            .expect("calls")
+            .reverse(),
+        "string-collision" => {
+            receipt["raw_calls"][0][1] = serde_json::json!("--ordinary-argument");
+            receipt["raw_calls"][0][2] = serde_json::json!("{\"ConfigPayload\":[]}");
+            receipt["config_captures"]
+                .as_array_mut()
+                .expect("captures")
+                .remove(0);
+        }
+        _ => panic!("unknown binding method control: {mode}"),
+    }
+}
+
+fn s03_method_cases(mapping: &serde_json::Value) {
+    let mut cases = Vec::new();
+    for &(name, reason) in S03_METHOD_CASES {
+        let payloads: &[&[u8]] = match name {
+            "ordinary" => &[],
+            "empty" | "empty-versus-missing" | "string-collision" => &[b""],
+            _ => &[b"first complete payload", b"second distinct payload"],
+        };
+        let base = s03_method_fixture("base", payloads, mapping);
+        let baseline = s03_method_fixture("candidate", payloads, mapping);
+        s03_compare_calls(&base, &baseline).expect("synthetic valid pairing must pass first");
+        let mut candidate = baseline.clone();
+        match name {
+            "ordinary" | "empty" | "two-payloads" => {}
+            "changed-payload"
+            | "changed-during-call"
+            | "swapped"
+            | "bad-digest"
+            | "missing-digest"
+            | "truncated"
+            | "partial" => {
+                s03_method_payload_mutation(&mut candidate, name);
+            }
+            "nontemporary" | "out-of-root" | "preexisting" | "not-created" | "unprotected-root"
+            | "symlink" | "nonregular" | "wrong-owner" => {
+                s03_method_provenance_mutation(&mut candidate, name);
+            }
+            _ => s03_method_binding_mutation(&mut candidate, name),
+        }
+        s03_method_normalize(&mut candidate);
+        let result = s03_compare_calls(&base, &candidate);
+        let expected = if reason.is_empty() {
+            "accepted"
+        } else {
+            "rejected"
+        };
+        if reason.is_empty() {
+            assert!(result.is_ok(), "{name}: {result:?}");
+        } else {
+            assert!(
+                result.as_ref().is_err_and(|error| error.contains(reason)),
+                "{name}: {result:?}"
+            );
+        }
+        cases.push(serde_json::json!({
+            "name": name, "expected": expected, "reason": reason,
+            "base": base, "baseline_candidate": baseline, "candidate": candidate,
+            "baseline_accepted": true, "native_result": expected, "native_error": result.err(),
+        }));
+    }
+    println!(
+        "S3_METHOD_CASES_BEGIN\n{}\nS3_METHOD_CASES_END",
+        serde_json::json!({
+            "schema": 1, "fixture": "synthetic isolated comparator; not native success evidence",
+            "cases": cases,
+        })
+    );
+}
+
+fn s03_compare_calls(
+    base: &serde_json::Value,
+    candidate: &serde_json::Value,
+) -> Result<(), String> {
+    use serde::Deserialize as _;
+    s03_require(
+        base["config_root"]["path"] != candidate["config_root"]["path"],
+        "S3: config root reused across invocations",
+    )?;
+    s03_require(
+        base["normalization"] == candidate["normalization"],
+        "S3: differential normalization mismatch",
+    )?;
+    for receipt in [base, candidate] {
+        let calls = Vec::<Vec<String>>::deserialize(&receipt["raw_calls"])
+            .map_err(|error| format!("S3: invalid raw argv: {error}"))?;
+        let mapping = Vec::<(String, String)>::deserialize(&receipt["normalization"])
+            .map_err(|error| format!("S3: invalid normalization: {error}"))?;
+        s03_require(
+            receipt["normalized_calls"] == serde_json::json!(s03_normalized(&calls, &mapping)),
+            "S3: normalization mismatch",
+        )?;
+    }
+    s03_require(
+        s03_content_calls(base)? == s03_content_calls(candidate)?,
+        "S3: differential raw_calls mismatch",
+    )
+}
+
+#[derive(Debug)]
+struct S03Trace {
+    output: std::io::Result<std::process::Output>,
+    calls: Vec<Vec<String>>,
+    argv: Vec<String>,
+    config_root: serde_json::Value,
+    config_captures: Vec<serde_json::Value>,
+    capture_errors: Vec<String>,
+}
+
+fn s03_read_calls(log: &std::path::Path) -> Vec<Vec<String>> {
+    let bytes = std::fs::read(log).expect("captured argv bytes");
+    let text = std::str::from_utf8(&bytes).expect("fixture argv is UTF-8");
+    assert!(
+        text.is_empty() || text.ends_with('\0'),
+        "complete S3 argv frame"
+    );
+    let mut arguments = text.split_terminator('\0');
+    let mut calls = Vec::new();
+    while let Some(count) = arguments.next() {
+        let count = count.parse::<usize>().expect("captured argument count");
+        let call: Vec<_> = arguments
+            .by_ref()
+            .take(count + 1)
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(call.len(), count + 1, "complete NUL-delimited argv receipt");
+        calls.push(call);
+    }
+    calls
+}
+
+fn s03_read_captures(
+    directory: &std::path::Path,
+    count: usize,
+) -> (Vec<serde_json::Value>, Vec<String>) {
+    let mut captures = Vec::new();
+    let mut errors = Vec::new();
+    for index in 0..count {
+        let path = directory.join(format!("{index}.json"));
+        let result = std::fs::read(&path)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| {
+                serde_json::from_slice::<Vec<serde_json::Value>>(&bytes)
+                    .map_err(|error| error.to_string())
+            });
+        match result {
+            Ok(rows) => captures.extend(rows),
+            Err(error) => errors.push(format!("{}: {error}", path.display())),
+        }
+    }
+    match std::fs::read_dir(directory).map(Iterator::count) {
+        Ok(entries) if entries == count => {}
+        result => errors.push(format!("S3 capture file inventory mismatch: {result:?}")),
+    }
+    (captures, errors)
+}
+
 fn s03_traced(
     lab: &Lab,
     home: &tempfile::TempDir,
     binary: &std::path::Path,
     directory: &std::path::Path,
-) -> (
-    std::io::Result<std::process::Output>,
-    Vec<Vec<String>>,
-    Vec<String>,
-) {
-    use std::os::unix::fs::PermissionsExt as _;
+) -> S03Trace {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     let trace = tempfile::Builder::new()
         .prefix("s03-argv-")
         .tempdir_in(lab.temp_path())
         .expect("private argv capture");
+    let native_temp = tempfile::Builder::new()
+        .prefix("native-temp-")
+        .tempdir_in(trace.path())
+        .expect("fresh private native temporary root");
+    std::fs::set_permissions(native_temp.path(), std::fs::Permissions::from_mode(0o700))
+        .expect("private native temporary root permissions");
+    let metadata = std::fs::symlink_metadata(native_temp.path()).expect("temporary root identity");
+    let config_root = serde_json::json!({
+        "path": native_temp.path(),
+        "device": metadata.dev(),
+        "inode": metadata.ino(),
+        "uid": metadata.uid(),
+        "mode": metadata.mode(),
+        "initially_empty": std::fs::read_dir(native_temp.path())
+            .expect("temporary root inventory").next().is_none(),
+        "created_for_invocation": true,
+    });
+    let capture_log = trace.path().join("captures");
+    std::fs::create_dir(&capture_log).expect("private capture directory");
+    let forwarder = trace.path().join("forward.py");
+    std::fs::write(&forwarder, S03_CONFIG_FORWARDER).expect("config capture forwarder");
     let log = trace.path().join("argv");
     std::fs::write(&log, []).expect("empty measured argv log");
     for tool in ["git", "jj"] {
         let real = lab::on_path(tool);
         let script = trace.path().join(tool);
-        std::fs::write(&script, format!(
-            "#!/bin/sh\nprintf '%s\\000' \"$#\" '{tool}' \"$@\" >> \"$S03_ARGV_LOG\"\nexec '{}' \"$@\"\n",
-            real.display(),
-        )).expect("write forwarding argv logger");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nexec python3 '{}' '{tool}' '{}' \"$@\"\n",
+                forwarder.display(),
+                real.display(),
+            ),
+        )
+        .expect("write forwarding argv logger");
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
             .expect("executable argv logger");
     }
@@ -15887,27 +16566,27 @@ fn s03_traced(
     command
         .current_dir(directory)
         .env("PATH", path)
-        .env("S03_ARGV_LOG", &log);
+        .env("S03_ARGV_LOG", &log)
+        .env("S03_CONFIG_ROOT", config_root.to_string())
+        .env("S03_CAPTURE_LOG", &capture_log)
+        .env("TMPDIR", native_temp.path())
+        .env("TMP", native_temp.path())
+        .env("TEMP", native_temp.path());
     let argv = command
         .get_args()
         .map(|arg| arg.to_str().expect("fixture argv").to_owned())
         .collect();
     let output = command.output();
-    let bytes = std::fs::read(log).expect("captured argv bytes");
-    let text = std::str::from_utf8(&bytes).expect("fixture argv is UTF-8");
-    let mut arguments = text.split_terminator('\0');
-    let mut calls = Vec::new();
-    while let Some(count) = arguments.next() {
-        let count = count.parse::<usize>().expect("captured argument count");
-        let call: Vec<_> = arguments
-            .by_ref()
-            .take(count + 1)
-            .map(str::to_owned)
-            .collect();
-        assert_eq!(call.len(), count + 1, "complete NUL-delimited argv receipt");
-        calls.push(call);
+    let calls = s03_read_calls(&log);
+    let (config_captures, capture_errors) = s03_read_captures(&capture_log, calls.len());
+    S03Trace {
+        output,
+        calls,
+        argv,
+        config_root,
+        config_captures,
+        capture_errors,
     }
-    (output, calls, argv)
 }
 
 fn s03_normalized(calls: &[Vec<String>], mapping: &[(String, String)]) -> Vec<Vec<String>> {
@@ -15980,13 +16659,19 @@ fn s03_measure(
     let digest = lab::historical_capture::file_sha256(binary)
         .unwrap_or_else(|error| panic!("S3 binary {}: {error}", binary.display()));
     let before = s03_state(fixture);
-    let (output, calls, argv) =
-        s03_traced(&fixture.lab, &fixture.home, binary, fixture.lab.work_path());
+    let S03Trace {
+        output,
+        calls,
+        argv,
+        config_root,
+        config_captures,
+        capture_errors,
+    } = s03_traced(&fixture.lab, &fixture.home, binary, fixture.lab.work_path());
     let digest_after = lab::historical_capture::file_sha256(binary);
     let after = s03_state(fixture);
     let measured = output.as_ref().ok();
     let receipt = serde_json::json!({
-        "schema": 1,
+        "schema": 2,
         "label": label,
         "source_sha": source,
         "binary": {
@@ -16009,6 +16694,9 @@ fn s03_measure(
         "raw_calls": calls,
         "normalized_calls": s03_normalized(&calls, mapping),
         "normalization": mapping,
+        "config_root": config_root,
+        "config_captures": config_captures,
+        "capture_errors": capture_errors,
         "before": before,
         "after": after,
     });
@@ -16084,6 +16772,7 @@ fn s03_held_listing(binaries: Option<(&std::path::Path, &str, &std::path::Path, 
         let candidate = s03_binary(&lab::knives_binary());
         let measured = s03_measure(&fixture, ("CANDIDATE_ONLY", &candidate, ""), &mapping);
         s03_assert_measured(&measured);
+        s03_content_calls(&measured.receipt).expect("valid candidate-only S3 captures");
         println!("S3_COMPARISON_NOT_RUN: no KNIVES_TEST_BASE_BIN; candidate assertions only");
         return;
     };
@@ -16095,10 +16784,12 @@ fn s03_held_listing(binaries: Option<(&std::path::Path, &str, &std::path::Path, 
     );
     s03_assert_measured(&base);
     s03_assert_measured(&candidate);
+    s03_compare_calls(&base.receipt, &candidate.receipt)
+        .expect("S3 content-bound ordered argv parity");
+    s03_method_cases(&base.receipt["normalization"]);
     for field in [
         "invocation",
-        "raw_calls",
-        "normalized_calls",
+        // Raw paths remain in each receipt; only proven config-value slots differ.
         "normalization",
         "exit_code",
         "exit_signal",
@@ -16115,7 +16806,7 @@ fn s03_held_listing(binaries: Option<(&std::path::Path, &str, &std::path::Path, 
     println!(
         "S3_DIFFERENTIAL_BEGIN\n{}\nS3_DIFFERENTIAL_END",
         serde_json::json!({
-            "schema": 1,
+            "schema": 2,
             "base_source_sha": base_source,
             "candidate_source_sha": candidate_source,
             "base_binary_sha256": base.receipt["binary"]["sha256"],
@@ -16130,6 +16821,9 @@ fn s03_held_listing(binaries: Option<(&std::path::Path, &str, &std::path::Path, 
 /// supplied (alongside `KNIVES_TEST_BINARY` or `CARGO_BIN_EXE_knives`).
 /// Ordinary runs without `KNIVES_TEST_BASE_BIN` check the candidate alone and
 /// print `S3_COMPARISON_NOT_RUN` instead of `S3_DIFFERENTIAL` or a full S3 PASS.
+/// Runtime surface (with all four controls): `cargo test --test
+/// release_published_record same_name_supersession_s03_held_listing_unchanged
+/// -- --exact --nocapture --test-threads=1`.
 #[test]
 fn same_name_supersession_s03_held_listing_unchanged() {
     let Some(base) = std::env::var_os("KNIVES_TEST_BASE_BIN") else {
