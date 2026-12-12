@@ -8652,14 +8652,71 @@ fn hand_fix_f9_cut(
 }
 
 #[test]
-fn a_cut_with_the_real_f9f5_resolution_carries_the_adopted_fix() {
+fn the_real_f9f5_cut_refuses_an_unproved_synthetic_baseline() {
     let cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
-    let (output, entries, p2, _) = hand_fix_f9_cut(&cut, false, true);
-    assert!(went_ahead(&output), "{}", both(&output));
-    assert_eq!(
-        entries.last().expect("recorded cut").evidence.first(),
-        Some(&p2.as_str().to_owned())
+    let (output, _, _, adopt) = hand_fix_f9_cut(&cut, false, true);
+    assert_eq!(output.status.code(), Some(3), "{}", both(&output));
+    assert!(
+        both(&output).contains(&format!("adopt {}", adopt.short())),
+        "{}",
+        both(&output)
     );
+    assert!(both(&output).contains("undecided"), "{}", both(&output));
+}
+
+#[test]
+fn a_graph_certified_member_base_carries_the_unique_hand_fix() {
+    use knives::jj::{self, ReferenceHold, ResolutionBaseline, Undecided};
+    let lab = Lab::new();
+    let root = commit_at(&lab, "main@origin");
+    let base = commit_files(
+        &lab,
+        "proof/base",
+        root.as_str(),
+        &[("notes.txt", "a\nb\nc\nd\n")],
+    );
+    let adopt = commit_files(
+        &lab,
+        "proof/adopt",
+        base.as_str(),
+        &[("notes.txt", "a\nfix\nb\nc\nd\n")],
+    );
+    let member = commit_files(
+        &lab,
+        "proof/member",
+        base.as_str(),
+        &[("notes.txt", "a\nc\nd\n")],
+    );
+    let held = commit_files(
+        &lab,
+        "proof/cut",
+        base.as_str(),
+        &[("notes.txt", "a\nfix\nc\nd\n")],
+    );
+    let repo = jj::Repo::open(lab.work_path()).expect("open repo");
+    let members = [("proof/member".to_owned(), member)];
+    let ordinary = repo
+        .reference_hold(
+            &held,
+            (&adopt, &members),
+            ("notes.txt", (&adopt, ResolutionBaseline::Written(&base))),
+        )
+        .expect("read ordinary fix");
+    assert!(
+        matches!(
+            ordinary,
+            ReferenceHold::Undecided(Undecided::NoCleanOrder(_))
+        ),
+        "{ordinary:?}"
+    );
+    let result = repo
+        .cut_reference_hold(
+            &held,
+            (&adopt, &members),
+            ("notes.txt", (&adopt, ResolutionBaseline::Written(&base))),
+        )
+        .expect("read graph-certified fix");
+    assert!(matches!(result, ReferenceHold::Carried), "{result:?}");
 }
 
 #[test]
@@ -8766,7 +8823,7 @@ fn assert_f9_automerge(
     history: &F9History,
     members: &[(String, CommitId)],
 ) {
-    use knives::jj::{self, ReferenceHold, ResolutionBaseline};
+    use knives::jj::{self, ReferenceHold, ResolutionBaseline, Undecided};
 
     let adopt_members = repo
         .parent_commits(history.adopt.as_str())
@@ -8799,7 +8856,13 @@ fn assert_f9_automerge(
             ),
         )
         .expect("read actual automerge baseline");
-    assert!(matches!(carried, ReferenceHold::Carried), "{carried:?}");
+    assert!(
+        matches!(
+            carried,
+            ReferenceHold::Undecided(Undecided::NoCleanOrder(_))
+        ),
+        "{carried:?}"
+    );
 }
 
 #[test]
@@ -8839,7 +8902,10 @@ fn adopt_reference_read_does_not_use_the_cut_only_fix_proof() {
     let cut = CutSubject::Committed(&history.cut)
         .reference_hold(&repo, (&history.reference, &members), input)
         .expect("read cut hand-fix hold");
-    assert!(matches!(cut, ReferenceHold::Carried), "{cut:?}");
+    assert!(
+        matches!(cut, ReferenceHold::Undecided(Undecided::NoCleanOrder(_))),
+        "{cut:?}"
+    );
     let parents = repo
         .parent_commits(history.cut.as_str())
         .expect("cut parents");
@@ -8862,7 +8928,10 @@ fn adopt_reference_read_does_not_use_the_cut_only_fix_proof() {
         .reference_hold((&history.reference, &members), input)
         .expect("read candidate hold");
     assert!(
-        matches!(candidate_read, ReferenceHold::Carried),
+        matches!(
+            candidate_read,
+            ReferenceHold::Undecided(Undecided::NoCleanOrder(_))
+        ),
         "{candidate_read:?}"
     );
 
