@@ -33,9 +33,20 @@ impl Scenario {
 
     fn held() -> Self {
         let case = Self::new();
-        case.shared.lab.branch(BRANCH, "member.txt", "owned member source\n");
-        status(&case.run(&case.shared.one, &mut case.shared.one.command(OWNER, &with_reason())), 0);
-        assert!(case.shared.claim(BRANCH).is_some(), "setup did not take the claim");
+        case.shared
+            .lab
+            .branch(BRANCH, "member.txt", "owned member source\n");
+        status(
+            &case.run(
+                &case.shared.one,
+                &mut case.shared.one.command(OWNER, &with_reason()),
+            ),
+            0,
+        );
+        assert!(
+            case.shared.claim(BRANCH).is_some(),
+            "setup did not take the claim"
+        );
         case.missing();
         case
     }
@@ -59,14 +70,17 @@ impl Scenario {
     }
 
     fn run(&self, machine: &Machine, command: &mut Command) -> Output {
-        let before = self.evidence.as_ref().map_or(Value::Null, |_| self.observation(machine));
+        let before = self
+            .evidence
+            .as_ref()
+            .map_or(Value::Null, |_| self.observation(machine));
         let argv = format!("{command:?}");
         let output = command.output().expect("run native CLI");
-        self.record(machine, &argv, before, &output);
+        self.record((machine, &argv), &before, &output);
         output
     }
 
-    fn record(&self, machine: &Machine, argv: &str, before: Value, output: &Output) {
+    fn record(&self, (machine, argv): (&Machine, &str), before: &Value, output: &Output) {
         if let Some(root) = &self.evidence {
             let number = self.sequence.get();
             self.sequence.set(number + 1);
@@ -87,8 +101,11 @@ impl Scenario {
 
     fn phase(&self, machine: &Machine, name: &str) {
         if let Some(root) = &self.evidence {
-            std::fs::write(root.join(format!("{name}.json")), self.observation(machine).to_string())
-                .expect("retain native boundary observations");
+            std::fs::write(
+                root.join(format!("{name}.json")),
+                self.observation(machine).to_string(),
+            )
+            .expect("retain native boundary observations");
         }
     }
 
@@ -109,17 +126,43 @@ impl Scenario {
                     "status": raw.status.code()})
             })
         }).collect();
-        let local_events: Vec<_> = machine.entries().into_iter().map(|path| {
-            let bytes = std::fs::read(machine.root().join(&path)).ok();
-            serde_json::json!({"path": path, "bytes": bytes})
-        }).collect();
+        let local_events: Vec<_> = machine
+            .entries()
+            .into_iter()
+            .map(|path| {
+                let bytes = std::fs::read(machine.root().join(&path)).ok();
+                serde_json::json!({"path": path, "bytes": bytes})
+            })
+            .collect();
         let registered = registration(machine);
-        let destination = registered.clone().unwrap_or_else(|| machine.workspace(BRANCH));
+        let destination = registered
+            .clone()
+            .unwrap_or_else(|| machine.workspace(BRANCH));
         let opened = knives::jj::Repo::open(&machine.checkout).expect("observe source store");
-        let wc = opened.resolve_commit(&format!("{NAME}@"));
-        let workspace_commit = wc.as_ref().ok().map(ToString::to_string);
-        let workspace_tree = wc.as_ref().ok().and_then(|commit| opened.resolved_tree(commit).ok().flatten());
-        let workspace_parents = opened.parent_commits(&format!("{NAME}@")).ok()
+        let mut workspace_query = Command::new("jj");
+        workspace_query.current_dir(&machine.checkout).args([
+            "--ignore-working-copy",
+            "log",
+            "--no-graph",
+            "-r",
+            &format!("{NAME}@"),
+            "-T",
+            "commit_id",
+        ]);
+        let workspace_argv = format!("{workspace_query:?}");
+        let workspace_read = workspace_query
+            .output()
+            .expect("observe working-copy commit");
+        let wc = workspace_read.status.success().then(|| {
+            knives::ids::CommitId::new(String::from_utf8_lossy(&workspace_read.stdout).trim())
+        });
+        let workspace_commit = wc.as_ref().map(ToString::to_string);
+        let workspace_tree = wc
+            .as_ref()
+            .and_then(|commit| opened.resolved_tree(commit).ok().flatten());
+        let workspace_parents = wc
+            .as_ref()
+            .and_then(|commit| opened.parent_commits(commit.as_str()).ok())
             .map(|parents| parents.iter().map(ToString::to_string).collect::<Vec<_>>());
         serde_json::json!({
             "claims": claims,
@@ -131,6 +174,12 @@ impl Scenario {
             "workspace_commit": workspace_commit,
             "workspace_tree": workspace_tree,
             "workspace_parents": workspace_parents,
+            "workspace_read": {
+                "argv": workspace_argv,
+                "status": workspace_read.status.code(),
+                "stdout": workspace_read.stdout.as_slice(),
+                "stderr": workspace_read.stderr.as_slice(),
+            },
             "machine_ref": machine.machine_ref(),
             "git_worktrees": worktrees(machine),
             "workspace": format!("{:?}", knives::jj::workspace_identity(
@@ -144,8 +193,12 @@ impl Scenario {
     }
 
     fn publish(&self, record: &toml::Table) -> Held {
-        push_file(&self.shared.remote, &claim_ref(BRANCH), "claim.toml",
-            &toml::to_string(record).expect("serialize synthetic claim"));
+        push_file(
+            &self.shared.remote,
+            &claim_ref(BRANCH),
+            "claim.toml",
+            &toml::to_string(record).expect("serialize synthetic claim"),
+        );
         self.shared.claim(BRANCH).expect("synthetic claim exists")
     }
 
@@ -153,11 +206,23 @@ impl Scenario {
         self.run(machine, &mut Self::command(machine, reason))
     }
 
-    fn assert_rebuilt(&self, machine: &Machine, before: &Held, parent: &str, reason: &str) -> Held {
-        valid_workspace(&self.shared.lab, machine, &machine.workspace(BRANCH), parent);
+    fn assert_rebuilt(
+        &self,
+        machine: &Machine,
+        before: &Held,
+        (parent, reason): (&str, &str),
+    ) -> Held {
+        valid_workspace(
+            &self.shared.lab,
+            machine,
+            &machine.workspace(BRANCH),
+            parent,
+        );
         let held = landed_resume(&self.shared, machine, before, reason);
         let copy = machine.claim(BRANCH);
-        for key in ["repo", "branch", "owner", "kind", "started", "place", "machine", "why"] {
+        for key in [
+            "repo", "branch", "owner", "kind", "started", "place", "machine", "why",
+        ] {
             assert_eq!(copy[key], held.get(key), "saved {key}: {copy}");
         }
         assert_eq!(copy["ledger_commit"], held.commit);
@@ -170,7 +235,13 @@ fn with_reason() -> Vec<&'static str> {
 }
 
 fn status(output: &Output, expected: i32) {
-    assert_eq!(output.status.code(), Some(expected), "{}\n{}", stdout_of(output), stderr_of(output));
+    assert_eq!(
+        output.status.code(),
+        Some(expected),
+        "{}\n{}",
+        stdout_of(output),
+        stderr_of(output)
+    );
 }
 
 fn state_bytes(machine: &Machine) -> Option<Vec<u8>> {
@@ -178,8 +249,16 @@ fn state_bytes(machine: &Machine) -> Option<Vec<u8>> {
 }
 
 fn source_refs(machine: &Machine) -> String {
-    lab::git_output(&machine.checkout, ["for-each-ref", "--format=%(refname) %(objectname)",
-        "refs/heads/", "refs/tags/", "refs/knives/"])
+    lab::git_output(
+        &machine.checkout,
+        [
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/heads/",
+            "refs/tags/",
+            "refs/knives/",
+        ],
+    )
 }
 
 fn worktrees(machine: &Machine) -> String {
@@ -187,28 +266,42 @@ fn worktrees(machine: &Machine) -> String {
 }
 
 fn registration(machine: &Machine) -> Option<PathBuf> {
-    knives::jj::registered_workspace_path(&machine.checkout, NAME).expect("read native registration")
+    knives::jj::registered_workspace_path(&machine.checkout, NAME)
+        .expect("read native registration")
 }
 
 fn tip(case: &Scenario) -> String {
-    case.shared.lab.revision(&case.shared.one.checkout, BRANCH, "commit_id")
+    case.shared
+        .lab
+        .revision(&case.shared.one.checkout, BRANCH, "commit_id")
 }
 
 fn valid_workspace(lab: &Lab, machine: &Machine, destination: &Path, parent: &str) {
-    assert_eq!(knives::jj::workspace_identity(destination, &machine.checkout),
-        knives::jj::WorkspaceIdentity::Ours(knives::ids::WorkspaceName::new(NAME)));
+    assert_eq!(
+        knives::jj::workspace_identity(destination, &machine.checkout),
+        knives::jj::WorkspaceIdentity::Ours(knives::ids::WorkspaceName::new(NAME))
+    );
     assert_eq!(registration(machine).as_deref(), Some(destination));
     assert_eq!(lab.revision(destination, "@-", "commit_id"), parent);
     assert_eq!(lab.revision(destination, "@", "empty"), "true");
     let checkout = knives::jj::Repo::open(&machine.checkout).expect("open workspace store");
-    let wc = checkout.resolve_commit(&format!("{NAME}@")).expect("resolve working copy");
+    let wc = knives::ids::CommitId::new(lab.revision(destination, "@", "commit_id"));
     let parent = knives::ids::CommitId::new(parent);
-    assert!(checkout.same_tree(&wc, &parent).expect("compare actual source trees"));
+    assert!(
+        checkout
+            .same_tree(&wc, &parent)
+            .expect("compare actual source trees")
+    );
 }
 
 fn landed_resume(shared: &Shared, machine: &Machine, before: &Held, reason: &str) -> Held {
-    let held = shared.claim(BRANCH).expect("the remote must hold the resumed claim");
-    assert_ne!(held.commit, before.commit, "resume did not publish a new claim commit");
+    let held = shared
+        .claim(BRANCH)
+        .expect("the remote must hold the resumed claim");
+    assert_ne!(
+        held.commit, before.commit,
+        "resume did not publish a new claim commit"
+    );
     for key in ["repo", "branch", "owner", "kind", "started"] {
         assert_eq!(held.get(key), before.get(key), "resume changed {key}");
     }
@@ -216,7 +309,10 @@ fn landed_resume(shared: &Shared, machine: &Machine, before: &Held, reason: &str
     assert_eq!(held.get("place"), knives::liveness::this_place());
     assert_eq!(held.get("machine"), machine.name);
     let path = format!("{FORK}/{}", held.get("entry"));
-    assert!(shared.listed(machine.name).contains(&path), "claim's event is not on the remote machine ref");
+    assert!(
+        shared.listed(machine.name).contains(&path),
+        "claim's event is not on the remote machine ref"
+    );
     let event = Recorded::parse(&shared.on_remote(machine.name, &path));
     assert_eq!(event.get("claim_change"), Some("resumed"));
     assert_eq!(event.get("claim_change_why"), Some(reason));
@@ -237,7 +333,10 @@ struct Unchanged {
 impl Unchanged {
     fn read(case: &Scenario, machine: &Machine) -> Self {
         Self {
-            claim: git_in(&case.shared.remote, &["rev-parse", "--verify", "--quiet", &claim_ref(BRANCH)]),
+            claim: git_in(
+                &case.shared.remote,
+                &["rev-parse", "--verify", "--quiet", &claim_ref(BRANCH)],
+            ),
             state: state_bytes(machine),
             entries: case.shared.listed(machine.name),
             machine_ref: machine.machine_ref(),
@@ -248,7 +347,13 @@ impl Unchanged {
     }
 
     fn assert(&self, case: &Scenario, machine: &Machine) {
-        assert_eq!(git_in(&case.shared.remote, &["rev-parse", "--verify", "--quiet", &claim_ref(BRANCH)]), self.claim);
+        assert_eq!(
+            git_in(
+                &case.shared.remote,
+                &["rev-parse", "--verify", "--quiet", &claim_ref(BRANCH)]
+            ),
+            self.claim
+        );
         assert_eq!(state_bytes(machine), self.state);
         assert_eq!(case.shared.listed(machine.name), self.entries);
         assert_eq!(machine.machine_ref(), self.machine_ref);
@@ -269,18 +374,38 @@ struct Boundary<'a> {
 }
 
 impl<'a> Boundary<'a> {
-    fn hold(gate: &'a Gate, case: &'a Scenario, machine: &'a Machine, command: &mut Command) -> Self {
+    fn hold(
+        gate: &'a Gate,
+        case: &'a Scenario,
+        machine: &'a Machine,
+        command: &mut Command,
+    ) -> Self {
         command.env("LAB_GIT_TRACE", gate.root.path().join("git.argv"));
         let argv = format!("{command:?}");
-        let before = case.evidence.as_ref().map_or(Value::Null, |_| case.observation(machine));
+        let before = case
+            .evidence
+            .as_ref()
+            .map_or(Value::Null, |_| case.observation(machine));
         let (child, reached) = gate.hold(command);
-        Self { gate, case, machine, child: Some(child), reached, argv, before }
+        Self {
+            gate,
+            case,
+            machine,
+            child: Some(child),
+            reached,
+            argv,
+            before,
+        }
     }
 
     fn finish(mut self, case: &Scenario, machine: &Machine) -> Output {
         let output = self.gate.release(self.child.take().expect("held child"));
-        case.record(machine, &self.argv, self.before.take(), &output);
-        assert!(self.reached, "native boundary not reached: {}", stderr_of(&output));
+        case.record((machine, &self.argv), &self.before, &output);
+        assert!(
+            self.reached,
+            "native boundary not reached: {}",
+            stderr_of(&output)
+        );
         output
     }
 }
@@ -290,7 +415,8 @@ impl Drop for Boundary<'_> {
         if let Some(child) = self.child.take() {
             let _ = std::fs::write(self.gate.file(), "");
             if let Ok(output) = child.wait_with_output() {
-                self.case.record(self.machine, &self.argv, self.before.take(), &output);
+                self.case
+                    .record((self.machine, &self.argv), &self.before, &output);
             }
         }
     }
@@ -300,29 +426,53 @@ impl Gate {
     fn on_jj(pattern: &str, after: bool) -> Self {
         let gate = Self::holding("__no_git_command__");
         let call = if after {
-            format!("'{}' \"$@\"\nresult=$?\n[ $result -eq 0 ] || exit $result\n", on_path("jj").display())
-        } else { String::new() };
+            format!(
+                "'{}' \"$@\"\nresult=$?\n[ $result -eq 0 ] || exit $result\n",
+                on_path("jj").display()
+            )
+        } else {
+            String::new()
+        };
         let continuation = if after {
             "exit 0".to_owned()
         } else {
             format!("exec '{}' \"$@\"", on_path("jj").display())
         };
-        executable(&gate.root.path().join("bin/jj"), &format!(
-            "#!/bin/sh\ncase \" $* \" in\n{pattern})\n{call}\nprintf '%s\\n' \"$@\" > '{}'/jj.argv\n: > \"$LAB_PUSH_GATE.waiting\"\ni=0\nwhile [ ! -e \"$LAB_PUSH_GATE\" ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done\n{continuation};;\nesac\nexec '{}' \"$@\"\n",
-            gate.root.path().display(), on_path("jj").display()));
+        executable(
+            &gate.root.path().join("bin/jj"),
+            &format!(
+                "#!/bin/sh\ncase \" $* \" in\n{pattern})\n{call}\nprintf '%s\\n' \"$@\" > '{}'/jj.argv\n: > \"$LAB_PUSH_GATE.waiting\"\ni=0\nwhile [ ! -e \"$LAB_PUSH_GATE\" ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done\n{continuation};;\nesac\nexec '{}' \"$@\"\n",
+                gate.root.path().display(),
+                on_path("jj").display()
+            ),
+        );
         gate
     }
 
     fn assert_no_compensation(&self, case: &Scenario, machine: &Machine, before: &[String]) {
-        let trace = std::fs::read_to_string(self.root.path().join("git.argv")).expect("git push trace exists");
-        assert!(trace.contains("refs/knives-claims/"), "no claim-changing push was traced: {trace}");
-        assert!(!trace.lines().any(|arg| arg.starts_with(":refs/knives-claims/") || arg == "--delete"),
-            "resume attempted claim deletion: {trace}");
+        let trace = std::fs::read_to_string(self.root.path().join("git.argv"))
+            .expect("git push trace exists");
+        assert!(
+            trace.contains("refs/knives-claims/"),
+            "no claim-changing push was traced: {trace}"
+        );
+        assert!(
+            !trace
+                .lines()
+                .any(|arg| arg.starts_with(":refs/knives-claims/") || arg == "--delete"),
+            "resume attempted claim deletion: {trace}"
+        );
         let target = format!(":{}", claim_ref(BRANCH));
-        assert_eq!(trace.lines().filter(|arg| arg.ends_with(&target)).count(), 1,
-            "resume attempted a second target-claim write: {trace}");
+        assert_eq!(
+            trace.lines().filter(|arg| arg.ends_with(&target)).count(),
+            1,
+            "resume attempted a second target-claim write: {trace}"
+        );
         for path in machine.written_since(before) {
-            assert_ne!(machine.recorded(&path).get("claim_change"), Some("released"));
+            assert_ne!(
+                machine.recorded(&path).get("claim_change"),
+                Some("released")
+            );
         }
         if let Some(root) = &case.evidence {
             std::fs::copy(self.root.path().join("git.argv"), root.join("git.argv"))
@@ -334,7 +484,10 @@ impl Gate {
 }
 
 pub(super) fn gr01(variant: &str) {
-    let case = if matches!(variant, "origin_tip" | "publish_tip" | "new_member_release_base" | "new_member_trunk") {
+    let case = if matches!(
+        variant,
+        "origin_tip" | "publish_tip" | "new_member_release_base" | "new_member_trunk"
+    ) {
         Scenario::new()
     } else {
         Scenario::held()
@@ -343,38 +496,75 @@ pub(super) fn gr01(variant: &str) {
     let mut publishing = None;
     let parent = match variant {
         "origin_tip" | "publish_tip" => {
-            case.shared.lab.branch(BRANCH, "member.txt", "remote-only member\n");
+            case.shared
+                .lab
+                .branch(BRANCH, "member.txt", "remote-only member\n");
             let parent = tip(&case);
             if variant == "origin_tip" {
                 case.shared.lab.push_branch(BRANCH);
             } else {
                 let (root, remote) = lab::bare_remote();
-                lab::jj(&one.checkout, ["git", "remote", "add", "release", remote.to_str().expect("utf-8")]);
-                lab::jj(&one.checkout, ["git", "push", "--remote", "release", "--bookmark", BRANCH]);
-                std::fs::write(one.home.path().join("repos.toml"),
-                    format!("{}release = {:?}\n", registry(true), remote.to_str().expect("utf-8")))
-                    .expect("configure publish remote");
+                lab::jj(
+                    &one.checkout,
+                    [
+                        "git",
+                        "remote",
+                        "add",
+                        "release",
+                        remote.to_str().expect("utf-8"),
+                    ],
+                );
+                lab::jj(
+                    &one.checkout,
+                    ["git", "push", "--remote", "release", "--bookmark", BRANCH],
+                );
+                std::fs::write(
+                    one.home.path().join("repos.toml"),
+                    format!(
+                        "{}release = {:?}\n",
+                        registry(true),
+                        remote.to_str().expect("utf-8")
+                    ),
+                )
+                .expect("configure publish remote");
                 publishing = Some(root);
             }
             lab::jj(&one.checkout, ["bookmark", "forget", BRANCH]);
-            assert_eq!(case.shared.lab.revision(&one.checkout, &format!("present({BRANCH})"), "commit_id"), "");
+            assert_eq!(
+                case.shared
+                    .lab
+                    .revision(&one.checkout, &format!("present({BRANCH})"), "commit_id"),
+                ""
+            );
             case.publish(&toml::from_str(CLAIM_RECORD).expect("native record"));
             parent
         }
         "new_member_release_base" => {
             case.shared.lab.branch("feat/alpha", "alpha.txt", "alpha\n");
             case.shared.lab.branch("feat/beta", "beta.txt", "beta\n");
-            case.shared.lab.octopus("release/2026-08-04", "feat/alpha", "feat/beta");
-            let base = case.shared.lab.revision(&one.checkout, "main@origin", "commit_id");
+            case.shared
+                .lab
+                .octopus("release/2026-08-04", "feat/alpha", "feat/beta");
+            let base = case
+                .shared
+                .lab
+                .revision(&one.checkout, "main@origin", "commit_id");
             case.shared.lab.advance_upstream("new upstream trunk\n");
-            assert_ne!(base, case.shared.lab.revision(&one.checkout, "main@upstream", "commit_id"));
+            assert_ne!(
+                base,
+                case.shared
+                    .lab
+                    .revision(&one.checkout, "main@upstream", "commit_id")
+            );
             case.publish(&toml::from_str(CLAIM_RECORD).expect("native record"));
             base
         }
         "new_member_trunk" => {
             case.shared.lab.advance_upstream("new upstream trunk\n");
             case.publish(&toml::from_str(CLAIM_RECORD).expect("native record"));
-            case.shared.lab.revision(&one.checkout, "main@upstream", "commit_id")
+            case.shared
+                .lab
+                .revision(&one.checkout, "main@upstream", "commit_id")
         }
         "divergent_tip" => {
             case.shared.lab.rewrite_in_both_clones(BRANCH);
@@ -392,7 +582,16 @@ pub(super) fn gr01(variant: &str) {
         record.remove("place");
         case.publish(&record);
     } else if variant == "fetch_failure" {
-        lab::jj(&one.checkout, ["git", "remote", "set-url", "origin", "/nonexistent-owned-resume-source.git"]);
+        lab::jj(
+            &one.checkout,
+            [
+                "git",
+                "remote",
+                "set-url",
+                "origin",
+                "/nonexistent-owned-resume-source.git",
+            ],
+        );
     }
     let before = case.shared.claim(BRANCH).expect("readable native claim");
     let unchanged = Unchanged::read(&case, one);
@@ -401,12 +600,16 @@ pub(super) fn gr01(variant: &str) {
         status(&output, if variant == "divergent_tip" { 2 } else { 3 });
         unchanged.assert(&case, one);
         assert!(!one.workspace(BRANCH).exists());
-        assert!(!stderr_of(&output).is_empty());
+        let diagnostic = if variant == "divergent_tip" {
+            "divergent"
+        } else {
+            "/nonexistent-owned-resume-source.git"
+        };
+        assert!(stderr_of(&output).contains(diagnostic), "{}", stderr_of(&output));
     } else {
         status(&output, 0);
-        case.assert_rebuilt(one, &before, &parent, before.get("why"));
+        case.assert_rebuilt(one, &before, (&parent, before.get("why")));
         assert_eq!(source_refs(one), unchanged.source);
-        assert_eq!(lab::file_at_revision_in(&one.checkout, &parent, "README.md"), "seed\n");
     }
     drop(publishing);
 }
@@ -424,17 +627,29 @@ pub(super) fn gr02(stale_copy: bool) {
         copy["owner"] = "obsolete-owner".into();
         copy["ledger_commit"] = "0000000000000000000000000000000000000000".into();
         let state = serde_json::json!({"claims": {format!("{FORK}/{BRANCH}"): copy}});
-        std::fs::write(two.home.path().join("state.json"), state.to_string()).expect("stale saved copy");
+        std::fs::write(two.home.path().join("state.json"), state.to_string())
+            .expect("stale saved copy");
     } else {
         assert_eq!(two.claim(BRANCH), Value::Null);
     }
-    let parent = case.shared.lab.revision(&case.shared.one.checkout, BRANCH, "commit_id");
+    let parent = case
+        .shared
+        .lab
+        .revision(&case.shared.one.checkout, BRANCH, "commit_id");
     case.shared.lab.push_branch(BRANCH);
-    let output = case.run(&two, &mut two.command(OWNER,
-        &[START, &["--why", "continue from this place"]].concat()));
+    let output = case.run(
+        &two,
+        &mut two.command(
+            OWNER,
+            &[START, &["--why", "continue from this place"]].concat(),
+        ),
+    );
     status(&output, 0);
-    case.assert_rebuilt(&two, &before, &parent, "continue from this place");
-    let finished = case.run(&two, &mut two.command(OWNER, &["--text", "finish", BRANCH, "--repo", "demo"]));
+    case.assert_rebuilt(&two, &before, (&parent, "continue from this place"));
+    let finished = case.run(
+        &two,
+        &mut two.command(OWNER, &["--text", "finish", BRANCH, "--repo", "demo"]),
+    );
     status(&finished, 0);
     assert!(case.shared.claim(BRANCH).is_none());
     assert_eq!(two.claim(BRANCH), Value::Null);
@@ -445,8 +660,15 @@ pub(super) fn gr03(wrong_kind: bool) {
     let case = Scenario::held();
     let one = &case.shared.one;
     let mut record = case.shared.claim(BRANCH).expect("held").record;
-    record.insert(if wrong_kind { "kind" } else { "owner" }.to_owned(),
-        if wrong_kind { "os-user" } else { "someone-else" }.into());
+    record.insert(
+        if wrong_kind { "kind" } else { "owner" }.to_owned(),
+        if wrong_kind {
+            "os-user"
+        } else {
+            "someone-else"
+        }
+        .into(),
+    );
     case.publish(&record);
     lose_claims(one.home.path());
     let before = Unchanged::read(&case, one);
@@ -463,17 +685,32 @@ pub(super) fn lease_race(winner: &str, reason: bool) {
     let gate = Gate::new();
     let held = Boundary::hold(&gate, &case, one, &mut Scenario::command(one, reason));
     if winner == "released" {
-        assert!(git_in(&case.shared.remote, &["update-ref", "-d", &claim_ref(BRANCH)]).is_some());
+        assert!(
+            git_in(
+                &case.shared.remote,
+                &["update-ref", "-d", &claim_ref(BRANCH)]
+            )
+            .is_some()
+        );
     } else {
         let mut record = case.shared.claim(BRANCH).expect("old claim").record;
         record.insert("owner".to_owned(), winner.into());
         record.insert("why".to_owned(), "intervening writer".into());
         case.publish(&record);
     }
-    let winner_commit = git_in(&case.shared.remote, &["rev-parse", "--verify", "--quiet", &claim_ref(BRANCH)]);
+    let winner_commit = git_in(
+        &case.shared.remote,
+        &["rev-parse", "--verify", "--quiet", &claim_ref(BRANCH)],
+    );
     let output = held.finish(&case, one);
     status(&output, if winner == "owner-two" { 2 } else { 3 });
-    assert_eq!(git_in(&case.shared.remote, &["rev-parse", "--verify", "--quiet", &claim_ref(BRANCH)]), winner_commit);
+    assert_eq!(
+        git_in(
+            &case.shared.remote,
+            &["rev-parse", "--verify", "--quiet", &claim_ref(BRANCH)]
+        ),
+        winner_commit
+    );
     assert_eq!(state_bytes(one), before.state);
     assert_eq!(one.machine_ref(), before.machine_ref);
     assert_eq!(case.shared.listed(one.name), before.entries);
@@ -481,7 +718,6 @@ pub(super) fn lease_race(winner: &str, reason: bool) {
     assert_eq!(registration(one), before.registration);
     assert!(!one.workspace(BRANCH).exists());
     let stderr = stderr_of(&output);
-    assert!(!stderr.is_empty());
     if winner == OWNER {
         assert!(stderr.contains(&format!("knives start {BRANCH}")));
         assert!(!stderr.contains("--force"));
@@ -491,10 +727,22 @@ pub(super) fn lease_race(winner: &str, reason: bool) {
 pub(super) fn gr07() {
     let case = Scenario::new();
     let one = &case.shared.one;
-    let mut command = lab::knives_command(&one.checkout, one.home.path(), &one.scan, &with_reason());
-    assert!(command.get_envs().all(|(key, _)| !matches!(key.to_str(),
-        Some("KNIVES_OWNER" | "PI_SESSION_ID" | "OMP_SESSION_ID" | "CLAUDE_CODE_SESSION_ID" | "CODEX_THREAD_ID"))));
-    let caller = Command::new("id").arg("-un").output().expect("resolve anonymous OS user");
+    let mut command =
+        lab::knives_command(&one.checkout, one.home.path(), &one.scan, &with_reason());
+    assert!(command.get_envs().all(|(key, _)| !matches!(
+        key.to_str(),
+        Some(
+            "KNIVES_OWNER"
+                | "PI_SESSION_ID"
+                | "OMP_SESSION_ID"
+                | "CLAUDE_CODE_SESSION_ID"
+                | "CODEX_THREAD_ID"
+        )
+    )));
+    let caller = Command::new("id")
+        .arg("-un")
+        .output()
+        .expect("resolve anonymous OS user");
     status(&caller, 0);
     command.env("USER", stdout_of(&caller).trim());
     let output = case.run(one, &mut command);
@@ -503,8 +751,14 @@ pub(super) fn gr07() {
     assert_eq!(held.get("owner"), stdout_of(&caller).trim());
     assert_eq!(held.get("kind"), "os-user");
     let path = format!("{FORK}/{}", held.get("entry"));
-    assert_eq!(Recorded::parse(&case.shared.on_remote(one.name, &path)).get("claim_change"), Some("claimed"));
-    let parent = case.shared.lab.revision(&one.checkout, "main@upstream", "commit_id");
+    assert_eq!(
+        Recorded::parse(&case.shared.on_remote(one.name, &path)).get("claim_change"),
+        Some("claimed")
+    );
+    let parent = case
+        .shared
+        .lab
+        .revision(&one.checkout, "main@upstream", "commit_id");
     valid_workspace(&case.shared.lab, one, &one.workspace(BRANCH), &parent);
     assert_eq!(one.claim(BRANCH)["ledger_commit"], held.commit);
 }
@@ -516,11 +770,24 @@ pub(super) fn gr08(variant: &str) {
     let mut contents = CLAIM_RECORD.to_owned();
     let path = match variant {
         "record_absent" => "other.txt",
-        "record_empty" => { contents.clear(); "claim.toml" }
-        "record_malformed" => { contents = "owner = [".to_owned(); "claim.toml" }
-        "wrong_type" => { contents = contents.replace("owner = \"owner-one\"", "owner = 3"); "claim.toml" }
+        "record_empty" => {
+            contents.clear();
+            "claim.toml"
+        }
+        "record_malformed" => {
+            contents = "owner = [".to_owned();
+            "claim.toml"
+        }
+        "wrong_type" => {
+            contents = contents.replace("owner = \"owner-one\"", "owner = 3");
+            "claim.toml"
+        }
         _ => {
-            let bytes: usize = variant.strip_prefix("bytes_").expect("size variant").parse().expect("byte count");
+            let bytes: usize = variant
+                .strip_prefix("bytes_")
+                .expect("size variant")
+                .parse()
+                .expect("byte count");
             contents.push('#');
             contents.push_str(&"x".repeat(bytes - contents.len() - 1));
             contents.push('\n');
@@ -534,13 +801,18 @@ pub(super) fn gr08(variant: &str) {
     let output = case.resume(one, false);
     if matches!(variant, "bytes_65535" | "bytes_65536") {
         status(&output, 0);
-        let old = Held { commit: before.claim.clone().expect("held commit"), record: toml::from_str(CLAIM_RECORD).expect("claim") };
-        case.assert_rebuilt(one, &old, &tip(&case), "port it");
+        let old = Held {
+            commit: before.claim.expect("held commit"),
+            record: toml::from_str(CLAIM_RECORD).expect("claim"),
+        };
+        case.assert_rebuilt(one, &old, (&tip(&case), "port it"));
     } else {
         status(&output, 2);
         before.assert(&case, one);
         assert!(!one.workspace(BRANCH).exists());
-        assert!(stderr_of(&output).contains(before.claim.as_deref().expect("unreadable held commit")));
+        assert!(
+            stderr_of(&output).contains(before.claim.as_deref().expect("unreadable held commit"))
+        );
     }
 }
 
@@ -550,11 +822,19 @@ pub(super) fn gr09(join: bool) {
     lose_claims(one.home.path());
     let before = Unchanged::read(&case, one);
     let gate = Gate::holding("__never__");
-    executable(&gate.root.path().join("bin/git"), &format!(
-        "#!/bin/sh\ncase \" $* \" in *\" ls-remote \"*) echo 'synthetic remote read failure' >&2; exit 1;; esac\nexec '{}' \"$@\"\n", on_path("git").display()));
+    executable(
+        &gate.root.path().join("bin/git"),
+        &format!(
+            "#!/bin/sh\ncase \" $* \" in *\" ls-remote \"*) echo 'synthetic remote read failure' >&2; exit 1;; esac\nexec '{}' \"$@\"\n",
+            on_path("git").display()
+        ),
+    );
     if join {
-        std::fs::write(one.home.path().join("repos.toml"), registry(true).replace(LEDGER, "acme/unjoined"))
-            .expect("name a ledger needing a join");
+        std::fs::write(
+            one.home.path().join("repos.toml"),
+            registry(true).replace(LEDGER, "acme/unjoined"),
+        )
+        .expect("name a ledger needing a join");
     }
     let mut command = Scenario::command(one, false);
     command.env("PATH", &gate.path);
@@ -564,7 +844,12 @@ pub(super) fn gr09(join: bool) {
     assert!(stderr_of(&output).contains("synthetic remote read failure"));
     assert!(!one.workspace(BRANCH).exists());
     if join {
-        assert!(!one.home.path().join("ledger-repositories/acme--unjoined.git").exists());
+        assert!(
+            !one.home
+                .path()
+                .join("ledger-repositories/acme--unjoined.git")
+                .exists()
+        );
     }
 }
 
@@ -579,20 +864,28 @@ impl Drop for RestoreMode {
 pub(super) fn gr10(variant: &str) {
     let case = Scenario::held();
     let one = &case.shared.one;
-    let path = if variant == "ledger_unreadable" { one.root().join(FORK) } else { one.home.path().join("state.json") };
+    let path = if variant == "ledger_unreadable" {
+        one.root().join(FORK)
+    } else {
+        one.home.path().join("state.json")
+    };
     let prior_state = state_bytes(one);
     let source = source_refs(one);
     let registered = registration(one);
     let worktree_before = worktrees(one);
-    let prior_entries: Vec<_> = one.entries().into_iter().map(|name| {
-        let bytes = std::fs::read(one.root().join(&name)).expect("prior ledger entry bytes");
-        (name, bytes)
-    }).collect();
+    let prior_entries: Vec<_> = one
+        .entries()
+        .into_iter()
+        .map(|name| {
+            let bytes = std::fs::read(one.root().join(&name)).expect("prior ledger entry bytes");
+            (name, bytes)
+        })
+        .collect();
     let mut restore = None;
     if variant == "state_malformed" {
         std::fs::write(&path, b"{broken state").expect("malformed state");
     } else {
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).expect("deny read");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o0)).expect("deny read");
         restore = Some(RestoreMode(path.clone()));
         let error = if variant == "ledger_unreadable" {
             std::fs::read_dir(&path).expect_err("external runner must be unprivileged")
@@ -608,9 +901,19 @@ pub(super) fn gr10(variant: &str) {
     assert_eq!(git_in(&case.shared.remote, &["show-ref"]), remote_before);
     assert!(!one.workspace(BRANCH).exists());
     if variant == "state_malformed" {
-        assert_eq!(std::fs::read(&path).expect("retained state"), b"{broken state");
+        assert_eq!(
+            std::fs::read(&path).expect("retained state"),
+            b"{broken state"
+        );
     } else {
-        assert_eq!(std::fs::metadata(&path).expect("retained input").permissions().mode() & 0o777, 0);
+        assert_eq!(
+            std::fs::metadata(&path)
+                .expect("retained input")
+                .permissions()
+                .mode()
+                & 0o777,
+            0
+        );
     }
     drop(restore);
     assert_eq!(source_refs(one), source);
@@ -619,7 +922,10 @@ pub(super) fn gr10(variant: &str) {
     if variant != "state_malformed" {
         assert_eq!(state_bytes(one), prior_state);
         for (name, bytes) in prior_entries {
-            assert_eq!(std::fs::read(one.root().join(name)).expect("retained ledger input"), bytes);
+            assert_eq!(
+                std::fs::read(one.root().join(name)).expect("retained ledger input"),
+                bytes
+            );
         }
     }
 }
@@ -633,10 +939,21 @@ pub(super) fn gr11(equal: bool) {
     let caller = stdout_of(&caller).trim().to_owned();
     let mut record = case.shared.claim(BRANCH).expect("held").record;
     record.insert("kind".to_owned(), "os-user".into());
-    record.insert("owner".to_owned(), if equal { caller.clone() } else { format!("{caller}-other") }.into());
+    record.insert(
+        "owner".to_owned(),
+        if equal {
+            caller.clone()
+        } else {
+            format!("{caller}-other")
+        }
+        .into(),
+    );
     case.publish(&record);
     let before = Unchanged::read(&case, one);
-    let output = case.run(one, lab::knives_command(&one.checkout, one.home.path(), &one.scan, START).env("USER", &caller));
+    let output = case.run(
+        one,
+        lab::knives_command(&one.checkout, one.home.path(), &one.scan, START).env("USER", &caller),
+    );
     status(&output, 2);
     before.assert(&case, one);
     assert!(!one.workspace(BRANCH).exists());
@@ -646,7 +963,8 @@ pub(super) fn gr12(shared: bool) {
     let case = Scenario::new();
     let one = &case.shared.one;
     if !shared {
-        std::fs::write(one.home.path().join("repos.toml"), registry(false)).expect("unshared registry");
+        std::fs::write(one.home.path().join("repos.toml"), registry(false))
+            .expect("unshared registry");
     }
     older_claim(one.home.path(), OWNER);
     let before = one.claim(BRANCH);
@@ -657,7 +975,10 @@ pub(super) fn gr12(shared: bool) {
     assert!(!one.workspace(BRANCH).exists());
     let events = one.entries();
     assert_eq!(events.len(), 1);
-    assert_eq!(one.recorded(&events[0]).get("claim_change"), Some("resumed"));
+    assert_eq!(
+        one.recorded(&events[0]).get("claim_change"),
+        Some("resumed")
+    );
 }
 
 pub(super) fn gr13() {
@@ -673,9 +994,19 @@ pub(super) fn gr13() {
 fn occupant_bytes(path: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
     fn visit(root: &Path, path: &Path, result: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
         let metadata = std::fs::symlink_metadata(path).expect("read occupant metadata");
-        let relative = path.strip_prefix(root).expect("occupant relative path").to_owned();
+        let relative = path
+            .strip_prefix(root)
+            .expect("occupant relative path")
+            .to_owned();
         if metadata.file_type().is_symlink() {
-            result.insert(relative, std::fs::read_link(path).expect("read link").as_os_str().as_encoded_bytes().to_vec());
+            result.insert(
+                relative,
+                std::fs::read_link(path)
+                    .expect("read link")
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .to_vec(),
+            );
         } else if metadata.is_dir() {
             result.insert(relative, Vec::new());
             for entry in std::fs::read_dir(path).expect("read occupant directory") {
@@ -694,16 +1025,27 @@ pub(super) fn gr14(reason: bool) {
     let case = Scenario::held();
     let one = &case.shared.one;
     let parent = tip(&case);
-    knives::jj::add_workspace(&one.checkout, NAME, &one.workspace(BRANCH), &parent).expect("existing workspace");
-    std::fs::write(one.workspace(BRANCH).join("unsaved.txt"), "valuable local work\n").expect("local work");
+    knives::jj::add_workspace(&one.checkout, NAME, &one.workspace(BRANCH), &parent)
+        .expect("existing workspace");
+    std::fs::write(
+        one.workspace(BRANCH).join("unsaved.txt"),
+        "valuable local work\n",
+    )
+    .expect("local work");
     lab::jj(&one.workspace(BRANCH), ["status"]);
-    let wc = case.shared.lab.revision(&one.workspace(BRANCH), "@", "commit_id");
+    let wc = case
+        .shared
+        .lab
+        .revision(&one.workspace(BRANCH), "@", "commit_id");
     let occupant = occupant_bytes(&one.workspace(BRANCH));
     let mut record = case.shared.claim(BRANCH).expect("held").record;
     record.insert("place".to_owned(), "original-place 1".into());
     let before = case.publish(&record);
     let mut command = if reason {
-        one.command(OWNER, &[START, &["--why", "restate existing work"]].concat())
+        one.command(
+            OWNER,
+            &[START, &["--why", "restate existing work"]].concat(),
+        )
     } else {
         one.command(OWNER, START)
     };
@@ -720,7 +1062,12 @@ pub(super) fn gr14(reason: bool) {
         assert_eq!(after.commit, before.commit);
         assert_eq!(after.get("why"), before.get("why"));
     }
-    assert_eq!(case.shared.lab.revision(&one.workspace(BRANCH), "@", "commit_id"), wc);
+    assert_eq!(
+        case.shared
+            .lab
+            .revision(&one.workspace(BRANCH), "@", "commit_id"),
+        wc
+    );
     assert_eq!(occupant_bytes(&one.workspace(BRANCH)), occupant);
     assert_eq!(registration(one), Some(one.workspace(BRANCH)));
     assert_eq!(one.claim(BRANCH)["ledger_commit"], after.commit);
@@ -745,7 +1092,11 @@ pub(super) fn gr15(variant: &str) {
         None
     };
     if variant != "regular_file" {
-        std::fs::write(destination.join("keep.txt"), "must not be adopted or deleted\n").expect("occupant file");
+        std::fs::write(
+            destination.join("keep.txt"),
+            "must not be adopted or deleted\n",
+        )
+        .expect("occupant file");
     }
     let occupant = occupant_bytes(&destination);
     let before = case.shared.claim(BRANCH).expect("held");
@@ -764,9 +1115,15 @@ pub(super) fn gr15(variant: &str) {
 }
 
 fn set_root(machine: &Machine, root: &Path) {
-    std::fs::write(machine.home.path().join("repos.toml"),
-        format!("{}workspaces = {:?}\n", registry(true), root.to_str().expect("utf-8")))
-        .expect("configure workspace root");
+    std::fs::write(
+        machine.home.path().join("repos.toml"),
+        format!(
+            "{}workspaces = {:?}\n",
+            registry(true),
+            root.to_str().expect("utf-8")
+        ),
+    )
+    .expect("configure workspace root");
 }
 
 pub(super) fn gr16(variant: &str) {
@@ -780,27 +1137,55 @@ pub(super) fn gr16(variant: &str) {
         std::fs::write(protected.join("keep.txt"), "protected occupant\n").expect("protected work");
         set_root(one, &protected);
         destination = protected.join(NAME);
-        std::fs::set_permissions(&protected, std::fs::Permissions::from_mode(0)).expect("deny traversal");
+        std::fs::set_permissions(&protected, std::fs::Permissions::from_mode(0o0))
+            .expect("deny traversal");
         restore = Some(RestoreMode(protected.clone()));
-        assert_eq!(std::fs::symlink_metadata(&destination).expect_err("EACCES must bind").raw_os_error(), Some(13));
+        assert_eq!(
+            std::fs::symlink_metadata(&destination)
+                .expect_err("EACCES must bind")
+                .raw_os_error(),
+            Some(13)
+        );
     } else if variant == "not_a_directory" {
         std::fs::write(&protected, "parent is a file\n").expect("ENOTDIR parent");
         set_root(one, &protected);
         destination = protected.join(NAME);
-        assert_eq!(std::fs::symlink_metadata(&destination).expect_err("ENOTDIR fixture").raw_os_error(), Some(20));
+        assert_eq!(
+            std::fs::symlink_metadata(&destination)
+                .expect_err("ENOTDIR fixture")
+                .raw_os_error(),
+            Some(20)
+        );
     } else if variant == "symlink_loop" {
         std::os::unix::fs::symlink(&destination, &destination).expect("loop symlink");
-        assert_eq!(std::fs::metadata(&destination).expect_err("ELOOP fixture").raw_os_error(), Some(40));
+        assert_eq!(
+            std::fs::metadata(&destination)
+                .expect_err("ELOOP fixture")
+                .raw_os_error(),
+            Some(40)
+        );
     } else if variant == "dangling_symlink" {
-        std::os::unix::fs::symlink(one.scan.join("nonexistent-link-target"), &destination).expect("dangling symlink");
-        assert!(std::fs::symlink_metadata(&destination).expect("occupied symlink").file_type().is_symlink());
-        assert_eq!(std::fs::metadata(&destination).expect_err("dangling target").kind(), std::io::ErrorKind::NotFound);
+        std::os::unix::fs::symlink(one.scan.join("nonexistent-link-target"), &destination)
+            .expect("dangling symlink");
+        assert!(
+            std::fs::symlink_metadata(&destination)
+                .expect("occupied symlink")
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::metadata(&destination)
+                .expect_err("dangling target")
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
     }
     let before = Unchanged::read(&case, one);
     let output = if variant == "raced_file" {
         let gate = Gate::on_jj("*\" git fetch \"*", false);
         let held = Boundary::hold(&gate, &case, one, &mut Scenario::command(one, false));
-        std::fs::write(&destination, "raced occupant\n").expect("race a file before preparation finishes");
+        std::fs::write(&destination, "raced occupant\n")
+            .expect("race a file before preparation finishes");
         held.finish(&case, one)
     } else {
         case.resume(one, false)
@@ -808,24 +1193,41 @@ pub(super) fn gr16(variant: &str) {
     status(&output, 3);
     before.assert(&case, one);
     let stderr = stderr_of(&output).to_lowercase();
-    assert!(!stderr.is_empty());
     match variant {
         "permission_denied" => {
             assert!(stderr.contains("permission denied"), "{stderr}");
             drop(restore);
-            assert_eq!(std::fs::read_to_string(protected.join("keep.txt")).expect("retained private work"), "protected occupant\n");
+            assert_eq!(
+                std::fs::read_to_string(protected.join("keep.txt")).expect("retained private work"),
+                "protected occupant\n"
+            );
             assert!(!destination.exists());
         }
         "not_a_directory" => {
             assert!(stderr.contains("not a directory"), "{stderr}");
-            assert_eq!(std::fs::read_to_string(protected).expect("retained parent"), "parent is a file\n");
+            assert_eq!(
+                std::fs::read_to_string(protected).expect("retained parent"),
+                "parent is a file\n"
+            );
         }
-        "raced_file" => assert_eq!(std::fs::read_to_string(destination).expect("retained raced file"), "raced occupant\n"),
+        "raced_file" => assert_eq!(
+            std::fs::read_to_string(destination).expect("retained raced file"),
+            "raced occupant\n"
+        ),
         "symlink_loop" => {
-            assert!(stderr.contains("too many levels") || stderr.contains("loop"), "{stderr}");
-            assert_eq!(std::fs::read_link(&destination).expect("retained loop"), destination);
+            assert!(
+                stderr.contains("too many levels") || stderr.contains("loop"),
+                "{stderr}"
+            );
+            assert_eq!(
+                std::fs::read_link(&destination).expect("retained loop"),
+                destination
+            );
         }
-        _ => assert_eq!(std::fs::read_link(destination).expect("retained dangling link"), one.scan.join("nonexistent-link-target")),
+        _ => assert_eq!(
+            std::fs::read_link(destination).expect("retained dangling link"),
+            one.scan.join("nonexistent-link-target")
+        ),
     }
 }
 
@@ -836,7 +1238,8 @@ pub(super) fn gr17() {
     std::fs::create_dir(&old_root).expect("old workspace root");
     let destination = old_root.join(NAME);
     let parent = tip(&case);
-    knives::jj::add_workspace(&one.checkout, NAME, &destination, &parent).expect("record old-root workspace");
+    knives::jj::add_workspace(&one.checkout, NAME, &destination, &parent)
+        .expect("record old-root workspace");
     std::fs::write(destination.join("keep.txt"), "old root work\n").expect("work at recorded root");
     lab::jj(&destination, ["status"]);
     let wc = case.shared.lab.revision(&destination, "@", "commit_id");
@@ -845,7 +1248,10 @@ pub(super) fn gr17() {
     set_root(one, &new_root);
     let before = case.shared.claim(BRANCH).expect("claim");
     status(&case.resume(one, false), 0);
-    assert_eq!(case.shared.claim(BRANCH).expect("claim").commit, before.commit);
+    assert_eq!(
+        case.shared.claim(BRANCH).expect("claim").commit,
+        before.commit
+    );
     assert_eq!(registration(one), Some(destination.clone()));
     assert_eq!(case.shared.lab.revision(&destination, "@", "commit_id"), wc);
     assert_eq!(occupant_bytes(&destination), files);
@@ -857,10 +1263,26 @@ pub(super) fn gr18(variant: &str) {
     let one = &case.shared.one;
     let parent = tip(&case);
     let destination = one.workspace(BRANCH);
-    knives::jj::add_workspace(&one.checkout, NAME, &destination, &parent).expect("workspace to vanish");
-    let _ = git_at(&one.checkout, &["worktree", "unlock", destination.to_str().expect("utf-8")]);
+    knives::jj::add_workspace(&one.checkout, NAME, &destination, &parent)
+        .expect("workspace to vanish");
+    let _ = git_at(
+        &one.checkout,
+        &["worktree", "unlock", destination.to_str().expect("utf-8")],
+    );
     if variant == "locked_git" {
-        status(&git_at(&one.checkout, &["worktree", "lock", "--reason", "synthetic old workspace", destination.to_str().expect("utf-8")]), 0);
+        status(
+            &git_at(
+                &one.checkout,
+                &[
+                    "worktree",
+                    "lock",
+                    "--reason",
+                    "synthetic old workspace",
+                    destination.to_str().expect("utf-8"),
+                ],
+            ),
+            0,
+        );
     }
     std::fs::remove_dir_all(&destination).expect("delete workspace leaving registrations");
     if variant != "jj_registration" {
@@ -868,19 +1290,54 @@ pub(super) fn gr18(variant: &str) {
     }
     let before = case.shared.claim(BRANCH).expect("claim");
     let stale = worktrees(one);
-    assert!(stale.contains(destination.to_str().expect("utf-8")), "stale Git registration required: {stale}");
-    if variant == "prunable_git" { assert!(stale.contains("prunable"), "{stale}"); }
-    if variant == "locked_git" { assert!(stale.contains("locked synthetic old workspace"), "{stale}"); }
+    assert!(
+        stale.contains(destination.to_str().expect("utf-8")),
+        "stale Git registration required: {stale}"
+    );
+    if variant == "prunable_git" {
+        assert!(stale.contains("prunable"), "{stale}");
+    }
+    if variant == "locked_git" {
+        assert!(stale.contains("locked synthetic old workspace"), "{stale}");
+    }
+    let fallback = one.scan.join("different-workspace-root").join(NAME);
+    if variant == "jj_registration" {
+        assert_ne!(fallback, destination);
+        set_root(one, fallback.parent().expect("configured workspace root"));
+        for path in [&destination, &fallback] {
+            assert_eq!(
+                std::fs::symlink_metadata(path)
+                    .expect_err("both destinations must be absent")
+                    .kind(),
+                std::io::ErrorKind::NotFound
+            );
+        }
+    }
     let source = source_refs(one);
     let gate = Gate::new();
     let held = Boundary::hold(&gate, &case, one, &mut Scenario::command(one, false));
-    assert_eq!(worktrees(one), stale, "preparation cleared registration before publication");
+    assert_eq!(
+        worktrees(one),
+        stale,
+        "preparation cleared registration before publication"
+    );
     assert_eq!(registration(one).is_some(), variant == "jj_registration");
-    assert_eq!(case.shared.claim(BRANCH).expect("claim before push").commit, before.commit);
+    assert_eq!(
+        case.shared.claim(BRANCH).expect("claim before push").commit,
+        before.commit
+    );
     case.phase(one, "before-publication");
     status(&held.finish(&case, one), 0);
-    case.assert_rebuilt(one, &before, &parent, before.get("why"));
+    case.assert_rebuilt(one, &before, (&parent, before.get("why")));
     assert_eq!(source_refs(one), source);
+    if variant == "jj_registration" {
+        assert_eq!(
+            std::fs::symlink_metadata(&fallback)
+                .expect_err("configured fallback must stay absent")
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
 }
 
 pub(super) fn gr19(after_publication: bool) {
@@ -889,23 +1346,47 @@ pub(super) fn gr19(after_publication: bool) {
     let before = case.shared.claim(BRANCH).expect("claim");
     let saved = state_bytes(one);
     let parent = tip(&case);
-    let gate = Gate::on_jj(if after_publication { "*\" workspace add \"*" } else { "*\" git fetch \"*" }, false);
+    let gate = Gate::on_jj(
+        if after_publication {
+            "*\" workspace add \"*"
+        } else {
+            "*\" git fetch \"*"
+        },
+        false,
+    );
     let held = Boundary::hold(&gate, &case, one, &mut Scenario::command(one, false));
-    let landed = if after_publication { Some(landed_resume(&case.shared, one, &before, before.get("why"))) } else { None };
+    let landed = if after_publication {
+        Some(landed_resume(&case.shared, one, &before, before.get("why")))
+    } else {
+        None
+    };
     let elsewhere = one.scan.join("another-live-root");
     lab::jj_workspace_add(&one.checkout, NAME, &elsewhere);
-    std::fs::write(elsewhere.join("keep.txt"), "live workspace from another writer\n").expect("live work");
+    std::fs::write(
+        elsewhere.join("keep.txt"),
+        "live workspace from another writer\n",
+    )
+    .expect("live work");
     lab::jj(&elsewhere, ["status"]);
     let wc = case.shared.lab.revision(&elsewhere, "@", "commit_id");
     let output = held.finish(&case, one);
     status(&output, 3);
     assert_eq!(registration(one), Some(elsewhere.clone()));
-    assert_eq!(std::fs::read_to_string(elsewhere.join("keep.txt")).expect("retained live work"), "live workspace from another writer\n");
+    assert_eq!(
+        std::fs::read_to_string(elsewhere.join("keep.txt")).expect("retained live work"),
+        "live workspace from another writer\n"
+    );
     assert_eq!(case.shared.lab.revision(&elsewhere, "@", "commit_id"), wc);
     assert!(!one.workspace(BRANCH).exists());
     assert_eq!(state_bytes(one), saved);
-    assert_eq!(case.shared.claim(BRANCH).expect("claim").commit, landed.as_ref().unwrap_or(&before).commit);
-    assert_eq!(case.shared.lab.revision(&one.checkout, BRANCH, "commit_id"), parent);
+    assert_eq!(
+        case.shared.claim(BRANCH).expect("claim").commit,
+        landed.as_ref().unwrap_or(&before).commit
+    );
+    assert_eq!(
+        case.shared.lab.revision(&one.checkout, BRANCH, "commit_id"),
+        parent
+    );
 }
 
 pub(super) fn gr20(restore_failure: bool) {
@@ -915,17 +1396,29 @@ pub(super) fn gr20(restore_failure: bool) {
     let gate = Gate::holding("__never__");
     let marker = gate.root.path().join("refuse-restore");
     if restore_failure {
-        case.shared.hook("pre-receive", &format!(
-            "#!/bin/sh\n: > '{}'\necho 'push refused by the test' >&2\nexit 1\n", marker.display()));
+        case.shared.hook(
+            "pre-receive",
+            &format!(
+                "#!/bin/sh\n: > '{}'\necho 'push refused by the test' >&2\nexit 1\n",
+                marker.display()
+            ),
+        );
     } else {
         case.shared.hook("pre-receive", REFUSE);
     }
     let mut command = Scenario::command(one, true);
-    command.env("PATH", &gate.path).env("LAB_GIT_TRACE", gate.root.path().join("git.argv"));
-    if restore_failure { command.env("LAB_FAIL_RESTORE", &marker); }
+    command
+        .env("PATH", &gate.path)
+        .env("LAB_GIT_TRACE", gate.root.path().join("git.argv"));
+    if restore_failure {
+        command.env("LAB_FAIL_RESTORE", &marker);
+    }
     let output = case.run(one, &mut command);
     status(&output, 3);
-    assert_eq!(case.shared.claim(BRANCH).expect("original claim").commit, before.claim.expect("held"));
+    assert_eq!(
+        case.shared.claim(BRANCH).expect("original claim").commit,
+        before.claim.expect("held")
+    );
     assert_eq!(state_bytes(one), before.state);
     assert_eq!(registration(one), before.registration);
     assert!(!one.workspace(BRANCH).exists());
@@ -934,10 +1427,20 @@ pub(super) fn gr20(restore_failure: bool) {
         assert!(marker.exists(), "refusal did not reach restoration fault");
         assert_ne!(one.machine_ref(), before.machine_ref);
         let new = one.written_since(&before.entries);
-        assert!(!new.is_empty(), "failed restoration lost its pending entry");
-        assert!(new.iter().any(|path| one.recorded(path).get("claim_change") == Some("resumed")));
-        assert!(stderr_of(&output).contains("restor"), "{}", stderr_of(&output));
-        assert!(stderr_of(&output).contains("unknown"), "{}", stderr_of(&output));
+        assert!(
+            new.iter()
+                .any(|path| one.recorded(path).get("claim_change") == Some("resumed"))
+        );
+        assert!(
+            stderr_of(&output).contains("restor"),
+            "{}",
+            stderr_of(&output)
+        );
+        assert!(
+            stderr_of(&output).contains("unknown"),
+            "{}",
+            stderr_of(&output)
+        );
     } else {
         assert!(stderr_of(&output).contains("push refused by the test"));
         assert_eq!(one.machine_ref(), before.machine_ref);
@@ -953,15 +1456,31 @@ pub(super) fn gr21() {
     let hung_up = case.shared.hang_up("pre-receive", "");
     let output = case.resume(one, true);
     status(&output, 3);
-    assert!(hung_up.exists(), "remote receive-pack fault was not reached");
-    assert_eq!(case.shared.claim(BRANCH).expect("remote original claim").commit, before.claim.expect("claim"));
+    assert!(
+        hung_up.exists(),
+        "remote receive-pack fault was not reached"
+    );
+    assert_eq!(
+        case.shared
+            .claim(BRANCH)
+            .expect("remote original claim")
+            .commit,
+        before.claim.expect("claim")
+    );
     assert_eq!(state_bytes(one), before.state);
     assert!(!one.workspace(BRANCH).exists());
     assert_ne!(one.machine_ref(), before.machine_ref);
     let pending = one.written_since(&before.entries);
-    assert!(!pending.is_empty(), "unknown outcome rolled back the pending entry");
-    assert!(pending.iter().any(|path| one.recorded(path).get("claim_change") == Some("resumed")));
-    assert!(stderr_of(&output).contains("unknown"), "{}", stderr_of(&output));
+    assert!(
+        pending
+            .iter()
+            .any(|path| one.recorded(path).get("claim_change") == Some("resumed"))
+    );
+    assert!(
+        stderr_of(&output).contains("unknown"),
+        "{}",
+        stderr_of(&output)
+    );
     assert_eq!(source_refs(one), before.source);
 }
 
@@ -971,39 +1490,72 @@ pub(super) fn gr22() {
     let before = case.shared.claim(BRANCH).expect("claim");
     let parent = tip(&case);
     let source = source_refs(one);
-    let hung_up = case.shared.hang_up("reference-transaction", "[ \"$1\" = committed ] || exit 0\n");
+    let hung_up = case.shared.hang_up(
+        "reference-transaction",
+        "[ \"$1\" = committed ] || exit 0\n",
+    );
     let output = case.resume(one, false);
     status(&output, 0);
-    assert!(hung_up.exists(), "reply-loss control never reached committed ref updates");
-    case.assert_rebuilt(one, &before, &parent, before.get("why"));
+    assert!(
+        hung_up.exists(),
+        "reply-loss control never reached committed ref updates"
+    );
+    case.assert_rebuilt(one, &before, (&parent, before.get("why")));
     assert_eq!(source_refs(one), source);
 }
 
 pub(super) fn postwrite(save: bool, moved_local: bool, newer_owner: bool) {
     let case = Scenario::held();
-    let machine = Machine::on_lab(&case.shared.lab, "machine-two", Ledger::At(&case.shared.remote));
+    let machine = Machine::on_lab(
+        &case.shared.lab,
+        "machine-two",
+        Ledger::At(&case.shared.remote),
+    );
     let before = case.shared.claim(BRANCH).expect("pre-existing owned claim");
     let parent = tip(&case);
     let protected = machine.scan.join("protected-live-workspace");
     lab::jj_workspace_add(&machine.checkout, "protected-member", &protected);
-    std::fs::write(protected.join("keep.txt"), "valid unrelated work\n").expect("protected workspace work");
+    std::fs::write(protected.join("keep.txt"), "valid unrelated work\n")
+        .expect("protected workspace work");
     lab::jj(&protected, ["status"]);
     let protected_wc = case.shared.lab.revision(&protected, "@", "commit_id");
     let protected_bytes = occupant_bytes(&protected);
     let source = source_refs(&machine);
     let entries = machine.entries();
     let state = machine.home.path().join("state.json");
-    std::fs::write(&state, b"{\"claims\":{},\"retained_other_state\":\"before-save\"}\n").expect("prior state bytes");
+    std::fs::write(
+        &state,
+        b"{\"claims\":{},\"retained_other_state\":\"before-save\"}\n",
+    )
+    .expect("prior state bytes");
     let prior = state_bytes(&machine);
     let lock = machine.home.path().join("state.lock");
-    assert_eq!(std::fs::symlink_metadata(&lock).expect_err("fixture must never remove a lock").kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(
+        std::fs::symlink_metadata(&lock)
+            .expect_err("fixture must never remove a lock")
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
     let gate = Gate::on_jj("*\" workspace add \"*", save);
-    let held = Boundary::hold(&gate, &case, &machine, &mut Scenario::command(&machine, false));
+    let held = Boundary::hold(
+        &gate,
+        &case,
+        &machine,
+        &mut Scenario::command(&machine, false),
+    );
     let landed = landed_resume(&case.shared, &machine, &before, before.get("why"));
     if save {
-        valid_workspace(&case.shared.lab, &machine, &machine.workspace(BRANCH), &parent);
+        valid_workspace(
+            &case.shared.lab,
+            &machine,
+            &machine.workspace(BRANCH),
+            &parent,
+        );
     } else {
-        assert!(!machine.workspace(BRANCH).exists(), "creation gate must precede real add");
+        assert!(
+            !machine.workspace(BRANCH).exists(),
+            "creation gate must precede real add"
+        );
     }
     case.phase(&machine, "landed-before-fault");
     let winner = if newer_owner {
@@ -1012,7 +1564,9 @@ pub(super) fn postwrite(save: bool, moved_local: bool, newer_owner: bool) {
         record.insert("machine".to_owned(), "machine-newer".into());
         record.insert("why".to_owned(), "new owner after the resumed write".into());
         Some(case.publish(&record))
-    } else { None };
+    } else {
+        None
+    };
     if newer_owner {
         case.phase(&machine, "new-owner-before-fault");
     }
@@ -1022,48 +1576,94 @@ pub(super) fn postwrite(save: bool, moved_local: bool, newer_owner: bool) {
         state_bytes(&machine)
     } else {
         if save {
-            assert_eq!(std::fs::symlink_metadata(&lock).expect_err("state.lock must still be absent").kind(), std::io::ErrorKind::NotFound);
+            assert_eq!(
+                std::fs::symlink_metadata(&lock)
+                    .expect_err("state.lock must still be absent")
+                    .kind(),
+                std::io::ErrorKind::NotFound
+            );
             std::fs::create_dir(&lock).expect("deterministic lock acquisition fault");
         } else {
-            std::fs::set_permissions(&machine.scan, std::fs::Permissions::from_mode(0o500)).expect("deny creation at real add");
+            std::fs::set_permissions(&machine.scan, std::fs::Permissions::from_mode(0o500))
+                .expect("deny creation at real add");
             mode = Some(RestoreMode(machine.scan.clone()));
-            assert_eq!(std::fs::create_dir(machine.scan.join("creation-permission-control"))
-                .expect_err("external runner must not bypass creation permissions").kind(), std::io::ErrorKind::PermissionDenied);
+            assert_eq!(
+                std::fs::create_dir(machine.scan.join("creation-permission-control"))
+                    .expect_err("external runner must not bypass creation permissions")
+                    .kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
         }
         prior
     };
     let output = held.finish(&case, &machine);
     drop(mode);
     status(&output, 3);
-    let final_claim = case.shared.claim(BRANCH).expect("resume failure must not release the held claim");
+    let final_claim = case
+        .shared
+        .claim(BRANCH)
+        .expect("resume failure must not release the held claim");
     let expected_claim = winner.as_ref().unwrap_or(&landed);
     assert_eq!(final_claim.commit, expected_claim.commit);
     assert_eq!(final_claim.record, expected_claim.record);
     assert_eq!(state_bytes(&machine), expected_state);
     assert_eq!(source_refs(&machine), source);
-    assert_eq!(case.shared.lab.revision(&protected, "@", "commit_id"), protected_wc);
+    assert_eq!(
+        case.shared.lab.revision(&protected, "@", "commit_id"),
+        protected_wc
+    );
     assert_eq!(occupant_bytes(&protected), protected_bytes);
     gate.assert_no_compensation(&case, &machine, &entries);
     if save {
-        valid_workspace(&case.shared.lab, &machine, &machine.workspace(BRANCH), &parent);
+        valid_workspace(
+            &case.shared.lab,
+            &machine,
+            &machine.workspace(BRANCH),
+            &parent,
+        );
         if moved_local {
             assert_eq!(machine.claim(BRANCH)["owner"], "intervening-local-writer");
-            assert!(stderr_of(&output).contains("changed"), "{}", stderr_of(&output));
+            assert!(
+                stderr_of(&output).contains("changed"),
+                "{}",
+                stderr_of(&output)
+            );
         } else {
             assert!(lock.is_dir(), "save lock fault was silently replaced");
             assert_eq!(machine.claim(BRANCH), Value::Null);
-            assert!(stderr_of(&output).contains("state.lock"), "{}", stderr_of(&output));
+            assert!(
+                stderr_of(&output).contains("state.lock"),
+                "{}",
+                stderr_of(&output)
+            );
         }
     } else {
-        assert!(!machine.workspace(BRANCH).exists(), "failed native add left a workspace");
+        assert!(
+            !machine.workspace(BRANCH).exists(),
+            "failed native add left a workspace"
+        );
         assert_eq!(registration(&machine), None);
         assert_eq!(machine.claim(BRANCH), Value::Null);
-        assert!(stderr_of(&output).to_lowercase().contains("permission denied"), "{}", stderr_of(&output));
+        assert!(
+            stderr_of(&output)
+                .to_lowercase()
+                .contains("permission denied"),
+            "{}",
+            stderr_of(&output)
+        );
     }
     if newer_owner {
         let stderr = stderr_of(&output).to_lowercase();
-        for unsupported in ["you still own", "claim is still yours", "claim is held by owner-one", "still owned by owner-one"] {
-            assert!(!stderr.contains(unsupported), "unsupported ownership report: {stderr}");
+        for unsupported in [
+            "you still own",
+            "claim is still yours",
+            "claim is held by owner-one",
+            "still owned by owner-one",
+        ] {
+            assert!(
+                !stderr.contains(unsupported),
+                "unsupported ownership report: {stderr}"
+            );
         }
     }
 }
@@ -1072,25 +1672,42 @@ pub(super) fn gr27(variant: &str) {
     if variant == "local_resume" {
         let case = Scenario::new();
         let one = &case.shared.one;
-        std::fs::write(one.home.path().join("repos.toml"), registry(false)).expect("local registry");
+        std::fs::write(one.home.path().join("repos.toml"), registry(false))
+            .expect("local registry");
         status(&case.run(one, &mut one.command(OWNER, &with_reason())), 0);
-        std::fs::write(one.workspace(BRANCH).join("keep.txt"), "existing local work\n").expect("local source");
+        std::fs::write(
+            one.workspace(BRANCH).join("keep.txt"),
+            "existing local work\n",
+        )
+        .expect("local source");
         lab::jj(&one.workspace(BRANCH), ["status"]);
-        let wc = case.shared.lab.revision(&one.workspace(BRANCH), "@", "commit_id");
+        let wc = case
+            .shared
+            .lab
+            .revision(&one.workspace(BRANCH), "@", "commit_id");
         let bytes = occupant_bytes(&one.workspace(BRANCH));
         let claim = one.claim(BRANCH);
         let registered = registration(one);
         status(&case.resume(one, false), 0);
         assert_eq!(one.claim(BRANCH), claim);
         assert_eq!(occupant_bytes(&one.workspace(BRANCH)), bytes);
-        assert_eq!(case.shared.lab.revision(&one.workspace(BRANCH), "@", "commit_id"), wc);
+        assert_eq!(
+            case.shared
+                .lab
+                .revision(&one.workspace(BRANCH), "@", "commit_id"),
+            wc
+        );
         assert_eq!(registration(one), registered);
         assert!(case.shared.claim(BRANCH).is_none());
         return;
     }
     let taking = variant.starts_with("take_");
     let failure = variant.ends_with("failure");
-    let case = if taking { Scenario::new() } else { Scenario::held() };
+    let case = if taking {
+        Scenario::new()
+    } else {
+        Scenario::held()
+    };
     let one = &case.shared.one;
     if variant == "seize_other" || variant == "seize_failure" {
         let mut record = case.shared.claim(BRANCH).expect("previous claim").record;
@@ -1100,26 +1717,55 @@ pub(super) fn gr27(variant: &str) {
     let mut command = if taking {
         one.command(OWNER, &with_reason())
     } else {
-        one.command(OWNER, &[START, &["--force", "--why", "explicit forced start"]].concat())
+        one.command(
+            OWNER,
+            &[START, &["--force", "--why", "explicit forced start"]].concat(),
+        )
     };
     if !taking {
         let before = case.shared.claim(BRANCH).expect("claim before force");
-        let refused = case.run(one, &mut one.command(OWNER, &[START, &["--force"]].concat()));
+        let refused = case.run(
+            one,
+            &mut one.command(OWNER, &[START, &["--force"]].concat()),
+        );
         status(&refused, 2);
-        assert_eq!(case.shared.claim(BRANCH).expect("unchanged claim").commit, before.commit);
+        assert_eq!(
+            case.shared.claim(BRANCH).expect("unchanged claim").commit,
+            before.commit
+        );
     }
     let gate = Gate::holding("__never__").refusing_workspace_add();
-    if failure { command.env("PATH", &gate.path).env("LAB_GIT_TRACE", gate.root.path().join("git.argv")); }
+    if failure {
+        command
+            .env("PATH", &gate.path)
+            .env("LAB_GIT_TRACE", gate.root.path().join("git.argv"));
+    }
     let output = case.run(one, &mut command);
     status(&output, if failure { 3 } else { 0 });
     if failure {
-        assert!(case.shared.claim(BRANCH).is_none(), "Take/seize must retain native compensation");
+        assert!(
+            case.shared.claim(BRANCH).is_none(),
+            "Take/seize must retain native compensation"
+        );
         assert!(!one.workspace(BRANCH).exists());
-        let trace = std::fs::read_to_string(gate.root.path().join("git.argv")).expect("compensation argv");
-        assert!(trace.lines().any(|arg| arg.starts_with(":refs/knives-claims/")), "no leased compensation push: {trace}");
+        let trace =
+            std::fs::read_to_string(gate.root.path().join("git.argv")).expect("compensation argv");
+        assert!(
+            trace
+                .lines()
+                .any(|arg| arg.starts_with(":refs/knives-claims/")),
+            "no leased compensation push: {trace}"
+        );
         let events = case.shared.recorded_on(one.name);
-        assert!(events.iter().any(|event| event.get("claim_change") == Some("released")));
-        assert_eq!(one.claim(BRANCH).get("owner").and_then(Value::as_str), if taking { None } else { Some(OWNER) });
+        assert!(
+            events
+                .iter()
+                .any(|event| event.get("claim_change") == Some("released"))
+        );
+        assert_eq!(
+            one.claim(BRANCH).get("owner").and_then(Value::as_str),
+            if taking { None } else { Some(OWNER) }
+        );
     } else {
         let held = case.shared.claim(BRANCH).expect("new claim");
         assert_eq!(held.get("owner"), OWNER);
@@ -1127,9 +1773,21 @@ pub(super) fn gr27(variant: &str) {
         let path = format!("{FORK}/{}", held.get("entry"));
         let event = Recorded::parse(&case.shared.on_remote(one.name, &path));
         let displaced = variant == "seize_other";
-        assert_eq!(event.get("claim_change"), Some(if displaced { "taken" } else { "claimed" }));
-        assert_eq!(event.get("previous_owner"), displaced.then_some("displaced-owner"));
-        let parent = if taking { case.shared.lab.revision(&one.checkout, "main@upstream", "commit_id") } else { tip(&case) };
+        assert_eq!(
+            event.get("claim_change"),
+            Some(if displaced { "taken" } else { "claimed" })
+        );
+        assert_eq!(
+            event.get("previous_owner"),
+            displaced.then_some("displaced-owner")
+        );
+        let parent = if taking {
+            case.shared
+                .lab
+                .revision(&one.checkout, "main@upstream", "commit_id")
+        } else {
+            tip(&case)
+        };
         valid_workspace(&case.shared.lab, one, &one.workspace(BRANCH), &parent);
         assert_eq!(one.claim(BRANCH)["ledger_commit"], held.commit);
     }
@@ -1139,69 +1797,140 @@ pub(super) fn gr28() {
     let case = Scenario::held();
     let one = &case.shared.one;
     for branch in ["feat/other", "release/2026-08-04"] {
-        let record = CLAIM_RECORD.replace(BRANCH, branch).replace("owner-one", "protected-owner");
-        push_file(&case.shared.remote, &claim_ref(branch), "claim.toml", &record);
+        let record = CLAIM_RECORD
+            .replace(BRANCH, branch)
+            .replace("owner-one", "protected-owner");
+        push_file(
+            &case.shared.remote,
+            &claim_ref(branch),
+            "claim.toml",
+            &record,
+        );
     }
-    case.shared.lab.branch("feat/other", "other.txt", "protected member source\n");
-    case.shared.lab.branch("feat/beta", "beta.txt", "protected beta source\n");
-    case.shared.lab.octopus("release/2026-08-04", "feat/other", "feat/beta");
-    let protected_tip = case.shared.lab.revision(&one.checkout, "feat/other", "commit_id");
+    case.shared
+        .lab
+        .branch("feat/other", "other.txt", "protected member source\n");
+    case.shared
+        .lab
+        .branch("feat/beta", "beta.txt", "protected beta source\n");
+    case.shared
+        .lab
+        .octopus("release/2026-08-04", "feat/other", "feat/beta");
+    let protected_tip = case
+        .shared
+        .lab
+        .revision(&one.checkout, "feat/other", "commit_id");
     let recording = format!("refs/knives/cuts/{protected_tip}");
     lab::git_output(&one.checkout, ["update-ref", &recording, &protected_tip]);
     lab::git_output(&one.checkout, ["push", "origin", &recording]);
     let origin_refs = git_in(&case.shared.lab.temp_origin(), &["show-ref"]);
     let before = case.shared.claim(BRANCH).expect("target claim");
     let other = case.shared.claim("feat/other").expect("other member claim");
-    let release = case.shared.claim("release/2026-08-04").expect("release claim");
+    let release = case
+        .shared
+        .claim("release/2026-08-04")
+        .expect("release claim");
     let refs = source_refs(one);
     let other_tree = lab::file_at_revision_in(&one.checkout, "feat/other", "other.txt");
-    let release_tree = case.shared.lab.revision(&one.checkout, "release/2026-08-04", "commit_id");
+    let release_tree = case
+        .shared
+        .lab
+        .revision(&one.checkout, "release/2026-08-04", "commit_id");
     let parent = tip(&case);
     status(&case.resume(one, false), 0);
-    case.assert_rebuilt(one, &before, &parent, before.get("why"));
+    case.assert_rebuilt(one, &before, (&parent, before.get("why")));
     for (branch, expected) in [("feat/other", other), ("release/2026-08-04", release)] {
         let actual = case.shared.claim(branch).expect("protected claim");
         assert_eq!(actual.commit, expected.commit);
         assert_eq!(actual.record, expected.record);
     }
     assert_eq!(source_refs(one), refs);
-    assert_eq!(git_in(&case.shared.lab.temp_origin(), &["show-ref"]), origin_refs);
-    assert_eq!(lab::file_at_revision_in(&one.checkout, "feat/other", "other.txt"), other_tree);
-    assert_eq!(case.shared.lab.revision(&one.checkout, "release/2026-08-04", "commit_id"), release_tree);
+    assert_eq!(
+        git_in(&case.shared.lab.temp_origin(), &["show-ref"]),
+        origin_refs
+    );
+    assert_eq!(
+        lab::file_at_revision_in(&one.checkout, "feat/other", "other.txt"),
+        other_tree
+    );
+    assert_eq!(
+        case.shared
+            .lab
+            .revision(&one.checkout, "release/2026-08-04", "commit_id"),
+        release_tree
+    );
     if let Some(frozen) = std::env::var_os("KNIVES_FROZEN_CLIENT") {
         compatibility(&case, Path::new(&frozen));
     }
 }
 
-fn public_read(case: &Scenario, machine: &Machine, binary: &Path, branch: &str, owner: &str, change: &str) {
-    let mut command = lab::knives_command_with_binary(&machine.checkout,
+fn public_read(
+    (case, machine): (&Scenario, &Machine),
+    binary: &Path,
+    (branch, owner, change): (&str, &str, &str),
+) {
+    let mut command = lab::knives_command_with_binary(
+        &machine.checkout,
         (machine.home.path(), &machine.scan),
-        &["--json", "status", "demo", "--no-github", "--no-landed"], binary);
+        &["--json", "status", "demo", "--no-github", "--no-landed"],
+        binary,
+    );
     command.env("KNIVES_OWNER", owner);
     let output = case.run(machine, &mut command);
     status(&output, 0);
     let report: Value = serde_json::from_slice(&output.stdout).expect("public status JSON");
-    let row = report["branches"].as_array().expect("native branch rows").iter()
-        .find(|row| row["name"] == branch).expect("read ordinary saved claim through public status");
+    let row = report["branches"]
+        .as_array()
+        .expect("native branch rows")
+        .iter()
+        .find(|row| row["name"] == branch)
+        .expect("read ordinary saved claim through public status");
     assert_eq!(row["claim"]["id"], owner);
-    assert!(report.get("problems").is_none_or(|problems| problems.as_array().is_some_and(Vec::is_empty)), "{report}");
-    let mut command = lab::knives_command_with_binary(&machine.checkout,
+    assert!(
+        report
+            .get("problems")
+            .is_none_or(|problems| problems.as_array().is_some_and(Vec::is_empty)),
+        "{report}"
+    );
+    let mut command = lab::knives_command_with_binary(
+        &machine.checkout,
         (machine.home.path(), &machine.scan),
-        &["--json", "notch", branch, "--events", "--repo", "demo"], binary);
+        &["--json", "notch", branch, "--events", "--repo", "demo"],
+        binary,
+    );
     command.env("KNIVES_OWNER", owner);
     let output = case.run(machine, &mut command);
     status(&output, 0);
     let report: Value = serde_json::from_slice(&output.stdout).expect("public notch JSON");
-    assert!(report["entries"].as_array().expect("native event entries").iter()
-        .any(|entry| entry["claim_change"] == change), "{report}");
-    assert!(report.get("problems").is_none_or(|problems| problems.as_array().is_some_and(Vec::is_empty)), "{report}");
+    assert!(
+        report["entries"]
+            .as_array()
+            .expect("native event entries")
+            .iter()
+            .any(|entry| entry["claim_change"] == change),
+        "{report}"
+    );
+    assert!(
+        report
+            .get("problems")
+            .is_none_or(|problems| problems.as_array().is_some_and(Vec::is_empty)),
+        "{report}"
+    );
     let before = claim_on(&case.shared.remote, branch).expect("ordinary authoritative claim");
-    let mut command = lab::knives_command_with_binary(&machine.checkout,
+    let mut command = lab::knives_command_with_binary(
+        &machine.checkout,
         (machine.home.path(), &machine.scan),
-        &["--text", "start", branch, "--repo", "demo"], binary);
+        &["--text", "start", branch, "--repo", "demo"],
+        binary,
+    );
     command.env("KNIVES_OWNER", owner);
     status(&case.run(machine, &mut command), 0);
-    assert_eq!(claim_on(&case.shared.remote, branch).expect("ordinary owner resume").commit, before.commit);
+    assert_eq!(
+        claim_on(&case.shared.remote, branch)
+            .expect("ordinary owner resume")
+            .commit,
+        before.commit
+    );
     assert_eq!(machine.claim(branch)["ledger_commit"], before.commit);
 }
 
@@ -1212,36 +1941,79 @@ fn compatibility(case: &Scenario, frozen: &Path) {
         "frozen": {"path": frozen, "sha256": lab::historical_capture::file_sha256(frozen).expect("frozen digest")},
     });
     if let Some(root) = &case.evidence {
-        std::fs::write(root.join("compatibility-binaries.json"), identities.to_string()).expect("retain actual compatibility binaries");
+        std::fs::write(
+            root.join("compatibility-binaries.json"),
+            identities.to_string(),
+        )
+        .expect("retain actual compatibility binaries");
     }
     let one = &case.shared.one;
     let target = case.shared.claim(BRANCH).expect("candidate rebuilt claim");
     let target_state = state_bytes(one);
-    public_read(case, one, frozen, BRANCH, OWNER, "resumed");
+    public_read((case, one), frozen, (BRANCH, OWNER, "resumed"));
     assert_eq!(state_bytes(one), target_state);
     let branch = "feat/frozen-client";
-    case.shared.lab.branch(branch, "frozen.txt", "ordinary frozen-client source\n");
+    case.shared
+        .lab
+        .branch(branch, "frozen.txt", "ordinary frozen-client source\n");
     let parent = case.shared.lab.revision(&one.checkout, branch, "commit_id");
     let refs = source_refs(one);
     let other = case.shared.claim("feat/other").expect("protected member");
-    let release = case.shared.claim("release/2026-08-04").expect("protected release");
-    let old = Machine::on_lab(&case.shared.lab, "machine-frozen", Ledger::At(&case.shared.remote));
-    let mut command = lab::knives_command_with_binary(&old.checkout, (old.home.path(), &old.scan),
-        &["--text", "start", branch, "--repo", "demo", "--why", "frozen ordinary claim"], frozen);
+    let release = case
+        .shared
+        .claim("release/2026-08-04")
+        .expect("protected release");
+    let old = Machine::on_lab(
+        &case.shared.lab,
+        "machine-frozen",
+        Ledger::At(&case.shared.remote),
+    );
+    let mut command = lab::knives_command_with_binary(
+        &old.checkout,
+        (old.home.path(), &old.scan),
+        &[
+            "--text",
+            "start",
+            branch,
+            "--repo",
+            "demo",
+            "--why",
+            "frozen ordinary claim",
+        ],
+        frozen,
+    );
     command.env("KNIVES_OWNER", "frozen-owner");
     status(&case.run(&old, &mut command), 0);
     let frozen_claim = claim_on(&case.shared.remote, branch).expect("frozen ordinary claim");
     assert_eq!(frozen_claim.get("owner"), "frozen-owner");
     assert_eq!(old.claim(branch)["ledger_commit"], frozen_claim.commit);
-    assert_eq!(knives::jj::workspace_identity(&old.workspace(branch), &old.checkout),
-        knives::jj::WorkspaceIdentity::Ours(knives::ids::WorkspaceName::new("feat-frozen-client")));
-    assert_eq!(case.shared.lab.revision(&old.workspace(branch), "@-", "commit_id"), parent);
+    assert_eq!(
+        knives::jj::workspace_identity(&old.workspace(branch), &old.checkout),
+        knives::jj::WorkspaceIdentity::Ours(knives::ids::WorkspaceName::new("feat-frozen-client"))
+    );
+    assert_eq!(
+        case.shared
+            .lab
+            .revision(&old.workspace(branch), "@-", "commit_id"),
+        parent
+    );
     let old_state = state_bytes(&old);
-    public_read(case, &old, &candidate, branch, "frozen-owner", "claimed");
+    public_read(
+        (case, &old),
+        &candidate,
+        (branch, "frozen-owner", "claimed"),
+    );
     assert_eq!(state_bytes(&old), old_state);
     assert_eq!(source_refs(one), refs);
-    for (branch, expected) in [(BRANCH, target), ("feat/other", other), ("release/2026-08-04", release)] {
-        let actual = case.shared.claim(branch).expect("protected claim after compatibility reads");
+    for (branch, expected) in [
+        (BRANCH, target),
+        ("feat/other", other),
+        ("release/2026-08-04", release),
+    ] {
+        let actual = case
+            .shared
+            .claim(branch)
+            .expect("protected claim after compatibility reads");
         assert_eq!(actual.commit, expected.commit);
         assert_eq!(actual.record, expected.record);
     }

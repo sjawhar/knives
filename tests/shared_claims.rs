@@ -30,7 +30,7 @@ mod forge_shim;
 #[path = "common/lab.rs"]
 mod lab;
 #[path = "common/owned_shared_resume.rs"]
-mod owned_resume;
+pub mod owned_resume;
 
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt as _;
