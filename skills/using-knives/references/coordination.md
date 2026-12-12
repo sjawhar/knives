@@ -10,6 +10,16 @@ It does not judge; pr-preflight owns the contribution gate.
 
 What `start` and `finish` do, refuse and print: `knives start --help`, `knives finish --help`. After you check that nothing uses the workspace: `finish --force --why "<reason>"`.
 
+Ordinary `start` rebuilds a missing shared workspace for the same named owner and identity kind.
+No force is needed. The rebuilt claim records the current place and machine.
+It keeps its start time and its reason unless `--why` supplies a new reason.
+Existing-workspace and local-only resumes keep their original location metadata.
+
+A rebuild publishes its leased resume before clearing stale registrations or creating the workspace.
+If creation or the state save fails after publication, it does not release the claim automatically.
+A workspace created before a save failure remains. Read the reported boundary and current state before another operation.
+A confirmed earlier publication does not prove that the remote claim still has the same owner.
+
 ### Locks
 
 - `start` and `finish` hold their branch's lock (`branch-locks/<owner>%2F<name>/<workspace>.lock` beside `state.json`), and the fork's lock only while they read the ledger; `track`, `depends`, `sync`, release writes, the sweep `finish` of a release claim runs, and `ledger migrate` hold the fork's lock (`fork-locks/<owner>/<name>.lock`). `sync` also holds the fork's sync lock (`sync-locks/<owner>%2F<name>.lock`) for its whole run, network included; only another `sync` of the fork waits on it. A command waits up to one minute, with pauses from 20 ms doubling to 2 s, with jitter, only for another that holds the same lock. The `state.json` write takes `state.lock`, also with a one-minute wait. Sighting and hook-session locks wait one second, with pauses from 20 ms to 200 ms.
