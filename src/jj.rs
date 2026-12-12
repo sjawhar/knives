@@ -999,9 +999,8 @@ pub enum Undecided {
     /// The clean orders of the members' changes give different files: each
     /// file once, in ascending order of its text.
     Ambiguous(Vec<OrderResult>),
-    /// No order of the members' changes is clean at every step from the
-    /// reference's file, and none shows the fix undone from a baseline file
-    /// ([`OrderWalk::fix_undone`]): the members that change the file.
+    /// No order is clean, none shows the fix undone, and, for a cut, the
+    /// unique-result proof does not carry it: the members changing the file.
     NoCleanOrder(Vec<String>),
     /// More than [`MAX_ORDERED_MEMBERS`] members change the file: those
     /// members.
@@ -1152,9 +1151,10 @@ impl OrderWalk<'_> {
     /// path: its value where it holds one there, else each side of the
     /// conflict it holds there (its added terms); a value equal to the
     /// adopt's is never used, so a resolution that kept one side verbatim is
-    /// not shown undone by that side. The baseline is read only here, where
-    /// it is needed, and the files' bytes only for a start whose orders give
-    /// `held`. A subject that leaves the path conflicted is never shown so:
+    /// not shown undone by that side. The baseline is read only when needed;
+    /// a cut shares that read with its unique-result proof. The files' bytes
+    /// are read only for a start whose orders give `held`. A subject that
+    /// leaves the path conflicted is never shown so:
     /// every clean order gives a value with no conflict.
     ///
     /// A member that touches the fix's lines leaves the file undecided: no
@@ -1176,7 +1176,7 @@ impl OrderWalk<'_> {
     fn fix_undone(
         &mut self,
         held: &MergedTreeValue,
-        (adopt, baseline): (&CommitId, ResolutionBaseline<'_>),
+        (adopt, baseline, cached): (&CommitId, ResolutionBaseline<'_>, Option<&MergedTreeValue>),
     ) -> Result<bool, JjError> {
         if self.steps.len() != 1 {
             return Ok(false);
@@ -1185,7 +1185,13 @@ impl OrderWalk<'_> {
             return Ok(false);
         };
         let adopted = path_value_at(&self.repo.commit(adopt.as_str())?.tree(), self.path)?;
-        let based = path_value_at(&baseline_tree(self.repo, baseline)?, self.path)?;
+        let uncached;
+        let based = if let Some(cached) = cached {
+            cached
+        } else {
+            uncached = path_value_at(&baseline_tree(self.repo, baseline)?, self.path)?;
+            &uncached
+        };
         let mut shown = Vec::new();
         for side in based.adds() {
             if adopted.as_resolved() == Some(side) {
@@ -1234,6 +1240,118 @@ impl OrderWalk<'_> {
             .map_err(|error| store_error(&error))?;
         Ok(Some((*executable, content.unwrap_or_default())))
     }
+}
+
+/// Read only resolved regular text files; other entry types do not prove a
+/// unique line resolution.
+fn resolved_text_file(
+    repo: &Repo,
+    path: &RepoPath,
+    value: &MergedTreeValue,
+) -> Result<Option<(bool, Vec<u8>)>, JjError> {
+    let Some(Some(TreeValue::File { id, executable, .. })) = value.as_resolved() else {
+        return Ok(None);
+    };
+    let Some(content) =
+        file_content(repo.repo.store(), path, id).map_err(|error| store_error(&error))?
+    else {
+        return Ok(None);
+    };
+    if own_lines::is_binary(&content) {
+        return Ok(None);
+    }
+    Ok(Some((*executable, content)))
+}
+
+/// The unique positions of `needle` in `haystack`, or none when no embedding
+/// exists or repeated lines permit more than one.
+fn unique_line_embedding(needle: &[&[u8]], haystack: &[&[u8]]) -> Option<Vec<usize>> {
+    let mut forward = haystack.iter().enumerate();
+    let mut positions = Vec::with_capacity(needle.len());
+    for line in needle {
+        positions.push(forward.find(|(_, found)| *found == line)?.0);
+    }
+    let mut backward = haystack.iter().enumerate().rev();
+    for (line, expected) in needle.iter().zip(&positions).rev() {
+        if backward.find(|(_, found)| *found == line)?.0 != *expected {
+            return None;
+        }
+    }
+    Some(positions)
+}
+
+/// Prove one complete result without using the subject to select it. This
+/// supplementary rule covers insertion-only hand fixes and deletion-only
+/// member changes; a fix that deletes or replaces a line stays undecided.
+fn unique_deletion_resolution(
+    (baseline, adopted): (&[u8], &[u8]),
+    reference: &[u8],
+    members: &[(Vec<u8>, Vec<u8>)],
+    held: &[u8],
+) -> bool {
+    fn lines(text: &[u8]) -> Vec<&[u8]> {
+        text.split_inclusive(|byte| *byte == b'\n').collect()
+    }
+    let baseline_lines = lines(baseline);
+    let adopted_lines = lines(adopted);
+    let reference_lines = lines(reference);
+    let Some(base_in_adopt) = unique_line_embedding(&baseline_lines, &adopted_lines) else {
+        return false;
+    };
+    if base_in_adopt.len() == adopted_lines.len() {
+        return false;
+    }
+    let Some(adopt_in_reference) = unique_line_embedding(&adopted_lines, &reference_lines) else {
+        return false;
+    };
+    let mut protected = vec![false; reference_lines.len()];
+    let mut original = base_in_adopt.iter().copied().peekable();
+    for (index, &at_reference) in adopt_in_reference.iter().enumerate() {
+        if original.peek() == Some(&index) {
+            original.next();
+        } else if let Some(slot) = protected.get_mut(at_reference) {
+            *slot = true;
+        } else {
+            return false;
+        }
+    }
+
+    let mut removed = vec![false; reference_lines.len()];
+    let mut any_removed = false;
+    for (base, tip) in members {
+        let base_lines = lines(base);
+        let tip_lines = lines(tip);
+        let Some(tip_in_base) = unique_line_embedding(&tip_lines, &base_lines) else {
+            return false;
+        };
+        let Some(base_in_reference) = unique_line_embedding(&base_lines, &reference_lines) else {
+            return false;
+        };
+        let mut kept = tip_in_base.iter().copied().peekable();
+        for (index, &at_reference) in base_in_reference.iter().enumerate() {
+            if kept.peek() == Some(&index) {
+                kept.next();
+            } else if protected.get(at_reference) == Some(&false) {
+                let Some(slot) = removed.get_mut(at_reference) else {
+                    return false;
+                };
+                *slot = true;
+                any_removed = true;
+            } else {
+                return false;
+            }
+        }
+    }
+    if !any_removed {
+        return false;
+    }
+    let mut actual = held.split_inclusive(|byte| *byte == b'\n');
+    for (line, remove) in reference_lines.iter().zip(removed) {
+        if !remove && actual.next() != Some(*line) {
+            return false;
+        }
+    }
+    actual.next().is_none()
 }
 
 /// For each of `changes`, by bit, the changes of the members that it is
@@ -3036,6 +3154,76 @@ impl Repo {
         self.hold_of(&held, (reference, members), (path, adopt))
     }
 
+    /// Read the same hold for a cut, with the cut-only unique-result proof.
+    pub fn cut_reference_hold(
+        &self,
+        subject: &CommitId,
+        (reference, members): (&CommitId, &[(String, CommitId)]),
+        (path, adopt): (&str, (&CommitId, ResolutionBaseline<'_>)),
+    ) -> Result<ReferenceHold, JjError> {
+        let path = internal_path(path)?;
+        let held = path_value_at(&self.commit(subject.as_str())?.tree(), path)?;
+        self.cut_hold(&held, (reference, members), (path, adopt))
+    }
+
+    /// A cut may prove an otherwise undecided fix only by constructing the
+    /// unique complete result. The supplementary proof handles insertion-only
+    /// fixes and deletion-only members; it does not waive an undecided fix.
+    fn cut_hold(
+        &self,
+        held: &MergedTreeValue,
+        (reference, members): (&CommitId, &[(String, CommitId)]),
+        (path, adopt): (&RepoPath, (&CommitId, ResolutionBaseline<'_>)),
+    ) -> Result<ReferenceHold, JjError> {
+        self.hold_of_with_cut((held, true), (reference, members), (path, adopt))
+    }
+
+    fn unique_deletion_hold(
+        &self,
+        (held, reference): (&MergedTreeValue, &jj_lib::commit::Commit),
+        (steps, path): (&[Diff<MergedTreeValue>], &RepoPath),
+        (adopt, baseline_value): (&CommitId, &MergedTreeValue),
+    ) -> Result<bool, JjError> {
+        let reference_value = path_value_at(&reference.tree(), path)?;
+        let adopt_value = path_value_at(&self.commit(adopt.as_str())?.tree(), path)?;
+        let (
+            Some((mode, reference)),
+            Some((adopt_mode, adopted)),
+            Some((base_mode, baseline)),
+            Some((held_mode, held)),
+        ) = (
+            resolved_text_file(self, path, &reference_value)?,
+            resolved_text_file(self, path, &adopt_value)?,
+            resolved_text_file(self, path, baseline_value)?,
+            resolved_text_file(self, path, held)?,
+        )
+        else {
+            return Ok(false);
+        };
+        if mode != adopt_mode || mode != base_mode || mode != held_mode {
+            return Ok(false);
+        }
+        let mut member_files = Vec::with_capacity(steps.len());
+        for step in steps {
+            let (Some((member_base_mode, base)), Some((member_tip_mode, tip))) = (
+                resolved_text_file(self, path, &step.before)?,
+                resolved_text_file(self, path, &step.after)?,
+            ) else {
+                return Ok(false);
+            };
+            if mode != member_base_mode || mode != member_tip_mode {
+                return Ok(false);
+            }
+            member_files.push((base, tip));
+        }
+        Ok(unique_deletion_resolution(
+            (&baseline, &adopted),
+            &reference,
+            &member_files,
+            &held,
+        ))
+    }
+
     /// Whether `held`, a subject's value at `path`, carries there the file
     /// of a fix by hand whose reference is `reference`, by the order rule:
     /// the caller has read the two fast paths, the replay of the adopt's
@@ -3062,6 +3250,15 @@ impl Repo {
     fn hold_of(
         &self,
         held: &MergedTreeValue,
+        (reference, members): (&CommitId, &[(String, CommitId)]),
+        (path, adopt): (&RepoPath, (&CommitId, ResolutionBaseline<'_>)),
+    ) -> Result<ReferenceHold, JjError> {
+        self.hold_of_with_cut((held, false), (reference, members), (path, adopt))
+    }
+
+    fn hold_of_with_cut(
+        &self,
+        (held, for_cut): (&MergedTreeValue, bool),
         (reference, members): (&CommitId, &[(String, CommitId)]),
         (path, adopt): (&RepoPath, (&CommitId, ResolutionBaseline<'_>)),
     ) -> Result<ReferenceHold, JjError> {
@@ -3099,8 +3296,21 @@ impl Repo {
             [(end, ..)] if held.as_resolved() == Some(end) => ReferenceHold::Carried,
             [_] => ReferenceHold::Lacked,
             [] => {
-                if walk.fix_undone(held, adopt)? {
+                let cut_baseline = if for_cut && held.is_resolved() {
+                    Some(path_value_at(&baseline_tree(self, adopt.1)?, path)?)
+                } else {
+                    None
+                };
+                if walk.fix_undone(held, (adopt.0, adopt.1, cut_baseline.as_ref()))? {
                     ReferenceHold::Lacked
+                } else if let Some(baseline) = cut_baseline.as_ref()
+                    && self.unique_deletion_hold(
+                        (held, &reference),
+                        (&steps, path),
+                        (adopt.0, baseline),
+                    )?
+                {
+                    ReferenceHold::Carried
                 } else {
                     ReferenceHold::Undecided(Undecided::NoCleanOrder(names()))
                 }
@@ -6663,7 +6873,7 @@ impl Candidate {
         Ok(held == wanted)
     }
 
-    /// [`Repo::reference_hold`] with the candidate as the subject, read
+    /// [`Repo::cut_reference_hold`] with the candidate as the subject, read
     /// from its tree in its scratch transaction.
     pub fn reference_hold(
         &self,
@@ -6673,7 +6883,7 @@ impl Candidate {
         let path = internal_path(path)?;
         let held = path_value_at(&self.commit.tree(), path)?;
         self.repo
-            .hold_of(&held, (reference, members), (path, adopt))
+            .cut_hold(&held, (reference, members), (path, adopt))
     }
 
     /// Paths whose content differs between `previous` and the candidate.
@@ -7173,6 +7383,57 @@ fn toml_string(value: &str) -> String {
     toml::Value::String(value.to_owned()).to_string()
 }
 
+/// The revset alias [`revset_file`] defines and callers pass to `-r`.
+const QUERY_ALIAS: &str = "knives_internal_query()";
+
+/// A temporary jj config file defining [`QUERY_ALIAS`] as `revset`, for
+/// `--config-file`: it keeps the revset out of argv, where Linux refuses any
+/// one argument over 131,072 bytes and callers such as `orphaned_commits`
+/// list thousands of commit ids, and leaves the repository's config
+/// untouched.
+fn revset_file(revset: &str) -> Result<tempfile::NamedTempFile, JjError> {
+    use std::io::Write as _;
+    let write_error = |error: std::io::Error| JjError::Process {
+        program: "write the revset file".to_owned(),
+        detail: error.to_string(),
+    };
+    let mut file = tempfile::NamedTempFile::new().map_err(write_error)?;
+    writeln!(
+        file,
+        "[revset-aliases]\n{} = {}",
+        toml_string(QUERY_ALIAS),
+        toml_string(revset)
+    )
+    .map_err(write_error)?;
+    Ok(file)
+}
+
+/// `jj log`'s output of the id of each commit `revset` holds, one per line,
+/// read in `repo` with `options` among jj's global options. The revset
+/// reaches jj in a [`revset_file`], which lives until jj exits.
+fn log_commit_ids(repo: &Path, options: &[&str], revset: &str) -> Result<String, JjError> {
+    let repo_path = path(repo);
+    let query_file = revset_file(revset)?;
+    let query_path = path(query_file.path());
+    let mut args = vec![
+        "--repository",
+        repo_path.as_str(),
+        "--ignore-working-copy",
+        "--config-file",
+        query_path.as_str(),
+    ];
+    args.extend_from_slice(options);
+    args.extend([
+        "log",
+        "--no-graph",
+        "-r",
+        QUERY_ALIAS,
+        "-T",
+        "commit_id ++ \"\\n\"",
+    ]);
+    command_args("jj", &args)
+}
+
 impl Repo {
     /// The first of `roots` that `::(immutable_heads() | root())` holds, as
     /// jj reads that rule read-only at the operation this reading is at, a
@@ -7197,7 +7458,6 @@ impl Repo {
         roots: &[JjCommitId],
         rule: Option<&str>,
     ) -> Result<Option<CommitId>, JjError> {
-        let repo_path = path(&self.path);
         let operation = self.repo.op_id().hex();
         let rule = rule.map(|rule| {
             format!(
@@ -7212,25 +7472,11 @@ impl Repo {
             .collect::<Vec<_>>()
             .join(" | ");
         let revset = format!("({roots}) & ::(immutable_heads() | root())");
-        let mut args = vec![
-            "--repository",
-            repo_path.as_str(),
-            "--ignore-working-copy",
-            "--at-operation",
-            operation.as_str(),
-        ];
+        let mut options = vec!["--at-operation", operation.as_str()];
         if let Some(rule) = &rule {
-            args.extend(["--config", rule.as_str()]);
+            options.extend(["--config", rule.as_str()]);
         }
-        args.extend([
-            "log",
-            "--no-graph",
-            "-r",
-            revset.as_str(),
-            "-T",
-            "commit_id ++ \"\\n\"",
-        ]);
-        Ok(command_args("jj", &args)?
+        Ok(log_commit_ids(&self.path, &options, &revset)?
             .lines()
             .map(str::trim)
             .find(|line| !line.is_empty())
@@ -7428,23 +7674,11 @@ fn guard_bookmark_motion(
 /// commit id in a revset resurrects it into the resolution (even through
 /// `all() & <id>`, verified); callers asking about visibility must list a
 /// visibility-scoped revset and test membership themselves.
+///
+/// The revset reaches jj as an alias in a temporary config file
+/// (`--config-file`), never in argv.
 pub fn commits_matching(repo: &Path, revset: &str) -> Result<Vec<CommitId>, JjError> {
-    let repo_path = path(repo);
-    let output = command(
-        "jj",
-        [
-            "--repository",
-            &repo_path,
-            "--ignore-working-copy",
-            "log",
-            "--no-graph",
-            "-r",
-            revset,
-            "-T",
-            "commit_id ++ \"\\n\"",
-        ],
-    )?;
-    Ok(output
+    Ok(log_commit_ids(repo, &[], revset)?
         .lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| CommitId::new(line.trim()))
@@ -8320,6 +8554,292 @@ mod tests {
     use crate::config::test_support::{EnvironmentGuard, environment_lock};
 
     const FAKE_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn insertion_fix_survives_each_distinct_member_deletion_only_in_the_exact_file() {
+        let baseline = b"a\nb\nc\nd\n";
+        let adopted = b"a\nfix\nb\nc\nd\n";
+        let members = [
+            (baseline.to_vec(), b"a\nc\nd\n".to_vec()),
+            (baseline.to_vec(), b"a\nb\nd\n".to_vec()),
+        ];
+        assert!(super::unique_deletion_resolution(
+            (baseline, adopted),
+            adopted,
+            &members,
+            b"a\nfix\nd\n"
+        ));
+        assert!(!super::unique_deletion_resolution(
+            (baseline, adopted),
+            adopted,
+            &members,
+            b"a\nd\n"
+        ));
+        assert!(!super::unique_deletion_resolution(
+            (baseline, adopted),
+            adopted,
+            &members,
+            b"a\nfix\nforeign\nd\n"
+        ));
+    }
+
+    #[test]
+    fn repeated_lines_leave_the_deletion_position_undecided() {
+        let baseline = b"a\nx\nx\nb\n";
+        let adopted = b"a\nx\nfix\nx\nb\n";
+        let members = [(baseline.to_vec(), b"a\nx\nb\n".to_vec())];
+        assert!(!super::unique_deletion_resolution(
+            (baseline, adopted),
+            adopted,
+            &members,
+            b"a\nfix\nx\nb\n"
+        ));
+        assert!(!super::unique_deletion_resolution(
+            (baseline, adopted),
+            adopted,
+            &members,
+            b"a\nx\nfix\nb\n"
+        ));
+    }
+
+    #[test]
+    fn a_replacement_or_deletion_by_the_adopt_is_not_an_insertion_only_fix() {
+        let baseline = b"a\nb\nc\nd\n";
+        let members = [(b"a\nb\nd\n".to_vec(), b"a\nd\n".to_vec())];
+        assert!(super::unique_deletion_resolution(
+            (b"a\nb\nd\n", b"a\nfix\nb\nd\n"),
+            b"a\nfix\nb\nd\n",
+            &members,
+            b"a\nfix\nd\n"
+        ));
+        assert!(!super::unique_deletion_resolution(
+            (baseline, b"a\nfix\nb\nd\n"),
+            b"a\nfix\nb\nd\n",
+            &members,
+            b"a\nfix\nd\n"
+        ));
+        assert!(!super::unique_deletion_resolution(
+            (baseline, b"a\nb\nd\n"),
+            b"a\nb\nd\n",
+            &members,
+            b"a\nd\n"
+        ));
+    }
+
+    #[test]
+    fn a_member_cannot_delete_a_line_added_by_the_fix() {
+        let baseline = b"a\nb\nc\nd\n";
+        let adopted = b"a\nfix\nb\nc\nd\n";
+        let members = [(adopted.to_vec(), baseline.to_vec())];
+        assert!(!super::unique_deletion_resolution(
+            (baseline, adopted),
+            adopted,
+            &members,
+            baseline
+        ));
+    }
+
+    #[test]
+    fn a_member_insertion_or_replacement_does_not_prove_deletion_only_resolution() {
+        let base = b"a\nb\nc\nd\n";
+        let adopted = b"a\nfix\nb\nc\nd\n";
+        let deletion = (base.to_vec(), b"a\nc\nd\n".to_vec());
+        let insertion = (base.to_vec(), b"a\nforeign\nb\nc\nd\n".to_vec());
+        let replacement = (base.to_vec(), b"a\nforeign\nc\nd\n".to_vec());
+        let omitted_foreign = b"a\nfix\nc\nd\n";
+        assert!(!super::unique_deletion_resolution(
+            (base, adopted),
+            adopted,
+            &[deletion, insertion],
+            omitted_foreign
+        ));
+        assert!(!super::unique_deletion_resolution(
+            (base, adopted),
+            adopted,
+            &[replacement],
+            omitted_foreign
+        ));
+    }
+
+    #[test]
+    fn the_unique_resolution_reader_refuses_binary_but_reads_text() {
+        let _lock = environment_lock();
+        let directory = tempfile::tempdir().expect("create repository directory");
+        let init = std::process::Command::new("jj")
+            .args(["git", "init", "--colocate"])
+            .current_dir(directory.path())
+            .output()
+            .expect("initialize jj repository");
+        assert!(init.status.success(), "{init:?}");
+        std::fs::write(directory.path().join("text"), b"same\n").expect("write text");
+        std::fs::write(directory.path().join("binary"), b"\0same\n").expect("write binary");
+        let snapshot = std::process::Command::new("jj")
+            .args(["log", "--no-graph", "-r", "@", "-T", "commit_id"])
+            .current_dir(directory.path())
+            .output()
+            .expect("snapshot fixture");
+        assert!(snapshot.status.success(), "{snapshot:?}");
+        let id = String::from_utf8(snapshot.stdout).expect("UTF-8 commit id");
+        let repo = super::Repo::open(directory.path()).expect("open fixture");
+        let tree = repo.commit(id.trim()).expect("read fixture commit").tree();
+        let text = super::internal_path("text").expect("text path");
+        let binary = super::internal_path("binary").expect("binary path");
+        let text_value = super::path_value_at(&tree, text).expect("text value");
+        let binary_value = super::path_value_at(&tree, binary).expect("binary value");
+        assert_eq!(
+            super::resolved_text_file(&repo, text, &text_value).expect("read text"),
+            Some((false, b"same\n".to_vec()))
+        );
+        assert_eq!(
+            super::resolved_text_file(&repo, binary, &binary_value).expect("read binary"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_cached_baseline_avoids_rebuilding_it_during_the_loss_read() {
+        let _lock = environment_lock();
+        let directory = tempfile::tempdir().expect("create repository directory");
+        let init = std::process::Command::new("jj")
+            .args(["git", "init", "--colocate"])
+            .current_dir(directory.path())
+            .output()
+            .expect("initialize jj repository");
+        assert!(init.status.success(), "{init:?}");
+        let repo = super::Repo::open(directory.path()).expect("open fixture");
+        let path = super::internal_path("absent").expect("fixture path");
+        let held = super::Merge::resolved(None);
+        let steps = [super::Diff::new(held.clone(), held.clone())];
+        let after = [0];
+        let adopt = CommitId::new("0000000000000000000000000000000000000000");
+        let absent = CommitId::new("ffffffffffffffffffffffffffffffffffffffff");
+        let baseline = super::ResolutionBaseline::Written(&absent);
+        let mut walk = super::OrderWalk {
+            repo: &repo,
+            path,
+            steps: &steps,
+            after: &after,
+            memo: super::HashMap::new(),
+        };
+        assert!(walk.fix_undone(&held, (&adopt, baseline, None)).is_err());
+        assert!(
+            !walk
+                .fix_undone(&held, (&adopt, baseline, Some(&held)))
+                .expect("use cached baseline")
+        );
+    }
+
+    #[test]
+    fn immutable_root_past_the_argument_limit() {
+        use jj_lib::object_id::ObjectId as _;
+        let _lock = environment_lock();
+
+        let directory = tempfile::tempdir().expect("create repository directory");
+        let output = std::process::Command::new("jj")
+            .args(["git", "init", "--colocate"])
+            .current_dir(directory.path())
+            .output()
+            .expect("initialize jj repository");
+        assert!(output.status.success(), "{output:?}");
+        let repo = super::Repo::open(directory.path()).expect("open repository");
+        let root = super::JjCommitId::try_from_hex("0000000000000000000000000000000000000000")
+            .expect("root commit id");
+        let small = repo
+            .immutable_root(std::slice::from_ref(&root), None)
+            .expect("small immutable root query");
+        assert!(small.is_some(), "the root is immutable");
+        let roots = vec![root; 3_300];
+        assert!(roots.iter().map(|id| id.hex().len() + 3).sum::<usize>() > 131_072);
+        assert_eq!(
+            repo.immutable_root(&roots, None)
+                .expect("large immutable root query"),
+            small
+        );
+    }
+
+    #[test]
+    fn immutable_root_checks_distinct_roots_beyond_the_argument_limit() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        use jj_lib::object_id::ObjectId as _;
+
+        let _lock = environment_lock();
+        let directory = tempfile::tempdir().expect("create repository directory");
+        let init = Command::new("jj")
+            .args(["git", "init", "--colocate"])
+            .current_dir(directory.path())
+            .output()
+            .expect("initialize jj repository");
+        assert!(init.status.success(), "{init:?}");
+        let mut import = Command::new("git")
+            .arg("--git-dir")
+            .arg(directory.path().join(".git"))
+            .args(["fast-import", "--quiet"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start git fast-import");
+        {
+            let mut input = std::io::BufWriter::new(import.stdin.take().expect("import stdin"));
+            for index in 0..3_300 {
+                let message = format!("root {index}");
+                writeln!(
+                    input,
+                    "commit refs/heads/fixture-{index}\ncommitter Lab <lab@example.test> 1 +0000\ndata {}\n{message}\n",
+                    message.len()
+                )
+                .expect("write fixture commit");
+            }
+        }
+        let imported = import.wait_with_output().expect("finish git fast-import");
+        assert!(imported.status.success(), "{imported:?}");
+        let import = Command::new("jj")
+            .args(["git", "import"])
+            .current_dir(directory.path())
+            .output()
+            .expect("import bookmarks");
+        assert!(import.status.success(), "{import:?}");
+        let listing = Command::new("jj")
+            .args([
+                "--color=never",
+                "--ignore-working-copy",
+                "log",
+                "--no-graph",
+                "--limit",
+                "4000",
+                "-r",
+                "bookmarks()",
+                "-T",
+                "commit_id ++ \"\\n\"",
+            ])
+            .current_dir(directory.path())
+            .output()
+            .expect("list fixture commits");
+        assert!(listing.status.success(), "{listing:?}");
+        let mut roots: Vec<_> = String::from_utf8(listing.stdout)
+            .expect("UTF-8 commit ids")
+            .lines()
+            .map(|line| super::JjCommitId::try_from_hex(line).expect("commit id"))
+            .collect();
+        assert_eq!(roots.len(), 3_300);
+        assert!(roots.iter().map(|id| id.hex().len() + 3).sum::<usize>() > 131_072);
+        let repo = super::Repo::open(directory.path()).expect("open repository");
+        assert_eq!(
+            repo.immutable_root(&roots, Some("none()"))
+                .expect("mutable roots"),
+            None
+        );
+        roots.push(
+            super::JjCommitId::try_from_hex("0000000000000000000000000000000000000000")
+                .expect("root commit id"),
+        );
+        assert_eq!(
+            repo.immutable_root(&roots, Some("none()"))
+                .expect("immutable final root"),
+            Some(CommitId::new("0000000000000000000000000000000000000000"))
+        );
+    }
 
     /// Run one fetch through its normal command layer with fake `git` and `jj`
     /// binaries. Each fetch invocation fails with `stderr`, suffixed with

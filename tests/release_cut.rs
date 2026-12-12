@@ -1192,6 +1192,149 @@ fn a_fixed_cut_records_the_published_merge_whose_first_parent_is_the_previous_cu
 }
 
 #[test]
+fn a_fixed_cut_records_a_composition_with_more_keepers_than_one_argument_can_hold() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let home = fixed_release_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "{}", both_streams(&first));
+    lab.push_branch("integration");
+    lab.fetch_work();
+    let previous = commit_at(&lab, "integration");
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    let published = publish_a_release_made_by_hand(&lab);
+
+    // Import distinct, bookmarked commits in one Git operation. Each is a
+    // keeper, but none is a parent of the composition being recorded.
+    let git_dir = lab.jj_work_output(["git", "root"]);
+    let base = commit_at(&lab, "main@upstream");
+    let mut import = Command::new("git")
+        .args(["--git-dir", &git_dir, "fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start git fast-import");
+    {
+        let mut input = std::io::BufWriter::new(import.stdin.take().expect("import stdin"));
+        for index in 0..3_300 {
+            let message = format!("keeper {index}");
+            writeln!(
+                input,
+                "commit refs/heads/keeper-{index}\ncommitter Lab <lab@example.test> 1 +0000\ndata {}\n{message}\nfrom {}\n",
+                message.len(),
+                base.as_str()
+            )
+            .expect("write fixture commit");
+        }
+    }
+    let imported = import.wait_with_output().expect("finish git fast-import");
+    assert!(imported.status.success(), "{imported:?}");
+    lab.jj_work(["git", "import"]);
+
+    let repo = Repo::open(lab.work_path()).expect("open work checkout");
+    let tips = repo.bookmark_tips().expect("read bookmark tips");
+    let mut entry = lab::lab_entry(&lab);
+    entry.release_branch = Some("integration".to_owned());
+    let keep = knives::commands::release::cut_keepers(&repo, &entry, &tips, &previous)
+        .expect("read keepers");
+    assert!(
+        keep.iter().map(|id| id.as_str().len() + 1).sum::<usize>() > 131_072,
+        "the fixture must exceed the per-argument limit"
+    );
+
+    let output = knives_release(&lab, &home, &["cut"]);
+    let out = both_streams(&output);
+    assert!(output.status.success(), "{out}");
+    assert_eq!(commit_at(&lab, "integration"), published, "{out}");
+    assert_eq!(
+        newest_integration_event(&home).evidence.first(),
+        Some(&published.as_str().to_owned())
+    );
+    assert_large_orphan_sets(&lab, &tips, &published);
+}
+
+fn assert_large_orphan_sets(
+    lab: &Lab,
+    tips: &knives::detect::BookmarkTips,
+    published: &knives::ids::CommitId,
+) {
+    use knives::commands::release::{OrphanedCommitInput, orphaned_commits};
+    use knives::ids::{BookmarkRef, BranchName};
+    // Only the final keeper covers `published`. A separate descendant of
+    // alpha remains an orphan even with all 3,300 unrelated keepers.
+    let alpha = commit_at(lab, "feat/alpha");
+    lab.jj_work(["new", "-r", alpha.as_str(), "-m", "orphaned descendant"]);
+    std::fs::write(lab.work_path().join("orphan.txt"), "orphan\n").expect("write orphan");
+    lab.jj_work(["bookmark", "create", "orphan-descendant", "-r", "@"]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let orphan = commit_at(lab, "orphan-descendant");
+    let no_dates = std::collections::BTreeMap::new();
+    let query_keepers = |keepers: &[_]| {
+        orphaned_commits(OrphanedCommitInput {
+            repo_path: lab.work_path(),
+            previous: &alpha,
+            keep: keepers,
+            tips: &no_dates,
+            publish_remote: "origin",
+        })
+    };
+    let small_keepers = query_keepers(std::slice::from_ref(published)).expect("small keepers");
+    assert!(small_keepers.contains(&orphan));
+    assert!(!small_keepers.contains(published));
+    let mut many_keepers: Vec<_> = tips
+        .iter()
+        .filter_map(|(reference, commit)| match reference {
+            BookmarkRef::Local(branch) if branch.as_str().starts_with("keeper-") => {
+                Some(commit.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(many_keepers.len(), 3_300);
+    many_keepers.push(published.clone());
+    assert_eq!(
+        query_keepers(&many_keepers).expect("large keepers"),
+        small_keepers
+    );
+
+    // Dated release ids use a second list in the same orphan query. Adding
+    // unrelated dated releases must not change the small query's result.
+    let one_keeper = [alpha.clone()];
+    let mut dated = std::collections::BTreeMap::new();
+    let published_ref = BookmarkRef::Local(BranchName::new("release/2026-08-04.99999"));
+    let query = |tips: &_| {
+        orphaned_commits(OrphanedCommitInput {
+            repo_path: lab.work_path(),
+            previous: &alpha,
+            keep: &one_keeper,
+            tips,
+            publish_remote: "origin",
+        })
+    };
+    let without_dates = query(&dated).expect("query without dated releases");
+    assert!(without_dates.contains(published));
+    dated.insert(published_ref, published.clone());
+    let small = query(&dated).expect("query with one dated release");
+    assert!(!small.contains(published));
+    for (reference, commit) in tips {
+        if let BookmarkRef::Local(branch) = reference
+            && let Some(number) = branch.as_str().strip_prefix("keeper-")
+        {
+            dated.insert(
+                BookmarkRef::Local(BranchName::new(format!("release/2026-08-04.{number}"))),
+                commit.clone(),
+            );
+        }
+    }
+    assert!(dated.len() >= 3_300, "dated releases: {}", dated.len());
+    assert_eq!(query(&dated).expect("large dated-release query"), small);
+}
+
+#[test]
 fn a_fixed_cut_of_a_published_commit_edited_by_hand_records_it_unchecked_and_makes_nothing() {
     // Given: a fixed release branch cut by knives and pushed, then the branch
     // composed by hand as one merge with `alpha.txt` edited in the merge

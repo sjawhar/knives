@@ -8930,6 +8930,394 @@ fn a_fix_by_hand_held_by_a_later_write() -> (Lab, tempfile::TempDir, CommitId, C
     (lab, home, a1, a2)
 }
 
+/// `packages/coding-agent/CHANGELOG.md` from cybermonklabs/oh-my-pi's
+/// f9f5a05598df cut, b5b2d8d96885 reference and related commits. Each copy
+/// omits the same unrelated example line for the public leak check; the
+/// conflict and the adopt's added lines are unchanged. Hash the resulting
+/// bytes before using them.
+fn hand_fix_f9_fixture(name: &str, expected_blob: &str) -> String {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let content = match name {
+        "base" => include_str!("fixtures/hand-fix-f9f5a055/base.md"),
+        "member" => include_str!("fixtures/hand-fix-f9f5a055/member.md"),
+        "adopt-base" => include_str!("fixtures/hand-fix-f9f5a055/adopt-base.md"),
+        "adopt" => include_str!("fixtures/hand-fix-f9f5a055/adopt.md"),
+        "reference" => include_str!("fixtures/hand-fix-f9f5a055/reference.md"),
+        "cut" => include_str!("fixtures/hand-fix-f9f5a055/cut.md"),
+        _ => panic!("unknown historical fixture: {name}"),
+    };
+    let mut hash = Command::new("git")
+        .args(["hash-object", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("hash historical changelog");
+    hash.stdin
+        .take()
+        .expect("hash stdin")
+        .write_all(content.as_bytes())
+        .expect("send historical bytes");
+    let hash = hash.wait_with_output().expect("finish blob hash");
+    assert!(hash.status.success(), "{hash:?}");
+    assert_eq!(String::from_utf8_lossy(&hash.stdout).trim(), expected_blob);
+    content.to_owned()
+}
+
+struct F9History {
+    lab: Lab,
+    home: tempfile::TempDir,
+    cut: CommitId,
+    before_adopt: CommitId,
+    adopt: CommitId,
+    reference: CommitId,
+    member: CommitId,
+}
+
+/// Rebuild the f9f5a055 file history from the fixtures above. Negative
+/// controls remove or add one more line; the commits are synthetic.
+fn hand_fix_f9_case((cut_file, delete_in_adopt): (&str, bool)) -> F9History {
+    const PATH: &str = "packages/coding-agent/CHANGELOG.md";
+    let mut intermediate = hand_fix_f9_fixture("base", "5784d37ca382edbe0ee29bf9c59f181104a76186");
+    let mut member = hand_fix_f9_fixture("member", "1221bac523cf01e4d6975055c1bfb130736727a1");
+    let base_file = hand_fix_f9_fixture("adopt-base", "50f188daebf68350f2ad2b7cb0709877403994ee");
+    let mut adopted = hand_fix_f9_fixture("adopt", "ad5a9ba11caa3e3c47edd4d1ff75236f2f52b261");
+    let mut reference =
+        hand_fix_f9_fixture("reference", "ea2ad846fda75d665d4bb2dda7f89d3fa33d2220");
+    let actual_cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
+    let context = "- Context hooks allocate less memory when processing long conversations without changing their message isolation\n";
+    assert_eq!(reference.matches(context).count(), 1);
+    assert_eq!(reference.replacen(context, "", 1), actual_cut);
+    assert_eq!(git_merge_file(&reference, &base_file, &member).0, Some(1));
+    let mut history_base = base_file.clone();
+    if delete_in_adopt {
+        let deleted = "- Eval-state notices no longer reread compacted message bodies on each context rebuild\n";
+        assert_eq!(adopted.matches(deleted).count(), 1);
+        assert_eq!(reference.matches(deleted).count(), 1);
+        adopted = adopted.replacen(deleted, "", 1);
+        reference = reference.replacen(deleted, "", 1);
+        history_base = history_base.replacen(deleted, "", 1);
+        intermediate = intermediate.replacen(deleted, "", 1);
+        member = member.replacen(deleted, "", 1);
+    }
+    let lab = Lab::new();
+    lab.jj_work(["new", "-r", "main@origin", "-m", "historical base"]);
+    std::fs::create_dir_all(lab.work_path().join("packages/coding-agent")).expect("create path");
+    std::fs::write(lab.work_path().join(PATH), &history_base).expect("write historical base");
+    lab.jj_work(["new", "-m", "feat/alpha"]);
+    let base =
+        CommitId::new(lab.jj_work_output(["log", "--no-graph", "-r", "@-", "-T", "commit_id"]));
+    if delete_in_adopt {
+        std::fs::write(lab.work_path().join(PATH), &base_file).expect("write adopt baseline");
+    }
+    std::fs::write(lab.work_path().join("alpha.txt"), "alpha\n").expect("write alpha");
+    lab.jj_work(["bookmark", "create", "feat/alpha", "-r", "@"]);
+    lab.jj_work(["new", "-r", base.as_str(), "-m", "feat/beta"]);
+    std::fs::write(lab.work_path().join("beta.txt"), "beta\n").expect("write beta");
+    lab.jj_work(["bookmark", "create", "feat/beta", "-r", "@"]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(went_ahead(&first), "fixture first cut: {}", both(&first));
+    let before_adopt = commit_at(&lab, "integration");
+    lab::edit_by_hand(&lab, "integration", &[(PATH, &adopted)]);
+    let adopt = knives_release(
+        &lab,
+        &home,
+        &["adopt", "integration", "--why", "resolve by hand"],
+    );
+    assert!(adopt.status.success(), "fixture adopt: {}", both(&adopt));
+    let adopt = publish(&lab);
+    lab.branch("feat/delta", "delta.txt", "delta\n");
+    let included = knives_release(&lab, &home, &["include", "feat/delta"]);
+    assert!(
+        included.status.success(),
+        "fixture include: {}",
+        both(&included)
+    );
+    lab::edit_by_hand(&lab, "integration", &[(PATH, &reference)]);
+    let later = knives_release(
+        &lab,
+        &home,
+        &["adopt", "integration", "--why", "reference additions"],
+    );
+    assert!(
+        later.status.success(),
+        "fixture reference: {}",
+        both(&later)
+    );
+    let a2 = recipe_publish(&lab, &home);
+    assert_eq!(lab::file_at_revision(&lab, a2.as_str(), PATH), reference);
+    let member_parent = commit_files(&lab, "feat/gamma", base.as_str(), &[(PATH, &intermediate)]);
+    let member = commit_files(
+        &lab,
+        "feat/gamma",
+        member_parent.as_str(),
+        &[(PATH, &member)],
+    );
+    let p2 = compose(&lab, &[a2.as_str(), "feat/gamma"], |work| {
+        std::fs::write(work.join(PATH), cut_file).expect("resolve historical conflict");
+    });
+    assert_eq!(publish(&lab), p2);
+    F9History {
+        lab,
+        home,
+        cut: p2,
+        before_adopt,
+        adopt,
+        reference: a2,
+        member,
+    }
+}
+
+fn hand_fix_f9_cut(
+    cut_file: &str,
+    delete_in_adopt: bool,
+    allow_loss: bool,
+) -> (
+    std::process::Output,
+    Vec<knives::ledger::Entry>,
+    CommitId,
+    CommitId,
+) {
+    let F9History {
+        lab,
+        home,
+        cut: p2,
+        adopt,
+        ..
+    } = hand_fix_f9_case((cut_file, delete_in_adopt));
+    let before = entries(&home);
+    let mut args = vec!["cut", "--at", p2.as_str()];
+    if allow_loss {
+        args.extend(["--allow-loss", "the member intentionally deleted the line"]);
+    }
+    let output = knives_release(&lab, &home, &args);
+    let after = entries(&home);
+    if went_ahead(&output) {
+        assert_eq!(after.len(), before.len() + 1, "{}", both(&output));
+    } else {
+        assert_eq!(after, before, "{}", both(&output));
+    }
+    (output, after, p2, adopt)
+}
+
+#[test]
+fn a_cut_with_the_real_f9f5_resolution_carries_the_adopted_fix() {
+    let cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
+    let (output, entries, p2, _) = hand_fix_f9_cut(&cut, false, true);
+    assert!(went_ahead(&output), "{}", both(&output));
+    assert_eq!(
+        entries.last().expect("recorded cut").evidence.first(),
+        Some(&p2.as_str().to_owned())
+    );
+}
+
+#[test]
+fn the_real_f9f5_resolution_missing_one_adopted_line_is_refused() {
+    let cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
+    let line = "- Fixed the browser extension opening multiple connections at startup and reconnecting after saving its browser id, which could make newly opened tabs disappear\n";
+    assert_eq!(cut.matches(line).count(), 1);
+    let (output, _, _, adopt) = hand_fix_f9_cut(&cut.replacen(line, "", 1), false, true);
+    assert_eq!(output.status.code(), Some(3), "{}", both(&output));
+    assert!(
+        both(&output).contains(&format!("adopt {}", adopt.short())),
+        "{}",
+        both(&output)
+    );
+    assert!(both(&output).contains("undecided"), "{}", both(&output));
+}
+
+#[test]
+fn the_real_f9f5_resolution_with_an_unrelated_added_line_is_refused() {
+    let mut cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
+    cut.push_str("- A line from neither side.\n");
+    let (output, _, _, adopt) = hand_fix_f9_cut(&cut, false, true);
+    assert_eq!(output.status.code(), Some(3), "{}", both(&output));
+    assert!(
+        both(&output).contains(&format!("adopt {}", adopt.short())),
+        "{}",
+        both(&output)
+    );
+    assert!(both(&output).contains("undecided"), "{}", both(&output));
+}
+
+#[test]
+fn a_hand_fix_that_also_deleted_a_line_stays_undecided() {
+    let cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
+    let deleted =
+        "- Eval-state notices no longer reread compacted message bodies on each context rebuild\n";
+    assert_eq!(cut.matches(deleted).count(), 1);
+    let (output, _, _, adopt) = hand_fix_f9_cut(&cut.replacen(deleted, "", 1), true, true);
+    assert_eq!(output.status.code(), Some(3), "{}", both(&output));
+    assert!(
+        both(&output).contains(&format!("adopt {}", adopt.short())),
+        "{}",
+        both(&output)
+    );
+    assert!(both(&output).contains("undecided"), "{}", both(&output));
+}
+
+#[test]
+fn an_undecided_fix_does_not_repeat_a_given_loss_reason() {
+    let mut cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
+    cut.push_str("- A line from neither side.\n");
+    let (without, _, _, _) = hand_fix_f9_cut(&cut, false, false);
+    assert_eq!(without.status.code(), Some(3), "{}", both(&without));
+    let without = both(&without);
+    assert!(without.contains("undecided"), "{without}");
+    assert!(
+        without.contains("re-run with --allow-loss <reason>"),
+        "{without}"
+    );
+
+    let (with, _, cut_id, _) = hand_fix_f9_cut(&cut, false, true);
+    assert_eq!(with.status.code(), Some(3), "{}", both(&with));
+    let with = both(&with);
+    assert!(with.contains("undecided"), "{with}");
+    assert!(with.contains("--allow-loss gives the reason for"), "{with}");
+    let loss_line = with
+        .lines()
+        .find(|line| line.contains("--allow-loss gives the reason for"))
+        .expect("loss line");
+    assert!(
+        loss_line.contains(&format!("this cut of {}", cut_id.short())),
+        "{with}"
+    );
+    assert!(!with.contains("lacks lines of 2 member(s)"), "{with}");
+    assert!(
+        !with.contains("re-run with --allow-loss <reason>"),
+        "{with}"
+    );
+}
+
+#[test]
+fn adopt_reference_read_does_not_use_the_cut_only_fix_proof() {
+    use knives::commands::release::CutSubject;
+    use knives::jj::{self, CompositionTree as _, ReferenceHold, ResolutionBaseline, Undecided};
+
+    let cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
+    let history = hand_fix_f9_case((&cut, false));
+    let repo = knives::jj::Repo::open(history.lab.work_path()).expect("open fixture");
+    let members = [("feat/gamma".to_owned(), history.member)];
+    let input = (
+        "packages/coding-agent/CHANGELOG.md",
+        (
+            &history.adopt,
+            ResolutionBaseline::Written(&history.before_adopt),
+        ),
+    );
+    let adopt = CutSubject::Adopted(&history.cut)
+        .reference_hold(&repo, (&history.reference, &members), input)
+        .expect("read ordinary hand-fix hold");
+    assert!(
+        matches!(adopt, ReferenceHold::Undecided(Undecided::NoCleanOrder(_))),
+        "{adopt:?}"
+    );
+    let cut = CutSubject::Committed(&history.cut)
+        .reference_hold(&repo, (&history.reference, &members), input)
+        .expect("read cut hand-fix hold");
+    assert!(matches!(cut, ReferenceHold::Carried), "{cut:?}");
+    let parents = repo
+        .parent_commits(history.cut.as_str())
+        .expect("cut parents");
+    let candidate = jj::candidate_release(
+        history.lab.work_path(),
+        jj::CutSpec {
+            source: Some(history.cut.clone()),
+            parents: parents.clone(),
+            carriers: Vec::new(),
+            message: "fixture cut".to_owned(),
+        },
+    )
+    .expect("construct cut candidate");
+    assert!(
+        candidate
+            .same_path_value(&history.cut, input.0)
+            .expect("read candidate file")
+    );
+    let candidate_read = candidate
+        .reference_hold((&history.reference, &members), input)
+        .expect("read candidate hold");
+    assert!(
+        matches!(candidate_read, ReferenceHold::Carried),
+        "{candidate_read:?}"
+    );
+
+    let write = jj::ReleaseWrite {
+        source: Some(&history.cut),
+        parents: &parents,
+        measured: jj::Measured::WithoutCarriers(&[]),
+        message: None,
+        bookmark: None,
+        publish_remote: None,
+        earlier: &[],
+        operation: "fixture edit",
+    };
+    let edit =
+        jj::edit_candidate(history.lab.work_path(), &write).expect("construct edit candidate");
+    assert!(
+        edit.same_path_value(&repo, &history.cut, input.0)
+            .expect("read edit file")
+    );
+    let edit_read = edit
+        .reference_hold(&repo, (&history.reference, &members), input)
+        .expect("read edit hold");
+    assert!(
+        matches!(
+            edit_read,
+            ReferenceHold::Undecided(Undecided::NoCleanOrder(_))
+        ),
+        "{edit_read:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cut_with_an_unexpected_executable_mode_is_not_proved() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use knives::jj::{ReferenceHold, ResolutionBaseline, Undecided};
+    const PATH: &str = "packages/coding-agent/CHANGELOG.md";
+    let cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
+    let history = hand_fix_f9_case((&cut, false));
+    let members = [("feat/gamma".to_owned(), history.member)];
+    let input = (
+        PATH,
+        (
+            &history.adopt,
+            ResolutionBaseline::Written(&history.before_adopt),
+        ),
+    );
+    let repo = knives::jj::Repo::open(history.lab.work_path()).expect("open fixture");
+    assert!(matches!(
+        repo.cut_reference_hold(&history.cut, (&history.reference, &members), input),
+        Ok(ReferenceHold::Carried)
+    ));
+    history
+        .lab
+        .jj_work(["new", "-r", history.cut.as_str(), "-m", "different mode"]);
+    std::fs::set_permissions(
+        history.lab.work_path().join(PATH),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .expect("change executable bit");
+    history
+        .lab
+        .jj_work(["bookmark", "create", "mode-fixture", "-r", "@"]);
+    history.lab.jj_work(["new", "-r", "main@origin"]);
+    let mode_cut = commit_at(&history.lab, "mode-fixture");
+    let repo = knives::jj::Repo::open(history.lab.work_path()).expect("reopen fixture");
+    let held = repo
+        .cut_reference_hold(&mode_cut, (&history.reference, &members), input)
+        .expect("read changed mode");
+    assert!(
+        matches!(held, ReferenceHold::Undecided(Undecided::NoCleanOrder(_))),
+        "{held:?}"
+    );
+}
+
 #[test]
 fn a_release_whose_member_adds_a_line_beside_a_fix_by_hand_carries_that_fix() {
     // Given: [`a_fix_by_hand_held_by_a_later_write`]; then `feat/gamma`, one

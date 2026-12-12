@@ -1009,7 +1009,7 @@ fn measure<'a>(
     bases.extend(kept.read.readings);
     preserve_inherited_fixes(
         (fork, &held.opened),
-        (&mut release::CutSubject::Committed(&held.commit), &members),
+        (&mut release::CutSubject::Adopted(&held.commit), &members),
         (
             adopting.ledger,
             &baseline,

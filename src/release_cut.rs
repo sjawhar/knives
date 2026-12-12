@@ -3558,7 +3558,9 @@ fn recorded_composition_check(
     // and a release that lost one of its lines is found in the composition
     // in hand's.
     let committed = match &*subject {
-        release::CutSubject::Committed(commit) => Some(*commit),
+        release::CutSubject::Committed(commit) | release::CutSubject::Adopted(commit) => {
+            Some(*commit)
+        }
         release::CutSubject::Candidate(_) => None,
     };
     let held = HeldRecords { committed, ..held };
@@ -3592,10 +3594,21 @@ fn recorded_composition_check(
     }
     check.lost.splice(0..0, merged);
     let allowed = check.refuses() && allow_drop.names_every(held, &check);
-    let on_drop = match (allowed, &*subject) {
-        (true, _) => DropDisposition::Allowed,
-        (false, release::CutSubject::Candidate(_)) => DropDisposition::RefuseDiscardingCandidate,
-        (false, release::CutSubject::Committed(_)) => DropDisposition::RefuseRecordingNothing,
+    let loss_given = allow_drop.loss().is_some() && !check.undecided_fixes.is_empty();
+    let on_drop = match (allowed, &*subject, loss_given) {
+        (true, _, _) => DropDisposition::Allowed,
+        (false, release::CutSubject::Candidate(_), false) => {
+            DropDisposition::RefuseDiscardingCandidate
+        }
+        (false, release::CutSubject::Candidate(_), true) => {
+            DropDisposition::RefuseDiscardingCandidateWithLoss
+        }
+        (false, release::CutSubject::Committed(_) | release::CutSubject::Adopted(_), false) => {
+            DropDisposition::RefuseRecordingNothing
+        }
+        (false, release::CutSubject::Committed(_) | release::CutSubject::Adopted(_), true) => {
+            DropDisposition::RefuseRecordingNothingWithLoss
+        }
     };
     // The fork's remotes are read only where the refusal names the fetch of
     // a commit this repository does not hold, and then once, after the cut
@@ -3874,7 +3887,7 @@ impl<'a> LossPass<'a> {
     }
 }
 
-/// What a cut does about recorded members that it lacks.
+/// What a cut does about recorded members it lacks and a given loss reason.
 #[derive(Clone, Copy)]
 enum DropDisposition {
     /// `--allow-drop` names each drop, and `--allow-loss` gives the reason
@@ -3884,6 +3897,19 @@ enum DropDisposition {
     RefuseDiscardingCandidate,
     /// Refuse; the composition is already on origin, so nothing changes there.
     RefuseRecordingNothing,
+    /// Refuse a candidate for an undecided fix after a loss reason was given.
+    RefuseDiscardingCandidateWithLoss,
+    /// Refuse a record for an undecided fix after a loss reason was given.
+    RefuseRecordingNothingWithLoss,
+}
+
+impl DropDisposition {
+    const fn loss_given(self) -> bool {
+        matches!(
+            self,
+            Self::RefuseDiscardingCandidateWithLoss | Self::RefuseRecordingNothingWithLoss
+        )
+    }
 }
 
 /// Say what the recorded-composition check found; refuse when members are
@@ -3989,9 +4015,10 @@ fn uncarried_cut_lines(
 /// hold, each adopt whose fix the subject lacks ([`fix_lines`]), and each
 /// adopt whose fix it leaves undecided ([`undecided_lines`]); under
 /// `--allow-drop` and `--allow-loss` each as a statement, else as a refusal
-/// with its remedy; after them, in both cases, what each member they name
-/// lacks ([`lacking_lines`]). An undecided fix is never stated: no waiver
-/// lets the subject go ahead over it.
+/// with its remedy. If an undecided fix still refuses a cut after a loss
+/// reason was given, the loss is named without asking for that reason again.
+/// After them, what each member lacks follows ([`lacking_lines`]). An
+/// undecided fix is never stated: no waiver lets the subject go ahead.
 fn refusal_lines(
     repo: &RepoName,
     held: HeldRecords<'_>,
@@ -4017,7 +4044,20 @@ fn refusal_lines(
         }
     }
     if !check.lost.is_empty() {
-        lines.extend(merged_loss_lines(repo, held, &check.lost, allowed));
+        if on_drop.loss_given() {
+            let subject = if held.record.is_some() {
+                held.subject().to_owned()
+            } else {
+                held.this_cut()
+            };
+            lines.push(format!(
+                "{repo}: --allow-loss gives the reason for {} merged member(s)' lost lines; \
+                 the undecided fix still refuses {subject}",
+                check.lost.len()
+            ));
+        } else {
+            lines.extend(merged_loss_lines(repo, held, &check.lost, allowed));
+        }
     }
     if let Some(write) = absent {
         lines.push(if allowed {
@@ -4053,7 +4093,10 @@ fn refusal_lines(
             (
                 on_drop,
                 remotes,
-                (!drops.is_empty(), !check.lost.is_empty()),
+                (
+                    !drops.is_empty(),
+                    !check.lost.is_empty() && !on_drop.loss_given(),
+                ),
             ),
         ));
         if !drops.is_empty() {
@@ -4516,10 +4559,11 @@ fn refusal_remedy(
         );
     }
     let outcome = match on_drop {
-        DropDisposition::RefuseDiscardingCandidate => "the candidate was discarded",
-        DropDisposition::Allowed | DropDisposition::RefuseRecordingNothing => {
-            "nothing was recorded"
-        }
+        DropDisposition::RefuseDiscardingCandidate
+        | DropDisposition::RefuseDiscardingCandidateWithLoss => "the candidate was discarded",
+        DropDisposition::Allowed
+        | DropDisposition::RefuseRecordingNothing
+        | DropDisposition::RefuseRecordingNothingWithLoss => "nothing was recorded",
     };
     // `include` follows the move to the newest write, and the `adopt` that
     // takes the move's place where `knives sync` does not bring that write:
@@ -7540,6 +7584,67 @@ mod tests {
                 ..held
             },
             &published,
+        );
+    }
+
+    #[test]
+    fn a_record_with_a_loss_reason_names_the_record_not_a_cut() {
+        let (previous, _) = hostile_recorded_writes();
+        let commit = CommitId::new("abcdef0123456789");
+        let held = HeldRecords {
+            first: HeldRecord::PreviousCut(&previous),
+            other: None,
+            record: Some(("release/2026-08-04", &commit)),
+            past: None,
+            committed: Some(&commit),
+            imported: false,
+        };
+        let check = CompositionCheck {
+            lost: vec![release::LostMember {
+                member: RecordedMember {
+                    commit: CommitId::new("aaaa"),
+                    name: "feat/a".to_owned(),
+                },
+                reference: None,
+                lines: Vec::new(),
+                word_step_skipped: Vec::new(),
+            }],
+            undecided_fixes: vec![release::UndecidedFix {
+                name: "release/2026-08-03".to_owned(),
+                commit: CommitId::new("bbbb"),
+                files: vec![release::UndecidedFile {
+                    path: "file.txt".to_owned(),
+                    why: knives::jj::Undecided::NoCleanOrder(vec!["feat/a".to_owned()]),
+                }],
+            }],
+            ..CompositionCheck::default()
+        };
+        let lines = uncarried_cut_lines(
+            &RepoName::new("demo"),
+            held,
+            &check,
+            (
+                DropDisposition::RefuseRecordingNothingWithLoss,
+                &no_remote(),
+            ),
+        );
+        assert!(
+            lines
+                .first()
+                .is_some_and(|line| line.contains("refuses this record")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("refusing to record release/2026-08-04 at abcdef012345")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("re-run with --allow-loss")),
+            "{lines:?}"
         );
     }
 

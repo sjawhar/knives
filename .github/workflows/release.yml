@@ -1,3 +1,7 @@
+# Recovery: re-run FAILED JOBS in the same run, retaining its original successful
+# Build and immutable artifact. Re-run-all is not recovery: Determine Version
+# sees the tag and steps aside. Expired/rebuilt/substituted archives must refuse.
+# Old runs retain their old workflow definitions. Never hand-publish.
 name: Release
 
 on:
@@ -80,8 +84,14 @@ jobs:
     needs: version
     if: needs.version.outputs.should_release == 'true'
     runs-on: ubuntu-latest
+    outputs:
+      archive_sha256: ${{ steps.producer.outputs.archive_sha256 }}
+      attempt: ${{ steps.producer.outputs.attempt }}
+      artifact_id: ${{ steps.artifact.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -145,102 +155,66 @@ jobs:
           "./$staging/bin/knives" --help >/dev/null
           "./$staging/bin/knives" --version
 
+      - name: Record original Build identity
+        id: producer
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          SOURCE_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          BUILD_ATTEMPT: ${{ github.run_attempt }}
+        run: bash .github/release/publication.sh record
+
       - uses: actions/upload-artifact@v4
+        id: artifact
         with:
           name: knives-linux-x86_64
-          path: knives-*-linux-x86_64.tar.gz
+          # v4 artifact IDs are immutable. Do not use overwrite on a retry.
+          path: |
+            knives-*-linux-x86_64.tar.gz
+            release.producer
+          if-no-files-found: error
 
   release:
     name: Create Release
     needs: [version, build]
     runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      SOURCE_SHA: ${{ github.sha }}
+      RUN_ID: ${{ github.run_id }}
+      BUILD_ATTEMPT: ${{ needs.build.outputs.attempt }}
+      EXPECTED_ARCHIVE_SHA256: ${{ needs.build.outputs.archive_sha256 }}
+      ARTIFACT_DIR: knives-linux-x86_64
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
         with:
+          # A retry must execute this run's helper, never newer main's code.
+          ref: ${{ github.sha }}
           ssh-key: ${{ secrets.DEPLOY_KEY }}
           fetch-depth: 0
 
-      - uses: dtolnay/rust-toolchain@stable
-
-      - name: Bump version in repo
-        run: |
-          set -euo pipefail
-          VERSION="${{ needs.version.outputs.version }}"
-          # The plugin shells out to the binary, so both carry the same version
-          # and are released together.
-          sed -i '0,/^version = ".*"/s//version = "'"$VERSION"'"/' Cargo.toml
-          sed -i '0,/"version": ".*"/s//"version": "'"$VERSION"'"/' package.json
-          sed -i '0,/"version": ".*"/s//"version": "'"$VERSION"'"/' .claude-plugin/plugin.json
-          for version_file in Cargo.toml package.json .claude-plugin/plugin.json; do
-            if ! grep --fixed-strings --quiet "$VERSION" "$version_file"; then
-              printf 'release version %s was not written to %s\n' "$VERSION" "$version_file" >&2
-              exit 1
-            fi
-          done
-          cargo update --workspace
-          # The fuzz crate locks knives by path; CI builds it with --locked, so
-          # its lock must carry the new version too.
-          cargo update --manifest-path fuzz/Cargo.toml --workspace
-
-      - name: Commit and tag
-        id: tag
-        run: |
-          set -euo pipefail
-          VERSION="${{ needs.version.outputs.version }}"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          # The tags and trunk as they are now, not as they were at checkout: the
-          # build took minutes, and another run may have released meanwhile.
-          git fetch --quiet origin main "+refs/tags/*:refs/tags/*"
-          if git rev-parse --quiet --verify "refs/tags/v${VERSION}^{commit}" >/dev/null; then
-            echo "v${VERSION} is already tagged at $(git rev-parse --short "v${VERSION}"); another run released it"
-            echo "released=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [[ "$(git rev-parse origin/main)" != "$(git rev-parse HEAD)" ]]; then
-            # The archive was built from HEAD; releasing it as the tip of a trunk
-            # that has moved on would ship a tag whose content is not the tag's.
-            echo "main moved past ${GITHUB_SHA} to $(git rev-parse --short origin/main); its own run will release"
-            echo "released=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          git add Cargo.toml Cargo.lock fuzz/Cargo.lock package.json .claude-plugin/plugin.json
-          # The first release takes its version from Cargo.toml, so the files can
-          # already be at VERSION and there is nothing to commit. Tag either way.
-          if git diff --cached --quiet; then
-            echo "version files already at v${VERSION}; tagging without a bump commit"
-          else
-            git commit -m "chore: release v${VERSION} [skip ci]"
-          fi
-          git tag "v${VERSION}"
-          # Atomic: the trunk and the tag land together or not at all. Separately, a
-          # rejected trunk push leaves a tag on a bump commit main never had.
-          git push --atomic origin main "refs/tags/v${VERSION}"
-          echo "released=true" >> "$GITHUB_OUTPUT"
-
+      # Download the retained Build's exact artifact, not a same-named rebuild.
+      # Validation, including producer identity and executable version, happens
+      # before the helper creates a tag or pushes any ref.
       - uses: actions/download-artifact@v4
-        if: steps.tag.outputs.released == 'true'
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          path: knives-linux-x86_64
+          merge-multiple: true
 
-      - name: Generate checksums
-        if: steps.tag.outputs.released == 'true'
-        run: |
-          set -euo pipefail
-          (cd knives-linux-x86_64 && sha256sum ./*.tar.gz > ../SHA256SUMS)
+      - name: Prepare or resume publication
+        id: publication
+        run: bash .github/release/publication.sh prepare
 
       - uses: actions/attest-build-provenance@v2
-        if: steps.tag.outputs.released == 'true'
+        id: attestation
+        if: steps.publication.outputs.publish == 'true'
         with:
           subject-path: knives-linux-x86_64/knives-*-linux-x86_64.tar.gz
 
-      - name: Create GitHub Release
-        if: steps.tag.outputs.released == 'true'
+      - name: Publish missing release assets
+        if: steps.publication.outputs.publish == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          VERSION="${{ needs.version.outputs.version }}"
-          gh release create "v${VERSION}" \
-            --title "v${VERSION}" \
-            --generate-notes \
-            knives-linux-x86_64/knives-*-linux-x86_64.tar.gz \
-            SHA256SUMS
+          ATTESTATION_BUNDLE: ${{ steps.attestation.outputs.bundle-path }}
+        run: bash .github/release/publication.sh publish
