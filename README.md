@@ -760,7 +760,20 @@ exhaustion leaves the fix undecided. The baseline must be a recorded commit,
 and each member's base must be that commit, or every path from the baseline to
 the base must leave the file unchanged. Synthetic baselines and unproved
 origins stay undecided. All files must be regular text with the same mode.
-This is a reading, not a waiver.
+This is a reading, not a waiver. The refusal's line for such a file names the
+cause the reading hit, in place of `its members' changes conflict in every
+order`: `the origins of its members' lines are not proved: …`, with the first
+member whose base is not proved, that base, and why (the adopt's baseline is
+an automerge of its parents that no commit holds, the base is not one commit,
+it holds another file, a commit between it and the baseline changes the file,
+it comes from a commit that does not descend from the baseline, or it is more
+than 4096 commits from it); `placements of the fix and its members' changes
+give different files: …` or `no placement of the fix and its members' changes
+gives this release's file: …`, with the member order of a placement that gives
+the release's file, where one does, and of one that does not, and the first
+line where that one differs; or `the placements of the fix and its members'
+changes are more than knives reads`. Where no placement completes, the line
+stays `its members' changes conflict in every order`.
 
 When an undecided fix, unread member or unproven drop refuses the cut after `--allow-loss` already
 gave a reason, the refusal does not ask for it again. Nothing is recorded.

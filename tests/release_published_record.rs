@@ -8661,7 +8661,24 @@ fn the_real_f9f5_cut_refuses_an_unproved_synthetic_baseline() {
         "{}",
         both(&output)
     );
-    assert!(both(&output).contains("undecided"), "{}", both(&output));
+    let out = both(&output);
+    assert!(out.contains("undecided"), "{out}");
+    // The refusal names the cause it hit: the adopt's automerge baseline has
+    // no commit, so the changing member's base has no proved line origins.
+    // The members' changes do conflict in every order, but that is not why
+    // the cut-only proof does not carry the fix.
+    assert!(
+        out.contains("the origins of its members' lines are not proved: feat/gamma's base "),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "cannot be traced to the adopt's baseline, an automerge of its parents that no \
+             commit holds"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("conflict in every order"), "{out}");
 }
 
 /// A graph-certified hand fix: the adopt inserts `fix` after `a` in
@@ -8727,6 +8744,99 @@ fn a_graph_certified_member_base_carries_the_unique_hand_fix() {
         )
         .expect("read graph-certified fix");
     assert!(matches!(result, ReferenceHold::Carried), "{result:?}");
+}
+
+/// The cut hold of `notes.txt` where the adopt, each member and the cut are
+/// commits on one base commit, the adopt's recorded baseline, so every
+/// member's origins are graph-certified: `base` there, `adopt` the adopt's
+/// file, `members` each member's file, named `proof/m0`, `proof/m1`, and so
+/// on, and `cut` the cut's.
+fn certified_cut_hold(
+    base: &str,
+    adopt: &str,
+    members: &[&str],
+    cut: &str,
+) -> knives::jj::ReferenceHold {
+    use knives::jj::{self, ResolutionBaseline};
+    let lab = Lab::new();
+    let root = commit_at(&lab, "main@origin");
+    let file = |name: &str, on: &CommitId, text: &str| {
+        commit_files(&lab, name, on.as_str(), &[("notes.txt", text)])
+    };
+    let base = file("proof/base", &root, base);
+    let adopt = file("proof/adopt", &base, adopt);
+    let members: Vec<(String, CommitId)> = members
+        .iter()
+        .enumerate()
+        .map(|(index, text)| {
+            let name = format!("proof/m{index}");
+            let commit = file(&name, &base, text);
+            (name, commit)
+        })
+        .collect();
+    let held = file("proof/cut", &base, cut);
+    let repo = jj::Repo::open(lab.work_path()).expect("open repo");
+    repo.cut_reference_hold(
+        &held,
+        (&adopt, &members),
+        ("notes.txt", (&adopt, ResolutionBaseline::Written(&base))),
+    )
+    .expect("read certified cut")
+}
+
+#[test]
+fn a_certified_cut_names_the_cause_of_an_undecided_fix() {
+    use knives::jj::{Placements, ReferenceHold, Undecided};
+    let both = || vec!["proof/m0".to_owned(), "proof/m1".to_owned()];
+    // Two members insert a line between the same two lines. Once `x` is in,
+    // `y` fits on either side of it, so one member order gives two files.
+    assert_eq!(
+        certified_cut_hold(
+            "a\nb\n",
+            "a\nb\nfix\n",
+            &["a\nx\nb\n", "a\ny\nb\n"],
+            "a\ny\nx\nb\nfix\n"
+        ),
+        ReferenceHold::Undecided(Undecided::Placements(
+            both(),
+            Placements {
+                order: both(),
+                line: 2,
+                placed: Some("x".to_owned()),
+                held: Some("y".to_owned()),
+                matched: Some(both()),
+            }
+        ))
+    );
+    // One member, one placement, and a cut line that neither side holds.
+    assert_eq!(
+        certified_cut_hold(
+            "a\nb\nc\nd\n",
+            "a\nfix\nb\nc\nd\n",
+            &["a\nc\nd\n"],
+            "a\nfix\nc\nforeign\nd\n"
+        ),
+        ReferenceHold::Undecided(Undecided::Placements(
+            vec!["proof/m0".to_owned()],
+            Placements {
+                order: vec!["proof/m0".to_owned()],
+                line: 4,
+                placed: Some("d".to_owned()),
+                held: Some("foreign".to_owned()),
+                matched: None,
+            }
+        ))
+    );
+    // Each member deletes the other's context: no placement completes.
+    assert_eq!(
+        certified_cut_hold(
+            "a\nb\nc\nd\n",
+            "a\nfix\nb\nc\nd\n",
+            &["a\nc\nd\n", "a\nb\nd\n"],
+            "a\nfix\nd\n"
+        ),
+        ReferenceHold::Undecided(Undecided::NoCleanOrder(both()))
+    );
 }
 
 #[test]
