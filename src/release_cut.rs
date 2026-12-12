@@ -3295,6 +3295,32 @@ impl<'a> HeldRecord<'a> {
     }
 }
 
+/// A member's reporting source. The first record wins when both list it;
+/// a member listed by neither remains an earlier-write obligation.
+#[derive(Clone, Copy)]
+enum MemberSource<'a> {
+    First(HeldRecord<'a>),
+    Other(HeldRecord<'a>),
+    EarlierWrite,
+}
+
+impl<'a> MemberSource<'a> {
+    const fn record(self) -> Option<HeldRecord<'a>> {
+        match self {
+            Self::First(record) | Self::Other(record) => Some(record),
+            Self::EarlierWrite => None,
+        }
+    }
+}
+
+/// Member names in reporting order, without assigning earlier obligations
+/// to either held record.
+struct MemberPartition<'a, 'm> {
+    first: Vec<&'m str>,
+    other: Option<(HeldRecord<'a>, Vec<&'m str>)>,
+    earlier: Vec<&'m str>,
+}
+
 /// The records a composition gate holds the cut subject against, in the
 /// order its messages name them ([`CompositionGate::held`]), the record
 /// the gate holds, and the commit the cut records.
@@ -3329,35 +3355,36 @@ struct HeldRecords<'a> {
 }
 
 impl<'a> HeldRecords<'a> {
-    /// Whether the first record names `commit`: it holds it, or there is no
-    /// other record.
-    fn first_names(self, commit: &CommitId) -> bool {
-        self.other.is_none() || self.first.recorded().members.contains(commit)
-    }
-
-    /// The record that names `commit` ([`Self::first_names`]).
-    fn holder(self, commit: &CommitId) -> HeldRecord<'a> {
-        match self.other {
-            Some(other) if !self.first_names(commit) => other,
-            _ => self.first,
+    /// The source that actually lists `commit`, with first-record precedence.
+    fn source(self, commit: &CommitId) -> MemberSource<'a> {
+        if self.first.recorded().members.contains(commit) {
+            MemberSource::First(self.first)
+        } else if let Some(other) = self
+            .other
+            .filter(|other| other.recorded().members.contains(commit))
+        {
+            MemberSource::Other(other)
+        } else {
+            MemberSource::EarlierWrite
         }
     }
 
-    /// The names of the members of `members` that the first record names,
-    /// and the other record with the names of the rest.
-    fn split<'m>(
-        self,
-        members: &'m [release::RecordedMember],
-    ) -> (Vec<&'m str>, Option<(HeldRecord<'a>, Vec<&'m str>)>) {
-        let (mut first, mut rest) = (Vec::new(), Vec::new());
+    /// The names listed by each held record, then the earlier-write obligations.
+    fn split<'m>(self, members: &'m [release::RecordedMember]) -> MemberPartition<'a, 'm> {
+        let (mut first, mut other, mut earlier) = (Vec::new(), Vec::new(), Vec::new());
         for member in members {
-            if self.first_names(&member.commit) {
-                first.push(member.name.as_str());
-            } else {
-                rest.push(member.name.as_str());
-            }
+            let names = match self.source(&member.commit) {
+                MemberSource::First(_) => &mut first,
+                MemberSource::Other(_) => &mut other,
+                MemberSource::EarlierWrite => &mut earlier,
+            };
+            names.push(member.name.as_str());
         }
-        (first, self.other.map(|other| (other, rest)))
+        MemberPartition {
+            first,
+            other: self.other.map(|record| (record, other)),
+            earlier,
+        }
     }
 
     /// The newest write among the records, when the ledger records one.
@@ -3886,7 +3913,7 @@ fn report_uncarried_cut(
 }
 
 /// The lines [`report_uncarried_cut`] prints, which name each member with
-/// the record that names it ([`HeldRecords::holder`]), the newest write
+/// its source ([`HeldRecords::source`]), the newest write
 /// that this repository does not hold, and each adopt whose fix the subject
 /// lacks, with the files where it lacks it ([`fix_lines`]). A refusal's
 /// remedy names the fetch of a commit that this repository does not hold
@@ -3917,11 +3944,13 @@ fn uncarried_cut_lines(
         ));
     }
     for member in &check.inconclusive {
-        let holder = held.holder(&member.commit);
+        let holder = held.source(&member.commit).record();
+        let title = holder.map(|holder| holder.title(&inline_human_text(&holder.recorded().name)));
         lines.push(format!(
-            "  {}: recorded by the {}; carry check inconclusive ({})",
+            "  {}: recorded by {} {}; carry check inconclusive ({})",
             inline_human_text(&member.name),
-            holder.title(&inline_human_text(&holder.recorded().name)),
+            if holder.is_some() { "the" } else { "an" },
+            title.as_deref().unwrap_or("earlier recorded write"),
             release::INCONCLUSIVE_WHY
         ));
         lines.extend(check.lost_lines_of(&member.commit));
@@ -3972,9 +4001,16 @@ fn refusal_lines(
     let mut lines = Vec::new();
     let absent = held.newest_write().filter(|_| check.absent_write);
     let allowed = matches!(on_drop, DropDisposition::Allowed);
-    let (first, other) = held.split(&check.dropped);
+    let MemberPartition {
+        first,
+        other,
+        earlier,
+    } = held.split(&check.dropped);
     let mut sources = Vec::new();
-    for (source, dropped) in std::iter::once((held.first, first)).chain(other) {
+    for (source, dropped) in std::iter::once((MemberSource::First(held.first), first))
+        .chain(other.map(|(record, names)| (MemberSource::Other(record), names)))
+        .chain(std::iter::once((MemberSource::EarlierWrite, earlier)))
+    {
         if !dropped.is_empty() {
             lines.extend(dropped_lines(repo, (held, source), &dropped, allowed));
             sources.push(source);
@@ -4407,7 +4443,7 @@ pub(crate) fn undecided_line(
 
 /// The line that closes a refusal of [`uncarried_cut_lines`]: what each
 /// refused finding asks for, or `--allow-drop`, whose value for each drop
-/// the next line gives ([`drop_flags_line`]). `sources` are the records
+/// the next line gives ([`drop_flags_line`]). `sources` are the sources
 /// whose members the subject lacks, `absent` the newest write where this
 /// repository does not hold it, `fixes` the fixes by hand that the series
 /// holds the subject lacks, and `fetch` the fetch of each older write that
@@ -4455,7 +4491,7 @@ pub(crate) fn undecided_line(
 fn refusal_remedy(
     held: HeldRecords<'_>,
     (sources, absent, fixes, fetch): (
-        &[HeldRecord<'_>],
+        &[MemberSource<'_>],
         Option<HeldRecord<'_>>,
         &[release::LackedFix],
         Option<String>,
@@ -4489,17 +4525,28 @@ fn refusal_remedy(
     // takes the move's place where `knives sync` does not bring that write:
     // the release here is older than that write, and an `include` on it
     // would write a second, divergent write.
-    let restore = sources
+    let restore = if sources
         .iter()
-        .any(|source| matches!(source, HeldRecord::PreviousCut(_)))
-        .then(|| {
+        .any(|source| matches!(source.record(), Some(HeldRecord::PreviousCut(_))))
+    {
+        Some(
             "`knives release include <branch>` restores a member the previous cut recorded"
-                .to_owned()
-        });
+                .to_owned(),
+        )
+    } else {
+        sources
+            .iter()
+            .any(|source| matches!(source, MemberSource::EarlierWrite))
+            .then(|| {
+                "`knives release include <branch>` restores a member from an earlier recorded \
+                 write"
+                    .to_owned()
+            })
+    };
     let mut remedies: Vec<String> = fetch.into_iter().collect();
     let newer = sources
         .iter()
-        .copied()
+        .filter_map(|source| source.record())
         .find(|source| matches!(source, HeldRecord::NewestWrite(_)))
         .or(absent)
         .or_else(|| held.newest_write().filter(|_| !asks.is_empty()));
@@ -4535,8 +4582,8 @@ fn refusal_remedy(
     }
     remedies.extend(restore);
     remedies.extend(adopt_fixes);
-    // Past the published commit the remedy already says to name each drop.
-    let drops = drops && !held.past.is_some_and(|past| past.held);
+    // Only an emitted published-past remedy already says to name each drop.
+    let drops = drops && !(newer.is_some() && held.past.is_some_and(|past| past.held));
     closing_line(outcome, &remedies, (remotes.unread(), (drops, losses)))
 }
 
@@ -4694,7 +4741,11 @@ fn closing_line(
 /// `None` where nothing else is lacked: the adopt of the new content, or
 /// `--allow-drop`, is then the way on.
 fn record_remedy(
-    (sources, absent, asks): (&[HeldRecord<'_>], Option<HeldRecord<'_>>, &[FixRemedy<'_>]),
+    (sources, absent, asks): (
+        &[MemberSource<'_>],
+        Option<HeldRecord<'_>>,
+        &[FixRemedy<'_>],
+    ),
 ) -> Option<String> {
     let holdable = asks.iter().filter(|ask| ask.commit).count();
     let remedy = match absent {
@@ -4884,7 +4935,7 @@ fn adopt_remedy(write: HeldRecord<'_>) -> String {
 }
 
 /// The lines of [`uncarried_cut_lines`] that name `dropped`, members that
-/// `source`, one of `held`, names and the cut subject does not carry: one
+/// `source` requires and the cut subject does not carry: one
 /// statement under `--allow-drop`, else a refusal's heading and a line for
 /// each member.
 ///
@@ -4897,17 +4948,22 @@ fn adopt_remedy(write: HeldRecord<'_>) -> String {
 /// ([`HeldRecords::holds`]).
 fn dropped_lines(
     repo: &RepoName,
-    (held, source): (HeldRecords<'_>, HeldRecord<'_>),
+    (held, source): (HeldRecords<'_>, MemberSource<'_>),
     dropped: &[&str],
     allowed: bool,
 ) -> Vec<String> {
     let count = dropped.len();
-    let name = inline_human_text(&source.recorded().name);
+    let name = source.record().map_or_else(String::new, |record| {
+        inline_human_text(&record.recorded().name)
+    });
     let dropped: Vec<String> = dropped
         .iter()
         .map(|member| inline_human_text(member))
         .collect();
-    let holds = held.holds(source, &name);
+    let holds = source.record().map_or_else(
+        || "from earlier recorded write(s)".to_owned(),
+        |record| held.holds(record, &name),
+    );
     if allowed {
         return vec![format!(
             "{repo}: --allow-drop: {} without {count} member(s) {holds}: {}",
@@ -4915,8 +4971,8 @@ fn dropped_lines(
             dropped.join(", ")
         )];
     }
-    let heading = match (source, held.record) {
-        (HeldRecord::PreviousCut(_), None) => format!(
+    let heading = match (source.record(), held.record) {
+        (Some(source @ HeldRecord::PreviousCut(_)), None) => format!(
             "{repo}: refusing to cut: the {} recorded {count} member(s) {} does not carry:",
             source.title(&name),
             held.this_cut()
@@ -5323,9 +5379,9 @@ impl LostGroup<'_> {
 /// holds N member(s)`, then `all carried`, `all kept` where the subject
 /// lost lines of a member that it merges ([`lost_event_text`] names them),
 /// or the members the subject dropped, each member that only the other
-/// record holds named with that record, then `; not held against <the
-/// newest write> <commit>, which this repository does not hold` for a
-/// subject that `--allow-drop` let go ahead
+/// record holds named with that record, then each earlier-write obligation,
+/// then `; not held against <the newest write> <commit>, which this
+/// repository does not hold` for a subject that `--allow-drop` let go ahead
 /// without that write, then `; without the fix by hand of <release>'s adopt
 /// <commit>, in <n> file(s): <files>` for each fix by hand that
 /// `--allow-drop` let the subject go ahead without, with the files where it
@@ -5337,7 +5393,11 @@ fn restated_delta(held: Option<HeldRecords<'_>>, check: &release::CompositionChe
     let Some(held) = held else {
         return String::new();
     };
-    let (first, other) = held.split(&check.dropped);
+    let MemberPartition {
+        first,
+        other,
+        earlier,
+    } = held.split(&check.dropped);
     let mut dropped = Vec::new();
     if !first.is_empty() {
         dropped.push(format!("dropped: {}", first.join(", ")));
@@ -5349,6 +5409,12 @@ fn restated_delta(held: Option<HeldRecords<'_>>, check: &release::CompositionChe
             "dropped from {}: {}",
             other.title(&other.recorded().name),
             names.join(", ")
+        ));
+    }
+    if !earlier.is_empty() {
+        dropped.push(format!(
+            "dropped from earlier recorded write(s): {}",
+            earlier.join(", ")
         ));
     }
     let carried = match (dropped.is_empty(), check.lost.is_empty()) {
@@ -6974,6 +7040,507 @@ mod tests {
             ..cut.clone()
         };
         (cut, write)
+    }
+
+    fn attribution_writes() -> (RecordedCut, RecordedCut) {
+        let previous = RecordedCut {
+            kind: RecordedWriteKind::Cut,
+            name: "release/previous".to_owned(),
+            commit: CommitId::new("1111"),
+            members: vec![CommitId::new("aaaa"), CommitId::new("bbbb")],
+            parents: Vec::new(),
+            predecessor: None,
+        };
+        let newest = RecordedCut {
+            kind: RecordedWriteKind::Edit,
+            name: "release/newest".to_owned(),
+            commit: CommitId::new("2222"),
+            members: vec![CommitId::new("bbbb"), CommitId::new("cccc")],
+            parents: Vec::new(),
+            predecessor: None,
+        };
+        (previous, newest)
+    }
+
+    fn attribution_held<'a>(
+        (previous, newest): (&'a RecordedCut, &'a RecordedCut),
+        record: Option<(&'a str, &'a CommitId)>,
+        with_other: bool,
+    ) -> HeldRecords<'a> {
+        let (first, other) = if record.is_some() {
+            (
+                HeldRecord::NewestWrite(newest),
+                HeldRecord::PreviousCut(previous),
+            )
+        } else {
+            (
+                HeldRecord::PreviousCut(previous),
+                HeldRecord::NewestWrite(newest),
+            )
+        };
+        HeldRecords {
+            first,
+            other: with_other.then_some(other),
+            record,
+            past: None,
+            committed: None,
+            imported: false,
+        }
+    }
+
+    fn attribution_member(commit: &str) -> RecordedMember {
+        RecordedMember {
+            commit: CommitId::new(commit),
+            name: if commit == "dddd" {
+                format!("feat/{HOSTILE}@{commit}")
+            } else {
+                format!("feat/member@{commit}")
+            },
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct AttributionExpectation {
+        recorded_by: &'static str,
+        holds: &'static str,
+        clause: &'static str,
+    }
+
+    fn attribution_expectations(record: bool, with_other: bool) -> [AttributionExpectation; 4] {
+        let previous = AttributionExpectation {
+            recorded_by: "the previous cut release/previous",
+            holds: "the previous cut release/previous recorded",
+            clause: if record {
+                "dropped from previous cut release/previous"
+            } else {
+                "dropped"
+            },
+        };
+        let newest = AttributionExpectation {
+            recorded_by: "the release/newest's newest recorded write (an edit)",
+            holds: if record {
+                "of release/newest, the newest release that the ledger records in the series"
+            } else {
+                "which release/newest's newest recorded write (an edit) holds"
+            },
+            clause: if record {
+                "dropped"
+            } else {
+                "dropped from release/newest's newest recorded write (an edit)"
+            },
+        };
+        let earlier = AttributionExpectation {
+            recorded_by: "an earlier recorded write",
+            holds: "from earlier recorded write(s)",
+            clause: "dropped from earlier recorded write(s)",
+        };
+        if record {
+            [
+                if with_other { previous } else { earlier },
+                newest,
+                newest,
+                earlier,
+            ]
+        } else {
+            [
+                previous,
+                previous,
+                if with_other { newest } else { earlier },
+                earlier,
+            ]
+        }
+    }
+
+    fn attribution_refusal(held: HeldRecords<'_>, check: &CompositionCheck) -> Vec<String> {
+        let on_drop = if held.record.is_some() {
+            DropDisposition::RefuseRecordingNothing
+        } else {
+            DropDisposition::RefuseDiscardingCandidate
+        };
+        let lines =
+            uncarried_cut_lines(&RepoName::new("demo"), held, check, (on_drop, &no_remote()));
+        assert_escaped(&lines);
+        lines
+    }
+
+    fn assert_attributed_drop(
+        held: HeldRecords<'_>,
+        member: RecordedMember,
+        expected: AttributionExpectation,
+    ) {
+        let shown = inline_human_text(&member.name);
+        let flags = vec![member.commit.as_str().to_owned()];
+        let check = CompositionCheck {
+            dropped: vec![member],
+            ..CompositionCheck::default()
+        };
+        let refused = attribution_refusal(held, &check);
+        let (refusing, doing, restated) = if held.record.is_some() {
+            (
+                "demo: refusing to record release/next at ffff: it",
+                "recording release/next at ffff",
+                "release/newest's newest recorded write (an edit) holds 2 member(s)",
+            )
+        } else {
+            (
+                "demo: refusing to cut: this cut",
+                "cutting",
+                "previous cut release/previous recorded 2 member(s)",
+            )
+        };
+        let heading = if held.record.is_none() && expected.clause == "dropped" {
+            "demo: refusing to cut: the previous cut release/previous recorded 1 member(s) \
+             this cut does not carry:"
+                .to_owned()
+        } else {
+            format!("{refusing} does not carry 1 member(s) {}:", expected.holds)
+        };
+        assert_eq!(refused.first(), Some(&heading));
+        assert!(refused.contains(&format!("    {shown}")), "{refused:?}");
+        assert_eq!(
+            refused.last(),
+            Some(&format!(
+                "  name each drop: --allow-drop {}",
+                flags.join(" ")
+            ))
+        );
+        let allowed = uncarried_cut_lines(
+            &RepoName::new("demo"),
+            held,
+            &check,
+            (DropDisposition::Allowed, &no_remote()),
+        );
+        assert_escaped(&allowed);
+        assert_eq!(
+            allowed,
+            [format!(
+                "demo: --allow-drop: {doing} without 1 member(s) {}: {shown}",
+                expected.holds
+            )]
+        );
+        assert_eq!(
+            restated_delta(Some(held), &check),
+            format!(
+                "; {restated}; {}: {}",
+                expected.clause,
+                check.dropped.first().map_or("", |member| &member.name)
+            )
+        );
+        assert!(!AllowDrop::new(Vec::new(), Some("reviewed".to_owned())).names_every(held, &check));
+        assert!(AllowDrop::new(flags, None).names_every(held, &check));
+    }
+
+    fn assert_mixed_attribution(held: HeldRecords<'_>) {
+        let check = CompositionCheck {
+            dropped: ["aaaa", "bbbb", "cccc", "dddd"]
+                .into_iter()
+                .map(attribution_member)
+                .collect(),
+            ..CompositionCheck::default()
+        };
+        let (first, other) = if held.record.is_some() {
+            (
+                "feat/member@bbbb, feat/member@cccc",
+                "previous cut release/previous: feat/member@aaaa",
+            )
+        } else {
+            (
+                "feat/member@aaaa, feat/member@bbbb",
+                "release/newest's newest recorded write (an edit): feat/member@cccc",
+            )
+        };
+        let delta = restated_delta(Some(held), &check);
+        assert!(
+            delta.ends_with(&format!(
+                "; dropped: {first}; dropped from {other}; \
+                 dropped from earlier recorded write(s): feat/{HOSTILE}@dddd"
+            )),
+            "{delta:?}"
+        );
+        let lines = attribution_refusal(held, &check);
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some(
+                "  name each drop: --allow-drop aaaa --allow-drop bbbb --allow-drop cccc \
+                 --allow-drop dddd"
+            )
+        );
+        for omitted in ["aaaa", "bbbb", "cccc", "dddd"] {
+            let flags = ["aaaa", "bbbb", "cccc", "dddd"]
+                .into_iter()
+                .filter(|commit| *commit != omitted)
+                .map(str::to_owned)
+                .collect();
+            assert!(!AllowDrop::new(flags, None).names_every(held, &check));
+        }
+    }
+
+    #[test]
+    fn intermediate_obligations_keep_their_source_in_drop_reports_and_records() {
+        let (previous, newest) = attribution_writes();
+        let at = CommitId::new("ffff");
+        for record in [false, true] {
+            for with_other in [false, true] {
+                let held = attribution_held(
+                    (&previous, &newest),
+                    record.then_some(("release/next", &at)),
+                    with_other,
+                );
+                for (commit, expected) in ["aaaa", "bbbb", "cccc", "dddd"]
+                    .into_iter()
+                    .zip(attribution_expectations(record, with_other))
+                {
+                    assert_attributed_drop(held, attribution_member(commit), expected);
+                }
+                if with_other {
+                    assert_mixed_attribution(held);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn intermediate_obligations_keep_their_source_when_carry_is_inconclusive() {
+        let (previous, newest) = attribution_writes();
+        let at = CommitId::new("ffff");
+        let check = CompositionCheck {
+            inconclusive: ["aaaa", "bbbb", "cccc", "dddd"]
+                .into_iter()
+                .map(attribution_member)
+                .collect(),
+            ..CompositionCheck::default()
+        };
+        for record in [false, true] {
+            for with_other in [false, true] {
+                let held = attribution_held(
+                    (&previous, &newest),
+                    record.then_some(("release/next", &at)),
+                    with_other,
+                );
+                let lines = attribution_refusal(held, &check);
+                let expected: Vec<String> = check
+                    .inconclusive
+                    .iter()
+                    .zip(attribution_expectations(record, with_other))
+                    .map(|(member, source)| {
+                        format!(
+                            "  {}: recorded by {}; carry check inconclusive ({})",
+                            inline_human_text(&member.name),
+                            source.recorded_by,
+                            release::INCONCLUSIVE_WHY
+                        )
+                    })
+                    .collect();
+                assert_eq!(lines, expected);
+                assert!(restated_delta(Some(held), &check).ends_with(&format!(
+                    "; all carried; unverified: feat/member@aaaa, feat/member@bbbb, \
+                     feat/member@cccc, feat/{HOSTILE}@dddd"
+                )));
+                assert!(AllowDrop::new(Vec::new(), None).names_every(held, &check));
+            }
+        }
+    }
+
+    fn earlier_drop_check() -> CompositionCheck {
+        CompositionCheck {
+            dropped: vec![attribution_member("dddd")],
+            ..CompositionCheck::default()
+        }
+    }
+
+    fn assert_earlier_only_remedies(held: HeldRecords<'_>, published: &CommitId) {
+        for past in [None, Some(false), Some(true)] {
+            for imported in [false, true] {
+                let held = HeldRecords {
+                    past: past.map(|held| PublishedPast {
+                        remote: "origin",
+                        commit: published,
+                        held,
+                    }),
+                    imported,
+                    ..held
+                };
+                let lines = attribution_refusal(held, &earlier_drop_check());
+                let remedy = closing(&lines).cloned().unwrap_or_default();
+                assert_eq!(
+                    remedy,
+                    "  the candidate was discarded; `knives release include <branch>` restores \
+                     a member from an earlier recorded write, or re-run with --allow-drop to \
+                     state the drop is intended"
+                );
+                assert_eq!(
+                    lines.last().map(String::as_str),
+                    Some("  name each drop: --allow-drop dddd")
+                );
+            }
+        }
+    }
+
+    fn assert_mixed_drop_remedies(held: HeldRecords<'_>, published: &CommitId) {
+        let previous = CompositionCheck {
+            dropped: vec![attribution_member("dddd"), attribution_member("aaaa")],
+            ..CompositionCheck::default()
+        };
+        let newest = CompositionCheck {
+            dropped: vec![attribution_member("dddd"), attribution_member("cccc")],
+            ..CompositionCheck::default()
+        };
+        let absent = CompositionCheck {
+            absent_write: true,
+            ..earlier_drop_check()
+        };
+        let fixes = CompositionCheck {
+            dropped_fixes: vec![held_fix()],
+            ..earlier_drop_check()
+        };
+        for (check, needs_newer, restores_previous) in [
+            (previous, false, true),
+            (newest, true, false),
+            (absent, true, false),
+            (fixes, true, false),
+        ] {
+            for past in [None, Some(false), Some(true)] {
+                let held = HeldRecords {
+                    past: past.map(|held| PublishedPast {
+                        remote: "origin",
+                        commit: published,
+                        held,
+                    }),
+                    ..held
+                };
+                let lines = attribution_refusal(held, &check);
+                let remedy = closing(&lines).cloned().unwrap_or_default();
+                assert_eq!(remedy.matches("--allow-drop").count(), 1, "{remedy}");
+                assert_eq!(
+                    remedy.matches("`knives release include <branch>`").count(),
+                    1,
+                    "{remedy}"
+                );
+                assert_eq!(
+                    remedy.contains("restores a member the previous cut recorded"),
+                    restores_previous,
+                    "{remedy}"
+                );
+                assert_eq!(
+                    remedy.contains("newest recorded write"),
+                    needs_newer,
+                    "{remedy}"
+                );
+                if needs_newer {
+                    assert_eq!(
+                        remedy.contains("--allow-backwards"),
+                        past.is_none(),
+                        "{remedy}"
+                    );
+                }
+                if needs_newer && past == Some(true) {
+                    let imported = attribution_refusal(
+                        HeldRecords {
+                            imported: true,
+                            ..held
+                        },
+                        &check,
+                    );
+                    let remedy = closing(&imported).cloned().unwrap_or_default();
+                    assert_eq!(remedy.matches("--allow-drop").count(), 1, "{remedy}");
+                }
+            }
+        }
+    }
+
+    fn assert_recorded_earlier_remedies(held: HeldRecords<'_>) {
+        let fixes = CompositionCheck {
+            dropped_fixes: vec![held_fix()],
+            ..earlier_drop_check()
+        };
+        let absent = CompositionCheck {
+            absent_write: true,
+            ..earlier_drop_check()
+        };
+        for (check, carries, flags) in [
+            (
+                earlier_drop_check(),
+                "record a commit that carries each of them",
+                "--allow-drop dddd",
+            ),
+            (
+                fixes,
+                "record a commit that carries each of them and each fix",
+                "--allow-drop dddd --allow-drop fix.txt",
+            ),
+            (
+                absent,
+                "record a commit that carries what 2222 carries",
+                "--allow-drop dddd --allow-drop 2222",
+            ),
+        ] {
+            let lines = attribution_refusal(held, &check);
+            let remedy = closing(&lines).cloned().unwrap_or_default();
+            assert!(remedy.contains(carries), "{remedy}");
+            assert_eq!(remedy.matches("--allow-drop").count(), 1, "{remedy}");
+            assert!(!remedy.contains("jj bookmark set"), "{remedy}");
+            assert!(!remedy.contains("knives release include"), "{remedy}");
+            assert_eq!(lines.last(), Some(&format!("  name each drop: {flags}")));
+            let flags = drop_names(held, &check);
+            assert!(AllowDrop::new(flags, None).names_every(held, &check));
+        }
+    }
+
+    fn assert_held_past_remedy_controls(held: HeldRecords<'_>, published: &CommitId) {
+        let newest = CompositionCheck {
+            dropped: vec![attribution_member("cccc")],
+            ..CompositionCheck::default()
+        };
+        let fixes = CompositionCheck {
+            dropped_fixes: vec![held_fix()],
+            ..CompositionCheck::default()
+        };
+        for check in [newest, fixes] {
+            for imported in [false, true] {
+                let held = HeldRecords {
+                    past: Some(PublishedPast {
+                        remote: "origin",
+                        commit: published,
+                        held: true,
+                    }),
+                    imported,
+                    ..held
+                };
+                let lines = attribution_refusal(held, &check);
+                let remedy = closing(&lines).cloned().unwrap_or_default();
+                assert_eq!(remedy.matches("--allow-drop").count(), 1, "{remedy}");
+                assert!(!remedy.contains("knives release include"), "{remedy}");
+                assert!(!remedy.contains("--allow-backwards"), "{remedy}");
+            }
+        }
+    }
+
+    #[test]
+    fn intermediate_obligations_keep_drop_remedies_without_claiming_newest_membership() {
+        let (previous, newest) = attribution_writes();
+        let at = CommitId::new("ffff");
+        let published = CommitId::new("9999");
+        for with_other in [false, true] {
+            let held = attribution_held((&previous, &newest), None, with_other);
+            assert_earlier_only_remedies(held, &published);
+            let record = attribution_held(
+                (&previous, &newest),
+                Some(("release/next", &at)),
+                with_other,
+            );
+            assert_recorded_earlier_remedies(record);
+        }
+        let held = attribution_held((&previous, &newest), None, true);
+        assert_mixed_drop_remedies(held, &published);
+        assert_held_past_remedy_controls(held, &published);
+        assert_earlier_only_remedies(
+            HeldRecords {
+                first: HeldRecord::NewestWrite(&newest),
+                other: None,
+                ..held
+            },
+            &published,
+        );
     }
 
     #[test]

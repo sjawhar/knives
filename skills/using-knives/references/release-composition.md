@@ -26,6 +26,8 @@ An edit or cut whose `refs/knives/…` push the publish remote refuses writes an
 
 Absent listing writes follow the shared [stand-in and same-name published supersession rule](releases.md#an-absent-listing-cut), without waiving a loss or drop.
 
+Members listed only by a [qualified intermediate write](releases.md#an-absent-listing-cut) stay obligations even when neither the previous cut nor the newest write lists them. Refusals, allowance statements and the cut event identify their source as an earlier recorded write. Dropping them still needs the ordinary named `--allow-drop` allowance.
+
 `--allow-loss` and the cut's `--allow-drop` differ (`knives release include --help`, `knives release cut --help`). Each needs a stated intent; neither is a way past a refusal you have not read. Keep the reason and its dependency effects.
 
 ## Historical evidence on a fixed branch
