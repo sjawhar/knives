@@ -3535,15 +3535,16 @@ impl PublishedPast<'_> {
 /// found, for the cut event to restate. On every scheme, a member the
 /// subject merges whose lines it lacks is lost, not dropped, unless it is a
 /// drop ([`sort_out_losses`]), where the gate has a composition in hand
-/// ([`CompositionGate::in_hand`]). `merged` are the
-/// parents of a fixed branch's published commit whose lines the audit read
-/// lost and no reason let through ([`checked_committed_cut`]): they join the
-/// check's lost members, first, so its one refusal names every lost line,
-/// the audit's and the gate's, and gives `--allow-loss` once. The caller
-/// passes none where the gate holds no record. The subject goes ahead
-/// without the drops it finds only where `allow_drop` names each of them,
-/// and without such lines only where `--allow-loss` gives the reason
-/// ([`AllowDrop::names_every`]).
+/// ([`CompositionGate::in_hand`]). `merged` are the parents of a fixed
+/// branch's published commit whose lines the audit read lost
+/// ([`checked_committed_cut`]), whether or not `--allow-loss` gives the
+/// reason. They join the check's lost members first, so this check owns their
+/// refusal and buffered success reporting alongside the recorded members'
+/// losses. On success, the caller restores that prefix to [`CheckedCut::lost`]
+/// for the event. The caller passes none where the gate holds no record. The
+/// subject goes ahead without the drops it finds only where `allow_drop`
+/// names each of them, and without such lines only where `--allow-loss` gives
+/// the reason ([`AllowDrop::names_every`]).
 fn recorded_composition_check(
     repo: &RepoName,
     subject: &mut release::CutSubject<'_>,
@@ -5570,15 +5571,18 @@ struct CheckedCut {
 /// parent the audit reads missing is a member whose lines it lost, which
 /// `--allow-loss` records ([`lost_parents`]), and a refusal over such
 /// members names each line with the release that lost it. Where those are
-/// the audit's only findings and no reason lets them through, they are
-/// taken out of the audit and the gate runs too, so one refusal, the
-/// gate's, names every lost line, the parents' and the recorded members',
-/// and gives `--allow-loss` once: a person judges every line before giving
-/// the reason, never one line under a reason that then records more. Only
-/// where the gate holds no record does the audit refuse them itself. A
-/// release cut outside knives ([`CompositionGate::record`]) is refused over
-/// such a parent instead, to be made again; the gate sorts out the losses of
-/// its recorded members all the same ([`sort_out_losses`]).
+/// the audit's only findings and the gate holds a record, they are taken out
+/// of the audit and prepended to the shared check's losses, with or without
+/// a reason. That check owns their refusal and buffered success reporting,
+/// so one refusal names every lost line and asks for `--allow-loss` only
+/// where no reason was given. On success, the parent losses move back to
+/// [`CheckedCut::lost`] before settlement, preserving [`restated_delta`]'s
+/// recorded-member losses and [`cut_event`]'s loss order. Only where the gate
+/// holds no record does the audit refuse them itself and [`lost_parents`]
+/// buffer their success statements. A release cut outside knives
+/// ([`CompositionGate::record`]) is refused over such a parent instead, to
+/// be made again; the gate sorts out the losses of its recorded members all
+/// the same ([`sort_out_losses`]).
 ///
 /// The cut writes no commit, so a commit every gate let through is recorded
 /// as it is: each false line of its parent block, read against all of its
@@ -5609,7 +5613,7 @@ fn checked_committed_cut(
     };
     // `lost_parents` finds lines only where every member the audit read
     // missing is such a parent, and the audit found nothing else.
-    let merged = if lost.is_empty() || allow_drop.loss().is_some() || gate.held().is_none() {
+    let merged = if lost.is_empty() || gate.held().is_none() {
         Vec::new()
     } else {
         audit.missing.clear();
@@ -5623,11 +5627,19 @@ fn checked_committed_cut(
     ) {
         return Ok(Err(exit));
     }
+    let merged_count = merged.len();
     let mut subject = release::CutSubject::Committed(cut.commit);
-    let check = match recorded_composition_check(repo, &mut subject, (gate, allow_drop), merged)? {
-        Ok(check) => check,
-        Err(exit) => return Ok(Err(exit)),
-    };
+    let mut check =
+        match recorded_composition_check(repo, &mut subject, (gate, allow_drop), merged)? {
+            Ok(check) => check,
+            Err(exit) => return Ok(Err(exit)),
+        };
+    if merged_count != 0 {
+        // Reporting is shared; the event keeps parent losses separate from
+        // recorded-member losses for its restated delta and loss order.
+        let recorded = check.lost.split_off(merged_count);
+        lost = std::mem::replace(&mut check.lost, recorded);
+    }
     if let Some(exit) = allow_drop.settle(repo) {
         return Ok(Err(exit));
     }
@@ -5651,13 +5663,15 @@ fn checked_committed_cut(
 /// that lost it, read in the history of `commit` after the newest recorded
 /// write that lists the member, where one does. Each value of `--allow-drop`
 /// that names one is marked, as it names no drop ([`AllowDrop::mark_merged`]).
-/// Where `--allow-loss` gives the reason, each is taken out of the audit's
-/// missing members, and the lines that state each loss are held for
-/// [`AllowDrop::settle`]. None, so that the audit refuses with no flag,
-/// where a member read missing has no reading, or where a file no member
-/// explains or a member read against a write that this repository does not
-/// hold ([`release::CutAudit::unread`]) refuses the commit whatever
-/// `--allow-loss` gives.
+/// Only where the gate holds no record and `--allow-loss` gives the reason
+/// is each taken out of the audit's missing members, with its success lines
+/// held for [`AllowDrop::settle`]. Otherwise, with a record, the caller moves
+/// these losses to the shared check, which owns their refusal and buffered
+/// success reporting ([`checked_committed_cut`]). None, so that the audit
+/// refuses with no flag, where a member read missing has no reading, or where
+/// a file no member explains or a member read against a write that this
+/// repository does not hold ([`release::CutAudit::unread`]) refuses the commit
+/// whatever `--allow-loss` gives.
 fn lost_parents(
     repo: &RepoName,
     audit: &mut release::CutAudit,
@@ -5688,7 +5702,7 @@ fn lost_parents(
     for member in &lost {
         allow_drop.mark_merged(&member.member.commit);
     }
-    if !lost.is_empty() && allow_drop.loss().is_some() {
+    if !lost.is_empty() && allow_drop.loss().is_some() && gate.held().is_none() {
         let mut lines = Vec::new();
         for member in &lost {
             lines.push(format!(
