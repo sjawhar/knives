@@ -1314,6 +1314,17 @@ fn historical_out_of_horizon_records_cannot_hide_a_member_line() {
 }
 
 fn historical_unread_listing_reference_is_distinct_from_a_new_line_loss() {
+    historical_unread_listing_reference(false);
+}
+
+#[test]
+fn unread_listing_with_a_lost_line_does_not_repeat_a_given_loss_reason() {
+    lab::historical_capture::case("L6-listing-loss", || {
+        historical_unread_listing_reference(true);
+    });
+}
+
+fn historical_unread_listing_reference(with_extra_loss: bool) {
     use knives::commands::release::{
         MemberReference, PublishedNotes, member_reference, publish_remote_holds,
     };
@@ -1396,7 +1407,12 @@ fn historical_unread_listing_reference_is_distinct_from_a_new_line_loss() {
     // Recompose from P's parents, not P: publishing a descendant of P would
     // qualify the absent listing through the exact release's publish ref.
     let parents: Vec<_> = parent_ids.iter().map(CommitId::as_str).collect();
-    let subject = compose(&history.lab, &parents, &[("m1.txt", "m1 one\n")]);
+    let edits = if with_extra_loss {
+        vec![("m1.txt", "m1 one\n"), ("m2.txt", "m2 one\n")]
+    } else {
+        vec![("m1.txt", "m1 one\n")]
+    };
+    let subject = compose(&history.lab, &parents, &edits);
     publish(&history.lab);
     publication(&history.lab, &history.home, &subject);
     lab::unpublish(&history.lab, &listing);
@@ -1548,6 +1564,39 @@ fn historical_unread_listing_reference_is_distinct_from_a_new_line_loss() {
         }),
         "the unread member and its missing listing must be one cause: {out}"
     );
+    if with_extra_loss {
+        assert!(
+            out.contains("m2 two"),
+            "fixture must also lose a readable line: {out}"
+        );
+        assert!(out.contains("re-run with --allow-loss"), "{out}");
+        let with_reason = lab::release_command(
+            &history.lab,
+            &history.home,
+            ReleaseOutput::Text,
+            &["cut", "--allow-loss", "the m2 edit is intended"],
+        )
+        .current_dir(&clone)
+        .captured_output()
+        .expect("cut with unread listing and a loss reason");
+        let with_reason_text = text(&with_reason);
+        assert_eq!(with_reason.status.code(), Some(3), "{with_reason_text}");
+        assert!(
+            with_reason_text.contains(history.m1.short())
+                && with_reason_text.contains(listing.short())
+                && with_reason_text.contains("does not hold"),
+            "{with_reason_text}"
+        );
+        assert!(with_reason_text.contains("m2 two"), "{with_reason_text}");
+        assert!(
+            !with_reason_text.contains("re-run with --allow-loss"),
+            "{with_reason_text}"
+        );
+        assert!(
+            !with_reason_text.contains("the undecided fix still refuses"),
+            "{with_reason_text}"
+        );
+    }
     assert_eq!(ledger_entries(&history.home), before);
     assert_eq!(lab::visible_commits_and_bookmarks(&clone), bookmarks);
 }

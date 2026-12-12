@@ -3594,7 +3594,7 @@ fn recorded_composition_check(
     }
     check.lost.splice(0..0, merged);
     let allowed = check.refuses() && allow_drop.names_every(held, &check);
-    let loss_given = allow_drop.loss().is_some() && !check.undecided_fixes.is_empty();
+    let loss_given = allow_drop.loss().is_some() && loss_blocker(&check).is_some();
     let on_drop = match (allowed, &*subject, loss_given) {
         (true, _, _) => DropDisposition::Allowed,
         (false, release::CutSubject::Candidate(_), false) => {
@@ -3897,9 +3897,9 @@ enum DropDisposition {
     RefuseDiscardingCandidate,
     /// Refuse; the composition is already on origin, so nothing changes there.
     RefuseRecordingNothing,
-    /// Refuse a candidate for an undecided fix after a loss reason was given.
+    /// Refuse a candidate for an unwaivable blocker after a loss reason was given.
     RefuseDiscardingCandidateWithLoss,
-    /// Refuse a record for an undecided fix after a loss reason was given.
+    /// Refuse a record for an unwaivable blocker after a loss reason was given.
     RefuseRecordingNothingWithLoss,
 }
 
@@ -3909,6 +3909,21 @@ impl DropDisposition {
             self,
             Self::RefuseDiscardingCandidateWithLoss | Self::RefuseRecordingNothingWithLoss
         )
+    }
+}
+
+/// The unwaivable reason that still refuses a cut after a loss was explained.
+const fn loss_blocker(check: &release::CompositionCheck) -> Option<&'static str> {
+    match (
+        check.undecided_fixes.is_empty(),
+        check.unread.is_empty(),
+        check.unproven.is_empty(),
+    ) {
+        (false, _, _) => Some("the undecided fix"),
+        (true, false, false) => Some("unread and unproven member evidence"),
+        (true, false, true) => Some("unread member evidence"),
+        (true, true, false) => Some("an unproven member drop"),
+        (true, true, true) => None,
     }
 }
 
@@ -4015,10 +4030,11 @@ fn uncarried_cut_lines(
 /// hold, each adopt whose fix the subject lacks ([`fix_lines`]), and each
 /// adopt whose fix it leaves undecided ([`undecided_lines`]); under
 /// `--allow-drop` and `--allow-loss` each as a statement, else as a refusal
-/// with its remedy. If an undecided fix still refuses a cut after a loss
-/// reason was given, the loss is named without asking for that reason again.
-/// After them, what each member lacks follows ([`lacking_lines`]). An
-/// undecided fix is never stated: no waiver lets the subject go ahead.
+/// with its remedy. If an undecided fix, unread member or unproven drop still
+/// refuses a cut after a loss reason was given, the loss is named without
+/// asking for that reason again. After them, what each member lacks follows
+/// ([`lacking_lines`]). An undecided fix is never stated: no waiver lets the
+/// subject go ahead.
 fn refusal_lines(
     repo: &RepoName,
     held: HeldRecords<'_>,
@@ -4050,9 +4066,10 @@ fn refusal_lines(
             } else {
                 held.this_cut()
             };
+            let blocker = loss_blocker(check).unwrap_or("the remaining blocker");
             lines.push(format!(
                 "{repo}: --allow-loss gives the reason for {} merged member(s)' lost lines; \
-                 the undecided fix still refuses {subject}",
+                 {blocker} still refuses {subject}",
                 check.lost.len()
             ));
         } else {
@@ -7646,6 +7663,134 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("re-run with --allow-loss")),
             "{lines:?}"
+        );
+    }
+
+    fn assert_loss_hint_names_blocker(check: &CompositionCheck, blocker: &str, summary: &str) {
+        let (previous, _) = hostile_recorded_writes();
+        let commit = CommitId::new("abcdef0123456789");
+        let held = HeldRecords {
+            first: HeldRecord::PreviousCut(&previous),
+            other: None,
+            record: Some(("release/2026-08-04", &commit)),
+            past: None,
+            committed: Some(&commit),
+            imported: false,
+        };
+        let without = uncarried_cut_lines(
+            &RepoName::new("demo"),
+            held,
+            check,
+            (DropDisposition::RefuseRecordingNothing, &no_remote()),
+        )
+        .join("\n");
+        assert!(without.contains(blocker), "{without}");
+        assert!(without.contains("re-run with --allow-loss"), "{without}");
+        let with = uncarried_cut_lines(
+            &RepoName::new("demo"),
+            held,
+            check,
+            (
+                DropDisposition::RefuseRecordingNothingWithLoss,
+                &no_remote(),
+            ),
+        )
+        .join("\n");
+        assert!(with.contains(blocker), "{with}");
+        assert!(with.contains(summary), "{with}");
+        assert!(!with.contains("re-run with --allow-loss"), "{with}");
+        assert!(!with.contains("the undecided fix still refuses"), "{with}");
+    }
+
+    fn lost_member() -> release::LostMember {
+        release::LostMember {
+            member: RecordedMember {
+                commit: CommitId::new("aaaa"),
+                name: "feat/lost".to_owned(),
+            },
+            reference: None,
+            supersession: false,
+            lines: Vec::new(),
+            word_step_skipped: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn unread_evidence_remains_the_blocker_after_a_loss_reason() {
+        let (_, write) = hostile_recorded_writes();
+        let check = CompositionCheck {
+            lost: vec![lost_member()],
+            unread: vec![release::UnreadMember {
+                member: RecordedMember {
+                    commit: CommitId::new("bbbb"),
+                    name: "feat/unread".to_owned(),
+                },
+                release: "release/old".to_owned(),
+                write: write.as_write(),
+            }],
+            ..CompositionCheck::default()
+        };
+        assert_loss_hint_names_blocker(&check, "feat/unread", "unread member evidence");
+    }
+
+    #[test]
+    fn unproven_drop_remains_the_blocker_after_a_loss_reason() {
+        let (_, write) = hostile_recorded_writes();
+        let check = CompositionCheck {
+            lost: vec![lost_member()],
+            unproven: vec![release::UnprovenDrop {
+                member: RecordedMember {
+                    commit: CommitId::new("cccc"),
+                    name: "feat/unproven".to_owned(),
+                },
+                release: "release/old".to_owned(),
+                write: write.as_write(),
+                parent: CommitId::new("dddd"),
+            }],
+            ..CompositionCheck::default()
+        };
+        assert_loss_hint_names_blocker(&check, "nothing proves the drop", "unproven member drop");
+    }
+
+    #[test]
+    fn both_unread_and_unproven_evidence_are_named_after_a_loss_reason() {
+        let (_, write) = hostile_recorded_writes();
+        let check = CompositionCheck {
+            lost: vec![lost_member()],
+            unread: vec![release::UnreadMember {
+                member: RecordedMember {
+                    commit: CommitId::new("bbbb"),
+                    name: "feat/unread".to_owned(),
+                },
+                release: "release/old".to_owned(),
+                write: write.as_write(),
+            }],
+            unproven: vec![release::UnprovenDrop {
+                member: RecordedMember {
+                    commit: CommitId::new("cccc"),
+                    name: "feat/unproven".to_owned(),
+                },
+                release: "release/old".to_owned(),
+                write: write.as_write(),
+                parent: CommitId::new("dddd"),
+            }],
+            ..CompositionCheck::default()
+        };
+        assert_eq!(
+            loss_blocker(&check),
+            Some("unread and unproven member evidence")
+        );
+        assert_loss_hint_names_blocker(
+            &check,
+            "feat/unread",
+            "unread and unproven member evidence",
+        );
+        assert_eq!(
+            loss_blocker(&CompositionCheck {
+                lost: vec![lost_member()],
+                ..CompositionCheck::default()
+            }),
+            None
         );
     }
 
