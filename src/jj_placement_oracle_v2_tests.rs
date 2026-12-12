@@ -163,9 +163,7 @@ const ORACLE_PLACEMENT_LIMIT: usize = 4096;
 // An inserted duplicate is still eligible to MATCH; filtering it out would
 // miss exactly the ambiguity these tests are intended to expose.
 fn embeddings(
-    target: &[Line],
-    pattern: &[&str],
-    source_origins: &BTreeSet<Origin>,
+    (target, pattern, source_origins): (&[Line], &[&str], &BTreeSet<Origin>),
     positions: &mut Vec<usize>,
     out: &mut Vec<Vec<usize>>,
 ) {
@@ -183,16 +181,18 @@ fn embeddings(
         }
         if target[at].text == pattern[positions.len()] {
             positions.push(at);
-            embeddings(target, pattern, source_origins, positions, out);
+            embeddings((target, pattern, source_origins), positions, out);
             positions.pop();
         }
     }
 }
 
-fn placements(target: &[Line], hunk: &Hunk) -> (Vec<Placement>, bool) {
-    let source_origins: BTreeSet<_> = hunk.source.iter().map(|line| line.origin).collect();
-    let before = hunk.start.checked_sub(1);
-    let after = (hunk.end < hunk.source.len()).then_some(hunk.end);
+fn placement_mappings(
+    target: &[Line],
+    hunk: &Hunk,
+    source_origins: &BTreeSet<Origin>,
+    (before, after): (Option<usize>, Option<usize>),
+) -> Vec<Vec<usize>> {
     let mut pattern = Vec::new();
     if let Some(i) = before {
         pattern.push(hunk.source[i].text);
@@ -207,12 +207,38 @@ fn placements(target: &[Line], hunk: &Hunk) -> (Vec<Placement>, bool) {
     }
     let mut mappings = Vec::new();
     embeddings(
-        target,
-        &pattern,
-        &source_origins,
+        (target, &pattern, source_origins),
         &mut Vec::new(),
         &mut mappings,
     );
+    mappings
+}
+
+fn placement_replacement(
+    hunk: &Hunk,
+    target: &[Line],
+    old_positions: &[usize],
+) -> (File, bool, bool) {
+    let removed_protected = old_positions.iter().any(|at| target[*at].protected);
+    let removed_unprotected = old_positions.iter().any(|at| !target[*at].protected);
+    let mut replacement = hunk.new.clone();
+    if matches!(hunk.author, Author::Reference) {
+        for line in &mut replacement {
+            line.protected = removed_protected;
+        }
+    }
+    // A mixed replacement does not establish which new lines refine the
+    // fix and which replace unrelated content. Keep that case unproven.
+    let reference_erases_protection = matches!(hunk.author, Author::Reference)
+        && removed_protected
+        && (replacement.is_empty() || removed_unprotected);
+    (replacement, removed_protected, reference_erases_protection)
+}
+fn placements(target: &[Line], hunk: &Hunk) -> (Vec<Placement>, bool) {
+    let source_origins: BTreeSet<_> = hunk.source.iter().map(|line| line.origin).collect();
+    let before = hunk.start.checked_sub(1);
+    let after = (hunk.end < hunk.source.len()).then_some(hunk.end);
+    let mappings = placement_mappings(target, hunk, &source_origins, (before, after));
     if mappings.len() > ORACLE_PLACEMENT_LIMIT {
         return (Vec::new(), true);
     }
@@ -221,19 +247,8 @@ fn placements(target: &[Line], hunk: &Hunk) -> (Vec<Placement>, bool) {
         let old_count = hunk.end - hunk.start;
         let old_offset = usize::from(before.is_some());
         let old_positions = &positions[old_offset..old_offset + old_count];
-        let removed_protected = old_positions.iter().any(|at| target[*at].protected);
-        let removed_unprotected = old_positions.iter().any(|at| !target[*at].protected);
-        let mut replacement = hunk.new.clone();
-        if matches!(hunk.author, Author::Reference) {
-            for line in &mut replacement {
-                line.protected = removed_protected;
-            }
-        }
-        // A mixed replacement does not establish which new lines refine the
-        // fix and which replace unrelated content. Keep that case unproven.
-        let reference_erases_protection = matches!(hunk.author, Author::Reference)
-            && removed_protected
-            && (replacement.is_empty() || removed_unprotected);
+        let (replacement, removed_protected, reference_erases_protection) =
+            placement_replacement(hunk, target, old_positions);
         let removed_origins: Vec<_> = old_positions.iter().map(|at| target[*at].origin).collect();
         let replacement_origins: Vec<_> = replacement.iter().map(|line| line.origin).collect();
         if old_count == 0 {
@@ -469,10 +484,18 @@ struct Case {
     candidates: Vec<Text>,
 }
 
-fn fixture(
+struct Fixture {
     name: &'static str,
     fix: Change,
     reference: Change,
+}
+
+fn fixture(
+    Fixture {
+        name,
+        fix,
+        reference,
+    }: Fixture,
     members: Vec<Change>,
     after: Vec<u32>,
     candidates: Vec<Text>,
@@ -526,8 +549,7 @@ fn orders(
     case: &Case,
     applied: u32,
     state: State,
-    evidence: &mut Evidence,
-    results: &mut Vec<State>,
+    (evidence, results): (&mut Evidence, &mut Vec<State>),
 ) {
     if applied == (1u32 << case.members.len()) - 1 {
         results.push(state);
@@ -541,7 +563,7 @@ fn orders(
         }
         visited = true;
         for next in apply(vec![state.clone()], &member.hunks, true, evidence) {
-            orders(case, applied | bit, next, evidence, results);
+            orders(case, applied | bit, next, (evidence, results));
         }
     }
     if !visited {
@@ -620,7 +642,7 @@ fn oracle(case: &Case) -> Oracle {
         reference
             .tombstones
             .retain(|tombstone| !tombstone.reference_only);
-        orders(case, 0, reference, &mut evidence, &mut results);
+        orders(case, 0, reference, (&mut evidence, &mut results));
     }
     let outcomes: BTreeSet<_> = results.iter().map(|state| text(&state.file)).collect();
     let unique = if evidence.valid && !results.is_empty() && outcomes.len() == 1 {
@@ -707,10 +729,10 @@ fn clean_order_exists(
                 super::MergeResult::Conflict(_) => None,
             }
         };
-        if let Some(next) = next {
-            if clean_order_exists(case, applied | bit, &next, options) {
-                return true;
-            }
+        if let Some(next) = next
+            && clean_order_exists(case, applied | bit, &next, options)
+        {
+            return true;
         }
     }
     false
@@ -721,9 +743,11 @@ fn fixed_rows() -> Vec<Case> {
     let base = baseline(&["x\n", "y\n"]);
     let fix = change(base.clone(), Author::Fix, &[(0, 0, vec!["x\n"])]);
     rows.push(fixture(
-        "internal duplicate",
-        fix.clone(),
-        change(fix.tip.clone(), Author::Reference, &[]),
+        Fixture {
+            name: "internal duplicate",
+            fix: fix.clone(),
+            reference: change(fix.tip, Author::Reference, &[]),
+        },
         vec![change(base, Author::Member(0), &[(0, 2, vec!["z\n"])])],
         vec![0],
         vec![vec!["x\n", "z\n"]],
@@ -741,9 +765,11 @@ fn fixed_rows() -> Vec<Case> {
         &[(1, 2, vec!["y\n"]), (5, 6, vec![])],
     );
     rows.push(fixture(
-        "duplicate block outside conflict",
-        fix.clone(),
-        change(fix.tip.clone(), Author::Reference, &[]),
+        Fixture {
+            name: "duplicate block outside conflict",
+            fix: fix.clone(),
+            reference: change(fix.tip, Author::Reference, &[]),
+        },
         vec![member],
         vec![0],
         vec![
@@ -759,9 +785,11 @@ fn fixed_rows() -> Vec<Case> {
     let base = baseline(&["a\n", "b\n"]);
     let fix = change(base.clone(), Author::Fix, &[(1, 2, vec!["B\n"])]);
     rows.push(fixture(
-        "adjacent replacement",
-        fix.clone(),
-        change(fix.tip.clone(), Author::Reference, &[]),
+        Fixture {
+            name: "adjacent replacement",
+            fix: fix.clone(),
+            reference: change(fix.tip, Author::Reference, &[]),
+        },
         vec![change(base, Author::Member(0), &[(0, 1, vec![])])],
         vec![0],
         vec![vec!["B\n"]],
@@ -784,9 +812,11 @@ fn fixed_rows() -> Vec<Case> {
         &[(0, 1, vec!["old\n"])],
     );
     rows.push(fixture(
-        "stacked reversion",
-        fix.clone(),
-        change(fix.tip.clone(), Author::Reference, &[]),
+        Fixture {
+            name: "stacked reversion",
+            fix: fix.clone(),
+            reference: change(fix.tip, Author::Reference, &[]),
+        },
         vec![lower, upper],
         vec![0, 1],
         vec![vec!["old\n", "s0\n", "s1\n", "fix\n", "end\n"]],
@@ -795,9 +825,11 @@ fn fixed_rows() -> Vec<Case> {
     let base = baseline(&["a\n", "x\n", "x\n", "b\n"]);
     let fix = change(base.clone(), Author::Fix, &[(2, 2, vec!["fix\n"])]);
     rows.push(fixture(
-        "repeated deletion",
-        fix.clone(),
-        change(fix.tip.clone(), Author::Reference, &[]),
+        Fixture {
+            name: "repeated deletion",
+            fix: fix.clone(),
+            reference: change(fix.tip, Author::Reference, &[]),
+        },
         vec![change(base, Author::Member(0), &[(1, 2, vec![])])],
         vec![0],
         vec![
@@ -805,15 +837,24 @@ fn fixed_rows() -> Vec<Case> {
             vec!["a\n", "x\n", "fix\n", "b\n"],
         ],
     ));
+    rows.extend(fixed_insertion_rows());
+    rows.extend(fixed_reference_rows());
+    rows
+}
+
+fn fixed_insertion_rows() -> Vec<Case> {
+    let mut rows = Vec::new();
 
     // Positive control: the inserted fix is immediately before the line the
     // member deletes. The member's left context survives across that insertion.
     let base = baseline(&["a\n", "b\n", "c\n", "d\n"]);
     let fix = change(base.clone(), Author::Fix, &[(1, 1, vec!["fix\n"])]);
     rows.push(fixture(
-        "adjacent insertion positive",
-        fix.clone(),
-        change(fix.tip.clone(), Author::Reference, &[]),
+        Fixture {
+            name: "adjacent insertion positive",
+            fix: fix.clone(),
+            reference: change(fix.tip, Author::Reference, &[]),
+        },
         vec![change(base, Author::Member(0), &[(1, 2, vec![])])],
         vec![0],
         vec![vec!["a\n", "fix\n", "c\n", "d\n"]],
@@ -822,9 +863,11 @@ fn fixed_rows() -> Vec<Case> {
     let base = baseline(&["a\n", "b\n", "c\n", "d\n", "e\n"]);
     let fix = change(base.clone(), Author::Fix, &[(5, 5, vec!["fix\n"])]);
     rows.push(fixture(
-        "separated positive",
-        fix.clone(),
-        change(fix.tip.clone(), Author::Reference, &[]),
+        Fixture {
+            name: "separated positive",
+            fix: fix.clone(),
+            reference: change(fix.tip, Author::Reference, &[]),
+        },
         vec![change(base, Author::Member(0), &[(1, 2, vec!["x\n"])])],
         vec![0],
         vec![vec!["a\n", "x\n", "c\n", "d\n", "e\n", "fix\n"]],
@@ -834,9 +877,11 @@ fn fixed_rows() -> Vec<Case> {
     let base = baseline(&["a\n", "b\n"]);
     let fix = change(base.clone(), Author::Fix, &[(1, 1, vec!["a\n"])]);
     rows.push(fixture(
-        "coincident placements control",
-        fix.clone(),
-        change(fix.tip.clone(), Author::Reference, &[]),
+        Fixture {
+            name: "coincident placements control",
+            fix: fix.clone(),
+            reference: change(fix.tip, Author::Reference, &[]),
+        },
         vec![change(base, Author::Member(0), &[(1, 2, vec!["c\n"])])],
         vec![0],
         vec![vec!["a\n", "a\n", "c\n"]],
@@ -846,9 +891,11 @@ fn fixed_rows() -> Vec<Case> {
     let base = baseline(&["a\n", "b\n"]);
     let fix = change(base.clone(), Author::Fix, &[(2, 2, vec!["fix\n"])]);
     rows.push(fixture(
-        "divergent placements control",
-        fix.clone(),
-        change(fix.tip.clone(), Author::Reference, &[]),
+        Fixture {
+            name: "divergent placements control",
+            fix: fix.clone(),
+            reference: change(fix.tip, Author::Reference, &[]),
+        },
         vec![
             change(base.clone(), Author::Member(0), &[(1, 1, vec!["x\n"])]),
             change(base, Author::Member(1), &[(1, 1, vec!["y\n"])]),
@@ -862,9 +909,11 @@ fn fixed_rows() -> Vec<Case> {
     let fix = change(base.clone(), Author::Fix, &[(1, 1, vec!["x\n", "y\n"])]);
     let member = change(base, Author::Member(0), &[(1, 1, vec!["u\n", "v\n"])]);
     rows.push(fixture(
-        "one insertion has three results",
-        fix.clone(),
-        change(fix.tip.clone(), Author::Reference, &[]),
+        Fixture {
+            name: "one insertion has three results",
+            fix: fix.clone(),
+            reference: change(fix.tip, Author::Reference, &[]),
+        },
         vec![member],
         vec![0],
         vec![vec!["head\n", "x\n", "y\n", "u\n", "v\n", "anchor\n"]],
@@ -875,22 +924,31 @@ fn fixed_rows() -> Vec<Case> {
     let fix = change(base.clone(), Author::Fix, &[(1, 1, vec!["x\n"])]);
     let member = change(base, Author::Member(0), &[(1, 1, vec!["x\n"])]);
     rows.push(fixture(
-        "two gaps one result",
-        fix.clone(),
-        change(fix.tip.clone(), Author::Reference, &[]),
+        Fixture {
+            name: "two gaps one result",
+            fix: fix.clone(),
+            reference: change(fix.tip, Author::Reference, &[]),
+        },
         vec![member],
         vec![0],
         vec![vec!["head\n", "x\n", "x\n", "anchor\n"]],
     ));
+    rows
+}
+
+fn fixed_reference_rows() -> Vec<Case> {
+    let mut rows = Vec::new();
 
     // Only reference placements which reconstruct the recorded R are legal.
     let base = baseline(&["b\n", "a\n", "a\n"]);
     let fix = change(base.clone(), Author::Fix, &[(3, 3, vec!["a\n"])]);
     let reference = change(fix.tip.clone(), Author::Reference, &[(3, 4, vec!["b\n"])]);
     rows.push(fixture(
-        "observed reference filter control",
-        fix,
-        reference,
+        Fixture {
+            name: "observed reference filter control",
+            fix,
+            reference,
+        },
         vec![change(base, Author::Member(0), &[(0, 1, vec![])])],
         vec![0],
         vec![vec!["a\n", "a\n", "b\n"]],
@@ -901,9 +959,11 @@ fn fixed_rows() -> Vec<Case> {
     let fix = change(base, Author::Fix, &[(1, 2, vec![])]);
     let member = change(fix.tip.clone(), Author::Member(0), &[(1, 1, vec!["b\n"])]);
     rows.push(fixture(
-        "deletion tombstone control",
-        fix.clone(),
-        change(fix.tip.clone(), Author::Reference, &[]),
+        Fixture {
+            name: "deletion tombstone control",
+            fix: fix.clone(),
+            reference: change(fix.tip, Author::Reference, &[]),
+        },
         vec![member],
         vec![0],
         vec![vec!["a\n", "b\n", "c\n"]],
@@ -915,9 +975,11 @@ fn fixed_rows() -> Vec<Case> {
     let fix = change(base, Author::Fix, &[(1, 3, vec![])]);
     let member = change(fix.tip.clone(), Author::Member(0), &[(1, 1, vec!["a\n"])]);
     rows.push(fixture(
-        "partial deletion tombstone control",
-        fix.clone(),
-        change(fix.tip.clone(), Author::Reference, &[]),
+        Fixture {
+            name: "partial deletion tombstone control",
+            fix: fix.clone(),
+            reference: change(fix.tip, Author::Reference, &[]),
+        },
         vec![member],
         vec![0],
         vec![vec!["p\n", "a\n", "q\n"]],
@@ -932,9 +994,11 @@ fn fixed_rows() -> Vec<Case> {
         change(base, Author::Member(2), &[(5, 6, vec!["F\n"])]),
     ];
     rows.push(fixture(
-        "six member orders with reference refinement",
-        fix,
-        reference,
+        Fixture {
+            name: "six member orders with reference refinement",
+            fix,
+            reference,
+        },
         members,
         vec![0, 0, 0],
         vec![vec![
@@ -997,9 +1061,11 @@ fn generated_rows() -> Vec<Case> {
                                 ));
                             }
                             rows.push(fixture(
-                                "generated",
-                                fix.clone(),
-                                reference.clone(),
+                                Fixture {
+                                    name: "generated",
+                                    fix: fix.clone(),
+                                    reference: reference.clone(),
+                                },
                                 members,
                                 vec![0; member_count],
                                 vec![],
@@ -1010,6 +1076,13 @@ fn generated_rows() -> Vec<Case> {
             }
         }
     }
+    rows.extend(generated_duplicate_rows());
+    rows.extend(origin_reset_rows());
+    rows
+}
+
+fn generated_duplicate_rows() -> Vec<Case> {
+    let mut rows = Vec::new();
     // Systematically relabel and vary the spacer length of the repeated-block
     // shape. These are generated rows, not copies of the fixed fixture.
     let symbols = ["p\n", "q\n", "r\n", "s\n"];
@@ -1041,9 +1114,11 @@ fn generated_rows() -> Vec<Case> {
                         &[(1, 2, vec!["changed\n"]), (anchor, anchor + 1, vec![])],
                     );
                     rows.push(fixture(
-                        "generated duplicate block",
-                        fix.clone(),
-                        change(fix.tip.clone(), Author::Reference, &[]),
+                        Fixture {
+                            name: "generated duplicate block",
+                            fix: fix.clone(),
+                            reference: change(fix.tip, Author::Reference, &[]),
+                        },
                         vec![member],
                         vec![0],
                         vec![],
@@ -1052,7 +1127,6 @@ fn generated_rows() -> Vec<Case> {
             }
         }
     }
-    rows.extend(origin_reset_rows());
     rows
 }
 
@@ -1086,9 +1160,11 @@ fn origin_reset_rows() -> Vec<Case> {
                         right, middle, right, spacer, left, middle, right, "y\n", right,
                     ];
                     rows.push(fixture(
-                        "generated origin reset",
-                        fix.clone(),
-                        change(fix.tip.clone(), Author::Reference, &[]),
+                        Fixture {
+                            name: "generated origin reset",
+                            fix: fix.clone(),
+                            reference: change(fix.tip, Author::Reference, &[]),
+                        },
                         vec![lower, upper, last],
                         vec![0, 1, 2],
                         vec![candidate],
@@ -1130,6 +1206,122 @@ struct Counts {
     divergent_false_claims: usize,
 }
 
+fn check_fixed_controls(case: &Case, proof: &Oracle, options: &jj_lib::tree_merge::MergeOptions) {
+    if case.name == "adjacent insertion positive" {
+        assert_eq!(proof.unique, Some(vec!["a\n", "fix\n", "c\n", "d\n"]));
+        assert!(
+            !clean_order_exists(case, 0, &bytes(&text(&case.reference.tip)), options),
+            "adjacent insertion control must reach a conflicting ordinary merge"
+        );
+    }
+    if case.name == "coincident placements control" {
+        assert!(proof.evidence.ambiguous > 0);
+        assert_eq!(proof.unique, Some(vec!["a\n", "a\n", "c\n"]));
+    }
+    if case.name == "divergent placements control" {
+        assert!(proof.evidence.ambiguous > 0 && proof.outcomes.len() > 1);
+        assert!(proof.unique.is_none());
+    }
+    if case.name == "one insertion has three results" {
+        assert_eq!(proof.outcomes.len(), 3);
+        assert!(proof.unique.is_none());
+    }
+    if case.name == "two gaps one result" {
+        assert!(proof.evidence.member_ambiguous > 0);
+        assert_eq!(proof.unique, Some(vec!["head\n", "x\n", "x\n", "anchor\n"]));
+    }
+    if case.name == "observed reference filter control" {
+        assert_eq!(proof.outcomes, BTreeSet::from([vec!["a\n", "a\n", "b\n"]]));
+        assert_eq!(proof.unique, Some(vec!["a\n", "a\n", "b\n"]));
+    }
+    if case.name == "deletion tombstone control" {
+        assert!(proof.evidence.restored_tombstones > 0);
+        assert!(proof.unique.is_none());
+    }
+    if case.name == "partial deletion tombstone control" {
+        assert!(proof.evidence.restored_tombstones > 0);
+        assert!(proof.unique.is_none());
+    }
+}
+
+fn count_active_case(case: &Case, proof: &Oracle, counts: &mut Counts) -> bool {
+    counts.cases += 1;
+    match inactive_fix(case) {
+        Some(InactiveFix::ExactReversion) => {
+            counts.excluded_exact_reversion += 1;
+            return false;
+        }
+        Some(InactiveFix::MissingIntroducedLine) => {
+            counts.excluded_missing_introduced_line += 1;
+            return false;
+        }
+        None => counts.not_excluded += 1,
+    }
+    counts.placements += proof.evidence.placements;
+    counts.reference_identical += usize::from(text(&case.fix.tip) == text(&case.reference.tip));
+    counts.unique += usize::from(proof.unique.is_some());
+    counts.ambiguous += usize::from(proof.evidence.ambiguous > 0);
+    counts.missing += usize::from(proof.evidence.missing > 0);
+    counts.protected += usize::from(proof.evidence.protected_edits > 0);
+    counts.restored_tombstones += usize::from(proof.evidence.restored_tombstones > 0);
+    counts.uncertain_tombstones += usize::from(proof.evidence.uncertain_tombstones > 0);
+    counts.over_bound += usize::from(proof.evidence.over_bound > 0);
+    true
+}
+
+fn record_false_claim(
+    (case, proof, candidate): (&Case, &Oracle, &[&'static str]),
+    (counts, first, first_generated_divergence): (
+        &mut Counts,
+        &mut Option<(usize, String)>,
+        &mut Option<String>,
+    ),
+) {
+    counts.false_claims += 1;
+    let size = case.fix.base.len()
+        + case.fix.tip.len()
+        + case.reference.tip.len()
+        + case
+            .members
+            .iter()
+            .map(|member| member.base.len() + member.tip.len())
+            .sum::<usize>()
+        + candidate.len();
+    let detail = format!(
+        "case={case:#?}\ncandidate={candidate:?}\noutcomes={:?}\noracle unique={:?}, evidence={:?}",
+        proof.outcomes, proof.unique, proof.evidence
+    );
+    // With one member there is only one order; distinct terminal
+    // files therefore witness divergent placement branches.
+    let divergent = case.members.len() == 1
+        && proof.evidence.member_ambiguous > 0
+        && proof.evidence.over_bound == 0
+        && proof.outcomes.len() > 1
+        && proof.outcomes.contains(candidate);
+    if divergent {
+        counts.divergent_false_claims += 1;
+        if case.name.starts_with("generated") && first_generated_divergence.is_none() {
+            *first_generated_divergence = Some(detail.clone());
+        }
+    }
+    if first
+        .as_ref()
+        .is_none_or(|(old_size, old)| (size, &detail) < (*old_size, old))
+    {
+        *first = Some((size, detail));
+    }
+}
+
+fn case_candidates(case: &Case, proof: &Oracle) -> BTreeSet<Text> {
+    let mut candidates: BTreeSet<Text> = case.candidates.iter().cloned().collect();
+    candidates.extend(proof.outcomes.iter().cloned());
+    candidates.insert(text(&case.fix.base));
+    candidates.insert(text(&case.fix.tip));
+    candidates.insert(text(&case.reference.tip));
+    candidate_orders(case, 0, text(&case.reference.tip), &mut candidates);
+    candidates
+}
+
 #[test]
 fn carried_claims_require_unique_identity_aware_hunk_results() {
     let options = crate::changelog_union::test_support::merge_options();
@@ -1141,74 +1333,17 @@ fn carried_claims_require_unique_identity_aware_hunk_results() {
     let mut first_generated_divergence: Option<String> = None;
     for case in &cases {
         let proof = oracle(case);
-        if case.name == "adjacent insertion positive" {
-            assert_eq!(proof.unique, Some(vec!["a\n", "fix\n", "c\n", "d\n"]));
-            assert!(
-                !clean_order_exists(case, 0, &bytes(&text(&case.reference.tip)), &options),
-                "adjacent insertion control must reach a conflicting ordinary merge"
-            );
-        }
-        if case.name == "coincident placements control" {
-            assert!(proof.evidence.ambiguous > 0);
-            assert_eq!(proof.unique, Some(vec!["a\n", "a\n", "c\n"]));
-        }
-        if case.name == "divergent placements control" {
-            assert!(proof.evidence.ambiguous > 0 && proof.outcomes.len() > 1);
-            assert!(proof.unique.is_none());
-        }
-        if case.name == "one insertion has three results" {
-            assert_eq!(proof.outcomes.len(), 3);
-            assert!(proof.unique.is_none());
-        }
-        if case.name == "two gaps one result" {
-            assert!(proof.evidence.member_ambiguous > 0);
-            assert_eq!(proof.unique, Some(vec!["head\n", "x\n", "x\n", "anchor\n"]));
-        }
-        if case.name == "observed reference filter control" {
-            assert_eq!(proof.outcomes, BTreeSet::from([vec!["a\n", "a\n", "b\n"]]));
-            assert_eq!(proof.unique, Some(vec!["a\n", "a\n", "b\n"]));
-        }
-        if case.name == "deletion tombstone control" {
-            assert!(proof.evidence.restored_tombstones > 0);
-            assert!(proof.unique.is_none());
-        }
-        if case.name == "partial deletion tombstone control" {
-            assert!(proof.evidence.restored_tombstones > 0);
-            assert!(proof.unique.is_none());
-        }
+        check_fixed_controls(case, &proof, &options);
         let is_generated = case.name.starts_with("generated");
         let counts = if is_generated {
             &mut generated
         } else {
             &mut fixed
         };
-        counts.cases += 1;
-        match inactive_fix(case) {
-            Some(InactiveFix::ExactReversion) => {
-                counts.excluded_exact_reversion += 1;
-                continue;
-            }
-            Some(InactiveFix::MissingIntroducedLine) => {
-                counts.excluded_missing_introduced_line += 1;
-                continue;
-            }
-            None => counts.not_excluded += 1,
+        if !count_active_case(case, &proof, counts) {
+            continue;
         }
-        counts.placements += proof.evidence.placements;
-        counts.reference_identical += usize::from(text(&case.fix.tip) == text(&case.reference.tip));
-        counts.unique += usize::from(proof.unique.is_some());
-        counts.ambiguous += usize::from(proof.evidence.ambiguous > 0);
-        counts.missing += usize::from(proof.evidence.missing > 0);
-        counts.protected += usize::from(proof.evidence.protected_edits > 0);
-        counts.restored_tombstones += usize::from(proof.evidence.restored_tombstones > 0);
-        counts.uncertain_tombstones += usize::from(proof.evidence.uncertain_tombstones > 0);
-        counts.over_bound += usize::from(proof.evidence.over_bound > 0);
-        let mut candidates: BTreeSet<Text> = case.candidates.iter().cloned().collect();
-        candidates.extend(proof.outcomes.iter().cloned());
-        candidates.insert(text(&case.fix.base));
-        candidates.insert(text(&case.fix.tip));
-        candidates.insert(text(&case.reference.tip));
-        candidate_orders(case, 0, text(&case.reference.tip), &mut candidates);
+        let candidates = case_candidates(case, &proof);
         let steps: Vec<_> = case
             .members
             .iter()
@@ -1273,47 +1408,33 @@ fn carried_claims_require_unique_identity_aware_hunk_results() {
                     counts.bypassed_claims += 1;
                     continue;
                 }
-                counts.false_claims += 1;
-                let size = case.fix.base.len()
-                    + case.fix.tip.len()
-                    + case.reference.tip.len()
-                    + case
-                        .members
-                        .iter()
-                        .map(|member| member.base.len() + member.tip.len())
-                        .sum::<usize>()
-                    + candidate.len();
-                let detail = format!(
-                    "case={case:#?}\ncandidate={candidate:?}\noutcomes={:?}\noracle unique={:?}, evidence={:?}",
-                    proof.outcomes, proof.unique, proof.evidence
+                record_false_claim(
+                    (case, &proof, &candidate),
+                    (counts, &mut first, &mut first_generated_divergence),
                 );
-                // With one member there is only one order; distinct terminal
-                // files therefore witness divergent placement branches.
-                let divergent = case.members.len() == 1
-                    && proof.evidence.member_ambiguous > 0
-                    && proof.evidence.over_bound == 0
-                    && proof.outcomes.len() > 1
-                    && proof.outcomes.contains(&candidate);
-                if divergent {
-                    counts.divergent_false_claims += 1;
-                    if is_generated && first_generated_divergence.is_none() {
-                        first_generated_divergence = Some(detail.clone());
-                    }
-                }
-                if first
-                    .as_ref()
-                    .is_none_or(|(old_size, old)| (size, &detail) < (*old_size, old))
-                {
-                    first = Some((size, detail));
-                }
             }
         }
     }
+    report_claims(
+        &fixed,
+        &generated,
+        first.as_ref(),
+        first_generated_divergence.as_deref(),
+    );
+    assert_oracle_counts(&fixed, &generated);
+}
+
+fn report_claims(
+    fixed: &Counts,
+    generated: &Counts,
+    first: Option<&(usize, String)>,
+    first_generated_divergence: Option<&str>,
+) {
     println!("fixed rows: {fixed:#?}\ngenerated rows: {generated:#?}");
-    if let Some((size, detail)) = &first {
+    if let Some((size, detail)) = first {
         println!("first minimum-size counterexample (total input lines {size}):\n{detail}");
     }
-    if let Some(detail) = &first_generated_divergence {
+    if let Some(detail) = first_generated_divergence {
         println!(
             "first generated divergent-placement false claim with ordinary merge conflict:\n{detail}"
         );
@@ -1322,6 +1443,9 @@ fn carried_claims_require_unique_identity_aware_hunk_results() {
     } else {
         println!("no generated divergent violation in this reader");
     }
+}
+
+fn assert_oracle_counts(fixed: &Counts, generated: &Counts) {
     // The bound control uses the same placement enumerator as the oracle.
     let source = baseline(&["a\n"]);
     let edit = change(source, Author::Member(0), &[(0, 1, vec!["b\n"])]);
@@ -1439,9 +1563,11 @@ fn active_fix_filter_keeps_unrelated_reference_edits() {
     let unchanged = change(fix.tip.clone(), Author::Reference, &[]);
     let member = change(fix.base.clone(), Author::Member(0), &[(0, 1, vec![])]);
     let keep = fixture(
-        "active",
-        fix.clone(),
-        unchanged,
+        Fixture {
+            name: "active",
+            fix: fix.clone(),
+            reference: unchanged,
+        },
         vec![member.clone()],
         vec![0],
         vec![],
@@ -1449,9 +1575,11 @@ fn active_fix_filter_keeps_unrelated_reference_edits() {
     assert_eq!(inactive_fix(&keep), None);
     let reference = change(fix.tip.clone(), Author::Reference, &[(1, 2, vec![])]);
     let reverted = fixture(
-        "reverted",
-        fix.clone(),
-        reference,
+        Fixture {
+            name: "reverted",
+            fix: fix.clone(),
+            reference,
+        },
         vec![member.clone()],
         vec![0],
         vec![],
@@ -1459,9 +1587,11 @@ fn active_fix_filter_keeps_unrelated_reference_edits() {
     assert_eq!(inactive_fix(&reverted), Some(InactiveFix::ExactReversion));
     let reference = change(fix.tip.clone(), Author::Reference, &[(1, 2, vec!["g\n"])]);
     let replaced = fixture(
-        "replaced",
-        fix.clone(),
-        reference,
+        Fixture {
+            name: "replaced",
+            fix: fix.clone(),
+            reference,
+        },
         vec![member.clone()],
         vec![0],
         vec![],
@@ -1471,7 +1601,16 @@ fn active_fix_filter_keeps_unrelated_reference_edits() {
         Some(InactiveFix::MissingIntroducedLine)
     );
     let reference = change(fix.tip.clone(), Author::Reference, &[(3, 3, vec!["u\n"])]);
-    let unrelated = fixture("unrelated", fix, reference, vec![member], vec![0], vec![]);
+    let unrelated = fixture(
+        Fixture {
+            name: "unrelated",
+            fix,
+            reference,
+        },
+        vec![member],
+        vec![0],
+        vec![],
+    );
     assert_eq!(inactive_fix(&unrelated), None);
 }
 
@@ -1481,9 +1620,11 @@ fn oracle_refuses_restoring_a_line_removed_by_replacement() {
     let fix = change(base, Author::Fix, &[(0, 1, vec!["new\n"])]);
     let member = change(fix.tip.clone(), Author::Member(0), &[(1, 1, vec!["old\n"])]);
     let case = fixture(
-        "replacement tombstone",
-        fix.clone(),
-        change(fix.tip.clone(), Author::Reference, &[]),
+        Fixture {
+            name: "replacement tombstone",
+            fix: fix.clone(),
+            reference: change(fix.tip, Author::Reference, &[]),
+        },
         vec![member],
         vec![0],
         vec![vec!["new\n", "old\n", "tail\n"]],
@@ -1499,9 +1640,11 @@ fn oracle_keeps_a_line_intentionally_retained_by_a_fix_replacement() {
     let fix = change(base, Author::Fix, &[(0, 2, vec!["a\n", "c\n"])]);
     let member = change(fix.tip.clone(), Author::Member(0), &[(2, 2, vec!["m\n"])]);
     let case = fixture(
-        "replacement retains an old line",
-        fix.clone(),
-        change(fix.tip.clone(), Author::Reference, &[]),
+        Fixture {
+            name: "replacement retains an old line",
+            fix: fix.clone(),
+            reference: change(fix.tip, Author::Reference, &[]),
+        },
         vec![member],
         vec![0],
         vec![vec!["a\n", "c\n", "m\n"]],
@@ -1524,9 +1667,11 @@ fn oracle_keeps_retained_text_through_reference_refinement() {
         &[(2, 2, vec!["m\n"])],
     );
     let case = fixture(
-        "reference retains an old line",
-        fix,
-        reference,
+        Fixture {
+            name: "reference retains an old line",
+            fix,
+            reference,
+        },
         vec![member],
         vec![0],
         vec![vec!["a\n", "d\n", "m\n"]],
@@ -1549,9 +1694,11 @@ fn oracle_refuses_when_reference_restores_a_deleted_fix_line() {
         &[(3, 3, vec!["m\n"])],
     );
     let case = fixture(
-        "reference restores deleted text",
-        fix,
-        reference,
+        Fixture {
+            name: "reference restores deleted text",
+            fix,
+            reference,
+        },
         vec![member],
         vec![0],
         vec![vec!["new\n", "old\n", "tail\n", "m\n"]],
@@ -1574,9 +1721,11 @@ fn oracle_refuses_when_reference_reverts_a_reordering_fix() {
         &[(2, 2, vec!["m\n"])],
     );
     let case = fixture(
-        "reference reverts ordering",
-        fix,
-        reference,
+        Fixture {
+            name: "reference reverts ordering",
+            fix,
+            reference,
+        },
         vec![member],
         vec![0],
         vec![vec!["a\n", "b\n", "m\n"]],
@@ -1599,9 +1748,11 @@ fn oracle_refuses_reference_deleting_fix_with_unrelated_edit() {
         &[(2, 2, vec!["m\n"])],
     );
     let case = fixture(
-        "reference deletes fix with unrelated edit",
-        fix,
-        reference,
+        Fixture {
+            name: "reference deletes fix with unrelated edit",
+            fix,
+            reference,
+        },
         vec![member],
         vec![0],
         vec![vec!["a\n", "S\n", "m\n"]],
@@ -1624,9 +1775,11 @@ fn oracle_does_not_transfer_fix_protection_across_an_unchanged_anchor() {
         &[(2, 2, vec!["m\n"])],
     );
     let case = fixture(
-        "reference deletes fix across an anchor",
-        fix,
-        reference,
+        Fixture {
+            name: "reference deletes fix across an anchor",
+            fix,
+            reference,
+        },
         vec![member],
         vec![0],
         vec![vec!["a\n", "B\n", "m\n"]],
@@ -1649,9 +1802,11 @@ fn oracle_refuses_reference_laundering_fix_through_two_hunks() {
         &[(1, 1, vec!["m\n"])],
     );
     let case = fixture(
-        "reference launders fix",
-        fix,
-        reference,
+        Fixture {
+            name: "reference launders fix",
+            fix,
+            reference,
+        },
         vec![member],
         vec![0],
         vec![vec!["a\n", "m\n"]],
@@ -1678,9 +1833,11 @@ fn oracle_reference_protection_follows_each_actual_placement() {
         &[(3, 4, vec!["z\n"])],
     );
     let case = fixture(
-        "reference placement protection",
-        fix,
-        reference,
+        Fixture {
+            name: "reference placement protection",
+            fix,
+            reference,
+        },
         vec![member],
         vec![0],
         vec![vec!["P\n", "y\n", "L\n", "z\n", "L\n"]],

@@ -8438,22 +8438,24 @@ mod tests {
 
     const FAKE_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
+    fn graph_fixture_git(directory: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(directory)
+            .output()
+            .expect("run git");
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout)
+            .expect("UTF-8 git output")
+            .trim()
+            .to_owned()
+    }
+
     #[test]
     fn member_origin_certificate_checks_every_commit_path_not_equal_blobs() {
         let _lock = environment_lock();
         let directory = tempfile::tempdir().expect("create repository");
-        let git = |args: &[&str]| {
-            let output = std::process::Command::new("git")
-                .args(args)
-                .current_dir(directory.path())
-                .output()
-                .expect("run git");
-            assert!(output.status.success(), "{output:?}");
-            String::from_utf8(output.stdout)
-                .expect("UTF-8 git output")
-                .trim()
-                .to_owned()
-        };
+        let git = |args: &[&str]| graph_fixture_git(directory.path(), args);
         git(&["init", "-q", "--initial-branch=main"]);
         git(&["config", "user.name", "Proof"]);
         git(&["config", "user.email", "proof@example.test"]);
