@@ -420,7 +420,9 @@ fn a_published_merge_that_drops_a_new_members_line_is_refused_until_allow_loss_r
     let (lab, home, published, gamma) = published_over_the_first_cut(|work| {
         std::fs::write(work.join("gamma.txt"), "gamma one\n").expect("write gamma.txt");
     });
-    let before = entries(&home).len();
+    let alpha = commit_at(&lab, "feat/alpha");
+    let carrier = release_parents(&lab, published.as_str())[0].clone();
+    let before = s06_snapshot(&home, lab.work_path());
 
     // When: a plain cut runs.
     let refused = knives_release(&lab, &home, &["cut"]);
@@ -437,7 +439,8 @@ fn a_published_merge_that_drops_a_new_members_line_is_refused_until_allow_loss_r
         !out.contains(&format!("--allow-drop {}", gamma.short())),
         "{out}"
     );
-    assert_eq!(entries(&home).len(), before, "{out}");
+    assert_eq!(entries(&home).len(), before.entries.len(), "{out}");
+    s06_unchanged(&before, (&home, lab.work_path()), "integration", &[]);
 
     // When: the cut runs with `--allow-loss`.
     let reason = "review: gamma two left out";
@@ -446,9 +449,116 @@ fn a_published_merge_that_drops_a_new_members_line_is_refused_until_allow_loss_r
     // Then: the published merge is recorded, and its event names the line
     // it lost, with the member, the release that lost it and the reason.
     let out = both(&recorded);
-    assert_ne!(recorded.status.code(), Some(3), "{out}");
+    assert!(went_ahead(&recorded), "{out}");
+    let lost_line = "gamma.txt:2: added line lost ‹gamma two›";
+    assert_eq!(out.matches(lost_line).count(), 1, "{out}");
+    assert!(
+        out.contains(&format!("{lost_line} (lost in {})", published.short())),
+        "{out}"
+    );
+    assert_eq!(entries(&home).len(), before.entries.len() + 1, "{out}");
     let event = newest_event(&home);
     assert_eq!(event.evidence.first(), Some(&published.as_str().to_owned()));
+    assert_eq!(
+        event.evidence,
+        [published.as_str(), gamma.as_str(), alpha.as_str()],
+        "{event:?}"
+    );
+    assert_eq!(
+        event.parents,
+        [
+            knives::ledger::RecordedParent {
+                commit: gamma.to_string(),
+                branches: vec!["feat/gamma".to_owned()],
+            },
+            knives::ledger::RecordedParent {
+                commit: carrier.to_string(),
+                branches: vec!["integration earlier write (carrier, not a member)".to_owned()],
+            },
+        ],
+        "{event:?}"
+    );
+    assert!(records_member(&event, &gamma), "{event:?}");
+    assert!(records_member(&event, &alpha), "{event:?}");
+    assert!(event.loss_references.is_empty(), "{event:?}");
+    assert!(!event.text.contains("dropped"), "{event:?}");
+    assert!(
+        event
+            .text
+            .contains("; previous cut integration recorded 1 member(s); all carried"),
+        "{event:?}"
+    );
+    assert_eq!(event.text.matches("gamma.txt:2").count(), 1, "{event:?}");
+    assert!(
+        event.text.contains(&format!(
+            "; lost: gamma.txt:2 (feat/gamma@{}: 1 line(s), lost in {}); why lost: {reason}",
+            gamma.short(),
+            published.short()
+        )),
+        "{event:?}"
+    );
+}
+
+#[test]
+fn a_published_parent_loss_without_a_recorded_baseline_is_recorded_once() {
+    let (lab, home, published, gamma) = published_over_the_first_cut(|work| {
+        std::fs::write(work.join("gamma.txt"), "gamma one\n").expect("write gamma.txt");
+    });
+    let parents = release_parents(&lab, published.as_str());
+    std::fs::remove_dir_all(lab::ledger_path(home.path()))
+        .expect("forget only this fixture's ledger");
+    assert!(entries(&home).is_empty(), "fixture: no recorded baseline");
+    let before = s06_snapshot(&home, lab.work_path());
+
+    let refused = knives_release(&lab, &home, &["cut"]);
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    s06_unchanged(&before, (&home, lab.work_path()), "integration", &[]);
+    assert!(
+        out.contains("gamma.txt:2: added line lost ‹gamma two›"),
+        "{out}"
+    );
+    assert!(
+        out.contains("--allow-loss <reason> to record each lost line as lost"),
+        "{out}"
+    );
+    assert!(!out.contains("--allow-drop"), "{out}");
+
+    let reason = "review: gamma two left out";
+    let recorded = knives_release(&lab, &home, &["cut", "--allow-loss", reason]);
+    let out = both(&recorded);
+    assert!(went_ahead(&recorded), "{out}");
+    let lost_line = "gamma.txt:2: added line lost ‹gamma two›";
+    assert_eq!(out.matches(lost_line).count(), 1, "{out}");
+    assert!(
+        out.contains(&format!("{lost_line} (lost in {})", published.short())),
+        "{out}"
+    );
+    assert!(!out.contains("--allow-drop"), "{out}");
+    assert_eq!(entries(&home).len(), before.entries.len() + 1, "{out}");
+    let event = newest_event(&home);
+    let evidence: Vec<_> = std::iter::once(published.as_str())
+        .chain(parents.iter().map(CommitId::as_str))
+        .collect();
+    assert_eq!(event.evidence, evidence, "{event:?}");
+    let recorded_parents: Vec<_> = event
+        .parents
+        .iter()
+        .map(|parent| parent.commit.as_str())
+        .collect();
+    assert_eq!(
+        recorded_parents,
+        parents.iter().map(CommitId::as_str).collect::<Vec<_>>(),
+        "{event:?}"
+    );
+    for parent in &parents {
+        assert!(records_member(&event, parent), "{event:?}");
+    }
+    assert!(event.loss_references.is_empty(), "{event:?}");
+    assert!(!event.text.contains("dropped"), "{event:?}");
+    assert!(!event.text.contains("previous cut"), "{event:?}");
+    assert!(!event.text.contains("newest recorded write"), "{event:?}");
+    assert_eq!(event.text.matches("gamma.txt:2").count(), 1, "{event:?}");
     assert!(
         event.text.contains(&format!(
             "; lost: gamma.txt:2 (feat/gamma@{}: 1 line(s), lost in {}); why lost: {reason}",
@@ -8208,7 +8318,7 @@ fn assert_unproven_drop_before_fetch(
         &knives::jj::Repo,
         &knives::release_model::CompositionBaseline<'_>,
     ),
-    (e2, a): (&CommitId, &CommitId),
+    (e2, a, publish_ref): (&CommitId, &CommitId, &CommitId),
     (alpha, x): (&CommitId, &CommitId),
 ) {
     use knives::release_model::{LeftOut, RecordedWriteKind};
@@ -8229,8 +8339,8 @@ fn assert_unproven_drop_before_fetch(
     assert_eq!(
         opened
             .publish_ref("integration", "origin")
-            .expect("A's exact integration publication"),
-        Some(a.clone())
+            .expect("the live integration publication"),
+        Some(publish_ref.clone())
     );
     let listing = baseline.listing_write(x).expect("E2 lists feat/x");
     assert_eq!(listing.name, "integration");
@@ -8404,7 +8514,7 @@ fn an_unproven_drop_names_the_later_edit_that_left_the_member_out() {
     order_writes_by_history(&opened, &entry.release_scheme(), &mut active)
         .expect("integration's native active write order");
     let baseline = CompositionBaseline::read(&active, &entry, None);
-    assert_unproven_drop_before_fetch((&opened, &baseline), (&e2, &a), (&alpha, &x));
+    assert_unproven_drop_before_fetch((&opened, &baseline), (&e2, &a, &a), (&alpha, &x));
     let before = s06_snapshot(&home, &clone);
     let stated = [
         "cut",
@@ -8455,7 +8565,9 @@ fn an_unproven_drop_names_the_later_edit_that_left_the_member_out() {
 
 #[test]
 fn an_unproven_drop_does_not_repeat_a_given_loss_reason() {
-    let (lab, home, _, [_, _, _]) = older_include_over_a_kept_member(false);
+    use knives::release_model::{CompositionBaseline, order_writes_by_history};
+
+    let (lab, home, [_, e1], [alpha, _, _]) = older_include_over_a_kept_member(false);
     lab.branch("feat/x", "x.txt", "x\n");
     let x = commit_at(&lab, "feat/x");
     let included = knives_release(&lab, &home, &["include", "feat/x"]);
@@ -8464,6 +8576,7 @@ fn an_unproven_drop_does_not_repeat_a_given_loss_reason() {
         "fixture include: {}",
         both(&included)
     );
+    let e2 = commit_at(&lab, "integration");
     let dropped = knives_release(&lab, &home, &["drop", "feat/x", "--why", "withdrawn"]);
     assert!(dropped.status.success(), "fixture drop: {}", both(&dropped));
     let reference = recipe_publish(&lab, &home);
@@ -8479,17 +8592,32 @@ fn an_unproven_drop_does_not_repeat_a_given_loss_reason() {
         repo.resolve_commit(x.as_str()).is_err(),
         "fixture must not hold feat/x"
     );
-    let before = entries(&home);
+    let entry = s11_entry(&home);
+    let mut active = entries(&home);
+    order_writes_by_history(&repo, &entry.release_scheme(), &mut active)
+        .expect("integration's native active write order");
+    let baseline = CompositionBaseline::read(&active, &entry, None);
+    assert_unproven_drop_before_fetch((&repo, &baseline), (&e2, &reference, &target), (&alpha, &x));
+    let before = s06_snapshot(&home, &clone);
     let without = release_in(&lab, &home, &clone, &["cut", "--at", target.as_str()]);
     let without_text = both(&without);
-    assert_eq!(without.status.code(), Some(3), "{without_text}");
+    assert_unproven_drop_refusal(
+        (&without, &without_text),
+        (&e1, &e2, &x),
+        &["cut", "--at", target.as_str()],
+    );
+    s06_unchanged(&before, (&home, &clone), "integration", &[]);
     assert!(
         without_text.contains("nothing proves the drop"),
         "{without_text}"
     );
     assert!(without_text.contains("gamma two"), "{without_text}");
+    let loss_instruction = "--allow-loss <reason> to record each lost line as lost, giving the \
+                            review that judged the loss";
     assert!(
-        without_text.contains("re-run with --allow-loss"),
+        without_text
+            .lines()
+            .any(|line| line.contains("re-run with") && line.contains(loss_instruction)),
         "{without_text}"
     );
     let with = release_in(
@@ -8505,18 +8633,34 @@ fn an_unproven_drop_does_not_repeat_a_given_loss_reason() {
         ],
     );
     let with_text = both(&with);
-    assert_eq!(with.status.code(), Some(3), "{with_text}");
+    assert_unproven_drop_refusal(
+        (&with, &with_text),
+        (&e1, &e2, &x),
+        &["cut", "--at", target.as_str(), "--allow-loss"],
+    );
+    s06_unchanged(&before, (&home, &clone), "integration", &[]);
     assert!(with_text.contains("nothing proves the drop"), "{with_text}");
     assert!(with_text.contains("gamma two"), "{with_text}");
     assert!(
-        !with_text.contains("re-run with --allow-loss"),
+        with_text.contains("gamma.txt:2: added line lost ‹gamma two›"),
+        "{with_text}"
+    );
+    assert!(
+        with_text.contains("--allow-loss gives the reason for")
+            && with_text.contains("an unproven member drop still refuses"),
+        "{with_text}"
+    );
+    assert!(
+        !with_text
+            .lines()
+            .any(|line| line.contains("re-run with") && line.contains("--allow-loss")),
         "{with_text}"
     );
     assert!(
         !with_text.contains("the undecided fix still refuses"),
         "{with_text}"
     );
-    assert_eq!(entries(&home), before, "{with_text}");
+    assert_eq!(entries(&home), before.entries, "{with_text}");
 }
 
 /// W0, the first cut of `feat/alpha`, pushed; then `include feat/beta` and

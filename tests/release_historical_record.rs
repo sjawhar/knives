@@ -1542,12 +1542,41 @@ fn historical_unread_listing_reference(with_extra_loss: bool) {
     );
     let before = ledger_entries(&history.home);
     let bookmarks = lab::visible_commits_and_bookmarks(&clone);
+    let ledger_bytes = || {
+        let mut files: Vec<_> = Ledger::at(ledger_path(history.home.path()))
+            .entry_reads()
+            .expect("read ledger paths")
+            .into_iter()
+            .map(|(path, entry)| {
+                entry.expect("read ledger entry");
+                let bytes = std::fs::read(&path).expect("read encoded ledger bytes");
+                (path, bytes)
+            })
+            .collect();
+        files.sort_by(|left, right| left.0.cmp(&right.0));
+        files
+    };
+    let bytes_before = ledger_bytes();
+    let unchanged = || {
+        assert_eq!(
+            ledger_entries(&history.home),
+            before,
+            "refusal changed entries"
+        );
+        assert_eq!(ledger_bytes(), bytes_before, "refusal changed ledger bytes");
+        assert_eq!(
+            lab::visible_commits_and_bookmarks(&clone),
+            bookmarks,
+            "refusal changed visible commits or named refs"
+        );
+    };
     let output = lab::release_command(&history.lab, &history.home, ReleaseOutput::Text, &["cut"])
         .current_dir(&clone)
         .captured_output()
         .expect("cut with unread listing");
     let out = text(&output);
     assert_eq!(output.status.code(), Some(3), "{out}");
+    unchanged();
     assert!(
         out.contains(history.m1.short()) && out.contains(listing.short()),
         "{out}"
@@ -1581,15 +1610,28 @@ fn historical_unread_listing_reference(with_extra_loss: bool) {
         .expect("cut with unread listing and a loss reason");
         let with_reason_text = text(&with_reason);
         assert_eq!(with_reason.status.code(), Some(3), "{with_reason_text}");
+        unchanged();
         assert!(
             with_reason_text.contains(history.m1.short())
                 && with_reason_text.contains(listing.short())
                 && with_reason_text.contains("does not hold"),
             "{with_reason_text}"
         );
+        assert!(with_reason_text.contains("fetch"), "{with_reason_text}");
+        assert!(
+            with_reason_text.contains("--allow-loss gives the reason for")
+                && with_reason_text.contains("unread member evidence still refuses"),
+            "{with_reason_text}"
+        );
         assert!(with_reason_text.contains("m2 two"), "{with_reason_text}");
         assert!(
             !with_reason_text.contains("re-run with --allow-loss"),
+            "{with_reason_text}"
+        );
+        assert!(
+            !with_reason_text
+                .lines()
+                .any(|line| line.contains("re-run with") && line.contains("--allow-loss")),
             "{with_reason_text}"
         );
         assert!(
