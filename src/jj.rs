@@ -7061,6 +7061,57 @@ fn toml_string(value: &str) -> String {
     toml::Value::String(value.to_owned()).to_string()
 }
 
+/// The revset alias [`revset_file`] defines and callers pass to `-r`.
+const QUERY_ALIAS: &str = "knives_internal_query()";
+
+/// A temporary jj config file defining [`QUERY_ALIAS`] as `revset`, for
+/// `--config-file`: it keeps the revset out of argv, where Linux refuses any
+/// one argument over 131,072 bytes and callers such as `orphaned_commits`
+/// list thousands of commit ids, and leaves the repository's config
+/// untouched.
+fn revset_file(revset: &str) -> Result<tempfile::NamedTempFile, JjError> {
+    use std::io::Write as _;
+    let write_error = |error: std::io::Error| JjError::Process {
+        program: "write the revset file".to_owned(),
+        detail: error.to_string(),
+    };
+    let mut file = tempfile::NamedTempFile::new().map_err(write_error)?;
+    writeln!(
+        file,
+        "[revset-aliases]\n{} = {}",
+        toml_string(QUERY_ALIAS),
+        toml_string(revset)
+    )
+    .map_err(write_error)?;
+    Ok(file)
+}
+
+/// `jj log`'s output of the id of each commit `revset` holds, one per line,
+/// read in `repo` with `options` among jj's global options. The revset
+/// reaches jj in a [`revset_file`], which lives until jj exits.
+fn log_commit_ids(repo: &Path, options: &[&str], revset: &str) -> Result<String, JjError> {
+    let repo_path = path(repo);
+    let query_file = revset_file(revset)?;
+    let query_path = path(query_file.path());
+    let mut args = vec![
+        "--repository",
+        repo_path.as_str(),
+        "--ignore-working-copy",
+        "--config-file",
+        query_path.as_str(),
+    ];
+    args.extend_from_slice(options);
+    args.extend([
+        "log",
+        "--no-graph",
+        "-r",
+        QUERY_ALIAS,
+        "-T",
+        "commit_id ++ \"\\n\"",
+    ]);
+    command_args("jj", &args)
+}
+
 impl Repo {
     /// The first of `roots` that `::(immutable_heads() | root())` holds, as
     /// jj reads that rule read-only at the operation this reading is at, a
@@ -7085,7 +7136,6 @@ impl Repo {
         roots: &[JjCommitId],
         rule: Option<&str>,
     ) -> Result<Option<CommitId>, JjError> {
-        let repo_path = path(&self.path);
         let operation = self.repo.op_id().hex();
         let rule = rule.map(|rule| {
             format!(
@@ -7100,25 +7150,11 @@ impl Repo {
             .collect::<Vec<_>>()
             .join(" | ");
         let revset = format!("({roots}) & ::(immutable_heads() | root())");
-        let mut args = vec![
-            "--repository",
-            repo_path.as_str(),
-            "--ignore-working-copy",
-            "--at-operation",
-            operation.as_str(),
-        ];
+        let mut options = vec!["--at-operation", operation.as_str()];
         if let Some(rule) = &rule {
-            args.extend(["--config", rule.as_str()]);
+            options.extend(["--config", rule.as_str()]);
         }
-        args.extend([
-            "log",
-            "--no-graph",
-            "-r",
-            revset.as_str(),
-            "-T",
-            "commit_id ++ \"\\n\"",
-        ]);
-        Ok(command_args("jj", &args)?
+        Ok(log_commit_ids(&self.path, &options, &revset)?
             .lines()
             .map(str::trim)
             .find(|line| !line.is_empty())
@@ -7316,23 +7352,11 @@ fn guard_bookmark_motion(
 /// commit id in a revset resurrects it into the resolution (even through
 /// `all() & <id>`, verified); callers asking about visibility must list a
 /// visibility-scoped revset and test membership themselves.
+///
+/// The revset reaches jj as an alias in a temporary config file
+/// (`--config-file`), never in argv.
 pub fn commits_matching(repo: &Path, revset: &str) -> Result<Vec<CommitId>, JjError> {
-    let repo_path = path(repo);
-    let output = command(
-        "jj",
-        [
-            "--repository",
-            &repo_path,
-            "--ignore-working-copy",
-            "log",
-            "--no-graph",
-            "-r",
-            revset,
-            "-T",
-            "commit_id ++ \"\\n\"",
-        ],
-    )?;
-    Ok(output
+    Ok(log_commit_ids(repo, &[], revset)?
         .lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| CommitId::new(line.trim()))
@@ -8208,6 +8232,118 @@ mod tests {
     use crate::config::test_support::{EnvironmentGuard, environment_lock};
 
     const FAKE_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn immutable_root_past_the_argument_limit() {
+        use jj_lib::object_id::ObjectId as _;
+        let _lock = environment_lock();
+
+        let directory = tempfile::tempdir().expect("create repository directory");
+        let output = std::process::Command::new("jj")
+            .args(["git", "init", "--colocate"])
+            .current_dir(directory.path())
+            .output()
+            .expect("initialize jj repository");
+        assert!(output.status.success(), "{output:?}");
+        let repo = super::Repo::open(directory.path()).expect("open repository");
+        let root = super::JjCommitId::try_from_hex("0000000000000000000000000000000000000000")
+            .expect("root commit id");
+        let small = repo
+            .immutable_root(std::slice::from_ref(&root), None)
+            .expect("small immutable root query");
+        assert!(small.is_some(), "the root is immutable");
+        let roots = vec![root; 3_300];
+        assert!(roots.iter().map(|id| id.hex().len() + 3).sum::<usize>() > 131_072);
+        assert_eq!(
+            repo.immutable_root(&roots, None)
+                .expect("large immutable root query"),
+            small
+        );
+    }
+
+    #[test]
+    fn immutable_root_checks_distinct_roots_beyond_the_argument_limit() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        use jj_lib::object_id::ObjectId as _;
+
+        let _lock = environment_lock();
+        let directory = tempfile::tempdir().expect("create repository directory");
+        let init = Command::new("jj")
+            .args(["git", "init", "--colocate"])
+            .current_dir(directory.path())
+            .output()
+            .expect("initialize jj repository");
+        assert!(init.status.success(), "{init:?}");
+        let mut import = Command::new("git")
+            .arg("--git-dir")
+            .arg(directory.path().join(".git"))
+            .args(["fast-import", "--quiet"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start git fast-import");
+        {
+            let mut input = std::io::BufWriter::new(import.stdin.take().expect("import stdin"));
+            for index in 0..3_300 {
+                let message = format!("root {index}");
+                writeln!(
+                    input,
+                    "commit refs/heads/fixture-{index}\ncommitter Lab <lab@example.test> 1 +0000\ndata {}\n{message}\n",
+                    message.len()
+                )
+                .expect("write fixture commit");
+            }
+        }
+        let imported = import.wait_with_output().expect("finish git fast-import");
+        assert!(imported.status.success(), "{imported:?}");
+        let import = Command::new("jj")
+            .args(["git", "import"])
+            .current_dir(directory.path())
+            .output()
+            .expect("import bookmarks");
+        assert!(import.status.success(), "{import:?}");
+        let listing = Command::new("jj")
+            .args([
+                "--color=never",
+                "--ignore-working-copy",
+                "log",
+                "--no-graph",
+                "--limit",
+                "4000",
+                "-r",
+                "bookmarks()",
+                "-T",
+                "commit_id ++ \"\\n\"",
+            ])
+            .current_dir(directory.path())
+            .output()
+            .expect("list fixture commits");
+        assert!(listing.status.success(), "{listing:?}");
+        let mut roots: Vec<_> = String::from_utf8(listing.stdout)
+            .expect("UTF-8 commit ids")
+            .lines()
+            .map(|line| super::JjCommitId::try_from_hex(line).expect("commit id"))
+            .collect();
+        assert_eq!(roots.len(), 3_300);
+        assert!(roots.iter().map(|id| id.hex().len() + 3).sum::<usize>() > 131_072);
+        let repo = super::Repo::open(directory.path()).expect("open repository");
+        assert_eq!(
+            repo.immutable_root(&roots, Some("none()"))
+                .expect("mutable roots"),
+            None
+        );
+        roots.push(
+            super::JjCommitId::try_from_hex("0000000000000000000000000000000000000000")
+                .expect("root commit id"),
+        );
+        assert_eq!(
+            repo.immutable_root(&roots, Some("none()"))
+                .expect("immutable final root"),
+            Some(CommitId::new("0000000000000000000000000000000000000000"))
+        );
+    }
 
     /// Run one fetch through its normal command layer with fake `git` and `jj`
     /// binaries. Each fetch invocation fails with `stderr`, suffixed with
