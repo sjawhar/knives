@@ -7910,6 +7910,72 @@ fn an_unproven_drop_names_the_later_edit_that_left_the_member_out() {
     assert!(records_dropped(&event, &alpha), "{event:?}");
 }
 
+#[test]
+fn an_unproven_drop_does_not_repeat_a_given_loss_reason() {
+    let (lab, home, _, [_, _, _]) = older_include_over_a_kept_member(false);
+    lab.branch("feat/x", "x.txt", "x\n");
+    let x = commit_at(&lab, "feat/x");
+    let included = knives_release(&lab, &home, &["include", "feat/x"]);
+    assert!(
+        included.status.success(),
+        "fixture include: {}",
+        both(&included)
+    );
+    let dropped = knives_release(&lab, &home, &["drop", "feat/x", "--why", "withdrawn"]);
+    assert!(dropped.status.success(), "fixture drop: {}", both(&dropped));
+    let reference = recipe_publish(&lab, &home);
+    lab.branch("feat/control", "control.txt", "control\n");
+    let target = compose(&lab, &[reference.as_str(), "feat/control"], |work| {
+        std::fs::write(work.join("gamma.txt"), "gamma one\n").expect("delete gamma two");
+    });
+    assert_eq!(publish(&lab), target);
+    let clone = fresh_clone(&lab, "unproven-with-loss");
+    lab.push_branch("feat/x");
+    let repo = knives::jj::Repo::open(&clone).expect("open independent clone");
+    assert!(
+        repo.resolve_commit(x.as_str()).is_err(),
+        "fixture must not hold feat/x"
+    );
+    let before = entries(&home);
+    let without = release_in(&lab, &home, &clone, &["cut", "--at", target.as_str()]);
+    let without_text = both(&without);
+    assert_eq!(without.status.code(), Some(3), "{without_text}");
+    assert!(
+        without_text.contains("nothing proves the drop"),
+        "{without_text}"
+    );
+    assert!(without_text.contains("gamma two"), "{without_text}");
+    assert!(
+        without_text.contains("re-run with --allow-loss"),
+        "{without_text}"
+    );
+    let with = release_in(
+        &lab,
+        &home,
+        &clone,
+        &[
+            "cut",
+            "--at",
+            target.as_str(),
+            "--allow-loss",
+            "gamma two was withdrawn",
+        ],
+    );
+    let with_text = both(&with);
+    assert_eq!(with.status.code(), Some(3), "{with_text}");
+    assert!(with_text.contains("nothing proves the drop"), "{with_text}");
+    assert!(with_text.contains("gamma two"), "{with_text}");
+    assert!(
+        !with_text.contains("re-run with --allow-loss"),
+        "{with_text}"
+    );
+    assert!(
+        !with_text.contains("the undecided fix still refuses"),
+        "{with_text}"
+    );
+    assert_eq!(entries(&home), before, "{with_text}");
+}
+
 /// W0, the first cut of `feat/alpha`, pushed; then `include feat/beta` and
 /// releases.md's fast-forward recipe, which adopts A1 on W0 and pushes it,
 /// and A1 tagged: a published release whose one record is the recipe's
