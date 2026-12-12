@@ -706,7 +706,7 @@ const fn file_of(value: &Value) -> Option<(bool, &[u8])> {
 
 /// Whether `content` is not text, as git's `buffer_is_binary` reads it: its
 /// first 8000 bytes hold a NUL byte.
-fn is_binary(content: &[u8]) -> bool {
+pub(crate) fn is_binary(content: &[u8]) -> bool {
     content.iter().take(BINARY_PROBE).any(|&byte| byte == 0)
 }
 
