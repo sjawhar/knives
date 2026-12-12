@@ -8733,6 +8733,25 @@ mod tests {
     }
 
     #[test]
+    fn adjacency_reader_carries_a_hand_fix_that_deletes_a_line() {
+        let baseline = b"a\nobsolete\nspare\nanchor\nz\n";
+        let adopted = b"a\nspare\nfix\nanchor\nz\n";
+        let members = [(baseline.to_vec(), b"a\nobsolete\nspare\nz\n".to_vec())];
+        let options = crate::changelog_union::test_support::merge_options();
+        let check = |held: &[u8]| {
+            super::adjacency_fix(
+                (baseline, adopted, adopted, held),
+                (&members, &[0]),
+                &options,
+            )
+        };
+        assert!(check(b"a\nspare\nfix\nz\n"));
+        assert!(!check(b"a\nobsolete\nspare\nfix\nz\n"));
+        assert!(!check(b"a\nspare\nz\n"));
+        assert!(!check(b"a\nspare\nfix\nz\nforeign\n"));
+    }
+
+    #[test]
     fn adjacency_reader_refuses_a_failed_order_even_if_another_finishes() {
         let steps = [
             (b"a\n".to_vec(), b"b\n".to_vec()),
