@@ -7606,6 +7606,7 @@ mod tests {
                     name: "feat/a".to_owned(),
                 },
                 reference: None,
+                supersession: false,
                 lines: Vec::new(),
                 word_step_skipped: Vec::new(),
             }],
