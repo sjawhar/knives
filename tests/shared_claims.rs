@@ -29,6 +29,8 @@
 mod forge_shim;
 #[path = "common/lab.rs"]
 mod lab;
+#[path = "common/owned_shared_resume.rs"]
+mod owned_resume;
 
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt as _;
@@ -690,6 +692,10 @@ impl Gate {
             &bin.join("git"),
             &format!(
                 "#!/bin/sh\n\
+                 if [ -n \"$LAB_GIT_TRACE\" ]; then printf '%s\\n' begin \"$@\" end >> \"$LAB_GIT_TRACE\"; fi\n\
+                 if [ -n \"$LAB_FAIL_RESTORE\" ] && [ -e \"$LAB_FAIL_RESTORE\" ]; then\n\
+                 \x20 case \" $* \" in *\" update-ref \"*\"refs/knives/\"*) echo 'machine ref restoration refused by the test' >&2; exit 1;; esac\n\
+                 fi\n\
                  case \" $* \" in\n\
                  {pattern})\n\
                  \x20 if [ -n \"$LAB_PUSH_GATE\" ]; then\n\
@@ -868,6 +874,7 @@ fn start_refuses_a_branch_another_machine_holds() {
         Some(taken.commit.clone())
     );
 
+    lab::jj_workspace_add(&two.checkout, "feat-gamma", &two.workspace(BRANCH));
     // When: owner one starts the branch on machine two.
     let resumed = two.ran("owner-one", &["--text", "start", BRANCH, "--repo", "demo"]);
 
@@ -1107,6 +1114,7 @@ fn a_start_that_loses_to_its_own_owner_in_another_config_home_says_a_start_resum
     assert_eq!(two.claim(BRANCH), Value::Null);
     assert_eq!(two.machine_ref(), machine_ref);
 
+    lab::jj_workspace_add(&two.checkout, "feat-gamma", &two.workspace(BRANCH));
     // When: owner one starts the branch on machine two again, as it was
     // told.
     let again = two.tried("owner-one", &["--text", "start", BRANCH, "--repo", "demo"]);
@@ -3016,4 +3024,354 @@ fn a_claim_push_the_remote_hung_up_on_before_applying_it_leaves_the_branch_to_th
     assert_eq!(held.get("owner"), "owner-one");
     assert_eq!(shared.listed("machine-one"), one.entries());
     assert_eq!(one.entries().len(), 2);
+}
+
+#[test]
+fn a_same_owner_rebuilds_a_missing_shared_workspace() {
+    owned_resume::gr01("no_reason");
+}
+
+#[test]
+fn owned_shared_resume_gr01_origin_tip() {
+    owned_resume::gr01("origin_tip");
+}
+
+#[test]
+fn owned_shared_resume_gr01_publish_tip() {
+    owned_resume::gr01("publish_tip");
+}
+
+#[test]
+fn owned_shared_resume_gr01_newer_before_read() {
+    owned_resume::gr01("newer_before_read");
+}
+
+#[test]
+fn owned_shared_resume_gr01_legacy_place_absent() {
+    owned_resume::gr01("legacy_place_absent");
+}
+
+#[test]
+fn owned_shared_resume_gr01_new_member_release_base() {
+    owned_resume::gr01("new_member_release_base");
+}
+
+#[test]
+fn owned_shared_resume_gr01_new_member_trunk() {
+    owned_resume::gr01("new_member_trunk");
+}
+
+#[test]
+fn owned_shared_resume_gr01_divergent_tip() {
+    owned_resume::gr01("divergent_tip");
+}
+
+#[test]
+fn owned_shared_resume_gr01_fetch_failure() {
+    owned_resume::gr01("fetch_failure");
+}
+
+#[test]
+fn owned_shared_resume_gr02_absent_copy() {
+    owned_resume::gr02(false);
+}
+
+#[test]
+fn owned_shared_resume_gr02_stale_copy() {
+    owned_resume::gr02(true);
+}
+
+#[test]
+fn owned_shared_resume_gr03_other_owner() {
+    owned_resume::gr03(false);
+}
+
+#[test]
+fn owned_shared_resume_gr03_wrong_kind() {
+    owned_resume::gr03(true);
+}
+
+#[test]
+fn owned_shared_resume_gr04_reason() {
+    owned_resume::lease_race("owner-two", true);
+}
+
+#[test]
+fn owned_shared_resume_gr04_no_reason() {
+    owned_resume::lease_race("owner-two", false);
+}
+
+#[test]
+fn owned_shared_resume_gr05_reason() {
+    owned_resume::lease_race("owner-one", true);
+}
+
+#[test]
+fn owned_shared_resume_gr05_no_reason() {
+    owned_resume::lease_race("owner-one", false);
+}
+
+#[test]
+fn owned_shared_resume_gr06_reason() {
+    owned_resume::lease_race("released", true);
+}
+
+#[test]
+fn owned_shared_resume_gr06_no_reason() {
+    owned_resume::lease_race("released", false);
+}
+
+#[test]
+fn owned_shared_resume_gr07_take() {
+    owned_resume::gr07();
+}
+
+#[test]
+fn owned_shared_resume_gr08_record_absent() {
+    owned_resume::gr08("record_absent");
+}
+
+#[test]
+fn owned_shared_resume_gr08_record_empty() {
+    owned_resume::gr08("record_empty");
+}
+
+#[test]
+fn owned_shared_resume_gr08_record_malformed() {
+    owned_resume::gr08("record_malformed");
+}
+
+#[test]
+fn owned_shared_resume_gr08_wrong_type() {
+    owned_resume::gr08("wrong_type");
+}
+
+#[test]
+fn owned_shared_resume_gr08_bytes_65535() {
+    owned_resume::gr08("bytes_65535");
+}
+
+#[test]
+fn owned_shared_resume_gr08_bytes_65536() {
+    owned_resume::gr08("bytes_65536");
+}
+
+#[test]
+fn owned_shared_resume_gr08_bytes_65537() {
+    owned_resume::gr08("bytes_65537");
+}
+
+#[test]
+fn owned_shared_resume_gr09_read_failure() {
+    owned_resume::gr09(false);
+}
+
+#[test]
+fn owned_shared_resume_gr09_join_failure() {
+    owned_resume::gr09(true);
+}
+
+#[test]
+fn owned_shared_resume_gr10_state_unreadable() {
+    owned_resume::gr10("state_unreadable");
+}
+
+#[test]
+fn owned_shared_resume_gr10_state_malformed() {
+    owned_resume::gr10("state_malformed");
+}
+
+#[test]
+fn owned_shared_resume_gr10_ledger_unreadable() {
+    owned_resume::gr10("ledger_unreadable");
+}
+
+#[test]
+fn owned_shared_resume_gr11_equal_os_user() {
+    owned_resume::gr11(true);
+}
+
+#[test]
+fn owned_shared_resume_gr11_different_os_user() {
+    owned_resume::gr11(false);
+}
+
+#[test]
+fn owned_shared_resume_gr12_shared_legacy_local() {
+    owned_resume::gr12(true);
+}
+
+#[test]
+fn owned_shared_resume_gr12_unshared_local() {
+    owned_resume::gr12(false);
+}
+
+#[test]
+fn owned_shared_resume_gr13_conflicting_local() {
+    owned_resume::gr13();
+}
+
+#[test]
+fn owned_shared_resume_gr14_no_reason() {
+    owned_resume::gr14(false);
+}
+
+#[test]
+fn owned_shared_resume_gr14_reason() {
+    owned_resume::gr14(true);
+}
+
+#[test]
+fn owned_shared_resume_gr15_plain_directory() {
+    owned_resume::gr15("plain_directory");
+}
+
+#[test]
+fn owned_shared_resume_gr15_foreign_workspace() {
+    owned_resume::gr15("foreign_workspace");
+}
+
+#[test]
+fn owned_shared_resume_gr15_wrong_name_workspace() {
+    owned_resume::gr15("wrong_name_workspace");
+}
+
+#[test]
+fn owned_shared_resume_gr15_regular_file() {
+    owned_resume::gr15("regular_file");
+}
+
+#[test]
+fn owned_shared_resume_gr16_dangling_symlink() {
+    owned_resume::gr16("dangling_symlink");
+}
+
+#[test]
+fn owned_shared_resume_gr16_raced_file() {
+    owned_resume::gr16("raced_file");
+}
+
+#[test]
+fn owned_shared_resume_gr16_permission_denied() {
+    owned_resume::gr16("permission_denied");
+}
+
+#[test]
+fn owned_shared_resume_gr16_not_a_directory() {
+    owned_resume::gr16("not_a_directory");
+}
+
+#[test]
+fn owned_shared_resume_gr16_symlink_loop() {
+    owned_resume::gr16("symlink_loop");
+}
+
+#[test]
+fn owned_shared_resume_gr17_recorded_old_root() {
+    owned_resume::gr17();
+}
+
+#[test]
+fn owned_shared_resume_gr18_jj_registration() {
+    owned_resume::gr18("jj_registration");
+}
+
+#[test]
+fn owned_shared_resume_gr18_prunable_git() {
+    owned_resume::gr18("prunable_git");
+}
+
+#[test]
+fn owned_shared_resume_gr18_locked_git() {
+    owned_resume::gr18("locked_git");
+}
+
+#[test]
+fn owned_shared_resume_gr19_before_publication() {
+    owned_resume::gr19(false);
+}
+
+#[test]
+fn owned_shared_resume_gr19_after_publication() {
+    owned_resume::gr19(true);
+}
+
+#[test]
+fn owned_shared_resume_gr20_not_applied() {
+    owned_resume::gr20(false);
+}
+
+#[test]
+fn owned_shared_resume_gr20_restore_failure() {
+    owned_resume::gr20(true);
+}
+
+#[test]
+fn owned_shared_resume_gr21_unknown() {
+    owned_resume::gr21();
+}
+
+#[test]
+fn owned_shared_resume_gr22_reconciled_landed() {
+    owned_resume::gr22();
+}
+
+#[test]
+fn owned_shared_resume_gr23_creation_failure() {
+    owned_resume::postwrite(false, false, false);
+}
+
+#[test]
+fn owned_shared_resume_gr24_state_lock_failure() {
+    owned_resume::postwrite(true, false, false);
+}
+
+#[test]
+fn owned_shared_resume_gr24_local_claim_moved() {
+    owned_resume::postwrite(true, true, false);
+}
+
+#[test]
+fn owned_shared_resume_gr25_new_owner_creation_failure() {
+    owned_resume::postwrite(false, false, true);
+}
+
+#[test]
+fn owned_shared_resume_gr26_new_owner_save_failure() {
+    owned_resume::postwrite(true, false, true);
+}
+
+#[test]
+fn owned_shared_resume_gr27_take_success() {
+    owned_resume::gr27("take_success");
+}
+
+#[test]
+fn owned_shared_resume_gr27_take_failure() {
+    owned_resume::gr27("take_failure");
+}
+
+#[test]
+fn owned_shared_resume_gr27_force_own() {
+    owned_resume::gr27("force_own");
+}
+
+#[test]
+fn owned_shared_resume_gr27_seize_other() {
+    owned_resume::gr27("seize_other");
+}
+
+#[test]
+fn owned_shared_resume_gr27_seize_failure() {
+    owned_resume::gr27("seize_failure");
+}
+
+#[test]
+fn owned_shared_resume_gr27_local_resume() {
+    owned_resume::gr27("local_resume");
+}
+
+#[test]
+fn owned_shared_resume_gr28_other_targets() {
+    owned_resume::gr28();
 }

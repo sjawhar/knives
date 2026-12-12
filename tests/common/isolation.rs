@@ -146,6 +146,8 @@ fn kept(name: &OsStr) -> bool {
         name,
         "TMPDIR"
             | "TERM"
+            | "KNIVES_NATIVE_EVIDENCE"
+            | "KNIVES_FROZEN_CLIENT"
             | "LLVM_PROFILE_FILE"
             | "LD_LIBRARY_PATH"
             | "DYLD_LIBRARY_PATH"
