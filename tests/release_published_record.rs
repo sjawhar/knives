@@ -8664,35 +8664,45 @@ fn the_real_f9f5_cut_refuses_an_unproved_synthetic_baseline() {
     assert!(both(&output).contains("undecided"), "{}", both(&output));
 }
 
-#[test]
-fn a_graph_certified_member_base_carries_the_unique_hand_fix() {
-    use knives::jj::{self, ReferenceHold, ResolutionBaseline, Undecided};
-    let lab = Lab::new();
-    let root = commit_at(&lab, "main@origin");
+/// A graph-certified hand fix: the adopt inserts `fix` after `a` in
+/// `notes.txt`, the one member deletes `b` from the same base commit, and the
+/// cut holds both. The member base is the adopt's recorded baseline commit,
+/// and no member order merges cleanly. The adopt, the member, the cut and
+/// their shared base.
+fn graph_certified_hand_fix(lab: &Lab) -> [CommitId; 4] {
+    let root = commit_at(lab, "main@origin");
     let base = commit_files(
-        &lab,
+        lab,
         "proof/base",
         root.as_str(),
         &[("notes.txt", "a\nb\nc\nd\n")],
     );
     let adopt = commit_files(
-        &lab,
+        lab,
         "proof/adopt",
         base.as_str(),
         &[("notes.txt", "a\nfix\nb\nc\nd\n")],
     );
     let member = commit_files(
-        &lab,
+        lab,
         "proof/member",
         base.as_str(),
         &[("notes.txt", "a\nc\nd\n")],
     );
     let held = commit_files(
-        &lab,
+        lab,
         "proof/cut",
         base.as_str(),
         &[("notes.txt", "a\nfix\nc\nd\n")],
     );
+    [adopt, member, held, base]
+}
+
+#[test]
+fn a_graph_certified_member_base_carries_the_unique_hand_fix() {
+    use knives::jj::{self, ReferenceHold, ResolutionBaseline, Undecided};
+    let lab = Lab::new();
+    let [adopt, member, held, base] = graph_certified_hand_fix(&lab);
     let repo = jj::Repo::open(lab.work_path()).expect("open repo");
     let members = [("proof/member".to_owned(), member)];
     let ordinary = repo
@@ -8969,42 +8979,35 @@ fn a_cut_with_an_unexpected_executable_mode_is_not_proved() {
     use std::os::unix::fs::PermissionsExt as _;
 
     use knives::jj::{ReferenceHold, ResolutionBaseline, Undecided};
-    const PATH: &str = "packages/coding-agent/CHANGELOG.md";
-    let cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
-    let history = hand_fix_f9_case((&cut, false));
-    let members = [("feat/gamma".to_owned(), history.member)];
-    let input = (
-        PATH,
-        (
-            &history.adopt,
-            ResolutionBaseline::Written(&history.before_adopt),
-        ),
-    );
-    let repo = knives::jj::Repo::open(history.lab.work_path()).expect("open fixture");
-    assert!(matches!(
-        repo.cut_reference_hold(&history.cut, (&history.reference, &members), input),
-        Ok(ReferenceHold::Carried)
-    ));
-    history
-        .lab
-        .jj_work(["new", "-r", history.cut.as_str(), "-m", "different mode"]);
+    const PATH: &str = "notes.txt";
+    let lab = Lab::new();
+    let [adopt, member, held, base] = graph_certified_hand_fix(&lab);
+    let members = [("proof/member".to_owned(), member)];
+    let input = (PATH, (&adopt, ResolutionBaseline::Written(&base)));
+    let repo = knives::jj::Repo::open(lab.work_path()).expect("open fixture");
+    let carried = repo
+        .cut_reference_hold(&held, (&adopt, &members), input)
+        .expect("read same-mode cut");
+    assert!(matches!(carried, ReferenceHold::Carried), "{carried:?}");
+    lab.jj_work(["new", "-r", held.as_str(), "-m", "different mode"]);
     std::fs::set_permissions(
-        history.lab.work_path().join(PATH),
+        lab.work_path().join(PATH),
         std::fs::Permissions::from_mode(0o755),
     )
     .expect("change executable bit");
-    history
-        .lab
-        .jj_work(["bookmark", "create", "mode-fixture", "-r", "@"]);
-    history.lab.jj_work(["new", "-r", "main@origin"]);
-    let mode_cut = commit_at(&history.lab, "mode-fixture");
-    let repo = knives::jj::Repo::open(history.lab.work_path()).expect("reopen fixture");
-    let held = repo
-        .cut_reference_hold(&mode_cut, (&history.reference, &members), input)
+    lab.jj_work(["bookmark", "create", "mode-fixture", "-r", "@"]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let mode_cut = commit_at(&lab, "mode-fixture");
+    let repo = knives::jj::Repo::open(lab.work_path()).expect("reopen fixture");
+    let changed = repo
+        .cut_reference_hold(&mode_cut, (&adopt, &members), input)
         .expect("read changed mode");
     assert!(
-        matches!(held, ReferenceHold::Undecided(Undecided::NoCleanOrder(_))),
-        "{held:?}"
+        matches!(
+            changed,
+            ReferenceHold::Undecided(Undecided::NoCleanOrder(_))
+        ),
+        "{changed:?}"
     );
 }
 

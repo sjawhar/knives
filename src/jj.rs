@@ -8761,7 +8761,7 @@ mod tests {
     }
 
     #[test]
-    fn insertion_fix_survives_each_distinct_member_deletion_only_in_the_exact_file() {
+    fn adjacent_member_deletions_that_remove_each_others_context_remain_undecided() {
         let baseline = b"a\nb\nc\nd\n";
         let adopted = b"a\nfix\nb\nc\nd\n";
         let members = [
@@ -8775,7 +8775,7 @@ mod tests {
                 true,
             )
         };
-        assert!(check(b"a\nfix\nd\n"));
+        assert!(!check(b"a\nfix\nd\n"));
         assert!(!check(b"a\nd\n"));
         assert!(!check(b"a\nfix\nforeign\nd\n"));
     }
