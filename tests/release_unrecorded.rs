@@ -2004,16 +2004,16 @@ fn a_hand_edit_pushed_and_then_tagged_is_named_for_adopt_and_then_cut() {
     );
 }
 
-#[test]
-fn a_fresh_clone_after_two_unadopted_pushes_is_unchecked_then_adopted_then_checked() {
-    // Given (q15): a fixed release cut (W1), re-signed and pushed (F1), a
-    // member included (W2), fast-forwarded and pushed (F2), all without
-    // adopt; a fresh clone holding F1 and F2 but neither write.
+/// W1 cut, rewritten and pushed as F1, then W2 including gamma,
+/// fast-forwarded and pushed as F2, without adopting either rewrite.
+/// Returns an independent lab and home, its second clone, and [W1, F1, W2, F2].
+fn two_unadopted_pushes() -> (Lab, tempfile::TempDir, PathBuf, [CommitId; 4]) {
     let lab = Lab::new();
     lab.branch("feat/alpha", "alpha.txt", "alpha\n");
     step_off_onto_trunk(&lab);
     let home = fixed_home(&lab);
     release_ran(&lab, &home, &["cut"]);
+    let first_write = commit_at(&lab, FIXED);
     lab.jj_work([
         "metaedit",
         "--force-rewrite",
@@ -2022,37 +2022,245 @@ fn a_fresh_clone_after_two_unadopted_pushes_is_unchecked_then_adopted_then_check
         FIXED,
     ]);
     lab.push_branch(FIXED);
+    let first_pushed = commit_at(&lab, FIXED);
     lab.branch("feat/gamma", "gamma.txt", "gamma\n");
     step_off_onto_trunk(&lab);
     release_ran(&lab, &home, &["include", "feat/gamma"]);
-    fast_forward(&lab, FIXED);
+    let second_write = fast_forward(&lab, FIXED);
     lab.push_branch(FIXED);
+    let pushed = commit_at(&lab, FIXED);
     let second = second_clone(&lab);
     lab.jj_at(&second, ["bookmark", "track", "integration@origin"]);
-    let pushed = commit_in(&second, FIXED);
+    assert_eq!(commit_in(&second, FIXED), pushed);
+    let opened = Repo::open(&second).expect("open fresh fixed-release clone");
+    for held in [&first_pushed, &pushed] {
+        assert_eq!(
+            opened.held_commit(held.as_str()).expect("published commit"),
+            Some(held.clone())
+        );
+    }
+    for absent in [&first_write, &second_write] {
+        assert_eq!(
+            opened
+                .held_commit(absent.as_str())
+                .expect("unadopted write"),
+            None
+        );
+    }
+    (
+        lab,
+        home,
+        second,
+        [first_write, first_pushed, second_write, pushed],
+    )
+}
+
+/// Assert the native active write order and each write's exact member identities.
+fn assert_fixed_history(
+    lab: &Lab,
+    home: &tempfile::TempDir,
+    dir: &Path,
+    expected: &[(&CommitId, &[&CommitId])],
+) -> Vec<Entry> {
+    let opened = Repo::open(dir).expect("open fixed-release history");
+    let entry = lab.repo_entry_with_release_branch(FIXED);
+    let mut entries = ledger_entries(home);
+    knives::release_model::order_writes_by_history(&opened, &entry.release_scheme(), &mut entries)
+        .expect("native fixed-release write order");
+    let baseline = knives::release_model::CompositionBaseline::read(&entries, &entry, None);
+    assert_eq!(
+        baseline.writes.len(),
+        expected.len(),
+        "{:?}",
+        baseline.writes
+    );
+    for (write, (commit, members)) in baseline.writes.iter().zip(expected) {
+        assert_eq!(&write.commit, *commit, "{write:?}");
+        assert_eq!(write.members.len(), members.len(), "{write:?}");
+        assert!(
+            members.iter().all(|member| write.members.contains(member)),
+            "{write:?} must list exactly {members:?}"
+        );
+    }
+    entries
+}
+
+#[test]
+fn a_fresh_clone_after_two_unadopted_pushes_is_unchecked_then_adopted_then_checked() {
+    // The unchecked include and the checked adoption use separate labs and ledgers.
+    {
+        let (lab, home, second, [first, _, write, _]) = two_unadopted_pushes();
+        let alpha = commit_at(&lab, "feat/alpha");
+        let gamma = commit_at(&lab, "feat/gamma");
+        branch_in(&lab, &second, "feat/delta");
+        let delta = commit_in(&second, "feat/delta");
+        let out = ok_in(&lab, &home, &second, &["include", "feat/delta"]);
+        assert_unchecked(&out, (FIXED, FIXED), &home, Why::WriteAbsent);
+        let included = commit_in(&second, FIXED);
+        assert_fixed_history(
+            &lab,
+            &home,
+            &second,
+            &[
+                (&included, &[&alpha, &gamma, &delta]),
+                (&write, &[&alpha, &gamma]),
+                (&first, &[&alpha]),
+            ],
+        );
+    }
+    {
+        let (lab, home, second, [first, _, write, pushed]) = two_unadopted_pushes();
+        let alpha = commit_at(&lab, "feat/alpha");
+        let gamma = commit_at(&lab, "feat/gamma");
+        branch_in(&lab, &second, "feat/eps");
+        let eps = commit_in(&second, "feat/eps");
+        let out = ok_in(&lab, &home, &second, &["adopt"]);
+        assert!(
+            out.contains(&format!("adopted {} as the newest write", pushed.short())),
+            "{out}"
+        );
+        let included = ok_in(&lab, &home, &second, &["include", "feat/eps"]);
+        assert!(!included.contains("could not check"), "{included}");
+        let edit = commit_in(&second, FIXED);
+        assert_fixed_history(
+            &lab,
+            &home,
+            &second,
+            &[
+                (&edit, &[&alpha, &gamma, &eps]),
+                (&pushed, &[&alpha, &gamma]),
+                (&write, &[&alpha, &gamma]),
+                (&first, &[&alpha]),
+            ],
+        );
+        let before = ledger_entries(&home);
+        let cut = ok_in(&lab, &home, &second, &["cut"]);
+        assert!(!cut.contains("could not check"), "{cut}");
+        assert_eq!(ledger_entries(&home).len(), before.len() + 1, "{cut}");
+        let event = newest_event(&home, FIXED);
+        assert_eq!(
+            knives::release_model::recorded_write(&event, FIXED)
+                .expect("the new Cut event")
+                .kind,
+            knives::release_model::RecordedWriteKind::Cut,
+            "{event:?}"
+        );
+        let cut_commit = commit_in(&second, FIXED);
+        assert_fixed_history(
+            &lab,
+            &home,
+            &second,
+            &[
+                (&cut_commit, &[&alpha, &gamma, &eps]),
+                (&edit, &[&alpha, &gamma, &eps]),
+                (&pushed, &[&alpha, &gamma]),
+                (&write, &[&alpha, &gamma]),
+                (&first, &[&alpha]),
+            ],
+        );
+    }
+}
+
+/// Prove that an omitted member belongs only to a qualified earlier write,
+/// not either of the two records the cut is held against.
+fn assert_earlier_fixed_obligation(
+    lab: &Lab,
+    dir: &Path,
+    entries: &[Entry],
+    (member, write, published): (&CommitId, &CommitId, &CommitId),
+) {
+    let opened = Repo::open(dir).expect("open mixed-ledger reader");
+    let entry = lab.repo_entry_with_release_branch(FIXED);
+    let baseline = knives::release_model::CompositionBaseline::read(entries, &entry, None);
+    for held in [
+        baseline.previous_cut.as_ref().expect("previous Cut"),
+        baseline.newest_write.as_ref().expect("newest Eps edit"),
+    ] {
+        assert!(!held.members.contains(member), "{held:?}");
+    }
+    assert!(!baseline.members().any(|held| held == member));
+    let listing = baseline.listing_write(member).expect("E_D lists Delta");
+    assert_eq!(listing.commit, *write);
+    assert!(listing.members.contains(member));
+    assert_eq!(listing.kind, knives::release_model::RecordedWriteKind::Edit);
+    assert_eq!(
+        opened.held_commit(write.as_str()).expect("absent E_D"),
+        None
+    );
+    assert_eq!(
+        opened.held_commit(published.as_str()).expect("held F2"),
+        Some(published.clone())
+    );
+    let (obligations, proofs) = baseline
+        .superseded_obligations(&opened, |_| Ok(true))
+        .expect("Delta is an additional earlier-write obligation");
+    assert_eq!(obligations.as_slice(), std::slice::from_ref(member));
+    assert_eq!(proofs.len(), 1, "{proofs:?}");
+    let proof = proofs.first().expect("E_D's qualification");
+    assert_eq!(proof.release, FIXED);
+    assert_eq!(proof.write, *write);
+    assert_eq!(proof.published, *published);
+}
+
+#[test]
+fn a_cut_attributes_an_unchecked_other_clones_member_to_an_earlier_recorded_write() {
+    // Keep the original shared-ledger sequence: Delta's unchecked E_D,
+    // then a third clone adopting F2 and including Eps without Delta.
+    let (lab, home, second, [first, _, write, pushed]) = two_unadopted_pushes();
+    let alpha = commit_at(&lab, "feat/alpha");
+    let gamma = commit_at(&lab, "feat/gamma");
     branch_in(&lab, &second, "feat/delta");
-
-    // When: the clone includes.
+    let delta = commit_in(&second, "feat/delta");
     let out = ok_in(&lab, &home, &second, &["include", "feat/delta"]);
-
-    // Then: unchecked, not refused: the include it copies is absent.
     assert_unchecked(&out, (FIXED, FIXED), &home, Why::WriteAbsent);
-
-    // When: a second fresh clone adopts F2 first, then includes and cuts.
+    let delta_edit = commit_in(&second, FIXED);
     let third = fresh_clone(&lab, "third");
     lab.jj_at(&third, ["bookmark", "track", "integration@origin"]);
     branch_in(&lab, &third, "feat/eps");
-    let out = ok_in(&lab, &home, &third, &["adopt"]);
+    let eps = commit_in(&third, "feat/eps");
+    let adopted = ok_in(&lab, &home, &third, &["adopt"]);
     assert!(
-        out.contains(&format!("adopted {} as the newest write", pushed.short())),
-        "{out}"
+        adopted.contains(&format!("adopted {} as the newest write", pushed.short())),
+        "{adopted}"
     );
     let included = ok_in(&lab, &home, &third, &["include", "feat/eps"]);
-    let cut = ok_in(&lab, &home, &third, &["cut"]);
-
-    // Then: both are checked.
     assert!(!included.contains("could not check"), "{included}");
-    assert!(!cut.contains("could not check"), "{cut}");
+    let eps_edit = commit_in(&third, FIXED);
+    let active = assert_fixed_history(
+        &lab,
+        &home,
+        &third,
+        &[
+            (&eps_edit, &[&alpha, &gamma, &eps]),
+            (&pushed, &[&alpha, &gamma]),
+            (&delta_edit, &[&alpha, &gamma, &delta]),
+            (&write, &[&alpha, &gamma]),
+            (&first, &[&alpha]),
+        ],
+    );
+    assert_earlier_fixed_obligation(&lab, &third, &active, (&delta, &delta_edit, &pushed));
+    let before = ledger_entries(&home);
+    let names = lab::visible_commits_and_bookmarks(&third).1;
+    let refused = release_in(&lab, &home, &third, &["cut"]);
+    let out = text(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert_eq!(ledger_entries(&home), before, "{out}");
+    assert_eq!(lab::visible_commits_and_bookmarks(&third).1, names, "{out}");
+    assert!(out.contains("--allow-drop"), "{out}");
+    let source = out
+        .lines()
+        .zip(out.lines().skip(1))
+        .find_map(|(heading, member)| {
+            (heading.contains("refusing") && member.contains(delta.short())).then_some(heading)
+        })
+        .expect("the refusal must name Delta under its source");
+    assert!(source.contains("earlier recorded write"), "{out}");
+    assert!(!source.contains("newest"), "{out}");
+    assert!(
+        !out.lines()
+            .any(|line| { line.contains("jj bookmark set") && line.contains(eps_edit.short()) }),
+        "moving to Eps cannot restore Delta: {out}"
+    );
 }
 
 /// Alpha and beta conflicting on one file, cut in the work checkout and

@@ -28413,14 +28413,37 @@ fn s17_sub_no_cut_edit_only() {
         out.contains(native.member.short()) && out.contains("--allow-drop"),
         "{out}"
     );
+    let source = out
+        .lines()
+        .zip(out.lines().skip(1))
+        .find_map(|(heading, member)| {
+            (heading.contains("refusing") && member.contains(native.member.short()))
+                .then_some(heading)
+        })
+        .expect("the refusal must name M under its source");
+    assert!(source.contains("earlier recorded write"), "{out}");
+    assert!(!source.contains("newest"), "{out}");
     let allowed = s10_run(&fixture, &["cut", "--allow-drop", native.member.as_str()]);
     let out = both(&allowed);
     assert!(went_ahead(&allowed), "{out}");
+    let source = out
+        .lines()
+        .find(|line| line.contains("--allow-drop:") && line.contains(native.member.short()))
+        .expect("the allowed drop must name M and its source");
+    assert!(source.contains("earlier recorded write"), "{out}");
+    assert!(!source.contains("newest"), "{out}");
     let after = entries(&native.home);
     assert_eq!(&after[..before.len()], before.as_slice());
     assert_eq!(after.len(), before.len() + 1, "{out}");
     let event = after.last().expect("the ordinary drop Cut event");
     assert!(records_dropped(event, &native.member), "{event:?}");
+    let dropped = event
+        .text
+        .split("; ")
+        .find(|clause| clause.starts_with("dropped") && clause.contains(native.member.short()))
+        .expect("the Cut must persist M's drop and its source");
+    assert!(dropped.contains("earlier recorded write"), "{event:?}");
+    assert!(!dropped.contains("newest"), "{event:?}");
     assert!(!records_lost(event, &native.member), "{event:?}");
     assert_eq!(event.loss_references, [] as [String; 0]);
     assert_eq!(
