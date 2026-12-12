@@ -15464,7 +15464,11 @@ fn s03_traced(
     home: &tempfile::TempDir,
     binary: &std::path::Path,
     directory: &std::path::Path,
-) -> (std::process::Output, Vec<Vec<String>>) {
+) -> (
+    std::io::Result<std::process::Output>,
+    Vec<Vec<String>>,
+    Vec<String>,
+) {
     use std::os::unix::fs::PermissionsExt as _;
     let trace = tempfile::Builder::new()
         .prefix("s03-argv-")
@@ -15476,7 +15480,7 @@ fn s03_traced(
         let real = lab::on_path(tool);
         let script = trace.path().join(tool);
         std::fs::write(&script, format!(
-            "#!/bin/sh\nprintf '%s\\000' '{tool}' \"$@\" '' >> \"$S03_ARGV_LOG\"\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\nprintf '%s\\000' \"$#\" '{tool}' \"$@\" >> \"$S03_ARGV_LOG\"\nexec '{}' \"$@\"\n",
             real.display(),
         )).expect("write forwarding argv logger");
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
@@ -15496,51 +15500,135 @@ fn s03_traced(
         .current_dir(directory)
         .env("PATH", path)
         .env("S03_ARGV_LOG", &log);
-    let output = command
-        .output()
-        .expect("measure only the knives invocation");
-    supersession_output(&["cut", EVIDENCE_NEXT], &output);
+    let argv = command
+        .get_args()
+        .map(|arg| arg.to_str().expect("fixture argv").to_owned())
+        .collect();
+    let output = command.output();
     let bytes = std::fs::read(log).expect("captured argv bytes");
+    let text = std::str::from_utf8(&bytes).expect("fixture argv is UTF-8");
+    let mut arguments = text.split_terminator('\0');
     let mut calls = Vec::new();
-    let mut call = Vec::new();
-    for argument in bytes.split(|byte| *byte == 0) {
-        if argument.is_empty() {
-            if !call.is_empty() {
-                calls.push(std::mem::take(&mut call));
-            }
-        } else {
-            call.push(String::from_utf8(argument.to_vec()).expect("fixture argv is UTF-8"));
-        }
+    while let Some(count) = arguments.next() {
+        let count = count.parse::<usize>().expect("captured argument count");
+        let call: Vec<_> = arguments
+            .by_ref()
+            .take(count + 1)
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(call.len(), count + 1, "complete NUL-delimited argv receipt");
+        calls.push(call);
     }
-    assert_eq!(
-        call,
-        [] as [String; 0],
-        "complete NUL-delimited argv receipt"
-    );
-    (output, calls)
+    (output, calls, argv)
 }
 
-fn s03_normalized(
-    calls: &[Vec<String>],
-    lab: &Lab,
-    identities: &[(String, CommitId)],
-) -> Vec<Vec<String>> {
+fn s03_normalized(calls: &[Vec<String>], mapping: &[(String, String)]) -> Vec<Vec<String>> {
     calls
         .iter()
         .map(|call| {
             call.iter()
                 .map(|argument| {
-                    let mut normalized =
-                        argument.replace(&lab.temp_path().display().to_string(), "$LAB");
-                    for (name, commit) in identities {
-                        normalized = normalized.replace(commit.as_str(), name);
-                        normalized = normalized.replace(commit.short(), name);
-                    }
-                    normalized
+                    mapping.iter().fold(argument.clone(), |value, (raw, name)| {
+                        value.replace(raw.as_str(), name)
+                    })
                 })
                 .collect()
         })
         .collect()
+}
+
+fn s03_mapping(lab: &Lab, identities: &[(String, CommitId)]) -> Vec<(String, String)> {
+    let mut mapping = vec![(lab.temp_path().display().to_string(), "$LAB".to_owned())];
+    for (name, commit) in identities {
+        mapping.push((commit.as_str().to_owned(), name.clone()));
+        mapping.push((commit.short().to_owned(), name.clone()));
+    }
+    mapping
+}
+
+fn s03_source_sha(key: &str) -> String {
+    let source = std::env::var(key).expect(key);
+    assert!(
+        source.len() == 40
+            && source
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+        "{key} must contain exactly 40 lowercase hexadecimal characters"
+    );
+    source
+}
+
+fn s03_binary(path: &std::path::Path) -> std::path::PathBuf {
+    assert!(!path.as_os_str().is_empty(), "S3 binary path is empty");
+    let canonical = path
+        .canonicalize()
+        .unwrap_or_else(|error| panic!("S3 binary {}: {error}", path.display()));
+    assert!(
+        canonical.is_file(),
+        "S3 binary is not a file: {canonical:?}"
+    );
+    canonical
+}
+
+fn s03_state(fixture: &AbsentCutLab) -> serde_json::Value {
+    serde_json::json!({
+        "ledger_entries": entries(&fixture.home),
+        "named_bookmarks": lab::visible_commits_and_bookmarks(fixture.lab.work_path()).1,
+    })
+}
+
+#[derive(Debug)]
+struct S03Measured {
+    output: std::io::Result<std::process::Output>,
+    receipt: serde_json::Value,
+}
+
+fn s03_measure(
+    fixture: &AbsentCutLab,
+    identity: (&str, &std::path::Path, &str),
+    mapping: &[(String, String)],
+) -> S03Measured {
+    let (label, binary, source) = identity;
+    let digest = lab::historical_capture::file_sha256(binary)
+        .unwrap_or_else(|error| panic!("S3 binary {}: {error}", binary.display()));
+    let before = s03_state(fixture);
+    let (output, calls, argv) =
+        s03_traced(&fixture.lab, &fixture.home, binary, fixture.lab.work_path());
+    let digest_after = lab::historical_capture::file_sha256(binary);
+    let after = s03_state(fixture);
+    let measured = output.as_ref().ok();
+    let receipt = serde_json::json!({
+        "schema": 1,
+        "label": label,
+        "source_sha": source,
+        "binary": {
+            "path": binary,
+            "sha256": digest,
+            "sha256_after": digest_after.as_ref().ok(),
+            "hash_error": digest_after.as_ref().err().map(ToString::to_string),
+        },
+        "invocation": {
+            "cwd": fixture.lab.work_path(),
+            "argv": argv,
+        },
+        "exit_code": measured.and_then(|value| value.status.code()),
+        "exit_signal": measured.and_then(|value| {
+            std::os::unix::process::ExitStatusExt::signal(&value.status)
+        }),
+        "spawn_error": output.as_ref().err().map(ToString::to_string),
+        "stdout": measured.map(|value| &value.stdout),
+        "stderr": measured.map(|value| &value.stderr),
+        "raw_calls": calls,
+        "normalized_calls": s03_normalized(&calls, mapping),
+        "normalization": mapping,
+        "before": before,
+        "after": after,
+    });
+    println!(
+        "S3_RECEIPT_{label}_BEGIN\n{}\nS3_RECEIPT_{label}_END",
+        serde_json::to_string(&receipt).expect("complete S3 measured receipt")
+    );
+    S03Measured { output, receipt }
 }
 
 fn s03_held_reference(fixture: &AbsentCutLab) -> CommitId {
@@ -15593,68 +15681,94 @@ fn s03_held_reference(fixture: &AbsentCutLab) -> CommitId {
     subject
 }
 
-fn s03_held_listing() {
+fn s03_held_listing(binaries: Option<(&std::path::Path, &str, &std::path::Path, &str)>) {
     let fixture = absent_cut_lab(false);
     let subject = s03_held_reference(&fixture);
-    let directory = fixture.lab.work_path();
-    let before = entries(&fixture.home);
-    let names = lab::visible_commits_and_bookmarks(directory).1;
     let identities = s03_identities(&fixture, &subject);
+    let mapping = s03_mapping(&fixture.lab, &identities);
     s02_capture(
         &fixture.lab,
         &fixture.home,
-        directory,
+        fixture.lab.work_path(),
         &[&fixture.listing, &fixture.held, &fixture.old, &subject],
     );
-    let control = std::env::var_os("KNIVES_BASE_BIN").map(|binary| {
-        let (output, calls) = s03_traced(
-            &fixture.lab,
-            &fixture.home,
-            std::path::Path::new(&binary),
-            directory,
-        );
-        assert_eq!(output.status.code(), Some(3), "{}", both(&output));
-        assert_eq!(entries(&fixture.home), before);
-        (output, s03_normalized(&calls, &fixture.lab, &identities))
-    });
-    let (output, calls) = s03_traced(
-        &fixture.lab,
-        &fixture.home,
-        &lab::knives_binary(),
-        directory,
+    let Some((base, base_source, candidate, candidate_source)) = binaries else {
+        let candidate = s03_binary(&lab::knives_binary());
+        let measured = s03_measure(&fixture, ("CANDIDATE_ONLY", &candidate, ""), &mapping);
+        s03_assert_measured(&measured);
+        println!("S3_COMPARISON_NOT_RUN: no KNIVES_TEST_BASE_BIN; candidate assertions only");
+        return;
+    };
+    let base = s03_measure(&fixture, ("BASE", base, base_source), &mapping);
+    let candidate = s03_measure(
+        &fixture,
+        ("CANDIDATE", candidate, candidate_source),
+        &mapping,
     );
-    let out = both(&output);
-    let normalized = s03_normalized(&calls, &fixture.lab, &identities);
-    println!(
-        "S3_ARGV_RECEIPT_BEGIN\n{}\nS3_ARGV_RECEIPT_END",
-        serde_json::to_string(&normalized).expect("stable measured argv receipt")
-    );
-    s03_assert_no_publication(&calls);
-    if let Some((base_output, base_calls)) = control {
+    s03_assert_measured(&base);
+    s03_assert_measured(&candidate);
+    for field in [
+        "invocation",
+        "raw_calls",
+        "normalized_calls",
+        "normalization",
+        "exit_code",
+        "exit_signal",
+        "stdout",
+        "stderr",
+        "before",
+        "after",
+    ] {
         assert_eq!(
-            normalized, base_calls,
-            "candidate adds no git/jj subprocess or argv"
+            base.receipt[field], candidate.receipt[field],
+            "S3 exact base/candidate parity: {field}"
         );
-        assert_eq!(output.status.code(), base_output.status.code());
-        assert_eq!(output.stdout, base_output.stdout);
-        assert_eq!(output.stderr, base_output.stderr);
     }
-    assert_eq!(output.status.code(), Some(3), "{out}");
-    assert!(
-        out.contains("alpha.txt:2: added line lost ‹alpha two›") && out.contains("--allow-loss"),
-        "{out}"
+    println!(
+        "S3_DIFFERENTIAL_BEGIN\n{}\nS3_DIFFERENTIAL_END",
+        serde_json::json!({
+            "schema": 1,
+            "base_source_sha": base_source,
+            "candidate_source_sha": candidate_source,
+            "base_binary_sha256": base.receipt["binary"]["sha256"],
+            "candidate_binary_sha256": candidate.receipt["binary"]["sha256"],
+        })
     );
-    assert!(
-        !out.contains("fetch ") && !out.to_ascii_lowercase().contains("supersed"),
-        "{out}"
-    );
-    assert_eq!(entries(&fixture.home), before);
-    assert_eq!(lab::visible_commits_and_bookmarks(directory).1, names);
 }
 
+/// Compare held-listing refusal behavior and traced git/jj calls against a
+/// separately retained base binary when `KNIVES_TEST_BASE_BIN`,
+/// `KNIVES_TEST_BASE_SOURCE_SHA` and `KNIVES_TEST_CANDIDATE_SOURCE_SHA` are
+/// supplied (alongside `KNIVES_TEST_BINARY` or `CARGO_BIN_EXE_knives`).
+/// Ordinary runs without `KNIVES_TEST_BASE_BIN` check the candidate alone and
+/// print `S3_COMPARISON_NOT_RUN` instead of `S3_DIFFERENTIAL` or a full S3 PASS.
 #[test]
 fn same_name_supersession_s03_held_listing_unchanged() {
-    s02_variants("S3", &["held-no-extra-process"], |_| s03_held_listing());
+    let Some(base) = std::env::var_os("KNIVES_TEST_BASE_BIN") else {
+        for key in [
+            "KNIVES_TEST_BASE_SOURCE_SHA",
+            "KNIVES_TEST_CANDIDATE_SOURCE_SHA",
+        ] {
+            assert!(
+                std::env::var_os(key).is_none(),
+                "{key} requires KNIVES_TEST_BASE_BIN"
+            );
+        }
+        s03_held_listing(None);
+        return;
+    };
+    let base = s03_binary(std::path::Path::new(&base));
+    let candidate = s03_binary(&lab::knives_binary());
+    let base_source = s03_source_sha("KNIVES_TEST_BASE_SOURCE_SHA");
+    let candidate_source = s03_source_sha("KNIVES_TEST_CANDIDATE_SOURCE_SHA");
+    assert_ne!(
+        base_source, candidate_source,
+        "S3 requires separate source trees"
+    );
+    assert_ne!(base, candidate, "S3 requires separately retained binaries");
+    s02_variants("S3", &["held-no-extra-process"], |_| {
+        s03_held_listing(Some((&base, &base_source, &candidate, &candidate_source)));
+    });
 }
 
 #[allow(
@@ -16252,18 +16366,42 @@ fn same_name_supersession_s16_descendant_only_stays_unread() {
     s02_variants("S16", &["descendant-only"], |_| s16_descendant_only());
 }
 
-fn s03_assert_no_publication(calls: &[Vec<String>]) {
+fn s03_assert_measured(measured: &S03Measured) {
+    let output = measured.output.as_ref().expect("measured S3 invocation");
+    let out = both(output);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains("alpha.txt:2: added line lost ‹alpha two›") && out.contains("--allow-loss"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("fetch ") && !out.to_ascii_lowercase().contains("supersed"),
+        "{out}"
+    );
+    let receipt = &measured.receipt;
+    assert_eq!(receipt["before"], receipt["after"], "S3 unchanged state");
+    assert!(receipt["binary"]["hash_error"].is_null(), "{receipt}");
+    assert_eq!(
+        receipt["binary"]["sha256"], receipt["binary"]["sha256_after"],
+        "S3 measured binary must not change"
+    );
+    let calls = receipt["raw_calls"]
+        .as_array()
+        .expect("measured call vector");
+    assert!(!calls.is_empty(), "S3 must measure git/jj calls");
     for call in calls {
         assert!(
-            !call
-                .iter()
-                .any(|arg| matches!(arg.as_str(), "ls-remote" | "for-each-ref" | "tag" | "notes")),
-            "held reads must add no publication subprocess: {call:?}"
+            matches!(call[0].as_str(), Some("git" | "jj")),
+            "S3 wrappers forward only their own native binary: {call}"
         );
         assert!(
-            call.first()
-                .is_some_and(|tool| tool == "git" || tool == "jj"),
-            "the measured wrappers forward only their own native binary: {call:?}"
+            !call.as_array().expect("argv vector").iter().any(|arg| {
+                matches!(
+                    arg.as_str(),
+                    Some("ls-remote" | "for-each-ref" | "tag" | "notes")
+                )
+            }),
+            "held reads must add no publication subprocess: {call}"
         );
     }
 }

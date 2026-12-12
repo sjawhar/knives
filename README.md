@@ -861,6 +861,25 @@ bookmark move. The remote can retain that unrecorded ref. A ref alone records
 no composition. Transport, maintenance and tracking retain their own semantics.
 
 
+## Release regression comparisons
+
+`same_name_supersession_s03_held_listing_unchanged` measures the held-listing
+refusal with real git and jj calls. To compare two builds, set
+`KNIVES_TEST_BASE_BIN` and `KNIVES_TEST_BASE_SOURCE_SHA` for the retained base,
+and `KNIVES_TEST_BINARY` and `KNIVES_TEST_CANDIDATE_SOURCE_SHA` for the candidate.
+The source identities must be distinct, full lowercase 40-character commit IDs.
+The executable paths must name separate files.
+
+Without a base control, the test checks only the candidate and prints
+`S3_COMPARISON_NOT_RUN`. That run emits neither a completed differential receipt
+nor `PASS S3 held-no-extra-process`.
+
+With both builds, the test retains labelled binary hashes and source identities,
+raw stdout/stderr, ordered raw and normalized git/jj argument vectors, and
+before/after ledger entries and named bookmarks. The completed S3 receipt
+requires equal command results and argument vectors, with unchanged state.
+A successful candidate-only test is not evidence of before/after parity.
+
 ## For agents
 
 An agent working in a fork does not receive that fork's `AGENTS.md`, because instruction
