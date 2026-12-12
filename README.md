@@ -760,20 +760,27 @@ exhaustion leaves the fix undecided. The baseline must be a recorded commit,
 and each member's base must be that commit, or every path from the baseline to
 the base must leave the file unchanged. Synthetic baselines and unproved
 origins stay undecided. All files must be regular text with the same mode.
-This is a reading, not a waiver. The refusal's line for such a file names the
-cause the reading hit, in place of `its members' changes conflict in every
-order`: `the origins of its members' lines are not proved: …`, with the first
-member whose base is not proved, that base, and why (the adopt's baseline is
-an automerge of its parents that no commit holds, the base is not one commit,
-it holds another file, a commit between it and the baseline changes the file,
-it comes from a commit that does not descend from the baseline, or it is more
-than 4096 commits from it); `placements of the fix and its members' changes
-give different files: …` or `no placement of the fix and its members' changes
-gives this release's file: …`, with the member order of a placement that gives
-the release's file, where one does, and of one that does not, and the first
-line where that one differs; or `the placements of the fix and its members'
-changes are more than knives reads`. Where no placement completes, the line
-stays `its members' changes conflict in every order`.
+This is a reading, not a waiver. The refusal's line for such a file starts
+`its members' changes conflict in every order` and names the cause the cut
+hit after it. `, and the cut does not read their placements, since the
+origins of their lines are not proved: …` names the first member whose base
+is not proved, that base, and why: the adopt's baseline is an automerge of its
+parents, or the write it replaced rebuilt on its members, neither of which a
+commit holds; the base is not one commit; it holds another file; a commit
+between it and the baseline changes the file; it does not descend from the
+baseline; or it is more than 4096 commits from it. `, and their placements
+give different files: …` names the member order of a placement that gives the
+release's file and of one that does not, and the first line where that one
+differs; where both apply the members in one order, the line says that order
+gives two files. `, and no placement of the fix and their changes gives this
+release's file: …` is said only where the reading read every placement;
+where a conflict or the bound ended it first, the line says the placements do
+not all give the release's file. `, and the cut's proof takes more than the
+4096 steps knives reads` and `, and the cut does not read their placements,
+since a version of the file it reads has more than 2048 lines` name the bound
+it reached. A file that
+is not text of one mode, or a reading that conflicts before any placement
+differs, keeps the plain line.
 
 When an undecided fix, unread member or unproven drop refuses the cut after `--allow-loss` already
 gave a reason, the refusal does not ask for it again. Nothing is recorded.

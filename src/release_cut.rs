@@ -4383,10 +4383,7 @@ pub(crate) fn undecided_line(
                 shown.join("; "),
             )
         }
-        knives::jj::Undecided::NoCleanOrder(members) => (
-            "its members' changes conflict in every order".to_owned(),
-            names(members),
-        ),
+        knives::jj::Undecided::NoCleanOrder(members) => (NO_CLEAN_ORDER.to_owned(), names(members)),
         knives::jj::Undecided::Bound(members) => (
             format!(
                 "{} members change it, more than the {} whose orders knives reads",
@@ -4401,11 +4398,20 @@ pub(crate) fn undecided_line(
         knives::jj::Undecided::Placements(members, placements) => {
             (placements_reason(placements), names(members))
         }
-        knives::jj::Undecided::PlacementBound(members) => (
-            "the placements of the fix and its members' changes are more than knives reads"
-                .to_owned(),
-            names(members),
-        ),
+        knives::jj::Undecided::PlacementBound(members, limit) => {
+            let bound = match limit {
+                knives::jj::PlacementLimit::Lines => format!(
+                    "the cut does not read their placements, since a version of the file it \
+                     reads has more than {} lines",
+                    knives::jj::MAX_PLACEMENT_LINES
+                ),
+                knives::jj::PlacementLimit::Steps => format!(
+                    "the cut's proof takes more than the {} steps knives reads",
+                    knives::jj::MAX_PLACEMENT_STEPS
+                ),
+            };
+            (format!("{NO_CLEAN_ORDER}, and {bound}"), names(members))
+        }
     };
     format!(
         "{repo}: {path}: {reason}, so knives cannot read whether this release carries {title}: \
@@ -4413,9 +4419,13 @@ pub(crate) fn undecided_line(
     )
 }
 
-/// Why a cut cannot prove the line origins of `origin`'s member's base
-/// ([`knives::jj::Undecided::UnprovenOrigin`]): the member, its base, and the
-/// commit that breaks the proof, where one does.
+/// Why no order of an undecided file's members' changes is clean, which
+/// each cut-only cause follows ([`undecided_line`]).
+const NO_CLEAN_ORDER: &str = "its members' changes conflict in every order";
+
+/// Why a cut does not read the placements of a file whose members' line
+/// origins it cannot prove ([`knives::jj::Undecided::UnprovenOrigin`]): the
+/// first such member, its base, and what breaks the proof.
 fn unproven_origin_reason(origin: &knives::jj::UnprovenOrigin) -> String {
     use knives::jj::OriginGap;
     let member = inline_human_text(&origin.member);
@@ -4423,10 +4433,14 @@ fn unproven_origin_reason(origin: &knives::jj::UnprovenOrigin) -> String {
         .base
         .as_ref()
         .map_or_else(String::new, |base| format!(" {}", base.short()));
+    let traced = format!("{member}'s base{base} cannot be traced to the adopt's baseline");
     let why = match &origin.gap {
-        OriginGap::SyntheticBaseline => format!(
-            "{member}'s base{base} cannot be traced to the adopt's baseline, an automerge of its \
-             parents that no commit holds"
+        OriginGap::Automerge => {
+            format!("{traced}, an automerge of its parents that no commit holds")
+        }
+        OriginGap::Rebuilt { write } => format!(
+            "{traced}, the write {} rebuilt on its members, which no commit holds",
+            write.short()
         ),
         OriginGap::NoBaseCommit => format!("{member}'s base is not one commit"),
         OriginGap::FileDiffers { baseline } => format!(
@@ -4439,6 +4453,12 @@ fn unproven_origin_reason(origin: &knives::jj::UnprovenOrigin) -> String {
             baseline.short(),
             at.short()
         ),
+        OriginGap::NotFromBaseline { baseline, at } if at.as_str().bytes().all(|b| b == b'0') => {
+            format!(
+                "{member}'s base{base} does not descend from the adopt's baseline {}",
+                baseline.short()
+            )
+        }
         OriginGap::NotFromBaseline { baseline, at } => format!(
             "{member}'s base{base} comes from {}, which does not descend from the adopt's \
              baseline {}",
@@ -4451,13 +4471,28 @@ fn unproven_origin_reason(origin: &knives::jj::UnprovenOrigin) -> String {
             baseline.short()
         ),
     };
-    format!("the origins of its members' lines are not proved: {why}")
+    format!(
+        "{NO_CLEAN_ORDER}, and the cut does not read their placements, since the origins of their \
+         lines are not proved: {why}"
+    )
+}
+
+/// A line of a file as a refusal names it: escaped, between `‹` and `›`,
+/// without its line ending, or marked where it has none.
+fn shown_line(text: &str) -> String {
+    text.strip_suffix('\n').map_or_else(
+        || format!("‹{}› with no line ending", inline_human_text(text)),
+        |body| format!("‹{}›", inline_human_text(body)),
+    )
 }
 
 /// The placements of a cut whose files differ
 /// ([`knives::jj::Undecided::Placements`]): one that gives the release's
-/// file, where one does, and one that does not, each by the order in which
-/// it applies the members, with the first line where the second differs.
+/// file, where the proof reached one, and one that does not, each by the
+/// order in which it applies the members, with the first line where the
+/// second differs. Where both apply the members in one order, that order
+/// gives two files. Where none gives the release's file, that holds only of
+/// a proof that read every placement.
 fn placements_reason(placements: &knives::jj::Placements) -> String {
     let order = |members: &[String]| -> String {
         let shown: Vec<String> = members.iter().map(|name| inline_human_text(name)).collect();
@@ -4465,31 +4500,33 @@ fn placements_reason(placements: &knives::jj::Placements) -> String {
     };
     let placed = placements.placed.as_deref().map_or_else(
         || format!("no line {}", placements.line),
-        |text| format!("‹{}› at line {}", inline_human_text(text), placements.line),
+        |text| format!("{} at line {}", shown_line(text), placements.line),
     );
-    let held = placements.held.as_deref().map_or_else(
-        || "no line".to_owned(),
-        |text| format!("‹{}›", inline_human_text(text)),
-    );
-    let differs = format!(
-        "one, applying {}, has {placed} where this release has {held}",
-        order(&placements.order)
-    );
-    placements.matched.as_deref().map_or_else(
-        || {
-            format!(
-                "no placement of the fix and its members' changes gives this release's file: \
-                 {differs}"
-            )
-        },
-        |matched| {
-            format!(
-                "placements of the fix and its members' changes give different files: one, \
-                 applying {}, gives this release's file, and {differs}",
-                order(matched)
-            )
-        },
-    )
+    let held = placements
+        .held
+        .as_deref()
+        .map_or_else(|| "no line".to_owned(), shown_line);
+    let differs = format!("has {placed} where this release has {held}");
+    let applying = order(&placements.order);
+    match (&placements.matched, placements.exhaustive) {
+        (Some(matched), _) if *matched == placements.order => format!(
+            "{NO_CLEAN_ORDER}, and one order of them, applying {applying}, gives two files: one is \
+             this release's, and the other {differs}"
+        ),
+        (Some(matched), _) => format!(
+            "{NO_CLEAN_ORDER}, and their placements give different files: one, applying {}, gives \
+             this release's file, and one, applying {applying}, {differs}",
+            order(matched)
+        ),
+        (None, true) => format!(
+            "{NO_CLEAN_ORDER}, and no placement of the fix and their changes gives this release's \
+             file: one, applying {applying}, {differs}"
+        ),
+        (None, false) => format!(
+            "{NO_CLEAN_ORDER}, and their placements do not all give this release's file: one, \
+             applying {applying}, {differs}"
+        ),
+    }
 }
 
 /// The line that closes a refusal of [`uncarried_cut_lines`]: what each
@@ -7151,12 +7188,18 @@ mod tests {
         let base = Some("34ab001f5330aaaaaaaa");
         let baseline = || CommitId::new("b5b2d8d96885bbbbbbbb");
         let at = || CommitId::new("919c8ff85574cccccccc");
-        let lead = "the origins of its members' lines are not proved";
+        let lead = "its members' changes conflict in every order, and the cut does not read their \
+                    placements, since the origins of their lines are not proved";
         for (why, reason) in [
             (
-                origin(base, OriginGap::SyntheticBaseline),
+                origin(base, OriginGap::Automerge),
                 "feat/a's base 34ab001f5330 cannot be traced to the adopt's baseline, an \
                  automerge of its parents that no commit holds",
+            ),
+            (
+                origin(base, OriginGap::Rebuilt { write: at() }),
+                "feat/a's base 34ab001f5330 cannot be traced to the adopt's baseline, the write \
+                 919c8ff85574 rebuilt on its members, which no commit holds",
             ),
             (
                 origin(None, OriginGap::NoBaseCommit),
@@ -7197,6 +7240,17 @@ mod tests {
             (
                 origin(
                     base,
+                    OriginGap::NotFromBaseline {
+                        baseline: baseline(),
+                        at: CommitId::new("0".repeat(40)),
+                    },
+                ),
+                "feat/a's base 34ab001f5330 does not descend from the adopt's baseline \
+                 b5b2d8d96885",
+            ),
+            (
+                origin(
+                    base,
                     OriginGap::Bound {
                         baseline: baseline(),
                     },
@@ -7212,21 +7266,64 @@ mod tests {
     #[test]
     fn an_undecided_fix_names_differing_placements_the_bound_or_a_conflict() {
         use knives::jj::{Placements, Undecided};
-        assert_undecided_reason(
-            &Undecided::Placements(
+        let lead = "its members' changes conflict in every order, and";
+        let placements = |order: &[&str], matched: Option<&[&str]>, exhaustive| {
+            let named = |names: &[&str]| names.iter().map(|&name| name.to_owned()).collect();
+            Undecided::Placements(
                 two_members(),
                 Placements {
-                    order: vec!["feat/a".to_owned(), "feat/b".to_owned()],
+                    order: named(order),
                     line: 2,
-                    placed: Some("y".to_owned()),
+                    placed: Some("y\n".to_owned()),
                     held: Some("x".to_owned()),
-                    matched: Some(vec!["feat/b".to_owned(), "feat/a".to_owned()]),
+                    matched: matched.map(named),
+                    exhaustive,
                 },
+            )
+        };
+        let differs = "has ‹y› at line 2 where this release has ‹x› with no line ending";
+        for (why, reason) in [
+            (
+                placements(&["feat/a", "feat/b"], Some(&["feat/b", "feat/a"]), true),
+                format!(
+                    "their placements give different files: one, applying feat/b then feat/a, \
+                     gives this release's file, and one, applying feat/a then feat/b, {differs}"
+                ),
             ),
-            "placements of the fix and its members' changes give different files: one, \
-             applying feat/b then feat/a, gives this release's file, and one, applying feat/a \
-             then feat/b, has ‹y› at line 2 where this release has ‹x›",
-        );
+            (
+                placements(&["feat/a", "feat/b"], Some(&["feat/a", "feat/b"]), true),
+                format!(
+                    "one order of them, applying feat/a then feat/b, gives two files: one is \
+                     this release's, and the other {differs}"
+                ),
+            ),
+            (
+                placements(&["feat/a"], None, true),
+                format!(
+                    "no placement of the fix and their changes gives this release's file: one, \
+                     applying feat/a, {differs}"
+                ),
+            ),
+            (
+                placements(&["feat/a"], None, false),
+                format!(
+                    "their placements do not all give this release's file: one, applying feat/a, \
+                     {differs}"
+                ),
+            ),
+            (
+                Undecided::PlacementBound(two_members(), knives::jj::PlacementLimit::Steps),
+                "the cut's proof takes more than the 4096 steps knives reads".to_owned(),
+            ),
+            (
+                Undecided::PlacementBound(two_members(), knives::jj::PlacementLimit::Lines),
+                "the cut does not read their placements, since a version of the file it reads has \
+                 more than 2048 lines"
+                    .to_owned(),
+            ),
+        ] {
+            assert_undecided_reason(&why, &format!("{lead} {reason}"));
+        }
         assert_undecided_reason(
             &Undecided::Placements(
                 two_members(),
@@ -7234,16 +7331,15 @@ mod tests {
                     order: vec!["feat/a".to_owned()],
                     line: 5,
                     placed: None,
-                    held: Some("foreign".to_owned()),
+                    held: Some("foreign\n".to_owned()),
                     matched: None,
+                    exhaustive: true,
                 },
             ),
-            "no placement of the fix and its members' changes gives this release's file: one, \
-             applying feat/a, has no line 5 where this release has ‹foreign›",
-        );
-        assert_undecided_reason(
-            &Undecided::PlacementBound(two_members()),
-            "the placements of the fix and its members' changes are more than knives reads",
+            &format!(
+                "{lead} no placement of the fix and their changes gives this release's file: one, \
+                 applying feat/a, has no line 5 where this release has ‹foreign›"
+            ),
         );
         assert_undecided_reason(
             &Undecided::NoCleanOrder(two_members()),

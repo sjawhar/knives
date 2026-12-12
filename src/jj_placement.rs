@@ -6,9 +6,11 @@
 //! permitted skips, so it can refuse extra cases but cannot hide a result.
 //! The quadratic alignment table is capped separately to bound memory use.
 
-const LIMIT: usize = 4096;
+use super::PlacementLimit;
+
+const LIMIT: usize = super::MAX_PLACEMENT_STEPS;
 const MAX_ALIGNMENT_CELLS: usize = 16_000_000;
-const MAX_LINES: usize = 2048;
+const MAX_LINES: usize = super::MAX_PLACEMENT_LINES;
 
 #[derive(Clone)]
 struct Line<'a> {
@@ -54,15 +56,16 @@ struct Hunk<'a> {
 pub(super) enum Refusal {
     /// A complete placement gives a file other than the held one.
     Differ(Difference),
-    /// The proof reached a bound: more than [`LIMIT`] steps, a file of more
-    /// than [`MAX_LINES`] lines, or an alignment table of more than
-    /// [`MAX_ALIGNMENT_CELLS`] cells.
-    Bound,
+    /// The proof reached a bound: more than [`LIMIT`] steps, or a file of
+    /// more than [`MAX_LINES`] lines or an alignment table of more than
+    /// [`MAX_ALIGNMENT_CELLS`] cells, which a file's length decides.
+    Bound(PlacementLimit),
     /// The caller did not certify the members' line origins, or a member's
     /// base differs from the baseline: that member's index, where one does.
     Uncertified(Option<usize>),
-    /// No complete placement: the fix, the reference or a member's change
-    /// finds none that leaves the fix intact.
+    /// A branch of the proof finds no placement that keeps the fix intact:
+    /// the fix, the reference or a member's change conflicts there, which
+    /// ends the proof.
     Conflict,
 }
 
@@ -74,31 +77,35 @@ pub(super) struct Difference {
     pub(super) order: Vec<usize>,
     /// The first line, counted from 1, where the two files differ.
     pub(super) line: usize,
-    /// The placement's line there without its line ending, where it has one.
+    /// The placement's line there with its line ending, where it has one.
     pub(super) placed: Option<String>,
-    /// The held file's line there without its line ending, where it has one.
+    /// The held file's line there with its line ending, where it has one.
     pub(super) held: Option<String>,
-    /// The member order of a placement that gives the held file, where one
-    /// does.
+    /// The member order of a placement that gives the held file, where the
+    /// proof reached one.
     pub(super) matched: Option<Vec<usize>>,
+    /// Whether the proof read every placement, so that no `matched` means
+    /// that no placement gives the held file; a conflict or the bound can
+    /// end it first.
+    pub(super) exhaustive: bool,
 }
 
 struct Budget {
     used: usize,
     next_id: usize,
-    exhausted: bool,
+    exhausted: Option<PlacementLimit>,
 }
 
 impl Budget {
     const fn take(&mut self) -> Option<()> {
         self.used = self.used.saturating_add(1);
         if self.used > LIMIT {
-            return self.exhaust();
+            return self.exhaust(PlacementLimit::Steps);
         }
         Some(())
     }
-    const fn exhaust(&mut self) -> Option<()> {
-        self.exhausted = true;
+    const fn exhaust(&mut self, limit: PlacementLimit) -> Option<()> {
+        self.exhausted = Some(limit);
         None
     }
     fn id(&mut self) -> Option<usize> {
@@ -116,7 +123,7 @@ struct Found {
 }
 
 fn line_text(line: &[u8]) -> String {
-    String::from_utf8_lossy(line.strip_suffix(b"\n").unwrap_or(line)).into_owned()
+    String::from_utf8_lossy(line).into_owned()
 }
 
 /// The first line, counted from 1, where `placed` and `held` differ, with
@@ -198,12 +205,12 @@ fn alignments(
     budget: &mut Budget,
 ) -> Option<Vec<Vec<(usize, usize)>>> {
     if old.len() > MAX_LINES || new.len() > MAX_LINES {
-        budget.exhaust()?;
+        budget.exhaust(PlacementLimit::Lines)?;
     }
     let width = new.len().checked_add(1)?;
     let cells = old.len().checked_add(1)?.checked_mul(width)?;
     if cells > MAX_ALIGNMENT_CELLS {
-        budget.exhaust()?;
+        budget.exhaust(PlacementLimit::Lines)?;
     }
     let mut dp = vec![0u32; cells];
     for (i, old_line) in old.iter().enumerate().rev() {
@@ -610,7 +617,7 @@ impl<'a> Walk<'a, '_> {
     /// gives a file other than the held one is recorded and the walk goes
     /// on, so that the refusal can name a placement that gives the held
     /// file too; `None` ends the walk at a member that finds no placement,
-    /// or at the bound.
+    /// at the bound, or once it has both such placements.
     fn visit(&mut self, state: &State<'a>, mask: u32) -> Option<()> {
         self.budget.take()?;
         let full = (1u32 << self.steps.len()) - 1;
@@ -625,7 +632,13 @@ impl<'a> Walk<'a, '_> {
                     placed,
                     held,
                     matched: None,
+                    exhaustive: false,
                 });
+            }
+            // A difference beside a placement that gives the held file names
+            // both placements the refusal needs; reading on adds nothing.
+            if self.found.difference.is_some() && self.found.matched.is_some() {
+                return None;
             }
             return Some(());
         }
@@ -754,19 +767,18 @@ pub(super) fn prove<'a>(
     let mut budget = Budget {
         used: 0,
         next_id: 0,
-        exhausted: false,
+        exhausted: None,
     };
     let mut found = Found::default();
     let complete = run(files, inputs, (&mut budget, &mut found)).is_some();
     if let Some(mut difference) = found.difference {
         difference.matched = found.matched;
+        difference.exhaustive = complete;
         return Err(Refusal::Differ(difference));
     }
-    if complete {
-        Ok(())
-    } else if budget.exhausted {
-        Err(Refusal::Bound)
-    } else {
-        Err(Refusal::Conflict)
+    match (complete, budget.exhausted) {
+        (true, _) => Ok(()),
+        (false, Some(limit)) => Err(Refusal::Bound(limit)),
+        (false, None) => Err(Refusal::Conflict),
     }
 }
