@@ -605,7 +605,11 @@ pub(super) fn gr01(variant: &str) {
         } else {
             "/nonexistent-owned-resume-source.git"
         };
-        assert!(stderr_of(&output).contains(diagnostic), "{}", stderr_of(&output));
+        assert!(
+            stderr_of(&output).contains(diagnostic),
+            "{}",
+            stderr_of(&output)
+        );
     } else {
         status(&output, 0);
         case.assert_rebuilt(one, &before, (&parent, before.get("why")));
