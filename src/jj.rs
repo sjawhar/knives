@@ -2931,12 +2931,7 @@ impl Repo {
     /// read of the index or the store names only that read: the caller's
     /// context names the commit.
     pub fn held_commit(&self, id: &str) -> Result<Option<CommitId>, JjError> {
-        let wanted = JjCommitId::try_from_hex(id)
-            .filter(|wanted| wanted.as_bytes().len() == self.repo.store().commit_id_length())
-            .ok_or_else(|| JjError::Read {
-                what: format!("commit `{id}`"),
-                detail: "it is not a full hex commit id".to_owned(),
-            })?;
+        let wanted = self.full_commit_id(id)?;
         let held = block_on(self.repo.index().has_id(&wanted)).map_err(|error| JjError::Read {
             what: "the commit index".to_owned(),
             detail: error.to_string(),
@@ -3988,18 +3983,135 @@ impl Repo {
     /// sorted and each once.
     pub fn tags_on(&self, commit: &CommitId) -> Result<Vec<String>, JjError> {
         let id = self.commit(commit.as_str())?.id().clone();
+        Ok(self.tag_names_at(&id))
+    }
+
+    /// [`Self::tags_on`] of `commit` by its full recorded identity, without
+    /// reading its object, so that a commit this repository does not hold is
+    /// answered too: a tag can name a published write that no fetch brought
+    /// here. An identity that is not a full hex commit id is a read that
+    /// failed, never a commit that no tag names.
+    pub fn tags_naming(&self, commit: &CommitId) -> Result<Vec<String>, JjError> {
+        let id = self.full_commit_id(commit.as_str())?;
+        Ok(self.tag_names_at(&id))
+    }
+
+    /// The tags whose targets name `id`, local or on any remote but jj's git
+    /// view, sorted and each once: the one comparison of [`Self::tags_on`]
+    /// and [`Self::tags_naming`].
+    fn tag_names_at(&self, id: &JjCommitId) -> Vec<String> {
         let mut names = BTreeSet::new();
         for (name, targets) in self.repo.view().tags() {
             let on_remote = targets
                 .remote_refs
                 .iter()
                 .filter(|(remote, _)| *remote != jj_lib::git::REMOTE_NAME_FOR_LOCAL_GIT_REPO)
-                .any(|(_, remote_ref)| remote_ref.target.added_ids().any(|target| *target == id));
-            if on_remote || targets.local_target.added_ids().any(|target| *target == id) {
+                .any(|(_, remote_ref)| remote_ref.target.added_ids().any(|target| target == id));
+            if on_remote || targets.local_target.added_ids().any(|target| target == id) {
                 names.insert(name.as_str().to_owned());
             }
         }
-        Ok(names.into_iter().collect())
+        names.into_iter().collect()
+    }
+
+    /// Whether `id` is a full hex commit id of this repository's store: how
+    /// a held object and a native ref target are named, never a prefix.
+    pub fn is_full_commit_id(&self, id: &str) -> bool {
+        self.full_commit_id(id).is_ok()
+    }
+
+    /// A validated full recorded identity, or the unique identity a legacy
+    /// ledger prefix names among active recorded full ids and native refs.
+    /// Prefixes use the ledger withdrawal minimum of twelve hex digits.
+    pub fn recorded_commit_id<'a>(
+        &self,
+        recorded: &CommitId,
+        active: impl IntoIterator<Item = &'a CommitId>,
+    ) -> Result<CommitId, JjError> {
+        let id = recorded.as_str();
+        if let Ok(full) = self.full_commit_id(id) {
+            return Ok(commit_id(&full));
+        }
+        let invalid = |detail: &str| JjError::Read {
+            what: format!("recorded commit identity `{id}`"),
+            detail: detail.to_owned(),
+        };
+        let prefix = HexPrefix::try_from_hex(id)
+            .filter(|_| id.len() >= 12 && id.len() < self.repo.store().commit_id_length() * 2)
+            .ok_or_else(|| invalid("it is not a full hex id or a validated ledger prefix"))?;
+        let mut matches = BTreeSet::new();
+        for candidate in active {
+            if let Ok(full) = self.full_commit_id(candidate.as_str())
+                && prefix.matches(&full)
+            {
+                matches.insert(full);
+            }
+        }
+        for candidate in self.repo.view().all_referenced_commit_ids() {
+            if prefix.matches(candidate) {
+                matches.insert(candidate.clone());
+            }
+        }
+        if matches.len() != 1 {
+            return Err(invalid(if matches.is_empty() {
+                "no active full recorded identity or native ref identifies this prefix"
+            } else {
+                "this ledger prefix is ambiguous between distinct full identities"
+            }));
+        }
+        matches
+            .first()
+            .map(commit_id)
+            .ok_or_else(|| invalid("no full identity identifies this prefix"))
+    }
+
+    /// `id` as a commit id of this repository's store, where it is a full
+    /// hex one; otherwise a read that failed ([`JjError::Read`]).
+    fn full_commit_id(&self, id: &str) -> Result<JjCommitId, JjError> {
+        JjCommitId::try_from_hex(id)
+            .filter(|wanted| wanted.as_bytes().len() == self.repo.store().commit_id_length())
+            .ok_or_else(|| JjError::Read {
+                what: format!("commit `{id}`"),
+                detail: "it is not a full hex commit id".to_owned(),
+            })
+    }
+
+    /// The commit that the remote ref `name@remote` names, read from this
+    /// repository's view with its conflicts, for a check that requires that
+    /// ref: `None` where the ref is absent here, which proves nothing.
+    /// [`Self::bookmark_tips`] keeps only a ref that names one commit, so a
+    /// conflicted ref would read as absent there; here it is a read that
+    /// failed ([`JjError::Read`]), and so is a target this repository does
+    /// not hold or whose object cannot be read ([`Self::held_commit`]).
+    pub fn publish_ref(&self, name: &str, remote: &str) -> Result<Option<CommitId>, JjError> {
+        let symbol = JjRefName::new(name).to_remote_symbol(JjRemoteName::new(remote));
+        let target = &self.repo.view().get_remote_bookmark(symbol).target;
+        let what = format!("the publish ref {name}@{remote}");
+        if target.has_conflict() {
+            let sides: Vec<String> = target
+                .added_ids()
+                .map(jj_lib::object_id::ObjectId::hex)
+                .collect();
+            return Err(JjError::Read {
+                what,
+                detail: format!("it is conflicted between {}", sides.join(" and ")),
+            });
+        }
+        let Some(id) = target.as_normal() else {
+            return Ok(None);
+        };
+        let hex = id.hex();
+        match self.held_commit(&hex) {
+            Ok(Some(commit)) => Ok(Some(commit)),
+            Ok(None) => Err(JjError::Read {
+                what,
+                detail: format!("it names {hex}, which this repository does not hold"),
+            }),
+            Err(error) => Err(JjError::Read {
+                what: format!("{what} at {hex}"),
+                detail: error.to_string(),
+            }),
+        }
     }
 
     /// Merge commits of `bases..tip` that bring, through a parent other than

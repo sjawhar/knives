@@ -19,9 +19,9 @@ carries an inherited predecessor, it records them in the adopted commit's Git
 parent order instead, with each member's recorded identity and branch labels and
 a fast-forward's earlier write as a labelled carrier in its actual position.
 
-After an advance, `adopt` reads each superseded tip the replaced write keeps as a loss reference. A line that write already lacks is not charged again. At a path it leaves conflicted, carry a line forward only where the tip's newest listing write before it, held here, lacks it too, and neither the merged content outside the conflict regions nor any side a region adds holds it. Bases do not count. Unreadable regions or an unreadable earlier write carry nothing forward there.
+After an advance, `adopt` reads each superseded tip the replaced write keeps as a loss reference. A line that write already lacks is not charged again. At a path it leaves conflicted, resolve the tip's listing reference strictly before that write by [the rule below](#an-absent-listing-cut). Carry a line forward only where the effective held reference lacks it too, and neither the merged content outside the conflict regions nor any side a region adds holds it. Bases do not count. Unreadable regions or an unread older reference carry nothing forward there.
 
-Without `--allow-loss`, a lost line refuses the adopt (exit `3`, nothing written), naming each line. Review them, then put them back or use `adopt --allow-loss <reason>` to record the losses as `include --allow-loss` does. The reason must not be empty or only whitespace. It is separate from `--why`, which explains changes beyond the conflicts. The adopt keeps each tip in its own `loss_references`, also through another adopt, so the next cut charges none of the recorded lines again. A loss reference is no member; `--allow-drop` does not state these lines.
+Without `--allow-loss`, a lost line refuses the adopt (exit `3`, nothing written), naming each line. Review them, then put them back or use `adopt --allow-loss <reason>` to record the losses as `include --allow-loss` does. The reason must not be empty or only whitespace. It is separate from `--why`, which explains changes beyond the conflicts. The adopt keeps each tip in its own `loss_references`, also through another adopt, so the next cut charges none of the recorded lines again. A loss reference adds no membership; `--allow-drop` does not state these lines.
 
 ## When knives cannot check the release in hand
 
@@ -67,11 +67,11 @@ knives' own fetch — `knives sync`, `knives start`, and `knives release adopt` 
 
 - Run `knives sync`, then the refused command again.
 - A line `<ref> is at <commit> here and at <commit> on <remote>: the local root was kept, not overwritten` means this clone's root of that write holds another commit than the remote's. knives never replaces a local root, and does not take the remote's commit under it.
-- A write recorded before knives published its writes is on no remote. The stand-in below, or the fetch from where it lives, is the only way to read it.
+- A write recorded before knives published its writes is on no remote. An absent listing may resolve by [the rule below](#an-absent-listing-cut). Otherwise fetch it from where it lives.
 
 ## When a correction names a hidden write
 
-On a fixed release branch, `cut --corrects WRITE` withdraws only a write that this clone made and then abandoned: this repository's operation history must show it visible before it became hidden. The walk follows every parent of an operation that merges others, up to 10000 operations. A write that knives' own fetch brought from another clone is indexed as hidden without ever becoming visible here. That import is not evidence of abandonment, and one clone never withdraws another clone's live write.
+On a fixed release branch, `cut --corrects WRITE` targets only the newest write. That target must be a write this clone made and then abandoned: this repository's operation history must show it visible before it became hidden. Only an eligible older chain write has the [same-name publication exception below](#an-absent-listing-cut). The walk follows every parent of an operation that merges others, up to 10000 operations. A write that knives' own fetch brought from another clone is indexed as hidden without ever becoming visible here. That import is not evidence of abandonment, and one clone never withdraws another clone's live write.
 
 - A plain `cut` reads such an import, where the publish remote does not hold it, as a newest write this clone does not hold, as a clone that never fetched it does: the gate refuses the cut, and `knives release cut --allow-drop <commit>` records the publish remote's commit, not held against the write. That refusal says how to keep the write as `cut --corrects` says it (below), never `knives sync`, which changes nothing in a clone that already holds it. A newest write still visible here, or one whose history the walk could not read to its end, is held, and the gate's remedies apply.
 - `cut --corrects` refuses an import and names the two other ways. Keep the write: move the branch to it and push it, or, where the publish remote's commit holds commits that the write lacks, record that commit and fix forward, as knives never moves the branch behind its publish remote. Or cut the publish remote's commit with `knives release cut --allow-drop <commit>`.
@@ -79,7 +79,7 @@ On a fixed release branch, `cut --corrects WRITE` withdraws only a write that th
 
 ## An absent listing cut
 
-A member is normally read against the newest recorded write that lists it. An absent cut W has a held stand-in H only when all seven conditions hold:
+A member is normally read against the newest recorded write that lists it. A held reference, absent-newest protection and a valid stand-in take precedence over same-name supersession. An absent cut W has a held stand-in H only when all seven conditions hold:
 
 1. The line is dated or a named series, not a fixed release branch.
 2. W is a recorded knives cut, not withdrawn, with no carrier parent. Its text contains no `; unchecked:`, `; union:` or `; recorded: composed outside knives` mark.
@@ -89,7 +89,20 @@ A member is normally read against the newest recorded write that lists it. An ab
 6. No other earlier write of any release in the series could be rebased onto W's parents. It records another member count, or a held member has a change id that none of W's parents has. Missing commits prove nothing.
 7. At least one of W's recorded parents has no bookmark. A first cut's fresh merge records a carried bookmark on every parent and cannot qualify.
 
-Unclear event text fails the condition. The cut and advance use this same rule, as does the audit. The evidence line names the member, W and H, equal ordered parents and the fix check. Only a line H already lacked is carried forward. A line lost after H still needs `--allow-loss`. A newer write that lists only a descendant never stands in. Without this evidence, fetch the write the refusal names. No waiver makes an unread member readable.
+Unclear event text fails the condition. The cut and advance use this same rule, as does the audit. The evidence line names the member, W and H, equal ordered parents and the fix check. Only a line H already lacked is carried forward. A line lost after H still needs `--allow-loss`. A newer write that lists only a descendant never stands in.
+
+**Same-name published supersession** applies only to an earlier unresolved absent listing W:
+
+- Choose the newest later active recorded write P on the exact same release name R, in this repository's existing write order. P must differ from W and be held here. The existing publish-ref, tag or R's `record: published` note predicates must prove P published. This applies to fixed branches, dated names and named series.
+- Another name or repository, wrong order, a withdrawn or unheld P, or missing, invalid or ambiguous proof does not qualify. Independent publication evidence for W prevents qualification. Failed or conflicted required publication reads are errors, not absence. A live write gains no exception.
+- Skip qualified W only as a content reference. Resolve the next older listing of the same member by these same rules, including the stand-in conditions. An older absent listing that does not qualify stays unread, and an unreadable held tree is an error. No older listing means evidenced zero carried-forward lines, not ordinary `Unlisted` or permission to lose or drop anything. Only lines the effective held reference already lacked carry forward.
+- The report names R, each skipped W and its qualifying P, and the effective held reference, unread older listing or zero. Publication proves no composition, ancestry or hand fix. Structural reconstruction requires a qualified ordinary native Cut with explicit, nonempty actual full-ID parents and no carrier labels. Adopt, other Edit, Historical, inherited-history, plain, recorded-outside and ambiguous legacy shapes stay `Unproven`.
+- Previous-cut and newest-write members remain required, alongside obligations from qualified intermediate writes, hand fixes and old tips. Ordinary same-change-ID succession and the `--allow-loss`/named `--allow-drop` classifier still apply. Each writer keeps its computed references and adds each accepted lost member once only when that member's comparison used qualified supersession. Drops gain no reference, and existing member/evidence roles stay: a loss reference adds no membership or parent. Cut writers do not copy every earlier event's `loss_references`. Later reads find those events through `lists_at`.
+- Edit/adopt-only histories without a recorded Cut retain qualified intermediate obligations only from older active writes within the caller-scoped baseline, excluding newest/out-of-scope writes without changing previous-Cut horizons or same-change/direct-parent exclusions.
+
+Supersession withdraws nothing and adds no command, flag, event kind or ledger field. `cut --corrects` keeps its fixed-only, newest-target and local-abandonment rules. Only an eligible older compose-afresh chain step may use the shared later-publication exception without its object or operation log. Live or published writes stay protected. Ordinary withdrawal evidence remains `[W, Q]`, where Q is the commit the correction records. P is transient report and `Verdict` evidence, not a new ledger field.
+
+If neither reference rule resolves the listing, fetch the write the refusal names. No waiver makes an unread member readable.
 
 ## The published remedy
 

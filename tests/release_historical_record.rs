@@ -1325,6 +1325,13 @@ fn unread_listing_with_a_lost_line_does_not_repeat_a_given_loss_reason() {
 }
 
 fn historical_unread_listing_reference(with_extra_loss: bool) {
+    use knives::commands::release::{
+        MemberReference, PublishedNotes, member_reference, publish_remote_holds,
+    };
+    use knives::release_model::{
+        CompositionBaseline, order_writes_by_history, recorded_write_events,
+    };
+
     let history = fixture(false);
     history.record();
     lab::extend_branch(
@@ -1373,22 +1380,67 @@ fn historical_unread_listing_reference(with_extra_loss: bool) {
     history
         .lab
         .branch("feat/control", "control.txt", "control\n");
+    let control = commit_at(&history.lab, "feat/control");
+    let mut parent_ids = knives::jj::Repo::open(history.lab.work_path())
+        .expect("open the newest recorded write's repository")
+        .parent_commits(newest.as_str())
+        .expect("the newest recorded write's actual Git parents");
+    for parent in [&history.p2, &control] {
+        if !parent_ids.contains(parent) {
+            parent_ids.push(parent.clone());
+        }
+    }
+    assert!(
+        !parent_ids.contains(&newest),
+        "the unrecorded subject must not parent the newest recorded write"
+    );
+    // Keep P visible through an ordinary non-release bookmark. A retention
+    // import alone would conceal this newest write as NeverVisible.
+    history.lab.jj_work([
+        "bookmark",
+        "create",
+        "held-newest-control",
+        "-r",
+        newest.as_str(),
+    ]);
+    history.lab.push_branch("held-newest-control");
+    // Recompose from P's parents, not P: publishing a descendant of P would
+    // qualify the absent listing through the exact release's publish ref.
+    let parents: Vec<_> = parent_ids.iter().map(CommitId::as_str).collect();
     let edits = if with_extra_loss {
         vec![("m1.txt", "m1 one\n"), ("m2.txt", "m2 one\n")]
     } else {
         vec![("m1.txt", "m1 one\n")]
     };
-    let subject = compose(
-        &history.lab,
-        &[newest.as_str(), history.p2.as_str(), "feat/control"],
-        &edits,
-    );
+    let subject = compose(&history.lab, &parents, &edits);
     publish(&history.lab);
     publication(&history.lab, &history.home, &subject);
     lab::unpublish(&history.lab, &listing);
     let clone = lab::own_store_clone(&history.lab, "missing-listing");
     ran(&lab::knives_sync(&history.lab, &history.home, &clone));
     let opened = knives::jj::Repo::open(&clone).expect("open independent clone");
+    assert_eq!(
+        opened
+            .resolve_commit(&format!("{RELEASE}@origin"))
+            .expect("the exact release's published subject"),
+        subject
+    );
+    assert_eq!(
+        opened
+            .parent_commits(subject.as_str())
+            .expect("the unrecorded subject's actual Git parents"),
+        parent_ids
+    );
+    assert_eq!(
+        lab::file_at_revision(&history.lab, subject.as_str(), "m1.txt"),
+        "m1 one\n"
+    );
+    assert_eq!(
+        opened
+            .held_commit(listing.as_str())
+            .expect("missing listing presence, not a read failure"),
+        None
+    );
     assert!(
         opened.resolve_commit(listing.as_str()).is_err(),
         "fixture unexpectedly holds the missing reference"
@@ -1397,14 +1449,134 @@ fn historical_unread_listing_reference(with_extra_loss: bool) {
         opened.resolve_commit(history.m1.as_str()).is_ok(),
         "the member must remain readable; only its newest listing is missing"
     );
+    for commit in [&history.m1, &newest] {
+        assert_eq!(
+            opened
+                .held_commit(commit.as_str())
+                .expect("held member and newest recorded write"),
+            Some(commit.clone())
+        );
+    }
+    assert_eq!(
+        opened
+            .resolve_commit("held-newest-control@origin")
+            .expect("the ordinary bookmark keeps the newest write"),
+        newest
+    );
+    assert_eq!(
+        opened
+            .local_abandonment(&newest)
+            .expect("the newest recorded write's local visibility"),
+        knives::jj::LocalAbandonment::Visible
+    );
+    let mut active = ledger_entries(&history.home);
+    let entry = history.lab.repo_entry_with_release_branch(RELEASE);
+    order_writes_by_history(&opened, &entry.release_scheme(), &mut active)
+        .expect("the fixed release's native active write order");
+    assert!(
+        recorded_write_events(&active, RELEASE).all(|(_, write)| write.commit != subject),
+        "publishing S must not create a recorded write"
+    );
+    let notes = PublishedNotes::read(&active, RELEASE);
+    assert!(
+        notes.note_publishes(&subject),
+        "the unrecorded subject keeps its ordinary publication note"
+    );
+    let baseline = CompositionBaseline::read(&active, &entry, None);
+    assert_eq!(
+        baseline
+            .newest_write
+            .as_ref()
+            .expect("the newest active recorded write")
+            .commit,
+        newest
+    );
+    assert_eq!(
+        baseline
+            .listing_write(&history.m1)
+            .expect("the old M1 tip's newest listing")
+            .commit,
+        listing
+    );
+    let listing_at = baseline
+        .writes
+        .iter()
+        .position(|write| write.commit == listing)
+        .expect("the missing listing remains active");
+    assert!(
+        baseline
+            .writes
+            .iter()
+            .take(listing_at)
+            .any(|write| write.name == RELEASE && write.commit == newest),
+        "P must actually be a later active same-name write than W"
+    );
+    for write in baseline
+        .writes
+        .iter()
+        .take(listing_at)
+        .filter(|write| write.name == RELEASE)
+    {
+        assert!(
+            !publish_remote_holds(&opened, &write.commit, Some(&subject))
+                .expect("read each later write's exact-release publication"),
+            "the published subject must not hold later recorded write {write:?}"
+        );
+        assert_eq!(
+            opened
+                .tags_on(&write.commit)
+                .expect("read each later write's tags"),
+            [] as [String; 0],
+            "a tag must not publish later recorded write {write:?}"
+        );
+        assert!(
+            !notes.note_publishes(&write.commit),
+            "no R publication note may publish later recorded write {write:?}"
+        );
+    }
+    let reference =
+        member_reference(&opened, &baseline, &history.m1).expect("resolve M1's shared reference");
+    assert!(
+        matches!(&reference, MemberReference::Absent(write) if write.commit == listing),
+        "M1 must stay unread against W, not absent-newest, superseded or stood in: {reference:?}"
+    );
     let before = ledger_entries(&history.home);
     let bookmarks = lab::visible_commits_and_bookmarks(&clone);
+    let ledger_bytes = || {
+        let mut files: Vec<_> = Ledger::at(ledger_path(history.home.path()))
+            .entry_reads()
+            .expect("read ledger paths")
+            .into_iter()
+            .map(|(path, entry)| {
+                entry.expect("read ledger entry");
+                let bytes = std::fs::read(&path).expect("read encoded ledger bytes");
+                (path, bytes)
+            })
+            .collect();
+        files.sort_by(|left, right| left.0.cmp(&right.0));
+        files
+    };
+    let bytes_before = ledger_bytes();
+    let unchanged = || {
+        assert_eq!(
+            ledger_entries(&history.home),
+            before,
+            "refusal changed entries"
+        );
+        assert_eq!(ledger_bytes(), bytes_before, "refusal changed ledger bytes");
+        assert_eq!(
+            lab::visible_commits_and_bookmarks(&clone),
+            bookmarks,
+            "refusal changed visible commits or named refs"
+        );
+    };
     let output = lab::release_command(&history.lab, &history.home, ReleaseOutput::Text, &["cut"])
         .current_dir(&clone)
         .captured_output()
         .expect("cut with unread listing");
     let out = text(&output);
     assert_eq!(output.status.code(), Some(3), "{out}");
+    unchanged();
     assert!(
         out.contains(history.m1.short()) && out.contains(listing.short()),
         "{out}"
@@ -1438,15 +1610,28 @@ fn historical_unread_listing_reference(with_extra_loss: bool) {
         .expect("cut with unread listing and a loss reason");
         let with_reason_text = text(&with_reason);
         assert_eq!(with_reason.status.code(), Some(3), "{with_reason_text}");
+        unchanged();
         assert!(
             with_reason_text.contains(history.m1.short())
                 && with_reason_text.contains(listing.short())
                 && with_reason_text.contains("does not hold"),
             "{with_reason_text}"
         );
+        assert!(with_reason_text.contains("fetch"), "{with_reason_text}");
+        assert!(
+            with_reason_text.contains("--allow-loss gives the reason for")
+                && with_reason_text.contains("unread member evidence still refuses"),
+            "{with_reason_text}"
+        );
         assert!(with_reason_text.contains("m2 two"), "{with_reason_text}");
         assert!(
             !with_reason_text.contains("re-run with --allow-loss"),
+            "{with_reason_text}"
+        );
+        assert!(
+            !with_reason_text
+                .lines()
+                .any(|line| line.contains("re-run with") && line.contains("--allow-loss")),
             "{with_reason_text}"
         );
         assert!(

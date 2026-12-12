@@ -29,6 +29,7 @@ Read this before a release-wide write: a release rebase, a member rehome an owne
 - knives resolves only the release-log union ([README.md, "Release workflow"](../../../README.md#release-workflow)). Every other release conflict, a renumber of two blocks that claim one version, and a repair of the composition are yours, on the release commit.
 - Record each with `knives release adopt <release>` before the next write. Read its counts: a renumbered heading line is expected; any other missing line is a lost change to repair.
 - Follow any remedy `adopt` or a refusal prints, step by step, in its order. The `using-knives` releases reference has notes on each: "knives release adopt", "When knives cannot check the release in hand", "The published remedy".
+- For an absent listing write, follow the shared [stand-in and same-name published supersession rule](../../using-knives/references/releases.md#an-absent-listing-cut).
 
 ## After the write
 

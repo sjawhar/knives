@@ -11,6 +11,7 @@ Read this whenever you do step 5. Do the five stages in order.
    - Classify each member (SKILL.md step 5), and apply the `fork-work` ownership test again. A policy-shaped member is a missing capability (UPSTREAM, with its PR in the same work) or consumer work, which is `neither`.
    - Before any parent leaves the candidate, read [drop-sweep.md](drop-sweep.md) and finish its sweep for every leaving parent, not only those a reviewer named. Without a finished sweep, keep the parent or its rebuild.
    - A heading, `--why`, `--allow-drop`, the drop note or a quiet orphan gate says nothing about the content behind a parent. A member's own content can be superseded while a line that reaches the release only through it is not.
+   - For absent listing writes, keep the obligations and allowances in the shared [same-name published supersession rule](../../using-knives/references/releases.md#an-absent-listing-cut).
 3. **Verify the composed candidate.** Run all applicable gates, exercise the changed public surface, and verify every member and integration resolution.
    - Before you publish, run the resolution-delta guard. A whole-file restore from one parent silently reverts the other parents' content in that file wherever it is carried. How each write carries a recorded resolution: `knives release <verb> --help` and [README.md, "Release workflow"](../../../README.md#release-workflow).
 
