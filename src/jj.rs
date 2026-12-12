@@ -8179,6 +8179,148 @@ pub fn forget_workspace(repo: &Path, name: &str) -> Result<(), JjError> {
     Ok(())
 }
 
+#[derive(Debug)]
+pub(crate) struct WorkspaceForgetPreimage {
+    repo: PathBuf,
+    name: WorkspaceName,
+    destination: PathBuf,
+    commit: Option<JjCommitId>,
+    git_head: RefTarget,
+    recorded_path: Option<PathBuf>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WorkspaceForget {
+    Changed,
+    Absent,
+    Forgotten,
+}
+
+impl Repo {
+    /// Capture before publishing the claim: a later reading must not authorize
+    /// deletion of a replacement registered while that publication ran.
+    pub(crate) fn prepare_workspace_forget(
+        &self,
+        name: &WorkspaceName,
+        destination: &Path,
+    ) -> Result<WorkspaceForgetPreimage, JjError> {
+        let native_name = jj_lib::ref_name::WorkspaceName::new(name.as_str());
+        let commit = self.repo.view().get_wc_commit_id(native_name).cloned();
+        let recorded_path =
+            recorded_workspace_path(&self.path, name.as_str())?.map(|path| comparable_path(&path));
+        if commit.is_some() && recorded_path.as_ref() != Some(&comparable_path(destination)) {
+            return Err(JjError::Open {
+                path: destination.display().to_string(),
+                detail: format!("workspace {name} has no matching recorded path"),
+            });
+        }
+        Ok(WorkspaceForgetPreimage {
+            repo: self.path.clone(),
+            name: name.clone(),
+            destination: destination.to_owned(),
+            commit,
+            git_head: self.repo.view().git_head(native_name).clone(),
+            recorded_path,
+        })
+    }
+}
+
+impl WorkspaceForgetPreimage {
+    /// Native publication and path-store locks bind removal to this preimage.
+    /// Keep the path record: deleting it by name after unlocking could erase a
+    /// replacement. Native add overwrites it after successful view removal.
+    pub(crate) fn forget(&self) -> Result<WorkspaceForget, JjError> {
+        let failure = |error: &dyn std::fmt::Display| JjError::Open {
+            path: self.repo.display().to_string(),
+            detail: format!("conditional workspace removal failed: {error}"),
+        };
+        let loader = Repo::loader(&self.repo, Signing::AsUser)?;
+        let heads = loader.op_heads_store();
+        if heads
+            .as_ref()
+            .downcast_ref::<jj_lib::simple_op_heads_store::SimpleOpHeadsStore>()
+            .is_none()
+        {
+            return Err(JjError::Open {
+                path: self.repo.display().to_string(),
+                detail: "conditional workspace removal requires the native simple head store"
+                    .to_owned(),
+            });
+        }
+        let head_ids = block_on(heads.get_op_heads()).map_err(|error| failure(&error))?;
+        let [head_id] = head_ids.as_slice() else {
+            return Ok(WorkspaceForget::Changed);
+        };
+        let operation =
+            block_on(loader.load_operation(head_id)).map_err(|error| failure(&error))?;
+        let current = block_on(loader.load_at(&operation)).map_err(|error| failure(&error))?;
+        let name = jj_lib::ref_name::WorkspaceName::new(self.name.as_str());
+        if current.view().get_wc_commit_id(name) != self.commit.as_ref()
+            || current.view().git_head(name) != &self.git_head
+        {
+            return Ok(WorkspaceForget::Changed);
+        }
+        // Writing remains unpublished and exports no Git refs. A changed head
+        // below must leave the current view and every exported ref untouched.
+        let written = if self.commit.is_some() {
+            let mut transaction = current.start_transaction();
+            block_on(transaction.repo_mut().remove_workspace(name))
+                .map_err(|error| failure(&error))?;
+            block_on(transaction.repo_mut().rebase_descendants())
+                .map_err(|error| failure(&error))?;
+            Some(
+                block_on(transaction.write(format!("forget vanished workspace {}", self.name)))
+                    .map_err(|error| failure(&error))?
+                    .leave_unpublished(),
+            )
+        } else {
+            None
+        };
+        let repo_dir = self.repo.join(".jj/repo");
+        let store = if repo_dir.join("workspace_store/index").is_file() {
+            Some(SimpleWorkspaceStore::load(&repo_dir).map_err(|error| failure(&error))?)
+        } else {
+            None
+        };
+        let _head_lock = block_on(heads.lock()).map_err(|error| failure(&error))?;
+        if block_on(heads.get_op_heads()).map_err(|error| failure(&error))? != head_ids {
+            return Ok(WorkspaceForget::Changed);
+        }
+        let _path_lock = store
+            .as_ref()
+            .map(|_| jj_lib::lock::FileLock::lock(repo_dir.join("workspace_store/index.lock")))
+            .transpose()
+            .map_err(|error| failure(&error))?;
+        let recorded = store
+            .as_ref()
+            .map(|store| store.get_workspace_path(name))
+            .transpose()
+            .map_err(|error| failure(&error))?
+            .flatten()
+            .map(|path| comparable_path(&lexically_normal(&repo_dir.join(path))));
+        if recorded != self.recorded_path {
+            return Ok(WorkspaceForget::Changed);
+        }
+        match std::fs::symlink_metadata(&self.destination) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => return Ok(WorkspaceForget::Changed),
+            Err(error) => {
+                return Err(JjError::Open {
+                    path: self.destination.display().to_string(),
+                    detail: error.to_string(),
+                });
+            }
+        }
+        if let Some(written) = written {
+            block_on(heads.update_op_heads(&head_ids, written.op_id()))
+                .map_err(|error| failure(&error))?;
+            Ok(WorkspaceForget::Forgotten)
+        } else {
+            Ok(WorkspaceForget::Absent)
+        }
+    }
+}
+
 /// The working-copy commit a workspace's snapshot left, by change and commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkingCopySnapshot {
@@ -8437,6 +8579,260 @@ mod tests {
     use crate::config::test_support::{EnvironmentGuard, environment_lock};
 
     const FAKE_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn workspace_forget_fixture() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        EnvironmentGuard,
+    ) {
+        let directory = tempfile::tempdir().expect("create native workspace fixture");
+        let config = directory.path().join("jj.toml");
+        fs::write(
+            &config,
+            "[user]\nname = 'Native fixture'\nemail = 'native@example.test'\n",
+        )
+        .expect("write isolated jj configuration");
+        let environment = EnvironmentGuard::capture(&["JJ_CONFIG"]);
+        environment.set("JJ_CONFIG", config.to_str().expect("config path"));
+        let checkout = directory.path().join("repo");
+        fs::create_dir(&checkout).expect("create checkout");
+        let commands: &[&[&str]] = &[
+            &["init", "-q", "--initial-branch=main"],
+            &["config", "user.name", "Native fixture"],
+            &["config", "user.email", "native@example.test"],
+            &["config", "commit.gpgsign", "false"],
+        ];
+        for args in commands {
+            graph_fixture_git(&checkout, args);
+        }
+        fs::write(checkout.join("seed.txt"), "kept source\n").expect("write source");
+        graph_fixture_git(&checkout, &["add", "seed.txt"]);
+        graph_fixture_git(&checkout, &["commit", "-qm", "seed"]);
+        let initialized = std::process::Command::new("jj")
+            .args(["git", "init", "--colocate"])
+            .current_dir(&checkout)
+            .output()
+            .expect("initialize native jj");
+        assert!(initialized.status.success(), "{initialized:?}");
+        let destination = directory.path().join("old");
+        super::add_workspace(&checkout, "guarded", &destination, "@-")
+            .expect("create the registered workspace");
+        (directory, checkout, destination, environment)
+    }
+
+    fn forget_heads(checkout: &Path) -> Vec<super::OperationId> {
+        let loader = super::Repo::loader(checkout, super::Signing::Off).expect("native loader");
+        super::block_on(loader.op_heads_store().get_op_heads()).expect("native heads")
+    }
+
+    #[test]
+    fn guarded_forget_keeps_a_replaced_workspace() {
+        let _lock = environment_lock();
+        let (directory, checkout, destination, _environment) = workspace_forget_fixture();
+        fs::remove_dir_all(&destination).expect("vanish A");
+        let repo = super::Repo::open(&checkout).expect("read A");
+        let expected = repo
+            .prepare_workspace_forget(&crate::ids::WorkspaceName::new("guarded"), &destination)
+            .expect("capture A");
+        super::forget_workspace(&checkout, "guarded").expect("replace A's registration");
+        let replacement = directory.path().join("live");
+        super::add_workspace(&checkout, "guarded", &replacement, "@-").expect("create B");
+        fs::write(replacement.join("keep.txt"), "live B work\n").expect("write B's work");
+        let before = forget_heads(&checkout);
+        let paths = fs::read(checkout.join(".jj/repo/workspace_store/index")).expect("path bytes");
+        let refs = graph_fixture_git(&checkout, &["show-ref"]);
+        assert_eq!(
+            expected.forget().expect("conditional refusal"),
+            super::WorkspaceForget::Changed
+        );
+        assert_eq!(forget_heads(&checkout), before);
+        assert_eq!(
+            fs::read(checkout.join(".jj/repo/workspace_store/index")).expect("retained path bytes"),
+            paths
+        );
+        assert_eq!(graph_fixture_git(&checkout, &["show-ref"]), refs);
+        assert_eq!(
+            super::registered_workspace_path(&checkout, "guarded").expect("B registration"),
+            Some(replacement.clone())
+        );
+        assert_eq!(
+            fs::read_to_string(replacement.join("keep.txt")).expect("B work"),
+            "live B work\n"
+        );
+        assert!(!destination.exists());
+    }
+
+    #[test]
+    fn guarded_forget_checks_the_recorded_path_even_when_the_commit_is_unchanged() {
+        use jj_lib::workspace_store::WorkspaceStore as _;
+
+        let _lock = environment_lock();
+        let (directory, checkout, destination, _environment) = workspace_forget_fixture();
+        fs::write(destination.join("keep.txt"), "relocated work\n").expect("live files");
+        let replacement = directory.path().join("moved");
+        fs::rename(&destination, &replacement).expect("relocate the native workspace");
+        let repo = super::Repo::open(&checkout).expect("read unchanged commit");
+        let expected = repo
+            .prepare_workspace_forget(&crate::ids::WorkspaceName::new("guarded"), &destination)
+            .expect("capture the old recorded path");
+        let store =
+            super::SimpleWorkspaceStore::load(&checkout.join(".jj/repo")).expect("path store");
+        store
+            .add(
+                jj_lib::ref_name::WorkspaceName::new("guarded"),
+                &replacement,
+            )
+            .expect("record the native relocation");
+        let heads = forget_heads(&checkout);
+        let paths = fs::read(checkout.join(".jj/repo/workspace_store/index")).expect("path bytes");
+        assert_eq!(
+            expected.forget().expect("path refusal"),
+            super::WorkspaceForget::Changed
+        );
+        assert_eq!(forget_heads(&checkout), heads);
+        assert_eq!(
+            fs::read(checkout.join(".jj/repo/workspace_store/index")).expect("retained paths"),
+            paths
+        );
+        assert_eq!(
+            fs::read_to_string(replacement.join("keep.txt")).expect("kept work"),
+            "relocated work\n"
+        );
+    }
+
+    #[test]
+    fn guarded_forget_keeps_a_destination_that_appeared_after_capture() {
+        let _lock = environment_lock();
+        let (_directory, checkout, destination, _environment) = workspace_forget_fixture();
+        fs::remove_dir_all(&destination).expect("vanish A");
+        let repo = super::Repo::open(&checkout).expect("read A");
+        let expected = repo
+            .prepare_workspace_forget(&crate::ids::WorkspaceName::new("guarded"), &destination)
+            .expect("capture A");
+        fs::create_dir(&destination).expect("race a live occupant");
+        fs::write(destination.join("keep.txt"), "raced work\n").expect("raced files");
+        let heads = forget_heads(&checkout);
+        let paths = fs::read(checkout.join(".jj/repo/workspace_store/index")).expect("path bytes");
+        assert_eq!(
+            expected.forget().expect("occupant refusal"),
+            super::WorkspaceForget::Changed
+        );
+        assert_eq!(forget_heads(&checkout), heads);
+        assert_eq!(
+            fs::read(checkout.join(".jj/repo/workspace_store/index")).expect("retained paths"),
+            paths
+        );
+        assert_eq!(
+            fs::read_to_string(destination.join("keep.txt")).expect("kept work"),
+            "raced work\n"
+        );
+    }
+
+    #[test]
+    fn guarded_forget_checks_the_workspace_git_head() {
+        let _lock = environment_lock();
+        let (_directory, checkout, destination, _environment) = workspace_forget_fixture();
+        fs::remove_dir_all(&destination).expect("vanish A");
+        let repo = super::Repo::open(&checkout).expect("read A");
+        let expected = repo
+            .prepare_workspace_forget(&crate::ids::WorkspaceName::new("guarded"), &destination)
+            .expect("capture A");
+        let name = jj_lib::ref_name::WorkspaceName::new("guarded");
+        let changed = repo
+            .repo
+            .view()
+            .get_wc_commit_id(name)
+            .expect("working copy")
+            .clone();
+        assert_ne!(
+            repo.repo.view().git_head(name),
+            &super::RefTarget::normal(changed.clone())
+        );
+        let mut transaction = repo.repo.start_transaction();
+        transaction
+            .repo_mut()
+            .set_git_head_target(name, super::RefTarget::normal(changed));
+        super::block_on(transaction.commit("native Git-head change"))
+            .expect("change native Git head");
+        let heads = forget_heads(&checkout);
+        assert_eq!(
+            expected.forget().expect("Git-head refusal"),
+            super::WorkspaceForget::Changed
+        );
+        assert_eq!(forget_heads(&checkout), heads);
+        assert_eq!(
+            super::registered_workspace_path(&checkout, "guarded").expect("retained registration"),
+            Some(destination)
+        );
+    }
+
+    #[test]
+    fn guarded_forget_removes_only_the_unchanged_missing_workspace() {
+        let _lock = environment_lock();
+        let (_directory, checkout, destination, _environment) = workspace_forget_fixture();
+        fs::remove_dir_all(&destination).expect("vanish A");
+        let repo = super::Repo::open(&checkout).expect("read A");
+        let expected = repo
+            .prepare_workspace_forget(&crate::ids::WorkspaceName::new("guarded"), &destination)
+            .expect("capture A");
+        let paths = fs::read(checkout.join(".jj/repo/workspace_store/index")).expect("path bytes");
+        let refs = graph_fixture_git(&checkout, &["show-ref"]);
+        assert_eq!(
+            expected.forget().expect("guarded forget"),
+            super::WorkspaceForget::Forgotten
+        );
+        assert_eq!(
+            super::registered_workspace_path(&checkout, "guarded")
+                .expect("read removed registration"),
+            None
+        );
+        assert_eq!(
+            fs::read(checkout.join(".jj/repo/workspace_store/index"))
+                .expect("retained path record"),
+            paths
+        );
+        assert_eq!(graph_fixture_git(&checkout, &["show-ref"]), refs);
+        assert!(!destination.exists());
+    }
+
+    #[test]
+    fn guarded_forget_refuses_multiple_operation_heads_without_resolving_them() {
+        let _lock = environment_lock();
+        let (_directory, checkout, destination, _environment) = workspace_forget_fixture();
+        fs::remove_dir_all(&destination).expect("vanish A");
+        let repo = super::Repo::open(&checkout).expect("read A");
+        let expected = repo
+            .prepare_workspace_forget(&crate::ids::WorkspaceName::new("guarded"), &destination)
+            .expect("capture A");
+        let first = super::block_on(repo.repo.start_transaction().write("first native head"))
+            .expect("first unpublished operation")
+            .leave_unpublished();
+        let second = super::block_on(repo.repo.start_transaction().write("second native head"))
+            .expect("second unpublished operation")
+            .leave_unpublished();
+        let loader = repo.repo.loader();
+        let heads = loader.op_heads_store();
+        super::block_on(heads.update_op_heads(&[repo.repo.op_id().clone()], first.op_id()))
+            .expect("publish first head");
+        super::block_on(heads.update_op_heads(&[repo.repo.op_id().clone()], second.op_id()))
+            .expect("publish divergent second head");
+        let mut before = forget_heads(&checkout);
+        before.sort();
+        assert_eq!(before.len(), 2);
+        let paths = fs::read(checkout.join(".jj/repo/workspace_store/index")).expect("path bytes");
+        assert_eq!(
+            expected.forget().expect("multiple-head refusal"),
+            super::WorkspaceForget::Changed
+        );
+        let mut after = forget_heads(&checkout);
+        after.sort();
+        assert_eq!(after, before);
+        assert_eq!(
+            fs::read(checkout.join(".jj/repo/workspace_store/index")).expect("retained paths"),
+            paths
+        );
+    }
 
     fn graph_fixture_git(directory: &Path, args: &[&str]) -> String {
         let output = std::process::Command::new("git")

@@ -801,8 +801,9 @@ enum Leftovers {
     /// locked one, which cannot be told apart from another machine's live
     /// workspace in a shared store.
     Keep,
-    /// An authorized rebuild, including an owned shared resume: shared callers
-    /// defer clearing its old registrations until the claim write is confirmed.
+    /// A rebuild: forget jj's registration of the name and remove Git's
+    /// registration of the path, even when locked. Shared callers defer
+    /// cleanup until their claim write is confirmed.
     Clear,
 }
 
@@ -1776,6 +1777,37 @@ fn check_rebuild_workspace(context: &mut StartContext<'_>) -> anyhow::Result<()>
     require_missing_workspace(&context.destination)
 }
 
+/// Owned resume cannot use seizure's name-only cleanup or its compensation.
+fn rebuild_workspace(
+    context: &StartContext<'_>,
+    prepared: &Prepared,
+    registration: &crate::jj::WorkspaceForgetPreimage,
+) -> anyhow::Result<String> {
+    let shown = inline_human_text(&context.destination.display().to_string());
+    match registration.forget()? {
+        crate::jj::WorkspaceForget::Changed => anyhow::bail!(
+            "workspace {} or its recorded location changed while resuming; refusing to rebuild {shown}",
+            context.workspace
+        ),
+        crate::jj::WorkspaceForget::Forgotten => println!(
+            "forgot workspace {} (its directory at {shown} was gone)",
+            context.workspace
+        ),
+        crate::jj::WorkspaceForget::Absent => {}
+    }
+    match remove_finished_worktree(&context.fork.checkout.path, &context.destination)? {
+        StaleRegistration::Removed => println!(
+            "removed a stale Git worktree registration at {shown} (its directory was gone)"
+        ),
+        StaleRegistration::Occupied => refuse_occupied(context)?,
+        StaleRegistration::None | StaleRegistration::Locked => {}
+    }
+    Ok(format!(
+        "created missing {}",
+        take_workspace(context, prepared)?
+    ))
+}
+
 /// This claim predates the rebuild, so creation or save failure must not use
 /// the compensation that releases newly taken work.
 fn rebuild_shared(
@@ -1802,6 +1834,9 @@ fn rebuild_shared(
             return Ok(Exit::Usage);
         }
     };
+    let registration = context
+        .opened
+        .prepare_workspace_forget(&context.workspace, &context.destination)?;
     let mut record = record_of(held, on.machine());
     record.place = Some(crate::liveness::this_place());
     on.machine().clone_into(&mut record.machine);
@@ -1818,8 +1853,7 @@ fn rebuild_shared(
         Ok(landed) => landed,
         Err(exit) => return Ok(exit),
     };
-    let created =
-        check_rebuild_workspace(context).and_then(|()| seize_workspace(context, &prepared));
+    let created = rebuild_workspace(context, &prepared, &registration);
     let line = match created {
         Ok(line) => line,
         Err(error) => {

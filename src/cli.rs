@@ -413,9 +413,10 @@ pub enum Command {
     /// On a fork whose `repos.toml` entry names a `ledger`, the claim is a ref on
     /// that ledger's remote, so it holds on every machine that shares the ledger.
     /// `start` reads it before it decides, and leases a claim write on that exact
-    /// read before creating a workspace. A failed read or unconfirmed write
-    /// creates no workspace or successful state copy and exits 3. An unknown
-    /// push outcome remains unknown.
+    /// read before creating a workspace. A failed transport read or unsuccessful
+    /// claim publication creates no workspace or successful state copy. An
+    /// unreadable held record or a lease lost to another owner exits 2; other
+    /// read/publication failures, including unknown push outcomes, exit 3.
     ///
     /// After an owned rebuild's resume write is confirmed, a creation or state
     /// save failure exits 3 without this start releasing the claim or removing
