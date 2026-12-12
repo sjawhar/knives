@@ -11,6 +11,71 @@ const OWNER: &str = "owner-one";
 const NAME: &str = "feat-gamma";
 const START: &[&str] = &["--text", "start", BRANCH, "--repo", "demo"];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SourceCase {
+    NoReason,
+    OriginTip,
+    PublishTip,
+    NewerBeforeRead,
+    LegacyPlaceAbsent,
+    NewMemberReleaseBase,
+    NewMemberTrunk,
+    DivergentTip,
+    FetchFailure,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecordCase {
+    RecordAbsent,
+    RecordEmpty,
+    RecordMalformed,
+    WrongType,
+    Bytes65535,
+    Bytes65536,
+    Bytes65537,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReadFault {
+    StateUnreadable,
+    StateMalformed,
+    LedgerUnreadable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Occupant {
+    PlainDirectory,
+    ForeignWorkspace,
+    WrongNameWorkspace,
+    RegularFile,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MetadataFault {
+    DanglingSymlink,
+    RacedFile,
+    PermissionDenied,
+    NotADirectory,
+    SymlinkLoop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RegistrationCase {
+    JjRegistration,
+    PrunableGit,
+    LockedGit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StartCase {
+    TakeSuccess,
+    TakeFailure,
+    ForceOwn,
+    SeizeOther,
+    SeizeFailure,
+    LocalResume,
+}
+
 struct Scenario {
     shared: Shared,
     evidence: Option<PathBuf>,
@@ -483,10 +548,13 @@ impl Gate {
     }
 }
 
-pub(super) fn gr01(variant: &str) {
+pub(super) fn gr01(variant: SourceCase) {
     let case = if matches!(
         variant,
-        "origin_tip" | "publish_tip" | "new_member_release_base" | "new_member_trunk"
+        SourceCase::OriginTip
+            | SourceCase::PublishTip
+            | SourceCase::NewMemberReleaseBase
+            | SourceCase::NewMemberTrunk
     ) {
         Scenario::new()
     } else {
@@ -495,12 +563,12 @@ pub(super) fn gr01(variant: &str) {
     let one = &case.shared.one;
     let mut publishing = None;
     let parent = match variant {
-        "origin_tip" | "publish_tip" => {
+        SourceCase::OriginTip | SourceCase::PublishTip => {
             case.shared
                 .lab
                 .branch(BRANCH, "member.txt", "remote-only member\n");
             let parent = tip(&case);
-            if variant == "origin_tip" {
+            if variant == SourceCase::OriginTip {
                 case.shared.lab.push_branch(BRANCH);
             } else {
                 let (root, remote) = lab::bare_remote();
@@ -539,7 +607,7 @@ pub(super) fn gr01(variant: &str) {
             case.publish(&toml::from_str(CLAIM_RECORD).expect("native record"));
             parent
         }
-        "new_member_release_base" => {
+        SourceCase::NewMemberReleaseBase => {
             case.shared.lab.branch("feat/alpha", "alpha.txt", "alpha\n");
             case.shared.lab.branch("feat/beta", "beta.txt", "beta\n");
             case.shared
@@ -559,29 +627,29 @@ pub(super) fn gr01(variant: &str) {
             case.publish(&toml::from_str(CLAIM_RECORD).expect("native record"));
             base
         }
-        "new_member_trunk" => {
+        SourceCase::NewMemberTrunk => {
             case.shared.lab.advance_upstream("new upstream trunk\n");
             case.publish(&toml::from_str(CLAIM_RECORD).expect("native record"));
             case.shared
                 .lab
                 .revision(&one.checkout, "main@upstream", "commit_id")
         }
-        "divergent_tip" => {
+        SourceCase::DivergentTip => {
             case.shared.lab.rewrite_in_both_clones(BRANCH);
             String::new()
         }
         _ => tip(&case),
     };
-    if variant == "newer_before_read" {
+    if variant == SourceCase::NewerBeforeRead {
         let mut record = case.shared.claim(BRANCH).expect("held").record;
         record.insert("why".to_owned(), "newer same-owner reason".into());
         record.insert("started".to_owned(), "2026-12-01T01:02:03Z".into());
         case.publish(&record);
-    } else if variant == "legacy_place_absent" {
+    } else if variant == SourceCase::LegacyPlaceAbsent {
         let mut record = case.shared.claim(BRANCH).expect("held").record;
         record.remove("place");
         case.publish(&record);
-    } else if variant == "fetch_failure" {
+    } else if variant == SourceCase::FetchFailure {
         lab::jj(
             &one.checkout,
             [
@@ -596,11 +664,18 @@ pub(super) fn gr01(variant: &str) {
     let before = case.shared.claim(BRANCH).expect("readable native claim");
     let unchanged = Unchanged::read(&case, one);
     let output = case.resume(one, false);
-    if matches!(variant, "divergent_tip" | "fetch_failure") {
-        status(&output, if variant == "divergent_tip" { 2 } else { 3 });
+    if matches!(variant, SourceCase::DivergentTip | SourceCase::FetchFailure) {
+        status(
+            &output,
+            if variant == SourceCase::DivergentTip {
+                2
+            } else {
+                3
+            },
+        );
         unchanged.assert(&case, one);
         assert!(!one.workspace(BRANCH).exists());
-        let diagnostic = if variant == "divergent_tip" {
+        let diagnostic = if variant == SourceCase::DivergentTip {
             "divergent"
         } else {
             "/nonexistent-owned-resume-source.git"
@@ -767,43 +842,40 @@ pub(super) fn gr07() {
     assert_eq!(one.claim(BRANCH)["ledger_commit"], held.commit);
 }
 
-pub(super) fn gr08(variant: &str) {
+pub(super) fn gr08(variant: RecordCase) {
     let case = Scenario::held();
     let one = &case.shared.one;
     lose_claims(one.home.path());
     let mut contents = CLAIM_RECORD.to_owned();
-    let path = match variant {
-        "record_absent" => "other.txt",
-        "record_empty" => {
+    let (path, size) = match variant {
+        RecordCase::RecordAbsent => ("other.txt", None),
+        RecordCase::RecordEmpty => {
             contents.clear();
-            "claim.toml"
+            ("claim.toml", None)
         }
-        "record_malformed" => {
+        RecordCase::RecordMalformed => {
             contents = "owner = [".to_owned();
-            "claim.toml"
+            ("claim.toml", None)
         }
-        "wrong_type" => {
+        RecordCase::WrongType => {
             contents = contents.replace("owner = \"owner-one\"", "owner = 3");
-            "claim.toml"
+            ("claim.toml", None)
         }
-        _ => {
-            let bytes: usize = variant
-                .strip_prefix("bytes_")
-                .expect("size variant")
-                .parse()
-                .expect("byte count");
-            contents.push('#');
-            contents.push_str(&"x".repeat(bytes - contents.len() - 1));
-            contents.push('\n');
-            assert_eq!(contents.len(), bytes);
-            let _: toml::Table = toml::from_str(&contents).expect("padding is legal TOML");
-            "claim.toml"
-        }
+        RecordCase::Bytes65535 => ("claim.toml", Some(65_535)),
+        RecordCase::Bytes65536 => ("claim.toml", Some(65_536)),
+        RecordCase::Bytes65537 => ("claim.toml", Some(65_537)),
     };
+    if let Some(bytes) = size {
+        contents.push('#');
+        contents.push_str(&"x".repeat(bytes - contents.len() - 1));
+        contents.push('\n');
+        assert_eq!(contents.len(), bytes);
+        let _: toml::Table = toml::from_str(&contents).expect("padding is legal TOML");
+    }
     push_file(&case.shared.remote, &claim_ref(BRANCH), path, &contents);
     let before = Unchanged::read(&case, one);
     let output = case.resume(one, false);
-    if matches!(variant, "bytes_65535" | "bytes_65536") {
+    if matches!(variant, RecordCase::Bytes65535 | RecordCase::Bytes65536) {
         status(&output, 0);
         let old = Held {
             commit: before.claim.expect("held commit"),
@@ -865,10 +937,10 @@ impl Drop for RestoreMode {
     }
 }
 
-pub(super) fn gr10(variant: &str) {
+pub(super) fn gr10(variant: ReadFault) {
     let case = Scenario::held();
     let one = &case.shared.one;
-    let path = if variant == "ledger_unreadable" {
+    let path = if variant == ReadFault::LedgerUnreadable {
         one.root().join(FORK)
     } else {
         one.home.path().join("state.json")
@@ -886,12 +958,12 @@ pub(super) fn gr10(variant: &str) {
         })
         .collect();
     let mut restore = None;
-    if variant == "state_malformed" {
+    if variant == ReadFault::StateMalformed {
         std::fs::write(&path, b"{broken state").expect("malformed state");
     } else {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o0)).expect("deny read");
         restore = Some(RestoreMode(path.clone()));
-        let error = if variant == "ledger_unreadable" {
+        let error = if variant == ReadFault::LedgerUnreadable {
             std::fs::read_dir(&path).expect_err("external runner must be unprivileged")
         } else {
             std::fs::read(&path).expect_err("external runner must be unprivileged")
@@ -904,7 +976,7 @@ pub(super) fn gr10(variant: &str) {
     assert!(stderr_of(&output).contains(&path.display().to_string()));
     assert_eq!(git_in(&case.shared.remote, &["show-ref"]), remote_before);
     assert!(!one.workspace(BRANCH).exists());
-    if variant == "state_malformed" {
+    if variant == ReadFault::StateMalformed {
         assert_eq!(
             std::fs::read(&path).expect("retained state"),
             b"{broken state"
@@ -923,7 +995,7 @@ pub(super) fn gr10(variant: &str) {
     assert_eq!(source_refs(one), source);
     assert_eq!(registration(one), registered);
     assert_eq!(worktrees(one), worktree_before);
-    if variant != "state_malformed" {
+    if variant != ReadFault::StateMalformed {
         assert_eq!(state_bytes(one), prior_state);
         for (name, bytes) in prior_entries {
             assert_eq!(
@@ -1077,25 +1149,25 @@ pub(super) fn gr14(reason: bool) {
     assert_eq!(one.claim(BRANCH)["ledger_commit"], after.commit);
 }
 
-pub(super) fn gr15(variant: &str) {
+pub(super) fn gr15(variant: Occupant) {
     let case = Scenario::held();
     let one = &case.shared.one;
     let destination = one.workspace(BRANCH);
-    let foreign = if variant == "foreign_workspace" {
+    let foreign = if variant == Occupant::ForeignWorkspace {
         let foreign = Lab::new();
         lab::jj_workspace_add(&foreign.work, NAME, &destination);
         Some(foreign)
     } else {
-        if variant == "wrong_name_workspace" {
+        if variant == Occupant::WrongNameWorkspace {
             lab::jj_workspace_add(&one.checkout, "not-the-member", &destination);
-        } else if variant == "regular_file" {
+        } else if variant == Occupant::RegularFile {
             std::fs::write(&destination, "occupied regular file\n").expect("occupied destination");
         } else {
             std::fs::create_dir_all(&destination).expect("occupied directory");
         }
         None
     };
-    if variant != "regular_file" {
+    if variant != Occupant::RegularFile {
         std::fs::write(
             destination.join("keep.txt"),
             "must not be adopted or deleted\n",
@@ -1130,13 +1202,13 @@ fn set_root(machine: &Machine, root: &Path) {
     .expect("configure workspace root");
 }
 
-pub(super) fn gr16(variant: &str) {
+pub(super) fn gr16(variant: MetadataFault) {
     let case = Scenario::held();
     let one = &case.shared.one;
     let mut destination = one.workspace(BRANCH);
     let mut restore = None;
     let protected = one.scan.join("metadata-protected");
-    if variant == "permission_denied" {
+    if variant == MetadataFault::PermissionDenied {
         std::fs::create_dir(&protected).expect("private parent");
         std::fs::write(protected.join("keep.txt"), "protected occupant\n").expect("protected work");
         set_root(one, &protected);
@@ -1150,7 +1222,7 @@ pub(super) fn gr16(variant: &str) {
                 .raw_os_error(),
             Some(13)
         );
-    } else if variant == "not_a_directory" {
+    } else if variant == MetadataFault::NotADirectory {
         std::fs::write(&protected, "parent is a file\n").expect("ENOTDIR parent");
         set_root(one, &protected);
         destination = protected.join(NAME);
@@ -1160,7 +1232,7 @@ pub(super) fn gr16(variant: &str) {
                 .raw_os_error(),
             Some(20)
         );
-    } else if variant == "symlink_loop" {
+    } else if variant == MetadataFault::SymlinkLoop {
         std::os::unix::fs::symlink(&destination, &destination).expect("loop symlink");
         assert_eq!(
             std::fs::metadata(&destination)
@@ -1168,7 +1240,7 @@ pub(super) fn gr16(variant: &str) {
                 .raw_os_error(),
             Some(40)
         );
-    } else if variant == "dangling_symlink" {
+    } else if variant == MetadataFault::DanglingSymlink {
         std::os::unix::fs::symlink(one.scan.join("nonexistent-link-target"), &destination)
             .expect("dangling symlink");
         assert!(
@@ -1185,7 +1257,7 @@ pub(super) fn gr16(variant: &str) {
         );
     }
     let before = Unchanged::read(&case, one);
-    let output = if variant == "raced_file" {
+    let output = if variant == MetadataFault::RacedFile {
         let gate = Gate::on_jj("*\" git fetch \"*", false);
         let held = Boundary::hold(&gate, &case, one, &mut Scenario::command(one, false));
         std::fs::write(&destination, "raced occupant\n")
@@ -1198,7 +1270,7 @@ pub(super) fn gr16(variant: &str) {
     before.assert(&case, one);
     let stderr = stderr_of(&output).to_lowercase();
     match variant {
-        "permission_denied" => {
+        MetadataFault::PermissionDenied => {
             assert!(stderr.contains("permission denied"), "{stderr}");
             drop(restore);
             assert_eq!(
@@ -1207,18 +1279,18 @@ pub(super) fn gr16(variant: &str) {
             );
             assert!(!destination.exists());
         }
-        "not_a_directory" => {
+        MetadataFault::NotADirectory => {
             assert!(stderr.contains("not a directory"), "{stderr}");
             assert_eq!(
                 std::fs::read_to_string(protected).expect("retained parent"),
                 "parent is a file\n"
             );
         }
-        "raced_file" => assert_eq!(
+        MetadataFault::RacedFile => assert_eq!(
             std::fs::read_to_string(destination).expect("retained raced file"),
             "raced occupant\n"
         ),
-        "symlink_loop" => {
+        MetadataFault::SymlinkLoop => {
             assert!(
                 stderr.contains("too many levels") || stderr.contains("loop"),
                 "{stderr}"
@@ -1228,7 +1300,7 @@ pub(super) fn gr16(variant: &str) {
                 destination
             );
         }
-        _ => assert_eq!(
+        MetadataFault::DanglingSymlink => assert_eq!(
             std::fs::read_link(destination).expect("retained dangling link"),
             one.scan.join("nonexistent-link-target")
         ),
@@ -1262,7 +1334,7 @@ pub(super) fn gr17() {
     assert!(!new_root.join(NAME).exists());
 }
 
-pub(super) fn gr18(variant: &str) {
+pub(super) fn gr18(variant: RegistrationCase) {
     let case = Scenario::held();
     let one = &case.shared.one;
     let parent = tip(&case);
@@ -1273,7 +1345,7 @@ pub(super) fn gr18(variant: &str) {
         &one.checkout,
         &["worktree", "unlock", destination.to_str().expect("utf-8")],
     );
-    if variant == "locked_git" {
+    if variant == RegistrationCase::LockedGit {
         status(
             &git_at(
                 &one.checkout,
@@ -1289,7 +1361,7 @@ pub(super) fn gr18(variant: &str) {
         );
     }
     std::fs::remove_dir_all(&destination).expect("delete workspace leaving registrations");
-    if variant != "jj_registration" {
+    if variant != RegistrationCase::JjRegistration {
         knives::jj::forget_workspace(&one.checkout, NAME).expect("leave only Git registration");
     }
     let before = case.shared.claim(BRANCH).expect("claim");
@@ -1298,14 +1370,14 @@ pub(super) fn gr18(variant: &str) {
         stale.contains(destination.to_str().expect("utf-8")),
         "stale Git registration required: {stale}"
     );
-    if variant == "prunable_git" {
+    if variant == RegistrationCase::PrunableGit {
         assert!(stale.contains("prunable"), "{stale}");
     }
-    if variant == "locked_git" {
+    if variant == RegistrationCase::LockedGit {
         assert!(stale.contains("locked synthetic old workspace"), "{stale}");
     }
     let fallback = one.scan.join("different-workspace-root").join(NAME);
-    if variant == "jj_registration" {
+    if variant == RegistrationCase::JjRegistration {
         assert_ne!(fallback, destination);
         set_root(one, fallback.parent().expect("configured workspace root"));
         for path in [&destination, &fallback] {
@@ -1325,7 +1397,10 @@ pub(super) fn gr18(variant: &str) {
         stale,
         "preparation cleared registration before publication"
     );
-    assert_eq!(registration(one).is_some(), variant == "jj_registration");
+    assert_eq!(
+        registration(one).is_some(),
+        variant == RegistrationCase::JjRegistration
+    );
     assert_eq!(
         case.shared.claim(BRANCH).expect("claim before push").commit,
         before.commit
@@ -1334,7 +1409,7 @@ pub(super) fn gr18(variant: &str) {
     status(&held.finish(&case, one), 0);
     case.assert_rebuilt(one, &before, (&parent, before.get("why")));
     assert_eq!(source_refs(one), source);
-    if variant == "jj_registration" {
+    if variant == RegistrationCase::JjRegistration {
         assert_eq!(
             std::fs::symlink_metadata(&fallback)
                 .expect_err("configured fallback must stay absent")
@@ -1390,6 +1465,166 @@ pub(super) fn gr19(after_publication: bool) {
     assert_eq!(
         case.shared.lab.revision(&one.checkout, BRANCH, "commit_id"),
         parent
+    );
+}
+
+fn native_ready<F: Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    loop {
+        if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut context) {
+            return value;
+        }
+        std::thread::yield_now();
+    }
+}
+
+pub(super) fn gr19_forget_replacement() {
+    use jj_lib::workspace_store::WorkspaceStore as _;
+
+    let case = Scenario::held();
+    let one = &case.shared.one;
+    let destination = one.workspace(BRANCH);
+    let parent = tip(&case);
+    knives::jj::add_workspace(&one.checkout, NAME, &destination, &parent)
+        .expect("register stale workspace A");
+    std::fs::remove_dir_all(&destination).expect("vanish A without forgetting its registration");
+    assert_eq!(registration(one), Some(destination.clone()));
+    let replacement = one.scan.join("live-replacement");
+    let temporary = jj_lib::ref_name::WorkspaceName::new("replacement-pending");
+    let target = jj_lib::ref_name::WorkspaceName::new(NAME);
+    lab::jj_workspace_add(&one.checkout, temporary.as_str(), &replacement);
+    std::fs::write(replacement.join("keep.txt"), "live replacement work\n")
+        .expect("write B's real work");
+    lab::jj(&replacement, ["status"]);
+    let wc = case.shared.lab.revision(&replacement, "@", "commit_id");
+    let before = case.shared.claim(BRANCH).expect("owned claim");
+    let saved = state_bytes(one);
+    let source = source_refs(one);
+    let entries = one.entries();
+    let settings =
+        jj_lib::settings::UserSettings::from_config(jj_lib::config::StackedConfig::with_defaults())
+            .expect("native fixture settings");
+    let repo_dir = one.checkout.join(".jj/repo");
+    let loader = jj_lib::repo::RepoLoader::init_from_file_system(
+        &settings,
+        &repo_dir,
+        &jj_lib::default_backend_factories::default_backend_factories(),
+    )
+    .expect("load native fixture repository");
+    let mut workspace = jj_lib::workspace::Workspace::load(
+        &settings,
+        &replacement,
+        &jj_lib::default_backend_factories::default_backend_factories(),
+        &jj_lib::default_backend_factories::default_working_copy_factories(),
+    )
+    .expect("load live B");
+    let gate = Gate::new();
+    let mut held = Boundary::hold(&gate, &case, one, &mut Scenario::command(one, false));
+    let mut working_copy =
+        native_ready(workspace.start_working_copy_mutation()).expect("lock B's working copy");
+    let heads = loader.op_heads_store();
+    let head_lock = native_ready(heads.lock()).expect("hold the real native head lock");
+    let lock_path = repo_dir.join("op_heads/heads/lock");
+    std::fs::write(&lock_path, b"fixture holds the native lock\n").expect("mark held lock");
+    std::fs::write(gate.file(), "").expect("allow claim publication");
+    // Native FileLock creates/truncates before flock. This witnesses the real
+    // cleanup waiter; cargo test --test shared_claims owned_shared_resume_gr19_forget_replacement -- --exact.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while std::fs::metadata(&lock_path)
+        .expect("held native lock")
+        .len()
+        != 0
+    {
+        assert!(
+            held.child
+                .as_mut()
+                .expect("held CLI")
+                .try_wait()
+                .expect("read CLI exit")
+                .is_none(),
+            "CLI exited before attempting conditional removal"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "native forget boundary not reached"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let landed = landed_resume(&case.shared, one, &before, before.get("why"));
+    case.phase(one, "native-forget-boundary");
+    let old_heads = native_ready(heads.get_op_heads()).expect("read locked heads");
+    assert_eq!(old_heads.len(), 1, "fixture requires a sole native head");
+    let operation =
+        native_ready(loader.load_operation(&old_heads[0])).expect("read current native operation");
+    let repo = native_ready(loader.load_at(&operation)).expect("read current native view");
+    let replacement_commit = repo
+        .view()
+        .get_wc_commit_id(temporary)
+        .expect("registered live B")
+        .clone();
+    assert_eq!(replacement_commit.to_string(), wc);
+    let mut transaction = repo.start_transaction();
+    native_ready(transaction.repo_mut().remove_workspace(target)).expect("replace stale A");
+    transaction
+        .repo_mut()
+        .rename_workspace(temporary, target.to_owned())
+        .expect("register B under A's name");
+    working_copy.locked_wc().rename_workspace(target.to_owned());
+    let store = jj_lib::workspace_store::SimpleWorkspaceStore::load(&repo_dir)
+        .expect("load real native path store");
+    store
+        .forget(&[target])
+        .expect("remove the stale A path record");
+    store
+        .rename(temporary, target)
+        .expect("record B at the target name");
+    native_ready(transaction.repo_mut().rebase_descendants()).expect("finish native rewrites");
+    let written = native_ready(transaction.write("replace stale workspace with live B"))
+        .expect("write native replacement")
+        .leave_unpublished();
+    native_ready(heads.update_op_heads(&old_heads, written.op_id()))
+        .expect("publish B under the held native lock");
+    native_ready(working_copy.finish(written.op_id().clone())).expect("finish B's native metadata");
+    assert_eq!(registration(one), Some(replacement.clone()));
+    let protected = occupant_bytes(&replacement);
+    case.phase(one, "live-replacement-before-forget");
+    drop(head_lock);
+    let output = held.finish(&case, one);
+    status(&output, 3);
+    assert_eq!(registration(one), Some(replacement.clone()));
+    assert_eq!(occupant_bytes(&replacement), protected);
+    assert_eq!(case.shared.lab.revision(&replacement, "@", "commit_id"), wc);
+    assert_eq!(
+        std::fs::symlink_metadata(&destination)
+            .expect_err("A must remain absent")
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+    let final_claim = case.shared.claim(BRANCH).expect("retained resumed claim");
+    assert_eq!(final_claim.commit, landed.commit);
+    assert_eq!(final_claim.record, landed.record);
+    assert_eq!(state_bytes(one), saved);
+    assert_eq!(source_refs(one), source);
+    let trace =
+        std::fs::read_to_string(gate.root.path().join("git.argv")).expect("native push trace");
+    assert!(
+        !trace
+            .lines()
+            .any(|arg| arg.starts_with(":refs/knives-claims/"))
+    );
+    let target_ref = format!(":{}", claim_ref(BRANCH));
+    assert_eq!(
+        trace
+            .lines()
+            .filter(|arg| arg.ends_with(&target_ref))
+            .count(),
+        1
+    );
+    assert!(
+        one.written_since(&entries)
+            .iter()
+            .all(|entry| { one.recorded(entry).get("claim_change") != Some("released") })
     );
 }
 
@@ -1672,8 +1907,8 @@ pub(super) fn postwrite(save: bool, moved_local: bool, newer_owner: bool) {
     }
 }
 
-pub(super) fn gr27(variant: &str) {
-    if variant == "local_resume" {
+pub(super) fn gr27(variant: StartCase) {
+    if variant == StartCase::LocalResume {
         let case = Scenario::new();
         let one = &case.shared.one;
         std::fs::write(one.home.path().join("repos.toml"), registry(false))
@@ -1705,15 +1940,15 @@ pub(super) fn gr27(variant: &str) {
         assert!(case.shared.claim(BRANCH).is_none());
         return;
     }
-    let taking = variant.starts_with("take_");
-    let failure = variant.ends_with("failure");
+    let taking = matches!(variant, StartCase::TakeSuccess | StartCase::TakeFailure);
+    let failure = matches!(variant, StartCase::TakeFailure | StartCase::SeizeFailure);
     let case = if taking {
         Scenario::new()
     } else {
         Scenario::held()
     };
     let one = &case.shared.one;
-    if variant == "seize_other" || variant == "seize_failure" {
+    if variant == StartCase::SeizeOther || variant == StartCase::SeizeFailure {
         let mut record = case.shared.claim(BRANCH).expect("previous claim").record;
         record.insert("owner".to_owned(), "displaced-owner".into());
         case.publish(&record);
@@ -1776,7 +2011,7 @@ pub(super) fn gr27(variant: &str) {
         assert_eq!(held.get("kind"), "harness-session");
         let path = format!("{FORK}/{}", held.get("entry"));
         let event = Recorded::parse(&case.shared.on_remote(one.name, &path));
-        let displaced = variant == "seize_other";
+        let displaced = variant == StartCase::SeizeOther;
         assert_eq!(
             event.get("claim_change"),
             Some(if displaced { "taken" } else { "claimed" })

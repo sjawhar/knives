@@ -3028,47 +3028,47 @@ fn a_claim_push_the_remote_hung_up_on_before_applying_it_leaves_the_branch_to_th
 
 #[test]
 fn a_same_owner_rebuilds_a_missing_shared_workspace() {
-    owned_resume::gr01("no_reason");
+    owned_resume::gr01(owned_resume::SourceCase::NoReason);
 }
 
 #[test]
 fn owned_shared_resume_gr01_origin_tip() {
-    owned_resume::gr01("origin_tip");
+    owned_resume::gr01(owned_resume::SourceCase::OriginTip);
 }
 
 #[test]
 fn owned_shared_resume_gr01_publish_tip() {
-    owned_resume::gr01("publish_tip");
+    owned_resume::gr01(owned_resume::SourceCase::PublishTip);
 }
 
 #[test]
 fn owned_shared_resume_gr01_newer_before_read() {
-    owned_resume::gr01("newer_before_read");
+    owned_resume::gr01(owned_resume::SourceCase::NewerBeforeRead);
 }
 
 #[test]
 fn owned_shared_resume_gr01_legacy_place_absent() {
-    owned_resume::gr01("legacy_place_absent");
+    owned_resume::gr01(owned_resume::SourceCase::LegacyPlaceAbsent);
 }
 
 #[test]
 fn owned_shared_resume_gr01_new_member_release_base() {
-    owned_resume::gr01("new_member_release_base");
+    owned_resume::gr01(owned_resume::SourceCase::NewMemberReleaseBase);
 }
 
 #[test]
 fn owned_shared_resume_gr01_new_member_trunk() {
-    owned_resume::gr01("new_member_trunk");
+    owned_resume::gr01(owned_resume::SourceCase::NewMemberTrunk);
 }
 
 #[test]
 fn owned_shared_resume_gr01_divergent_tip() {
-    owned_resume::gr01("divergent_tip");
+    owned_resume::gr01(owned_resume::SourceCase::DivergentTip);
 }
 
 #[test]
 fn owned_shared_resume_gr01_fetch_failure() {
-    owned_resume::gr01("fetch_failure");
+    owned_resume::gr01(owned_resume::SourceCase::FetchFailure);
 }
 
 #[test]
@@ -3128,37 +3128,37 @@ fn owned_shared_resume_gr07_take() {
 
 #[test]
 fn owned_shared_resume_gr08_record_absent() {
-    owned_resume::gr08("record_absent");
+    owned_resume::gr08(owned_resume::RecordCase::RecordAbsent);
 }
 
 #[test]
 fn owned_shared_resume_gr08_record_empty() {
-    owned_resume::gr08("record_empty");
+    owned_resume::gr08(owned_resume::RecordCase::RecordEmpty);
 }
 
 #[test]
 fn owned_shared_resume_gr08_record_malformed() {
-    owned_resume::gr08("record_malformed");
+    owned_resume::gr08(owned_resume::RecordCase::RecordMalformed);
 }
 
 #[test]
 fn owned_shared_resume_gr08_wrong_type() {
-    owned_resume::gr08("wrong_type");
+    owned_resume::gr08(owned_resume::RecordCase::WrongType);
 }
 
 #[test]
 fn owned_shared_resume_gr08_bytes_65535() {
-    owned_resume::gr08("bytes_65535");
+    owned_resume::gr08(owned_resume::RecordCase::Bytes65535);
 }
 
 #[test]
 fn owned_shared_resume_gr08_bytes_65536() {
-    owned_resume::gr08("bytes_65536");
+    owned_resume::gr08(owned_resume::RecordCase::Bytes65536);
 }
 
 #[test]
 fn owned_shared_resume_gr08_bytes_65537() {
-    owned_resume::gr08("bytes_65537");
+    owned_resume::gr08(owned_resume::RecordCase::Bytes65537);
 }
 
 #[test]
@@ -3173,17 +3173,17 @@ fn owned_shared_resume_gr09_join_failure() {
 
 #[test]
 fn owned_shared_resume_gr10_state_unreadable() {
-    owned_resume::gr10("state_unreadable");
+    owned_resume::gr10(owned_resume::ReadFault::StateUnreadable);
 }
 
 #[test]
 fn owned_shared_resume_gr10_state_malformed() {
-    owned_resume::gr10("state_malformed");
+    owned_resume::gr10(owned_resume::ReadFault::StateMalformed);
 }
 
 #[test]
 fn owned_shared_resume_gr10_ledger_unreadable() {
-    owned_resume::gr10("ledger_unreadable");
+    owned_resume::gr10(owned_resume::ReadFault::LedgerUnreadable);
 }
 
 #[test]
@@ -3223,47 +3223,47 @@ fn owned_shared_resume_gr14_reason() {
 
 #[test]
 fn owned_shared_resume_gr15_plain_directory() {
-    owned_resume::gr15("plain_directory");
+    owned_resume::gr15(owned_resume::Occupant::PlainDirectory);
 }
 
 #[test]
 fn owned_shared_resume_gr15_foreign_workspace() {
-    owned_resume::gr15("foreign_workspace");
+    owned_resume::gr15(owned_resume::Occupant::ForeignWorkspace);
 }
 
 #[test]
 fn owned_shared_resume_gr15_wrong_name_workspace() {
-    owned_resume::gr15("wrong_name_workspace");
+    owned_resume::gr15(owned_resume::Occupant::WrongNameWorkspace);
 }
 
 #[test]
 fn owned_shared_resume_gr15_regular_file() {
-    owned_resume::gr15("regular_file");
+    owned_resume::gr15(owned_resume::Occupant::RegularFile);
 }
 
 #[test]
 fn owned_shared_resume_gr16_dangling_symlink() {
-    owned_resume::gr16("dangling_symlink");
+    owned_resume::gr16(owned_resume::MetadataFault::DanglingSymlink);
 }
 
 #[test]
 fn owned_shared_resume_gr16_raced_file() {
-    owned_resume::gr16("raced_file");
+    owned_resume::gr16(owned_resume::MetadataFault::RacedFile);
 }
 
 #[test]
 fn owned_shared_resume_gr16_permission_denied() {
-    owned_resume::gr16("permission_denied");
+    owned_resume::gr16(owned_resume::MetadataFault::PermissionDenied);
 }
 
 #[test]
 fn owned_shared_resume_gr16_not_a_directory() {
-    owned_resume::gr16("not_a_directory");
+    owned_resume::gr16(owned_resume::MetadataFault::NotADirectory);
 }
 
 #[test]
 fn owned_shared_resume_gr16_symlink_loop() {
-    owned_resume::gr16("symlink_loop");
+    owned_resume::gr16(owned_resume::MetadataFault::SymlinkLoop);
 }
 
 #[test]
@@ -3273,17 +3273,17 @@ fn owned_shared_resume_gr17_recorded_old_root() {
 
 #[test]
 fn owned_shared_resume_gr18_jj_registration() {
-    owned_resume::gr18("jj_registration");
+    owned_resume::gr18(owned_resume::RegistrationCase::JjRegistration);
 }
 
 #[test]
 fn owned_shared_resume_gr18_prunable_git() {
-    owned_resume::gr18("prunable_git");
+    owned_resume::gr18(owned_resume::RegistrationCase::PrunableGit);
 }
 
 #[test]
 fn owned_shared_resume_gr18_locked_git() {
-    owned_resume::gr18("locked_git");
+    owned_resume::gr18(owned_resume::RegistrationCase::LockedGit);
 }
 
 #[test]
@@ -3294,6 +3294,11 @@ fn owned_shared_resume_gr19_before_publication() {
 #[test]
 fn owned_shared_resume_gr19_after_publication() {
     owned_resume::gr19(true);
+}
+
+#[test]
+fn owned_shared_resume_gr19_forget_replacement() {
+    owned_resume::gr19_forget_replacement();
 }
 
 #[test]
@@ -3343,32 +3348,32 @@ fn owned_shared_resume_gr26_new_owner_save_failure() {
 
 #[test]
 fn owned_shared_resume_gr27_take_success() {
-    owned_resume::gr27("take_success");
+    owned_resume::gr27(owned_resume::StartCase::TakeSuccess);
 }
 
 #[test]
 fn owned_shared_resume_gr27_take_failure() {
-    owned_resume::gr27("take_failure");
+    owned_resume::gr27(owned_resume::StartCase::TakeFailure);
 }
 
 #[test]
 fn owned_shared_resume_gr27_force_own() {
-    owned_resume::gr27("force_own");
+    owned_resume::gr27(owned_resume::StartCase::ForceOwn);
 }
 
 #[test]
 fn owned_shared_resume_gr27_seize_other() {
-    owned_resume::gr27("seize_other");
+    owned_resume::gr27(owned_resume::StartCase::SeizeOther);
 }
 
 #[test]
 fn owned_shared_resume_gr27_seize_failure() {
-    owned_resume::gr27("seize_failure");
+    owned_resume::gr27(owned_resume::StartCase::SeizeFailure);
 }
 
 #[test]
 fn owned_shared_resume_gr27_local_resume() {
-    owned_resume::gr27("local_resume");
+    owned_resume::gr27(owned_resume::StartCase::LocalResume);
 }
 
 #[test]
