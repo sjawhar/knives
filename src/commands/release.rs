@@ -7361,11 +7361,10 @@ struct FixLacks {
 /// file exactly, and it does not touch the fix's lines, read against that
 /// baseline file ([`crate::own_lines::touches_change`]): the fix's lines in
 /// the subject are then the baseline's own, reverted whole. Otherwise the
-/// cut-specific reader can prove an insertion-only fix carried when uniquely
-/// placed deletion-only member changes give the subject's exact file. Without
-/// that proof, a member that touches the fix's lines, or two or more members
-/// that change the file, leave it undecided: their net changes can cancel,
-/// whether or not one is built on another. Where no order is clean and
+/// cut-specific reader can prove the fix carried when the reference's later
+/// change and all member changes give the same exact subject file in every
+/// permitted order, settling only adjacency conflicts. A member that changes
+/// a line of the fix leaves it undecided. Where no order is clean and
 /// neither proof decides the file, where two clean orders give different files,
 /// or where more than [`jj::MAX_ORDERED_MEMBERS`] members change it, the file
 /// is undecided:

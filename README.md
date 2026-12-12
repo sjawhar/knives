@@ -752,11 +752,14 @@ Every write of a fixed release branch records a commit of its one name, so knive
 
 Before the content audit runs, a cut with the same tree and the same parents as the previous cut on the publish remote is refused: a new name would ship nothing and only ask consumers to re-pin. Two exceptions: a dated release every consumer pins by revision, and a published dated release (a tag names its commit, or a `record: published …` note on it names that commit). The edit verbs refuse both — editing in place would reach nobody, or move what was published — and say to cut a new dated release, so a verbatim cut under a name that sorts after it is allowed and says why, and the edits then apply to the new name. A fixed release branch (which has no other name to take) stays refused. Before either comparison, a dated name that does not sort after the newest release is refused outright: the reap after a dated cut keeps only the newest name, so such a cut would be created and taken straight back in the same command. Each series has one order. A name is `release/[<series>/]YYYY-MM-DD[.N|-<label>]`, where `.N` is one or more digits (never `.N.M`), a `<label>` holds no `/`, and git can hold the whole name as a ref. It sorts by its date, then by the rest of the name in version order: a run of digits compares as a number, any other run as bytes, and a shorter name sorts before a longer one that starts with it. So `release/9.2/2026-11-15-speed-8.0.9` sorts before `…-speed-8.0.10`, and that before `…-speed-8.1` and `…-speed-8.1.1`, and a `.N` name sorts after each `-<label>` name of its date, as `-` sorts before `.`. A later name on one date supersedes an earlier one. A name the series cannot sort, such as `release/9.2/foo`, is a usage error (exit `2`) that gives the grammar; it is never the newest release, and the reap never takes it. A member rewritten with the same content is a new parent, so a cut of it is a new composition. A previous cut not yet pushed has no consumer to protect and is not compared.
 
-The no-clean-order rule below has one exception: a cut carries an insertion-only hand fix when every
-member that changes the file only deletes lines, the reference only adds lines to the adopt's file,
-and those deletions give the cut's exact regular text file with the same mode. The proof requires
-unique line positions and retains every line the fix added. A fix that deletes or replaces a line
-does not use this proof. This is a reading, not a waiver.
+When no member order merges cleanly, a cut may still carry a hand fix. Knives
+reads the fix's resolved file, applies the recorded reference's later change,
+then each member's change in every order its ancestry permits. It settles an
+adjacency conflict only where an insertion meets a change to different lines.
+It refuses ambiguous placements of pure insertions or deletions, and same-line
+conflicts. The baseline, adopt, reference, members and cut must be regular
+text files with the same mode. Every order must give the cut's exact bytes.
+This is a reading, not a waiver.
 When an undecided fix refuses the cut after `--allow-loss` already gave a reason, the refusal
 does not ask for `--allow-loss` again. The fix still refuses the cut and nothing is recorded.
 
