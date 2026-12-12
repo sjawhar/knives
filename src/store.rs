@@ -57,15 +57,16 @@ pub struct Claim {
     pub started: String,
     #[serde(default)]
     pub files: Vec<String>,
-    /// Where the claim was taken: host name and PID namespace
+    /// Where the claim was taken or its missing shared workspace was rebuilt:
+    /// host name and PID namespace
     /// ([`crate::liveness::this_place`]). A process in another place cannot see
     /// this one's processes, so `finish` from there cannot tell whether the
     /// workspace is still in use. Absent on claims taken before it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<String>,
-    /// The `knives.machine` of the ledger git directory the claim was taken
-    /// through, on a fork that shares its ledger; absent on a claim this
-    /// machine keeps to itself.
+    /// The `knives.machine` of the ledger git directory that took the claim
+    /// or rebuilt its missing workspace, on a fork that shares its ledger;
+    /// absent on a claim this machine keeps to itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
     /// The claim commit on the ledger's remote that this is a copy of.
@@ -505,7 +506,7 @@ impl Store {
     ///
     /// The ledger's claim ref decides who holds the branch, so what this
     /// file held for it is replaced whole, its `started` and `place`
-    /// included: they are the ledger claim's, wherever it was taken.
+    /// included: they are the ledger claim's authoritative values.
     pub fn copy_ledger_claim(&mut self, copy: Claim) {
         self.set_claim(copy.key(), Some(copy));
     }
@@ -515,9 +516,9 @@ impl Store {
     ///
     /// The reason a reader is shown must be the reason the work is held for
     /// now, not the one its first `start` gave days ago. Only the reason
-    /// moves: [`Store::claim`] sets a new `started` and a new `place`,
-    /// which are when and where the claim was taken and belong to that
-    /// moment alone, so taking work up again must not write them.
+    /// moves here: [`Store::claim`] sets a new `started` and `place`.
+    /// A shared-workspace rebuild updates place separately and copies the
+    /// authoritative record through [`Store::copy_ledger_claim`].
     pub fn restate_claim(&mut self, target: &BranchTarget, why: &str) -> Option<Claim> {
         let key = target.key();
         let mut record = self.state.claims.get(&key)?.clone();

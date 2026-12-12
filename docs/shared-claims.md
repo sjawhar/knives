@@ -30,14 +30,35 @@ owner is: [design.md, Harness adapters](design.md#harness-adapters). This file h
 
 ## The machine of a claim
 
-- A ledger claim's machine is the `knives.machine` of the ledger git directory that took it; a
-  local claim's is this machine. Two config homes with one `knives.machine` are one machine.
+- A ledger claim's machine is the `knives.machine` of the ledger git directory that took it or
+  rebuilt its missing workspace through an owned resume. A local claim's is this machine.
+  Two config homes with one `knives.machine` are one machine.
 - `knives.machine` is one ref name component of at most 243 bytes: it spells
   `refs/knives/<machine>`, and GitHub refuses a ref over 255 bytes. A git directory naming a longer
   one is refused, with the command that names the machine again.
-- A ledger claim records the place it was taken in, so its own holder's `finish` on another host
-  refuses as the README's [`finish` row](../README.md#commands) says, and
-  `finish --force --why "<reason>"` releases it.
+- A ledger claim records its place, so its own holder's `finish` on another host refuses as the
+  README's [`finish` row](../README.md#commands) says. An owned rebuild updates that place to the
+  current one. Without a rebuild, `finish --force --why "<reason>"` releases an old-place claim.
+
+## Resuming a missing workspace
+
+- Ordinary `start` rebuilds a genuinely missing workspace only when the readable ledger claim
+  names the caller under the native owner-and-kind rule. Anonymous identities do not match.
+  A stale saved copy does not override the ledger's claim.
+- Preparation preserves registrations until the resumed claim and its event are confirmed on
+  the remote. The write leases the exact claim commit read inside `start`, including when no
+  new `--why` is supplied. A lost lease or unknown push outcome creates no workspace.
+- The rebuilt workspace continues the member's native source selection. It uses jj's recorded
+  workspace path when present, including a path whose directory vanished.
+  An occupied path or failed metadata read does not authorize a rebuild.
+- The resumed claim and saved copy record the current place and machine. Owner, kind and start
+  time remain unchanged. Without `--why`, the reason remains unchanged too. Ordinary `finish`
+  then needs no force solely because the workspace moved.
+- After confirmed publication, a creation or save failure exits `3` without a compensating
+  claim deletion. A successfully created workspace remains after a save failure. The error
+  reports the failed boundary, not a successful rebuild or a claim of continued ownership.
+  Another writer can have changed the remote claim since publication.
+- Existing-workspace resume and local-only resume retain their original location semantics.
 
 ## Refusals
 
@@ -81,10 +102,11 @@ owner is: [design.md, Harness adapters](design.md#harness-adapters). This file h
   - `finish` prints
     `nothing was released: the claim of <branch> changed on the ledger while this finish ran`,
     then the claim the ledger holds now, or that it holds none, and exits `1`.
-- A `start` that took the claim and then could not open the workspace or save `state.json`
+- A `start` that took or seized a claim and then could not open the workspace or save `state.json`
   releases it again, with the reason `knives start could not open the workspace: <cause>`, and
   exits `3`. Where that release cannot be sent, it says that the claim is held on the ledger with no
-  workspace and that `knives finish <branch>` releases it.
+  workspace and that `knives finish <branch>` releases it. This compensation does not apply to an
+  owned resume of a missing workspace.
 
 ## When the ledger cannot be read or written
 

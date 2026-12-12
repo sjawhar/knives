@@ -379,9 +379,15 @@ pub enum Command {
     /// off the root commit, not on a release commit, and its line says so.
     ///
     /// A `--why` from the claim's own holder replaces the reason on the claim,
-    /// from inside the workspace or outside it. The claim keeps the time and the
-    /// place it was taken, and a `start` with no `--why` keeps the reason it
-    /// already carries.
+    /// from inside the workspace or outside it. An ordinary resume keeps the
+    /// time it was taken. Without `--why`, it keeps the reason too.
+    ///
+    /// An ordinary start whose non-anonymous owner name and kind match the
+    /// shared claim rebuilds a genuinely missing workspace on the member's
+    /// intended source. It records a resume, not a takeover, and updates the
+    /// claim's place and machine.
+    /// Existing-workspace and local-only resumes keep their original location.
+    /// An occupied or unreadable destination is not a missing workspace.
     ///
     /// The claim's owner is the first of `KNIVES_OWNER`, `CLAUDE_CODE_SESSION_ID`,
     /// `OMP_SESSION_ID` and `PI_SESSION_ID` that is set and not blank, of kind
@@ -406,9 +412,15 @@ pub enum Command {
     ///
     /// On a fork whose `repos.toml` entry names a `ledger`, the claim is a ref on
     /// that ledger's remote, so it holds on every machine that shares the ledger.
-    /// `start` reads it before it decides, and pushes the claim before it opens the
-    /// workspace. When it cannot read the claim or push it, it records no claim,
-    /// opens no workspace and exits 3.
+    /// `start` reads it before it decides, and leases a claim write on that exact
+    /// read before creating a workspace. A failed transport read or unsuccessful
+    /// claim publication creates no workspace or successful state copy. An
+    /// unreadable held record or a lease lost to another owner exits 2; other
+    /// read/publication failures, including unknown push outcomes, exit 3.
+    ///
+    /// After an owned rebuild's resume write is confirmed, a creation or state
+    /// save failure exits 3 without this start releasing the claim or removing
+    /// a created workspace. Another writer may have changed the claim again.
     ///
     /// Also states the fork's `immutable_heads()` — jj's trunk and tags, the
     /// trunk by name on every knives remote, the release branch where it is
@@ -424,8 +436,8 @@ pub enum Command {
         #[arg(long)]
         repo: Option<String>,
         /// What you are doing and why. A claim nobody can read is noise.
-        /// Defaults to `started work`, and replaces the reason on a claim you
-        /// hold.
+        /// Defaults to `started work` for a new claim. Replaces the reason on
+        /// a claim you hold; omit it to keep that claim's reason on resume.
         #[arg(long)]
         why: Option<String>,
         /// Replace an existing claim. Requires a new reason for the ledger.

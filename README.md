@@ -205,6 +205,16 @@ claim and opens no workspace, and `finish` leaves the state file and the workspa
 The `using-knives` skill's ledger reference has the setup, and
 [docs/shared-claims.md](docs/shared-claims.md) describes the claim refs.
 
+Ordinary `start` also rebuilds a missing workspace when the shared claim names the same
+non-anonymous owner and identity kind. It publishes a leased resume before clearing stale
+registrations or creating the workspace. The claim keeps its start time.
+It keeps the previous reason unless `--why` supplies a new one.
+A rebuild records the current place and machine.
+
+Existing-workspace and local-only resumes
+keep their original location metadata. If creation or the state save fails after publication,
+the resumed claim is not released automatically. A created workspace stays available when the save fails.
+
 An older knives kept branch statements in `state.json` and filed each fork's ledger under its
 registry key. This one refuses such a state file or ledger, naming `knives ledger migrate`, which
 moves both once: every statement onto the ledger, and every directory, `state.json` key and
@@ -377,6 +387,7 @@ has no room for siblings, so its entry sets `workspaces` to the directory they g
 it. The setting places new workspaces only: an existing one is found at the path jj recorded for
 it, so changing `workspaces` leaves the live ones where they are, and `start`, `finish` and the
 possession check still find them there.
+An owned shared rebuild also uses the recorded path when that workspace's directory is gone.
 
 `consumers` records forge slugs, not checkout paths. Knives reads supported pin files from each
 consumer repository's trunk and caches that scan by the trunk commit. If the forge is unavailable,
@@ -440,7 +451,7 @@ is refused with both paths named.
 | `knives pr NUMBER [--repo REPO] [--timeline]` | one pull request's live state; `--timeline` adds its bounded forge event log |
 | `knives sync` | fetch, then classify what happened to each tracked pull request |
 | `knives preflight` | the facts to check before contributing upstream |
-| `knives start` | take a branch and get your own workspace: on its tip, or on the release's shared base for a new one; waits for the claim lock, and a refusal names the holder (the `using-knives` skill has the lock's mechanism, wait and messages); states the fork's `immutable_heads()` (trunk and tags, the trunk named on every knives remote, the release branch where it is published, and every tag fetched from upstream, so a hand command cannot rewrite a published release) in the repo's jj config where none is stated, and refreshes the one it wrote earlier. A release name's start is the release claim, the write lease for the release's refs: its workspace rests on a new empty commit off the root commit, not on a release commit, and its line says so. On a fork whose `ledger` is set, the claim is held on that ledger's repository, for every machine that shares it, and a refusal names the machine that holds it; when `start` cannot read or write that claim, it records no claim, opens no workspace and exits `3` |
+| `knives start` | take a branch and get your own workspace: on its tip, or on the release's shared base for a new one; waits for the claim lock, and a refusal names the holder (the `using-knives` skill has the lock's mechanism, wait and messages); states the fork's `immutable_heads()` (trunk and tags, the trunk named on every knives remote, the release branch where it is published, and every tag fetched from upstream, so a hand command cannot rewrite a published release) in the repo's jj config where none is stated, and refreshes the one it wrote earlier. A release name's start is the release claim, the write lease for the release's refs: its workspace rests on a new empty commit off the root commit, not on a release commit, and its line says so. On a fork whose `ledger` is set, the claim is held on that ledger's repository, for every machine that shares it, and a refusal names the machine that holds it. Ordinary start rebuilds a missing workspace for the same named owner and kind, updating the claim's place and machine. A failed read or publication creates no workspace. An unreadable held record or a lease lost to another owner exits `2`; other read/publication failures, including unknown push outcomes, exit `3` |
 | `knives finish` | hand a branch back so another agent can pick it up; its bookmark and any open pull request survive. It snapshots the workspace into jj first and names the commit that keeps it, except an empty working copy with no description that jj abandons when `finish` forgets the workspace, and refuses while another process on this machine works in the workspace or when the claim was taken on another host or agent box. When jj cannot snapshot the working copy whole it hands the claim back all the same, keeps the workspace exactly as it is, and exits `3`, and the next `knives start` of that branch adopts that directory. The ledger records its `--why`, with or without `--force`. The finish of a release claim, once jj holds no workspace of the claim (it forgot it, or there was none), abandons the earlier commits of the release that nothing holds, in one jj operation, also when it runs from inside the claim's workspace, since it moves its current directory to the checkout before it removes that workspace, and names each one that something other than the release holds, with what holds it; while the release holds conflicts, it abandons none and says so. On a fork whose `ledger` is set, it releases the claim on that ledger's repository; when it cannot read or write that claim, it leaves the state file and the workspace as they were and exits `3` |
 | `knives track` | state which upstream pull request a branch belongs to, when inference cannot find it; when the upstream and the fork's own repository are two forge repositories, the upstream is asked, and a number it does not have is refused |
 | `knives depends BRANCH [--on REQ]... [--forget REQ]...` | record that a branch cannot land before a pull request on its fork's upstream or a member branch, and say which in the record; `REPO#N` is a pull request on that fork's upstream, with no forge call; a pull request on a fork's own repository is refused, since pull requests go upstream, and a record of one an older knives wrote is still read, reported by `status` and taken back by `--forget` as it is spelled; `--forget` takes a requirement back, with `--on` corrects one, takes nothing back (exit 3) when the forge cannot say whether more member records are meant, and every machine running this knives that shares the ledger reads the same list |
