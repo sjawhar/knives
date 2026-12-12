@@ -5229,6 +5229,8 @@ pub fn cut_operation(name: &str) -> String {
 pub enum CutSubject<'a> {
     Candidate(&'a mut jj::Candidate),
     Committed(&'a CommitId),
+    /// An adopt reads the existing hold rules, without the cut-only proof.
+    Adopted(&'a CommitId),
 }
 
 impl CutSubject<'_> {
@@ -5241,7 +5243,7 @@ impl CutSubject<'_> {
     fn parents(&self, repo: &Repo) -> anyhow::Result<Vec<CommitId>> {
         match self {
             Self::Candidate(candidate) => Ok(candidate.parents().to_vec()),
-            Self::Committed(cut) => Ok(repo.parent_commits(cut.as_str())?),
+            Self::Committed(cut) | Self::Adopted(cut) => Ok(repo.parent_commits(cut.as_str())?),
         }
     }
 
@@ -5256,7 +5258,9 @@ impl CutSubject<'_> {
     ) -> anyhow::Result<MemberLines> {
         match self {
             Self::Candidate(candidate) => Ok(candidate.member_lines(label, (fork_point, tip))?),
-            Self::Committed(cut) => Ok(repo.member_lines(label, (fork_point, tip), cut)?),
+            Self::Committed(cut) | Self::Adopted(cut) => {
+                Ok(repo.member_lines(label, (fork_point, tip), cut)?)
+            }
         }
     }
 
@@ -5267,7 +5271,7 @@ impl CutSubject<'_> {
     ) -> anyhow::Result<Vec<String>> {
         match self {
             Self::Candidate(candidate) => Ok(candidate.changed_files_since(previous.as_str())?),
-            Self::Committed(cut) => Ok(crate::jj::changed_files_between(
+            Self::Committed(cut) | Self::Adopted(cut) => Ok(crate::jj::changed_files_between(
                 repo,
                 previous.as_str(),
                 cut.as_str(),
@@ -5280,7 +5284,7 @@ impl jj::CompositionTree for CutSubject<'_> {
     fn conflicted_files(&mut self, repo: &Path) -> Result<Vec<String>, jj::JjError> {
         match self {
             Self::Candidate(candidate) => candidate.conflicted_files(),
-            Self::Committed(cut) => jj::conflicted_files(repo, cut.as_str()),
+            Self::Committed(cut) | Self::Adopted(cut) => jj::conflicted_files(repo, cut.as_str()),
         }
     }
 
@@ -5294,7 +5298,9 @@ impl jj::CompositionTree for CutSubject<'_> {
             Self::Candidate(candidate) => {
                 candidate.uncarried_resolution_paths(baseline, resolution)
             }
-            Self::Committed(cut) => repo.uncarried_resolution_paths(baseline, resolution, cut),
+            Self::Committed(cut) | Self::Adopted(cut) => {
+                repo.uncarried_resolution_paths(baseline, resolution, cut)
+            }
         }
     }
 
@@ -5306,7 +5312,7 @@ impl jj::CompositionTree for CutSubject<'_> {
     ) -> Result<bool, jj::JjError> {
         match self {
             Self::Candidate(candidate) => candidate.same_path_value(other, path),
-            Self::Committed(cut) => repo.same_path_value(cut, other, path),
+            Self::Committed(cut) | Self::Adopted(cut) => repo.same_path_value(cut, other, path),
         }
     }
 
@@ -5318,7 +5324,8 @@ impl jj::CompositionTree for CutSubject<'_> {
     ) -> Result<jj::ReferenceHold, jj::JjError> {
         match self {
             Self::Candidate(candidate) => candidate.reference_hold(reference, adopt),
-            Self::Committed(cut) => repo.reference_hold(cut, reference, adopt),
+            Self::Committed(cut) => repo.cut_reference_hold(cut, reference, adopt),
+            Self::Adopted(cut) => repo.reference_hold(cut, reference, adopt),
         }
     }
 }
@@ -6113,9 +6120,9 @@ pub struct CompositionCheck {
     /// The fixes by hand that the series holds at a file whose carriage
     /// nothing here reads, off the two fast paths, each with those files and
     /// why ([`jj::Undecided`], [`fix_lacks`]): no order of the changes there
-    /// of the members of the release being checked is clean and none shows
-    /// the fix undone, their clean orders give different files, or more
-    /// members than knives orders change it. The subject may hold the fix,
+    /// is clean, none shows the fix undone and, for a cut, the unique-result
+    /// proof does not carry it; their clean orders give different files; or
+    /// more members than knives orders change it. The subject may hold the fix,
     /// so none is a drop: it refuses the subject whatever `--allow-drop`
     /// names or `--allow-loss` gives, and nothing states or records it.
     pub undecided_fixes: Vec<UndecidedFix>,
@@ -7347,19 +7354,21 @@ struct FixLacks {
 /// the subject carries it where it holds that file, so a member that adds a
 /// line beside the fix's lines, those of a conflict resolved by hand
 /// included, leaves the fix there, and lacks it otherwise. Where no order
-/// is clean, the fix is shown undone, and lacked, the mirror of the carry
-/// rule, only where exactly one member that the reference does not hold
-/// changes the file: its change applies cleanly onto a baseline file of the
-/// adopt that differs from the adopt's own file and gives the subject's
+/// is clean, the fix is shown undone, and lacked, only where exactly one
+/// member that the reference does not hold changes the file: its change
+/// applies cleanly onto a baseline file of the adopt that differs from the
+/// adopt's own file and gives the subject's
 /// file exactly, and it does not touch the fix's lines, read against that
 /// baseline file ([`crate::own_lines::touches_change`]): the fix's lines in
-/// the subject are then the baseline's own, reverted whole. A member that
-/// touches the fix's lines leaves the file undecided, and so do two or more
-/// members that change it: the touch is read from the members' net change,
-/// in which their touches of the fix's lines can cancel, whether or not one
-/// is built on another. Where no order is clean and the fix is not shown
-/// undone, where two clean orders give different files, or where more than
-/// [`jj::MAX_ORDERED_MEMBERS`] members change it, the file is undecided:
+/// the subject are then the baseline's own, reverted whole. Otherwise the
+/// cut-specific reader can prove an insertion-only fix carried when uniquely
+/// placed deletion-only member changes give the subject's exact file. Without
+/// that proof, a member that touches the fix's lines, or two or more members
+/// that change the file, leave it undecided: their net changes can cancel,
+/// whether or not one is built on another. Where no order is clean and
+/// neither proof decides the file, where two clean orders give different files,
+/// or where more than [`jj::MAX_ORDERED_MEMBERS`] members change it, the file
+/// is undecided:
 /// the subject may hold the fix, and nothing here reads whether it does.
 ///
 /// Only the subject's own tree counts: the candidate a cut builds, or the
