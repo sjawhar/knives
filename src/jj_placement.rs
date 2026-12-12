@@ -6,9 +6,11 @@
 //! permitted skips, so it can refuse extra cases but cannot hide a result.
 //! The quadratic alignment table is capped separately to bound memory use.
 
-const LIMIT: usize = 4096;
+use super::PlacementLimit;
+
+const LIMIT: usize = super::MAX_PLACEMENT_STEPS;
 const MAX_ALIGNMENT_CELLS: usize = 16_000_000;
-const MAX_LINES: usize = 2048;
+const MAX_LINES: usize = super::MAX_PLACEMENT_LINES;
 
 #[derive(Clone)]
 struct Line<'a> {
@@ -49,20 +51,93 @@ struct Hunk<'a> {
     author: Author,
 }
 
+/// Why the bounded proof does not carry a fix ([`prove`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Refusal {
+    /// A complete placement gives a file other than the held one.
+    Differ(Difference),
+    /// The proof reached a bound: more than [`LIMIT`] steps, or a file of
+    /// more than [`MAX_LINES`] lines or an alignment table of more than
+    /// [`MAX_ALIGNMENT_CELLS`] cells, which a file's length decides.
+    Bound(PlacementLimit),
+    /// The caller did not certify the members' line origins, or a member's
+    /// base differs from the baseline: that member's index, where one does.
+    Uncertified(Option<usize>),
+    /// A branch of the proof finds no placement that keeps the fix intact:
+    /// the fix, the reference or a member's change conflicts there, which
+    /// ends the proof.
+    Conflict,
+}
+
+/// A complete placement whose file differs from the held one
+/// ([`Refusal::Differ`]): the first that the proof reached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Difference {
+    /// The order in which the placement applies the members, by index.
+    pub(super) order: Vec<usize>,
+    /// The first line, counted from 1, where the two files differ.
+    pub(super) line: usize,
+    /// The placement's line there with its line ending, where it has one.
+    pub(super) placed: Option<String>,
+    /// The held file's line there with its line ending, where it has one.
+    pub(super) held: Option<String>,
+    /// The member order of a placement that gives the held file, where the
+    /// proof reached one.
+    pub(super) matched: Option<Vec<usize>>,
+    /// Whether the proof read every placement, so that no `matched` means
+    /// that no placement gives the held file; a conflict or the bound can
+    /// end it first.
+    pub(super) exhaustive: bool,
+}
+
 struct Budget {
     used: usize,
     next_id: usize,
+    exhausted: Option<PlacementLimit>,
 }
 
 impl Budget {
-    fn take(&mut self) -> Option<()> {
-        self.used = self.used.checked_add(1)?;
-        (self.used <= LIMIT).then_some(())
+    const fn take(&mut self) -> Option<()> {
+        self.used = self.used.saturating_add(1);
+        if self.used > LIMIT {
+            return self.exhaust(PlacementLimit::Steps);
+        }
+        Some(())
+    }
+    const fn exhaust(&mut self, limit: PlacementLimit) -> Option<()> {
+        self.exhausted = Some(limit);
+        None
     }
     fn id(&mut self) -> Option<usize> {
         let id = self.next_id;
         self.next_id = id.checked_add(1)?;
         Some(id)
+    }
+}
+
+/// What the walk of member orders found ([`Walk::visit`]).
+#[derive(Default)]
+struct Found {
+    difference: Option<Difference>,
+    matched: Option<Vec<usize>>,
+}
+
+fn line_text(line: &[u8]) -> String {
+    String::from_utf8_lossy(line).into_owned()
+}
+
+/// The first line, counted from 1, where `placed` and `held` differ, with
+/// each one's line there ([`Difference`]).
+fn first_difference(placed: &[Line<'_>], held: &[u8]) -> (usize, Option<String>, Option<String>) {
+    let held = lines(held);
+    let mut index = 0;
+    loop {
+        let ours = placed.get(index).map(|line| line.text);
+        let theirs = held.get(index).copied();
+        if ours != theirs || (ours.is_none() && theirs.is_none()) {
+            return (index + 1, ours.map(line_text), theirs.map(line_text));
+        }
+        index += 1;
     }
 }
 
@@ -130,12 +205,12 @@ fn alignments(
     budget: &mut Budget,
 ) -> Option<Vec<Vec<(usize, usize)>>> {
     if old.len() > MAX_LINES || new.len() > MAX_LINES {
-        return None;
+        budget.exhaust(PlacementLimit::Lines)?;
     }
     let width = new.len().checked_add(1)?;
     let cells = old.len().checked_add(1)?.checked_mul(width)?;
     if cells > MAX_ALIGNMENT_CELLS {
-        return None;
+        budget.exhaust(PlacementLimit::Lines)?;
     }
     let mut dp = vec![0u32; cells];
     for (i, old_line) in old.iter().enumerate().rev() {
@@ -532,14 +607,40 @@ struct Walk<'a, 'b> {
     after: &'a [u32],
     held: &'a [u8],
     budget: &'b mut Budget,
+    order: Vec<usize>,
+    found: &'b mut Found,
 }
 
 impl<'a> Walk<'a, '_> {
+    /// Visit each complete placement reachable from `state`, whose members
+    /// in `mask` are applied, in `self.order`. A complete placement that
+    /// gives a file other than the held one is recorded and the walk goes
+    /// on, so that the refusal can name a placement that gives the held
+    /// file too; `None` ends the walk at a member that finds no placement,
+    /// at the bound, or once it has both such placements.
     fn visit(&mut self, state: &State<'a>, mask: u32) -> Option<()> {
         self.budget.take()?;
         let full = (1u32 << self.steps.len()) - 1;
         if mask == full {
-            return equal(&state.lines, self.held).then_some(());
+            if equal(&state.lines, self.held) {
+                self.found.matched.get_or_insert_with(|| self.order.clone());
+            } else if self.found.difference.is_none() {
+                let (line, placed, held) = first_difference(&state.lines, self.held);
+                self.found.difference = Some(Difference {
+                    order: self.order.clone(),
+                    line,
+                    placed,
+                    held,
+                    matched: None,
+                    exhaustive: false,
+                });
+            }
+            // A difference beside a placement that gives the held file names
+            // both placements the refusal needs; reading on adds nothing.
+            if self.found.difference.is_some() && self.found.matched.is_some() {
+                return None;
+            }
+            return Some(());
         }
         let mut visited = false;
         for index in 0..self.steps.len() {
@@ -558,7 +659,10 @@ impl<'a> Walk<'a, '_> {
             for alignment in alignments(&member_base, &target, self.budget)? {
                 let patch = hunks((&source, &target), &alignment, Author::Member, self.budget)?;
                 for next in apply(vec![state.clone()], &patch, true, self.budget)? {
-                    self.visit(&next, mask | bit)?;
+                    self.order.push(index);
+                    let reached = self.visit(&next, mask | bit);
+                    self.order.pop();
+                    reached?;
                 }
             }
         }
@@ -566,21 +670,24 @@ impl<'a> Walk<'a, '_> {
     }
 }
 
-type StepInputs<'a> = (&'a [(Vec<u8>, Vec<u8>)], &'a [u32]);
+pub(super) type StepInputs<'a> = (&'a [(Vec<u8>, Vec<u8>)], &'a [u32]);
 
+/// Whether `held` is the one file that every bounded placement of the fix
+/// (`baseline` to `adopted`), the reference's later change (to `reference`)
+/// and each member's change, in every permitted member order, gives: `Ok`
+/// only then, and otherwise the first cause that the proof hit
+/// ([`Refusal`]). A placement whose file differs from `held` outranks a
+/// later conflict or bound, since it alone decides the refusal.
 pub(super) fn prove<'a>(
     files: (&'a [u8], &'a [u8], &'a [u8], &'a [u8]),
     inputs: StepInputs<'a>,
     origins_certified: bool,
-) -> bool {
+) -> Result<(), Refusal> {
     fn run<'a>(
         (baseline, adopted, reference, held): (&'a [u8], &'a [u8], &'a [u8], &'a [u8]),
         (steps, after): StepInputs<'a>,
-        origins_certified: bool,
+        (budget, found): (&mut Budget, &mut Found),
     ) -> Option<()> {
-        if !origins_certified || steps.iter().any(|(base, _)| base.as_slice() != baseline) {
-            return None;
-        }
         if steps.is_empty() || steps.len() >= 32 || steps.len() != after.len() {
             return None;
         }
@@ -588,10 +695,6 @@ pub(super) fn prove<'a>(
         if after.iter().any(|mask| mask & !valid_mask != 0) {
             return None;
         }
-        let mut budget = Budget {
-            used: 0,
-            next_id: 0,
-        };
         let mut base = Vec::new();
         for text in lines(baseline) {
             base.push(Line {
@@ -606,7 +709,7 @@ pub(super) fn prove<'a>(
             uncertain: false,
             erased: false,
         };
-        let mut fixed = prelude(vec![initial], adopted, Author::Fix, &mut budget)?;
+        let mut fixed = prelude(vec![initial], adopted, Author::Fix, budget)?;
         if fixed.is_empty() {
             return None;
         }
@@ -628,7 +731,7 @@ pub(super) fn prove<'a>(
                 t.allowed = values;
             }
         }
-        let references = prelude(fixed, reference, Author::Reference, &mut budget)?;
+        let references = prelude(fixed, reference, Author::Reference, budget)?;
         if references.is_empty() {
             return None;
         }
@@ -642,11 +745,40 @@ pub(super) fn prove<'a>(
                 steps,
                 after,
                 held,
-                budget: &mut budget,
+                budget,
+                order: Vec::new(),
+                found,
             }
             .visit(&state, 0)?;
         }
         Some(())
     }
-    run(files, inputs, origins_certified).is_some()
+    let (baseline, ..) = files;
+    if !origins_certified {
+        return Err(Refusal::Uncertified(None));
+    }
+    if let Some(index) = inputs
+        .0
+        .iter()
+        .position(|(base, _)| base.as_slice() != baseline)
+    {
+        return Err(Refusal::Uncertified(Some(index)));
+    }
+    let mut budget = Budget {
+        used: 0,
+        next_id: 0,
+        exhausted: None,
+    };
+    let mut found = Found::default();
+    let complete = run(files, inputs, (&mut budget, &mut found)).is_some();
+    if let Some(mut difference) = found.difference {
+        difference.matched = found.matched;
+        difference.exhaustive = complete;
+        return Err(Refusal::Differ(difference));
+    }
+    match (complete, budget.exhausted) {
+        (true, _) => Ok(()),
+        (false, Some(limit)) => Err(Refusal::Bound(limit)),
+        (false, None) => Err(Refusal::Conflict),
+    }
 }

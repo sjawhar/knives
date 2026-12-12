@@ -980,7 +980,23 @@ pub enum TakenIn {
 pub const MAX_ORDERED_MEMBERS: usize = 8;
 
 /// Maximum commits inspected for one member-base origin certificate.
-const MAX_ORIGIN_COMMITS: usize = 4096;
+pub const MAX_ORIGIN_COMMITS: usize = 4096;
+
+/// Steps the cut-only proof takes at most ([`PlacementLimit::Steps`]).
+pub const MAX_PLACEMENT_STEPS: usize = 4096;
+
+/// Lines a file of the cut-only proof holds at most
+/// ([`PlacementLimit::Lines`]).
+pub const MAX_PLACEMENT_LINES: usize = 2048;
+
+/// Which bound ended the cut-only proof ([`Undecided::PlacementBound`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlacementLimit {
+    /// A file it reads has more than [`MAX_PLACEMENT_LINES`] lines.
+    Lines,
+    /// It took more than [`MAX_PLACEMENT_STEPS`] steps.
+    Steps,
+}
 
 /// Whether a subject carries a file of a fix by hand whose reference is a
 /// recorded write, off the two fast paths, by the order rule
@@ -1006,12 +1022,82 @@ pub enum Undecided {
     /// The clean orders of the members' changes give different files: each
     /// file once, in ascending order of its text.
     Ambiguous(Vec<OrderResult>),
-    /// No order is clean, none shows the fix undone, and, for a cut, the
-    /// unique-result proof does not carry it: the members changing the file.
+    /// No order is clean and none shows the fix undone: for any reader but a
+    /// cut's, and for a cut where the file is not text of one mode or a
+    /// branch of the cut-only proof finds no placement that keeps the fix
+    /// intact. The members changing the file.
     NoCleanOrder(Vec<String>),
     /// More than [`MAX_ORDERED_MEMBERS`] members change the file: those
     /// members.
     Bound(Vec<String>),
+    /// No order is clean, none shows the fix undone, the file is text of one
+    /// mode, and the cut-only proof cannot start, because the line origins of
+    /// a member's base are not proved: the members changing the file, and
+    /// the first such member.
+    UnprovenOrigin(Vec<String>, UnprovenOrigin),
+    /// No order is clean, none shows the fix undone, and a complete
+    /// placement of the cut-only proof gives a file other than the cut's:
+    /// the members changing the file, and that placement.
+    Placements(Vec<String>, Placements),
+    /// No order is clean, none shows the fix undone, and the cut-only proof
+    /// reached a bound: the members changing the file, and that bound.
+    PlacementBound(Vec<String>, PlacementLimit),
+}
+
+/// A member whose base's line origins are not proved
+/// ([`Undecided::UnprovenOrigin`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnprovenOrigin {
+    /// The member, as the caller named it.
+    pub member: String,
+    /// Its base, where that is one commit.
+    pub base: Option<CommitId>,
+    /// Why that base's origins are not proved.
+    pub gap: OriginGap,
+}
+
+/// Why a member base's line origins are not proved ([`UnprovenOrigin`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OriginGap {
+    /// The adopt is measured against the automerge of its parents, which no
+    /// commit holds.
+    Automerge,
+    /// The adopt is measured against `write`, the write it replaced, rebuilt
+    /// on the adopt's members, which no commit holds.
+    Rebuilt { write: CommitId },
+    /// The base is not one commit.
+    NoBaseCommit,
+    /// The base's file differs from the baseline commit's.
+    FileDiffers { baseline: CommitId },
+    /// `at`, a commit between the base and the baseline commit, holds a
+    /// different file.
+    PathChanges { baseline: CommitId, at: CommitId },
+    /// `at`, a commit the base comes from, does not descend from the
+    /// baseline commit.
+    NotFromBaseline { baseline: CommitId, at: CommitId },
+    /// More than [`MAX_ORIGIN_COMMITS`] commits lie between the base and the
+    /// baseline commit.
+    Bound { baseline: CommitId },
+}
+
+/// A complete placement of the cut-only proof whose file differs from the
+/// cut's ([`Undecided::Placements`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placements {
+    /// The order in which that placement applies the members, by name.
+    pub order: Vec<String>,
+    /// The first line, counted from 1, where its file and the cut's differ.
+    pub line: usize,
+    /// Its line there, where it has one.
+    pub placed: Option<String>,
+    /// The cut's line there, where it has one.
+    pub held: Option<String>,
+    /// The member order of a placement that gives the cut's file, where the
+    /// proof reached one.
+    pub matched: Option<Vec<String>>,
+    /// Whether the proof read every placement, so that no `matched` means no
+    /// placement gives the cut's file.
+    pub exhaustive: bool,
 }
 
 /// A file that clean complete orders of the members' changes give
@@ -1251,6 +1337,17 @@ impl OrderWalk<'_> {
     }
 }
 
+/// The files the cut-only proof reads, each text of one mode
+/// ([`Repo::cut_proof_files`]).
+struct CutProofFiles {
+    baseline: Vec<u8>,
+    adopted: Vec<u8>,
+    reference: Vec<u8>,
+    held: Vec<u8>,
+    /// Each member's base and tip.
+    members: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
 /// Read only resolved regular text files; other entry types do not prove a
 /// unique line resolution.
 fn resolved_text_file(
@@ -1307,6 +1404,53 @@ fn order_results(several: &[OrderEnd], changes: &[FileChange<'_>]) -> Vec<OrderR
         .collect();
     results.sort_unstable();
     results
+}
+
+/// The hold that the cut-only proof gives for a file that `changes` change,
+/// whose files are text of one mode and whose members' origins are proved:
+/// carried where `proof` carries it, the placement that gives a different
+/// file with its members named ([`Undecided::Placements`]), the bound
+/// ([`Undecided::PlacementBound`]), and otherwise no clean order
+/// ([`Undecided::NoCleanOrder`]).
+fn cut_proof_hold(
+    proof: Result<(), placement::Refusal>,
+    changes: &[FileChange<'_>],
+) -> ReferenceHold {
+    let names = || -> Vec<String> {
+        changes
+            .iter()
+            .map(|change| change.name.to_owned())
+            .collect()
+    };
+    let order_of = |order: Vec<usize>| -> Vec<String> {
+        order
+            .into_iter()
+            .filter_map(|index| changes.get(index))
+            .map(|change| change.name.to_owned())
+            .collect()
+    };
+    match proof {
+        Ok(()) => ReferenceHold::Carried,
+        Err(placement::Refusal::Differ(difference)) => {
+            ReferenceHold::Undecided(Undecided::Placements(
+                names(),
+                Placements {
+                    order: order_of(difference.order),
+                    line: difference.line,
+                    placed: difference.placed,
+                    held: difference.held,
+                    matched: difference.matched.map(order_of),
+                    exhaustive: difference.exhaustive,
+                },
+            ))
+        }
+        Err(placement::Refusal::Bound(limit)) => {
+            ReferenceHold::Undecided(Undecided::PlacementBound(names(), limit))
+        }
+        Err(placement::Refusal::Conflict | placement::Refusal::Uncertified(_)) => {
+            ReferenceHold::Undecided(Undecided::NoCleanOrder(names()))
+        }
+    }
 }
 
 /// A file that a clean order gives, as an undecided refusal names it
@@ -3103,33 +3247,66 @@ impl Repo {
 
     /// Prove that each member base is the recorded baseline commit or that
     /// every path from that baseline to the member base leaves this file
-    /// unchanged. A synthetic merge tree has no commit identity.
-    fn member_origins_proven(
+    /// unchanged: `None` then, and otherwise the first member whose base is
+    /// not proved, with why. A synthetic merge tree has no commit identity.
+    fn member_origin_gap(
         &self,
         baseline: ResolutionBaseline<'_>,
         changes: &[FileChange<'_>],
         path: &RepoPath,
-    ) -> Result<bool, JjError> {
-        let ResolutionBaseline::Written(baseline) = baseline else {
-            return Ok(false);
+    ) -> Result<Option<UnprovenOrigin>, JjError> {
+        let unproven = |change: &FileChange<'_>, gap| UnprovenOrigin {
+            member: change.name.to_owned(),
+            base: change
+                .base_commit
+                .as_ref()
+                .map(|id| CommitId::new(id.hex())),
+            gap,
         };
-        let baseline = self.commit(baseline.as_str())?;
+        let written = match baseline {
+            ResolutionBaseline::Written(written) => written,
+            ResolutionBaseline::Automerge(_) => {
+                return Ok(changes
+                    .first()
+                    .map(|change| unproven(change, OriginGap::Automerge)));
+            }
+            ResolutionBaseline::Rebuilt { write, .. } => {
+                let gap = || OriginGap::Rebuilt {
+                    write: write.clone(),
+                };
+                return Ok(changes.first().map(|change| unproven(change, gap())));
+            }
+        };
+        let baseline = self.commit(written.as_str())?;
         let expected = path_value_at(&baseline.tree(), path)?;
         let mut checked = HashSet::new();
         for change in changes {
             let Some(source) = &change.base_commit else {
-                return Ok(false);
+                return Ok(Some(unproven(change, OriginGap::NoBaseCommit)));
             };
             if !checked.insert(source) {
                 continue;
             }
+            let not_from = |at: &JjCommitId| OriginGap::NotFromBaseline {
+                baseline: written.clone(),
+                at: CommitId::new(at.hex()),
+            };
+            let changed_at = |at: &JjCommitId| OriginGap::PathChanges {
+                baseline: written.clone(),
+                at: CommitId::new(at.hex()),
+            };
             let source_commit = self
                 .repo
                 .store()
                 .get_commit(source)
                 .map_err(|error| store_error(&error))?;
             if path_value_at(&source_commit.tree(), path)? != expected {
-                return Ok(false);
+                return Ok(Some(unproven(
+                    change,
+                    OriginGap::FileDiffers {
+                        baseline: written.clone(),
+                    },
+                )));
             }
             let mut seen = HashSet::new();
             let mut pending = vec![(*source).clone()];
@@ -3138,7 +3315,8 @@ impl Repo {
                     continue;
                 }
                 if seen.len() > MAX_ORIGIN_COMMITS {
-                    return Ok(false);
+                    let baseline = written.clone();
+                    return Ok(Some(unproven(change, OriginGap::Bound { baseline })));
                 }
                 let commit = self
                     .repo
@@ -3146,11 +3324,11 @@ impl Repo {
                     .get_commit(&id)
                     .map_err(|error| store_error(&error))?;
                 if commit.parent_ids().is_empty() {
-                    return Ok(false);
+                    return Ok(Some(unproven(change, not_from(&id))));
                 }
                 for parent in commit.parent_ids() {
                     if !self.backend_is_ancestor(baseline.id(), parent)? {
-                        return Ok(false);
+                        return Ok(Some(unproven(change, not_from(parent))));
                     }
                     let parent_commit = self
                         .repo
@@ -3158,21 +3336,24 @@ impl Repo {
                         .get_commit(parent)
                         .map_err(|error| store_error(&error))?;
                     if path_value_at(&parent_commit.tree(), path)? != expected {
-                        return Ok(false);
+                        return Ok(Some(unproven(change, changed_at(parent))));
                     }
                     pending.push(parent.clone());
                 }
             }
         }
-        Ok(true)
+        Ok(None)
     }
 
-    fn unique_result_hold(
+    /// The files that the cut-only proof of `held` reads
+    /// ([`placement::prove`]): `None` where one of them is not text of one
+    /// mode, so the proof does not apply, whatever the members' origins.
+    fn cut_proof_files(
         &self,
         (held, reference): (&MergedTreeValue, &jj_lib::commit::Commit),
-        (steps, after, path): (&[Diff<MergedTreeValue>], &[u32], &RepoPath),
+        (steps, path): (&[Diff<MergedTreeValue>], &RepoPath),
         (adopt, baseline_value): (&CommitId, &MergedTreeValue),
-    ) -> Result<bool, JjError> {
+    ) -> Result<Option<CutProofFiles>, JjError> {
         let reference_value = path_value_at(&reference.tree(), path)?;
         let adopt_value = path_value_at(&self.commit(adopt.as_str())?.tree(), path)?;
         let (
@@ -3187,29 +3368,31 @@ impl Repo {
             resolved_text_file(self, path, held)?,
         )
         else {
-            return Ok(false);
+            return Ok(None);
         };
         if mode != adopt_mode || mode != base_mode || mode != held_mode {
-            return Ok(false);
+            return Ok(None);
         }
-        let mut member_files = Vec::with_capacity(steps.len());
+        let mut members = Vec::with_capacity(steps.len());
         for step in steps {
             let (Some((member_base_mode, base)), Some((member_tip_mode, tip))) = (
                 resolved_text_file(self, path, &step.before)?,
                 resolved_text_file(self, path, &step.after)?,
             ) else {
-                return Ok(false);
+                return Ok(None);
             };
             if mode != member_base_mode || mode != member_tip_mode {
-                return Ok(false);
+                return Ok(None);
             }
-            member_files.push((base, tip));
+            members.push((base, tip));
         }
-        Ok(placement::prove(
-            (&baseline, &adopted, &reference, &held),
-            (&member_files, after),
-            true,
-        ))
+        Ok(Some(CutProofFiles {
+            baseline,
+            adopted,
+            reference,
+            held,
+            members,
+        }))
     }
 
     /// Whether `held`, a subject's value at `path`, carries there the file
@@ -3291,15 +3474,35 @@ impl Repo {
                 };
                 if walk.fix_undone(held, (adopt.0, adopt.1, cut_baseline.as_ref()))? {
                     ReferenceHold::Lacked
-                } else if let Some(baseline) = cut_baseline.as_ref()
-                    && self.member_origins_proven(adopt.1, &changes, path)?
-                    && self.unique_result_hold(
+                } else if let Some(baseline) = cut_baseline.as_ref() {
+                    // A file the proof cannot read stays undecided whatever
+                    // the members' origins, so its shape is read first.
+                    let files = self.cut_proof_files(
                         (held, &reference),
-                        (&steps, &after, path),
+                        (&steps, path),
                         (adopt.0, baseline),
-                    )?
-                {
-                    ReferenceHold::Carried
+                    )?;
+                    match files {
+                        None => ReferenceHold::Undecided(Undecided::NoCleanOrder(names())),
+                        Some(files) => match self.member_origin_gap(adopt.1, &changes, path)? {
+                            Some(origin) => {
+                                ReferenceHold::Undecided(Undecided::UnprovenOrigin(names(), origin))
+                            }
+                            None => cut_proof_hold(
+                                placement::prove(
+                                    (
+                                        &files.baseline,
+                                        &files.adopted,
+                                        &files.reference,
+                                        &files.held,
+                                    ),
+                                    (&files.members, &after),
+                                    true,
+                                ),
+                                &changes,
+                            ),
+                        },
+                    }
                 } else {
                     ReferenceHold::Undecided(Undecided::NoCleanOrder(names()))
                 }
@@ -8451,36 +8654,206 @@ mod tests {
             .to_owned()
     }
 
+    /// Whether the cut-only proof carries `held` ([`super::placement::prove`]).
+    fn proves(
+        files: (&[u8], &[u8], &[u8], &[u8]),
+        inputs: super::placement::StepInputs<'_>,
+        origins_certified: bool,
+    ) -> bool {
+        super::placement::prove(files, inputs, origins_certified).is_ok()
+    }
+
     #[test]
-    fn member_origin_certificate_checks_every_commit_path_not_equal_blobs() {
-        let _lock = environment_lock();
+    fn the_cut_proof_names_two_placements_whose_files_differ() {
+        // Two members insert `x` and `y` between the same lines. Once `x` is
+        // in, `y` fits on either side of it, so one member order already
+        // gives two files, and the cut holds one of them.
+        let baseline = b"a\nb\n";
+        let adopted = b"a\nb\nfix\n";
+        let steps = [
+            (baseline.to_vec(), b"a\nx\nb\n".to_vec()),
+            (baseline.to_vec(), b"a\ny\nb\n".to_vec()),
+        ];
+        let refusal = super::placement::prove(
+            (baseline, adopted, adopted, b"a\nx\ny\nb\nfix\n"),
+            (&steps, &[0, 0]),
+            true,
+        );
+        let Err(super::placement::Refusal::Differ(difference)) = refusal else {
+            panic!("{refusal:?}");
+        };
+        assert_eq!(difference.line, 2, "{difference:?}");
+        assert_eq!(difference.held.as_deref(), Some("x\n"), "{difference:?}");
+        assert_eq!(difference.placed.as_deref(), Some("y\n"), "{difference:?}");
+        assert_eq!(difference.order, [0, 1], "{difference:?}");
+        assert_eq!(difference.matched, Some(vec![0, 1]), "{difference:?}");
+        // Both placements are found, so the proof stops there.
+        assert!(!difference.exhaustive, "{difference:?}");
+    }
+
+    #[test]
+    fn the_cut_proof_names_two_positions_of_one_member_deletion() {
+        // The member deletes one of two equal lines, and the fix sits between
+        // them, so the deletion's two positions give different files.
+        let baseline = b"a\nx\nx\nb\n";
+        let adopted = b"a\nx\nfix\nx\nb\n";
+        let members = [(baseline.to_vec(), b"a\nx\nb\n".to_vec())];
+        let refusal = super::placement::prove(
+            (baseline, adopted, adopted, b"a\nfix\nx\nb\n"),
+            (&members, &[0]),
+            true,
+        );
+        let Err(super::placement::Refusal::Differ(difference)) = refusal else {
+            panic!("{refusal:?}");
+        };
+        assert_eq!(difference.order, [0], "{difference:?}");
+        assert_eq!(difference.matched, Some(vec![0]), "{difference:?}");
+        assert_ne!(difference.placed, difference.held, "{difference:?}");
+    }
+
+    #[test]
+    fn the_cut_proof_names_no_placement_that_gives_the_cut() {
+        // One member, one placement, and the cut adds a line neither side has.
+        let baseline = b"a\nb\nc\nd\n";
+        let adopted = b"a\nfix\nb\nc\nd\n";
+        let members = [(baseline.to_vec(), b"a\nc\nd\n".to_vec())];
+        let refusal = super::placement::prove(
+            (baseline, adopted, adopted, b"a\nfix\nc\nforeign\nd\n"),
+            (&members, &[0]),
+            true,
+        );
+        let Err(super::placement::Refusal::Differ(difference)) = refusal else {
+            panic!("{refusal:?}");
+        };
+        assert_eq!(difference.line, 4, "{difference:?}");
+        assert_eq!(difference.placed.as_deref(), Some("d\n"), "{difference:?}");
+        assert_eq!(
+            difference.held.as_deref(),
+            Some("foreign\n"),
+            "{difference:?}"
+        );
+        assert_eq!(difference.matched, None, "{difference:?}");
+        assert!(difference.exhaustive, "{difference:?}");
+    }
+
+    #[test]
+    fn the_cut_proof_does_not_claim_no_placement_after_a_conflict_ends_it() {
+        // The member adds `m0` after the second of three `x` lines. One
+        // placement of it differs from the cut, and another branch of the
+        // proof conflicts and ends it before it reaches one that gives the cut.
+        let baseline = b"x\nx\nx\n";
+        let adopted = b"x\nx\nfix\n";
+        let members = [(baseline.to_vec(), b"x\nx\nm0\n".to_vec())];
+        let refusal = super::placement::prove(
+            (baseline, adopted, adopted, b"x\nfix\nm0\n"),
+            (&members, &[0]),
+            true,
+        );
+        let Err(super::placement::Refusal::Differ(difference)) = refusal else {
+            panic!("{refusal:?}");
+        };
+        assert_eq!(difference.matched, None, "{difference:?}");
+        assert!(!difference.exhaustive, "{difference:?}");
+    }
+
+    #[test]
+    fn the_cut_proof_reports_a_conflict_where_no_placement_completes() {
+        // Each member deletes the other's context line.
+        let baseline = b"a\nb\nc\nd\n";
+        let adopted = b"a\nfix\nb\nc\nd\n";
+        let members = [
+            (baseline.to_vec(), b"a\nc\nd\n".to_vec()),
+            (baseline.to_vec(), b"a\nb\nd\n".to_vec()),
+        ];
+        assert_eq!(
+            super::placement::prove(
+                (baseline, adopted, adopted, b"a\nfix\nd\n"),
+                (&members, &[0, 0]),
+                true,
+            ),
+            Err(super::placement::Refusal::Conflict)
+        );
+    }
+
+    #[test]
+    fn the_cut_proof_reports_its_line_bound() {
+        let mut baseline = Vec::new();
+        for line in 0..2049 {
+            baseline.extend_from_slice(format!("line {line}\n").as_bytes());
+        }
+        let mut adopted = b"fix\n".to_vec();
+        adopted.extend_from_slice(&baseline);
+        let mut held = adopted.clone();
+        held.extend_from_slice(b"member\n");
+        let mut tip = baseline.clone();
+        tip.extend_from_slice(b"member\n");
+        let members = [(baseline.clone(), tip)];
+        assert_eq!(
+            super::placement::prove(
+                (&baseline, &adopted, &adopted, &held),
+                (&members, &[0]),
+                true,
+            ),
+            Err(super::placement::Refusal::Bound(
+                super::PlacementLimit::Lines
+            ))
+        );
+    }
+
+    #[test]
+    fn the_cut_proof_reports_its_step_bound() {
+        // The member keeps 7 of 15 equal lines: C(15, 7) = 6,435 alignments,
+        // more than the proof's 4,096 steps.
+        let baseline = b"x\n".repeat(15);
+        let mut adopted = baseline.clone();
+        adopted.extend_from_slice(b"fix\n");
+        let mut held = b"x\n".repeat(7);
+        held.extend_from_slice(b"fix\n");
+        let members = [(baseline.clone(), b"x\n".repeat(7))];
+        assert_eq!(
+            super::placement::prove(
+                (&baseline, &adopted, &adopted, &held),
+                (&members, &[0]),
+                true,
+            ),
+            Err(super::placement::Refusal::Bound(
+                super::PlacementLimit::Steps
+            ))
+        );
+    }
+
+    /// A colocated repository whose `notes.txt` holds `same` at `base`, keeps
+    /// it on a linear path and through a merge, then changes it and puts it
+    /// back: the directory, and the commits `[base, linear, merge, changed,
+    /// restored]`.
+    fn origin_graph_fixture() -> (tempfile::TempDir, [String; 5]) {
         let directory = tempfile::tempdir().expect("create repository");
         let git = |args: &[&str]| graph_fixture_git(directory.path(), args);
+        let write = |file: &str, text: &str| {
+            fs::write(directory.path().join(file), text).expect("write fixture file");
+            git(&["add", file]);
+        };
         git(&["init", "-q", "--initial-branch=main"]);
         git(&["config", "user.name", "Proof"]);
         git(&["config", "user.email", "proof@example.test"]);
         git(&["config", "commit.gpgsign", "false"]);
-        fs::write(directory.path().join("notes.txt"), "same\n").expect("write baseline");
-        git(&["add", "notes.txt"]);
+        write("notes.txt", "same\n");
         git(&["commit", "-qm", "baseline"]);
         let base = git(&["rev-parse", "HEAD"]);
         git(&["branch", "side", &base]);
-        fs::write(directory.path().join("main.txt"), "main\n").expect("write main change");
-        git(&["add", "main.txt"]);
+        write("main.txt", "main\n");
         git(&["commit", "-qm", "unchanged file on main"]);
         let linear = git(&["rev-parse", "HEAD"]);
         git(&["checkout", "-q", "side"]);
-        fs::write(directory.path().join("side.txt"), "side\n").expect("write side change");
-        git(&["add", "side.txt"]);
+        write("side.txt", "side\n");
         git(&["commit", "-qm", "unchanged file on side"]);
         git(&["checkout", "-q", "main"]);
         git(&["merge", "-q", "--no-ff", "side", "-m", "unchanged merge"]);
         let merge = git(&["rev-parse", "HEAD"]);
-        fs::write(directory.path().join("notes.txt"), "changed\n").expect("change file");
-        git(&["add", "notes.txt"]);
+        write("notes.txt", "changed\n");
         git(&["commit", "-qm", "change file"]);
-        fs::write(directory.path().join("notes.txt"), "same\n").expect("restore equal bytes");
-        git(&["add", "notes.txt"]);
+        let changed = git(&["rev-parse", "HEAD"]);
+        write("notes.txt", "same\n");
         git(&["commit", "-qm", "restore equal bytes"]);
         let restored = git(&["rev-parse", "HEAD"]);
         let init = std::process::Command::new("jj")
@@ -8489,6 +8862,26 @@ mod tests {
             .output()
             .expect("initialize jj");
         assert!(init.status.success(), "{init:?}");
+        (directory, [base, linear, merge, changed, restored])
+    }
+
+    /// A member change named `member` whose base is `source`, where it is
+    /// one commit.
+    fn origin_change(source: Option<&str>) -> super::FileChange<'static> {
+        super::FileChange {
+            name: "member",
+            member: 0,
+            built_on: Vec::new(),
+            base: None,
+            base_commit: source.map(|id| super::JjCommitId::try_from_hex(id).expect("commit id")),
+            at_tip: super::Merge::resolved(None),
+        }
+    }
+
+    #[test]
+    fn member_origin_certificate_checks_every_commit_path_not_equal_blobs() {
+        let _lock = environment_lock();
+        let (directory, [base, linear, merge, changed, restored]) = origin_graph_fixture();
         let repo = super::Repo::open(directory.path()).expect("open repository");
         let path = super::internal_path("notes.txt").expect("file path");
         let original_value = super::path_value_at(&repo.commit(&base).expect("base").tree(), path)
@@ -8500,51 +8893,98 @@ mod tests {
             original_value, restored_value,
             "the negative control has equal file bytes"
         );
-        let change = |source: Option<&str>| super::FileChange {
-            name: "member",
-            member: 0,
-            built_on: Vec::new(),
-            base: None,
-            base_commit: source.map(|id| super::JjCommitId::try_from_hex(id).expect("commit id")),
-            at_tip: super::Merge::resolved(None),
-        };
-        let check = |baseline: &str, source: Option<&str>| {
-            repo.member_origins_proven(
+        let change = origin_change;
+        let gap = |baseline: &str, source: Option<&str>| {
+            repo.member_origin_gap(
                 super::ResolutionBaseline::Written(&CommitId::new(baseline)),
                 &[change(source)],
                 path,
             )
             .expect("read origin graph")
+            .map(|origin| {
+                assert_eq!(origin.member, "member");
+                assert_eq!(origin.base, source.map(CommitId::new));
+                origin.gap
+            })
         };
-        assert!(check(&base, Some(&base)), "the same commit is certified");
-        assert!(
-            check(&base, Some(&linear)),
+        let id = |commit: &str| CommitId::new(commit);
+        let root = "0".repeat(40);
+        assert_eq!(
+            gap(&base, Some(&base)),
+            None,
+            "the same commit is certified"
+        );
+        assert_eq!(
+            gap(&base, Some(&linear)),
+            None,
             "an unchanged linear path is certified"
         );
-        assert!(
-            check(&base, Some(&merge)),
+        assert_eq!(
+            gap(&base, Some(&merge)),
+            None,
             "both unchanged merge paths are certified"
         );
-        assert!(
-            !check(&base, Some(&restored)),
-            "changed and restored bytes are not certified"
+        assert_eq!(
+            gap(&base, Some(&restored)),
+            Some(super::OriginGap::PathChanges {
+                baseline: id(&base),
+                at: id(&changed),
+            }),
+            "changed and restored bytes are not certified, at the change"
         );
-        assert!(
-            !check(&restored, Some(&base)),
-            "a non-ancestor is not certified"
+        assert_eq!(
+            gap(&base, Some(&changed)),
+            Some(super::OriginGap::FileDiffers {
+                baseline: id(&base),
+            }),
+            "a base holding another file is not certified"
         );
-        assert!(
-            !check(&base, None),
+        assert_eq!(
+            gap(&restored, Some(&base)),
+            Some(super::OriginGap::NotFromBaseline {
+                baseline: id(&restored),
+                at: id(&root),
+            }),
+            "a non-ancestor is not certified, at the root it reaches"
+        );
+        assert_eq!(
+            gap(&base, None),
+            Some(super::OriginGap::NoBaseCommit),
             "multiple or unread base heads are not certified"
         );
-        assert!(
-            !repo
-                .member_origins_proven(
-                    super::ResolutionBaseline::Automerge(&[]),
-                    &[change(Some(&base))],
-                    path,
-                )
-                .expect("synthetic baseline is refused")
+    }
+
+    #[test]
+    fn member_origin_certificate_names_a_baseline_no_commit_holds() {
+        let _lock = environment_lock();
+        let (directory, [base, _, _, _, restored]) = origin_graph_fixture();
+        let repo = super::Repo::open(directory.path()).expect("open repository");
+        let path = super::internal_path("notes.txt").expect("file path");
+        let synthetic = |baseline: super::ResolutionBaseline<'_>| {
+            repo.member_origin_gap(baseline, &[origin_change(Some(&base))], path)
+                .expect("read synthetic baseline")
+        };
+        let unproven = |gap| super::UnprovenOrigin {
+            member: "member".to_owned(),
+            base: Some(CommitId::new(&base)),
+            gap,
+        };
+        assert_eq!(
+            synthetic(super::ResolutionBaseline::Automerge(&[])),
+            Some(unproven(super::OriginGap::Automerge)),
+            "an automerge baseline is refused"
+        );
+        let write = CommitId::new(&restored);
+        assert_eq!(
+            synthetic(super::ResolutionBaseline::Rebuilt {
+                write: &write,
+                composed: &[],
+                members: &[],
+            }),
+            Some(unproven(super::OriginGap::Rebuilt {
+                write: CommitId::new(&restored)
+            })),
+            "a rebuilt write is refused, and named"
         );
     }
 
@@ -8557,7 +8997,7 @@ mod tests {
             (baseline.to_vec(), b"a\ny\nb\n".to_vec()),
         ];
         for held in [b"a\nx\ny\nb\nfix\n".as_slice(), b"a\ny\nx\nb\nfix\n"] {
-            assert!(!super::placement::prove(
+            assert!(!proves(
                 (baseline, adopted, adopted, held),
                 (&steps, &[0, 0]),
                 true,
@@ -8570,7 +9010,7 @@ mod tests {
         let baseline = b"a\nbase\n";
         let adopted = b"a\nours\n";
         let steps = [(baseline.to_vec(), b"a\ntheirs\n".to_vec())];
-        assert!(!super::placement::prove(
+        assert!(!proves(
             (baseline, adopted, adopted, b"a\ntheirs\n"),
             (&steps, &[0]),
             true,
@@ -8582,7 +9022,7 @@ mod tests {
         let baseline = b"a\nb\n";
         let adopted = b"A\nb\n";
         let steps = [(baseline.to_vec(), b"a\nB\n".to_vec())];
-        assert!(!super::placement::prove(
+        assert!(!proves(
             (baseline, adopted, adopted, b"A\nB\n"),
             (&steps, &[0]),
             true,
@@ -8594,7 +9034,7 @@ mod tests {
         let baseline = b"x\ny\n";
         let adopted = b"x\nx\ny\n";
         let members = [(baseline.to_vec(), b"z\n".to_vec())];
-        assert!(!super::placement::prove(
+        assert!(!proves(
             (baseline, adopted, adopted, b"x\nz\n"),
             (&members, &[0]),
             true,
@@ -8610,7 +9050,7 @@ mod tests {
             b"a\ny\nb\na\nx\nb\ns0\ns1\nfix\nend\n".as_slice(),
             b"a\nx\nb\na\ny\nb\ns0\ns1\nfix\nend\n".as_slice(),
         ] {
-            assert!(!super::placement::prove(
+            assert!(!proves(
                 (baseline, adopted, adopted, held),
                 (&members, &[0]),
                 true,
@@ -8623,7 +9063,7 @@ mod tests {
         let baseline = b"a\nb\n";
         let adopted = b"a\nB\n";
         let members = [(baseline.to_vec(), b"b\n".to_vec())];
-        assert!(!super::placement::prove(
+        assert!(!proves(
             (baseline, adopted, adopted, b"B\n"),
             (&members, &[0]),
             true,
@@ -8642,7 +9082,7 @@ mod tests {
             ),
         ];
         let check = |held: &[u8]| {
-            super::placement::prove(
+            proves(
                 (baseline, adopted, adopted, held),
                 (&members, &[0, 0]),
                 true,
@@ -8661,9 +9101,8 @@ mod tests {
         let adopted = b"new\ns0\ns1\nfix\nanchor\ns2\n";
         let reference = b"newer\ns0\ns1\nfix\nanchor\ns2\n";
         let members = [(baseline.to_vec(), b"old\ns0\ns1\ns2\n".to_vec())];
-        let check = |held: &[u8]| {
-            super::placement::prove((baseline, adopted, reference, held), (&members, &[0]), true)
-        };
+        let check =
+            |held: &[u8]| proves((baseline, adopted, reference, held), (&members, &[0]), true);
         assert!(check(b"newer\ns0\ns1\nfix\ns2\n"));
         assert!(!check(b"new\ns0\ns1\nfix\ns2\n"));
         assert!(!check(b"newer\ns0\ns1\ns2\n"));
@@ -8674,9 +9113,8 @@ mod tests {
         let baseline = b"a\nobsolete\nspare\nanchor\nz\n";
         let adopted = b"a\nspare\nfix\nanchor\nz\n";
         let members = [(baseline.to_vec(), b"a\nobsolete\nspare\nz\n".to_vec())];
-        let check = |held: &[u8]| {
-            super::placement::prove((baseline, adopted, adopted, held), (&members, &[0]), true)
-        };
+        let check =
+            |held: &[u8]| proves((baseline, adopted, adopted, held), (&members, &[0]), true);
         assert!(check(b"a\nspare\nfix\nz\n"));
         assert!(!check(b"a\nobsolete\nspare\nfix\nz\n"));
         assert!(!check(b"a\nspare\nz\n"));
@@ -8694,7 +9132,7 @@ mod tests {
             (lower.to_vec(), upper.to_vec()),
         ];
         let check = |held: &[u8]| {
-            super::placement::prove(
+            proves(
                 (baseline, adopted, adopted, held),
                 (&members, &[0, 1]),
                 false,
@@ -8715,7 +9153,7 @@ mod tests {
             (baseline.to_vec(), lower.to_vec()),
             (lower.to_vec(), upper.to_vec()),
         ];
-        assert!(!super::placement::prove(
+        assert!(!proves(
             (baseline, adopted, adopted, b"old\ns0\ns1\nfix\nend\n"),
             (&members, &[0, 1]),
             true,
@@ -8727,7 +9165,7 @@ mod tests {
         let baseline = b"a\n";
         let adopted = b"fix\na\n";
         let steps = [(baseline.to_vec(), b"b\n".to_vec())];
-        assert!(!super::placement::prove(
+        assert!(!proves(
             (baseline, adopted, adopted, b"fix\nb\n"),
             (&steps, &[0]),
             false,
@@ -8740,7 +9178,7 @@ mod tests {
         let adopted = b"x\nx\n";
         let steps = [(baseline.to_vec(), b"y\n".to_vec())];
         for held in [b"x\ny\n".as_slice(), b"y\nx\n"] {
-            assert!(!super::placement::prove(
+            assert!(!proves(
                 (baseline, adopted, adopted, held),
                 (&steps, &[0]),
                 true,
@@ -8753,7 +9191,7 @@ mod tests {
         let baseline = b"old\n";
         let adopted = b"old\nadded\n";
         let steps = [(baseline.to_vec(), b"new".to_vec())];
-        assert!(!super::placement::prove(
+        assert!(!proves(
             (baseline, adopted, adopted, b"newadded\n"),
             (&steps, &[0]),
             true,
@@ -8769,7 +9207,7 @@ mod tests {
             (baseline.to_vec(), b"a\nb\nd\n".to_vec()),
         ];
         let check = |held: &[u8]| {
-            super::placement::prove(
+            proves(
                 (baseline, adopted, adopted, held),
                 (&members, &[0, 0]),
                 true,
@@ -8788,7 +9226,7 @@ mod tests {
             (baseline.to_vec(), b"a\nc\nd\n".to_vec()),
             (baseline.to_vec(), b"a\nb\nd\n".to_vec()),
         ];
-        assert!(!super::placement::prove(
+        assert!(!proves(
             (baseline, adopted, adopted, b"fix\na\nd\n"),
             (&members, &[0, 0]),
             true,
@@ -8801,7 +9239,7 @@ mod tests {
         let adopted = b"a\nx\nfix\nx\nb\n";
         let members = [(baseline.to_vec(), b"a\nx\nb\n".to_vec())];
         for held in [b"a\nfix\nx\nb\n".as_slice(), b"a\nx\nfix\nb\n"] {
-            assert!(!super::placement::prove(
+            assert!(!proves(
                 (baseline, adopted, adopted, held),
                 (&members, &[0]),
                 true
@@ -8814,7 +9252,7 @@ mod tests {
         let baseline = b"a\nb\nc\nd\n";
         let adopted = b"a\nfix\nb\nc\nd\n";
         let members = [(adopted.to_vec(), baseline.to_vec())];
-        assert!(!super::placement::prove(
+        assert!(!proves(
             (baseline, adopted, adopted, baseline),
             (&members, &[0]),
             true
@@ -8828,12 +9266,12 @@ mod tests {
         let deletion = (baseline.to_vec(), b"a\nc\nd\n".to_vec());
         let insertion = (baseline.to_vec(), b"a\nforeign\nb\nc\nd\n".to_vec());
         let replacement = (baseline.to_vec(), b"a\nforeign\nc\nd\n".to_vec());
-        assert!(!super::placement::prove(
+        assert!(!proves(
             (baseline, adopted, adopted, b"a\nfix\nc\nd\n"),
             (&[deletion, insertion], &[0, 0]),
             true
         ));
-        assert!(!super::placement::prove(
+        assert!(!proves(
             (baseline, adopted, adopted, b"a\nfix\nc\nd\n"),
             (&[replacement], &[0]),
             true

@@ -1375,7 +1375,8 @@ fn carried_claims_require_unique_identity_aware_hunk_results() {
                 (&baseline, &adopted, &reference, &held),
                 (&steps, &case.after),
                 origins_certified,
-            );
+            )
+            .is_ok();
             let proven = proof.unique.as_ref() == Some(&candidate);
             if proven && carried {
                 counts.carried += 1;
@@ -1529,7 +1530,9 @@ fn generated_origin_reset_histories_cannot_hide_divergent_placements() {
                 ),
                 (&steps, &case.after),
                 origins_certified,
-            ) {
+            )
+            .is_ok()
+            {
                 falsely_carried += 1;
                 if first.is_none() {
                     first = Some(format!(

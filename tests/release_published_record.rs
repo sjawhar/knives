@@ -8661,7 +8661,28 @@ fn the_real_f9f5_cut_refuses_an_unproved_synthetic_baseline() {
         "{}",
         both(&output)
     );
-    assert!(both(&output).contains("undecided"), "{}", both(&output));
+    let out = both(&output);
+    assert!(out.contains("undecided"), "{out}");
+    // The refusal names the cause it hit: the members' changes conflict in
+    // every order, and the cut does not read their placements, because the
+    // adopt's baseline is the write it replaced rebuilt on its members,
+    // which no commit holds, so the changing member's base has no proved
+    // line origins.
+    assert!(
+        out.contains(
+            "its members' changes conflict in every order, and the cut does not read their \
+             placements, since the origins of their lines are not proved: feat/gamma's base "
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("cannot be traced to the adopt's baseline, the write "),
+        "{out}"
+    );
+    assert!(
+        out.contains(" rebuilt on its members, which no commit holds"),
+        "{out}"
+    );
 }
 
 /// A graph-certified hand fix: the adopt inserts `fix` after `a` in
@@ -8727,6 +8748,143 @@ fn a_graph_certified_member_base_carries_the_unique_hand_fix() {
         )
         .expect("read graph-certified fix");
     assert!(matches!(result, ReferenceHold::Carried), "{result:?}");
+}
+
+/// The cut hold of `notes.txt` where the adopt, each member and the cut are
+/// commits on one base commit, the adopt's recorded baseline, so every
+/// member's origins are graph-certified: `base` there, `adopt` the adopt's
+/// file, `members` each member's file, named `proof/m0`, `proof/m1`, and so
+/// on, and `cut` the cut's.
+fn certified_cut_hold(
+    base: &str,
+    adopt: &str,
+    members: &[&str],
+    cut: &str,
+) -> knives::jj::ReferenceHold {
+    cut_hold_on_one_base((base, adopt, members, cut), false)
+}
+
+/// [`certified_cut_hold`], with the adopt measured against the automerge of
+/// the base commit, which no commit holds, where `automerge` says so.
+fn cut_hold_on_one_base(
+    (base, adopt, members, cut): (&str, &str, &[&str], &str),
+    automerge: bool,
+) -> knives::jj::ReferenceHold {
+    use knives::jj::{self, ResolutionBaseline};
+    let lab = Lab::new();
+    let root = commit_at(&lab, "main@origin");
+    let file = |name: &str, on: &CommitId, text: &str| {
+        commit_files(&lab, name, on.as_str(), &[("notes.txt", text)])
+    };
+    let base = file("proof/base", &root, base);
+    let adopt = file("proof/adopt", &base, adopt);
+    let members: Vec<(String, CommitId)> = members
+        .iter()
+        .enumerate()
+        .map(|(index, text)| {
+            let name = format!("proof/m{index}");
+            let commit = file(&name, &base, text);
+            (name, commit)
+        })
+        .collect();
+    let held = file("proof/cut", &base, cut);
+    let repo = jj::Repo::open(lab.work_path()).expect("open repo");
+    let parents = [base.clone()];
+    let baseline = if automerge {
+        ResolutionBaseline::Automerge(&parents)
+    } else {
+        ResolutionBaseline::Written(&base)
+    };
+    repo.cut_reference_hold(&held, (&adopt, &members), ("notes.txt", (&adopt, baseline)))
+        .expect("read cut on one base")
+}
+
+#[test]
+fn a_cut_reads_the_files_shape_before_member_origins() {
+    use knives::jj::{OriginGap, ReferenceHold, Undecided};
+    // Two members insert a line between the same two lines; a leading NUL
+    // line makes every value binary, which the cut-only proof never reads.
+    let hold = |prefix: &str, automerge: bool| {
+        let with = |text: &str| format!("{prefix}{text}");
+        cut_hold_on_one_base(
+            (
+                &with("a\nb\n"),
+                &with("a\nb\nfix\n"),
+                &[&with("a\nx\nb\n"), &with("a\ny\nb\n")],
+                &with("a\ny\nx\nb\nfix\n"),
+            ),
+            automerge,
+        )
+    };
+    let text_automerge = hold("", true);
+    let ReferenceHold::Undecided(Undecided::UnprovenOrigin(_, origin)) = &text_automerge else {
+        panic!("{text_automerge:?}");
+    };
+    assert_eq!(origin.gap, OriginGap::Automerge, "{text_automerge:?}");
+    for automerge in [true, false] {
+        let binary = hold("\0\n", automerge);
+        assert!(
+            matches!(binary, ReferenceHold::Undecided(Undecided::NoCleanOrder(_))),
+            "automerge {automerge}: {binary:?}"
+        );
+    }
+}
+
+#[test]
+fn a_certified_cut_names_the_cause_of_an_undecided_fix() {
+    use knives::jj::{Placements, ReferenceHold, Undecided};
+    let both = || vec!["proof/m0".to_owned(), "proof/m1".to_owned()];
+    // Two members insert a line between the same two lines. Once `x` is in,
+    // `y` fits on either side of it, so one member order gives two files.
+    assert_eq!(
+        certified_cut_hold(
+            "a\nb\n",
+            "a\nb\nfix\n",
+            &["a\nx\nb\n", "a\ny\nb\n"],
+            "a\ny\nx\nb\nfix\n"
+        ),
+        ReferenceHold::Undecided(Undecided::Placements(
+            both(),
+            Placements {
+                order: both(),
+                line: 2,
+                placed: Some("x\n".to_owned()),
+                held: Some("y\n".to_owned()),
+                matched: Some(both()),
+                exhaustive: false,
+            }
+        ))
+    );
+    // One member, one placement, and a cut line that neither side holds.
+    assert_eq!(
+        certified_cut_hold(
+            "a\nb\nc\nd\n",
+            "a\nfix\nb\nc\nd\n",
+            &["a\nc\nd\n"],
+            "a\nfix\nc\nforeign\nd\n"
+        ),
+        ReferenceHold::Undecided(Undecided::Placements(
+            vec!["proof/m0".to_owned()],
+            Placements {
+                order: vec!["proof/m0".to_owned()],
+                line: 4,
+                placed: Some("d\n".to_owned()),
+                held: Some("foreign\n".to_owned()),
+                matched: None,
+                exhaustive: true,
+            }
+        ))
+    );
+    // Each member deletes the other's context: no placement completes.
+    assert_eq!(
+        certified_cut_hold(
+            "a\nb\nc\nd\n",
+            "a\nfix\nb\nc\nd\n",
+            &["a\nc\nd\n", "a\nb\nd\n"],
+            "a\nfix\nd\n"
+        ),
+        ReferenceHold::Undecided(Undecided::NoCleanOrder(both()))
+    );
 }
 
 #[test]
@@ -8833,7 +8991,7 @@ fn assert_f9_automerge(
     history: &F9History,
     members: &[(String, CommitId)],
 ) {
-    use knives::jj::{self, ReferenceHold, ResolutionBaseline, Undecided};
+    use knives::jj::{self, OriginGap, ReferenceHold, ResolutionBaseline, Undecided};
 
     let adopt_members = repo
         .parent_commits(history.adopt.as_str())
@@ -8866,13 +9024,12 @@ fn assert_f9_automerge(
             ),
         )
         .expect("read actual automerge baseline");
-    assert!(
-        matches!(
-            carried,
-            ReferenceHold::Undecided(Undecided::NoCleanOrder(_))
-        ),
-        "{carried:?}"
-    );
+    // The automerge has no commit, so the cut does not read placements.
+    let ReferenceHold::Undecided(Undecided::UnprovenOrigin(_, origin)) = &carried else {
+        panic!("{carried:?}");
+    };
+    assert_eq!(origin.member, "feat/gamma", "{carried:?}");
+    assert_eq!(origin.gap, OriginGap::Automerge, "{carried:?}");
 }
 
 #[test]
@@ -8909,13 +9066,24 @@ fn adopt_reference_read_does_not_use_the_cut_only_fix_proof() {
         matches!(adopt, ReferenceHold::Undecided(Undecided::NoCleanOrder(_))),
         "{adopt:?}"
     );
+    // The cut reads farther than the adopt, and names why it stops: the
+    // member's base holds a different file from the adopt's baseline.
+    let file_differs = |hold: &ReferenceHold| {
+        matches!(
+            hold,
+            ReferenceHold::Undecided(Undecided::UnprovenOrigin(
+                _,
+                jj::UnprovenOrigin {
+                    gap: jj::OriginGap::FileDiffers { .. },
+                    ..
+                }
+            ))
+        )
+    };
     let cut = CutSubject::Committed(&history.cut)
         .reference_hold(&repo, (&history.reference, &members), input)
         .expect("read cut hand-fix hold");
-    assert!(
-        matches!(cut, ReferenceHold::Undecided(Undecided::NoCleanOrder(_))),
-        "{cut:?}"
-    );
+    assert!(file_differs(&cut), "{cut:?}");
     let parents = repo
         .parent_commits(history.cut.as_str())
         .expect("cut parents");
@@ -8937,13 +9105,7 @@ fn adopt_reference_read_does_not_use_the_cut_only_fix_proof() {
     let candidate_read = candidate
         .reference_hold((&history.reference, &members), input)
         .expect("read candidate hold");
-    assert!(
-        matches!(
-            candidate_read,
-            ReferenceHold::Undecided(Undecided::NoCleanOrder(_))
-        ),
-        "{candidate_read:?}"
-    );
+    assert!(file_differs(&candidate_read), "{candidate_read:?}");
 
     let write = jj::ReleaseWrite {
         source: Some(&history.cut),
