@@ -14,7 +14,7 @@ use crate::cli::Exit;
 use crate::detect::{Finding, divergent_changes, stale_parents};
 use crate::forge::{Forge, PullSummary};
 use crate::ids::{BookmarkRef, is_release_name};
-use crate::jj::Repo;
+use crate::jj::{self, Repo};
 use crate::ledger::inline_human_text;
 use crate::snapshot::{self, SnapshotConfig};
 use crate::store::Store;
@@ -166,12 +166,24 @@ impl BranchState {
     }
 }
 
+/// Upstream's convention files as its trunk holds them.
+#[derive(Debug)]
+pub struct Conventions {
+    /// The revision they were read at, upstream's trunk.
+    pub revision: String,
+    pub files: Vec<Convention>,
+    /// The open pull request cap CONTRIBUTING.md states; `None` when it states
+    /// none or the trunk has no CONTRIBUTING.md.
+    pub stated_cap: Option<u32>,
+}
+
 #[derive(Debug, Default)]
 pub struct Report {
     pub repo: String,
-    pub conventions: Vec<Convention>,
+    /// `None` when the convention files could not be read, which is a
+    /// problem, not absence: no file and no cap is known then.
+    pub conventions: Option<Conventions>,
     pub open_pull_requests: Option<usize>,
-    pub stated_cap: Option<u32>,
     pub claimed_branches: Vec<String>,
     /// Per-branch state the spec asks for. `landed` is absent rather than false
     /// when the probe was not run: the probe mutates, so it is opt-in, and
@@ -204,6 +216,63 @@ const fn select_none<T>(_: &snapshot::Discovery<'_>, _: &T) -> Vec<u64> {
     Vec::new()
 }
 
+/// Upstream's convention files, read at its trunk, each with its state
+/// against the digest last seen, which this records.
+///
+/// The files are upstream's rules for a pull request opened against its
+/// trunk, so they are read there. The checkout's working copy can sit on any
+/// commit, an old fork base or a release, and once reported upstream's
+/// AGENTS.md absent while the trunk had it. A trunk that cannot be read is a
+/// problem: an absent file would tell the agent the project states no rules.
+fn read_conventions(report: &mut Report, store: &mut Store, fork: &Fork<'_>) {
+    let revision = fork.entry.trunk_ref();
+    let texts: Vec<(&str, Option<String>)> = match CONVENTION_FILES
+        .iter()
+        .map(|file| jj::file_text(&fork.checkout.path, &revision, file).map(|text| (*file, text)))
+        .collect()
+    {
+        Ok(texts) => texts,
+        Err(error) => {
+            report
+                .problems
+                .push(format!("convention files unread at {revision}: {error}"));
+            return;
+        }
+    };
+    let mut conventions = Conventions {
+        revision,
+        files: Vec::with_capacity(texts.len()),
+        stated_cap: None,
+    };
+    for (file, content) in texts {
+        let Some(content) = content else {
+            conventions.files.push(Convention::Absent {
+                file: file.to_owned(),
+            });
+            continue;
+        };
+        let current = digest(&content);
+        let state = match store.convention_digest(&fork.upstream, file) {
+            None => Convention::FirstSeen {
+                file: file.to_owned(),
+            },
+            Some(seen) if seen == current => Convention::Unchanged {
+                file: file.to_owned(),
+            },
+            Some(_) => Convention::Changed {
+                file: file.to_owned(),
+            },
+        };
+        conventions.files.push(state);
+        store.record_convention_digest(&fork.upstream, file, &current);
+
+        if file.eq_ignore_ascii_case("CONTRIBUTING.md") {
+            conventions.stated_cap = stated_pull_request_cap(&content);
+        }
+    }
+    report.conventions = Some(conventions);
+}
+
 pub fn gather(input: GatherInput<'_>) -> Report {
     let GatherInput {
         fork,
@@ -219,33 +288,7 @@ pub fn gather(input: GatherInput<'_>) -> Report {
         ..Report::default()
     };
 
-    for file in CONVENTION_FILES {
-        let path = checkout.join(file);
-        let Ok(content) = std::fs::read_to_string(&path) else {
-            report.conventions.push(Convention::Absent {
-                file: (*file).to_owned(),
-            });
-            continue;
-        };
-        let current = digest(&content);
-        let state = match store.convention_digest(upstream, file) {
-            None => Convention::FirstSeen {
-                file: (*file).to_owned(),
-            },
-            Some(seen) if seen == current => Convention::Unchanged {
-                file: (*file).to_owned(),
-            },
-            Some(_) => Convention::Changed {
-                file: (*file).to_owned(),
-            },
-        };
-        report.conventions.push(state);
-        store.record_convention_digest(upstream, file, &current);
-
-        if file.eq_ignore_ascii_case("CONTRIBUTING.md") {
-            report.stated_cap = stated_pull_request_cap(&content);
-        }
-    }
+    read_conventions(&mut report, store, fork);
 
     match snapshot::open(SnapshotConfig {
         forge,
@@ -436,15 +479,36 @@ pub fn render(report: &Report) -> String {
         .chain(&report.notes)
         .map(|message| format!("! {}", inline_human_text(message)))
         .collect();
-    lines.push(format!("{}: convention files", report.repo));
-    lines.extend(report.conventions.iter().map(Convention::render));
+    lines.push(report.conventions.as_ref().map_or_else(
+        || format!("{}: convention files unread", report.repo),
+        |read| {
+            format!(
+                "{}: convention files on {}",
+                report.repo,
+                inline_human_text(&read.revision)
+            )
+        },
+    ));
+    lines.extend(
+        report
+            .conventions
+            .iter()
+            .flat_map(|read| &read.files)
+            .map(Convention::render),
+    );
 
-    lines.push(match (report.open_pull_requests, report.stated_cap) {
-        (Some(count), Some(cap)) => {
+    // The outer `Option` says whether the files were read, the inner one
+    // whether CONTRIBUTING.md states a cap.
+    let stated_cap = report.conventions.as_ref().map(|read| read.stated_cap);
+    lines.push(match (report.open_pull_requests, stated_cap) {
+        (Some(count), Some(Some(cap))) => {
             format!("  open pull requests: {count} of a stated cap of {cap}")
         }
-        (Some(count), None) => {
+        (Some(count), Some(None)) => {
             format!("  open pull requests (ours): {count}; the project states no cap")
+        }
+        (Some(count), None) => {
+            format!("  open pull requests (ours): {count}; the stated cap is unknown")
         }
         (None, _) => "  open pull requests (ours): unknown".to_owned(),
     });
@@ -483,11 +547,6 @@ pub const fn exit_for(report: &Report) -> Exit {
     }
 }
 
-/// Convenience for callers that only have a path.
-pub fn has_convention(root: &Path, file: &str) -> bool {
-    root.join(file).exists()
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -498,6 +557,71 @@ mod tests {
 
     fn select_numbers(_: &snapshot::Discovery<'_>, numbers: &[u64]) -> Vec<u64> {
         numbers.to_vec()
+    }
+
+    #[test]
+    fn an_unreadable_trunk_is_the_one_problem_and_no_file_reads_as_absent() {
+        // A checkout jj cannot open stands for any trunk jj cannot read: an
+        // unfetched upstream, a misnamed base. Absent files, or "the project
+        // states no cap", would tell the agent the project states no rules.
+        let temp = tempfile::tempdir().expect("scratch directory");
+        let entry = crate::config::RepoEntry::new(
+            "https://forge.example/org/tool",
+            "https://forge.example/ours/tool",
+        );
+        let fork = Fork::at("tool", &entry, &temp.path().join("not-a-checkout"));
+        let mut store = Store::open(
+            temp.path().join("state.json"),
+            &crate::config::FormerNames::new(),
+            &[&fork.upstream],
+        )
+        .expect("open the store");
+        let mut report = Report {
+            repo: "tool".to_owned(),
+            open_pull_requests: Some(2),
+            ..Report::default()
+        };
+
+        read_conventions(&mut report, &mut store, &fork);
+
+        assert_eq!(report.problems.len(), 1, "{:?}", report.problems);
+        assert!(
+            report.problems[0].starts_with("convention files unread at main@upstream: "),
+            "{}",
+            report.problems[0]
+        );
+        assert!(report.conventions.is_none(), "{:?}", report.conventions);
+        assert!(matches!(exit_for(&report), Exit::Incomplete));
+        let text = render(&report);
+        assert!(text.contains("tool: convention files unread"), "{text}");
+        assert!(text.contains("2; the stated cap is unknown"), "{text}");
+        assert!(!text.contains("states no cap"), "{text}");
+    }
+
+    #[test]
+    fn the_cap_line_tells_a_stated_cap_no_cap_and_an_unread_policy_apart() {
+        // "States no cap" is a fact about a policy that was read; with the
+        // files unread the cap is unknown, never absent.
+        let line = |conventions: Option<Conventions>| {
+            let report = Report {
+                repo: "tool".to_owned(),
+                conventions,
+                open_pull_requests: Some(2),
+                ..Report::default()
+            };
+            render(&report)
+        };
+        let read = |stated_cap| {
+            Some(Conventions {
+                revision: "main@upstream".to_owned(),
+                files: Vec::new(),
+                stated_cap,
+            })
+        };
+
+        assert!(line(read(Some(4))).contains("open pull requests: 2 of a stated cap of 4"));
+        assert!(line(read(None)).contains("(ours): 2; the project states no cap"));
+        assert!(line(None).contains("(ours): 2; the stated cap is unknown"));
     }
 
     #[test]

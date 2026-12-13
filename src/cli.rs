@@ -291,10 +291,12 @@ pub enum Command {
     },
     /// Pre-contribution facts for a repo. Reports; does not judge.
     ///
-    /// It reads each convention file in the checkout (`AGENTS.md`,
-    /// `CONTRIBUTING.md`, and the pull request template under `.github/`) and
-    /// records its digest in the state file, so a later run says whether the file
-    /// changed since it was last seen.
+    /// It reads each convention file (`AGENTS.md`, `CONTRIBUTING.md`, and the
+    /// pull request template under `.github/`) at upstream's trunk,
+    /// `<trunk>@upstream`, the tree a pull request is opened against, never in
+    /// the checkout's working copy. It records each file's digest in the state
+    /// file, so a later run says whether the file changed since it was last
+    /// seen. A trunk it cannot read is a problem (exit 3), not an absent file.
     Preflight {
         /// Registry name. Defaults to the repo you are standing in.
         repo: Option<String>,
