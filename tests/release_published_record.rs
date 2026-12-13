@@ -19729,12 +19729,8 @@ impl Drop for S14FilesystemFault {
     }
 }
 
-fn s14_objects(fixture: &SupersessionLab) -> std::path::PathBuf {
-    let result = supersession_tool(
-        &fixture.reader,
-        "git",
-        &["rev-parse", "--git-path", "objects"],
-    );
+fn s14_objects_at(repo: &std::path::Path) -> std::path::PathBuf {
+    let result = supersession_tool(repo, "git", &["rev-parse", "--git-path", "objects"]);
     assert!(result.status.success(), "{}", both(&result));
     let path = std::path::PathBuf::from(
         String::from_utf8(result.stdout)
@@ -19744,8 +19740,12 @@ fn s14_objects(fixture: &SupersessionLab) -> std::path::PathBuf {
     if path.is_absolute() {
         path
     } else {
-        fixture.reader.join(path)
+        repo.join(path)
     }
+}
+
+fn s14_objects(fixture: &SupersessionLab) -> std::path::PathBuf {
+    s14_objects_at(&fixture.reader)
 }
 
 fn s14_cut(fixture: &SupersessionLab) -> std::process::Output {
@@ -32089,4 +32089,405 @@ fn s04_sub_assert_audit(
                 if release == EVIDENCE_RELEASE && *commit == fixture.held),
         "audit must report effective H after the skipped writes and stand-in: {audit:?}"
     );
+}
+
+struct HistoryScopingFixture {
+    lab: Lab,
+    home: tempfile::TempDir,
+    write_w: CommitId,
+    tip_s: CommitId,
+    later_write: CommitId,
+    sibling_o: CommitId,
+    hidden: CommitId,
+    absent: CommitId,
+    w_object: std::path::PathBuf,
+}
+
+fn history_scoping_fixture() -> HistoryScopingFixture {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "{}", both(&first));
+    let write_w = publish(&lab);
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    compose(&lab, &[write_w.as_str(), "feat/gamma"], |_| {});
+    let tip_s = publish(&lab);
+    let second = knives_release(&lab, &home, &["cut"]);
+    assert!(went_ahead(&second), "{}", both(&second));
+    lab.branch("feat/other", "other.txt", "other\n");
+    let sibling_o = commit_at(&lab, "feat/other");
+    let included = knives_release(&lab, &home, &["include", "feat/other"]);
+    assert!(went_ahead(&included), "{}", both(&included));
+    let later_write = commit_at(&lab, "integration");
+    let w_object = s14_objects_at(lab.work_path())
+        .join(&write_w.as_str()[..2])
+        .join(&write_w.as_str()[2..]);
+    assert!(
+        w_object.is_file(),
+        "recorded write W must have a loose native Git object: {}",
+        w_object.display()
+    );
+    lab.jj_work([
+        "new",
+        "-r",
+        "main@origin",
+        "-m",
+        "history-scoping hidden commit",
+    ]);
+    std::fs::write(lab.work_path().join("hidden.txt"), "hidden\n").expect("write hidden.txt");
+    let hidden =
+        CommitId::new(lab.jj_work_output(["log", "--no-graph", "-r", "@", "-T", "commit_id"]));
+    lab.jj_work(["abandon", "@"]);
+    let other_lab = Lab::new();
+    other_lab.branch("feat/absent", "absent.txt", "absent\n");
+    let absent = commit_at(&other_lab, "feat/absent");
+    HistoryScopingFixture {
+        lab,
+        home,
+        write_w,
+        tip_s,
+        later_write,
+        sibling_o,
+        hidden,
+        absent,
+        w_object,
+    }
+}
+
+fn assert_history_scoping_healthy_present(fixture: &HistoryScopingFixture) {
+    let opened = knives::jj::Repo::open(fixture.lab.work_path()).expect("healthy reader");
+    let w_prefix = CommitId::new(fixture.write_w.short());
+    assert_eq!(
+        opened
+            .in_history_of(
+                &[
+                    &fixture.write_w,
+                    &fixture.tip_s,
+                    &fixture.write_w,
+                    &w_prefix
+                ],
+                &fixture.tip_s,
+            )
+            .expect("H1 healthy ancestor, tip, duplicate and prefix"),
+        [true, true, true, true]
+    );
+    let all = entries(&fixture.home);
+    let entry = s02_entry(&fixture.home);
+    let mut baseline = knives::release_model::CompositionBaseline::read(&all, &entry, None);
+    assert_eq!(baseline.writes.len(), 3, "{:?}", baseline.writes);
+    assert!(
+        baseline
+            .writes
+            .iter()
+            .any(|write| write.commit == fixture.later_write)
+    );
+    let expected_mask: Vec<bool> = baseline
+        .writes
+        .iter()
+        .map(|write| write.commit == fixture.write_w || write.commit == fixture.tip_s)
+        .collect();
+    assert_eq!(
+        expected_mask.iter().filter(|&&included| included).count(),
+        2
+    );
+    baseline
+        .read_against_history_of(&opened, &fixture.tip_s)
+        .expect("H1 healthy baseline history mask");
+    assert_eq!(baseline.read_against.as_ref(), Some(&expected_mask));
+    assert_eq!(
+        opened
+            .in_history_of(&[&fixture.sibling_o, &fixture.write_w], &fixture.tip_s)
+            .expect("H2 sibling nonancestor"),
+        [false, true]
+    );
+}
+
+fn assert_history_scoping_absent_and_concealed(fixture: &HistoryScopingFixture) {
+    let opened = knives::jj::Repo::open(fixture.lab.work_path()).expect("healthy reader");
+    let absent_prefix = CommitId::new(fixture.absent.short());
+    let hidden_prefix = CommitId::new(fixture.hidden.short());
+    assert_eq!(
+        opened
+            .held_commit(fixture.absent.as_str())
+            .expect("H3 absent held check"),
+        None
+    );
+    assert_eq!(
+        opened
+            .in_history_of(&[&fixture.absent, &absent_prefix], &fixture.tip_s)
+            .expect("H3 index-absent full and prefix"),
+        [false, false]
+    );
+    assert!(
+        !opened
+            .is_visible(&fixture.hidden)
+            .expect("H3 hidden commit must not be visible")
+    );
+    assert_eq!(
+        opened
+            .in_history_of(&[&fixture.hidden], &fixture.hidden)
+            .expect("H3 unconcealed hidden commit in its own history"),
+        [true]
+    );
+    let concealed_repo = knives::jj::Repo::open(fixture.lab.work_path())
+        .expect("reopen for concealing")
+        .concealing(&fixture.hidden)
+        .expect("conceal hidden commit");
+    assert_eq!(
+        concealed_repo
+            .in_history_of(&[&fixture.hidden, &hidden_prefix], &fixture.tip_s)
+            .expect("H3 concealed hidden full and prefix against S"),
+        [false, false]
+    );
+    assert_eq!(
+        concealed_repo
+            .in_history_of(&[&fixture.hidden, &hidden_prefix], &fixture.hidden)
+            .expect("H3 concealed hidden full and prefix against self"),
+        [false, false]
+    );
+    assert!(
+        opened
+            .in_history_of(&[&fixture.write_w], &fixture.absent)
+            .is_err()
+    );
+    assert!(
+        concealed_repo
+            .in_history_of(&[&fixture.write_w], &fixture.hidden)
+            .is_err()
+    );
+    assert_eq!(
+        opened
+            .in_history_of(&[], &fixture.absent)
+            .expect("H6 empty candidates"),
+        [] as [bool; 0]
+    );
+    assert_eq!(
+        opened
+            .in_history_of(&[&fixture.absent], &fixture.absent)
+            .expect("H6 absent candidate skips tip read"),
+        [false]
+    );
+    assert_eq!(
+        concealed_repo
+            .in_history_of(&[&fixture.hidden], &fixture.absent)
+            .expect("H6 concealed candidate skips tip read"),
+        [false]
+    );
+    assert_eq!(
+        concealed_repo
+            .in_history_of(&[&fixture.absent, &fixture.hidden], &fixture.absent)
+            .expect("H6 absent and concealed candidates skip tip read"),
+        [false, false]
+    );
+}
+
+fn assert_history_scoping_damaged_baselines(
+    fixture: &HistoryScopingFixture,
+    damaged: &knives::jj::Repo,
+) {
+    let all = entries(&fixture.home);
+    let entry = s02_entry(&fixture.home);
+    let mut fresh_baseline = knives::release_model::CompositionBaseline::read(&all, &entry, None);
+    assert_eq!(fresh_baseline.read_against, None);
+    assert!(
+        matches!(
+            fresh_baseline.read_against_history_of(damaged, &fixture.tip_s),
+            Err(knives::jj::JjError::Read { .. })
+        ),
+        "H4: fresh CompositionBaseline::read_against_history_of must fail closed"
+    );
+    assert_eq!(fresh_baseline.read_against, None);
+    let mut prior_baseline = knives::release_model::CompositionBaseline::read(&all, &entry, None);
+    let prior_mask = vec![true; prior_baseline.writes.len()];
+    prior_baseline.read_against = Some(prior_mask.clone());
+    assert!(
+        matches!(
+            prior_baseline.read_against_history_of(damaged, &fixture.tip_s),
+            Err(knives::jj::JjError::Read { .. })
+        ),
+        "H4: pre-masked CompositionBaseline::read_against_history_of must fail closed"
+    );
+    assert_eq!(prior_baseline.read_against.as_ref(), Some(&prior_mask));
+}
+
+fn assert_history_scoping_damaged_write(fixture: &HistoryScopingFixture) {
+    let fault = S14FilesystemFault::s14_install(fixture.w_object.clone(), false);
+    let damaged = knives::jj::Repo::open(fixture.lab.work_path())
+        .expect("index remains readable with one damaged loose object");
+    assert!(
+        damaged
+            .is_resolved_ancestor(&fixture.write_w, &fixture.tip_s)
+            .expect("premise: indexed ancestry W->S")
+    );
+    assert!(
+        matches!(
+            damaged.held_commit(fixture.write_w.as_str()),
+            Err(knives::jj::JjError::Read { .. })
+        ),
+        "premise: W must fail store read, not report absence"
+    );
+    assert_eq!(
+        damaged
+            .held_commit(fixture.tip_s.as_str())
+            .expect("premise: S stays readable"),
+        Some(fixture.tip_s.clone())
+    );
+    assert_eq!(
+        damaged
+            .held_commit(fixture.sibling_o.as_str())
+            .expect("premise: O stays readable"),
+        Some(fixture.sibling_o.clone())
+    );
+    let w_prefix = CommitId::new(fixture.write_w.short());
+    assert!(
+        matches!(
+            damaged.in_history_of(&[&fixture.write_w], &fixture.tip_s),
+            Err(knives::jj::JjError::Read { .. })
+        ),
+        "H4: indexed unreadable W must fail closed with JjError::Read"
+    );
+    assert!(
+        matches!(
+            damaged.in_history_of(&[&w_prefix], &fixture.tip_s),
+            Err(knives::jj::JjError::Read { .. })
+        ),
+        "H4/H8: indexed unreadable 12-hex prefix of W must fail closed with JjError::Read"
+    );
+    assert!(
+        matches!(
+            damaged.in_history_of(
+                &[&fixture.tip_s, &fixture.write_w, &fixture.absent],
+                &fixture.tip_s,
+            ),
+            Err(knives::jj::JjError::Read { .. })
+        ),
+        "H4: mixed healthy, unreadable and absent candidates must fail closed with JjError::Read"
+    );
+    assert!(
+        matches!(
+            damaged.in_history_of(&[&fixture.absent, &fixture.write_w], &fixture.tip_s),
+            Err(knives::jj::JjError::Read { .. })
+        ),
+        "H4: absent followed by unreadable W must fail closed with JjError::Read"
+    );
+    assert_history_scoping_damaged_baselines(fixture, &damaged);
+    drop(damaged);
+    drop(fault);
+    let recovered = knives::jj::Repo::open(fixture.lab.work_path())
+        .expect("reopen after restoring W loose object");
+    assert_eq!(
+        recovered
+            .held_commit(fixture.write_w.as_str())
+            .expect("restored W object is readable again"),
+        Some(fixture.write_w.clone())
+    );
+}
+
+fn assert_history_scoping_empty_object_store(fixture: &HistoryScopingFixture) {
+    let fault = S14FilesystemFault::s14_install(s14_objects_at(fixture.lab.work_path()), true);
+    let empty_store = knives::jj::Repo::open(fixture.lab.work_path())
+        .expect("index remains readable with an empty object store");
+    assert!(
+        matches!(
+            empty_store.in_history_of(&[&fixture.write_w], &fixture.tip_s),
+            Err(knives::jj::JjError::Read { .. })
+        ),
+        "H7: empty object store must fail closed with JjError::Read for an indexed commit"
+    );
+    assert_eq!(
+        empty_store
+            .in_history_of(&[&fixture.absent], &fixture.tip_s)
+            .expect("H6/H7 absent commit skips object store and tip reads"),
+        [false]
+    );
+    drop(empty_store);
+    drop(fault);
+}
+
+fn find_ambiguous_hex_prefix(lab: &Lab, known: &[&CommitId]) -> CommitId {
+    let mut first_nibble = std::collections::BTreeMap::<char, CommitId>::new();
+    for commit in known {
+        let nibble = commit
+            .as_str()
+            .chars()
+            .next()
+            .expect("commit id is non-empty");
+        match first_nibble.entry(nibble) {
+            std::collections::btree_map::Entry::Occupied(entry) if entry.get() != *commit => {
+                return CommitId::new(nibble.to_string());
+            }
+            std::collections::btree_map::Entry::Occupied(_) => {}
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert((*commit).clone());
+            }
+        }
+    }
+    lab.jj_work(["new", "-r", "main@origin", "-m", "prefix collision base"]);
+    for index in 0..32 {
+        let message = format!("prefix collision {index}");
+        lab.jj_work(["new", "-r", "@", "-m", &message]);
+        std::fs::write(
+            lab.work_path()
+                .join(format!("prefix-collision-{index}.txt")),
+            format!("{index}\n"),
+        )
+        .expect("write collision scratch file");
+        let id =
+            CommitId::new(lab.jj_work_output(["log", "--no-graph", "-r", "@", "-T", "commit_id"]));
+        let nibble = id.as_str().chars().next().expect("commit id is non-empty");
+        match first_nibble.entry(nibble) {
+            std::collections::btree_map::Entry::Occupied(entry) if entry.get() != &id => {
+                lab.jj_work(["bookmark", "create", "scratch/prefix", "-r", "@"]);
+                lab.jj_work(["new", "-r", "main@origin"]);
+                return CommitId::new(nibble.to_string());
+            }
+            std::collections::btree_map::Entry::Occupied(_) => {}
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(id);
+            }
+        }
+    }
+    panic!("17 distinct commits must collide on a 1-hex prefix by pigeonhole principle");
+}
+
+fn assert_history_scoping_invalid_and_ambiguous(fixture: &HistoryScopingFixture) {
+    let ambiguous_prefix = find_ambiguous_hex_prefix(
+        &fixture.lab,
+        &[
+            &fixture.write_w,
+            &fixture.tip_s,
+            &fixture.later_write,
+            &fixture.sibling_o,
+        ],
+    );
+    let opened = knives::jj::Repo::open(fixture.lab.work_path())
+        .expect("reopen reader for invalid and ambiguous identity checks");
+    let invalid = [
+        CommitId::new(""),
+        CommitId::new("not-a-hex-commit"),
+        CommitId::new(format!("{}0", fixture.write_w.as_str())),
+        CommitId::new("feat/alpha"),
+        ambiguous_prefix,
+    ];
+    for bad in &invalid {
+        assert!(
+            matches!(
+                opened.in_history_of(&[bad], &fixture.tip_s),
+                Err(knives::jj::JjError::Read { .. })
+            ),
+            "H8: invalid or ambiguous identity `{bad}` must fail closed with JjError::Read"
+        );
+    }
+}
+
+#[test]
+fn history_scoping_refuses_an_indexed_unreadable_write() {
+    let fixture = history_scoping_fixture();
+    assert_history_scoping_healthy_present(&fixture);
+    assert_history_scoping_absent_and_concealed(&fixture);
+    assert_history_scoping_damaged_write(&fixture);
+    assert_history_scoping_empty_object_store(&fixture);
+    assert_history_scoping_invalid_and_ambiguous(&fixture);
 }

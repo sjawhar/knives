@@ -2170,10 +2170,13 @@ impl Repo {
 
     /// Whether each of `commits` is in `tip`'s history, `tip` itself
     /// included, in their order: `false` for one this repository does not
-    /// hold, which is in no history it can read. One revset evaluation
-    /// answers for all of them, where [`Self::is_ancestor`] of each would walk
-    /// back from `tip` once per commit ([`Self::revset_ids`]). `tip` is read
-    /// only where one of `commits` is held.
+    /// hold or that this reading conceals, which is in no history it can
+    /// read. Operational index, store, and revset read failures, as well as
+    /// invalid or ambiguous recorded commit identities, propagate as errors
+    /// rather than answering `false`. One revset evaluation answers for all
+    /// of them, where [`Self::is_ancestor`] of each would walk back from
+    /// `tip` once per commit ([`Self::revset_ids`]). `tip` is read only
+    /// where one of `commits` is held.
     pub fn in_history_of(
         &self,
         commits: &[&CommitId],
@@ -2181,13 +2184,22 @@ impl Repo {
     ) -> Result<Vec<bool>, JjError> {
         let held: Vec<Option<JjCommitId>> = commits
             .iter()
-            .map(|commit| {
-                self.commit(commit.as_str())
-                    .ok()
-                    .map(|held| held.id().clone())
-            })
-            .collect();
-        let ids: Vec<JjCommitId> = held.iter().flatten().cloned().collect();
+            .map(|commit| self.history_commit_id(commit.as_str()))
+            .collect::<Result<_, _>>()?;
+        let mut seen = HashSet::new();
+        let mut ids = Vec::new();
+        for id in held.iter().flatten() {
+            if seen.insert(id.clone()) {
+                self.repo
+                    .store()
+                    .get_commit(id)
+                    .map_err(|error| JjError::Read {
+                        what: format!("commit `{}` from the commit store", id.hex()),
+                        detail: error.to_string(),
+                    })?;
+                ids.push(id.clone());
+            }
+        }
         if ids.is_empty() {
             return Ok(vec![false; commits.len()]);
         }
@@ -2201,6 +2213,50 @@ impl Repo {
             .iter()
             .map(|id| id.as_ref().is_some_and(|id| ancestors.contains(id)))
             .collect())
+    }
+
+    /// Resolve a recorded commit id or legacy hex prefix for
+    /// [`Self::in_history_of`], returning `Ok(None)` only when the commit is
+    /// absent from the index or concealed by this reading.
+    fn history_commit_id(&self, id: &str) -> Result<Option<JjCommitId>, JjError> {
+        let full_hex_len = self.repo.store().commit_id_length() * 2;
+        if id.len() == full_hex_len {
+            let wanted = self.full_commit_id(id)?;
+            if self.concealed.as_ref() == Some(&wanted) {
+                return Ok(None);
+            }
+            let held =
+                block_on(self.repo.index().has_id(&wanted)).map_err(|error| JjError::Read {
+                    what: "the commit index".to_owned(),
+                    detail: error.to_string(),
+                })?;
+            return Ok(held.then_some(wanted));
+        }
+        if id.is_empty() || id.len() > full_hex_len {
+            return Err(JjError::Read {
+                what: format!("commit `{id}`"),
+                detail: "it is not a hex commit id or prefix".to_owned(),
+            });
+        }
+        let prefix = HexPrefix::try_from_hex(id).ok_or_else(|| JjError::Read {
+            what: format!("commit `{id}`"),
+            detail: "it is not a hex commit id or prefix".to_owned(),
+        })?;
+        match block_on(self.repo.index().resolve_commit_id_prefix(&prefix)).map_err(|error| {
+            JjError::Read {
+                what: "the commit index".to_owned(),
+                detail: error.to_string(),
+            }
+        })? {
+            PrefixResolution::NoMatch => Ok(None),
+            PrefixResolution::SingleMatch(wanted) => {
+                Ok((self.concealed.as_ref() != Some(&wanted)).then_some(wanted))
+            }
+            PrefixResolution::AmbiguousMatch => Err(JjError::Read {
+                what: format!("commit `{id}`"),
+                detail: "it is an ambiguous commit id prefix".to_owned(),
+            }),
+        }
     }
 
     /// What holds `commit` immutable for jj, so that knives does not rewrite
