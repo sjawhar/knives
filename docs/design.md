@@ -597,7 +597,7 @@ differently from the knives before it.
 
 Only the programmatic half. It reports facts and does not ask questions:
 
-- which convention files the target repo has (`AGENTS.md`, `CONTRIBUTING.md`, PR template) and whether they changed since last seen
+- which convention files the target repo has (`AGENTS.md`, `CONTRIBUTING.md`, PR template) on its trunk (`<trunk>@upstream`, the tree a pull request is opened against, never the checkout's working copy), and whether they changed since last seen; a trunk it cannot read is a problem, not an absent file
 - our current open-PR count against that repo, and any numeric limit its policy states
 - whether the branch is claimed, stale, landed, or divergent
 

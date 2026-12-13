@@ -15,6 +15,7 @@ If this skill disagrees with the code, a command's output or its `--help`, follo
 
 Run `knives preflight` in your `knives start` workspace, or `knives preflight <repo>` from anywhere. It reports; you judge. Its output does not say:
 
+- It reads the convention files from upstream's trunk as the last fetch left it, and does not fetch. Run `jj git fetch --remote upstream` in the checkout first.
 - It reads a PR cap from `CONTRIBUTING.md` only. A cap that another policy file states counts too.
 - It never probes whether a branch landed (`landed: not probed`). The `landed` column of `knives status` answers that.
 - Exit `3` means it could not read a fact. The check that needs that fact has no evidence until you get it another way.
@@ -27,7 +28,7 @@ Do the checks in order. Each needs evidence.
 |---|---|---|---|
 | 1 | Branch state | `knives preflight` shows your branch is not `divergent` and prints no `!!` line for it. Its `landed` cell in `knives status` is not `in-trunk`. | Landed: no PR. Divergent: settle it on one tip first (`maintaining-fork-pr` has the procedure). A `!!` line naming a release in its history: rehome the branch with `fork-work` §7; otherwise do what the line says. |
 | 2 | PR cap and claim | Our open PR count is below the cap. `knives preflight` shows your branch claimed by you. | Cap reached: no new PR. Fold the fix into an open PR only where it belongs; otherwise open it when the cap frees. What ships meanwhile: `fork-work` §4. Not your claim: claim it with `knives start <branch>` before you commit; a refusal names the holder. |
-| 3 | Policy files | You read every convention file in full: `AGENTS.md`, `CONTRIBUTING.md`, the PR template and any other contribution file the repository has. | Read them. Assume no default standard. |
+| 3 | Policy files | You read every convention file in full, as upstream's trunk holds it (the revision `knives preflight` names, such as `dev@upstream`; `jj file show -r <revision> <file>`): `AGENTS.md`, `CONTRIBUTING.md`, the PR template and any other contribution file the repository has. Your workspace can sit on an older base that lacks them. | Read them. Assume no default standard. |
 | 4 | Issue reference | Where policy requires an issue, the body links it ("Fixes #123"). | Search upstream issues. If none fits, open one. |
 | 5 | AI disclosure | Where policy requires it, the body or commit discloses AI assistance in the project's own wording. | Add the notice the policy asks for. Claim no human review that did not happen. |
 | 6 | Package routing | Changed paths are where repository rules allow this change type (for example, features in plugin packages, not core). | Move the change to the permitted location. |
