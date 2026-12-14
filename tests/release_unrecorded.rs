@@ -891,6 +891,31 @@ fn a_marked_write_jj_rebased_over_a_member_reworded_in_place_is_not_refused() {
 }
 
 #[test]
+fn a_marked_write_jj_rebased_over_a_member_that_changed_the_conflicted_file_is_not_refused() {
+    // Given: an unchecked write left conflicted in `shared.txt`, with no hand
+    // change; then delta, one side of that conflict, amended in place, which
+    // makes the jj binary rebase the release over it and write its conflict
+    // again, its sides in the order of the parents' commit ids; and a branch
+    // to include.
+    let (lab, home) = an_unchecked_write_left_conflicted();
+    let written = commit_at(&lab, NEXT);
+    lab.jj_work(["edit", "feat/delta"]);
+    std::fs::write(lab.work.join("shared.txt"), "delta, amended\n").expect("amend delta");
+    step_off_onto_trunk(&lab);
+    assert_ne!(commit_at(&lab, NEXT), written, "jj rebased the release");
+    lab.branch("feat/epsilon", "epsilon.txt", "epsilon\n");
+    step_off_onto_trunk(&lab);
+
+    // When: the branch is included.
+    let out = release_ran(&lab, &home, &["include", "feat/epsilon"]);
+
+    // Then: knives rebuilds the write on the rebased members as jj does, so
+    // the release reads as that write and not as a hand change: it goes
+    // through, unchecked with the write's mark, not refused.
+    assert_unchecked(&out, (NEXT, NEXT), &home, Why::SinceNoRecord);
+}
+
+#[test]
 fn a_member_rewritten_in_place_is_not_refused() {
     // Given (q4): a cut, then one member reworded, which makes jj rebase the
     // release over its rewritten parent.

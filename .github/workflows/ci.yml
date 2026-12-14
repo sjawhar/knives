@@ -64,30 +64,20 @@ jobs:
       # src/jj.rs and tests/common/lab.rs shell out to a real `jj` binary, so the
       # suite needs one on PATH. knives reads a checkout's identity through git, so
       # a workspace must carry a `.git` file beside its `.jj`, i.e. `jj workspace
-      # add` must create a Git worktree: sjawhar/jj's 0.43 builds did that through
-      # `git.auto-register-worktrees`; upstream does it by default from a colocated
-      # workspace since jj-vcs/jj#9941 (after 0.45.0). The version is read from the
-      # jj-lib pin in Cargo.toml rather than hardcoded: the library and the binary
-      # must agree on the on-disk repo format, so they cannot be allowed to drift
-      # apart; the newest fork build of that version is taken.
+      # add` must create a Git worktree, which jj does from a colocated workspace
+      # since jj-vcs/jj#9941 (0.46.0). The binary is the build of the exact
+      # sjawhar/jj tag the jj-lib dependency in Cargo.toml names: the library and
+      # the binary must agree on the on-disk repo format and on merge results, so
+      # they cannot be allowed to drift apart, not even to a newer build of the
+      # same version.
       - name: Install jj
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          jj_version=$(sed -n 's/^jj-lib = "=\?\([0-9.]*\)".*/\1/p' Cargo.toml)
-          if [ -z "$jj_version" ]; then
-            echo 'could not read the jj-lib version from Cargo.toml' >&2
-            exit 1
-          fi
-          # Read every page: the release list grows with each fork build.
-          # Take the first match in the shell, not with head or grep -m1: either can close
-          # the pipe while gh still writes, and pipefail then fails the step.
-          tags=$(gh api --paginate 'repos/sjawhar/jj/releases?per_page=100' \
-            --jq ".[].tag_name | select(startswith(\"v${jj_version}-sami.\"))")
-          tag=${tags%%$'\n'*}
+          tag=$(sed -n 's/^jj-lib = {.*git = "https:\/\/github.com\/sjawhar\/jj".*tag = "\([^"]*\)".*/\1/p' Cargo.toml)
           if [ -z "$tag" ]; then
-            echo "no sjawhar/jj release for jj ${jj_version}" >&2
+            echo 'could not read the sjawhar/jj tag of jj-lib from Cargo.toml' >&2
             exit 1
           fi
           archive="jj-${tag}-x86_64-unknown-linux-musl.tar.gz"
@@ -95,6 +85,13 @@ jobs:
           # The tarball stores its entries under ./, so name the member explicitly.
           sudo tar xzf "$archive" -C /usr/local/bin ./jj
           jj --version
+          case "$(jj --version)" in
+            "jj ${tag#v}-"*) ;;
+            *)
+              echo "installed jj is not the build of ${tag}" >&2
+              exit 1
+              ;;
+          esac
       - run: cargo nextest run --all-targets --all-features --workspace
 
   opencode-plugin:

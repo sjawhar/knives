@@ -5,12 +5,12 @@ yanked = "deny"
 # RUSTSEC-2026-0543 says chrono is unmaintained. It is of the kind
 # `unmaintained`, it names every version of chrono, and it lists no patched
 # version, so no upgrade of chrono clears it. knives does not depend on chrono
-# itself: chrono comes into the build only through the exact jj-lib pin in
-# Cargo.toml, directly and through interim, which jj-lib pulls in. jj-lib 0.47
-# uses jiff in its place, so the move to jj-lib 0.47 removes chrono, and this
-# entry goes with it.
+# itself: chrono comes into the build only through the jj-lib pin in
+# Cargo.toml, directly, through jj-core and through interim, which jj-lib pulls
+# in. jj-lib 0.47 uses jiff in its place, so the move to jj-lib 0.47 removes
+# chrono, and this entry goes with it.
 ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained and the advisory lists no patched version; chrono comes in only through the exact jj-lib pin (directly and through interim); remove this entry with the move to jj-lib 0.47, which uses jiff" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained and the advisory lists no patched version; chrono comes in only through the jj-lib pin (directly, through jj-core and through interim); remove this entry with the move to jj-lib 0.47, which uses jiff" },
 ]
 
 [licenses]
@@ -41,12 +41,17 @@ deny = [
 
 [sources]
 unknown-registry = "deny"
-# No git dependencies except the one deliberate pin below: jj-lib in
-# particular comes from crates.io, never from a fork. Any other git
-# dependency appearing here fails CI.
+# Git dependencies only from the sources below. Any other git dependency
+# appearing here fails CI.
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# toon-format is pinned by rev to our fork carrying TOON spec v4.1 until
-# upstream merges toon-format/toon-rust#79 and releases it; drop this
-# allowance when the dependency returns to crates.io.
-allow-git = ["https://github.com/sjawhar/toon-rust"]
+allow-git = [
+    # jj-lib comes from the sjawhar/jj tag the installed jj binary is built
+    # from, so that the library and the binary agree on the repository format
+    # and on merge results (see the comment on jj-lib in Cargo.toml).
+    "https://github.com/sjawhar/jj",
+    # toon-format is pinned by rev to our fork carrying TOON spec v4.1 until
+    # upstream merges toon-format/toon-rust#79 and releases it; drop this
+    # allowance when the dependency returns to crates.io.
+    "https://github.com/sjawhar/toon-rust",
+]

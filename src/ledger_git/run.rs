@@ -28,7 +28,7 @@ const TRANSPORT_DEADLINE: Duration = Duration::from_secs(60);
 /// each commit that the push sends. So a minute is no bound for it. Half an
 /// hour still ends a push to a remote that stopped answering; the ledger's
 /// own fetch and push keep [`TRANSPORT_DEADLINE`].
-const PUBLICATION_DEADLINE: Duration = Duration::from_secs(30 * 60);
+const PUBLICATION_DEADLINE: Duration = Duration::from_mins(30);
 /// git abandons an HTTP transfer that runs below [`LOW_SPEED_BYTES`] bytes a
 /// second for [`LOW_SPEED_SECONDS`] seconds, so a remote that stops answering
 /// mid-transfer fails well before [`TRANSPORT_DEADLINE`].

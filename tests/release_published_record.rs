@@ -4424,6 +4424,26 @@ fn at_records_a_published_release_of_plain_commits_on_the_recorded_cut() {
         "{event:?}"
     );
     assert!(records_carrier(&event, &w0), "{event:?}");
+
+    // And: the event and the line that reports it say plain commits, the
+    // wording of commits of one parent each, never merges among them.
+    assert!(
+        event.text.contains(&format!(
+            "with 0 parent(s): plain commit(s) on {}, whose change over it is held as a fix by \
+             hand in 2 file(s): ",
+            w0.short()
+        )),
+        "{event:?}"
+    );
+    assert!(!event.text.contains("merges among them"), "{event:?}");
+    assert!(
+        out.contains(&format!(
+            "{} is a release of plain commits on integration's recorded write {}",
+            p.short(),
+            w0.short()
+        )),
+        "{out}"
+    );
 }
 
 #[test]
@@ -4828,6 +4848,370 @@ fn a_published_release_of_plain_commits_on_the_newest_cut_is_recorded_and_its_ch
     plain_commits_recorded_after_a_descendant_cut_keeps_descendant_newest();
 }
 
+// ---------------------------------------------------------------------------
+// A missed release of commits with merges among them
+// ---------------------------------------------------------------------------
+
+/// W0, a cut of `feat/alpha`, pushed and recorded; then M, a merge by hand of
+/// W0 and a side line (one commit off `main@origin` that adds `side.txt`),
+/// which nothing publishes and no event records; then P, published by hand as
+/// two commits of one parent each on M (`fix-one.txt`, then `fix-two.txt`),
+/// the head of `fix/two`, and tagged. With `merge_published`, a tag names M
+/// too: a release published on W0 and never recorded. Returns the lab, its
+/// home, W0, M and P.
+fn commits_through_a_merge_on_the_first_cut(
+    merge_published: bool,
+) -> (Lab, tempfile::TempDir, CommitId, CommitId, CommitId) {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "fixture: {}", both(&first));
+    let w0 = publish(&lab);
+    let side = commit_files(&lab, "side/line", "main@origin", &[("side.txt", "side\n")]);
+    let m = compose(&lab, &[w0.as_str(), side.as_str()], |_| {});
+    commit_files(&lab, "fix/one", m.as_str(), &[("fix-one.txt", "one\n")]);
+    let p = commit_files(&lab, "fix/two", "fix/one", &[("fix-two.txt", "two\n")]);
+    for bookmark in ["side/line", "fix/one"] {
+        lab.jj_work(["bookmark", "delete", bookmark]);
+    }
+    lab.jj_work(["bookmark", "set", "integration", "-r", p.as_str()]);
+    assert_eq!(publish(&lab), p, "fixture: P is the published commit");
+    lab.jj_work(["tag", "set", "v1.0.0-int.1", "-r", p.as_str()]);
+    if merge_published {
+        lab.jj_work(["tag", "set", "v1.0.0-int.0", "-r", m.as_str()]);
+    }
+    (lab, home, w0, m, p)
+}
+
+#[test]
+fn at_records_a_published_release_of_commits_with_a_merge_among_them_on_the_recorded_cut() {
+    // Given: [`commits_through_a_merge_on_the_first_cut`], M unpublished.
+    let (lab, home, w0, m, p) = commits_through_a_merge_on_the_first_cut(false);
+    let before = entries(&home).len();
+
+    // When: `cut --at P` runs.
+    let at_p = knives_release(&lab, &home, &["cut", "--at", p.as_str()]);
+    let out = both(&at_p);
+
+    // Then: P is recorded as one cut event at P whose one recorded parent is
+    // W0, labelled as the carrier; its text says commits with merges among
+    // them are on W0, and their change over W0, the side line's file and
+    // both plain commits' files, is held as a fix by hand. M is named by no
+    // `cut --at` and recorded by no event.
+    assert_ne!(at_p.status.code(), Some(3), "{out}");
+    assert!(
+        !out.contains(&format!("knives release cut --at {}", m.short())),
+        "{out}"
+    );
+    assert_eq!(entries(&home).len(), before + 1, "{out}");
+    let event = newest_event(&home);
+    assert!(
+        event
+            .text
+            .starts_with(&format!("cut integration as {} ", p.short())),
+        "{event:?}"
+    );
+    assert!(
+        event.text.contains(&format!(
+            "with 0 parent(s): commits, merges among them, on {}, whose change over it is held \
+             as a fix by hand in 3 file(s): ",
+            w0.short()
+        )),
+        "{event:?}"
+    );
+    let mut fixed: Vec<&str> = event
+        .fix_files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect();
+    fixed.sort_unstable();
+    assert_eq!(
+        fixed,
+        ["fix-one.txt", "fix-two.txt", "side.txt"],
+        "{event:?}"
+    );
+    assert_eq!(event.parents.len(), 1, "{event:?}");
+    assert!(records_carrier(&event, &w0), "{event:?}");
+    assert!(
+        entries(&home)
+            .iter()
+            .all(|entry| entry.evidence.first().map(String::as_str) != Some(m.as_str())),
+        "an event records M"
+    );
+    assert_eq!(
+        knives::release_model::last_recorded_cut(&entries(&home), Some("integration"))
+            .map(|cut| cut.commit),
+        Some(p.clone()),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "{} is a release of commits, merges among them, on integration's recorded write {}",
+            p.short(),
+            w0.short()
+        )),
+        "{out}"
+    );
+}
+
+#[test]
+fn at_refuses_commits_on_a_published_merge_that_no_event_records() {
+    // Given: [`commits_through_a_merge_on_the_first_cut`], a tag on M: a
+    // release published on W0 and never recorded.
+    let (lab, home, w0, m, p) = commits_through_a_merge_on_the_first_cut(true);
+    let before = entries(&home).len();
+
+    // When: `cut --at P` runs.
+    let at_p = knives_release(&lab, &home, &["cut", "--at", p.as_str()]);
+    let out = both(&at_p);
+
+    // Then: it is refused, names M and the tag that publishes it, and the
+    // `cut --at` that records M first; nothing is written.
+    assert_eq!(at_p.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains(&format!(
+            "{} is in {}'s history and not in {}'s, and tag v1.0.0-int.0 names it",
+            m.short(),
+            p.short(),
+            w0.short()
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("knives release cut --at {}", m.short())),
+        "{out}"
+    );
+    assert_eq!(entries(&home).len(), before, "{out}");
+}
+
+#[test]
+fn at_refuses_commits_on_a_plain_commit_a_published_note_names() {
+    // Given: [`commits_through_a_merge_on_the_first_cut`], M unpublished, and
+    // a `record: published` note of `integration` naming `c1`, the commit of
+    // one parent on M under P: a release published and never recorded.
+    let (lab, home, w0, _, p) = commits_through_a_merge_on_the_first_cut(false);
+    let c1 = release_parents(&lab, p.as_str())[0].clone();
+    let noted = lab::knives(
+        &lab,
+        &home,
+        &[
+            "notch",
+            "integration",
+            "-m",
+            "record: published as v1.0.0-int.0",
+            "--evidence",
+            c1.as_str(),
+            "--repo",
+            "demo",
+        ],
+    );
+    assert!(noted.status.success(), "fixture: {}", both(&noted));
+    let before = entries(&home).len();
+
+    // When: `cut --at P` runs.
+    let at_p = knives_release(&lab, &home, &["cut", "--at", p.as_str()]);
+    let out = both(&at_p);
+
+    // Then: it is refused, names `c1` and the note that publishes it, and
+    // the `cut --at` that records `c1` first; nothing is written.
+    assert_eq!(at_p.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains(&format!(
+            "{} is in {}'s history and not in {}'s, and a `record: published` note of \
+             integration names it",
+            c1.short(),
+            p.short(),
+            w0.short()
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("knives release cut --at {}", c1.short())),
+        "{out}"
+    );
+    assert_eq!(entries(&home).len(), before, "{out}");
+}
+
+#[test]
+fn at_records_commits_through_a_merge_whose_side_line_a_tag_names_off_the_release() {
+    // Given: [`commits_through_a_merge_on_the_first_cut`], M unpublished, and
+    // a tag on the side line's commit, which holds no write of
+    // `integration`, as an upstream release a side line brings in does.
+    let (lab, home, w0, m, p) = commits_through_a_merge_on_the_first_cut(false);
+    let side = release_parents(&lab, m.as_str())[1].clone();
+    assert_ne!(side, w0, "fixture: the side line is M's second parent");
+    lab.jj_work(["tag", "set", "v0.9.0", "-r", side.as_str()]);
+    let before = entries(&home).len();
+
+    // When: `cut --at P` runs.
+    let at_p = knives_release(&lab, &home, &["cut", "--at", p.as_str()]);
+    let out = both(&at_p);
+
+    // Then: the tag names no release of `integration`: P is recorded as one
+    // cut event at P whose carrier is W0.
+    assert_ne!(at_p.status.code(), Some(3), "{out}");
+    assert_eq!(entries(&home).len(), before + 1, "{out}");
+    let event = newest_event(&home);
+    assert_eq!(
+        event.evidence.first(),
+        Some(&p.as_str().to_owned()),
+        "{event:?}"
+    );
+    assert!(records_carrier(&event, &w0), "{event:?}");
+    assert!(
+        event
+            .text
+            .contains(&format!("commits, merges among them, on {}", w0.short())),
+        "{event:?}"
+    );
+}
+
+#[test]
+fn at_refuses_commits_whose_history_holds_two_recorded_writes_neither_holds() {
+    // Given: W0, a cut of `feat/alpha`, pushed; W1, an `include` of
+    // `feat/beta` over it, recorded and never pushed, which composes its
+    // members afresh and so does not hold W0; then M, a merge by hand of W0
+    // and W1, and P, a commit of one parent on M, published and tagged.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "fixture: {}", both(&first));
+    let w0 = publish(&lab);
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let include = knives_release(&lab, &home, &["include", "feat/beta"]);
+    assert!(include.status.success(), "fixture: {}", both(&include));
+    let w1 = commit_at(&lab, "integration");
+    let opened = knives::jj::Repo::open(lab.work_path()).expect("open work repo");
+    assert!(
+        !opened.is_ancestor(&w0, &w1).expect("W0 under W1"),
+        "fixture: W1 does not hold W0"
+    );
+    let m = compose(&lab, &[w0.as_str(), w1.as_str()], |_| {});
+    let p = commit_files(&lab, "fix/one", m.as_str(), &[("fix-one.txt", "one\n")]);
+    lab.jj_work(["bookmark", "set", "integration", "-r", p.as_str()]);
+    assert_eq!(publish(&lab), p, "fixture: P is the published commit");
+    lab.jj_work(["tag", "set", "v1.0.0-int.1", "-r", p.as_str()]);
+    let before = entries(&home).len();
+
+    // When: `cut --at P` runs.
+    let at_p = knives_release(&lab, &home, &["cut", "--at", p.as_str()]);
+    let out = both(&at_p);
+
+    // Then: it is refused, naming both writes as ones no other write in P's
+    // history holds; nothing is written.
+    assert_eq!(at_p.status.code(), Some(3), "{out}");
+    let refusal = out
+        .lines()
+        .find(|line| line.contains("refusing to cut integration"))
+        .unwrap_or_default();
+    assert!(
+        refusal.contains(&format!(
+            "{}'s history holds integration's recorded writes ",
+            p.short()
+        )) && refusal.contains("none of which holds the others")
+            && refusal.contains(w0.short())
+            && refusal.contains(w1.short()),
+        "{out}"
+    );
+    assert_eq!(entries(&home).len(), before, "{out}");
+}
+
+#[test]
+fn a_later_cut_holds_the_change_of_commits_with_a_merge_among_them() {
+    // Given: [`commits_through_a_merge_on_the_first_cut`], P recorded with
+    // `cut --at P`; then Q published by hand as a merge of P and `feat/beta`
+    // that deletes `side.txt`, which only the side line that M merged adds.
+    let (lab, home, _, _, p) = commits_through_a_merge_on_the_first_cut(false);
+    let at_p = knives_release(&lab, &home, &["cut", "--at", p.as_str()]);
+    assert_ne!(at_p.status.code(), Some(3), "fixture: {}", both(&at_p));
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    compose(&lab, &[p.as_str(), "feat/beta"], |work| {
+        std::fs::remove_file(work.join("side.txt")).expect("remove side.txt");
+    });
+    publish(&lab);
+    let before = entries(&home).len();
+
+    // When: a plain cut runs.
+    let cut = knives_release(&lab, &home, &["cut"]);
+    let out = both(&cut);
+
+    // Then: the change of P's commits, the side line's file among it, is held
+    // file by file, as an adopt's fix by hand is: the cut is refused, names
+    // `side.txt`, and writes nothing.
+    assert_eq!(cut.status.code(), Some(3), "{out}");
+    assert!(out.contains("side.txt"), "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+}
+
+#[test]
+fn an_include_over_a_recorded_release_of_commits_with_a_merge_among_them_composes_on_it() {
+    // Given: [`commits_through_a_merge_on_the_first_cut`], P recorded with
+    // `cut --at P`; then `feat/beta`.
+    let (lab, home, _, m, p) = commits_through_a_merge_on_the_first_cut(false);
+    let at_p = knives_release(&lab, &home, &["cut", "--at", p.as_str()]);
+    assert_ne!(at_p.status.code(), Some(3), "fixture: {}", both(&at_p));
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (alpha, beta) = (commit_at(&lab, "feat/alpha"), commit_at(&lab, "feat/beta"));
+
+    // When: the plan is read.
+    let plan = knives_release(&lab, &home, &[]);
+    let out = both(&plan);
+
+    // Then: it lists P, labelled as the carrier, as the one parent of the
+    // composition, and names no commit under it.
+    assert!(
+        out.contains(&format!(
+            "{}  integration earlier write (carrier, not a member)",
+            p.short()
+        )),
+        "{out}"
+    );
+    assert!(!out.contains(m.short()), "{out}");
+
+    // When: `include feat/beta` runs over P.
+    let include = knives_release(&lab, &home, &["include", "feat/beta"]);
+    let out = both(&include);
+
+    // Then: it is written on P, read as the carrier, and `feat/beta`; the
+    // new commit holds the change of every commit under P and W0's member.
+    assert!(include.status.success(), "{out}");
+    assert_eq!(
+        release_parents(&lab, "integration"),
+        [p.clone(), beta.clone()],
+        "{out}"
+    );
+    for file in [
+        "side.txt",
+        "fix-one.txt",
+        "fix-two.txt",
+        "alpha.txt",
+        "beta.txt",
+    ] {
+        assert!(has_file(&lab, "integration", file), "{file}: {out}");
+    }
+    let written = commit_at(&lab, "integration");
+
+    // When: it is published, and a plain cut runs.
+    assert_eq!(publish(&lab), written, "fixture: the include is published");
+    let cut = knives_release(&lab, &home, &["cut"]);
+    let out = both(&cut);
+
+    // Then: it is recorded as one cut event at the new commit, with P as its
+    // carrier and `feat/beta` and `feat/alpha` among its members.
+    assert_ne!(cut.status.code(), Some(3), "{out}");
+    let event = newest_event(&home);
+    assert_eq!(
+        event.evidence.first(),
+        Some(&written.as_str().to_owned()),
+        "{out}"
+    );
+    assert!(records_carrier(&event, &p), "{event:?}");
+    assert!(records_member(&event, &beta), "{event:?}");
+    assert!(records_member(&event, &alpha), "{event:?}");
+}
+
 /// W0, a cut of `feat/alpha`, pushed; then D, a direct child of W0 (one
 /// parent, W0) adding `fix.txt` and published at `integration@origin`.
 /// Returns the lab, its home, W0 and D.
@@ -4984,10 +5368,15 @@ fn a_direct_child_only_a_published_note_names_is_a_cut() {
 #[test]
 fn a_tagged_tip_of_plain_commits_above_an_unrecorded_merge_is_refused_until_the_merge_is_recorded()
 {
-    // Given: W0, a cut of `feat/alpha`, pushed; M, a published merge of W0
-    // and `feat/beta` that no event records; then two commits of one parent
-    // each on M, published at `integration@origin` and tagged at the tip.
+    // Given: W0, a cut of `feat/alpha`, pushed; M, a merge of W0 and
+    // `feat/beta` published at `integration@origin` and tagged, a release
+    // that no event records; then two commits of one parent each on M,
+    // published at `integration@origin` and tagged at the tip. A merge that
+    // no tag and no `record: published` note names is walked through
+    // instead
+    // ([`at_records_a_published_release_of_commits_with_a_merge_among_them_on_the_recorded_cut`]).
     let (lab, home, merge) = unrecorded_release_over_the_first_cut();
+    lab.jj_work(["tag", "set", "v1.0.0-int.1", "-r", merge.as_str()]);
     commit_files(&lab, "fix/one", merge.as_str(), &[("fix-one.txt", "one\n")]);
     let tip = commit_files(&lab, "fix/two", "fix/one", &[("fix-two.txt", "two\n")]);
     lab.jj_work(["bookmark", "delete", "fix/one"]);

@@ -792,19 +792,28 @@ pub enum ReleaseAction {
     /// Where no parent is such a write and a parent holds one, the cut refuses and
     /// names that parent: it may be a release published on that write and
     /// never recorded (record it first with `--at`), or a member. A release
-    /// of plain commits is the exception: a commit that a tag or a `record:
-    /// published` note names, whose history reaches a recorded write only
-    /// through commits of one parent each, is recorded as one cut whose
-    /// carrier is that write and whose members are that write's, with the
-    /// change of those commits over that write, file by file, as a fix by
-    /// hand that every later cut holds as it holds an `adopt`'s. Every edit
+    /// of plain commits is the exception: a commit of one parent that a tag
+    /// or a `record: published` note names, whose history reaches a recorded
+    /// write through commits that no event records, of one parent each or
+    /// with merges among them, is recorded as one cut whose carrier is that
+    /// write (the one in its history whose own history holds every other)
+    /// and whose members are that write's, with the change of those commits
+    /// over that write, file by file, as a fix by hand that every later cut
+    /// holds as it holds an `adopt`'s; no merge among them is recorded as a
+    /// release of its own, and the event says `commits, merges among them,
+    /// on <write>` where it says `plain commit(s) on <write>` for commits of
+    /// one parent each. Every edit
     /// reads its members as that write's: `include` composes on it, and
     /// `drop`, `advance` and `rebase` compose those members afresh with the
     /// change of those commits kept, no plain commit a parent or a member,
-    /// so their push takes the fast-forward recipe. A merge that
-    /// no event records between them refuses it and names that merge's
-    /// `--at`. The same commits that nothing publishes are no release: one
-    /// commit on the write stays `adopt`'s to record.
+    /// so their push takes the fast-forward recipe. One of those commits
+    /// that is a release published and never recorded (a `record:
+    /// published` note names it, or a tag names it and its history holds a
+    /// recorded write) refuses it and names the oldest such commit's
+    /// `--at`, and a history that holds recorded writes none of which holds
+    /// the others refuses it and names them. The same commits that nothing
+    /// publishes are no release: one commit on the write stays `adopt`'s to
+    /// record.
     /// Each member is read against the newest recorded write that lists it,
     /// whichever write the commit follows, never against the commit itself:
     /// a line that write already lacked is carried forward, and a line it
