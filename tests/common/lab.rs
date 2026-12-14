@@ -480,6 +480,61 @@ impl Lab {
         jj(&self.work, ["new"]);
     }
 
+    /// [`Self::octopus`], its conflicts then written with `second`'s side
+    /// before `first`'s: what jj writes for that merge where `second`'s commit
+    /// id sorts below `first`'s, as the sjawhar/jj fork from 0.46.0 merges three
+    /// or more commits in the order of their commit ids (sjawhar/jj#4). Written
+    /// in process with the sides in that order, so a test does not depend on
+    /// which commit id sorts first; the working copy is left on the trunk.
+    pub(crate) fn octopus_with_second_side_first(&self, name: &str, first: &str, second: &str) {
+        use jj_lib::repo::Repo as _;
+
+        self.octopus(name, first, second);
+        jj(&self.work, ["new", &format!("{}@origin", self.trunk)]);
+        let settings = jj_lib::settings::UserSettings::from_config_and_home_dir(
+            jj_lib::config::StackedConfig::with_defaults(),
+            None,
+        )
+        .expect("default jj settings");
+        let workspace = jj_lib::workspace::Workspace::load(
+            &settings,
+            &self.work,
+            &jj_lib::default_backend_factories::default_backend_factories(),
+            &jj_lib::default_backend_factories::default_working_copy_factories(),
+        )
+        .expect("load the work checkout");
+        let repo = ready(workspace.repo_loader().load_at_head()).expect("load the repository");
+        let octopus = repo
+            .view()
+            .get_local_bookmark(jj_lib::ref_name::RefName::new(name))
+            .as_normal()
+            .map(|id| repo.store().get_commit(id).expect("read the octopus"))
+            .expect("the octopus's bookmark names one commit");
+        let parents = ready(octopus.parents()).expect("read the octopus's parents");
+        let [trunk, first, second] = parents.as_slice() else {
+            panic!("the octopus has the trunk and two members as parents");
+        };
+        let sides = jj_lib::merge::Merge::from_vec(vec![
+            (second.tree(), second.conflict_label()),
+            (trunk.tree(), trunk.conflict_label()),
+            (first.tree(), first.conflict_label()),
+        ]);
+        let tree = ready(jj_lib::merged_tree::MergedTree::merge_no_resolve(sides).resolve())
+            .expect("merge the octopus's parents");
+        assert!(tree.has_conflict(), "the members conflict");
+        let mut tx = repo.start_transaction();
+        ready(
+            tx.repo_mut()
+                .rewrite_commit(&octopus)
+                .set_tree(tree)
+                .write(),
+        )
+        .expect("write the octopus again");
+        ready(tx.repo_mut().rebase_descendants()).expect("move the octopus's bookmark");
+        ready(tx.commit("octopus with the second member's side first"))
+            .expect("commit the octopus");
+    }
+
     pub(crate) fn rewrite_local_branch(&self, branch: &str, content: &str) {
         jj(&self.work, ["edit", branch]);
         std::fs::write(self.work.join("feature.txt"), content).expect("rewrite branch");
@@ -940,6 +995,19 @@ pub fn jj<const N: usize>(directory: &Path, args: [&str; N]) {
         .status()
         .expect("run jj");
     assert!(status.success(), "jj command failed");
+}
+
+/// `future`'s output: jj-lib's futures over a local repository are ready on
+/// their first polls, so a test drives them without an executor.
+fn ready<F: Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    loop {
+        if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut context) {
+            return value;
+        }
+        std::thread::yield_now();
+    }
 }
 
 /// A git-only repository with the given remotes, the shape an agent's `/tmp`

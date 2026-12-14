@@ -1,9 +1,9 @@
 [package]
 name = "knives"
-version = "7.0.8"
+version = "7.1.1"
 description = "Multi-fork, multi-agent maintenance"
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.97.1"
 license = "MIT"
 
 [[bin]]
@@ -11,25 +11,31 @@ name = "knives"
 path = "src/main.rs"
 
 [dependencies]
-# Upstream jj-lib from crates.io, deliberately: this tool uses only stable public
-# API (CommitId, Commit, StackedConfig, repo, SymbolResolver, UserSettings) and
-# needs nothing from any fork, so it should not depend on one.
+# jj-lib comes from the same sjawhar/jj tag as the installed `jj` binary
+# (`github:sjawhar/jj` in the dotfiles' mise.toml), never from crates.io: knives
+# writes and reads the repositories that binary writes, so the library must
+# agree with it on two things.
 #
-# Pinned exactly rather than floating because jj-lib's API is explicitly unstable
-# between releases, and because the library has to agree with the installed `jj`
-# binary about the on-disk repository format.
+# The on-disk repository format. 0.45.0 added a Git HEAD per colocated
+# workspace to the view (jj-vcs/jj f3115e386), and a 0.43 build merging
+# divergent op heads rewrote the view WITHOUT those entries: every affected
+# workspace's next jj command then re-imported HEAD from disk and replaced its
+# working-copy commit. tests/view_compat.rs locks that agreement.
+#
+# Merge results. From 0.46.0 the fork merges three or more commits in the order
+# of their commit ids, and a merge of two commits with more than one merge base
+# keeps what both sides hold (sjawhar/jj#4); upstream merges in parent order. A
+# conflict knives computes in process must have the terms, in the order, of the
+# one the binary wrote, or knives reads a release jj rebased as one changed by
+# hand and refuses to write over it.
+#
+# So every bump of the jj pin needs the same tag here, and a knives release.
+# `version` names the tag's jj-lib version: cargo-deny refuses a git dependency
+# without one as a wildcard, and CI's "Install jj" step reads the tag.
 #
 # No `watchman` feature: that was only ever a workaround for an unreleased tree
-# where gitattributes.rs used tokio while tokio was optional. The published crate
-# does not carry that code, so the workaround is not needed here.
-#
-# 0.45.1 matches the installed jj (sjawhar/jj sami, 0.45.1). This is the
-# invariant two paragraphs up made concrete: 0.45.0 added a Git HEAD per
-# colocated workspace to the view (jj-vcs/jj f3115e386), and a 0.43 build
-# merging divergent op heads rewrote the view WITHOUT those entries — every
-# affected workspace's next jj command then re-imported HEAD from disk and
-# replaced its working-copy commit. tests/view_compat.rs locks the agreement.
-jj-lib = "=0.45.1"
+# where gitattributes.rs used tokio while tokio was optional.
+jj-lib = { git = "https://github.com/sjawhar/jj", tag = "v0.46.0-sami.20261209-063922", version = "=0.46.0" }
 
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }

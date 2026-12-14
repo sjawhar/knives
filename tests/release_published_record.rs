@@ -21662,9 +21662,11 @@ fn s08_block_on<F: Future>(future: F) -> F::Output {
 }
 
 fn s08_native_repo(directory: &std::path::Path) -> std::sync::Arc<jj_lib::repo::ReadonlyRepo> {
-    let settings =
-        jj_lib::settings::UserSettings::from_config(jj_lib::config::StackedConfig::with_defaults())
-            .expect("native jj settings");
+    let settings = jj_lib::settings::UserSettings::from_config_and_home_dir(
+        jj_lib::config::StackedConfig::with_defaults(),
+        None,
+    )
+    .expect("native jj settings");
     let loader = jj_lib::repo::RepoLoader::init_from_file_system(
         &settings,
         &directory.join(".jj/repo"),
@@ -22413,8 +22415,8 @@ fn s09_required_ref(variant: &str) {
     assert_eq!(native.view().get_remote_bookmark(symbol).target, target);
     let named_before = native.view().store_view().clone();
     if variant == "conflicted-ref-with-proof" {
-        assert!(target.has_conflict());
-        assert_eq!(target.added_ids().count(), 2);
+        assert!(!target.is_resolved());
+        assert_eq!(target.adds().flatten().count(), 2);
         assert_eq!(target.as_normal(), None);
         let capture = supersession_tool(
             &fixture.reader,
@@ -32205,7 +32207,7 @@ fn s17_sub_resolver_conflict() {
             jj_lib::backend::CommitId::try_from_hex(native.published.as_str()).expect("P id"),
         ],
     );
-    assert!(target.has_conflict());
+    assert!(!target.is_resolved());
     let repo = s08_native_repo(&native.reader);
     let mut transaction = repo.start_transaction();
     let name = jj_lib::ref_name::RefName::new(write.as_str());
