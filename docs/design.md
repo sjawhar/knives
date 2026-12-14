@@ -849,9 +849,11 @@ place, not by its text: a line that another change moved, word for word, to anot
 same file is lost where the survival diff deletes it at its old place (`own_lines`'s `judge` loses
 a tip line whose survival hunk inserts nothing), and only a move into a replaced range lets the
 word step hold it by its words. Which block of a file reads as moved therefore depends on the line
-diff. A loss recorded with `--allow-loss` is carried forward by `MemberLines::carry_forward`, whose
-key (`carry_key`) is the entry's kind, path and line in the member's tip, never its text, so a later
-release that also deletes the line at its new place is not refused for it. A range of more than 30000
+diff. A reading that carries a loss recorded with `--allow-loss` forward matches it by
+`MemberLines::carry_forward`, whose key (`carry_key`) for such a lost added line is its kind, its
+path and its line in the member's tip, not its text (only a `LostKind::AddedFileChanged` entry's
+key adds its text, and a removed line's key holds its line at the fork point), so a later release
+that also deletes the line at its new place is not refused for it. A range of more than 30000
 words on either side (`own_lines::WORD_LIMIT`) is not followed by words: its lines count as lost,
 and the reading names the range. The word step builds a range's word diff before it asks for a
 line's pair, so the pairing of a member hunk's removed and added lines (`words::pair_hunk`) runs

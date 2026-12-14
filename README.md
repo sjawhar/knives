@@ -674,9 +674,10 @@ at its old place: the same text at the new place does not hold it. Where the mov
 range that the survival diff replaces, the word step reads the line instead, and the line can be
 held by its words, so which block of a file reads as moved depends on the line diff. Each command
 refuses such a line as it refuses any lost line, and `--allow-loss <reason>` records it; the reason
-can name the place the line moved to. Every later reading of the member carries that loss
-forward by its path and its line in the member's tip, not by its text, so a later change that also
-deletes the line at its new place is not refused for it.
+can name the place the line moved to. A later reading that carries such a loss forward from an
+earlier release or write (above) matches it by its path and its line in the member's tip, not by
+its text, so a later change that also deletes the line at its new place is not refused for it.
+`--carries` and `--census` carry no loss forward.
 
 An edit of another change next to the member's lines, or on the same line, that keeps the member's
 own words does not make the member read missing, unless it puts back what the member removed. A
