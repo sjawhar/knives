@@ -34778,8 +34778,10 @@ fn a_concealed_newest_write_answers_the_unread_listing_cut_as_a_clone_without_it
 }
 
 /// What a refusal or an allowed loss prints for `alpha one`, a line of the
-/// S19 member M that each Finding 2 adopt newly loses.
+/// S19 member M.
 const ALPHA_ONE_LOST: &str = "added line lost ‹alpha one›";
+/// The same for `alpha two`, M's other line.
+const ALPHA_TWO_LOST: &str = "added line lost ‹alpha two›";
 
 /// S19's writer route `id`, written with its loss accepted and its event
 /// checked as S19 checks it: the route and that event, which keeps the
@@ -34802,9 +34804,24 @@ fn s19_written(id: &str) -> (S19Route, knives::ledger::Entry) {
 }
 
 /// Rewrite the S19 reader's unpublished `integration` in place, as
-/// `s19_prepare_hand_read` edits such a write, so that `alpha.txt` loses
-/// `alpha one`, a line of M that the written commit still holds, and keeps
-/// every other line.
+/// `s19_prepare_hand_read` edits such a write: `alpha.txt`, which holds
+/// `held`, holds `content` instead.
+fn s19_write_alpha(fixture: &S10LossLab, (held, content): (&str, &str)) {
+    let native = &fixture.native;
+    assert_eq!(
+        lab::file_at_revision_in(&native.reader, native.release, "alpha.txt"),
+        held,
+        "fixture: the release's alpha.txt before the hand change"
+    );
+    native.lab.jj_at(&native.reader, ["edit", native.release]);
+    std::fs::write(native.reader.join("alpha.txt"), content).expect("rewrite alpha.txt by hand");
+    native
+        .lab
+        .jj_at(&native.reader, ["new", "-r", "main@origin"]);
+}
+
+/// [`s19_write_alpha`] that loses `alpha one`, a line of M that the written
+/// commit still holds, and keeps every other line.
 fn s19_lose_alpha_one(fixture: &S10LossLab) {
     let native = &fixture.native;
     let held = lab::file_at_revision_in(&native.reader, native.release, "alpha.txt");
@@ -34812,15 +34829,10 @@ fn s19_lose_alpha_one(fixture: &S10LossLab) {
         held.lines().any(|line| line == "alpha one"),
         "fixture: the written commit holds `alpha one`: {held:?}"
     );
-    native.lab.jj_at(&native.reader, ["edit", native.release]);
-    std::fs::write(
-        native.reader.join("alpha.txt"),
-        held.replace("alpha one\n", "alpha ONE\n"),
-    )
-    .expect("rewrite alpha one by hand");
-    native
-        .lab
-        .jj_at(&native.reader, ["new", "-r", "main@origin"]);
+    s19_write_alpha(
+        fixture,
+        (&held, &held.replace("alpha one\n", "alpha ONE\n")),
+    );
 }
 
 #[test]
@@ -34918,12 +34930,13 @@ fn an_adopt_measures_a_member_parents_newly_lost_line_as_a_finding_not_a_superse
     assert!(!event.text.contains("; why lost: "), "{event:?}");
 }
 
-#[test]
-fn an_adopt_over_a_fixed_cut_goes_ahead_past_a_listed_members_newly_lost_line() {
+/// S19's `candidate-fixed` write W: an ordinary fixed cut with no inherited
+/// predecessor that lists M and keeps it as a loss reference, not as a
+/// parent, so every adopt over it reads M as a superseded tip. W's
+/// `alpha.txt` is the replacement's, `alpha one` and `alpha TWO`.
+fn s19_written_listed_tip() -> (S19Route, knives::ledger::Entry) {
     let (route, written) = s19_written("candidate-fixed");
-    let fixture = &route.fixture;
-    let native = &fixture.native;
-    let member = native.member.to_string();
+    let member = route.fixture.native.member.to_string();
     assert!(
         written.inherited_predecessor.is_none()
             && written.evidence.contains(&member)
@@ -34931,24 +34944,94 @@ fn an_adopt_over_a_fixed_cut_goes_ahead_past_a_listed_members_newly_lost_line() 
             && !written.parents.iter().any(|parent| parent.commit == member),
         "fixture: W lists M and keeps it as a loss reference, not a parent: {written:?}"
     );
-    s19_lose_alpha_one(fixture);
-    let before = entries(&native.home);
+    (route, written)
+}
+
+/// `adopt --why` of the S19 release, refused naming `lost`, a line of M,
+/// once and `spared` never, writing nothing; then again with
+/// `--allow-loss`, which goes ahead, names `lost` once and appends one
+/// event that records one loss at `alpha.txt` and keeps `references`. The
+/// refusal's output.
+fn s19_adopt_charging(
+    fixture: &S10LossLab,
+    (lost, spared): (&str, &str),
+    references: &[String],
+) -> String {
+    let native = &fixture.native;
     let why = ["adopt", native.release, "--why", "rewritten by hand"];
-    let adopted = s10_run(fixture, &why);
-    let out = both(&adopted);
-    assert!(went_ahead(&adopted), "{out}");
-    assert!(
-        !out.contains("superseded tips")
-            && !out.contains("--allow-loss")
-            && !out.contains(ALPHA_ONE_LOST),
-        "{out}"
-    );
+    let before = entries(&native.home);
+    let names = lab::visible_commits_and_bookmarks(&native.reader).1;
+    let refused = s10_run(fixture, &why);
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(out.contains("--allow-loss"), "{out}");
+    assert_eq!(out.matches(lost).count(), 1, "{out}");
+    assert!(!out.contains(spared), "{out}");
+    s10_unchanged(fixture, &before, &names, &refused);
+    let mut allowing = why.to_vec();
+    allowing.extend(["--allow-loss", "reviewed: rewritten by hand"]);
+    let allowed = s10_run(fixture, &allowing);
+    let allowed_out = both(&allowed);
+    assert!(went_ahead(&allowed), "{allowed_out}");
+    assert_eq!(allowed_out.matches(lost).count(), 1, "{allowed_out}");
     let after = entries(&native.home);
-    assert_eq!(&after[..before.len()], before.as_slice(), "{out}");
-    assert_eq!(after.len(), before.len() + 1, "{out}");
+    assert_eq!(&after[..before.len()], before.as_slice(), "{allowed_out}");
+    assert_eq!(after.len(), before.len() + 1, "{allowed_out}");
     let event = after.last().expect("the adopt's event");
-    assert_eq!(event.loss_references, written.loss_references, "{event:?}");
-    assert!(!event.text.contains("; why lost: "), "{event:?}");
+    assert_eq!(
+        event
+            .text
+            .split("; ")
+            .filter(|part| part.starts_with("lost: alpha.txt "))
+            .count(),
+        1,
+        "{event:?}"
+    );
+    assert_eq!(event.loss_references, references, "{event:?}");
+    out
+}
+
+#[test]
+fn an_adopt_over_a_fixed_cut_charges_a_listed_members_newly_lost_line() {
+    let (route, written) = s19_written_listed_tip();
+    let fixture = &route.fixture;
+    s19_lose_alpha_one(fixture);
+    // W already lacks M's `alpha two`, so only `alpha one` is charged.
+    let refused = s19_adopt_charging(
+        fixture,
+        (ALPHA_ONE_LOST, ALPHA_TWO_LOST),
+        &written.loss_references,
+    );
+    assert!(refused.contains("superseded tips"), "{refused}");
+    s19_next_cut(&route);
+}
+
+#[test]
+fn an_adopt_over_an_adopt_reads_a_listed_member_as_a_tip_each_time() {
+    let (route, written) = s19_written_listed_tip();
+    let fixture = &route.fixture;
+    // A1 loses `alpha one` and puts back M's `alpha two`, which W lacked.
+    s19_write_alpha(
+        fixture,
+        ("alpha one\nalpha TWO\n", "alpha ONE\nalpha two\n"),
+    );
+    let first = s19_adopt_charging(
+        fixture,
+        (ALPHA_ONE_LOST, ALPHA_TWO_LOST),
+        &written.loss_references,
+    );
+    assert!(first.contains("superseded tips"), "{first}");
+    // A2 loses `alpha two`, which A1 holds; A1 already lacks `alpha one`.
+    s19_write_alpha(
+        fixture,
+        ("alpha ONE\nalpha two\n", "alpha ONE\nalpha TWO\n"),
+    );
+    let second = s19_adopt_charging(
+        fixture,
+        (ALPHA_TWO_LOST, ALPHA_ONE_LOST),
+        &written.loss_references,
+    );
+    assert!(second.contains("superseded tips"), "{second}");
 }
 
 #[test]
@@ -34994,4 +35077,147 @@ fn a_concealing_reading_holds_no_commit_it_conceals() {
             .expect_err("an id that is no full hex commit id");
         assert!(matches!(error, knives::jj::JjError::Read { .. }), "{error}");
     }
+}
+
+/// The trunk holds `notes.txt` (`old`, `s`); W0 cuts `feat/alpha` and is
+/// pushed; A1 adopts `old` changed to `new` by hand and is pushed;
+/// `feat/gamma`, a landing on A1, adds `gamma.txt` and puts `old` back. X,
+/// a merge of A1 and `feat/gamma` published by hand, is cut, its fix line
+/// loss given a reason; P, a merge of A1 and `feat/beta` published by hand
+/// over it, is cut with `feat/gamma` dropped, so P alone qualifies X; then
+/// P2, published by hand as a merge of P and `feat/gamma` that keeps only
+/// `gamma one` and `old`. X's published root is removed, and a reader is
+/// cloned from the publish remote: it holds every write but X. Returns the
+/// lab, its home, the reader, and X, P, P2 and `feat/gamma`'s commit.
+fn superseded_parent_with_a_fix_line_lab()
+-> (Lab, tempfile::TempDir, std::path::PathBuf, [CommitId; 4]) {
+    let lab = lab::trunk_with(&[("notes.txt", "old\ns\n")]);
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let home = fixed_home(&lab);
+    let run = |args: &[&str]| {
+        let output = knives_release(&lab, &home, args);
+        assert!(went_ahead(&output), "fixture {args:?}: {}", both(&output));
+    };
+    run(&["cut"]);
+    publish(&lab);
+    lab::edit_by_hand(&lab, "integration", &[("notes.txt", "new\ns\n")]);
+    run(&["adopt", "integration", "--why", "fixture: new by hand"]);
+    let a1 = publish(&lab);
+    commit_files(
+        &lab,
+        "feat/gamma",
+        a1.as_str(),
+        &[
+            ("gamma.txt", "gamma one\ngamma two\n"),
+            ("notes.txt", "old\ns\n"),
+        ],
+    );
+    let gamma = commit_at(&lab, "feat/gamma");
+    let absent = compose(&lab, &[a1.as_str(), "feat/gamma"], |_| {});
+    assert_eq!(publish(&lab), absent, "fixture: X is published by hand");
+    run(&["cut", "--allow-loss", "fixture: feat/gamma puts old back"]);
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let superseding = compose(&lab, &[a1.as_str(), "feat/beta"], |_| {});
+    assert_eq!(
+        publish(&lab),
+        superseding,
+        "fixture: P is published by hand"
+    );
+    run(&["cut", "--allow-drop", gamma.as_str()]);
+    let published = compose(&lab, &["integration", "feat/gamma"], |work| {
+        std::fs::write(work.join("gamma.txt"), "gamma one\n").expect("write gamma.txt");
+        std::fs::write(work.join("notes.txt"), "old\ns\n").expect("write notes.txt");
+    });
+    assert_eq!(
+        publish(&lab),
+        published,
+        "fixture: P2 is the published commit"
+    );
+    assert_eq!(
+        lab::file_at_revision(&lab, published.as_str(), "notes.txt"),
+        "old\ns\n",
+        "fixture: P2 holds feat/gamma's revert of the fix"
+    );
+    let branches = ["feat/alpha", "feat/beta", "feat/gamma"];
+    for branch in branches {
+        lab.push_branch(branch);
+    }
+    lab::unpublish(&lab, &absent);
+    let reader = concealed_newest_reader((&lab, &home), ("merged-loss-reader", false), &branches);
+    let opened = knives::jj::Repo::open(&reader).expect("open the reader");
+    assert_eq!(
+        opened
+            .held_commit(absent.as_str())
+            .expect("X's index entry"),
+        None,
+        "fixture: the reader does not hold X"
+    );
+    for held in [&a1, &superseding, &published, &gamma] {
+        assert_eq!(
+            opened
+                .held_commit(held.as_str())
+                .expect("a held commit's index entry"),
+            Some(held.clone())
+        );
+    }
+    drop(opened);
+    (lab, home, reader, [absent, superseding, published, gamma])
+}
+
+/// A fixed cut's lost parent whose own loss used same-name supersession,
+/// merged with a line of a fix by hand charged to that same member: the
+/// audit's lost parent comes first, the gate's fix charge joins it
+/// ([`knives::commands::release::CompositionCheck::add_lost`]), and the
+/// merged member keeps its supersession-dependent loss reference.
+#[test]
+fn a_superseded_parent_loss_merged_with_a_fix_line_charge_keeps_its_loss_reference() {
+    // Given: [`superseded_parent_with_a_fix_line_lab`].
+    let (lab, home, reader, [absent, superseding, published, gamma]) =
+        superseded_parent_with_a_fix_line_lab();
+    let before = entries(&home);
+
+    // When: the reader cuts the published commit, its losses given a reason.
+    let reason = "review: feat/gamma's lines left out";
+    let cut = supersession_release(
+        (&lab, &home),
+        &reader,
+        false,
+        &["cut", "--allow-loss", reason],
+    );
+
+    // Then: it records P2. `gamma two` is lost as a parent's line read past
+    // X, which P supersedes, and the fix's `new` is lost charged to
+    // `feat/gamma`, whose own commit put `old` back. The two losses are one
+    // member, which stays a supersession-dependent loss reference.
+    let out = both(&cut);
+    assert!(went_ahead(&cut), "{out}");
+    assert!(
+        out.contains(&format!(
+            "recorded write {} superseded by published {} on the same release",
+            absent.short(),
+            superseding.short()
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "{}: zero carried-forward lines: no older listing reference",
+            gamma.short()
+        )),
+        "{out}"
+    );
+    assert_eq!(entries(&home).len(), before.len() + 1, "{out}");
+    let event = newest_event(&home);
+    assert_eq!(
+        event.evidence.first(),
+        Some(&published.as_str().to_owned()),
+        "{out}"
+    );
+    assert!(
+        event.text.contains("; lost: ")
+            && event.text.contains("gamma.txt:2")
+            && event.text.contains("notes.txt:1"),
+        "{event:?}"
+    );
+    assert_eq!(event.loss_references, [gamma.to_string()], "{event:?}");
 }
