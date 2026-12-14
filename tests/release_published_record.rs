@@ -6847,6 +6847,55 @@ fn a_branch_of_another_name_on_a_named_member_parents_tip_keeps_mains_answer() {
 }
 
 #[test]
+fn a_branch_named_for_a_member_under_the_old_tip_keeps_mains_answer() {
+    // Given: [`unnamed_landing_on_a_recorded_write`], whose record names
+    // `feat/under`, a member the old tip holds, under its branch, and the old
+    // tip under none; then `feat/under` moved to a commit on the old tip.
+    let (lab, home, old) = unnamed_landing_on_a_recorded_write();
+    let under = commit_at(&lab, "feat/under");
+    let new = commit_files(
+        &lab,
+        "feat/under",
+        old.as_str(),
+        &[("under-two.txt", "two\n")],
+    );
+    let before = entries(&home).len();
+
+    // When: `include feat/under` and the plan run over P1, then `advance
+    // feat/under`.
+    let included = knives_release(&lab, &home, &["include", "feat/under"]);
+    let plan = both(&knives_release(&lab, &home, &[]));
+    let after_include = entries(&home).len();
+    let advanced = knives_release(&lab, &home, &["advance", "feat/under"]);
+
+    // Then: the record names `feat/under`'s member under that branch, so the
+    // branch is that member's new tip, not the old tip's, as on `main`: the
+    // include and the plan name `advance` and write nothing, and the advance
+    // moves `feat/under`'s member and keeps the old tip a member.
+    let out = both(&included);
+    assert_eq!(included.status.code(), Some(3), "{out}");
+    assert!(out.contains("`knives release advance feat/under`"), "{out}");
+    assert_eq!(after_include, before, "{out}");
+    assert!(
+        plan.contains(
+            "feat/under has advanced past its parent in integration; `knives release advance \
+             feat/under` moves it"
+        ),
+        "{plan}"
+    );
+    let out = both(&advanced);
+    assert!(advanced.status.success(), "{out}");
+    assert!(out.contains("it brings only its own 1 commit(s)"), "{out}");
+    let edit = newest_event(&home);
+    assert!(edit.text.contains("advanced feat/under"), "{edit:?}");
+    let members = recorded_member_parents(&edit);
+    assert!(
+        members.contains(&new) && members.contains(&old) && !members.contains(&under),
+        "{edit:?}"
+    );
+}
+
+#[test]
 fn an_advance_of_a_kept_member_whose_commit_rewrites_another_members_line_is_refused_until_allowed()
 {
     // Given: [`plain_release_keeping_a_landing`]; then `feat/land` grown by a
