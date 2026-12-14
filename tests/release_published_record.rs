@@ -9122,6 +9122,221 @@ fn a_member_rebuilt_on_the_other_side_of_a_resolved_conflict_carries_the_resolut
     assert_eq!(hold, ReferenceHold::Carried);
 }
 
+/// A commit on `base` named `name` whose `notes.txt` is `text`, or that
+/// deletes `notes.txt` where `text` is `None`; its bookmark `name` set
+/// there; the working copy off it. Its commit.
+fn notes_commit(lab: &Lab, name: &str, base: &str, text: Option<&str>) -> CommitId {
+    let Some(text) = text else {
+        lab.jj_work(["new", "-r", base, "-m", name]);
+        std::fs::remove_file(lab.work_path().join("notes.txt")).expect("delete notes.txt");
+        lab.jj_work(["bookmark", "set", name, "-r", "@", "--allow-backwards"]);
+        lab.jj_work(["new", "-r", "main@origin"]);
+        return commit_at(lab, name);
+    };
+    commit_files(lab, name, base, &[("notes.txt", text)])
+}
+
+/// The cut hold of `notes.txt` over a conflict resolved by hand: C, a
+/// commit whose file is `c`; P and Q, each a commit on C whose file is `p`
+/// and `q`, `None` for one that deletes it; the adopt, a merge of P and Q
+/// whose file is `resolution`, measured against their automerge; and M, a
+/// commit on the adopt whose file is `member`, `None` for one that deletes
+/// it. The adopt is the file's reference, M the one member, and the cut M.
+fn cut_hold_over_a_resolved_conflict(
+    (c, p, q): (&str, Option<&str>, Option<&str>),
+    (resolution, member): (&str, Option<&str>),
+) -> knives::jj::ReferenceHold {
+    use knives::jj::{self, ResolutionBaseline};
+    let lab = Lab::new();
+    let root = commit_at(&lab, "main@origin");
+    let c = notes_commit(&lab, "proof/c", root.as_str(), Some(c));
+    let p = notes_commit(&lab, "proof/p", c.as_str(), p);
+    let q = notes_commit(&lab, "proof/q", c.as_str(), q);
+    lab.jj_work([
+        "new",
+        "-r",
+        p.as_str(),
+        "-r",
+        q.as_str(),
+        "-m",
+        "proof/adopt",
+    ]);
+    std::fs::write(lab.work_path().join("notes.txt"), resolution).expect("resolve notes.txt");
+    lab.jj_work(["bookmark", "set", "proof/adopt", "-r", "@"]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let adopt = commit_at(&lab, "proof/adopt");
+    let m = notes_commit(&lab, "proof/m", adopt.as_str(), member);
+    let repo = jj::Repo::open(lab.work_path()).expect("open repo");
+    let members = [("proof/m".to_owned(), m.clone())];
+    let parents = [p, q];
+    repo.cut_reference_hold(
+        &m,
+        (&adopt, &members),
+        (
+            "notes.txt",
+            (&adopt, ResolutionBaseline::Automerge(&parents)),
+        ),
+    )
+    .expect("read the cut over the resolution")
+}
+
+#[test]
+fn a_member_that_edits_a_line_one_side_brought_in_cleanly_carries_the_resolution() {
+    use knives::jj::ReferenceHold;
+    // Given: P changes `c` to `x`; Q changes `c` to `y` and, cleanly, `7` to
+    // `seven`, so their automerge conflicts at `c` alone; the adopt resolves
+    // it to `x` then `y`; M, on the adopt, changes `seven` to `SEVEN`.
+    let hold = cut_hold_over_a_resolved_conflict(
+        (
+            "1\n2\nc\n4\n5\n6\n7\n8\n",
+            Some("1\n2\nx\n4\n5\n6\n7\n8\n"),
+            Some("1\n2\ny\n4\n5\n6\nseven\n8\n"),
+        ),
+        (
+            "1\n2\nx\ny\n4\n5\n6\nseven\n8\n",
+            Some("1\n2\nx\ny\n4\n5\n6\nSEVEN\n8\n"),
+        ),
+    );
+
+    // Then: `seven` came in through Q outside the conflict, so it is no line
+    // of the fix, and M's edit of it leaves the fix carried.
+    assert_eq!(hold, ReferenceHold::Carried);
+}
+
+#[test]
+fn a_member_that_edits_a_line_beside_a_kept_modify_delete_carries_the_resolution() {
+    use knives::jj::ReferenceHold;
+    // Given: P changes `c` to `x`; Q deletes the file, so their automerge
+    // conflicts over the whole file; the adopt keeps P's file; M, on the
+    // adopt, changes `7`, a line P never touched, to `SEVEN`.
+    let hold = cut_hold_over_a_resolved_conflict(
+        (
+            "1\n2\nc\n4\n5\n6\n7\n8\n",
+            Some("1\n2\nx\n4\n5\n6\n7\n8\n"),
+            None,
+        ),
+        (
+            "1\n2\nx\n4\n5\n6\n7\n8\n",
+            Some("1\n2\nx\n4\n5\n6\nSEVEN\n8\n"),
+        ),
+    );
+
+    // Then: against the side with no file, the fix's lines are the adopt's
+    // changes over C, its base, so `7` is none of them: the fix is carried.
+    assert_eq!(hold, ReferenceHold::Carried);
+}
+
+#[test]
+fn a_member_that_reverts_the_kept_edit_of_a_modify_delete_loses_that_fix_line() {
+    use knives::own_lines::LostKind;
+    let base = "1\n2\nc\n4\n5\n6\n7\n8\n";
+    let kept = "1\n2\nx\n4\n5\n6\n7\n8\n";
+    // Given: as above, but M, on the adopt, changes P's kept `x` back to C's
+    // `c`.
+    let reverted = cut_hold_over_a_resolved_conflict((base, Some(kept), None), (kept, Some(base)));
+
+    // Then: the fix's lines over C are lost, the added `x` and the removed
+    // `c` put back, each at line 3, charged to M.
+    let losses = assert_charged(&reverted, &["proof/m"], &["x", "c"], &["7"]);
+    let lines: Vec<(LostKind, Option<u32>, Option<&str>)> = losses[0]
+        .lines
+        .iter()
+        .map(|lost| (lost.kind, lost.line, lost.text.as_deref()))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (LostKind::Added, Some(3), Some("x")),
+            (LostKind::Removed, Some(3), Some("c")),
+        ],
+        "{reverted:?}"
+    );
+
+    // And: M that deletes the file again loses the fix's line too.
+    let deleted = cut_hold_over_a_resolved_conflict((base, Some(kept), None), (kept, None));
+    assert_charged(&deleted, &["proof/m"], &["x"], &["7"]);
+}
+
+#[test]
+fn a_member_that_edits_a_trunk_line_one_side_of_a_resolved_conflict_brought_in_is_recorded() {
+    // Given: `shared.txt` on the trunk, T1; `feat/alpha` on T1 changes `one`
+    // to `alpha`; the trunk then changes `five` to `five-trunk`, T2;
+    // `feat/beta` on T2 changes `one` to `beta`; W0, the first cut, leaves
+    // `shared.txt` conflicted at its first line alone; the conflict resolved
+    // by hand to `alpha` then `beta` and adopted as A1, pushed; `feat/gamma`
+    // on A1 changes `five-trunk` to `five-gamma`; P2, published by hand as a
+    // merge of A1 and `feat/gamma`.
+    let lab = lab::trunk_with(&[("shared.txt", "one\ntwo\nthree\nfour\nfive\nsix\n")]);
+    lab.branch(
+        "feat/alpha",
+        "shared.txt",
+        "alpha\ntwo\nthree\nfour\nfive\nsix\n",
+    );
+    lab.upstream_trunk_file("shared.txt", "one\ntwo\nthree\nfour\nfive-trunk\nsix\n");
+    lab.mirror_upstream_trunk_to_origin();
+    lab.branch(
+        "feat/beta",
+        "shared.txt",
+        "beta\ntwo\nthree\nfour\nfive-trunk\nsix\n",
+    );
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        went_ahead(&first)
+            && lab::conflicts_of(&lab, "integration") == vec!["shared.txt".to_owned()],
+        "fixture: the first cut leaves shared.txt conflicted: {}",
+        both(&first)
+    );
+    lab.jj_work(["edit", "integration"]);
+    std::fs::write(
+        lab.work_path().join("shared.txt"),
+        "alpha\nbeta\ntwo\nthree\nfour\nfive-trunk\nsix\n",
+    )
+    .expect("resolve");
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let adopted = knives_release(
+        &lab,
+        &home,
+        &[
+            "adopt",
+            "integration",
+            "--why",
+            "fixture: shared.txt resolved by hand",
+        ],
+    );
+    assert!(
+        adopted.status.success(),
+        "fixture: the adopt of the resolution: {}",
+        both(&adopted)
+    );
+    let a1 = publish(&lab);
+    commit_files(
+        &lab,
+        "feat/gamma",
+        a1.as_str(),
+        &[(
+            "shared.txt",
+            "alpha\nbeta\ntwo\nthree\nfour\nfive-gamma\nsix\n",
+        )],
+    );
+    let p2 = compose(&lab, &["integration", "feat/gamma"], |_| {});
+    assert_eq!(publish(&lab), p2, "fixture: P2 is the published commit");
+
+    // When: a plain cut runs, with no reason.
+    let cut = knives_release(&lab, &home, &["cut"]);
+
+    // Then: `five-trunk` reached the file outside the conflict, so it is no
+    // line of the fix: the cut records P2 and names no lost line.
+    let out = both(&cut);
+    assert!(went_ahead(&cut), "{out}");
+    assert!(!out.contains("line lost"), "{out}");
+    assert_eq!(
+        newest_event(&home).evidence.first(),
+        Some(&p2.as_str().to_owned()),
+        "{out}"
+    );
+}
+
 #[test]
 fn the_real_f9f5_resolution_missing_one_adopted_line_is_refused() {
     let cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");

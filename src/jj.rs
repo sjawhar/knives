@@ -2671,14 +2671,13 @@ impl Repo {
 
     /// [`Self::member_lines`] at `path` alone (repository-internal,
     /// `/`-separated) against each side of the conflict that `release`
-    /// leaves there, as jj materializes the file: each text is the file's
-    /// merged content outside its conflict regions, with each region's
-    /// added side of one term in its place ([`jj_lib::files::merge`], the
-    /// split of hunks jj writes its markers by). A region's bases are no
-    /// side. So a line that any text holds is a line that the merged content
-    /// or a side that a region adds holds. `None` where `release` holds no
-    /// conflict at the path, or one that jj does not write as text (a
-    /// symlink, directory or submodule conflict, or a value the store
+    /// leaves there, as jj materializes the file ([`conflict_texts`]): each
+    /// text is the file's merged content outside its conflict regions, with
+    /// each region's added side of one term in its place. A region's bases
+    /// are no side. So a line that any text holds is a line that the merged
+    /// content or a side that a region adds holds. `None` where `release`
+    /// holds no conflict at the path, or one that jj does not write as text
+    /// (a symlink, directory or submodule conflict, or a value the store
     /// refuses to read), or one whose executable bit is in conflict: no side
     /// is read there.
     pub fn member_lines_by_side(
@@ -2693,12 +2692,10 @@ impl Repo {
         if value.is_resolved() {
             return Ok(None);
         }
-        let jj_lib::conflicts::MaterializedTreeValue::FileConflict(file) =
-            edit::materialized(store, path, value)?
-        else {
+        let Some(texts) = conflict_texts(store, path, value)? else {
             return Ok(None);
         };
-        let Some(executable) = file.executable else {
+        let Some(executable) = texts.executable else {
             return Ok(None);
         };
         let value_at = |commit: &CommitId| -> Result<own_lines::Value, JjError> {
@@ -2709,7 +2706,6 @@ impl Repo {
             )
         };
         let (fork, tip_value) = (value_at(fork_point)?, value_at(tip)?);
-        let sides = jj_lib::files::merge(&file.contents, store.merge_options());
         let mut values = PathValues {
             path: path.as_internal_file_string().to_owned(),
             fork,
@@ -2717,13 +2713,13 @@ impl Repo {
             release: own_lines::Value::Absent,
         };
         Ok(Some(
-            sides
-                .into_removes_adds()
-                .1
+            texts
+                .sides
+                .into_iter()
                 .map(|side| {
                     values.release = own_lines::Value::File {
                         executable,
-                        content: Vec::from(side),
+                        content: side.unwrap_or_default(),
                     };
                     let mut lines =
                         MemberLines::new(label.to_owned(), tip.clone(), fork_point.clone());
@@ -3556,17 +3552,20 @@ impl Repo {
     /// the fix must be in `held` too, read as knives reads a member's own
     /// lines ([`own_lines`], [`MemberLines::read_path`]).
     ///
-    /// The fix's own change is the adopt's value against each value of its
-    /// baseline there: the baseline's value where it holds one, else each
-    /// side of the conflict it holds (its added terms), a side equal to the
-    /// adopt's value aside. A line of that change is lost where `held` lacks
-    /// it and `reference`, the file's reference, did not already lack it
-    /// ([`MemberLines::carry_forward`]): the fix's lines as they stand in
-    /// the reference. A path the reading cannot read there, a conflict or a
-    /// file the fix adds that `held` changed past its lines, refuses
-    /// nothing, as for a member. Each lost line is charged to each of
-    /// `changes`, the members that change the file, whose own commits change
-    /// it: the member's base holds it and its tip lacks it.
+    /// The fix's own change is the adopt's value against each value its
+    /// baseline gives there ([`fix_starts`]): the baseline's value where it
+    /// holds one; for a conflict, each side as jj materializes the file, so
+    /// a line that came in cleanly from one side is no line of the fix; and
+    /// for a side that holds no file, the conflict's base. A line of that
+    /// change is lost where `held` lacks it and `reference`, the file's
+    /// reference, did not already lack it ([`MemberLines::carry_forward`]):
+    /// the fix's lines as they stand in the reference. A path the reading
+    /// cannot read there, a conflict or a file the fix adds that `held`
+    /// changed past its lines, refuses nothing, as for a member. Each lost
+    /// line is charged to each of `changes`, the members that change the
+    /// file, whose own commits change it: the member's base holds it and its
+    /// tip lacks it. Each member's base and tip are read once, and only
+    /// where a line is lost.
     ///
     /// So the fix is carried where no line is lost. Where each lost line is
     /// charged to a member, the fix's lines are lost, each with the members
@@ -3583,27 +3582,35 @@ impl Repo {
         let store = self.repo.store();
         let adopted = path_value_at(&self.commit(adopt.as_str())?.tree(), path)?;
         let based = path_value_at(&baseline_tree(self, baseline)?, path)?;
-        let at_reference = path_value_at(&reference.tree(), path)?;
+        let tip = own_value(store, path, &adopted)?;
+        let starts = fix_starts(store, path, &tip, &based)?;
+        if starts.is_empty() {
+            return Ok(ReferenceHold::Carried);
+        }
+        let mut subject = own_value(store, path, held)?;
+        let mut at_reference = own_value(store, path, &path_value_at(&reference.tree(), path)?)?;
+        // Each member's base and tip, read once the first time a line is lost.
+        let mut ends: Option<Vec<Option<(own_lines::Value, own_lines::Value)>>> = None;
         let mut values = PathValues {
             path: path.as_internal_file_string().to_owned(),
             fork: own_lines::Value::Absent,
-            tip: own_value(store, path, &adopted)?,
+            tip,
             release: own_lines::Value::Absent,
         };
         let mut losses: Vec<FixLineLoss> = Vec::new();
-        for side in based.adds() {
-            if adopted.as_resolved() == Some(side) {
-                continue;
-            }
-            values.fork = own_value(store, path, &Merge::resolved(side.clone()))?;
-            let mut read = |against: &MergedTreeValue| -> Result<MemberLines, JjError> {
-                values.release = own_value(store, path, against)?;
+        for start in starts {
+            values.fork = start;
+            // Each version is swapped in as the release for its reading and
+            // back out, so no file is copied or read again.
+            let mut read = |against: &mut own_lines::Value| {
+                std::mem::swap(&mut values.release, against);
                 let mut lines = MemberLines::new(String::new(), adopt.clone(), adopt.clone());
                 lines.read_path(&values);
-                Ok(lines)
+                std::mem::swap(&mut values.release, against);
+                lines
             };
-            let mut lacked = read(held)?;
-            lacked.carry_forward(&read(&at_reference)?);
+            let mut lacked = read(&mut subject);
+            lacked.carry_forward(&read(&mut at_reference));
             let open: Vec<&own_lines::Lost> = lacked
                 .lost
                 .iter()
@@ -3612,12 +3619,18 @@ impl Repo {
             if open.is_empty() {
                 continue;
             }
+            if ends.is_none() {
+                ends = Some(member_ends(store, path, changes)?);
+            }
+            let Some(ends) = ends.as_mut() else {
+                continue;
+            };
             let mut charged = vec![false; open.len()];
-            for change in changes {
-                let Some(base) = &change.base else {
+            for (change, end) in changes.iter().zip(ends.iter_mut()) {
+                let Some((base, at_tip)) = end else {
                     continue;
                 };
-                let (before, after) = (read(base)?, read(&change.at_tip)?);
+                let (before, after) = (read(base), read(at_tip));
                 let mut lines = Vec::new();
                 for (lost, charged) in open.iter().zip(&mut charged) {
                     if !own_lines::lacks_entry(&before.lost, lost)
@@ -4939,6 +4952,151 @@ fn stored_value(
         // Nothing at the path, or a directory: no file.
         Some(_) => own_lines::Value::Absent,
     })
+}
+
+/// The texts of a conflict at one path as jj materializes the file
+/// ([`conflict_texts`]).
+struct ConflictTexts {
+    /// The merged executable bit, `None` where it is in conflict.
+    executable: Option<bool>,
+    /// Each base, a removed term: its text, `None` where it holds no file.
+    bases: Vec<Option<Vec<u8>>>,
+    /// Each side, an added term: its text, `None` where it holds no file.
+    sides: Vec<Option<Vec<u8>>>,
+}
+
+/// The texts of `value`, a conflict at `path`, as jj materializes the file
+/// ([`edit::materialized`]): for each term, the file's merged content
+/// outside its conflict regions with that term's own text in each region
+/// ([`jj_lib::files::merge`], the split of hunks jj writes its markers by),
+/// and whether the term holds a file at all. Where the contents merge
+/// cleanly, the one merged text is the only side. `None` where jj does not
+/// write the conflict as text: a symlink, directory or submodule conflict,
+/// or a value the store refuses to read.
+fn conflict_texts(
+    store: &jj_lib::store::Store,
+    path: &RepoPath,
+    value: MergedTreeValue,
+) -> Result<Option<ConflictTexts>, JjError> {
+    let jj_lib::conflicts::MaterializedTreeValue::FileConflict(file) =
+        edit::materialized(store, path, value)?
+    else {
+        return Ok(None);
+    };
+    let merged = jj_lib::files::merge(&file.contents, store.merge_options());
+    if let Some(text) = merged.as_resolved() {
+        return Ok(Some(ConflictTexts {
+            executable: file.executable,
+            bases: Vec::new(),
+            sides: vec![Some(text.to_vec())],
+        }));
+    }
+    let (bases, sides) = merged.into_removes_adds();
+    Ok(Some(ConflictTexts {
+        executable: file.executable,
+        bases: held_texts(bases, file.ids.removes()),
+        sides: held_texts(sides, file.ids.adds()),
+    }))
+}
+
+/// Each of `texts` paired with its term of `ids`: the text, or `None` where
+/// the term holds no file ([`conflict_texts`]).
+fn held_texts<'i, T: Into<Vec<u8>>, I: 'i>(
+    texts: impl Iterator<Item = T>,
+    ids: impl Iterator<Item = &'i Option<I>>,
+) -> Vec<Option<Vec<u8>>> {
+    texts
+        .zip(ids)
+        .map(|(text, id)| id.as_ref().map(|_| text.into()))
+        .collect()
+}
+
+/// The values that the own change of a fix by hand at `path` is read from
+/// ([`Repo::fix_line_hold`]), each once and none equal to `tip`, the
+/// adopt's value there: `based`, its baseline's value there, where that
+/// holds one value. Where the baseline holds a conflict that jj writes as
+/// text ([`conflict_texts`]), each side as jj materializes the file, its
+/// merged content outside the conflict regions with that side's text in
+/// each region, so a line that came in cleanly from one side, from the trunk
+/// or from another member, is no line of the fix. A side that holds no
+/// file, as the side that deletes the file in a modify/delete conflict, is
+/// read as each base of the conflict that holds one: the fix's lines against
+/// it are its changes over that base, the other side's kept edits and the
+/// fix's own, and a line neither side touched is none of them. Where no base
+/// holds a file, as where both sides added it, that side is read as it is,
+/// so every line of the adopt's file is the fix's against it. The executable
+/// bit is the conflict's merged bit, or the adopt's where the conflict's is
+/// in conflict. A conflict that jj does not write as text (a symlink,
+/// directory or submodule among its terms) is read side by side, each
+/// side's whole value.
+fn fix_starts(
+    store: &jj_lib::store::Store,
+    path: &RepoPath,
+    tip: &own_lines::Value,
+    based: &MergedTreeValue,
+) -> Result<Vec<own_lines::Value>, JjError> {
+    let mut starts: Vec<own_lines::Value> = Vec::new();
+    let mut keep = |start: own_lines::Value| {
+        if start != *tip && !starts.contains(&start) {
+            starts.push(start);
+        }
+    };
+    if based.is_resolved() {
+        keep(own_value(store, path, based)?);
+        return Ok(starts);
+    }
+    let Some(texts) = conflict_texts(store, path, based.clone())? else {
+        for side in based.adds() {
+            keep(own_value(store, path, &Merge::resolved(side.clone()))?);
+        }
+        return Ok(starts);
+    };
+    let executable = texts.executable.unwrap_or(match tip {
+        own_lines::Value::File { executable, .. } => *executable,
+        _ => false,
+    });
+    let file = |content: Vec<u8>| own_lines::Value::File {
+        executable,
+        content,
+    };
+    let has_base = texts.bases.iter().any(Option::is_some);
+    for side in texts.sides {
+        match side {
+            Some(content) => keep(file(content)),
+            None if has_base => {
+                for base in texts.bases.iter().flatten() {
+                    keep(file(base.clone()));
+                }
+            }
+            None => keep(own_lines::Value::Absent),
+        }
+    }
+    Ok(starts)
+}
+
+/// The base and the tip at `path` of each of `changes`, the members that
+/// change it, as [`own_lines`] reads them, in their order; `None` for one
+/// whose base cannot be read ([`Repo::fix_line_hold`]).
+fn member_ends(
+    store: &jj_lib::store::Store,
+    path: &RepoPath,
+    changes: &[FileChange<'_>],
+) -> Result<Vec<Option<(own_lines::Value, own_lines::Value)>>, JjError> {
+    changes
+        .iter()
+        .map(|change| {
+            change
+                .base
+                .as_ref()
+                .map(|base| {
+                    Ok((
+                        own_value(store, path, base)?,
+                        own_value(store, path, &change.at_tip)?,
+                    ))
+                })
+                .transpose()
+        })
+        .collect()
 }
 
 /// What `tree` holds at `path`: a file, symlink, directory or conflict, or
