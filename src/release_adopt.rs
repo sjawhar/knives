@@ -372,9 +372,14 @@ struct Replaced {
     /// parent with every branch at it then, which `include` and `advance`
     /// match a member by once its bookmark has moved on.
     parents: Vec<RecordedParent>,
-    /// Each superseded tip its event keeps as a loss reference, read against
-    /// the adopted tree and kept by this adopt too ([`superseded_tip_losses`]).
+    /// Each loss reference its event keeps, which this adopt keeps too
+    /// ([`adopt_event`]).
     loss_references: Vec<CommitId>,
+    /// The loss references that are neither a member nor a parent the event
+    /// lists: the superseded tips read against the adopted tree
+    /// ([`superseded_tip_losses`]). A listed member's or parent's reference
+    /// is read by that member's own reader, never again as a tip.
+    superseded_tips: Vec<CommitId>,
     /// Kept members are not parent or superseded-tip records.
     kept_members: Vec<CommitId>,
     inherited_predecessor: Option<CommitId>,
@@ -423,14 +428,26 @@ impl Replaced {
         let here = opened.resolve_commit(write.commit.as_str()).is_ok();
         let composed = release::baseline_write(opened, (writes, (event, &write.commit)))?;
         let inherited_predecessor = knives::release_model::inherited_predecessor(event);
+        let listed = knives::release_model::recorded_write_members(event, &held.name);
+        let is_parent = |member: &CommitId| {
+            parents
+                .iter()
+                .any(|parent| parent.commit == member.as_str())
+        };
+        let loss_references: Vec<CommitId> = event
+            .loss_references
+            .iter()
+            .map(|tip| CommitId::new(tip.as_str()))
+            .collect();
+        let superseded_tips = loss_references
+            .iter()
+            .filter(|&tip| !listed.contains(tip) && !is_parent(tip))
+            .cloned()
+            .collect();
         let kept_members = if inherited_predecessor.is_some() {
-            knives::release_model::recorded_write_members(event, &held.name)
+            listed
                 .into_iter()
-                .filter(|member| {
-                    !parents
-                        .iter()
-                        .any(|parent| parent.commit == member.as_str())
-                })
+                .filter(|member| !is_parent(member))
                 .collect()
         } else {
             Vec::new()
@@ -443,11 +460,8 @@ impl Replaced {
             parents,
             kept_members,
             inherited_predecessor,
-            loss_references: event
-                .loss_references
-                .iter()
-                .map(|tip| CommitId::new(tip.as_str()))
-                .collect(),
+            loss_references,
+            superseded_tips,
         }))
     }
 
@@ -1140,11 +1154,11 @@ fn superseded_tip_losses(
 ) -> anyhow::Result<Vec<knives::jj::EditLoss>> {
     let (held, replaced) = (adopting.held, adopting.replaced);
     let mut losses = Vec::new();
-    if replaced.loss_references.is_empty() {
+    if replaced.superseded_tips.is_empty() {
         return Ok(losses);
     }
     let opened = &held.opened;
-    for tip in &replaced.loss_references {
+    for tip in &replaced.superseded_tips {
         let mut label = tip.short().to_owned();
         for (source, parent) in provenance {
             if opened.is_ancestor(tip, parent)? {

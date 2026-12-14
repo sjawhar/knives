@@ -3065,18 +3065,23 @@ impl Repo {
     /// The commit whose full hex id is `id`, read from the store, or `None`
     /// where this repository's index does not hold it: a commit made
     /// elsewhere that nothing has brought here yet. A hidden commit the index
-    /// holds is held, as [`Self::resolve_commit`] resolves one.
+    /// holds is held, as [`Self::resolve_commit`] resolves one, except the
+    /// one this reading takes for a commit the repository does not hold
+    /// ([`Self::concealing`]), which answers `None`.
     ///
-    /// Only absence answers `None`. An index that cannot be read, a store
-    /// that cannot read an object the index holds, and an `id` that is not a
-    /// full hex commit id each fail as a read that failed ([`JjError::Read`]),
-    /// never as a revision that does not resolve, so a caller deciding what
-    /// this repository lacks never takes a read that failed for a commit it
-    /// lacks. [`Self::resolve_commit`] answers both with one error. A failed
-    /// read of the index or the store names only that read: the caller's
-    /// context names the commit.
+    /// Only absence, or that concealment, answers `None`. An index that
+    /// cannot be read, a store that cannot read an object the index holds,
+    /// and an `id` that is not a full hex commit id each fail as a read that
+    /// failed ([`JjError::Read`]), never as a revision that does not resolve,
+    /// so a caller deciding what this repository lacks never takes a read
+    /// that failed for a commit it lacks. [`Self::resolve_commit`] answers
+    /// both with one error. A failed read of the index or the store names
+    /// only that read: the caller's context names the commit.
     pub fn held_commit(&self, id: &str) -> Result<Option<CommitId>, JjError> {
         let wanted = self.full_commit_id(id)?;
+        if self.concealed.as_ref() == Some(&wanted) {
+            return Ok(None);
+        }
         let held = block_on(self.repo.index().has_id(&wanted)).map_err(|error| JjError::Read {
             what: "the commit index".to_owned(),
             detail: error.to_string(),
