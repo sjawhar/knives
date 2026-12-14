@@ -375,10 +375,9 @@ struct Replaced {
     /// Each loss reference its event keeps, which this adopt keeps too
     /// ([`adopt_event`]).
     loss_references: Vec<CommitId>,
-    /// The loss references that are neither a member nor a parent the event
-    /// lists: the superseded tips read against the adopted tree
-    /// ([`superseded_tip_losses`]). A listed member's or parent's reference
-    /// is read by that member's own reader, never again as a tip.
+    /// The superseded tips read against the adopted tree
+    /// ([`superseded_tip_losses`]): every loss reference but those among the
+    /// replaced write's parents or kept members, which are not read as tips.
     superseded_tips: Vec<CommitId>,
     /// Kept members are not parent or superseded-tip records.
     kept_members: Vec<CommitId>,
@@ -428,11 +427,18 @@ impl Replaced {
         let here = opened.resolve_commit(write.commit.as_str()).is_ok();
         let composed = release::baseline_write(opened, (writes, (event, &write.commit)))?;
         let inherited_predecessor = knives::release_model::inherited_predecessor(event);
-        let listed = knives::release_model::recorded_write_members(event, &held.name);
         let is_parent = |member: &CommitId| {
             parents
                 .iter()
                 .any(|parent| parent.commit == member.as_str())
+        };
+        let kept_members: Vec<CommitId> = if inherited_predecessor.is_some() {
+            knives::release_model::recorded_write_members(event, &held.name)
+                .into_iter()
+                .filter(|member| !is_parent(member))
+                .collect()
+        } else {
+            Vec::new()
         };
         let loss_references: Vec<CommitId> = event
             .loss_references
@@ -441,17 +447,9 @@ impl Replaced {
             .collect();
         let superseded_tips = loss_references
             .iter()
-            .filter(|&tip| !listed.contains(tip) && !is_parent(tip))
+            .filter(|&tip| !kept_members.contains(tip) && !is_parent(tip))
             .cloned()
             .collect();
-        let kept_members = if inherited_predecessor.is_some() {
-            listed
-                .into_iter()
-                .filter(|member| !is_parent(member))
-                .collect()
-        } else {
-            Vec::new()
-        };
         Ok(Some(Self {
             write,
             here,
