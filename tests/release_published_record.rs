@@ -18187,7 +18187,7 @@ fn same_name_supersession_s12_absent_newest_refuses() {
     clippy::too_many_lines,
     reason = "native dated writes separate a missing exact listing from held descendant-only releases"
 )]
-fn s16_descendant_only() {
+fn s16_descendant_only(tagged_other: bool) {
     let lab = Lab::new();
     lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
     lab.branch("feat/beta", "beta.txt", "beta\n");
@@ -18285,6 +18285,11 @@ fn s16_descendant_only() {
         ],
     );
     lab.jj_at(&reader, ["bookmark", "track", "feat/alpha@origin"]);
+    if tagged_other {
+        // A tag names no release, so only the exact-name rule keeps R2's
+        // published cut from superseding W on R.
+        s08_tag_target(&reader, "s07-other-name-tag", &other);
+    }
     let opened = knives::jj::Repo::open(&reader).expect("descendant-only reader");
     assert_eq!(
         opened.held_commit(listing.as_str()).expect("W absent"),
@@ -18353,6 +18358,17 @@ fn s16_descendant_only() {
         !knives::commands::release::publish_remote_holds(&opened, &unpublished, Some(&held))
             .expect("R's older publication does not publish the later descendant edit")
     );
+    if tagged_other {
+        assert_eq!(
+            opened.tags_on(&other).expect("R2 cut tags"),
+            ["s07-other-name-tag"]
+        );
+        assert!(
+            notes
+                .tag_or_note_publishes(&opened, &other)
+                .expect("read R2 cut publication")
+        );
+    }
     assert_supersession_alpha_loss(&opened, &member, &replacement);
     let names = lab::visible_commits_and_bookmarks(&reader).1;
     s02_capture(
@@ -18394,7 +18410,7 @@ fn s16_descendant_only() {
 
 #[test]
 fn same_name_supersession_s16_descendant_only_stays_unread() {
-    s02_variants("S16", &["descendant-only"], |_| s16_descendant_only());
+    s02_variants("S16", &["descendant-only"], |_| s16_descendant_only(false));
 }
 
 fn s03_assert_measured(measured: &S03Measured) {
@@ -21623,6 +21639,10 @@ fn s07_other_repository(fixture: &SupersessionLab) {
 }
 
 fn s07_isolation_variant(variant: &str) {
+    if variant == "tagged-other-name-write" {
+        s16_descendant_only(true);
+        return;
+    }
     let fixture = supersession_lab(
         variant == "other-release-name",
         SupersessionPublication::None,
@@ -21645,7 +21665,11 @@ fn s07_isolation_variant(variant: &str) {
 fn same_name_supersession_s07_name_isolation() {
     s06_variants(
         "S7",
-        &["other-release-name", "other-repository"],
+        &[
+            "other-release-name",
+            "other-repository",
+            "tagged-other-name-write",
+        ],
         s07_isolation_variant,
     );
 }
