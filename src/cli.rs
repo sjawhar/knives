@@ -915,9 +915,14 @@ pub enum ReleaseAction {
         /// <release>)` for each path and release, naming together the
         /// members that lost exactly those lines there, then
         /// `; why lost: <reason>`, as `include --allow-loss` records a loss.
-        /// Give the review that judged the loss. The reason must not be empty
-        /// or only whitespace. Where the cut loses no line, the flag changes
-        /// nothing.
+        /// A line of a fix by hand that the cut lacks and that a member's own
+        /// commits change is lost the same way, charged to that member:
+        /// `(<member>: <n> line(s) of the fix by hand of <release>'s adopt
+        /// <commit>, lost in <release>)`; a line of the fix that no member's
+        /// commits change leaves the fix lacked, which only `--allow-drop`
+        /// states. Give the review that judged the loss. The reason must not
+        /// be empty or only whitespace. Where the cut loses no line, the flag
+        /// changes nothing.
         #[arg(long, value_name = "REASON", value_parser = reason_text)]
         allow_loss: Option<String>,
         /// Record a release cut outside knives: the commit becomes NAME's

@@ -1007,9 +1007,30 @@ pub enum ReferenceHold {
     Carried,
     /// Not carried: a lacked fix, which `--allow-drop` states.
     Lacked,
+    /// Not carried: the subject lacks lines of the fix there, and the own
+    /// commits of a member change each of them, the member each loss names.
+    /// A line of the fix is lost as a line of another member that a
+    /// member's own commits change is: no drop, so `--allow-drop` does not
+    /// state it, and `--allow-loss` records it.
+    Lost(Vec<FixLineLoss>),
     /// Nothing here reads whether the subject carries it, and why: no
     /// waiver states it.
     Undecided(Undecided),
+}
+
+/// The lines of a fix by hand at one file that a subject lacks and that the
+/// own commits of one member change ([`ReferenceHold::Lost`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixLineLoss {
+    /// The member, as the caller named it.
+    pub member: String,
+    /// The member's tip.
+    pub commit: CommitId,
+    /// Each line of the fix's own change that the subject lacks and the
+    /// member's commits change, read as a member's own line is
+    /// ([`own_lines::Lost`]): an added line at its number in the adopt's
+    /// file, a removed line at its number in the baseline's.
+    pub lines: Vec<own_lines::Lost>,
 }
 
 /// Why knives cannot read whether a subject carries a file of a fix by hand
@@ -1116,6 +1137,8 @@ pub struct OrderResult {
 /// One member's change at a path ([`Repo::file_changes`]).
 struct FileChange<'a> {
     name: &'a str,
+    /// The member's tip.
+    commit: CommitId,
     /// Its index among the members whose tip the reference's history does
     /// not hold.
     member: usize,
@@ -3412,12 +3435,17 @@ impl Repo {
     /// in any order ([`OrderWalk`]): a step that leaves a conflict ends its
     /// order, and a member whose base cannot be read leaves no order clean.
     /// Where the clean complete orders give one value, the file is carried
-    /// where `held` is that value, and lacked otherwise; where they give
-    /// several, it is undecided ([`Undecided::Ambiguous`], [`order_results`]).
-    /// Where no order is clean, it is lacked where the fix is shown undone
-    /// from a baseline file of `adopt`, the adopt's commit with the baseline
-    /// its fix is measured against ([`OrderWalk::fix_undone`]), and
-    /// undecided otherwise ([`Undecided::NoCleanOrder`]).
+    /// where `held` is that value and holds each line of the fix, and lacked
+    /// where it is another value; where they give several, it is undecided
+    /// ([`Undecided::Ambiguous`], [`order_results`]). Where no order is
+    /// clean, it is lacked where the fix is shown undone from a baseline
+    /// file of `adopt`, the adopt's commit with the baseline its fix is
+    /// measured against ([`OrderWalk::fix_undone`]), and undecided otherwise
+    /// ([`Undecided::NoCleanOrder`]). Every carry, a cut's unique-result
+    /// proof's too, is then held to the fix's own lines
+    /// ([`Self::fix_line_hold`]): a line of the fix that `held` lacks is lost
+    /// where a member's own commits change it ([`ReferenceHold::Lost`]), and
+    /// the fix lacked where no member's do.
     fn hold_of(
         &self,
         held: &MergedTreeValue,
@@ -3427,6 +3455,8 @@ impl Repo {
         self.hold_of_with_cut((held, false), (reference, members), (path, adopt))
     }
 
+    /// [`Self::hold_of`], with the cut-only unique-result proof where
+    /// `for_cut` says so ([`Self::cut_hold`]).
     fn hold_of_with_cut(
         &self,
         (held, for_cut): (&MergedTreeValue, bool),
@@ -3463,7 +3493,7 @@ impl Repo {
             memo: HashMap::new(),
         };
         let ends = walk.ends(0, path_value_at(&reference.tree(), path)?)?;
-        Ok(match &*ends {
+        let by_order = match &*ends {
             [(end, ..)] if held.as_resolved() == Some(end) => ReferenceHold::Carried,
             [_] => ReferenceHold::Lacked,
             [] => {
@@ -3511,6 +3541,118 @@ impl Repo {
                 let results = order_results(several, &changes);
                 ReferenceHold::Undecided(Undecided::Ambiguous(results))
             }
+        };
+        match by_order {
+            ReferenceHold::Carried => {
+                self.fix_line_hold(held, (&reference, &changes), (path, adopt))
+            }
+            other => Ok(other),
+        }
+    }
+
+    /// The hold of the fix by hand of `adopt`, the adopt's commit with the
+    /// baseline its fix is measured against, at `path`, where the order rule
+    /// reads `held`, the subject's value there, as carrying it: each line of
+    /// the fix must be in `held` too, read as knives reads a member's own
+    /// lines ([`own_lines`], [`MemberLines::read_path`]).
+    ///
+    /// The fix's own change is the adopt's value against each value of its
+    /// baseline there: the baseline's value where it holds one, else each
+    /// side of the conflict it holds (its added terms), a side equal to the
+    /// adopt's value aside. A line of that change is lost where `held` lacks
+    /// it and `reference`, the file's reference, did not already lack it
+    /// ([`MemberLines::carry_forward`]): the fix's lines as they stand in
+    /// the reference. A path the reading cannot read there, a conflict or a
+    /// file the fix adds that `held` changed past its lines, refuses
+    /// nothing, as for a member. Each lost line is charged to each of
+    /// `changes`, the members that change the file, whose own commits change
+    /// it: the member's base holds it and its tip lacks it.
+    ///
+    /// So the fix is carried where no line is lost. Where each lost line is
+    /// charged to a member, the fix's lines are lost, each with the members
+    /// it is charged to ([`ReferenceHold::Lost`]), as a line of another
+    /// member that a member's own commits change is lost: `--allow-loss`
+    /// records them. Where a lost line is charged to no member, the fix is
+    /// lacked ([`ReferenceHold::Lacked`]), which no reason records.
+    fn fix_line_hold(
+        &self,
+        held: &MergedTreeValue,
+        (reference, changes): (&jj_lib::commit::Commit, &[FileChange<'_>]),
+        (path, (adopt, baseline)): (&RepoPath, (&CommitId, ResolutionBaseline<'_>)),
+    ) -> Result<ReferenceHold, JjError> {
+        let store = self.repo.store();
+        let adopted = path_value_at(&self.commit(adopt.as_str())?.tree(), path)?;
+        let based = path_value_at(&baseline_tree(self, baseline)?, path)?;
+        let at_reference = path_value_at(&reference.tree(), path)?;
+        let mut values = PathValues {
+            path: path.as_internal_file_string().to_owned(),
+            fork: own_lines::Value::Absent,
+            tip: own_value(store, path, &adopted)?,
+            release: own_lines::Value::Absent,
+        };
+        let mut losses: Vec<FixLineLoss> = Vec::new();
+        for side in based.adds() {
+            if adopted.as_resolved() == Some(side) {
+                continue;
+            }
+            values.fork = own_value(store, path, &Merge::resolved(side.clone()))?;
+            let mut read = |against: &MergedTreeValue| -> Result<MemberLines, JjError> {
+                values.release = own_value(store, path, against)?;
+                let mut lines = MemberLines::new(String::new(), adopt.clone(), adopt.clone());
+                lines.read_path(&values);
+                Ok(lines)
+            };
+            let mut lacked = read(held)?;
+            lacked.carry_forward(&read(&at_reference)?);
+            let open: Vec<&own_lines::Lost> = lacked
+                .lost
+                .iter()
+                .filter(|lost| !lost.carried_forward && !lost.kind.unreadable())
+                .collect();
+            if open.is_empty() {
+                continue;
+            }
+            let mut charged = vec![false; open.len()];
+            for change in changes {
+                let Some(base) = &change.base else {
+                    continue;
+                };
+                let (before, after) = (read(base)?, read(&change.at_tip)?);
+                let mut lines = Vec::new();
+                for (lost, charged) in open.iter().zip(&mut charged) {
+                    if !own_lines::lacks_entry(&before.lost, lost)
+                        && own_lines::lacks_entry(&after.lost, lost)
+                    {
+                        *charged = true;
+                        lines.push((*lost).clone());
+                    }
+                }
+                if lines.is_empty() {
+                    continue;
+                }
+                match losses.iter_mut().find(|loss| loss.commit == change.commit) {
+                    Some(loss) => {
+                        for line in lines {
+                            if !loss.lines.contains(&line) {
+                                loss.lines.push(line);
+                            }
+                        }
+                    }
+                    None => losses.push(FixLineLoss {
+                        member: change.name.to_owned(),
+                        commit: change.commit.clone(),
+                        lines,
+                    }),
+                }
+            }
+            if charged.contains(&false) {
+                return Ok(ReferenceHold::Lacked);
+            }
+        }
+        Ok(if losses.is_empty() {
+            ReferenceHold::Carried
+        } else {
+            ReferenceHold::Lost(losses)
         })
     }
 
@@ -3561,6 +3703,7 @@ impl Repo {
             if base.as_ref() != Some(&at_tip) {
                 changes.push(FileChange {
                     name,
+                    commit: commit_id(tip.id()),
                     member,
                     built_on,
                     base,
@@ -9266,6 +9409,7 @@ mod tests {
     fn origin_change(source: Option<&str>) -> super::FileChange<'static> {
         super::FileChange {
             name: "member",
+            commit: super::CommitId::new("member"),
             member: 0,
             built_on: Vec::new(),
             base: None,
