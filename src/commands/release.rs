@@ -6001,16 +6001,20 @@ pub struct UnprovenDrop {
 /// gives the reason, keeps the member, and names no drop. A fixed release
 /// branch's cut keeps it in its evidence; a dated or series cut, whose
 /// member parents never are such a member, keeps it as a loss reference
-/// ([`crate::ledger::Entry::loss_references`]).
+/// ([`crate::ledger::Entry::loss_references`]). A line of a fix by hand that
+/// the subject lacks and that the member's own commits change is charged to
+/// the member the same way ([`LostLine::fix`], [`jj::ReferenceHold::Lost`]).
 #[derive(Debug, PartialEq, Eq)]
 pub struct LostMember {
     /// The member, as a refusal and the cut event name it.
     pub member: RecordedMember,
-    /// The actual newest listing write used for carry-forward, not the loss point.
+    /// The actual newest listing write used for carry-forward, not the loss
+    /// point; `None` where no write lists the member, or where only lines
+    /// of a fix by hand are charged to it.
     pub reference: Option<ListingReference>,
     /// Each line, or path, of the member that the subject lacks and that
     /// the write it was read against held ([`Lost::carried_forward`]), in
-    /// the reading's order.
+    /// the reading's order, and each line of a fix by hand charged to it.
     pub lines: Vec<LostLine>,
     /// Each replaced range of the member's change that the word step did
     /// not follow, which [`lost_lines`] names once for its lines.
@@ -6046,8 +6050,22 @@ pub struct LostLine {
     /// newest recorded write that lists the member, whose tree lacks the
     /// line; the subject itself where no such release lacks it. `None` for
     /// a subject that is no commit yet, a candidate, which is then that
-    /// release.
+    /// release, and for a line of a fix by hand, which the subject lost.
     pub release: Option<CommitId>,
+    /// The fix by hand whose line this is, where it is no line of the
+    /// member's own: the subject lacks that line of the fix, and the
+    /// member's own commits change it ([`jj::ReferenceHold::Lost`]).
+    pub fix: Option<LostFix>,
+}
+
+/// The fix by hand that a [`LostLine`] is a line of: the release its adopt
+/// recorded and the adopt's commit, as [`LackedFix`] names a fix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LostFix {
+    /// The release the adopt recorded.
+    pub name: String,
+    /// The adopt's commit.
+    pub commit: CommitId,
 }
 
 /// How a candidate cut relates to the recorded composition it is held
@@ -6073,7 +6091,10 @@ pub struct CompositionCheck {
     /// subject unless `--allow-loss` gives the reason, and the cut event
     /// then records each line as lost and keeps the member. Every cut, and
     /// every record of a commit that `cut --at` records, sorts them out of
-    /// [`Self::dropped`] on every scheme.
+    /// [`Self::dropped`] on every scheme. A member of the release being
+    /// checked whose own commits change a line of a fix by hand that the
+    /// subject lacks is here too, with that line ([`fix_findings`]). Each
+    /// member is here once ([`Self::add_lost`]).
     pub lost: Vec<LostMember>,
     /// Recorded members whose own path holds an unresolved conflict, in the
     /// candidate or at the member's tip, and which lack nothing else:
@@ -6199,6 +6220,26 @@ impl CompositionCheck {
     /// its words, to print after the rows ([`labelled_words_lines`]).
     pub fn words_lines(&self) -> Vec<String> {
         self.members.iter().flat_map(labelled_words_lines).collect()
+    }
+
+    /// Add `lost` to [`Self::lost`]; where a member there is the same
+    /// commit, add its lines to that member's instead, so that a member
+    /// whose own lines and a fix's lines the subject lacks is named once.
+    pub fn add_lost(&mut self, lost: LostMember) {
+        match self
+            .lost
+            .iter_mut()
+            .find(|known| known.member.commit == lost.member.commit)
+        {
+            Some(known) => {
+                if known.reference.is_none() {
+                    known.reference = lost.reference;
+                }
+                known.lines.extend(lost.lines);
+                known.word_step_skipped.extend(lost.word_step_skipped);
+            }
+            None => self.lost.push(lost),
+        }
     }
 }
 
@@ -7070,7 +7111,7 @@ pub fn uncarried_recorded_fixes(
                 (repo, &mut *subject),
                 (fix, &named),
                 (&write.commit, &conflicted),
-                &mut check,
+                (tips, &mut check),
             )?;
         }
         check.absent_adopts.clone_from(&fixes.absent);
@@ -7434,12 +7475,17 @@ fn excusing_twin(
 /// it lacks as dropped ([`CompositionCheck::dropped_fixes`]), refused with
 /// the move to the newest write. Each file whose carriage nothing here
 /// reads as undecided ([`CompositionCheck::undecided_fixes`]), refused
-/// whatever the waivers.
+/// whatever the waivers. Each line of the fix that the subject lacks and a
+/// member's own commits change as a lost line of that member, named as the
+/// gate names a recorded member by `tips` ([`recorded_member`]): no drop,
+/// refused unless `--allow-loss` gives the reason
+/// ([`CompositionCheck::lost`]), as a line of another member that a
+/// member's own commits change is.
 fn fix_findings(
     (repo, subject): (&Repo, &mut impl jj::CompositionTree),
     (fix, members): (&AdoptedFix, &[(String, CommitId)]),
     (newest, conflicted): (&CommitId, &[String]),
-    check: &mut CompositionCheck,
+    (tips, check): (&BookmarkTips, &mut CompositionCheck),
 ) -> anyhow::Result<()> {
     let lacks = fix_lacks((repo, subject), (fix, members), (newest, conflicted))?;
     for (files, found) in [
@@ -7461,6 +7507,27 @@ fn fix_findings(
             files: lacks.undecided,
         });
     }
+    let of = LostFix {
+        name: fix.name.clone(),
+        commit: fix.commit.clone(),
+    };
+    for loss in lacks.lost {
+        let lines = loss
+            .lines
+            .into_iter()
+            .map(|lost| LostLine {
+                lost,
+                release: None,
+                fix: Some(of.clone()),
+            })
+            .collect();
+        check.add_lost(LostMember {
+            member: recorded_member(&loss.commit, tips),
+            reference: None,
+            lines,
+            word_step_skipped: Vec::new(),
+        });
+    }
     Ok(())
 }
 
@@ -7476,6 +7543,9 @@ struct FixLacks {
     /// The files whose carriage nothing here reads
     /// ([`CompositionCheck::undecided_fixes`]).
     undecided: Vec<UndecidedFile>,
+    /// The lines of the fix it lacks that members' own commits change, each
+    /// with the member charged ([`jj::ReferenceHold::Lost`]).
+    lost: Vec<jj::FixLineLoss>,
 }
 
 /// What the cut subject makes of the files of `fix`, one of the fixes by
@@ -7508,9 +7578,13 @@ struct FixLacks {
 /// The changes there of the members whose tip the reference's history does
 /// not hold are applied one at a time to the reference's file, in every
 /// order their stacking allows: where the clean orders all give one file,
-/// the subject carries it where it holds that file, so a member that adds a
-/// line beside the fix's lines, those of a conflict resolved by hand
-/// included, leaves the fix there, and lacks it otherwise. Where no order
+/// the subject carries it where it holds that file and each line of the
+/// fix, so a member that adds a line beside the fix's lines, those of a
+/// conflict resolved by hand included, leaves the fix there, and lacks it
+/// where it holds another file. A line of the fix, read as a member's own
+/// line is, that such a subject lacks is lost where a member's own commits
+/// change it ([`FixLacks::lost`]), and the fix lacked where no member's do
+/// ([`jj::Repo::cut_reference_hold`]). Where no order
 /// is clean, the fix is shown undone, and lacked, only where exactly one
 /// member that the reference does not hold changes the file: its change
 /// applies cleanly onto a baseline file of the adopt that differs from the
@@ -7566,6 +7640,7 @@ fn fix_lacks(
         match subject.reference_hold(repo, (reference, members), (&file.path, adopt))? {
             jj::ReferenceHold::Carried => {}
             jj::ReferenceHold::Lacked => lacks.lacked.push(file.clone()),
+            jj::ReferenceHold::Lost(losses) => lacks.lost.extend(losses),
             jj::ReferenceHold::Undecided(why) => {
                 let path = file.path.clone();
                 lacks.undecided.push(UndecidedFile {

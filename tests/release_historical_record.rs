@@ -321,6 +321,51 @@ impl History {
         self.event()
     }
 
+    /// [`Self::record`] where a member's own commit changed a line of P1's
+    /// fix by hand that P2 lacks: each of `lost` names a file of the fix,
+    /// the fix's line there that P2 lacks, and the member whose commit
+    /// changed it. The record without a reason refuses, naming each line
+    /// and member, and writes nothing. Run again with `--allow-loss` and a
+    /// reason that names each member, it records P2, each line lost and
+    /// charged to its member.
+    fn record_losing_fix_lines(&self, lost: &[(&str, &str, &str)]) -> Entry {
+        let refused = self.untouched(&self.args());
+        let out = text(&refused);
+        for (file, line, member) in lost {
+            assert!(
+                out.contains(&format!("{file}:1: added line lost ‹{line}›")),
+                "{out}"
+            );
+            assert!(out.contains(&format!("    {member}@")), "{out}");
+        }
+        let members: Vec<&str> = lost.iter().map(|(_, _, member)| *member).collect();
+        let reason = format!("{} change P1's fix by hand on purpose", members.join(", "));
+        let mut args = self.args();
+        args.extend(["--allow-loss", reason.as_str()]);
+        let before = ledger_entries(&self.home).len();
+        let result = run(&self.lab, &self.home, &args);
+        ran(&result);
+        assert_eq!(
+            ledger_entries(&self.home).len(),
+            before + 1,
+            "{}",
+            text(&result)
+        );
+        let event = self.event();
+        for (file, _, member) in lost {
+            assert!(
+                event.text.contains(&format!("; lost: {file}:1")),
+                "{event:?}"
+            );
+            assert!(event.text.contains(&format!("({member}@")), "{event:?}");
+        }
+        assert!(
+            event.text.contains(&format!("; why lost: {reason}")),
+            "{event:?}"
+        );
+        event
+    }
+
     fn event(&self) -> Entry {
         ledger_entries(&self.home)
             .into_iter()

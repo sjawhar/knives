@@ -3652,7 +3652,13 @@ fn recorded_composition_check(
             (name, committed.unwrap_or(in_hand), committed),
         )?;
     }
-    check.lost.splice(0..0, merged);
+    // The audit's lost parents come first, so its one refusal names every
+    // lost line; a member there whose lines the gate also found lost, a
+    // fix's lines charged to it among them, is named once.
+    let gate_lost = std::mem::replace(&mut check.lost, merged);
+    for lost in gate_lost {
+        check.add_lost(lost);
+    }
     let allowed = check.refuses() && allow_drop.names_every(held, &check);
     let loss_given = allow_drop.loss().is_some() && loss_blocker(&check).is_some();
     let on_drop = match (allowed, &*subject, loss_given) {
@@ -3745,7 +3751,8 @@ fn sort_out_losses(
             check.dropped.push(member);
             continue;
         }
-        check.lost.push(pass.lost_member((member, lines))?);
+        let lost = pass.lost_member((member, lines))?;
+        check.add_lost(lost);
     }
     Ok(())
 }
@@ -3844,6 +3851,7 @@ impl<'a> LossPass<'a> {
                 .map(|(lost, found)| release::LostLine {
                     lost: lost.clone(),
                     release: found.or_else(|| self.subject.cloned()),
+                    fix: None,
                 })
                 .collect(),
             word_step_skipped: lines.word_step_skipped.clone(),
@@ -4350,31 +4358,80 @@ fn lacking_lines(check: &release::CompositionCheck, subject: &str) -> Vec<String
 /// The lines that name what `lost`, a member whose lines the subject lost,
 /// lacks ([`release::lost_lines`]), each ending ` (lost in <release>)` with
 /// the release that lost it, or `subject` where that is the subject itself
-/// and no commit yet. The lines are grouped by their release, in the order
-/// each release first loses one. Each text is read from the repository, so
-/// [`release::lost_lines`] escapes it.
+/// and no commit yet; a line of a fix by hand charged to the member ends
+/// ` (a line of the fix by hand of <release>'s adopt <commit>, lost in
+/// <release>)` ([`release::LostLine::fix`]). The lines are grouped by their
+/// release and fix, in the order each first loses one. Each text is read
+/// from the repository, so [`release::lost_lines`] escapes it, and so is
+/// each fix's name, escaped here.
 fn lost_release_lines(lost: &release::LostMember, subject: &str) -> Vec<String> {
-    let mut groups: Vec<(Option<&CommitId>, Vec<Lost>)> = Vec::new();
+    type Group<'l> = (
+        Option<&'l CommitId>,
+        Option<&'l release::LostFix>,
+        Vec<Lost>,
+    );
+    let mut groups: Vec<Group<'_>> = Vec::new();
     for line in &lost.lines {
-        let by = line.release.as_ref();
-        match groups.iter_mut().find(|(at, _)| *at == by) {
-            Some((_, entries)) => entries.push(line.lost.clone()),
-            None => groups.push((by, vec![line.lost.clone()])),
+        let (by, fix) = (line.release.as_ref(), line.fix.as_ref());
+        match groups
+            .iter_mut()
+            .find(|(at, of, _)| *at == by && *of == fix)
+        {
+            Some((.., entries)) => entries.push(line.lost.clone()),
+            None => groups.push((by, fix, vec![line.lost.clone()])),
         }
     }
     let mut lines = Vec::new();
-    for (by, entries) in groups {
+    for (by, fix, entries) in groups {
         let by = by.map_or(subject, CommitId::short);
+        let of = fix.map_or_else(String::new, |fix| {
+            format!(
+                "a line of {}, ",
+                fix_title((&fix.name, &fix.commit), inline_human_text)
+            )
+        });
         lines.extend(
             release::lost_lines(
                 (&entries, &lost.word_step_skipped),
                 release::LOST_LINE_INDENT,
             )
             .into_iter()
-            .map(|line| format!("{line} (lost in {by})")),
+            .map(|line| format!("{line} ({of}lost in {by})")),
         );
     }
     lines
+}
+
+/// What a refusal or a statement says, after `lost`'s member, of the lines
+/// it lost: the write its own lines were read against, where any of its
+/// own lines is lost or no fix's line is charged to it, then, for the
+/// lines of fixes by hand charged to it, `its own commits change lines of`
+/// each such fix ([`fix_title`]), each once. Each name is escaped.
+fn lost_member_reference(lost: &release::LostMember) -> String {
+    let mut fixes: Vec<&release::LostFix> = Vec::new();
+    for fix in lost.lines.iter().filter_map(|line| line.fix.as_ref()) {
+        if !fixes.contains(&fix) {
+            fixes.push(fix);
+        }
+    }
+    let mut said = Vec::new();
+    if fixes.is_empty() || lost.lines.iter().any(|line| line.fix.is_none()) {
+        said.push(lost.reference.as_ref().map_or_else(
+            || "no recorded write lists this member".to_owned(),
+            |reference| release::read_against_text(&reference.write, &reference.release),
+        ));
+    }
+    if !fixes.is_empty() {
+        let titles: Vec<String> = fixes
+            .iter()
+            .map(|fix| fix_title((&fix.name, &fix.commit), inline_human_text))
+            .collect();
+        said.push(format!(
+            "its own commits change lines of {}",
+            titles.join(", ")
+        ));
+    }
+    said.join("; ")
 }
 
 /// The lines of [`refusal_lines`] that name each member of `lost`, which
@@ -4392,11 +4449,11 @@ fn merged_loss_lines(
     let names: Vec<String> = lost
         .iter()
         .map(|lost| {
-            let reference = lost.reference.as_ref().map_or_else(
-                || "no recorded write lists this member".to_owned(),
-                |reference| release::read_against_text(&reference.write, &reference.release),
-            );
-            format!("{} ({reference})", inline_human_text(&lost.member.name))
+            format!(
+                "{} ({})",
+                inline_human_text(&lost.member.name),
+                lost_member_reference(lost)
+            )
         })
         .collect();
     if allowed {
@@ -5574,13 +5631,16 @@ pub(crate) fn keep_recorded_members(held: &[CommitId], evidence: &mut Vec<String
 /// release that lost it. For each path and release, `; lost:
 /// <path>:<line>, <path>:<line> (<member>, <member>: <n> line(s), lost in
 /// <release>)`, a path read whole or a mode named by its path alone, then
-/// `; why lost: <reason>`. One group names every member that lost exactly
-/// those lines of that path in that release, as stacked members do, which
-/// lose the same lines at the same line numbers: the event names each line
-/// once there, and never drops a member or a release. The groups are in the
-/// order each first appears. The release is `created`, the cut's commit,
-/// where it is the cut itself. Empty where no line is lost, or no reason
-/// let a loss through. The event keeps each name and path raw.
+/// `; why lost: <reason>`. Lines of a fix by hand charged to a member
+/// ([`release::LostLine::fix`]) form their own group, `(<member>: <n>
+/// line(s) of the fix by hand of <release>'s adopt <commit>, lost in
+/// <release>)` ([`fix_title`]). One group names every member that lost
+/// exactly those lines of that path in that release, as stacked members do,
+/// which lose the same lines at the same line numbers: the event names each
+/// line once there, and never drops a member or a release. The groups are
+/// in the order each first appears. The release is `created`, the cut's
+/// commit, where it is the cut itself. Empty where no line is lost, or no
+/// reason let a loss through. The event keeps each name and path raw.
 fn lost_event_text<'l>(
     lost: impl IntoIterator<Item = &'l release::LostMember>,
     (reason, created): (Option<&str>, &CommitId),
@@ -5589,27 +5649,29 @@ fn lost_event_text<'l>(
     let Some(reason) = reason else {
         return String::new();
     };
-    // Each path and release, with the lines lost there and the members that
-    // lost exactly those lines.
+    // Each path, release and fix, with the lines lost there and the members
+    // that lost exactly those lines.
     let mut groups: Vec<LostGroup<'_>> = Vec::new();
     for member in lost {
-        // The member's own lines, by path and release.
+        // The member's lines, by path, release and fix.
         let mut parts: Vec<LostGroup<'_>> = Vec::new();
         for line in &member.lines {
             let path = line.lost.path.as_str();
             let by = line.release.as_ref().unwrap_or(created);
+            let fix = line.fix.as_ref();
             let at = line
                 .lost
                 .line
                 .map_or_else(|| path.to_owned(), |number| format!("{path}:{number}"));
             match parts
                 .iter_mut()
-                .find(|part| part.path == path && part.by == by)
+                .find(|part| part.path == path && part.by == by && part.fix == fix)
             {
                 Some(part) => part.lines.push(at),
                 None => parts.push(LostGroup {
                     path,
                     by,
+                    fix,
                     lines: vec![at],
                     members: Vec::new(),
                 }),
@@ -5628,10 +5690,13 @@ fn lost_event_text<'l>(
     }
     let mut text = String::new();
     for group in groups {
+        let of = group.fix.map_or_else(String::new, |fix| {
+            format!(" of {}", fix_title((&fix.name, &fix.commit), str::to_owned))
+        });
         // Writing to a String does not fail.
         let _ = write!(
             text,
-            "; lost: {} ({}: {} line(s), lost in {})",
+            "; lost: {} ({}: {} line(s){of}, lost in {})",
             group.lines.join(", "),
             group.members.join(", "),
             group.lines.len(),
@@ -5650,6 +5715,9 @@ struct LostGroup<'l> {
     path: &'l str,
     /// The release that lost them.
     by: &'l CommitId,
+    /// The fix by hand whose lines they are, where they are no member's own
+    /// ([`release::LostLine::fix`]).
+    fix: Option<&'l release::LostFix>,
     /// Each line, `<path>:<line>`, or the path alone where it was read whole.
     lines: Vec<String>,
     members: Vec<&'l str>,
@@ -5657,9 +5725,12 @@ struct LostGroup<'l> {
 
 impl LostGroup<'_> {
     /// Whether `other` names the same lines of the same path, lost in the
-    /// same release.
+    /// same release, of the same fix or of no fix.
     fn same_lines(&self, other: &Self) -> bool {
-        self.path == other.path && self.by == other.by && self.lines == other.lines
+        self.path == other.path
+            && self.by == other.by
+            && self.fix == other.fix
+            && self.lines == other.lines
     }
 }
 
