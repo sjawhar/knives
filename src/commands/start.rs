@@ -12,6 +12,8 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use anyhow::Context as _;
+
 use crate::bind::Fork;
 use crate::cli::Exit;
 use crate::commands::claim::{
@@ -62,8 +64,9 @@ pub fn new_workspace_path(fork: &Fork<'_>, branch: &BranchName) -> PathBuf {
 /// are: changing `workspaces` moves only workspaces created afterwards, and
 /// every verb that finds an existing workspace (`start` resuming or rebuilding
 /// it, `finish`, the possession check) keeps finding one made under an earlier
-/// root, its directory vanished or not. A record that cannot be read is no
-/// answer, so the configured path stands in.
+/// root, its directory vanished or not. Callers that need a path even when its
+/// record cannot be read use the configured path; an owned shared rebuild
+/// requires a successful native location read before creating anything.
 pub fn workspace_path(fork: &Fork<'_>, branch: &BranchName) -> PathBuf {
     locate_workspace(
         &fork.checkout.path,
@@ -798,9 +801,9 @@ enum Leftovers {
     /// locked one, which cannot be told apart from another machine's live
     /// workspace in a shared store.
     Keep,
-    /// A seized or forced claim, whose `--why` takes the workspace over: forget
-    /// jj's registration of the name, then remove git's of the path, locked or
-    /// not, so the rebuild's `add` can reuse both.
+    /// A rebuild: forget jj's registration of the name and remove Git's
+    /// registration of the path, even when locked. Shared callers defer
+    /// cleanup until their claim write is confirmed.
     Clear,
 }
 
@@ -1140,8 +1143,8 @@ struct OnLedger<'a> {
     shared: &'a SharedFork,
     claim: ClaimRef,
     /// The ledger's claim commit as this `start` read it; `None` where it
-    /// read none. A take, a seize and a restate lease on it, so none lands
-    /// over a claim another machine took or changed since.
+    /// read none. A take, a seize, a restate or an owned rebuild leases its
+    /// write on this commit, so it cannot replace a claim changed meanwhile.
     read: Option<CommitId>,
 }
 
@@ -1421,8 +1424,8 @@ fn unreadable_record_refusal(
     )
 }
 
-/// What a take or a seize does to the workspace once the ledger holds its
-/// claim.
+/// What a take, a seize or an owned shared rebuild does to the workspace once
+/// its claim write is confirmed.
 enum Prepared {
     /// Adopt the directory at the branch's workspace path.
     Adopt,
@@ -1444,9 +1447,9 @@ enum Prepared {
 /// ([`workspace_base`]), and what a vanished workspace left at the path is
 /// judged: something there that is not a directory refuses. For a plain
 /// `start` a locked Git registration refuses, and a prunable one, which git
-/// would prune itself, is removed here ([`clear_leftovers`]); a seize
-/// refuses a workspace of the name that jj recorded at another path, and
-/// clears the rest after its push ([`check_vanished_workspace`]).
+/// would prune itself, is removed here ([`clear_leftovers`]); a seize or an
+/// owned shared rebuild checks the registration without clearing it until
+/// after its push ([`check_vanished_workspace`]).
 fn prepare_workspace(
     context: &StartContext<'_>,
     leftovers: Leftovers,
@@ -1676,15 +1679,10 @@ fn seized_event(
 
 /// [`resume_claim`] on a fork that shares its ledger.
 ///
-/// A claim present only as a local claim stays this machine's own, and
-/// resumes as on a fork that shares no ledger. The ledger's claim resumes
-/// with a `resumed` entry, which the send before exit carries; its holder
-/// saying why again restates it on the ledger instead: a new claim commit
-/// with the new reason, taken when and where and on the machine it was, in
-/// one push with that entry. Either way the state file's copy becomes the
-/// ledger's claim, written where this config home holds none of it or
-/// another (a new config home under this machine's name, or a claim an
-/// older knives took).
+/// A genuine local claim keeps local resume semantics. Existing shared
+/// workspaces keep their recorded location; only a missing workspace whose
+/// shared claim names this identity can be rebuilt. That rebuild must publish
+/// a leased resume before clearing registrations or creating the workspace.
 fn resume_shared(
     context: &mut StartContext<'_>,
     on: &OnLedger<'_>,
@@ -1696,6 +1694,17 @@ fn resume_shared(
         let claim_seen = local.map(|claim| sighting(context, claim)).transpose()?;
         return resume_claim(context, local, claim_seen, possession);
     };
+    if names(held, &context.identity) {
+        let present = context.destination.try_exists().with_context(|| {
+            format!(
+                "could not inspect workspace {}",
+                context.destination.display()
+            )
+        })?;
+        if !present {
+            return rebuild_shared(context, on, held);
+        }
+    }
     let last_seen = claims
         .readable(held, on.machine())
         .then(|| sighting(context, held))
@@ -1741,6 +1750,139 @@ fn resume_shared(
     }
     context.store.save()?;
     println!("{event}\n{line}\n{workspace_notice}");
+    Ok(Exit::Ok)
+}
+
+/// Following a dangling symlink must not turn an occupant into permission to
+/// clear a registration or create a workspace.
+fn require_missing_workspace(destination: &Path) -> anyhow::Result<()> {
+    match std::fs::symlink_metadata(destination) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => anyhow::bail!(
+            "workspace destination {} is occupied by {}; refusing to rebuild it",
+            destination.display(),
+            path_occupant(destination)
+        ),
+        Err(error) => Err(error)
+            .with_context(|| format!("could not inspect workspace {}", destination.display())),
+    }
+}
+
+/// A view cached before a fetch cannot authorize forgetting a registration
+/// another writer added during that fetch.
+fn check_rebuild_workspace(context: &mut StartContext<'_>) -> anyhow::Result<()> {
+    require_missing_workspace(&context.destination)?;
+    context.opened = Repo::open(&context.fork.checkout.path)?;
+    check_vanished_workspace(context)?;
+    require_missing_workspace(&context.destination)
+}
+
+/// Owned resume cannot use seizure's name-only cleanup or its compensation.
+fn rebuild_workspace(
+    context: &StartContext<'_>,
+    prepared: &Prepared,
+    registration: &crate::jj::WorkspaceForgetPreimage,
+) -> anyhow::Result<String> {
+    let shown = inline_human_text(&context.destination.display().to_string());
+    match registration.forget()? {
+        crate::jj::WorkspaceForget::Changed => anyhow::bail!(
+            "workspace {} or its recorded location changed while resuming; refusing to rebuild {shown}",
+            context.workspace
+        ),
+        crate::jj::WorkspaceForget::Forgotten => println!(
+            "forgot workspace {} (its directory at {shown} was gone)",
+            context.workspace
+        ),
+        crate::jj::WorkspaceForget::Absent => {}
+    }
+    match remove_finished_worktree(&context.fork.checkout.path, &context.destination)? {
+        StaleRegistration::Removed => println!(
+            "removed a stale Git worktree registration at {shown} (its directory was gone)"
+        ),
+        StaleRegistration::Occupied => refuse_occupied(context)?,
+        StaleRegistration::None | StaleRegistration::Locked => {}
+    }
+    Ok(format!(
+        "created missing {}",
+        take_workspace(context, prepared)?
+    ))
+}
+
+/// This claim predates the rebuild, so creation or save failure must not use
+/// the compensation that releases newly taken work.
+fn rebuild_shared(
+    context: &mut StartContext<'_>,
+    on: &OnLedger<'_>,
+    held: &Claim,
+) -> anyhow::Result<Exit> {
+    if let Some(recorded) =
+        registered_workspace_path(&context.fork.checkout.path, context.workspace.as_str())?
+    {
+        context.destination = recorded;
+    }
+    check_rebuild_workspace(context)?;
+    let preparation = prepare_workspace(context, Leftovers::Clear)?;
+    check_rebuild_workspace(context)?;
+    let prepared = match preparation {
+        Ok(Prepared::Adopt) => anyhow::bail!(
+            "workspace {} appeared during preparation; refusing to adopt it during a rebuild",
+            context.destination.display()
+        ),
+        Ok(prepared) => prepared,
+        Err(refusal) => {
+            eprintln!("{refusal}");
+            return Ok(Exit::Usage);
+        }
+    };
+    let registration = context
+        .opened
+        .prepare_workspace_forget(&context.workspace, &context.destination)?;
+    let mut record = record_of(held, on.machine());
+    record.place = Some(crate::liveness::this_place());
+    on.machine().clone_into(&mut record.machine);
+    if let Some(why) = context.why {
+        why.clone_into(&mut record.why);
+    }
+    let reason = context.why.unwrap_or(&held.why);
+    let draft = event_draft(context, "resumed".to_owned()).about_claim(
+        Some(ClaimChange::Resumed),
+        Some(reason),
+        None,
+    );
+    let (commit, copy) = match land(context, on, record, &draft) {
+        Ok(landed) => landed,
+        Err(exit) => return Ok(exit),
+    };
+    let created = rebuild_workspace(context, &prepared, &registration);
+    let line = match created {
+        Ok(line) => line,
+        Err(error) => {
+            eprintln!(
+                "resume of {}/{} was recorded on the ledger at {commit}. The workspace \
+                 rebuild at {} did not complete: {}. This start did not release the claim \
+                 or save its state copy.",
+                context.fork.name,
+                context.branch,
+                inline_human_text(&context.destination.display().to_string()),
+                problem_human_text(&format!("{error:#}"))
+            );
+            return Ok(Exit::Incomplete);
+        }
+    };
+    context.store.copy_ledger_claim(copy);
+    if let Err(error) = context.store.save() {
+        eprintln!(
+            "resume of {}/{} was recorded on the ledger at {commit}. Its workspace was \
+             created at {}. Saving its state copy failed: {}. This start did not release \
+             the claim or remove the workspace.",
+            context.fork.name,
+            context.branch,
+            inline_human_text(&context.destination.display().to_string()),
+            problem_human_text(&error.to_string())
+        );
+        return Ok(Exit::Incomplete);
+    }
+    println!("resumed\n{line}\nresume recorded on the ledger at {commit}");
     Ok(Exit::Ok)
 }
 

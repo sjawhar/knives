@@ -1872,6 +1872,7 @@ impl Withdrawal {
             pr: None,
             parents: Vec::new(),
             fix_files: Vec::new(),
+            decided_files: Vec::new(),
             loss_references: Vec::new(),
             claim_change: None,
             claim_change_why: None,
@@ -3169,6 +3170,23 @@ impl CompositionGate<'_> {
         Ok((baseline, fixes))
     }
 
+    /// The release whose decision records may decide a file of a fix by
+    /// hand that a cut recording a commit leaves undecided
+    /// ([`release::apply_decision_records`]): the name `cut NAME --at`
+    /// records ([`Self::record`]), or the fixed release branch, whose cut
+    /// records its publish remote's commit or `--at`'s. `None` on a dated
+    /// line or a series otherwise: a cut knives writes there holds a
+    /// candidate, which is no commit yet.
+    fn decided_release(&self) -> Option<String> {
+        if let Some((name, _)) = self.record {
+            return Some(name.to_owned());
+        }
+        match self.entry.release_scheme() {
+            ReleaseScheme::Fixed(branch) => Some(branch.as_str().to_owned()),
+            ReleaseScheme::Dated | ReleaseScheme::Series(_) => None,
+        }
+    }
+
     /// The records of the baseline in the order the gate's messages name
     /// them, with the record the gate holds, or `None` when the ledger
     /// records neither. A cut names its previous cut first, the composition
@@ -3580,7 +3598,20 @@ fn recorded_composition_check(
             fixes: &gate.fixes,
         },
     )?;
-    for line in &check.stand_ins {
+    // A cut that records a commit reads its release's decision records for
+    // each file it leaves undecided, and only those: no flag lets a cut go
+    // ahead over an undecided fix, and only a record bound to that file's
+    // exact bytes at that commit decides it ([`release::apply_decision_records`]).
+    if let (release::CutSubject::Committed(commit), Some(release)) =
+        (&*subject, gate.decided_release())
+    {
+        let cut = release::DecidableCut {
+            release,
+            commit: (*commit).clone(),
+        };
+        release::apply_decision_records(gate.opened, gate.ledger, cut, &mut check)?;
+    }
+    for line in check.stand_ins.iter().chain(&check.decided) {
         println!("{line}");
     }
     for line in check.supersessions.lines() {
@@ -4034,8 +4065,11 @@ fn uncarried_cut_lines(
 /// with its remedy. If an undecided fix, unread member or unproven drop still
 /// refuses a cut after a loss reason was given, the loss is named without
 /// asking for that reason again. After them, what each member lacks follows
-/// ([`lacking_lines`]). An undecided fix is never stated: no waiver lets the
-/// subject go ahead.
+/// ([`lacking_lines`]). An undecided fix is never stated: no flag lets the
+/// subject go ahead over it. Only a decision record of the release, which
+/// its owner records with evidence (`knives release decide`), bound to that
+/// file's exact bytes at the commit a cut records, decides it, and the file
+/// is then no longer undecided ([`release::apply_decision_records`]).
 fn refusal_lines(
     repo: &RepoName,
     held: HeldRecords<'_>,
@@ -4097,7 +4131,11 @@ fn refusal_lines(
     lines.extend(unread_lines(repo, held, &check.unread));
     lines.extend(unproven_lines(repo, held, &check.unproven));
     lines.extend(fix_lines(repo, held, &check.dropped_fixes, allowed));
-    lines.extend(undecided_lines(repo, held, &check.undecided_fixes));
+    lines.extend(undecided_lines(
+        repo,
+        held,
+        (&check.undecided_fixes, check.decidable.as_ref()),
+    ));
     if !allowed {
         let drops = drop_names(held, check);
         lines.push(refusal_remedy(
@@ -4419,13 +4457,15 @@ fn in_files(shown: &[String]) -> String {
 /// <commit> leaves undecided the fix by hand of <release>'s adopt <commit>,
 /// in <n> file(s): <files>` ([`HeldRecords::refusing`], [`fix_title`],
 /// [`in_files`]), then a line for each file that says why
-/// ([`undecided_line`]). No waiver states one, so there is no statement to
-/// give. The adopt's release and commit and each path are escaped
-/// ([`inline_human_text`]).
+/// ([`undecided_line`]), and how a decision record settles it
+/// ([`decision_remedy`]) at `decidable`, the cut whose commit decision
+/// records may name ([`release::CompositionCheck::decidable`]). No waiver
+/// states one, so there is no statement to give. The adopt's release and
+/// commit and each path are escaped ([`inline_human_text`]).
 fn undecided_lines(
     repo: &RepoName,
     held: HeldRecords<'_>,
-    fixes: &[release::UndecidedFix],
+    (fixes, decidable): (&[release::UndecidedFix], Option<&release::DecidableCut>),
 ) -> Vec<String> {
     let mut lines = Vec::new();
     for fix in fixes {
@@ -4441,10 +4481,78 @@ fn undecided_lines(
             in_files(&paths)
         ));
         for (file, path) in fix.files.iter().zip(&paths) {
-            lines.push(undecided_line(repo, (path, &title), &file.why));
+            lines.push(format!(
+                "{}{}",
+                undecided_line(repo, (path, &title), &file.why),
+                decision_remedy(file, decidable)
+            ));
         }
     }
     lines
+}
+
+/// What follows [`undecided_line`] in a cut's refusal over `file`: how a
+/// decision record settles it at `decidable`, the cut that records a commit
+/// ([`release::apply_decision_records`]). Where that commit holds no one
+/// regular file at the path ([`release::FileAtCut::held`]), no record can
+/// bind its bytes and `decide` would refuse one, so it says that no decision
+/// record can decide it (`; no decision record can decide it, since the file
+/// is not one regular file at <commit>`) and names no command. Otherwise,
+/// where the release's records name the file at that commit with another
+/// SHA-256, that they decide nothing (`; a decision record of <release>
+/// names <path> at <commit> with sha256 <hex>, but the file there has sha256
+/// <hex>, so it decides nothing`); then the command that records one, the
+/// cut's full commit and the path filled in for the owner to copy (`; once a
+/// review rules this file correct, the release owner records that with
+/// `knives release decide <release> --at <commit> --path <path> --evidence
+/// <link>`, …`). A candidate, which is no commit yet (`None`), has no commit
+/// to fill in. The release, a ledger entry's subject, the path and each
+/// SHA-256 are escaped ([`inline_human_text`]), and the release and the path
+/// quoted for the shell inside the command ([`shell_word`]).
+fn decision_remedy(
+    file: &release::UndecidedFile,
+    decidable: Option<&release::DecidableCut>,
+) -> String {
+    let Some(cut) = decidable else {
+        return "; a decision record (`knives release decide`) decides a file only at a commit \
+                that a cut records, and this cut is no commit yet"
+            .to_owned();
+    };
+    let unmatched = match file.at_cut.as_ref() {
+        Some(release::FileAtCut { held: None, .. }) => {
+            return format!(
+                "; no decision record can decide it, since the file is not one regular file at {}",
+                cut.commit.short()
+            );
+        }
+        Some(release::FileAtCut {
+            held: Some(held),
+            recorded,
+        }) if !recorded.is_empty() => {
+            let recorded: Vec<String> = recorded
+                .iter()
+                .map(|sha256| inline_human_text(sha256))
+                .collect();
+            format!(
+                "; a decision record of {} names {} at {} with sha256 {}, but the file there has \
+                 sha256 {}, so it decides nothing",
+                inline_human_text(&cut.release),
+                inline_human_text(&file.path),
+                cut.commit.short(),
+                recorded.join(" or "),
+                inline_human_text(held)
+            )
+        }
+        Some(_) | None => String::new(),
+    };
+    format!(
+        "{unmatched}; once a review rules this file correct, the release owner records that with \
+         `knives release decide {} --at {} --path {} --evidence <link>`, which decides this file \
+         at this commit while it holds these bytes",
+        shell_word(&cut.release),
+        cut.commit.as_str(),
+        shell_word(&file.path)
+    )
 }
 
 /// The line of [`undecided_lines`] for one file, `path`, of the fix by hand
@@ -4453,8 +4561,13 @@ fn undecided_lines(
 /// files that the clean orders of the members' changes give (each `<value>
 /// from <n> clean order(s), such as <order>`, joined by `; `), or the
 /// members that change the file, then that `--allow-drop` does not settle
-/// it. Each member's name, a bookmark read from the repository, is escaped
-/// ([`inline_human_text`]).
+/// it. The cause is the one the reading hit ([`knives::jj::Undecided`]): a
+/// member whose base's line origins a cut cannot prove, a placement of a cut
+/// whose file is not the release's, the bound of either reading, or no clean
+/// order. Each member's name, a bookmark read from the repository, and each
+/// line of a file are escaped ([`inline_human_text`]). An edit's refusal ends
+/// with it; a cut's adds how a decision record settles it
+/// ([`decision_remedy`]).
 pub(crate) fn undecided_line(
     repo: &RepoName,
     (path, title): (&str, &str),
@@ -4483,10 +4596,7 @@ pub(crate) fn undecided_line(
                 shown.join("; "),
             )
         }
-        knives::jj::Undecided::NoCleanOrder(members) => (
-            "its members' changes conflict in every order".to_owned(),
-            names(members),
-        ),
+        knives::jj::Undecided::NoCleanOrder(members) => (NO_CLEAN_ORDER.to_owned(), names(members)),
         knives::jj::Undecided::Bound(members) => (
             format!(
                 "{} members change it, more than the {} whose orders knives reads",
@@ -4495,11 +4605,141 @@ pub(crate) fn undecided_line(
             ),
             names(members),
         ),
+        knives::jj::Undecided::UnprovenOrigin(members, origin) => {
+            (unproven_origin_reason(origin), names(members))
+        }
+        knives::jj::Undecided::Placements(members, placements) => {
+            (placements_reason(placements), names(members))
+        }
+        knives::jj::Undecided::PlacementBound(members, limit) => {
+            let bound = match limit {
+                knives::jj::PlacementLimit::Lines => format!(
+                    "the cut does not read their placements, since a version of the file it \
+                     reads has more than {} lines",
+                    knives::jj::MAX_PLACEMENT_LINES
+                ),
+                knives::jj::PlacementLimit::Steps => format!(
+                    "the cut's proof takes more than the {} steps knives reads",
+                    knives::jj::MAX_PLACEMENT_STEPS
+                ),
+            };
+            (format!("{NO_CLEAN_ORDER}, and {bound}"), names(members))
+        }
     };
     format!(
         "{repo}: {path}: {reason}, so knives cannot read whether this release carries {title}: \
          {found}; --allow-drop does not settle this, since the release may hold that fix"
     )
+}
+
+/// Why no order of an undecided file's members' changes is clean, which
+/// each cut-only cause follows ([`undecided_line`]).
+const NO_CLEAN_ORDER: &str = "its members' changes conflict in every order";
+
+/// Why a cut does not read the placements of a file whose members' line
+/// origins it cannot prove ([`knives::jj::Undecided::UnprovenOrigin`]): the
+/// first such member, its base, and what breaks the proof.
+fn unproven_origin_reason(origin: &knives::jj::UnprovenOrigin) -> String {
+    use knives::jj::OriginGap;
+    let member = inline_human_text(&origin.member);
+    let base = origin
+        .base
+        .as_ref()
+        .map_or_else(String::new, |base| format!(" {}", base.short()));
+    let traced = format!("{member}'s base{base} cannot be traced to the adopt's baseline");
+    let why = match &origin.gap {
+        OriginGap::Automerge => {
+            format!("{traced}, an automerge of its parents that no commit holds")
+        }
+        OriginGap::Rebuilt { write } => format!(
+            "{traced}, the write {} rebuilt on its members, which no commit holds",
+            write.short()
+        ),
+        OriginGap::NoBaseCommit => format!("{member}'s base is not one commit"),
+        OriginGap::FileDiffers { baseline } => format!(
+            "{member}'s base{base} holds a different file from the adopt's baseline {}",
+            baseline.short()
+        ),
+        OriginGap::PathChanges { baseline, at } => format!(
+            "{member}'s base{base} comes from the adopt's baseline {} through {}, which holds a \
+             different file",
+            baseline.short(),
+            at.short()
+        ),
+        OriginGap::NotFromBaseline { baseline, at } if at.as_str().bytes().all(|b| b == b'0') => {
+            format!(
+                "{member}'s base{base} does not descend from the adopt's baseline {}",
+                baseline.short()
+            )
+        }
+        OriginGap::NotFromBaseline { baseline, at } => format!(
+            "{member}'s base{base} comes from {}, which does not descend from the adopt's \
+             baseline {}",
+            at.short(),
+            baseline.short()
+        ),
+        OriginGap::Bound { baseline } => format!(
+            "{member}'s base{base} is more than {} commits from the adopt's baseline {}",
+            knives::jj::MAX_ORIGIN_COMMITS,
+            baseline.short()
+        ),
+    };
+    format!(
+        "{NO_CLEAN_ORDER}, and the cut does not read their placements, since the origins of their \
+         lines are not proved: {why}"
+    )
+}
+
+/// A line of a file as a refusal names it: escaped, between `‹` and `›`,
+/// without its line ending, or marked where it has none.
+fn shown_line(text: &str) -> String {
+    text.strip_suffix('\n').map_or_else(
+        || format!("‹{}› with no line ending", inline_human_text(text)),
+        |body| format!("‹{}›", inline_human_text(body)),
+    )
+}
+
+/// The placements of a cut whose files differ
+/// ([`knives::jj::Undecided::Placements`]): one that gives the release's
+/// file, where the proof reached one, and one that does not, each by the
+/// order in which it applies the members, with the first line where the
+/// second differs. Where both apply the members in one order, that order
+/// gives two files. Where none gives the release's file, that holds only of
+/// a proof that read every placement.
+fn placements_reason(placements: &knives::jj::Placements) -> String {
+    let order = |members: &[String]| -> String {
+        let shown: Vec<String> = members.iter().map(|name| inline_human_text(name)).collect();
+        shown.join(" then ")
+    };
+    let placed = placements.placed.as_deref().map_or_else(
+        || format!("no line {}", placements.line),
+        |text| format!("{} at line {}", shown_line(text), placements.line),
+    );
+    let held = placements
+        .held
+        .as_deref()
+        .map_or_else(|| "no line".to_owned(), shown_line);
+    let differs = format!("has {placed} where this release has {held}");
+    let applying = order(&placements.order);
+    match (&placements.matched, placements.exhaustive) {
+        (Some(matched), _) if *matched == placements.order => format!(
+            "{NO_CLEAN_ORDER}, and one order of them, applying {applying}, gives two files: one is \
+             this release's, and the other {differs}"
+        ),
+        (Some(matched), _) => format!(
+            "{NO_CLEAN_ORDER}, and their placements give different files: one, applying {}, gives \
+             this release's file, and one, applying {applying}, {differs}",
+            order(matched)
+        ),
+        (None, true) => format!(
+            "{NO_CLEAN_ORDER}, and no placement of the fix and their changes gives this release's \
+             file: one, applying {applying}, {differs}"
+        ),
+        (None, false) => format!(
+            "{NO_CLEAN_ORDER}, and their placements do not all give this release's file: one, \
+             applying {applying}, {differs}"
+        ),
+    }
 }
 
 /// The line that closes a refusal of [`uncarried_cut_lines`]: what each
@@ -5101,13 +5341,11 @@ struct CompletedCut<'a> {
     /// in its evidence. An inherited plain record keeps superseded tips
     /// separately in [`Self::loss_references`].
     kept_members: &'a [CommitId],
-    /// The superseded tips whose lines the cut checked: each recorded member
-    /// whose lines a dated or series cut records as lost, or which an inherited
-    /// plain record keeps outside its carrier's current members. No current
-    /// member is a superseded tip, and a current member holds each in its
-    /// history ([`knives::release_model::superseded_tips`]). The event keeps each
-    /// as a loss reference ([`knives::ledger::Entry::loss_references`]), never
-    /// in its evidence. A later reading uses this write as its listing reference.
+    /// Tips and accepted lost members kept so later reads use this write as
+    /// their listing reference instead of charging the same lost lines again.
+    /// A loss reference creates no member, parent, or evidence role; those
+    /// roles may independently name the same commit
+    /// ([`knives::ledger::Entry::loss_references`]).
     loss_references: &'a [CommitId],
     scheme: &'a ReleaseScheme,
     /// The records the cut was held against ([`CompositionGate::held`]), for
@@ -7647,6 +7885,7 @@ mod tests {
                 files: vec![release::UndecidedFile {
                     path: "file.txt".to_owned(),
                     why: knives::jj::Undecided::NoCleanOrder(vec!["feat/a".to_owned()]),
+                    at_cut: None,
                 }],
             }],
             ..CompositionCheck::default()
@@ -7676,6 +7915,293 @@ mod tests {
             !lines
                 .iter()
                 .any(|line| line.contains("re-run with --allow-loss")),
+            "{lines:?}"
+        );
+    }
+
+    /// That the refusal line of `why`, for two members `feat/a` and
+    /// `feat/b`, gives `reason` as the cause the reading hit.
+    fn assert_undecided_reason(why: &knives::jj::Undecided, reason: &str) {
+        let line = undecided_line(
+            &RepoName::new("demo"),
+            ("notes.txt", "the fix by hand of sami's adopt 089da85e4315"),
+            why,
+        );
+        assert_eq!(
+            line,
+            format!(
+                "demo: notes.txt: {reason}, so knives cannot read whether this release carries \
+                 the fix by hand of sami's adopt 089da85e4315: feat/a, feat/b; --allow-drop \
+                 does not settle this, since the release may hold that fix"
+            )
+        );
+    }
+
+    fn two_members() -> Vec<String> {
+        vec!["feat/a".to_owned(), "feat/b".to_owned()]
+    }
+
+    #[test]
+    fn an_undecided_fix_names_the_member_base_whose_origins_are_not_proved() {
+        use knives::jj::{OriginGap, Undecided, UnprovenOrigin};
+        let origin = |base: Option<&str>, gap| {
+            Undecided::UnprovenOrigin(
+                two_members(),
+                UnprovenOrigin {
+                    member: "feat/a".to_owned(),
+                    base: base.map(CommitId::new),
+                    gap,
+                },
+            )
+        };
+        let base = Some("34ab001f5330aaaaaaaa");
+        let baseline = || CommitId::new("b5b2d8d96885bbbbbbbb");
+        let at = || CommitId::new("919c8ff85574cccccccc");
+        let lead = "its members' changes conflict in every order, and the cut does not read their \
+                    placements, since the origins of their lines are not proved";
+        for (why, reason) in [
+            (
+                origin(base, OriginGap::Automerge),
+                "feat/a's base 34ab001f5330 cannot be traced to the adopt's baseline, an \
+                 automerge of its parents that no commit holds",
+            ),
+            (
+                origin(base, OriginGap::Rebuilt { write: at() }),
+                "feat/a's base 34ab001f5330 cannot be traced to the adopt's baseline, the write \
+                 919c8ff85574 rebuilt on its members, which no commit holds",
+            ),
+            (
+                origin(None, OriginGap::NoBaseCommit),
+                "feat/a's base is not one commit",
+            ),
+            (
+                origin(
+                    base,
+                    OriginGap::FileDiffers {
+                        baseline: baseline(),
+                    },
+                ),
+                "feat/a's base 34ab001f5330 holds a different file from the adopt's baseline \
+                 b5b2d8d96885",
+            ),
+            (
+                origin(
+                    base,
+                    OriginGap::PathChanges {
+                        baseline: baseline(),
+                        at: at(),
+                    },
+                ),
+                "feat/a's base 34ab001f5330 comes from the adopt's baseline b5b2d8d96885 \
+                 through 919c8ff85574, which holds a different file",
+            ),
+            (
+                origin(
+                    base,
+                    OriginGap::NotFromBaseline {
+                        baseline: baseline(),
+                        at: at(),
+                    },
+                ),
+                "feat/a's base 34ab001f5330 comes from 919c8ff85574, which does not descend \
+                 from the adopt's baseline b5b2d8d96885",
+            ),
+            (
+                origin(
+                    base,
+                    OriginGap::NotFromBaseline {
+                        baseline: baseline(),
+                        at: CommitId::new("0".repeat(40)),
+                    },
+                ),
+                "feat/a's base 34ab001f5330 does not descend from the adopt's baseline \
+                 b5b2d8d96885",
+            ),
+            (
+                origin(
+                    base,
+                    OriginGap::Bound {
+                        baseline: baseline(),
+                    },
+                ),
+                "feat/a's base 34ab001f5330 is more than 4096 commits from the adopt's \
+                 baseline b5b2d8d96885",
+            ),
+        ] {
+            assert_undecided_reason(&why, &format!("{lead}: {reason}"));
+        }
+    }
+
+    #[test]
+    fn an_undecided_fix_names_differing_placements_the_bound_or_a_conflict() {
+        use knives::jj::{Placements, Undecided};
+        let lead = "its members' changes conflict in every order, and";
+        let placements = |order: &[&str], matched: Option<&[&str]>, exhaustive| {
+            let named = |names: &[&str]| names.iter().map(|&name| name.to_owned()).collect();
+            Undecided::Placements(
+                two_members(),
+                Placements {
+                    order: named(order),
+                    line: 2,
+                    placed: Some("y\n".to_owned()),
+                    held: Some("x".to_owned()),
+                    matched: matched.map(named),
+                    exhaustive,
+                },
+            )
+        };
+        let differs = "has ‹y› at line 2 where this release has ‹x› with no line ending";
+        for (why, reason) in [
+            (
+                placements(&["feat/a", "feat/b"], Some(&["feat/b", "feat/a"]), true),
+                format!(
+                    "their placements give different files: one, applying feat/b then feat/a, \
+                     gives this release's file, and one, applying feat/a then feat/b, {differs}"
+                ),
+            ),
+            (
+                placements(&["feat/a", "feat/b"], Some(&["feat/a", "feat/b"]), true),
+                format!(
+                    "one order of them, applying feat/a then feat/b, gives two files: one is \
+                     this release's, and the other {differs}"
+                ),
+            ),
+            (
+                placements(&["feat/a"], None, true),
+                format!(
+                    "no placement of the fix and their changes gives this release's file: one, \
+                     applying feat/a, {differs}"
+                ),
+            ),
+            (
+                placements(&["feat/a"], None, false),
+                format!(
+                    "their placements do not all give this release's file: one, applying feat/a, \
+                     {differs}"
+                ),
+            ),
+            (
+                Undecided::PlacementBound(two_members(), knives::jj::PlacementLimit::Steps),
+                "the cut's proof takes more than the 4096 steps knives reads".to_owned(),
+            ),
+            (
+                Undecided::PlacementBound(two_members(), knives::jj::PlacementLimit::Lines),
+                "the cut does not read their placements, since a version of the file it reads has \
+                 more than 2048 lines"
+                    .to_owned(),
+            ),
+        ] {
+            assert_undecided_reason(&why, &format!("{lead} {reason}"));
+        }
+        assert_undecided_reason(
+            &Undecided::Placements(
+                two_members(),
+                Placements {
+                    order: vec!["feat/a".to_owned()],
+                    line: 5,
+                    placed: None,
+                    held: Some("foreign\n".to_owned()),
+                    matched: None,
+                    exhaustive: true,
+                },
+            ),
+            &format!(
+                "{lead} no placement of the fix and their changes gives this release's file: one, \
+                 applying feat/a, has no line 5 where this release has ‹foreign›"
+            ),
+        );
+        assert_undecided_reason(
+            &Undecided::NoCleanOrder(two_members()),
+            "its members' changes conflict in every order",
+        );
+    }
+
+    #[test]
+    fn an_undecided_files_refusal_names_the_decision_record_that_settles_it() {
+        use knives::jj::Undecided;
+        let (previous, _) = hostile_recorded_writes();
+        let commit = CommitId::new("abcdef0123456789abcdef0123456789abcdef01");
+        let held = HeldRecords {
+            first: HeldRecord::PreviousCut(&previous),
+            other: None,
+            record: None,
+            past: None,
+            committed: Some(&commit),
+            imported: false,
+        };
+        let fixes = |at_cut| {
+            vec![release::UndecidedFix {
+                name: "integration".to_owned(),
+                commit: CommitId::new("bbbb"),
+                files: vec![release::UndecidedFile {
+                    path: "notes and/file.txt".to_owned(),
+                    why: Undecided::NoCleanOrder(vec!["feat/a".to_owned()]),
+                    at_cut,
+                }],
+            }]
+        };
+        let at_cut = |held: Option<String>, recorded: Vec<String>| {
+            Some(release::FileAtCut { held, recorded })
+        };
+        let decidable = release::DecidableCut {
+            release: "integration".to_owned(),
+            commit: commit.clone(),
+        };
+        let repo = RepoName::new("demo");
+        let cause = "demo: notes and/file.txt: its members' changes conflict in every order, so \
+                     knives cannot read whether this release carries the fix by hand of \
+                     integration's adopt bbbb: feat/a; --allow-drop does not settle this, since \
+                     the release may hold that fix";
+        let remedy = "; once a review rules this file correct, the release owner records that \
+                      with `knives release decide integration --at \
+                      abcdef0123456789abcdef0123456789abcdef01 --path 'notes and/file.txt' \
+                      --evidence <link>`, which decides this file at this commit while it holds \
+                      these bytes";
+
+        // A cut that records a commit, which holds the file as one regular
+        // file: the cause, then the command, with the cut's full commit and
+        // the file filled in.
+        let regular = at_cut(Some("bb".repeat(32)), Vec::new());
+        let lines = undecided_lines(&repo, held, (&fixes(regular), Some(&decidable)));
+        assert_eq!(lines.get(1), Some(&format!("{cause}{remedy}")), "{lines:?}");
+
+        // A record whose SHA-256 is not the file's there: the cause, that the
+        // record decides nothing, then the command.
+        let unmatched = at_cut(Some("bb".repeat(32)), vec!["aa".repeat(32)]);
+        let lines = undecided_lines(&repo, held, (&fixes(unmatched), Some(&decidable)));
+        assert_eq!(
+            lines.get(1),
+            Some(&format!(
+                "{cause}; a decision record of integration names notes and/file.txt at \
+                 abcdef012345 with sha256 {}, but the file there has sha256 {}, so it decides \
+                 nothing{remedy}",
+                "aa".repeat(32),
+                "bb".repeat(32)
+            )),
+            "{lines:?}"
+        );
+
+        // A file that is not one regular file at the cut's commit, named by a
+        // record or not: no record can decide it, so no command that `decide`
+        // would refuse.
+        let not_regular = format!(
+            "{cause}; no decision record can decide it, since the file is not one regular file \
+             at abcdef012345"
+        );
+        for recorded in [Vec::new(), vec!["aa".repeat(32)]] {
+            let absent = at_cut(None, recorded);
+            let lines = undecided_lines(&repo, held, (&fixes(absent), Some(&decidable)));
+            assert_eq!(lines.get(1), Some(&not_regular), "{lines:?}");
+        }
+
+        // A candidate, which is no commit yet: no command to fill in.
+        let lines = undecided_lines(&repo, held, (&fixes(None), None));
+        assert_eq!(
+            lines.get(1),
+            Some(&format!(
+                "{cause}; a decision record (`knives release decide`) decides a file only at a \
+                 commit that a cut records, and this cut is no commit yet"
+            )),
             "{lines:?}"
         );
     }

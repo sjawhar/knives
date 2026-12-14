@@ -9141,10 +9141,10 @@ fn a_fix_by_hand_held_by_a_later_write() -> (Lab, tempfile::TempDir, CommitId, C
 }
 
 /// `packages/coding-agent/CHANGELOG.md` from cybermonklabs/oh-my-pi's
-/// f9f5a05598df cut, b5b2d8d96885 reference and related commits. Each copy
-/// omits the same unrelated example line for the public leak check; the
-/// conflict and the adopt's added lines are unchanged. Hash the resulting
-/// bytes before using them.
+/// f9f5a05598df cut, b5b2d8d96885 reference and related commits, including
+/// the adopt's automerged baseline. Each copy omits the same unrelated
+/// example line for the public leak check. Hash the resulting bytes before
+/// using them.
 fn hand_fix_f9_fixture(name: &str, expected_blob: &str) -> String {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
@@ -9153,6 +9153,7 @@ fn hand_fix_f9_fixture(name: &str, expected_blob: &str) -> String {
         "base" => include_str!("fixtures/hand-fix-f9f5a055/base.md"),
         "member" => include_str!("fixtures/hand-fix-f9f5a055/member.md"),
         "adopt-base" => include_str!("fixtures/hand-fix-f9f5a055/adopt-base.md"),
+        "actual-adopt-base" => include_str!("fixtures/hand-fix-f9f5a055/actual-adopt-base.md"),
         "adopt" => include_str!("fixtures/hand-fix-f9f5a055/adopt.md"),
         "reference" => include_str!("fixtures/hand-fix-f9f5a055/reference.md"),
         "cut" => include_str!("fixtures/hand-fix-f9f5a055/cut.md"),
@@ -9183,44 +9184,47 @@ struct F9History {
     adopt: CommitId,
     reference: CommitId,
     member: CommitId,
+    other_from_base: CommitId,
+    other_from_reference: CommitId,
 }
 
-/// Rebuild the f9f5a055 file history from the fixtures above. Negative
-/// controls remove or add one more line; the commits are synthetic.
-fn hand_fix_f9_case((cut_file, delete_in_adopt): (&str, bool)) -> F9History {
+/// Rebuild the real file values on synthetic commits. The three non-carrier
+/// parents have the same file changes against their bases as the real cut.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the fixture constructs one complete historical release"
+)]
+fn hand_fix_f9_case((cut_file, change_moved_line): (&str, bool)) -> F9History {
     const PATH: &str = "packages/coding-agent/CHANGELOG.md";
-    let mut intermediate = hand_fix_f9_fixture("base", "5784d37ca382edbe0ee29bf9c59f181104a76186");
+    let intermediate = hand_fix_f9_fixture("base", "5784d37ca382edbe0ee29bf9c59f181104a76186");
     let mut member = hand_fix_f9_fixture("member", "1221bac523cf01e4d6975055c1bfb130736727a1");
     let base_file = hand_fix_f9_fixture("adopt-base", "50f188daebf68350f2ad2b7cb0709877403994ee");
-    let mut adopted = hand_fix_f9_fixture("adopt", "ad5a9ba11caa3e3c47edd4d1ff75236f2f52b261");
-    let mut reference =
-        hand_fix_f9_fixture("reference", "ea2ad846fda75d665d4bb2dda7f89d3fa33d2220");
+    let actual_adopt_base = hand_fix_f9_fixture(
+        "actual-adopt-base",
+        "06ffb52da5f220cc0f23753d2833ab4ef71a837e",
+    );
+    let adopted = hand_fix_f9_fixture("adopt", "ad5a9ba11caa3e3c47edd4d1ff75236f2f52b261");
+    let reference = hand_fix_f9_fixture("reference", "ea2ad846fda75d665d4bb2dda7f89d3fa33d2220");
     let actual_cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
     let context = "- Context hooks allocate less memory when processing long conversations without changing their message isolation\n";
     assert_eq!(reference.matches(context).count(), 1);
     assert_eq!(reference.replacen(context, "", 1), actual_cut);
     assert_eq!(git_merge_file(&reference, &base_file, &member).0, Some(1));
-    let mut history_base = base_file.clone();
-    if delete_in_adopt {
-        let deleted = "- Eval-state notices no longer reread compacted message bodies on each context rebuild\n";
-        assert_eq!(adopted.matches(deleted).count(), 1);
-        assert_eq!(reference.matches(deleted).count(), 1);
-        adopted = adopted.replacen(deleted, "", 1);
-        reference = reference.replacen(deleted, "", 1);
-        history_base = history_base.replacen(deleted, "", 1);
-        intermediate = intermediate.replacen(deleted, "", 1);
-        member = member.replacen(deleted, "", 1);
+    if change_moved_line {
+        let old = "`SqlSessionStorage` on PostgreSQL runs every transaction";
+        let new = "`SqlSessionStorage` on PostgreSQL changes every transaction";
+        assert_eq!(member.matches(old).count(), 1);
+        member = member.replacen(old, new, 1);
     }
     let lab = Lab::new();
     lab.jj_work(["new", "-r", "main@origin", "-m", "historical base"]);
     std::fs::create_dir_all(lab.work_path().join("packages/coding-agent")).expect("create path");
-    std::fs::write(lab.work_path().join(PATH), &history_base).expect("write historical base");
+    std::fs::write(lab.work_path().join(PATH), &base_file).expect("write historical base");
     lab.jj_work(["new", "-m", "feat/alpha"]);
     let base =
         CommitId::new(lab.jj_work_output(["log", "--no-graph", "-r", "@-", "-T", "commit_id"]));
-    if delete_in_adopt {
-        std::fs::write(lab.work_path().join(PATH), &base_file).expect("write adopt baseline");
-    }
+    std::fs::write(lab.work_path().join(PATH), &actual_adopt_base)
+        .expect("write actual automerge baseline");
     std::fs::write(lab.work_path().join("alpha.txt"), "alpha\n").expect("write alpha");
     lab.jj_work(["bookmark", "create", "feat/alpha", "-r", "@"]);
     lab.jj_work(["new", "-r", base.as_str(), "-m", "feat/beta"]);
@@ -9266,9 +9270,28 @@ fn hand_fix_f9_case((cut_file, delete_in_adopt): (&str, bool)) -> F9History {
         member_parent.as_str(),
         &[(PATH, &member)],
     );
-    let p2 = compose(&lab, &[a2.as_str(), "feat/gamma"], |work| {
-        std::fs::write(work.join(PATH), cut_file).expect("resolve historical conflict");
-    });
+    // f9's b4881bc02f4e changes this file from 34ab001f5330.
+    // d9788071bf6e has the same file as 34ab001f5330, and
+    // 6919bebfd33e has the same file as its base 919c8ff85574.
+    let other_from_base = commit_on(&lab, "feat/other-base", base.as_str(), "other-base.txt");
+    let other_from_reference = commit_on(
+        &lab,
+        "feat/other-reference",
+        a2.as_str(),
+        "other-reference.txt",
+    );
+    let p2 = compose(
+        &lab,
+        &[
+            a2.as_str(),
+            member.as_str(),
+            other_from_base.as_str(),
+            other_from_reference.as_str(),
+        ],
+        |work| {
+            std::fs::write(work.join(PATH), cut_file).expect("resolve historical conflict");
+        },
+    );
     assert_eq!(publish(&lab), p2);
     F9History {
         lab,
@@ -9278,12 +9301,14 @@ fn hand_fix_f9_case((cut_file, delete_in_adopt): (&str, bool)) -> F9History {
         adopt,
         reference: a2,
         member,
+        other_from_base,
+        other_from_reference,
     }
 }
 
 fn hand_fix_f9_cut(
     cut_file: &str,
-    delete_in_adopt: bool,
+    change_moved_line: bool,
     allow_loss: bool,
 ) -> (
     std::process::Output,
@@ -9297,7 +9322,7 @@ fn hand_fix_f9_cut(
         cut: p2,
         adopt,
         ..
-    } = hand_fix_f9_case((cut_file, delete_in_adopt));
+    } = hand_fix_f9_case((cut_file, change_moved_line));
     let before = entries(&home);
     let mut args = vec!["cut", "--at", p2.as_str()];
     if allow_loss {
@@ -9314,13 +9339,248 @@ fn hand_fix_f9_cut(
 }
 
 #[test]
-fn a_cut_with_the_real_f9f5_resolution_carries_the_adopted_fix() {
+fn the_real_f9f5_cut_refuses_an_unproved_synthetic_baseline() {
     let cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
-    let (output, entries, p2, _) = hand_fix_f9_cut(&cut, false, true);
-    assert!(went_ahead(&output), "{}", both(&output));
+    let (output, _, cut_id, adopt) = hand_fix_f9_cut(&cut, false, true);
+    assert_eq!(output.status.code(), Some(3), "{}", both(&output));
+    assert!(
+        both(&output).contains(&format!("adopt {}", adopt.short())),
+        "{}",
+        both(&output)
+    );
+    let out = both(&output);
+    assert!(out.contains("undecided"), "{out}");
+    // The refusal names the cause it hit: the members' changes conflict in
+    // every order, and the cut does not read their placements, because the
+    // adopt's baseline is the write it replaced rebuilt on its members,
+    // which no commit holds, so the changing member's base has no proved
+    // line origins.
+    assert!(
+        out.contains(
+            "its members' changes conflict in every order, and the cut does not read their \
+             placements, since the origins of their lines are not proved: feat/gamma's base "
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("cannot be traced to the adopt's baseline, the write "),
+        "{out}"
+    );
+    assert!(
+        out.contains(" rebuilt on its members, which no commit holds"),
+        "{out}"
+    );
+    // And: the refusal names the decision record that settles it, with the
+    // cut's full commit and the file filled in.
+    assert!(
+        out.contains(&format!(
+            "`knives release decide integration --at {} --path {F9_PATH} --evidence <link>`",
+            cut_id.as_str()
+        )),
+        "{out}"
+    );
+    assert!(out.contains("--allow-drop does not settle this"), "{out}");
+}
+
+/// A graph-certified hand fix: the adopt inserts `fix` after `a` in
+/// `notes.txt`, the one member deletes `b` from the same base commit, and the
+/// cut holds both. The member base is the adopt's recorded baseline commit,
+/// and no member order merges cleanly. The adopt, the member, the cut and
+/// their shared base.
+fn graph_certified_hand_fix(lab: &Lab) -> [CommitId; 4] {
+    let root = commit_at(lab, "main@origin");
+    let base = commit_files(
+        lab,
+        "proof/base",
+        root.as_str(),
+        &[("notes.txt", "a\nb\nc\nd\n")],
+    );
+    let adopt = commit_files(
+        lab,
+        "proof/adopt",
+        base.as_str(),
+        &[("notes.txt", "a\nfix\nb\nc\nd\n")],
+    );
+    let member = commit_files(
+        lab,
+        "proof/member",
+        base.as_str(),
+        &[("notes.txt", "a\nc\nd\n")],
+    );
+    let held = commit_files(
+        lab,
+        "proof/cut",
+        base.as_str(),
+        &[("notes.txt", "a\nfix\nc\nd\n")],
+    );
+    [adopt, member, held, base]
+}
+
+#[test]
+fn a_graph_certified_member_base_carries_the_unique_hand_fix() {
+    use knives::jj::{self, ReferenceHold, ResolutionBaseline, Undecided};
+    let lab = Lab::new();
+    let [adopt, member, held, base] = graph_certified_hand_fix(&lab);
+    let repo = jj::Repo::open(lab.work_path()).expect("open repo");
+    let members = [("proof/member".to_owned(), member)];
+    let ordinary = repo
+        .reference_hold(
+            &held,
+            (&adopt, &members),
+            ("notes.txt", (&adopt, ResolutionBaseline::Written(&base))),
+        )
+        .expect("read ordinary fix");
+    assert!(
+        matches!(
+            ordinary,
+            ReferenceHold::Undecided(Undecided::NoCleanOrder(_))
+        ),
+        "{ordinary:?}"
+    );
+    let result = repo
+        .cut_reference_hold(
+            &held,
+            (&adopt, &members),
+            ("notes.txt", (&adopt, ResolutionBaseline::Written(&base))),
+        )
+        .expect("read graph-certified fix");
+    assert!(matches!(result, ReferenceHold::Carried), "{result:?}");
+}
+
+/// The cut hold of `notes.txt` where the adopt, each member and the cut are
+/// commits on one base commit, the adopt's recorded baseline, so every
+/// member's origins are graph-certified: `base` there, `adopt` the adopt's
+/// file, `members` each member's file, named `proof/m0`, `proof/m1`, and so
+/// on, and `cut` the cut's.
+fn certified_cut_hold(
+    base: &str,
+    adopt: &str,
+    members: &[&str],
+    cut: &str,
+) -> knives::jj::ReferenceHold {
+    cut_hold_on_one_base((base, adopt, members, cut), false)
+}
+
+/// [`certified_cut_hold`], with the adopt measured against the automerge of
+/// the base commit, which no commit holds, where `automerge` says so.
+fn cut_hold_on_one_base(
+    (base, adopt, members, cut): (&str, &str, &[&str], &str),
+    automerge: bool,
+) -> knives::jj::ReferenceHold {
+    use knives::jj::{self, ResolutionBaseline};
+    let lab = Lab::new();
+    let root = commit_at(&lab, "main@origin");
+    let file = |name: &str, on: &CommitId, text: &str| {
+        commit_files(&lab, name, on.as_str(), &[("notes.txt", text)])
+    };
+    let base = file("proof/base", &root, base);
+    let adopt = file("proof/adopt", &base, adopt);
+    let members: Vec<(String, CommitId)> = members
+        .iter()
+        .enumerate()
+        .map(|(index, text)| {
+            let name = format!("proof/m{index}");
+            let commit = file(&name, &base, text);
+            (name, commit)
+        })
+        .collect();
+    let held = file("proof/cut", &base, cut);
+    let repo = jj::Repo::open(lab.work_path()).expect("open repo");
+    let parents = [base.clone()];
+    let baseline = if automerge {
+        ResolutionBaseline::Automerge(&parents)
+    } else {
+        ResolutionBaseline::Written(&base)
+    };
+    repo.cut_reference_hold(&held, (&adopt, &members), ("notes.txt", (&adopt, baseline)))
+        .expect("read cut on one base")
+}
+
+#[test]
+fn a_cut_reads_the_files_shape_before_member_origins() {
+    use knives::jj::{OriginGap, ReferenceHold, Undecided};
+    // Two members insert a line between the same two lines; a leading NUL
+    // line makes every value binary, which the cut-only proof never reads.
+    let hold = |prefix: &str, automerge: bool| {
+        let with = |text: &str| format!("{prefix}{text}");
+        cut_hold_on_one_base(
+            (
+                &with("a\nb\n"),
+                &with("a\nb\nfix\n"),
+                &[&with("a\nx\nb\n"), &with("a\ny\nb\n")],
+                &with("a\ny\nx\nb\nfix\n"),
+            ),
+            automerge,
+        )
+    };
+    let text_automerge = hold("", true);
+    let ReferenceHold::Undecided(Undecided::UnprovenOrigin(_, origin)) = &text_automerge else {
+        panic!("{text_automerge:?}");
+    };
+    assert_eq!(origin.gap, OriginGap::Automerge, "{text_automerge:?}");
+    for automerge in [true, false] {
+        let binary = hold("\0\n", automerge);
+        assert!(
+            matches!(binary, ReferenceHold::Undecided(Undecided::NoCleanOrder(_))),
+            "automerge {automerge}: {binary:?}"
+        );
+    }
+}
+
+#[test]
+fn a_certified_cut_names_the_cause_of_an_undecided_fix() {
+    use knives::jj::{Placements, ReferenceHold, Undecided};
+    let both = || vec!["proof/m0".to_owned(), "proof/m1".to_owned()];
+    // Two members insert a line between the same two lines. Once `x` is in,
+    // `y` fits on either side of it, so one member order gives two files.
     assert_eq!(
-        entries.last().expect("recorded cut").evidence.first(),
-        Some(&p2.as_str().to_owned())
+        certified_cut_hold(
+            "a\nb\n",
+            "a\nb\nfix\n",
+            &["a\nx\nb\n", "a\ny\nb\n"],
+            "a\ny\nx\nb\nfix\n"
+        ),
+        ReferenceHold::Undecided(Undecided::Placements(
+            both(),
+            Placements {
+                order: both(),
+                line: 2,
+                placed: Some("x\n".to_owned()),
+                held: Some("y\n".to_owned()),
+                matched: Some(both()),
+                exhaustive: false,
+            }
+        ))
+    );
+    // One member, one placement, and a cut line that neither side holds.
+    assert_eq!(
+        certified_cut_hold(
+            "a\nb\nc\nd\n",
+            "a\nfix\nb\nc\nd\n",
+            &["a\nc\nd\n"],
+            "a\nfix\nc\nforeign\nd\n"
+        ),
+        ReferenceHold::Undecided(Undecided::Placements(
+            vec!["proof/m0".to_owned()],
+            Placements {
+                order: vec!["proof/m0".to_owned()],
+                line: 4,
+                placed: Some("d\n".to_owned()),
+                held: Some("foreign\n".to_owned()),
+                matched: None,
+                exhaustive: true,
+            }
+        ))
+    );
+    // Each member deletes the other's context: no placement completes.
+    assert_eq!(
+        certified_cut_hold(
+            "a\nb\nc\nd\n",
+            "a\nfix\nb\nc\nd\n",
+            &["a\nc\nd\n", "a\nb\nd\n"],
+            "a\nfix\nd\n"
+        ),
+        ReferenceHold::Undecided(Undecided::NoCleanOrder(both()))
     );
 }
 
@@ -9354,12 +9614,33 @@ fn the_real_f9f5_resolution_with_an_unrelated_added_line_is_refused() {
 }
 
 #[test]
-fn a_hand_fix_that_also_deleted_a_line_stays_undecided() {
+fn the_real_f9f5_resolution_with_the_moved_block_back_in_its_old_place_is_refused() {
+    let mut cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
+    let first = "- Fixed the browser extension opening multiple connections at startup and reconnecting after saving its browser id, which could make newly opened tabs disappear\n";
+    let last = "- Fixed an attach that Chrome did not answer in time hiding the tab as refused until it navigated\n";
+    let start = cut.find(first).expect("first moved line");
+    let end = cut.find(last).expect("last moved line") + last.len();
+    let moved = cut[start..end].to_owned();
+    cut.replace_range(start..end, "");
+    let old_place = cut.find("\n### Security\n").expect("old block position");
+    cut.insert_str(old_place + 1, &moved);
+    let (output, _, _, adopt) = hand_fix_f9_cut(&cut, false, true);
+    assert_eq!(output.status.code(), Some(3), "{}", both(&output));
+    assert!(
+        both(&output).contains(&format!("adopt {}", adopt.short())),
+        "{}",
+        both(&output)
+    );
+    assert!(both(&output).contains("undecided"), "{}", both(&output));
+}
+
+#[test]
+fn the_real_f9f5_resolution_with_a_member_changing_a_moved_line_is_refused() {
     let cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
-    let deleted =
-        "- Eval-state notices no longer reread compacted message bodies on each context rebuild\n";
-    assert_eq!(cut.matches(deleted).count(), 1);
-    let (output, _, _, adopt) = hand_fix_f9_cut(&cut.replacen(deleted, "", 1), true, true);
+    let old = "`SqlSessionStorage` on PostgreSQL runs every transaction";
+    let new = "`SqlSessionStorage` on PostgreSQL changes every transaction";
+    assert_eq!(cut.matches(old).count(), 1);
+    let (output, _, _, adopt) = hand_fix_f9_cut(&cut.replacen(old, new, 1), true, true);
     assert_eq!(output.status.code(), Some(3), "{}", both(&output));
     assert!(
         both(&output).contains(&format!("adopt {}", adopt.short())),
@@ -9402,6 +9683,449 @@ fn an_undecided_fix_does_not_repeat_a_given_loss_reason() {
     );
 }
 
+/// The f9 case's changelog, the one file of its fix by hand.
+const F9_PATH: &str = "packages/coding-agent/CHANGELOG.md";
+
+/// The review that ruled the f9 cut's changelog correct, as a decision
+/// record's evidence.
+const F9_REVIEW: &str = "dispatch://INFRA-9003/comment/34c4379c-39c0-464b-9827-aac003268c1f";
+
+/// The SHA-256 of `bytes` in lowercase hex, as a decision record gives it,
+/// computed here apart from knives' own.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
+/// `knives release decide integration --at <cut> --path <path> --evidence
+/// <F9_REVIEW>`.
+fn decide(lab: &Lab, home: &tempfile::TempDir, cut: &str, path: &str) -> std::process::Output {
+    knives_release(
+        lab,
+        home,
+        &[
+            "decide",
+            "integration",
+            "--at",
+            cut,
+            "--path",
+            path,
+            "--evidence",
+            F9_REVIEW,
+        ],
+    )
+}
+
+/// `cut --at <the f9 case's cut>` with the reason for its lost lines given,
+/// as [`hand_fix_f9_cut`] runs it.
+fn cut_f9(history: &F9History) -> std::process::Output {
+    knives_release(
+        &history.lab,
+        &history.home,
+        &[
+            "cut",
+            "--at",
+            history.cut.as_str(),
+            "--allow-loss",
+            "the member intentionally deleted the line",
+        ],
+    )
+}
+
+/// The f9 case with its real cut, and its changelog decided at that cut
+/// through `knives release decide`; the decision record it wrote.
+fn decided_f9_case() -> (F9History, knives::ledger::Entry) {
+    let cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
+    let history = hand_fix_f9_case((&cut, false));
+    let before = entries(&history.home);
+    let decided = decide(&history.lab, &history.home, history.cut.as_str(), F9_PATH);
+    assert_eq!(decided.status.code(), Some(0), "{}", both(&decided));
+    let mut after = entries(&history.home);
+    assert_eq!(after.len(), before.len() + 1, "{}", both(&decided));
+    let record = after.pop().expect("the decision record");
+    (history, record)
+}
+
+/// Replace the one decision record of the ledger in `home` with the same
+/// record changed by `change`: written straight into the ledger, as a hand
+/// or another writer may write it, since `decide` computes what it records.
+fn rewrite_decision(home: &tempfile::TempDir, change: impl FnOnce(&mut knives::ledger::Entry)) {
+    let ledger = knives::ledger::Ledger::at(lab::ledger_path(home.path()));
+    let mut decisions = ledger
+        .entry_reads()
+        .expect("list the ledger")
+        .into_iter()
+        .filter_map(|(path, read)| {
+            let entry = read.expect("read an entry");
+            (!entry.decided_files.is_empty()).then_some((path, entry))
+        });
+    let (path, mut record) = decisions.next().expect("a decision record");
+    assert!(decisions.next().is_none(), "one decision record");
+    std::fs::remove_file(path).expect("remove the decision record");
+    change(&mut record);
+    ledger.append(&record).expect("write the changed record");
+}
+
+#[test]
+fn the_real_f9f5_cut_records_with_a_decision_record_for_its_changelog() {
+    // Given: the real f9 case, whose cut leaves its changelog's fix by hand
+    // undecided, and the release owner's decision record for that file at
+    // that cut, written through `knives release decide`.
+    let (history, record) = decided_f9_case();
+    let cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
+    let others = entries(&history.home);
+    let adopt_event = others
+        .iter()
+        .rev()
+        .find(|entry| entry.text.contains("adopted:"))
+        .expect("the adopt's event");
+
+    // Then: the record is a ledger event of the release, by the owner as
+    // every event records them, with the review as its evidence, and it binds
+    // the path whole, the cut's full commit and the SHA-256 of the file's
+    // bytes there.
+    assert_eq!(record.subject.as_deref(), Some("integration"), "{record:?}");
+    assert_eq!(record.kind, knives::ledger::Kind::Event, "{record:?}");
+    assert_eq!(record.owner, adopt_event.owner, "{record:?}");
+    assert_eq!(record.email, adopt_event.email, "{record:?}");
+    assert_eq!(record.evidence, vec![F9_REVIEW.to_owned()], "{record:?}");
+    assert_eq!(history.cut.as_str().len(), 40, "a full commit id");
+    assert_eq!(
+        record.decided_files,
+        vec![knives::ledger::DecidedFile {
+            path: F9_PATH.to_owned(),
+            sha256: sha256_hex(cut.as_bytes()),
+            cut: history.cut.as_str().to_owned(),
+        }],
+        "{record:?}"
+    );
+    assert!(
+        record.parents.is_empty() && record.fix_files.is_empty(),
+        "{record:?}"
+    );
+
+    // When: the cut of that commit runs.
+    let before = entries(&history.home);
+    let output = cut_f9(&history);
+
+    // Then: the record decides the file, the cut says so, and the cut goes
+    // ahead and records the commit.
+    let out = both(&output);
+    assert!(
+        out.contains(&format!(
+            "recorded published composition integration@origin ({}) as the cut",
+            history.cut.short()
+        )),
+        "{out}"
+    );
+    assert!(went_ahead(&output), "{out}");
+    assert!(!out.contains("undecided"), "{out}");
+    assert!(
+        out.contains(&format!(
+            "{F9_PATH}: decided at {} by a decision record",
+            history.cut.short()
+        )),
+        "{out}"
+    );
+    let after = entries(&history.home);
+    assert_eq!(after.len(), before.len() + 1, "{out}");
+    let event = after.last().expect("the cut event");
+    assert!(event.text.starts_with("cut integration as "), "{event:?}");
+    assert_eq!(
+        event.evidence.first().map(String::as_str),
+        Some(history.cut.as_str()),
+        "{event:?}"
+    );
+}
+
+#[test]
+fn a_decision_record_whose_sha256_differs_leaves_the_f9_fix_undecided() {
+    // Given: the f9 case's decision record, its SHA-256 written over by
+    // another file's: the reference's changelog.
+    let (history, _) = decided_f9_case();
+    let cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
+    let reference = hand_fix_f9_fixture("reference", "ea2ad846fda75d665d4bb2dda7f89d3fa33d2220");
+    let wrong = sha256_hex(reference.as_bytes());
+    rewrite_decision(&history.home, |record| {
+        record.decided_files[0].sha256.clone_from(&wrong);
+    });
+
+    // When: the cut runs.
+    let before = entries(&history.home);
+    let output = cut_f9(&history);
+
+    // Then: the fix stays undecided, the cut is refused and records nothing,
+    // and the refusal says that the record's SHA-256 is not the file's.
+    let out = both(&output);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert_eq!(entries(&history.home), before, "{out}");
+    assert!(out.contains("leaves undecided"), "{out}");
+    assert!(
+        out.contains(&format!(
+            "a decision record of integration names {F9_PATH} at {} with sha256 {wrong}, but the \
+             file there has sha256 {}, so it decides nothing",
+            history.cut.short(),
+            sha256_hex(cut.as_bytes())
+        )),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_decision_record_for_another_path_does_not_decide_the_f9_changelog() {
+    // Given: the f9 case's decision record moved to another path, its
+    // commit and SHA-256 those of the changelog at the cut.
+    let (history, _) = decided_f9_case();
+    rewrite_decision(&history.home, |record| {
+        record.decided_files[0].path = "packages/coding-agent/README.md".to_owned();
+    });
+
+    // When: the cut runs.
+    let before = entries(&history.home);
+    let output = cut_f9(&history);
+
+    // Then: the changelog stays undecided and the cut is refused.
+    let out = both(&output);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert_eq!(entries(&history.home), before, "{out}");
+    assert!(out.contains("leaves undecided"), "{out}");
+    assert!(!out.contains("by a decision record"), "{out}");
+    assert!(
+        !out.contains("a decision record of integration names"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_decision_record_for_another_cut_commit_does_not_decide_the_f9_cut() {
+    // Given: the f9 case's decision record moved to another commit, the
+    // reference, its path and SHA-256 those of the changelog at the cut.
+    let (history, _) = decided_f9_case();
+    let reference = history.reference.as_str().to_owned();
+    rewrite_decision(&history.home, |record| {
+        record.decided_files[0].cut.clone_from(&reference);
+    });
+
+    // When: the cut runs.
+    let before = entries(&history.home);
+    let output = cut_f9(&history);
+
+    // Then: the changelog stays undecided and the cut is refused.
+    let out = both(&output);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert_eq!(entries(&history.home), before, "{out}");
+    assert!(out.contains("leaves undecided"), "{out}");
+    assert!(!out.contains("by a decision record"), "{out}");
+}
+
+#[test]
+fn a_decision_record_of_another_release_does_not_decide_the_f9_cut() {
+    // Given: the f9 case's decision record moved to another release, its
+    // commit, path and SHA-256 those of the changelog at the cut.
+    let (history, _) = decided_f9_case();
+    rewrite_decision(&history.home, |record| {
+        record.subject = Some("release/2026-12-01".to_owned());
+    });
+
+    // When: the cut of `integration` runs.
+    let before = entries(&history.home);
+    let output = cut_f9(&history);
+
+    // Then: the changelog stays undecided and the cut is refused: a record
+    // of another release names nothing of this one.
+    let out = both(&output);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert_eq!(entries(&history.home), before, "{out}");
+    assert!(out.contains("leaves undecided"), "{out}");
+    assert!(!out.contains("by a decision record"), "{out}");
+    assert!(
+        !out.contains("a decision record of integration names"),
+        "{out}"
+    );
+}
+
+/// The f9 case composed with `cut_file`, its ledger holding the real case's
+/// decision record, made through `decide` for the real cut's changelog at
+/// the real cut, and that record bound to this case's cut, written straight
+/// into the ledger; the cut of it then, and the SHA-256 of the real cut's
+/// changelog.
+fn f9_variant_with_the_real_decision(cut_file: &str) -> (std::process::Output, String) {
+    let (_real, record) = decided_f9_case();
+    let history = hand_fix_f9_case((cut_file, false));
+    let ledger = knives::ledger::Ledger::at(lab::ledger_path(history.home.path()));
+    ledger
+        .append(&record)
+        .expect("copy the real decision record");
+    let mut rebound = record.clone();
+    rebound.decided_files[0].cut = history.cut.as_str().to_owned();
+    ledger
+        .append(&rebound)
+        .expect("write the record bound to this cut");
+    let output = cut_f9(&history);
+    (output, record.decided_files[0].sha256.clone())
+}
+
+#[test]
+fn the_real_decision_does_not_decide_an_f9_cut_missing_one_adopted_line() {
+    // Given: the INFRA-3368 control whose changelog lacks one line the fix
+    // added, with the real case's decision record.
+    let cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
+    let line = "- Fixed the browser extension opening multiple connections at startup and reconnecting after saving its browser id, which could make newly opened tabs disappear\n";
+    assert_eq!(cut.matches(line).count(), 1);
+
+    // When: its cut runs.
+    let (output, real) = f9_variant_with_the_real_decision(&cut.replacen(line, "", 1));
+
+    // Then: the fix stays undecided, and the record bound to this cut does
+    // not match its bytes.
+    let out = both(&output);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(out.contains("leaves undecided"), "{out}");
+    assert!(!out.contains("by a decision record"), "{out}");
+    assert!(
+        out.contains(&format!(
+            "with sha256 {real}, but the file there has sha256 "
+        )),
+        "{out}"
+    );
+}
+
+#[test]
+fn the_real_decision_does_not_decide_an_f9_cut_with_a_line_from_neither_side() {
+    // Given: the INFRA-3368 control whose changelog holds a line neither
+    // side holds, with the real case's decision record.
+    let mut cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
+    cut.push_str("- A line from neither side.\n");
+
+    // When: its cut runs.
+    let (output, real) = f9_variant_with_the_real_decision(&cut);
+
+    // Then: the fix stays undecided, and the record bound to this cut does
+    // not match its bytes.
+    let out = both(&output);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(out.contains("leaves undecided"), "{out}");
+    assert!(!out.contains("by a decision record"), "{out}");
+    assert!(
+        out.contains(&format!(
+            "with sha256 {real}, but the file there has sha256 "
+        )),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_decision_record_refuses_a_path_that_is_no_regular_file_at_the_commit() {
+    // Given: the f9 case, whose cut holds `packages/coding-agent` as a
+    // directory and no `packages/absent.md`.
+    let cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
+    let history = hand_fix_f9_case((&cut, false));
+    let before = entries(&history.home);
+
+    for path in ["packages/coding-agent", "packages/absent.md"] {
+        // When: a decision record is asked for that path at the cut.
+        let output = decide(&history.lab, &history.home, history.cut.as_str(), path);
+
+        // Then: it is refused, and nothing is recorded.
+        let out = both(&output);
+        assert_eq!(output.status.code(), Some(3), "{path}: {out}");
+        assert!(
+            out.contains(&format!(
+                "refusing to decide {path} at {}: it is not one regular file there",
+                history.cut.short()
+            )),
+            "{path}: {out}"
+        );
+        assert_eq!(entries(&history.home), before, "{path}: {out}");
+    }
+
+    // And: a commit that cannot be read is refused, and so is a name that is
+    // no release of the fork, which is a usage error.
+    let unread = decide(&history.lab, &history.home, "0123456789ab", F9_PATH);
+    assert_eq!(unread.status.code(), Some(3), "{}", both(&unread));
+    assert!(
+        both(&unread).contains("refusing to decide"),
+        "{}",
+        both(&unread)
+    );
+    let foreign = knives_release(
+        &history.lab,
+        &history.home,
+        &[
+            "decide",
+            "feat/gamma",
+            "--at",
+            history.cut.as_str(),
+            "--path",
+            F9_PATH,
+            "--evidence",
+            F9_REVIEW,
+        ],
+    );
+    assert_eq!(foreign.status.code(), Some(2), "{}", both(&foreign));
+    assert!(
+        both(&foreign).contains(
+            "feat/gamma is no release of any series of this fork, whose releases are named \
+             integration"
+        ),
+        "{}",
+        both(&foreign)
+    );
+    assert_eq!(entries(&history.home), before);
+}
+
+fn assert_f9_automerge(
+    repo: &knives::jj::Repo,
+    history: &F9History,
+    members: &[(String, CommitId)],
+) {
+    use knives::jj::{self, OriginGap, ReferenceHold, ResolutionBaseline, Undecided};
+
+    let adopt_members = repo
+        .parent_commits(history.adopt.as_str())
+        .expect("adopt members");
+    let measured = jj::resolution_changes(
+        repo,
+        ResolutionBaseline::Automerge(&adopt_members),
+        &history.adopt,
+    )
+    .expect("measure automerge baseline");
+    let path = "packages/coding-agent/CHANGELOG.md";
+    let actual = hand_fix_f9_fixture(
+        "actual-adopt-base",
+        "06ffb52da5f220cc0f23753d2833ab4ef71a837e",
+    );
+    assert_eq!(
+        measured.baseline.get(path),
+        Some(&vec![actual.into_bytes()])
+    );
+    let carried = repo
+        .cut_reference_hold(
+            &history.cut,
+            (&history.reference, members),
+            (
+                path,
+                (
+                    &history.adopt,
+                    ResolutionBaseline::Automerge(&adopt_members),
+                ),
+            ),
+        )
+        .expect("read actual automerge baseline");
+    // The automerge has no commit, so the cut does not read placements.
+    let ReferenceHold::Undecided(Undecided::UnprovenOrigin(_, origin)) = &carried else {
+        panic!("{carried:?}");
+    };
+    assert_eq!(origin.member, "feat/gamma", "{carried:?}");
+    assert_eq!(origin.gap, OriginGap::Automerge, "{carried:?}");
+}
+
 #[test]
 fn adopt_reference_read_does_not_use_the_cut_only_fix_proof() {
     use knives::commands::release::CutSubject;
@@ -9410,7 +10134,18 @@ fn adopt_reference_read_does_not_use_the_cut_only_fix_proof() {
     let cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
     let history = hand_fix_f9_case((&cut, false));
     let repo = knives::jj::Repo::open(history.lab.work_path()).expect("open fixture");
-    let members = [("feat/gamma".to_owned(), history.member)];
+    let members = [
+        ("feat/gamma".to_owned(), history.member.clone()),
+        (
+            "feat/other-base".to_owned(),
+            history.other_from_base.clone(),
+        ),
+        (
+            "feat/other-reference".to_owned(),
+            history.other_from_reference.clone(),
+        ),
+    ];
+    assert_f9_automerge(&repo, &history, &members);
     let input = (
         "packages/coding-agent/CHANGELOG.md",
         (
@@ -9425,10 +10160,24 @@ fn adopt_reference_read_does_not_use_the_cut_only_fix_proof() {
         matches!(adopt, ReferenceHold::Undecided(Undecided::NoCleanOrder(_))),
         "{adopt:?}"
     );
+    // The cut reads farther than the adopt, and names why it stops: the
+    // member's base holds a different file from the adopt's baseline.
+    let file_differs = |hold: &ReferenceHold| {
+        matches!(
+            hold,
+            ReferenceHold::Undecided(Undecided::UnprovenOrigin(
+                _,
+                jj::UnprovenOrigin {
+                    gap: jj::OriginGap::FileDiffers { .. },
+                    ..
+                }
+            ))
+        )
+    };
     let cut = CutSubject::Committed(&history.cut)
         .reference_hold(&repo, (&history.reference, &members), input)
         .expect("read cut hand-fix hold");
-    assert!(matches!(cut, ReferenceHold::Carried), "{cut:?}");
+    assert!(file_differs(&cut), "{cut:?}");
     let parents = repo
         .parent_commits(history.cut.as_str())
         .expect("cut parents");
@@ -9450,10 +10199,7 @@ fn adopt_reference_read_does_not_use_the_cut_only_fix_proof() {
     let candidate_read = candidate
         .reference_hold((&history.reference, &members), input)
         .expect("read candidate hold");
-    assert!(
-        matches!(candidate_read, ReferenceHold::Carried),
-        "{candidate_read:?}"
-    );
+    assert!(file_differs(&candidate_read), "{candidate_read:?}");
 
     let write = jj::ReleaseWrite {
         source: Some(&history.cut),
@@ -9489,42 +10235,35 @@ fn a_cut_with_an_unexpected_executable_mode_is_not_proved() {
     use std::os::unix::fs::PermissionsExt as _;
 
     use knives::jj::{ReferenceHold, ResolutionBaseline, Undecided};
-    const PATH: &str = "packages/coding-agent/CHANGELOG.md";
-    let cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
-    let history = hand_fix_f9_case((&cut, false));
-    let members = [("feat/gamma".to_owned(), history.member)];
-    let input = (
-        PATH,
-        (
-            &history.adopt,
-            ResolutionBaseline::Written(&history.before_adopt),
-        ),
-    );
-    let repo = knives::jj::Repo::open(history.lab.work_path()).expect("open fixture");
-    assert!(matches!(
-        repo.cut_reference_hold(&history.cut, (&history.reference, &members), input),
-        Ok(ReferenceHold::Carried)
-    ));
-    history
-        .lab
-        .jj_work(["new", "-r", history.cut.as_str(), "-m", "different mode"]);
+    const PATH: &str = "notes.txt";
+    let lab = Lab::new();
+    let [adopt, member, held, base] = graph_certified_hand_fix(&lab);
+    let members = [("proof/member".to_owned(), member)];
+    let input = (PATH, (&adopt, ResolutionBaseline::Written(&base)));
+    let repo = knives::jj::Repo::open(lab.work_path()).expect("open fixture");
+    let carried = repo
+        .cut_reference_hold(&held, (&adopt, &members), input)
+        .expect("read same-mode cut");
+    assert!(matches!(carried, ReferenceHold::Carried), "{carried:?}");
+    lab.jj_work(["new", "-r", held.as_str(), "-m", "different mode"]);
     std::fs::set_permissions(
-        history.lab.work_path().join(PATH),
+        lab.work_path().join(PATH),
         std::fs::Permissions::from_mode(0o755),
     )
     .expect("change executable bit");
-    history
-        .lab
-        .jj_work(["bookmark", "create", "mode-fixture", "-r", "@"]);
-    history.lab.jj_work(["new", "-r", "main@origin"]);
-    let mode_cut = commit_at(&history.lab, "mode-fixture");
-    let repo = knives::jj::Repo::open(history.lab.work_path()).expect("reopen fixture");
-    let held = repo
-        .cut_reference_hold(&mode_cut, (&history.reference, &members), input)
+    lab.jj_work(["bookmark", "create", "mode-fixture", "-r", "@"]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let mode_cut = commit_at(&lab, "mode-fixture");
+    let repo = knives::jj::Repo::open(lab.work_path()).expect("reopen fixture");
+    let changed = repo
+        .cut_reference_hold(&mode_cut, (&adopt, &members), input)
         .expect("read changed mode");
     assert!(
-        matches!(held, ReferenceHold::Undecided(Undecided::NoCleanOrder(_))),
-        "{held:?}"
+        matches!(
+            changed,
+            ReferenceHold::Undecided(Undecided::NoCleanOrder(_))
+        ),
+        "{changed:?}"
     );
 }
 

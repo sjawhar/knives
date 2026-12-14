@@ -2,7 +2,8 @@
 //!
 //! Names the configured trunk even when it is `dev`, treats a fixed release
 //! branch as a release rather than a branch, hides a divergent configured trunk
-//! bookmark and flags a branch whose tip is divergent.
+//! bookmark, flags a branch whose tip is divergent, and reads the convention
+//! files from upstream's trunk, the tree a pull request is opened against.
 
 #![allow(
     clippy::expect_used,
@@ -124,4 +125,70 @@ fn preflight_flags_a_branch_whose_tip_is_divergent() {
         states.iter().any(|state| state.divergent),
         "a branch whose tip is divergent must be reported as divergent, got {states:#?}"
     );
+}
+
+/// A config home whose registry names the lab's fork `demo`, with `extra`
+/// lines appended to its entry.
+fn registry_home(lab: &lab::Lab, extra: &str) -> tempfile::TempDir {
+    let home = tempfile::tempdir().expect("create config home");
+    std::fs::write(
+        home.path().join("repos.toml"),
+        format!(
+            "[repos.demo]\nupstream = \"{}\"\norigin = \"https://forge.invalid/acme/work.git\"\n{extra}",
+            lab.upstream.display(),
+        ),
+    )
+    .expect("write registry");
+    home
+}
+
+fn preflight_text(lab: &lab::Lab, home: &tempfile::TempDir) -> String {
+    String::from_utf8_lossy(&lab::knives(lab, home, &["--text", "preflight", "demo"]).stdout)
+        .into_owned()
+}
+
+#[test]
+fn preflight_reads_convention_files_from_upstreams_trunk_not_the_checkout() {
+    // Given: upstream's trunk carries AGENTS.md, which the checkout's working
+    // copy, still on an older commit, does not; and the working copy holds a
+    // CONTRIBUTING.md that upstream's trunk does not.
+    let lab = lab::Lab::new();
+    lab.upstream_trunk_file("AGENTS.md", "# Rules\n");
+    std::fs::write(lab.work_path().join("CONTRIBUTING.md"), "local notes\n")
+        .expect("write a local file");
+    assert!(!lab.work_path().join("AGENTS.md").exists());
+    let home = registry_home(&lab, "");
+
+    // When: preflight reports the convention files.
+    let out = preflight_text(&lab, &home);
+
+    // Then: it names the tree it read, finds upstream's AGENTS.md, and does not
+    // count the checkout's own file as upstream's policy.
+    assert!(
+        out.contains("demo: convention files on main@upstream"),
+        "{out}"
+    );
+    assert!(
+        out.contains("  AGENTS.md: present, not seen before, read it"),
+        "{out}"
+    );
+    assert!(out.contains("  CONTRIBUTING.md: absent"), "{out}");
+}
+
+#[test]
+fn preflight_reports_unread_convention_files_as_a_problem_not_as_absent() {
+    // Given: a registry whose trunk does not resolve in the checkout.
+    let lab = lab::Lab::new();
+    let home = registry_home(&lab, "base = \"missing\"\n");
+
+    // When: preflight reports the convention files.
+    let out = preflight_text(&lab, &home);
+
+    // Then: it says it could not read them, rather than calling them absent,
+    // which an agent would read as "this project states no rules".
+    assert!(
+        out.contains("! convention files unread at missing@upstream:"),
+        "{out}"
+    );
+    assert!(!out.contains("AGENTS.md: absent"), "{out}");
 }

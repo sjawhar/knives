@@ -6344,8 +6344,20 @@ pub struct CompositionCheck {
     /// proof does not carry it; their clean orders give different files; or
     /// more members than knives orders change it. The subject may hold the fix,
     /// so none is a drop: it refuses the subject whatever `--allow-drop`
-    /// names or `--allow-loss` gives, and nothing states or records it.
+    /// names or `--allow-loss` gives, and nothing states or records it. Only
+    /// a decision record of the release, bound to the file's exact bytes at
+    /// the commit a cut records, takes a file out of it
+    /// ([`apply_decision_records`]).
     pub undecided_fixes: Vec<UndecidedFix>,
+    /// The cut whose undecided files a decision record may decide, where the
+    /// cut records a commit ([`apply_decision_records`]): what a refusal
+    /// over an undecided file fills `knives release decide` in with. `None`
+    /// for a candidate, which is no commit yet, and for every check that is
+    /// not a cut's.
+    pub decidable: Option<DecidableCut>,
+    /// One line for each file of a fix by hand that a decision record
+    /// decided ([`apply_decision_records`]), for the cut to print.
+    pub decided: Vec<String>,
     /// Each `adopt` of a release of the series whose commit this repository
     /// does not hold ([`CompositionDelta::absent`]): nothing here can tell
     /// what its fix by hand changed, so it holds nothing and refuses
@@ -6448,6 +6460,151 @@ pub struct UndecidedFile {
     /// Why, with the members that change the file, each by its name
     /// ([`release_member_name`]).
     pub why: jj::Undecided,
+    /// What the commit a cut records holds at this file, and the decision
+    /// records of the release that name the file there and decide nothing
+    /// ([`apply_decision_records`]); `None` where the cut records no commit,
+    /// as for a candidate, and for every check that is not a cut's.
+    pub at_cut: Option<FileAtCut>,
+}
+
+/// An undecided file as the commit a cut records holds it, with the decision
+/// records of the cut's release that name it at that commit, none of whose
+/// SHA-256 is the file's there ([`UndecidedFile::at_cut`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileAtCut {
+    /// The SHA-256 of the file's bytes at the cut's commit; `None` where the
+    /// commit holds no one regular file there (absent, a symlink, a
+    /// directory, a conflict), which no decision record can bind.
+    pub held: Option<String>,
+    /// Each SHA-256 that the records naming the file at that commit give,
+    /// once, in the ledger's order; empty where no record names it.
+    pub recorded: Vec<String>,
+}
+
+/// A cut that records a commit, whose undecided files a decision record may
+/// decide ([`apply_decision_records`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecidableCut {
+    /// The release the cut records, the subject of its decision records.
+    pub release: String,
+    /// The commit the cut records, whole.
+    pub commit: CommitId,
+}
+
+/// The SHA-256 of `bytes` in lowercase hex, as a decision record gives a
+/// file's ([`crate::ledger::DecidedFile::sha256`]).
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    let digest: [u8; 32] = sha2::Sha256::digest(bytes).into();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Decide by `ledger`'s decision records each file of `check`'s undecided
+/// fixes by hand ([`CompositionCheck::undecided_fixes`]) that `cut` leaves
+/// undecided, whatever the cause ([`jj::Undecided`]).
+///
+/// A file is decided, read as carried, only where an event of `ledger`
+/// whose subject is `cut`'s release holds a decided file
+/// ([`crate::ledger::DecidedFile`]) that names exactly `cut`'s full commit
+/// and exactly that path, and the SHA-256 of the file's bytes at that commit
+/// is the record's. It leaves `check`'s undecided fixes without that file,
+/// and a line in [`CompositionCheck::decided`] that says so. Each file that
+/// stays undecided keeps what the commit holds there and the SHA-256 of
+/// each record that names it there ([`UndecidedFile::at_cut`]): a record
+/// with another SHA-256 decides nothing, and nor does any record where the
+/// commit holds no one regular file. Nothing else in `check` changes: a
+/// lacked file of a fix, a member, a loss and every other file read as
+/// before, and a record of another release, another commit or another path
+/// decides nothing. `check` keeps `cut` ([`CompositionCheck::decidable`]),
+/// which a refusal over a file still undecided fills `knives release
+/// decide` in with. Only a cut that records a commit reads decision
+/// records: never a candidate, an `adopt` or an edit.
+pub fn apply_decision_records(
+    repo: &Repo,
+    ledger: &[Entry],
+    cut: DecidableCut,
+    check: &mut CompositionCheck,
+) -> Result<(), jj::JjError> {
+    let records: Vec<(&Entry, &crate::ledger::DecidedFile)> = ledger
+        .iter()
+        .filter(|entry| {
+            entry.kind.is_event() && entry.subject.as_deref() == Some(cut.release.as_str())
+        })
+        .flat_map(|entry| entry.decided_files.iter().map(move |file| (entry, file)))
+        .filter(|(_, file)| file.cut == cut.commit.as_str())
+        .collect();
+    for fix in &mut check.undecided_fixes {
+        let mut undecided = Vec::new();
+        for mut file in std::mem::take(&mut fix.files) {
+            let held = repo
+                .file_bytes(&cut.commit, &file.path)?
+                .map(|bytes| sha256_hex(&bytes));
+            let named: Vec<&(&Entry, &crate::ledger::DecidedFile)> = records
+                .iter()
+                .filter(|(_, record)| record.path == file.path)
+                .collect();
+            let matched = named
+                .iter()
+                .find(|(_, record)| held.as_deref() == Some(record.sha256.as_str()));
+            if let Some((entry, record)) = matched {
+                check
+                    .decided
+                    .push(decided_line((&cut, fix), (entry, record)));
+                continue;
+            }
+            let mut recorded: Vec<String> = Vec::new();
+            for (_, record) in &named {
+                if !recorded.contains(&record.sha256) {
+                    recorded.push(record.sha256.clone());
+                }
+            }
+            file.at_cut = Some(FileAtCut { held, recorded });
+            undecided.push(file);
+        }
+        fix.files = undecided;
+    }
+    check.undecided_fixes.retain(|fix| !fix.files.is_empty());
+    check.decidable = Some(cut);
+    Ok(())
+}
+
+/// The line of [`CompositionCheck::decided`] for `record`, the decided file
+/// of `entry` that decided a file of `fix` at `cut`: `  <path>: decided at
+/// <commit> by a decision record of <release> (<owner>, <ts>; evidence
+/// <evidence>): sha256 <hex> is the file's there, so the cut reads the fix
+/// by hand of <fix release>'s adopt <fix commit> as carried there`, where
+/// `<commit>` is the cut's, short, `<release>` the cut's release,
+/// `<evidence>` the record's evidence joined by `, `, and `<fix release>`
+/// and `<fix commit>` the adopt's release and commit, short. Every value is
+/// the ledger's or the repository's, so each is escaped
+/// ([`inline_human_text`]).
+fn decided_line(
+    (cut, fix): (&DecidableCut, &UndecidedFix),
+    (entry, record): (&Entry, &crate::ledger::DecidedFile),
+) -> String {
+    let evidence: Vec<String> = entry
+        .evidence
+        .iter()
+        .map(|item| inline_human_text(item))
+        .collect();
+    format!(
+        "  {}: decided at {} by a decision record of {} ({}, {}; evidence {}): sha256 {} is the \
+         file's there, so the cut reads the fix by hand of {}'s adopt {} as carried there",
+        inline_human_text(&record.path),
+        cut.commit.short(),
+        inline_human_text(&cut.release),
+        inline_human_text(&entry.owner),
+        inline_human_text(&entry.ts),
+        evidence.join(", "),
+        inline_human_text(&record.sha256),
+        inline_human_text(&fix.name),
+        inline_human_text(fix.commit.short()),
+    )
 }
 
 /// An `adopt` of a release of the series whose commit this repository does
@@ -7725,11 +7882,10 @@ struct FixLacks {
 /// file exactly, and it does not touch the fix's lines, read against that
 /// baseline file ([`crate::own_lines::touches_change`]): the fix's lines in
 /// the subject are then the baseline's own, reverted whole. Otherwise the
-/// cut-specific reader can prove an insertion-only fix carried when uniquely
-/// placed deletion-only member changes give the subject's exact file. Without
-/// that proof, a member that touches the fix's lines, or two or more members
-/// that change the file, leave it undecided: their net changes can cancel,
-/// whether or not one is built on another. Where no order is clean and
+/// cut-specific reader may prove the fix carried by enumerating contextual
+/// placements and member orders, after graph evidence proves each member
+/// base's origin. Every result must be the subject's exact file. Where no
+/// order is clean and
 /// neither proof decides the file, where two clean orders give different files,
 /// or where more than [`jj::MAX_ORDERED_MEMBERS`] members change it, the file
 /// is undecided:
@@ -7776,7 +7932,11 @@ fn fix_lacks(
             jj::ReferenceHold::Lacked => lacks.lacked.push(file.clone()),
             jj::ReferenceHold::Undecided(why) => {
                 let path = file.path.clone();
-                lacks.undecided.push(UndecidedFile { path, why });
+                lacks.undecided.push(UndecidedFile {
+                    path,
+                    why,
+                    at_cut: None,
+                });
             }
         }
     }
@@ -7917,6 +8077,7 @@ mod cut_tests {
             pr: None,
             parents: Vec::new(),
             fix_files: Vec::new(),
+            decided_files: Vec::new(),
             loss_references: Vec::new(),
             claim_change: None,
             claim_change_why: None,

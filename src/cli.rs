@@ -291,10 +291,12 @@ pub enum Command {
     },
     /// Pre-contribution facts for a repo. Reports; does not judge.
     ///
-    /// It reads each convention file in the checkout (`AGENTS.md`,
-    /// `CONTRIBUTING.md`, and the pull request template under `.github/`) and
-    /// records its digest in the state file, so a later run says whether the file
-    /// changed since it was last seen.
+    /// It reads each convention file (`AGENTS.md`, `CONTRIBUTING.md`, and the
+    /// pull request template under `.github/`) at upstream's trunk,
+    /// `<trunk>@upstream`, the tree a pull request is opened against, never in
+    /// the checkout's working copy. It records each file's digest in the state
+    /// file, so a later run says whether the file changed since it was last
+    /// seen. A trunk it cannot read is a problem (exit 3), not an absent file.
     Preflight {
         /// Registry name. Defaults to the repo you are standing in.
         repo: Option<String>,
@@ -379,9 +381,15 @@ pub enum Command {
     /// off the root commit, not on a release commit, and its line says so.
     ///
     /// A `--why` from the claim's own holder replaces the reason on the claim,
-    /// from inside the workspace or outside it. The claim keeps the time and the
-    /// place it was taken, and a `start` with no `--why` keeps the reason it
-    /// already carries.
+    /// from inside the workspace or outside it. An ordinary resume keeps the
+    /// time it was taken. Without `--why`, it keeps the reason too.
+    ///
+    /// An ordinary start whose non-anonymous owner name and kind match the
+    /// shared claim rebuilds a genuinely missing workspace on the member's
+    /// intended source. It records a resume, not a takeover, and updates the
+    /// claim's place and machine.
+    /// Existing-workspace and local-only resumes keep their original location.
+    /// An occupied or unreadable destination is not a missing workspace.
     ///
     /// The claim's owner is the first of `KNIVES_OWNER`, `CLAUDE_CODE_SESSION_ID`,
     /// `OMP_SESSION_ID` and `PI_SESSION_ID` that is set and not blank, of kind
@@ -406,9 +414,15 @@ pub enum Command {
     ///
     /// On a fork whose `repos.toml` entry names a `ledger`, the claim is a ref on
     /// that ledger's remote, so it holds on every machine that shares the ledger.
-    /// `start` reads it before it decides, and pushes the claim before it opens the
-    /// workspace. When it cannot read the claim or push it, it records no claim,
-    /// opens no workspace and exits 3.
+    /// `start` reads it before it decides, and leases a claim write on that exact
+    /// read before creating a workspace. A failed transport read or unsuccessful
+    /// claim publication creates no workspace or successful state copy. An
+    /// unreadable held record or a lease lost to another owner exits 2; other
+    /// read/publication failures, including unknown push outcomes, exit 3.
+    ///
+    /// After an owned rebuild's resume write is confirmed, a creation or state
+    /// save failure exits 3 without this start releasing the claim or removing
+    /// a created workspace. Another writer may have changed the claim again.
     ///
     /// Also states the fork's `immutable_heads()` — jj's trunk and tags, the
     /// trunk by name on every knives remote, the release branch where it is
@@ -424,8 +438,8 @@ pub enum Command {
         #[arg(long)]
         repo: Option<String>,
         /// What you are doing and why. A claim nobody can read is noise.
-        /// Defaults to `started work`, and replaces the reason on a claim you
-        /// hold.
+        /// Defaults to `started work` for a new claim. Replaces the reason on
+        /// a claim you hold; omit it to keep that claim's reason on resume.
         #[arg(long)]
         why: Option<String>,
         /// Replace an existing claim. Requires a new reason for the ledger.
@@ -1273,6 +1287,49 @@ pub enum ReleaseAction {
         /// beyond the baseline's conflicts.
         #[arg(long, value_name = "REASON", value_parser = reason_text)]
         allow_loss: Option<String>,
+    },
+    /// Record the release owner's decision that one file of one cut commit
+    /// carries the fixes by hand that the cut leaves undecided there.
+    ///
+    /// A cut that cannot read whether it carries a fix by hand at a file
+    /// leaves the file undecided and refuses, and no flag lets it go ahead
+    /// (`--allow-drop` and `--allow-loss` do not). Once a review rules the
+    /// file correct, its owner records that here: one ledger event of
+    /// RELEASE, with the owner and email as every event records them, the
+    /// review as its evidence, and the file bound by its path, whole, the
+    /// full commit id of COMMIT and the SHA-256 of the file's exact bytes at
+    /// COMMIT, which knives reads from the commit itself (the event's
+    /// `decided_files`; an older knives ignores it). Where COMMIT cannot be
+    /// read, or PATH is not one resolved regular file there (absent, a
+    /// directory, a symlink or a conflict), it refuses (exit 3) and writes
+    /// nothing; a RELEASE that is no release of the fork is a usage error
+    /// (exit 2).
+    ///
+    /// A cut of RELEASE at exactly COMMIT that leaves the file undecided,
+    /// for any cause, then reads it as carried, and only while the file's
+    /// bytes there have that SHA-256: a record whose SHA-256 is not the
+    /// file's decides nothing, and the refusal says so. Nothing else
+    /// changes: a file the cut lacks stays lacked, and a record decides no
+    /// other file, no other commit and no other release, and nothing for an
+    /// `adopt` or an edit. The undecided refusal of a cut that records a
+    /// commit gives this command with its commit and file filled in, where
+    /// the commit holds the file as one regular file. It writes no commit and
+    /// moves no bookmark; like every release write, it pulls the ledger first
+    /// and writes under the fork's lock.
+    Decide {
+        /// The release the cut records: its dated release name, or the
+        /// configured fixed release branch.
+        release: String,
+        /// The cut's commit; the record keeps its full commit id.
+        #[arg(long, value_name = "COMMIT")]
+        at: String,
+        /// The file, a repository path, `/`-separated.
+        #[arg(long, value_name = "PATH")]
+        path: String,
+        /// A link to the review that rules the file correct: the record's
+        /// evidence. It must not be blank.
+        #[arg(long, value_name = "LINK", value_parser = evidence_token)]
+        evidence: String,
     },
     /// The release's parents, or whether a revision's content is carried.
     ///

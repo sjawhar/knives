@@ -3,11 +3,12 @@
 //! Dispatch, the repository selection every command shares, and the report
 //! verbs whose work is gather, exit code, render: `status`, `sync`, `audit`,
 //! `consumers`, `pushed`, `pr`, `preflight`. The verbs that write — a cut, a
-//! rebase, a membership edit, a hand resolution adopted, a branch handed back,
-//! a dependency stated — each own a module here: [`release_cut`],
-//! [`release_rebase`], [`release_edit`], [`release_adopt`], [`branch_verbs`],
-//! [`depends`]; the release's content reports are [`release_carries`]. Every
-//! command returns an [`Exit`], so the match stays a table.
+//! rebase, a membership edit, a hand resolution adopted, a file decided at a
+//! cut, a branch handed back, a dependency stated — each own a module here:
+//! [`release_cut`], [`release_rebase`], [`release_edit`], [`release_adopt`],
+//! [`release_decide`], [`branch_verbs`], [`depends`]; the release's content
+//! reports are [`release_carries`]. Every command returns an [`Exit`], so the
+//! match stays a table.
 
 #![allow(
     clippy::redundant_pub_crate,
@@ -20,6 +21,7 @@ mod ground;
 mod release_adopt;
 mod release_carries;
 mod release_cut;
+mod release_decide;
 mod release_edit;
 mod release_rebase;
 mod release_recording;
@@ -45,6 +47,7 @@ use knives::store::{ForkLock, Store, StoreError, SyncLock, default_state_path};
 use release_adopt::run_release_adopt;
 use release_carries::{run_release_census, run_release_members, run_revision_carries};
 use release_cut::{ReleaseInvocation, run_reap, run_release};
+use release_decide::run_release_decide;
 use release_edit::{ReleaseEdit, run_release_edit};
 use release_rebase::run_rebase;
 
@@ -557,7 +560,9 @@ fn run_audit(
 /// write's ref push, then takes it again and repeats its checks under it
 /// before moving bookmarks or appending its events, and holds it until its
 /// last write.
-/// A plan and `members` write nothing and take no lock.
+/// `decide` records no write: it pulls the ledger, then takes the lock for
+/// the commit it reads and the one event it appends. A plan and `members`
+/// write nothing and take no lock.
 #[allow(
     clippy::too_many_arguments,
     reason = "the fork, the action, the extra consumers, the output format and the cwd binding are independent inputs"
@@ -678,6 +683,12 @@ fn dispatch_release(
             (reference.as_deref(), why.as_deref(), allow_loss.as_deref()),
             bound,
         ),
+        Some(ReleaseAction::Decide {
+            release,
+            at,
+            path,
+            evidence,
+        }) => run_release_decide(fork, (&release, &at, &path, &evidence), bound),
     }
 }
 
