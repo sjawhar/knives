@@ -1011,7 +1011,10 @@ pub(crate) fn correction_fixture() -> (History, CommitId, CommitId) {
         restore_trunk: true,
         ..FixtureShape::default()
     });
-    history.record();
+    // M1 puts the trunk's `sensitive.txt` line back over P1's fix by hand:
+    // a loss of the fix's line, which the record names and `--allow-loss`
+    // records.
+    history.record_losing_fix_lines(&[("sensitive.txt", "predecessor line", M1)]);
     lab::edit_by_hand(
         &history.lab,
         RELEASE,
@@ -1566,7 +1569,9 @@ pub(crate) fn ordinary_event_and_note_writers() {
 
 pub(crate) fn unpinned_carriage_and_release_rebase() {
     let history = super::fixture_with_member_fix(false, true);
-    let event = history.record();
+    // M2 changes P1's `fix.txt` line: a loss of the fix's line, which the
+    // record names and `--allow-loss` records.
+    let event = history.record_losing_fix_lines(&[("fix.txt", "predecessor retained fix", M2)]);
     let path = entry_file(history.home.path(), &event);
     let bytes = std::fs::read(&path).expect("actual Historical bytes");
     // M1's unpinned delta includes P1's fix, which M2 changed.

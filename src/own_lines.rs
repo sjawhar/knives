@@ -224,7 +224,7 @@ impl LostKind {
     /// Whether the rule cannot read the path of an entry of this kind, so
     /// it makes the member inconclusive rather than missing: an unresolved
     /// conflict, or a file the member adds that the release changed.
-    const fn unreadable(self) -> bool {
+    pub const fn unreadable(self) -> bool {
         matches!(self, Self::Conflict | Self::AddedFileChanged)
     }
 }
@@ -453,6 +453,15 @@ fn carry_key(lost: &Lost) -> ((LostKind, &str, Option<u32>), Option<&str>) {
 pub(crate) fn remove_lost_in(entries: &mut Vec<Lost>, other: &[Lost]) {
     let keys: HashSet<_> = other.iter().map(line_key).collect();
     entries.retain(|lost| !keys.contains(&line_key(lost)));
+}
+
+/// Whether an entry of `entries` shares its kind, path and line with
+/// `lost`, whatever their texts: the same line of the same change, read
+/// against another version ([`crate::jj::Repo::cut_reference_hold`] reads
+/// a fix's line so against a member's base and its tip).
+pub(crate) fn lacks_entry(entries: &[Lost], lost: &Lost) -> bool {
+    let key = line_key(lost);
+    entries.iter().any(|entry| line_key(entry) == key)
 }
 
 /// Where a reading puts what it finds: each lost entry, each line held only

@@ -209,10 +209,12 @@ impl ReleaseInHand {
 
     /// Whether `tip` is built on the plain commits of a recorded release of
     /// plain commits: it descends from the write they are on, the record's
-    /// carrier, as each of them does. Such a branch descends from every
-    /// member that write merged, so ancestry alone would call it a later
-    /// state of each, though it is none of them. `false` for every other
-    /// release.
+    /// carrier, as each of them on the carrier's line does. Such a branch
+    /// descends from every member that write merged, so ancestry alone would
+    /// call it a later state of each, though it is none of them. A branch on
+    /// a side line that a merge among them brings in, which does not descend
+    /// from the carrier, is not read as built on them. `false` for every
+    /// other release.
     fn on_plain_commits(
         &self,
         opened: &knives::jj::Repo,

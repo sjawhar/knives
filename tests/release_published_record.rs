@@ -4911,6 +4911,26 @@ fn at_records_a_published_release_of_plain_commits_on_the_recorded_cut() {
         "{event:?}"
     );
     assert!(records_carrier(&event, &w0), "{event:?}");
+
+    // And: the event and the line that reports it say plain commits, the
+    // wording of commits of one parent each, never merges among them.
+    assert!(
+        event.text.contains(&format!(
+            "with 0 parent(s): plain commit(s) on {}, whose change over it is held as a fix by \
+             hand in 2 file(s): ",
+            w0.short()
+        )),
+        "{event:?}"
+    );
+    assert!(!event.text.contains("merges among them"), "{event:?}");
+    assert!(
+        out.contains(&format!(
+            "{} is a release of plain commits on integration's recorded write {}",
+            p.short(),
+            w0.short()
+        )),
+        "{out}"
+    );
 }
 
 #[test]
@@ -5315,6 +5335,370 @@ fn a_published_release_of_plain_commits_on_the_newest_cut_is_recorded_and_its_ch
     plain_commits_recorded_after_a_descendant_cut_keeps_descendant_newest();
 }
 
+// ---------------------------------------------------------------------------
+// A missed release of commits with merges among them
+// ---------------------------------------------------------------------------
+
+/// W0, a cut of `feat/alpha`, pushed and recorded; then M, a merge by hand of
+/// W0 and a side line (one commit off `main@origin` that adds `side.txt`),
+/// which nothing publishes and no event records; then P, published by hand as
+/// two commits of one parent each on M (`fix-one.txt`, then `fix-two.txt`),
+/// the head of `fix/two`, and tagged. With `merge_published`, a tag names M
+/// too: a release published on W0 and never recorded. Returns the lab, its
+/// home, W0, M and P.
+fn commits_through_a_merge_on_the_first_cut(
+    merge_published: bool,
+) -> (Lab, tempfile::TempDir, CommitId, CommitId, CommitId) {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "fixture: {}", both(&first));
+    let w0 = publish(&lab);
+    let side = commit_files(&lab, "side/line", "main@origin", &[("side.txt", "side\n")]);
+    let m = compose(&lab, &[w0.as_str(), side.as_str()], |_| {});
+    commit_files(&lab, "fix/one", m.as_str(), &[("fix-one.txt", "one\n")]);
+    let p = commit_files(&lab, "fix/two", "fix/one", &[("fix-two.txt", "two\n")]);
+    for bookmark in ["side/line", "fix/one"] {
+        lab.jj_work(["bookmark", "delete", bookmark]);
+    }
+    lab.jj_work(["bookmark", "set", "integration", "-r", p.as_str()]);
+    assert_eq!(publish(&lab), p, "fixture: P is the published commit");
+    lab.jj_work(["tag", "set", "v1.0.0-int.1", "-r", p.as_str()]);
+    if merge_published {
+        lab.jj_work(["tag", "set", "v1.0.0-int.0", "-r", m.as_str()]);
+    }
+    (lab, home, w0, m, p)
+}
+
+#[test]
+fn at_records_a_published_release_of_commits_with_a_merge_among_them_on_the_recorded_cut() {
+    // Given: [`commits_through_a_merge_on_the_first_cut`], M unpublished.
+    let (lab, home, w0, m, p) = commits_through_a_merge_on_the_first_cut(false);
+    let before = entries(&home).len();
+
+    // When: `cut --at P` runs.
+    let at_p = knives_release(&lab, &home, &["cut", "--at", p.as_str()]);
+    let out = both(&at_p);
+
+    // Then: P is recorded as one cut event at P whose one recorded parent is
+    // W0, labelled as the carrier; its text says commits with merges among
+    // them are on W0, and their change over W0, the side line's file and
+    // both plain commits' files, is held as a fix by hand. M is named by no
+    // `cut --at` and recorded by no event.
+    assert_ne!(at_p.status.code(), Some(3), "{out}");
+    assert!(
+        !out.contains(&format!("knives release cut --at {}", m.short())),
+        "{out}"
+    );
+    assert_eq!(entries(&home).len(), before + 1, "{out}");
+    let event = newest_event(&home);
+    assert!(
+        event
+            .text
+            .starts_with(&format!("cut integration as {} ", p.short())),
+        "{event:?}"
+    );
+    assert!(
+        event.text.contains(&format!(
+            "with 0 parent(s): commits, merges among them, on {}, whose change over it is held \
+             as a fix by hand in 3 file(s): ",
+            w0.short()
+        )),
+        "{event:?}"
+    );
+    let mut fixed: Vec<&str> = event
+        .fix_files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect();
+    fixed.sort_unstable();
+    assert_eq!(
+        fixed,
+        ["fix-one.txt", "fix-two.txt", "side.txt"],
+        "{event:?}"
+    );
+    assert_eq!(event.parents.len(), 1, "{event:?}");
+    assert!(records_carrier(&event, &w0), "{event:?}");
+    assert!(
+        entries(&home)
+            .iter()
+            .all(|entry| entry.evidence.first().map(String::as_str) != Some(m.as_str())),
+        "an event records M"
+    );
+    assert_eq!(
+        knives::release_model::last_recorded_cut(&entries(&home), Some("integration"))
+            .map(|cut| cut.commit),
+        Some(p.clone()),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "{} is a release of commits, merges among them, on integration's recorded write {}",
+            p.short(),
+            w0.short()
+        )),
+        "{out}"
+    );
+}
+
+#[test]
+fn at_refuses_commits_on_a_published_merge_that_no_event_records() {
+    // Given: [`commits_through_a_merge_on_the_first_cut`], a tag on M: a
+    // release published on W0 and never recorded.
+    let (lab, home, w0, m, p) = commits_through_a_merge_on_the_first_cut(true);
+    let before = entries(&home).len();
+
+    // When: `cut --at P` runs.
+    let at_p = knives_release(&lab, &home, &["cut", "--at", p.as_str()]);
+    let out = both(&at_p);
+
+    // Then: it is refused, names M and the tag that publishes it, and the
+    // `cut --at` that records M first; nothing is written.
+    assert_eq!(at_p.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains(&format!(
+            "{} is in {}'s history and not in {}'s, and tag v1.0.0-int.0 names it",
+            m.short(),
+            p.short(),
+            w0.short()
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("knives release cut --at {}", m.short())),
+        "{out}"
+    );
+    assert_eq!(entries(&home).len(), before, "{out}");
+}
+
+#[test]
+fn at_refuses_commits_on_a_plain_commit_a_published_note_names() {
+    // Given: [`commits_through_a_merge_on_the_first_cut`], M unpublished, and
+    // a `record: published` note of `integration` naming `c1`, the commit of
+    // one parent on M under P: a release published and never recorded.
+    let (lab, home, w0, _, p) = commits_through_a_merge_on_the_first_cut(false);
+    let c1 = release_parents(&lab, p.as_str())[0].clone();
+    let noted = lab::knives(
+        &lab,
+        &home,
+        &[
+            "notch",
+            "integration",
+            "-m",
+            "record: published as v1.0.0-int.0",
+            "--evidence",
+            c1.as_str(),
+            "--repo",
+            "demo",
+        ],
+    );
+    assert!(noted.status.success(), "fixture: {}", both(&noted));
+    let before = entries(&home).len();
+
+    // When: `cut --at P` runs.
+    let at_p = knives_release(&lab, &home, &["cut", "--at", p.as_str()]);
+    let out = both(&at_p);
+
+    // Then: it is refused, names `c1` and the note that publishes it, and
+    // the `cut --at` that records `c1` first; nothing is written.
+    assert_eq!(at_p.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains(&format!(
+            "{} is in {}'s history and not in {}'s, and a `record: published` note of \
+             integration names it",
+            c1.short(),
+            p.short(),
+            w0.short()
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("knives release cut --at {}", c1.short())),
+        "{out}"
+    );
+    assert_eq!(entries(&home).len(), before, "{out}");
+}
+
+#[test]
+fn at_records_commits_through_a_merge_whose_side_line_a_tag_names_off_the_release() {
+    // Given: [`commits_through_a_merge_on_the_first_cut`], M unpublished, and
+    // a tag on the side line's commit, which holds no write of
+    // `integration`, as an upstream release a side line brings in does.
+    let (lab, home, w0, m, p) = commits_through_a_merge_on_the_first_cut(false);
+    let side = release_parents(&lab, m.as_str())[1].clone();
+    assert_ne!(side, w0, "fixture: the side line is M's second parent");
+    lab.jj_work(["tag", "set", "v0.9.0", "-r", side.as_str()]);
+    let before = entries(&home).len();
+
+    // When: `cut --at P` runs.
+    let at_p = knives_release(&lab, &home, &["cut", "--at", p.as_str()]);
+    let out = both(&at_p);
+
+    // Then: the tag names no release of `integration`: P is recorded as one
+    // cut event at P whose carrier is W0.
+    assert_ne!(at_p.status.code(), Some(3), "{out}");
+    assert_eq!(entries(&home).len(), before + 1, "{out}");
+    let event = newest_event(&home);
+    assert_eq!(
+        event.evidence.first(),
+        Some(&p.as_str().to_owned()),
+        "{event:?}"
+    );
+    assert!(records_carrier(&event, &w0), "{event:?}");
+    assert!(
+        event
+            .text
+            .contains(&format!("commits, merges among them, on {}", w0.short())),
+        "{event:?}"
+    );
+}
+
+#[test]
+fn at_refuses_commits_whose_history_holds_two_recorded_writes_neither_holds() {
+    // Given: W0, a cut of `feat/alpha`, pushed; W1, an `include` of
+    // `feat/beta` over it, recorded and never pushed, which composes its
+    // members afresh and so does not hold W0; then M, a merge by hand of W0
+    // and W1, and P, a commit of one parent on M, published and tagged.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "fixture: {}", both(&first));
+    let w0 = publish(&lab);
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let include = knives_release(&lab, &home, &["include", "feat/beta"]);
+    assert!(include.status.success(), "fixture: {}", both(&include));
+    let w1 = commit_at(&lab, "integration");
+    let opened = knives::jj::Repo::open(lab.work_path()).expect("open work repo");
+    assert!(
+        !opened.is_ancestor(&w0, &w1).expect("W0 under W1"),
+        "fixture: W1 does not hold W0"
+    );
+    let m = compose(&lab, &[w0.as_str(), w1.as_str()], |_| {});
+    let p = commit_files(&lab, "fix/one", m.as_str(), &[("fix-one.txt", "one\n")]);
+    lab.jj_work(["bookmark", "set", "integration", "-r", p.as_str()]);
+    assert_eq!(publish(&lab), p, "fixture: P is the published commit");
+    lab.jj_work(["tag", "set", "v1.0.0-int.1", "-r", p.as_str()]);
+    let before = entries(&home).len();
+
+    // When: `cut --at P` runs.
+    let at_p = knives_release(&lab, &home, &["cut", "--at", p.as_str()]);
+    let out = both(&at_p);
+
+    // Then: it is refused, naming both writes as ones no other write in P's
+    // history holds; nothing is written.
+    assert_eq!(at_p.status.code(), Some(3), "{out}");
+    let refusal = out
+        .lines()
+        .find(|line| line.contains("refusing to cut integration"))
+        .unwrap_or_default();
+    assert!(
+        refusal.contains(&format!(
+            "{}'s history holds integration's recorded writes ",
+            p.short()
+        )) && refusal.contains("none of which holds the others")
+            && refusal.contains(w0.short())
+            && refusal.contains(w1.short()),
+        "{out}"
+    );
+    assert_eq!(entries(&home).len(), before, "{out}");
+}
+
+#[test]
+fn a_later_cut_holds_the_change_of_commits_with_a_merge_among_them() {
+    // Given: [`commits_through_a_merge_on_the_first_cut`], P recorded with
+    // `cut --at P`; then Q published by hand as a merge of P and `feat/beta`
+    // that deletes `side.txt`, which only the side line that M merged adds.
+    let (lab, home, _, _, p) = commits_through_a_merge_on_the_first_cut(false);
+    let at_p = knives_release(&lab, &home, &["cut", "--at", p.as_str()]);
+    assert_ne!(at_p.status.code(), Some(3), "fixture: {}", both(&at_p));
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    compose(&lab, &[p.as_str(), "feat/beta"], |work| {
+        std::fs::remove_file(work.join("side.txt")).expect("remove side.txt");
+    });
+    publish(&lab);
+    let before = entries(&home).len();
+
+    // When: a plain cut runs.
+    let cut = knives_release(&lab, &home, &["cut"]);
+    let out = both(&cut);
+
+    // Then: the change of P's commits, the side line's file among it, is held
+    // file by file, as an adopt's fix by hand is: the cut is refused, names
+    // `side.txt`, and writes nothing.
+    assert_eq!(cut.status.code(), Some(3), "{out}");
+    assert!(out.contains("side.txt"), "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+}
+
+#[test]
+fn an_include_over_a_recorded_release_of_commits_with_a_merge_among_them_composes_on_it() {
+    // Given: [`commits_through_a_merge_on_the_first_cut`], P recorded with
+    // `cut --at P`; then `feat/beta`.
+    let (lab, home, _, m, p) = commits_through_a_merge_on_the_first_cut(false);
+    let at_p = knives_release(&lab, &home, &["cut", "--at", p.as_str()]);
+    assert_ne!(at_p.status.code(), Some(3), "fixture: {}", both(&at_p));
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (alpha, beta) = (commit_at(&lab, "feat/alpha"), commit_at(&lab, "feat/beta"));
+
+    // When: the plan is read.
+    let plan = knives_release(&lab, &home, &[]);
+    let out = both(&plan);
+
+    // Then: it lists P, labelled as the carrier, as the one parent of the
+    // composition, and names no commit under it.
+    assert!(
+        out.contains(&format!(
+            "{}  integration earlier write (carrier, not a member)",
+            p.short()
+        )),
+        "{out}"
+    );
+    assert!(!out.contains(m.short()), "{out}");
+
+    // When: `include feat/beta` runs over P.
+    let include = knives_release(&lab, &home, &["include", "feat/beta"]);
+    let out = both(&include);
+
+    // Then: it is written on P, read as the carrier, and `feat/beta`; the
+    // new commit holds the change of every commit under P and W0's member.
+    assert!(include.status.success(), "{out}");
+    assert_eq!(
+        release_parents(&lab, "integration"),
+        [p.clone(), beta.clone()],
+        "{out}"
+    );
+    for file in [
+        "side.txt",
+        "fix-one.txt",
+        "fix-two.txt",
+        "alpha.txt",
+        "beta.txt",
+    ] {
+        assert!(has_file(&lab, "integration", file), "{file}: {out}");
+    }
+    let written = commit_at(&lab, "integration");
+
+    // When: it is published, and a plain cut runs.
+    assert_eq!(publish(&lab), written, "fixture: the include is published");
+    let cut = knives_release(&lab, &home, &["cut"]);
+    let out = both(&cut);
+
+    // Then: it is recorded as one cut event at the new commit, with P as its
+    // carrier and `feat/beta` and `feat/alpha` among its members.
+    assert_ne!(cut.status.code(), Some(3), "{out}");
+    let event = newest_event(&home);
+    assert_eq!(
+        event.evidence.first(),
+        Some(&written.as_str().to_owned()),
+        "{out}"
+    );
+    assert!(records_carrier(&event, &p), "{event:?}");
+    assert!(records_member(&event, &beta), "{event:?}");
+    assert!(records_member(&event, &alpha), "{event:?}");
+}
+
 /// W0, a cut of `feat/alpha`, pushed; then D, a direct child of W0 (one
 /// parent, W0) adding `fix.txt` and published at `integration@origin`.
 /// Returns the lab, its home, W0 and D.
@@ -5471,10 +5855,15 @@ fn a_direct_child_only_a_published_note_names_is_a_cut() {
 #[test]
 fn a_tagged_tip_of_plain_commits_above_an_unrecorded_merge_is_refused_until_the_merge_is_recorded()
 {
-    // Given: W0, a cut of `feat/alpha`, pushed; M, a published merge of W0
-    // and `feat/beta` that no event records; then two commits of one parent
-    // each on M, published at `integration@origin` and tagged at the tip.
+    // Given: W0, a cut of `feat/alpha`, pushed; M, a merge of W0 and
+    // `feat/beta` published at `integration@origin` and tagged, a release
+    // that no event records; then two commits of one parent each on M,
+    // published at `integration@origin` and tagged at the tip. A merge that
+    // no tag and no `record: published` note names is walked through
+    // instead
+    // ([`at_records_a_published_release_of_commits_with_a_merge_among_them_on_the_recorded_cut`]).
     let (lab, home, merge) = unrecorded_release_over_the_first_cut();
+    lab.jj_work(["tag", "set", "v1.0.0-int.1", "-r", merge.as_str()]);
     commit_files(&lab, "fix/one", merge.as_str(), &[("fix-one.txt", "one\n")]);
     let tip = commit_files(&lab, "fix/two", "fix/one", &[("fix-two.txt", "two\n")]);
     lab.jj_work(["bookmark", "delete", "fix/one"]);
@@ -9584,6 +9973,656 @@ fn a_certified_cut_names_the_cause_of_an_undecided_fix() {
     );
 }
 
+/// The cut hold of `notes.txt` where the adopt is a commit on the base
+/// commit, its recorded baseline, and the file's reference; each member a
+/// commit on the adopt, named `proof/m0`, `proof/m1`, and so on; and the cut
+/// a commit on the base: `base`, `adopt`, `members` and `cut` are their
+/// files.
+fn cut_hold_on_the_adopt(
+    (base, adopt, members, cut): (&str, &str, &[&str], &str),
+) -> knives::jj::ReferenceHold {
+    use knives::jj::{self, ResolutionBaseline};
+    let lab = Lab::new();
+    let root = commit_at(&lab, "main@origin");
+    let file = |name: &str, on: &CommitId, text: &str| {
+        commit_files(&lab, name, on.as_str(), &[("notes.txt", text)])
+    };
+    let base = file("proof/base", &root, base);
+    let adopt = file("proof/adopt", &base, adopt);
+    let members: Vec<(String, CommitId)> = members
+        .iter()
+        .enumerate()
+        .map(|(index, text)| {
+            let name = format!("proof/m{index}");
+            let commit = file(&name, &adopt, text);
+            (name, commit)
+        })
+        .collect();
+    let held = file("proof/cut", &base, cut);
+    let repo = jj::Repo::open(lab.work_path()).expect("open repo");
+    let baseline = ResolutionBaseline::Written(&base);
+    repo.cut_reference_hold(&held, (&adopt, &members), ("notes.txt", (&adopt, baseline)))
+        .expect("read cut on the adopt")
+}
+
+/// Assert that `hold` charges lost lines of the fix in `notes.txt` to
+/// exactly the members `charged` names, in that order, and that the lines
+/// charged to each hold each text of `texts` and none of `kept`. Returns
+/// the losses.
+fn assert_charged<'h>(
+    hold: &'h knives::jj::ReferenceHold,
+    charged: &[&str],
+    texts: &[&str],
+    kept: &[&str],
+) -> &'h [knives::jj::FixLineLoss] {
+    let knives::jj::ReferenceHold::Lost(losses) = hold else {
+        panic!("not lost: {hold:?}");
+    };
+    let members: Vec<&str> = losses.iter().map(|loss| loss.member.as_str()).collect();
+    assert_eq!(members, charged, "{hold:?}");
+    for loss in losses {
+        assert!(
+            loss.lines.iter().all(|lost| lost.path == "notes.txt"),
+            "{hold:?}"
+        );
+        let lines: Vec<&str> = loss
+            .lines
+            .iter()
+            .filter_map(|lost| lost.text.as_deref())
+            .collect();
+        for text in texts {
+            assert!(lines.contains(text), "{text}: {hold:?}");
+        }
+        for text in kept {
+            assert!(!lines.contains(text), "{text}: {hold:?}");
+        }
+    }
+    losses
+}
+
+#[test]
+fn a_member_that_reverts_a_fix_by_hand_loses_the_fix_line() {
+    use knives::own_lines::LostKind;
+    // Given: the baseline `old`, `s`; the adopt changes `old` to `new`; the
+    // one member, a commit on the adopt, changes `new` back to `old`; the
+    // cut holds the member's file, which the one clean order gives.
+    let hold = cut_hold_on_the_adopt(("old\ns\n", "new\ns\n", &["old\ns\n"], "old\ns\n"));
+
+    // Then: the fix's line is lost, charged to the member whose own commit
+    // changed it, as a member's line is read: the added `new` lacked and
+    // the removed `old` put back, each at line 1; the fix is not carried.
+    let losses = assert_charged(&hold, &["proof/m0"], &["new", "old"], &["s"]);
+    let lines: Vec<(LostKind, Option<u32>, Option<&str>)> = losses[0]
+        .lines
+        .iter()
+        .map(|lost| (lost.kind, lost.line, lost.text.as_deref()))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (LostKind::Added, Some(1), Some("new")),
+            (LostKind::Removed, Some(1), Some("old")),
+        ],
+        "{hold:?}"
+    );
+}
+
+#[test]
+fn a_member_that_reverts_a_fix_line_beside_its_own_change_loses_it() {
+    // Given (reviewer case A): the adopt changes `old` to `new`; the member,
+    // on the adopt, puts `old` back and changes `c` to `C`.
+    let hold = cut_hold_on_the_adopt((
+        "a\nold\nc\nd\ne\n",
+        "a\nnew\nc\nd\ne\n",
+        &["a\nold\nC\nd\ne\n"],
+        "a\nold\nC\nd\ne\n",
+    ));
+
+    // Then: `new` is lost, charged to the member.
+    assert_charged(&hold, &["proof/m0"], &["new"], &["C"]);
+}
+
+#[test]
+fn a_member_that_removes_one_line_of_a_fix_loses_that_line_alone() {
+    // Given (reviewer case B): the adopt adds `L1` and `L2`; the member, on
+    // the adopt, removes `L1` and keeps `L2`.
+    let hold = cut_hold_on_the_adopt((
+        "p\nq\nr\ns\nt\n",
+        "p\nL1\nq\nr\ns\nL2\nt\n",
+        &["p\nq\nr\ns\nL2\nt\n"],
+        "p\nq\nr\ns\nL2\nt\n",
+    ));
+
+    // Then: `L1` is lost, charged to the member; `L2` is not.
+    assert_charged(&hold, &["proof/m0"], &["L1"], &["L2"]);
+}
+
+#[test]
+fn of_two_members_only_the_one_that_reverts_the_fix_is_charged() {
+    // Given: two members on the adopt: `proof/m0` puts `old` back, and
+    // `proof/m1` changes `e` to `E`; the cut holds both changes.
+    let hold = cut_hold_on_the_adopt((
+        "a\nold\nc\nd\ne\n",
+        "a\nnew\nc\nd\ne\n",
+        &["a\nold\nc\nd\ne\n", "a\nnew\nc\nd\nE\n"],
+        "a\nold\nc\nd\nE\n",
+    ));
+
+    // Then: `new` is lost, charged to `proof/m0` alone.
+    assert_charged(&hold, &["proof/m0"], &["new"], &["E"]);
+}
+
+#[test]
+fn a_member_that_changes_the_line_next_to_a_fix_carries_it() {
+    use knives::jj::ReferenceHold;
+    // Given: the member, on the adopt, changes `s`, the line after the fix's
+    // `new`, to `t`.
+    let hold = cut_hold_on_the_adopt(("old\ns\n", "new\ns\n", &["new\nt\n"], "new\nt\n"));
+
+    // Then: every line of the fix is in the cut, so the fix is carried.
+    assert_eq!(hold, ReferenceHold::Carried);
+}
+
+#[test]
+fn a_fix_line_that_no_member_changes_and_the_cut_lacks_is_lacked() {
+    use knives::jj::ReferenceHold;
+    // Given: the member, on the adopt, changes `e` to `E` and leaves the
+    // fix's `new`; the cut holds `old` all the same.
+    let hold = cut_hold_on_the_adopt((
+        "a\nold\nc\nd\ne\n",
+        "a\nnew\nc\nd\ne\n",
+        &["a\nnew\nc\nd\nE\n"],
+        "a\nold\nc\nd\nE\n",
+    ));
+
+    // Then: no member's commit changed the line, so it is no loss that
+    // `--allow-loss` records: the cut lacks the fix.
+    assert_eq!(hold, ReferenceHold::Lacked);
+}
+
+#[test]
+fn a_member_rebuilt_on_the_other_side_of_a_resolved_conflict_carries_the_resolution() {
+    use knives::jj::{self, ReferenceHold, ResolutionBaseline};
+    // Given: C; P and Q, each a commit on C that changes `c`, to `x` and to
+    // `y`; the adopt, a merge of P and Q resolved to `x` then `y`, measured
+    // against their automerge, which conflicts; P2, P rebuilt on Q, which
+    // holds the resolution and adds `E` before `7`. The members are P2 and
+    // Q, and the cut is P2.
+    let lab = Lab::new();
+    let root = commit_at(&lab, "main@origin");
+    let file = |name: &str, on: &CommitId, text: &str| {
+        commit_files(&lab, name, on.as_str(), &[("notes.txt", text)])
+    };
+    let c = file("proof/c", &root, "1\n2\nc\n4\n5\n6\n7\n");
+    let p = file("proof/p", &c, "1\n2\nx\n4\n5\n6\n7\n");
+    let q = file("proof/q", &c, "1\n2\ny\n4\n5\n6\n7\n");
+    lab.jj_work([
+        "new",
+        "-r",
+        p.as_str(),
+        "-r",
+        q.as_str(),
+        "-m",
+        "proof/adopt",
+    ]);
+    std::fs::write(
+        lab.work_path().join("notes.txt"),
+        "1\n2\nx\ny\n4\n5\n6\n7\n",
+    )
+    .expect("resolve notes.txt");
+    lab.jj_work(["bookmark", "set", "proof/adopt", "-r", "@"]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let adopt = commit_at(&lab, "proof/adopt");
+    let p2 = file("proof/p2", &q, "1\n2\nx\ny\n4\n5\n6\nE\n7\n");
+    let repo = jj::Repo::open(lab.work_path()).expect("open repo");
+    let members = [
+        ("proof/p2".to_owned(), p2.clone()),
+        ("proof/q".to_owned(), q.clone()),
+    ];
+    let parents = [p, q];
+
+    // When: the cut's hold of the adopt's fix in `notes.txt` is read.
+    let hold = repo
+        .cut_reference_hold(
+            &p2,
+            (&adopt, &members),
+            (
+                "notes.txt",
+                (&adopt, ResolutionBaseline::Automerge(&parents)),
+            ),
+        )
+        .expect("read the rebuilt member");
+
+    // Then: P2 holds each line of the resolution, so the fix is carried,
+    // although P2's own commit adds `x` again over Q.
+    assert_eq!(hold, ReferenceHold::Carried);
+}
+
+/// A commit on `base` named `name` whose `notes.txt` is `text`, or that
+/// deletes `notes.txt` where `text` is `None`; its bookmark `name` set
+/// there; the working copy off it. Its commit.
+fn notes_commit(lab: &Lab, name: &str, base: &str, text: Option<&str>) -> CommitId {
+    let Some(text) = text else {
+        lab.jj_work(["new", "-r", base, "-m", name]);
+        std::fs::remove_file(lab.work_path().join("notes.txt")).expect("delete notes.txt");
+        lab.jj_work(["bookmark", "set", name, "-r", "@", "--allow-backwards"]);
+        lab.jj_work(["new", "-r", "main@origin"]);
+        return commit_at(lab, name);
+    };
+    commit_files(lab, name, base, &[("notes.txt", text)])
+}
+
+/// The cut hold of `notes.txt` over a conflict resolved by hand: C, a
+/// commit whose file is `c`; P and Q, each a commit on C whose file is `p`
+/// and `q`, `None` for one that deletes it; the adopt, a merge of P and Q
+/// whose file is `resolution`, measured against their automerge; and M, a
+/// commit on the adopt whose file is `member`, `None` for one that deletes
+/// it. The adopt is the file's reference, M the one member, and the cut M.
+fn cut_hold_over_a_resolved_conflict(
+    (c, p, q): (&str, Option<&str>, Option<&str>),
+    (resolution, member): (&str, Option<&str>),
+) -> knives::jj::ReferenceHold {
+    use knives::jj::{self, ResolutionBaseline};
+    let lab = Lab::new();
+    let root = commit_at(&lab, "main@origin");
+    let c = notes_commit(&lab, "proof/c", root.as_str(), Some(c));
+    let p = notes_commit(&lab, "proof/p", c.as_str(), p);
+    let q = notes_commit(&lab, "proof/q", c.as_str(), q);
+    lab.jj_work([
+        "new",
+        "-r",
+        p.as_str(),
+        "-r",
+        q.as_str(),
+        "-m",
+        "proof/adopt",
+    ]);
+    std::fs::write(lab.work_path().join("notes.txt"), resolution).expect("resolve notes.txt");
+    lab.jj_work(["bookmark", "set", "proof/adopt", "-r", "@"]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let adopt = commit_at(&lab, "proof/adopt");
+    let m = notes_commit(&lab, "proof/m", adopt.as_str(), member);
+    let repo = jj::Repo::open(lab.work_path()).expect("open repo");
+    let members = [("proof/m".to_owned(), m.clone())];
+    let parents = [p, q];
+    repo.cut_reference_hold(
+        &m,
+        (&adopt, &members),
+        (
+            "notes.txt",
+            (&adopt, ResolutionBaseline::Automerge(&parents)),
+        ),
+    )
+    .expect("read the cut over the resolution")
+}
+
+#[test]
+fn a_member_that_edits_a_line_one_side_brought_in_cleanly_carries_the_resolution() {
+    use knives::jj::ReferenceHold;
+    // Given: P changes `c` to `x`; Q changes `c` to `y` and, cleanly, `7` to
+    // `seven`, so their automerge conflicts at `c` alone; the adopt resolves
+    // it to `x` then `y`; M, on the adopt, changes `seven` to `SEVEN`.
+    let hold = cut_hold_over_a_resolved_conflict(
+        (
+            "1\n2\nc\n4\n5\n6\n7\n8\n",
+            Some("1\n2\nx\n4\n5\n6\n7\n8\n"),
+            Some("1\n2\ny\n4\n5\n6\nseven\n8\n"),
+        ),
+        (
+            "1\n2\nx\ny\n4\n5\n6\nseven\n8\n",
+            Some("1\n2\nx\ny\n4\n5\n6\nSEVEN\n8\n"),
+        ),
+    );
+
+    // Then: `seven` came in through Q outside the conflict, so it is no line
+    // of the fix, and M's edit of it leaves the fix carried.
+    assert_eq!(hold, ReferenceHold::Carried);
+}
+
+#[test]
+fn a_member_that_edits_a_line_beside_a_kept_modify_delete_carries_the_resolution() {
+    use knives::jj::ReferenceHold;
+    // Given: P changes `c` to `x`; Q deletes the file, so their automerge
+    // conflicts over the whole file; the adopt keeps P's file; M, on the
+    // adopt, changes `7`, a line P never touched, to `SEVEN`.
+    let hold = cut_hold_over_a_resolved_conflict(
+        (
+            "1\n2\nc\n4\n5\n6\n7\n8\n",
+            Some("1\n2\nx\n4\n5\n6\n7\n8\n"),
+            None,
+        ),
+        (
+            "1\n2\nx\n4\n5\n6\n7\n8\n",
+            Some("1\n2\nx\n4\n5\n6\nSEVEN\n8\n"),
+        ),
+    );
+
+    // Then: against the side with no file, the fix's lines are the adopt's
+    // changes over C, its base, so `7` is none of them: the fix is carried.
+    assert_eq!(hold, ReferenceHold::Carried);
+}
+
+#[test]
+fn a_member_that_reverts_the_kept_edit_of_a_modify_delete_loses_that_fix_line() {
+    use knives::own_lines::LostKind;
+    let base = "1\n2\nc\n4\n5\n6\n7\n8\n";
+    let kept = "1\n2\nx\n4\n5\n6\n7\n8\n";
+    // Given: as above, but M, on the adopt, changes P's kept `x` back to C's
+    // `c`.
+    let reverted = cut_hold_over_a_resolved_conflict((base, Some(kept), None), (kept, Some(base)));
+
+    // Then: the fix's lines over C are lost, the added `x` and the removed
+    // `c` put back, each at line 3, charged to M.
+    let losses = assert_charged(&reverted, &["proof/m"], &["x", "c"], &["7"]);
+    let lines: Vec<(LostKind, Option<u32>, Option<&str>)> = losses[0]
+        .lines
+        .iter()
+        .map(|lost| (lost.kind, lost.line, lost.text.as_deref()))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (LostKind::Added, Some(3), Some("x")),
+            (LostKind::Removed, Some(3), Some("c")),
+        ],
+        "{reverted:?}"
+    );
+
+    // And: M that deletes the file again loses the fix's line too.
+    let deleted = cut_hold_over_a_resolved_conflict((base, Some(kept), None), (kept, None));
+    assert_charged(&deleted, &["proof/m"], &["x"], &["7"]);
+}
+
+/// [`cut_hold_over_a_resolved_conflict`], with the executable bit of each
+/// commit's `notes.txt` set as `bits` says, for C, P, the adopt and M in
+/// that order; Q deletes the file. Each commit's bit is written explicitly,
+/// so a commit on one that has the bit clears it where its own bit is unset.
+fn cut_hold_over_a_kept_modify_delete_with_bits(
+    (c, p): (&str, &str),
+    (resolution, member): (&str, &str),
+    bits: [bool; 4],
+) -> knives::jj::ReferenceHold {
+    use knives::jj::{self, ResolutionBaseline};
+    use std::os::unix::fs::PermissionsExt;
+    let lab = Lab::new();
+    let path = lab.work_path().join("notes.txt");
+    let write = |text: &str, executable: bool| {
+        std::fs::write(&path, text).expect("write notes.txt");
+        let mode = if executable { 0o755 } else { 0o644 };
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+            .expect("set the executable bit");
+    };
+    let commit = |name: &str, parent: &CommitId, text: &str, executable: bool| {
+        lab.jj_work(["new", "-r", parent.as_str(), "-m", name]);
+        write(text, executable);
+        lab.jj_work(["bookmark", "set", name, "-r", "@", "--allow-backwards"]);
+        lab.jj_work(["new", "-r", "main@origin"]);
+        commit_at(&lab, name)
+    };
+    let root = commit_at(&lab, "main@origin");
+    let c = commit("proof/c", &root, c, bits[0]);
+    let p = commit("proof/p", &c, p, bits[1]);
+    let q = notes_commit(&lab, "proof/q", c.as_str(), None);
+    lab.jj_work([
+        "new",
+        "-r",
+        p.as_str(),
+        "-r",
+        q.as_str(),
+        "-m",
+        "proof/adopt",
+    ]);
+    write(resolution, bits[2]);
+    lab.jj_work(["bookmark", "set", "proof/adopt", "-r", "@"]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let adopt = commit_at(&lab, "proof/adopt");
+    let m = commit("proof/m", &adopt, member, bits[3]);
+    let repo = jj::Repo::open(lab.work_path()).expect("open repo");
+    let members = [("proof/m".to_owned(), m.clone())];
+    let parents = [p, q];
+    repo.cut_reference_hold(
+        &m,
+        (&adopt, &members),
+        (
+            "notes.txt",
+            (&adopt, ResolutionBaseline::Automerge(&parents)),
+        ),
+    )
+    .expect("read the cut over the resolution")
+}
+
+#[test]
+fn a_member_that_clears_the_executable_bit_a_modify_delete_kept_loses_it() {
+    use knives::own_lines::LostKind;
+    let base = "1\n2\nc\n4\n5\n6\n7\n8\n";
+    let kept = "1\n2\nx\n4\n5\n6\n7\n8\n";
+    // Given: C's file has no executable bit; P, on C, changes `c` to `x`
+    // and sets the bit; Q deletes the file; the adopt keeps P's file with
+    // the bit; M, on the adopt, clears the bit and nothing else.
+    let cleared = cut_hold_over_a_kept_modify_delete_with_bits(
+        (base, kept),
+        (kept, kept),
+        [false, true, true, false],
+    );
+
+    // Then: against C, the base of the side with no file, the bit is a
+    // change of the fix, so M's clearing of it is lost and charged to M.
+    let knives::jj::ReferenceHold::Lost(losses) = &cleared else {
+        panic!("not lost: {cleared:?}");
+    };
+    let lost: Vec<(&str, LostKind, Option<&str>)> = losses
+        .iter()
+        .flat_map(|loss| {
+            loss.lines
+                .iter()
+                .map(|lost| (loss.member.as_str(), lost.kind, lost.text.as_deref()))
+        })
+        .collect();
+    assert_eq!(
+        lost,
+        [("proof/m", LostKind::Mode, Some("executable yes"))],
+        "{cleared:?}"
+    );
+
+    // And: an M that keeps the bit and edits `7`, a line P never touched,
+    // still carries the fix.
+    let edited = cut_hold_over_a_kept_modify_delete_with_bits(
+        (base, kept),
+        (kept, "1\n2\nx\n4\n5\n6\nSEVEN\n8\n"),
+        [false, true, true, true],
+    );
+    assert_eq!(edited, knives::jj::ReferenceHold::Carried);
+}
+
+#[test]
+fn a_member_that_edits_a_line_after_a_modify_delete_of_only_the_bit_carries_the_fix() {
+    use knives::own_lines::LostKind;
+    let base = "1\n2\nc\n4\n5\n6\n7\n8\n";
+    // Given: C's file has no executable bit; P, on C, only sets the bit, so
+    // P and C hold the same file and jj cancels them when it writes the
+    // conflict; Q deletes the file; the adopt keeps P's file with the bit;
+    // M, on the adopt, changes `7` and keeps the bit.
+    let edited = cut_hold_over_a_kept_modify_delete_with_bits(
+        (base, base),
+        (base, "1\n2\nc\n4\n5\n6\nSEVEN\n8\n"),
+        [false, true, true, true],
+    );
+
+    // Then: against C, the base of the side with no file, the fix changes
+    // the bit alone, so M's edit of `7` leaves the fix carried.
+    assert_eq!(edited, knives::jj::ReferenceHold::Carried);
+
+    // And: an M that clears the bit loses the fix's one change.
+    let cleared = cut_hold_over_a_kept_modify_delete_with_bits(
+        (base, base),
+        (base, base),
+        [false, true, true, false],
+    );
+    let knives::jj::ReferenceHold::Lost(losses) = &cleared else {
+        panic!("not lost: {cleared:?}");
+    };
+    let lost: Vec<(&str, LostKind, Option<&str>)> = losses
+        .iter()
+        .flat_map(|loss| {
+            loss.lines
+                .iter()
+                .map(|lost| (loss.member.as_str(), lost.kind, lost.text.as_deref()))
+        })
+        .collect();
+    assert_eq!(
+        lost,
+        [("proof/m", LostKind::Mode, Some("executable yes"))],
+        "{cleared:?}"
+    );
+}
+
+#[test]
+fn a_member_that_edits_a_line_beside_a_kept_modify_delete_of_three_parents_carries_the_fix() {
+    use knives::jj::{self, ReferenceHold, ResolutionBaseline};
+    let base = "1\n2\nc\n4\n5\n6\n7\n8\n";
+    let kept = "1\n2\nx\n4\n5\n6\n7\n8\n";
+    // Given: C holds `notes.txt` and `y.txt`; R, on C, changes only `y.txt`;
+    // Q, on C, deletes `notes.txt`; P, on C, changes `c` to `x` and `y.txt`.
+    // The adopt merges R, Q and P in that order, keeps P's `notes.txt` and
+    // resolves `y.txt`, so jj stores `notes.txt` with more terms than it
+    // materializes. M, on the adopt, changes `7`, a line no side touched.
+    let lab = Lab::new();
+    let root = commit_at(&lab, "main@origin");
+    let trunk = commit_files(
+        &lab,
+        "proof/c",
+        root.as_str(),
+        &[("notes.txt", base), ("y.txt", "y0\n")],
+    );
+    let leaves = commit_files(&lab, "proof/r", trunk.as_str(), &[("y.txt", "yR\n")]);
+    let deletes = notes_commit(&lab, "proof/q", trunk.as_str(), None);
+    let changes = commit_files(
+        &lab,
+        "proof/p",
+        trunk.as_str(),
+        &[("notes.txt", kept), ("y.txt", "yP\n")],
+    );
+    lab.jj_work([
+        "new",
+        "-r",
+        leaves.as_str(),
+        "-r",
+        deletes.as_str(),
+        "-r",
+        changes.as_str(),
+        "-m",
+        "proof/adopt",
+    ]);
+    std::fs::write(lab.work_path().join("notes.txt"), kept).expect("resolve notes.txt");
+    std::fs::write(lab.work_path().join("y.txt"), "yR\nyP\n").expect("resolve y.txt");
+    lab.jj_work(["bookmark", "set", "proof/adopt", "-r", "@"]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let adopt = commit_at(&lab, "proof/adopt");
+    let member = commit_files(
+        &lab,
+        "proof/m",
+        adopt.as_str(),
+        &[("notes.txt", "1\n2\nx\n4\n5\n6\nSEVEN\n8\n")],
+    );
+    let repo = jj::Repo::open(lab.work_path()).expect("open repo");
+    let members = [("proof/m".to_owned(), member.clone())];
+    let parents = [leaves, deletes, changes];
+    let hold = repo
+        .cut_reference_hold(
+            &member,
+            (&adopt, &members),
+            (
+                "notes.txt",
+                (&adopt, ResolutionBaseline::Automerge(&parents)),
+            ),
+        )
+        .expect("read the cut over the resolution");
+
+    // Then: each side is read with its own term's executable bit, so `7`
+    // is no line of the fix, and M's edit of it leaves the fix carried.
+    assert_eq!(hold, ReferenceHold::Carried);
+}
+
+#[test]
+fn a_member_that_edits_a_trunk_line_one_side_of_a_resolved_conflict_brought_in_is_recorded() {
+    // Given: `shared.txt` on the trunk, T1; `feat/alpha` on T1 changes `one`
+    // to `alpha`; the trunk then changes `five` to `five-trunk`, T2;
+    // `feat/beta` on T2 changes `one` to `beta`; W0, the first cut, leaves
+    // `shared.txt` conflicted at its first line alone; the conflict resolved
+    // by hand to `alpha` then `beta` and adopted as A1, pushed; `feat/gamma`
+    // on A1 changes `five-trunk` to `five-gamma`; P2, published by hand as a
+    // merge of A1 and `feat/gamma`.
+    let lab = lab::trunk_with(&[("shared.txt", "one\ntwo\nthree\nfour\nfive\nsix\n")]);
+    lab.branch(
+        "feat/alpha",
+        "shared.txt",
+        "alpha\ntwo\nthree\nfour\nfive\nsix\n",
+    );
+    lab.upstream_trunk_file("shared.txt", "one\ntwo\nthree\nfour\nfive-trunk\nsix\n");
+    lab.mirror_upstream_trunk_to_origin();
+    lab.branch(
+        "feat/beta",
+        "shared.txt",
+        "beta\ntwo\nthree\nfour\nfive-trunk\nsix\n",
+    );
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        went_ahead(&first)
+            && lab::conflicts_of(&lab, "integration") == vec!["shared.txt".to_owned()],
+        "fixture: the first cut leaves shared.txt conflicted: {}",
+        both(&first)
+    );
+    lab.jj_work(["edit", "integration"]);
+    std::fs::write(
+        lab.work_path().join("shared.txt"),
+        "alpha\nbeta\ntwo\nthree\nfour\nfive-trunk\nsix\n",
+    )
+    .expect("resolve");
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let adopted = knives_release(
+        &lab,
+        &home,
+        &[
+            "adopt",
+            "integration",
+            "--why",
+            "fixture: shared.txt resolved by hand",
+        ],
+    );
+    assert!(
+        adopted.status.success(),
+        "fixture: the adopt of the resolution: {}",
+        both(&adopted)
+    );
+    let a1 = publish(&lab);
+    commit_files(
+        &lab,
+        "feat/gamma",
+        a1.as_str(),
+        &[(
+            "shared.txt",
+            "alpha\nbeta\ntwo\nthree\nfour\nfive-gamma\nsix\n",
+        )],
+    );
+    let p2 = compose(&lab, &["integration", "feat/gamma"], |_| {});
+    assert_eq!(publish(&lab), p2, "fixture: P2 is the published commit");
+
+    // When: a plain cut runs, with no reason.
+    let cut = knives_release(&lab, &home, &["cut"]);
+
+    // Then: `five-trunk` reached the file outside the conflict, so it is no
+    // line of the fix: the cut records P2 and names no lost line.
+    let out = both(&cut);
+    assert!(went_ahead(&cut), "{out}");
+    assert!(!out.contains("line lost"), "{out}");
+    assert_eq!(
+        newest_event(&home).evidence.first(),
+        Some(&p2.as_str().to_owned()),
+        "{out}"
+    );
+}
+
 #[test]
 fn the_real_f9f5_resolution_missing_one_adopted_line_is_refused() {
     let cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
@@ -10305,6 +11344,134 @@ fn a_release_whose_member_adds_a_line_beside_a_fix_by_hand_carries_that_fix() {
         Some(&p2.as_str().to_owned()),
         "{out}"
     );
+}
+
+/// The trunk holds `notes.txt` (`old`, `s`); `feat/alpha` adds `alpha.txt`;
+/// W0, its cut, pushed; `old` changed to `new` in `notes.txt` by hand and
+/// adopted as A1, a fix by hand, pushed; then `feat/gamma`, one commit on A1
+/// that adds `gamma.txt` and, where `gamma_notes` gives it, writes it to
+/// `notes.txt`; then P2, published by hand as a merge of A1, its carrier,
+/// and `feat/gamma`, whose `notes.txt` is `p2_notes` where that gives one.
+/// Returns the lab, its home, A1 and P2.
+fn a_member_on_a_fix_by_hand(
+    gamma_notes: Option<&str>,
+    p2_notes: Option<&str>,
+) -> (Lab, tempfile::TempDir, CommitId, CommitId) {
+    let lab = lab::trunk_with(&[("notes.txt", "old\ns\n")]);
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        first.status.success(),
+        "fixture: the first cut: {}",
+        both(&first)
+    );
+    publish(&lab);
+    lab::edit_by_hand(&lab, "integration", &[("notes.txt", "new\ns\n")]);
+    let adopted = knives_release(
+        &lab,
+        &home,
+        &["adopt", "integration", "--why", "fixture: new by hand"],
+    );
+    assert!(
+        went_ahead(&adopted),
+        "fixture: the adopt of the fix: {}",
+        both(&adopted)
+    );
+    let a1 = publish(&lab);
+    let mut files = vec![("gamma.txt", "gamma\n")];
+    files.extend(gamma_notes.map(|notes| ("notes.txt", notes)));
+    commit_files(&lab, "feat/gamma", a1.as_str(), &files);
+    let p2 = compose(&lab, &["integration", "feat/gamma"], |work| {
+        if let Some(notes) = p2_notes {
+            std::fs::write(work.join("notes.txt"), notes).expect("write notes.txt");
+        }
+    });
+    assert_eq!(publish(&lab), p2, "fixture: P2 is the published commit");
+    (lab, home, a1, p2)
+}
+
+#[test]
+fn a_member_that_reverts_a_fix_by_hand_refuses_the_cut_until_allow_loss_records_the_line() {
+    // Given: [`a_member_on_a_fix_by_hand`], `feat/gamma` changing the fix's
+    // `new` back to `old`, and P2 holding `feat/gamma`'s `notes.txt`, the
+    // one file the clean order of the members' changes gives.
+    let (lab, home, a1, p2) = a_member_on_a_fix_by_hand(Some("old\ns\n"), None);
+    assert_eq!(
+        lab::file_at_revision(&lab, p2.as_str(), "notes.txt"),
+        "old\ns\n",
+        "fixture: P2 holds the member's revert of the fix"
+    );
+    let before = entries(&home);
+
+    // When: a plain cut runs, with no reason.
+    let refused = knives_release(&lab, &home, &["cut"]);
+
+    // Then: it writes nothing and exits 3. It names the fix's lost line,
+    // the fix and the member whose own commit changed the line, and asks
+    // for `--allow-loss`, not for a drop of the file.
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert_eq!(entries(&home), before, "{out}");
+    assert!(
+        out.contains("lacks lines of 1 member(s) that it merges"),
+        "{out}"
+    );
+    assert!(out.contains("feat/gamma@"), "{out}");
+    assert!(out.contains("notes.txt:1: added line lost ‹new›"), "{out}");
+    let fix = format!("the fix by hand of integration's adopt {}", a1.short());
+    assert!(out.contains(&fix), "{out}");
+    assert!(out.contains("--allow-loss"), "{out}");
+    assert!(!out.contains("--allow-drop notes.txt"), "{out}");
+
+    // When: the cut runs again with a reason that names the member.
+    let reason = "feat/gamma puts old back on purpose";
+    let recorded = knives_release(&lab, &home, &["cut", "--allow-loss", reason]);
+
+    // Then: it records P2, with the fix's line lost, charged to the member,
+    // and the reason.
+    let out = both(&recorded);
+    assert!(went_ahead(&recorded), "{out}");
+    let event = newest_event(&home);
+    assert_eq!(
+        event.evidence.first(),
+        Some(&p2.as_str().to_owned()),
+        "{out}"
+    );
+    assert!(event.text.contains("; lost: notes.txt:1"), "{event:?}");
+    assert!(event.text.contains("(feat/gamma@"), "{event:?}");
+    assert!(event.text.contains(&format!("of {fix}")), "{event:?}");
+    assert!(
+        event.text.contains(&format!("; why lost: {reason}")),
+        "{event:?}"
+    );
+    assert!(!event.text.contains("without the fix by hand"), "{event:?}");
+}
+
+#[test]
+fn a_fix_line_no_members_commit_changes_stays_refused_whatever_allow_loss_gives() {
+    // Given: [`a_member_on_a_fix_by_hand`], `feat/gamma` leaving
+    // `notes.txt` as A1 holds it, and P2 putting `old` back by hand.
+    let (lab, home, a1, p2) = a_member_on_a_fix_by_hand(None, Some("old\ns\n"));
+    assert_eq!(
+        lab::file_at_revision(&lab, p2.as_str(), "notes.txt"),
+        "old\ns\n",
+        "fixture: P2 reverts the fix by hand"
+    );
+    let before = entries(&home);
+
+    // When: the cut runs with a reason for a loss.
+    let refused = knives_release(
+        &lab,
+        &home,
+        &["cut", "--allow-loss", "no member changed it"],
+    );
+
+    // Then: no member's commit changed the line, so the reason records
+    // nothing: the cut is refused for the fix it lacks and writes nothing.
+    let out = assert_refused_for_the_fix_at(&refused, "notes.txt");
+    assert!(out.contains(&format!("adopt {}", a1.short())), "{out}");
+    assert_eq!(entries(&home), before, "{out}");
 }
 
 /// Tag `p2` as `v1.0.0-int.1`; add `feat/epsilon` (`epsilon.txt`); compose
