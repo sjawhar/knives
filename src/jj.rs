@@ -6661,7 +6661,7 @@ fn duplicated_release(
             detail: "the duplicate produced no commit".to_owned(),
         })?;
     let (tree, plain) = match ruled {
-        Some(new) => edit::ruled_tree(tx.repo(), (source, duplicate.tree()), new)?,
+        Some(new) => edit::ruled_tree(tx.repo(), (source, &duplicate), new)?,
         None => (duplicate.tree(), Vec::new()),
     };
     let parent_trees = trees_of(tx.repo().store(), parent_ids)?;

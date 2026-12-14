@@ -26,7 +26,7 @@ use jj_lib::merged_tree::MergedTree;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::{RepoPath, RepoPathBuf};
-use jj_lib::rewrite::merge_commit_trees;
+use jj_lib::rewrite::{find_recursive_merge_commits, merge_commit_trees};
 use jj_lib::transaction::Transaction;
 use jj_lib::tree_merge::MergeOptions;
 
@@ -692,23 +692,25 @@ fn counted_lines(
 /// written here, as on every write ([`super::duplicated_release`]).
 pub(super) fn ruled_tree(
     repo: &dyn jj_lib::repo::Repo,
-    (source, duplicate): (&jj_lib::commit::Commit, MergedTree),
+    (source, duplicate): (&jj_lib::commit::Commit, &jj_lib::commit::Commit),
     new: &MergedTree,
 ) -> Result<(MergedTree, Vec<(RepoPathBuf, bool)>), JjError> {
     let old_parents = block_on(source.parents()).map_err(|error| store_error(&error))?;
     let old =
         block_on(merge_commit_trees(repo, &old_parents)).map_err(|error| store_error(&error))?;
     if !old.has_conflict() {
-        return Ok((duplicate, Vec::new()));
+        return Ok((duplicate.tree(), Vec::new()));
     }
     let trees = RuleTrees {
         release: source.tree(),
+        old_terms: parent_terms(repo, source.parent_ids())?,
+        new_terms: parent_terms(repo, duplicate.parent_ids())?,
         old_parents: old_parents
             .iter()
             .map(jj_lib::commit::Commit::tree)
             .collect(),
         new: new.clone(),
-        duplicate,
+        duplicate: duplicate.tree(),
     };
     let sides = trees.duplicate.tree_ids().num_sides();
     let mut builder = MergedTreeBuilder::new(trees.duplicate.clone());
@@ -727,10 +729,39 @@ pub(super) fn ruled_tree(
     Ok((tree, written))
 }
 
+/// Intermediate merges can resolve equal sides before another parent adds a
+/// conflict. R11 counts those sides separately, so its identity check reads
+/// the recursive terms before any intermediate resolution, never as output.
+fn parent_terms(
+    repo: &dyn jj_lib::repo::Repo,
+    parents: &[jj_lib::backend::CommitId],
+) -> Result<MergedTree, JjError> {
+    let commits = block_on(find_recursive_merge_commits(
+        repo.store(),
+        repo.index(),
+        parents.to_vec(),
+    ))
+    .map_err(|error| store_error(&error))?;
+    let trees = commits
+        .try_map(|id| {
+            repo.store()
+                .get_commit(id)
+                .map(|commit| commit.tree_ids().clone())
+        })
+        .map_err(|error| store_error(&error))?;
+    Ok(MergedTree::new(
+        repo.store().clone(),
+        trees.flatten(),
+        ConflictLabels::unlabeled(),
+    ))
+}
+
 /// The trees spec R11's rule reads at a path ([`ruled_tree`]).
 struct RuleTrees {
     /// The release in hand's own tree.
     release: MergedTree,
+    old_terms: MergedTree,
+    new_terms: MergedTree,
     /// The trees of the release in hand's own parents, in its order.
     old_parents: Vec<MergedTree>,
     /// The plain merge of the new parents.
@@ -756,10 +787,11 @@ impl RuleTrees {
     /// bases (`removes`), in any order ([`same_terms`]). A new member that
     /// leaves the file as its merge base has it adds a side that cancels with
     /// that base, so the two merges hold the same terms, whatever hunks jj
-    /// renders for them. Where the terms differ, it keeps the duplicate's
-    /// value where [`keeps_duplicate`] says so, or where the new merge holds
-    /// what the duplicate holds there: then nothing changes, and nothing is
-    /// named.
+    /// renders for them. Intermediate resolutions can hide repeated sides,
+    /// so a matching new merge also needs [`Self::same_parent_terms`]. Where
+    /// the terms differ, it keeps the duplicate's value where
+    /// [`keeps_duplicate`] says so, or where the new merge holds what the
+    /// duplicate holds there: then nothing changes, and nothing is named.
     fn ruled(
         &self,
         path: &RepoPath,
@@ -798,12 +830,13 @@ impl RuleTrees {
         let simplified = new.simplify();
         let same_merge = same_terms(simplified.adds(), old.adds())
             && same_terms(simplified.removes(), old.removes());
-        if same_merge
-            || keeps_duplicate(
-                &answered,
-                conflict_at(store, path, &release)?.as_ref(),
-                conflict_at(store, path, &new)?.as_ref(),
-            )
+        if keeps_duplicate(
+            &answered,
+            conflict_at(store, path, &release)?.as_ref(),
+            None,
+        ) || ((same_merge
+            || keeps_duplicate(&answered, None, conflict_at(store, path, &new)?.as_ref()))
+            && self.same_parent_terms(path)?)
             || simplified == value_at(&self.duplicate)?.simplify()
         {
             return Ok(None);
@@ -813,6 +846,26 @@ impl RuleTrees {
             _ => false,
         };
         Ok(Some((new, hand_change_left_out)))
+    }
+
+    /// A matching resolved merge alone cannot prove that the conflict's side
+    /// counts stayed the same: equal sides may have merged before the conflict.
+    fn same_parent_terms(&self, path: &RepoPath) -> Result<bool, JjError> {
+        let value_at = |tree: &MergedTree| {
+            block_on(tree.path_value(path))
+                .map(|value| value.simplify())
+                .map_err(|error| store_error(&error))
+        };
+        let old = value_at(&self.old_terms)?;
+        let new = value_at(&self.new_terms)?;
+        if same_terms(old.adds(), new.adds()) && same_terms(old.removes(), new.removes()) {
+            return Ok(true);
+        }
+        let store = self.duplicate.store();
+        let Some(answered) = conflict_at(store, path, &old)? else {
+            return Ok(false);
+        };
+        Ok(conflict_at(store, path, &new)?.as_ref() == Some(&answered))
     }
 }
 
@@ -1029,13 +1082,17 @@ mod tests {
         reason = "a failed fixture setup or assertion is the test failure"
     )]
 
-    use jj_lib::backend::{SymlinkId, TreeValue};
+    use jj_lib::backend::{CopyId, SymlinkId, TreeValue};
     use jj_lib::files::{MergeResult, merge_hunks};
     use jj_lib::merge::Merge;
+    use jj_lib::merged_tree::MergedTree;
+    use jj_lib::merged_tree_builder::MergedTreeBuilder;
+    use jj_lib::repo::Repo as _;
+    use jj_lib::repo_path::RepoPath;
 
     use super::{
-        BroughtLines, ConflictHunks, changed_outside, counted_lines, hunk_list, keeps_duplicate,
-        left_to_union, padded,
+        BroughtLines, ConflictHunks, RuleTrees, block_on, changed_outside, counted_lines,
+        hunk_list, keeps_duplicate, left_to_union, padded,
     };
     use crate::changelog_union::test_support::merge_options;
     use crate::own_lines::{Lost, LostKind, Placed, PlacedLost};
@@ -1106,6 +1163,104 @@ mod tests {
             text_conflict(&["a\n", "x\n", "a\n", "x\n", "d\n", "x\n", "x\n"]),
             with_pick
         );
+    }
+
+    #[test]
+    fn a_resolved_intermediate_merge_does_not_hide_a_changed_side_count() {
+        let directory = tempfile::tempdir().expect("create the store's directory");
+        let settings = jj_lib::settings::UserSettings::from_config_and_home_dir(
+            jj_lib::config::StackedConfig::with_defaults(),
+            None,
+        )
+        .expect("default jj settings");
+        let (_, repo) = block_on(jj_lib::workspace::Workspace::init_simple(
+            &settings,
+            directory.path(),
+        ))
+        .expect("initialize a repository");
+        let store = repo.store();
+        let path = RepoPath::from_internal_string("f").expect("a repository path");
+        let file = |text: &str| {
+            let id = block_on(store.write_file(path, &mut text.as_bytes())).expect("write a file");
+            let empty = MergedTree::resolved(store.clone(), store.empty_tree_id().clone());
+            let mut builder = MergedTreeBuilder::new(empty);
+            builder.set_or_remove(
+                path.to_owned(),
+                Merge::normal(TreeValue::File {
+                    id,
+                    executable: false,
+                    copy_id: CopyId::placeholder(),
+                }),
+            );
+            block_on(builder.write_tree()).expect("write a file tree")
+        };
+        let merge = |trees: Vec<MergedTree>| {
+            MergedTree::merge_no_resolve(Merge::from_vec(
+                trees
+                    .into_iter()
+                    .map(|tree| (tree, String::new()))
+                    .collect::<Vec<_>>(),
+            ))
+        };
+        let (a, base, d) = (file("a\n"), file("x\n"), file("d\n"));
+        // Fix the fold order, independently of the commits' hashes.
+        let picked = block_on(merge(vec![a.clone(), base.clone(), a.clone()]).resolve())
+            .expect("resolve the equal sides");
+        assert_eq!(picked.tree_ids(), a.tree_ids());
+        let old = block_on(merge(vec![picked, base.clone(), d.clone()]).resolve())
+            .expect("merge D after the equal sides");
+        let new = block_on(merge(vec![a.clone(), base.clone(), d.clone()]).resolve())
+            .expect("merge without the cherry-pick");
+        assert_eq!(old.tree_ids(), new.tree_ids());
+        let old_value = block_on(old.path_value(path)).expect("read the old conflict");
+        assert!(!old_value.is_resolved());
+        let mut trees = RuleTrees {
+            release: a.clone(),
+            old_terms: merge(vec![
+                a.clone(),
+                base.clone(),
+                a.clone(),
+                base.clone(),
+                d.clone(),
+            ]),
+            new_terms: merge(vec![a.clone(), base.clone(), d.clone()]),
+            old_parents: vec![a.clone(), a.clone(), d],
+            new,
+            duplicate: a,
+        };
+        let (written, hand_change_left_out) = trees
+            .ruled(path, &old_value)
+            .expect("apply the rule")
+            .expect("the changed side count must write the plain merge");
+        assert_eq!(written, old_value);
+        assert!(!hand_change_left_out);
+
+        trees.new_terms = trees.old_terms.clone();
+        assert!(
+            trees
+                .ruled(path, &old_value)
+                .expect("keep both equal sides")
+                .is_none()
+        );
+
+        trees.old_terms = trees.release.clone();
+        trees.new_terms = base;
+        let old_terms = block_on(trees.old_terms.path_value(path)).expect("read old parent terms");
+        let new_terms = block_on(trees.new_terms.path_value(path)).expect("read new parent terms");
+        assert!(old_terms.is_resolved());
+        assert!(new_terms.is_resolved());
+        assert_ne!(old_terms, new_terms);
+        assert!(
+            !trees
+                .same_parent_terms(path)
+                .expect("compare resolved parent terms")
+        );
+        let (written, hand_change_left_out) = trees
+            .ruled(path, &old_value)
+            .expect("apply the rule with distinct resolved parent terms")
+            .expect("distinct resolved parent terms must write the plain merge");
+        assert_eq!(written, old_value);
+        assert!(!hand_change_left_out);
     }
 
     #[test]
