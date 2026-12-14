@@ -1316,22 +1316,26 @@ pub fn inherited_predecessor(event: &Entry) -> Option<CommitId> {
 /// recorded parent is that carrier, under the carrier label
 /// ([`carrier_label`]), and no member parent: the shape that `knives release
 /// cut` writes for it, and no other cut event has. Every reader of the
-/// record reads it by this one test: [`cut_record`], which reads it as a cut
+/// record reads it by this one test, never by its text, which says `plain
+/// commit(s) on <carrier>` or, where a merge is among the commits, `commits,
+/// merges among them, on <carrier>`: [`cut_record`], which reads it as a cut
 /// with no member parent, [`EarlierWrites::read`], which keeps its commit,
 /// its carrier and its members for the release in hand at it
 /// ([`read_release_in_hand`]), and the readers of its fix by hand. A drop
 /// is read from its members as from any record's ([`RecordedCut::lists`]).
 ///
-/// `knives release cut` records a published release of a fixed branch whose
-/// history reaches a recorded write only through commits of one parent each
-/// as such an event: one cut event at the release, with that write as its
-/// carrier, that write's recorded members as its members, and the change of
-/// those commits, the write's tree to the release's, file by file, as its
+/// `knives release cut` records a published release of a fixed branch, a
+/// commit of one parent whose history reaches a recorded write through
+/// commits that no event records, of one parent each or with merges among
+/// them, as such an event: one cut event at the release, with that write as
+/// its carrier, that write's recorded members as its members, and the change
+/// of those commits, the write's tree to the release's, file by file, as its
 /// fix by hand, in the list an `adopt` event keeps ([`Entry::fix_files`],
-/// [`adopted_fix_text`]). Every later cut holds that fix file by file, as it
-/// holds an adopt's ([`crate::commands::release::adopted_fixes`]). Commits
-/// that change no file of the write in sum list no file: such a record holds
-/// no fix, and is read as the record all the same. `None` for every other
+/// [`adopted_fix_text`]). No merge among them is recorded as a release of
+/// its own. Every later cut holds that fix file by file, as it holds an
+/// adopt's ([`crate::commands::release::adopted_fixes`]). Commits that
+/// change no file of the write in sum list no file: such a record holds no
+/// fix, and is read as the record all the same. `None` for every other
 /// event.
 pub fn plain_commits_carrier(entry: &Entry, release: &str) -> Option<CommitId> {
     if entry.kind != Kind::Event
@@ -2482,6 +2486,18 @@ impl EarlierWrites {
     /// The earlier writes this repository holds.
     pub fn commits(&self) -> &[CommitId] {
         &self.held
+    }
+
+    /// Every earlier write this repository may hold, each once: the writes it
+    /// holds ([`Self::commits`]), then each parent a recorded event lists
+    /// with the carrier label that is not among them: each commit
+    /// [`Self::contains`] names that a history here can hold.
+    pub fn known(&self) -> impl Iterator<Item = &CommitId> {
+        self.held.iter().chain(
+            self.labelled
+                .iter()
+                .filter(|commit| !self.held.contains(commit)),
+        )
     }
 
     pub fn contains(&self, commit: &CommitId) -> bool {
