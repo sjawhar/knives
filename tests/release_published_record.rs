@@ -9646,6 +9646,107 @@ fn a_member_that_reverts_the_kept_edit_of_a_modify_delete_loses_that_fix_line() 
     assert_charged(&deleted, &["proof/m"], &["x"], &["7"]);
 }
 
+/// [`cut_hold_over_a_resolved_conflict`], with the executable bit of each
+/// commit's `notes.txt` set as `bits` says, for C, P, the adopt and M in
+/// that order; Q deletes the file. Each commit's bit is written explicitly,
+/// so a commit on one that has the bit clears it where its own bit is unset.
+fn cut_hold_over_a_kept_modify_delete_with_bits(
+    (c, p): (&str, &str),
+    (resolution, member): (&str, &str),
+    bits: [bool; 4],
+) -> knives::jj::ReferenceHold {
+    use knives::jj::{self, ResolutionBaseline};
+    use std::os::unix::fs::PermissionsExt;
+    let lab = Lab::new();
+    let path = lab.work_path().join("notes.txt");
+    let write = |text: &str, executable: bool| {
+        std::fs::write(&path, text).expect("write notes.txt");
+        let mode = if executable { 0o755 } else { 0o644 };
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+            .expect("set the executable bit");
+    };
+    let commit = |name: &str, parent: &CommitId, text: &str, executable: bool| {
+        lab.jj_work(["new", "-r", parent.as_str(), "-m", name]);
+        write(text, executable);
+        lab.jj_work(["bookmark", "set", name, "-r", "@", "--allow-backwards"]);
+        lab.jj_work(["new", "-r", "main@origin"]);
+        commit_at(&lab, name)
+    };
+    let root = commit_at(&lab, "main@origin");
+    let c = commit("proof/c", &root, c, bits[0]);
+    let p = commit("proof/p", &c, p, bits[1]);
+    let q = notes_commit(&lab, "proof/q", c.as_str(), None);
+    lab.jj_work([
+        "new",
+        "-r",
+        p.as_str(),
+        "-r",
+        q.as_str(),
+        "-m",
+        "proof/adopt",
+    ]);
+    write(resolution, bits[2]);
+    lab.jj_work(["bookmark", "set", "proof/adopt", "-r", "@"]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let adopt = commit_at(&lab, "proof/adopt");
+    let m = commit("proof/m", &adopt, member, bits[3]);
+    let repo = jj::Repo::open(lab.work_path()).expect("open repo");
+    let members = [("proof/m".to_owned(), m.clone())];
+    let parents = [p, q];
+    repo.cut_reference_hold(
+        &m,
+        (&adopt, &members),
+        (
+            "notes.txt",
+            (&adopt, ResolutionBaseline::Automerge(&parents)),
+        ),
+    )
+    .expect("read the cut over the resolution")
+}
+
+#[test]
+fn a_member_that_clears_the_executable_bit_a_modify_delete_kept_loses_it() {
+    use knives::own_lines::LostKind;
+    let base = "1\n2\nc\n4\n5\n6\n7\n8\n";
+    let kept = "1\n2\nx\n4\n5\n6\n7\n8\n";
+    // Given: C's file has no executable bit; P, on C, changes `c` to `x`
+    // and sets the bit; Q deletes the file; the adopt keeps P's file with
+    // the bit; M, on the adopt, clears the bit and nothing else.
+    let cleared = cut_hold_over_a_kept_modify_delete_with_bits(
+        (base, kept),
+        (kept, kept),
+        [false, true, true, false],
+    );
+
+    // Then: against C, the base of the side with no file, the bit is a
+    // change of the fix, so M's clearing of it is lost and charged to M.
+    let knives::jj::ReferenceHold::Lost(losses) = &cleared else {
+        panic!("not lost: {cleared:?}");
+    };
+    let lost: Vec<(&str, LostKind, Option<&str>)> = losses
+        .iter()
+        .flat_map(|loss| {
+            loss.lines
+                .iter()
+                .map(|lost| (loss.member.as_str(), lost.kind, lost.text.as_deref()))
+        })
+        .collect();
+    assert_eq!(
+        lost,
+        [("proof/m", LostKind::Mode, Some("executable yes"))],
+        "{cleared:?}"
+    );
+
+    // And: an M that keeps the bit and edits `7`, a line P never touched,
+    // still carries the fix.
+    let edited = cut_hold_over_a_kept_modify_delete_with_bits(
+        (base, kept),
+        (kept, "1\n2\nx\n4\n5\n6\nSEVEN\n8\n"),
+        [false, true, true, true],
+    );
+    assert_eq!(edited, knives::jj::ReferenceHold::Carried);
+}
+
 #[test]
 fn a_member_that_edits_a_trunk_line_one_side_of_a_resolved_conflict_brought_in_is_recorded() {
     // Given: `shared.txt` on the trunk, T1; `feat/alpha` on T1 changes `one`

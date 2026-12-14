@@ -2727,7 +2727,7 @@ impl Repo {
                 .map(|side| {
                     values.release = own_lines::Value::File {
                         executable,
-                        content: side.unwrap_or_default(),
+                        content: side.map(|(content, _)| content).unwrap_or_default(),
                     };
                     let mut lines =
                         MemberLines::new(label.to_owned(), tip.clone(), fork_point.clone());
@@ -4981,25 +4981,34 @@ fn stored_value(
 struct ConflictTexts {
     /// The merged executable bit, `None` where it is in conflict.
     executable: Option<bool>,
-    /// Each base, a removed term: its text, `None` where it holds no file.
-    bases: Vec<Option<Vec<u8>>>,
-    /// Each side, an added term: its text, `None` where it holds no file.
-    sides: Vec<Option<Vec<u8>>>,
+    /// Each base, a removed term: its text and its own executable bit,
+    /// `None` where it holds no file.
+    bases: Vec<Option<(Vec<u8>, bool)>>,
+    /// Each side, an added term: its text and its own executable bit, `None`
+    /// where it holds no file.
+    sides: Vec<Option<(Vec<u8>, bool)>>,
 }
 
 /// The texts of `value`, a conflict at `path`, as jj materializes the file
 /// ([`edit::materialized`]): for each term, the file's merged content
 /// outside its conflict regions with that term's own text in each region
 /// ([`jj_lib::files::merge`], the split of hunks jj writes its markers by),
-/// and whether the term holds a file at all. Where the contents merge
-/// cleanly, the one merged text is the only side. `None` where jj does not
-/// write the conflict as text: a symlink, directory or submodule conflict,
-/// or a value the store refuses to read.
+/// with the term's own executable bit, or `None` where the term holds no
+/// file. Where the contents merge cleanly, each term that holds a file has
+/// the one merged text. `None` where jj does not write the conflict as
+/// text: a symlink, directory or submodule conflict, or a value the store
+/// refuses to read.
 fn conflict_texts(
     store: &jj_lib::store::Store,
     path: &RepoPath,
     value: MergedTreeValue,
 ) -> Result<Option<ConflictTexts>, JjError> {
+    let bit = |term: &Option<TreeValue>| match term {
+        Some(TreeValue::File { executable, .. }) => Some(*executable),
+        _ => None,
+    };
+    let base_bits: Vec<Option<bool>> = value.removes().map(bit).collect();
+    let side_bits: Vec<Option<bool>> = value.adds().map(bit).collect();
     let jj_lib::conflicts::MaterializedTreeValue::FileConflict(file) =
         edit::materialized(store, path, value)?
     else {
@@ -5007,29 +5016,35 @@ fn conflict_texts(
     };
     let merged = jj_lib::files::merge(&file.contents, store.merge_options());
     if let Some(text) = merged.as_resolved() {
+        let each = |bits: &[Option<bool>]| -> Vec<Option<(Vec<u8>, bool)>> {
+            bits.iter()
+                .map(|own| own.map(|own| (text.to_vec(), own)))
+                .collect()
+        };
         return Ok(Some(ConflictTexts {
             executable: file.executable,
-            bases: Vec::new(),
-            sides: vec![Some(text.to_vec())],
+            bases: each(&base_bits),
+            sides: each(&side_bits),
         }));
     }
     let (bases, sides) = merged.into_removes_adds();
     Ok(Some(ConflictTexts {
         executable: file.executable,
-        bases: held_texts(bases, file.ids.removes()),
-        sides: held_texts(sides, file.ids.adds()),
+        bases: held_texts(bases, &base_bits),
+        sides: held_texts(sides, &side_bits),
     }))
 }
 
-/// Each of `texts` paired with its term of `ids`: the text, or `None` where
-/// the term holds no file ([`conflict_texts`]).
-fn held_texts<'i, T: Into<Vec<u8>>, I: 'i>(
+/// Each of `texts` paired with the executable bit of its term in `bits`:
+/// the text and the bit, or `None` where the term holds no file
+/// ([`conflict_texts`]).
+fn held_texts<T: Into<Vec<u8>>>(
     texts: impl Iterator<Item = T>,
-    ids: impl Iterator<Item = &'i Option<I>>,
-) -> Vec<Option<Vec<u8>>> {
+    bits: &[Option<bool>],
+) -> Vec<Option<(Vec<u8>, bool)>> {
     texts
-        .zip(ids)
-        .map(|(text, id)| id.as_ref().map(|_| text.into()))
+        .zip(bits)
+        .map(|(text, own)| own.map(|own| (text.into(), own)))
         .collect()
 }
 
@@ -5042,15 +5057,19 @@ fn held_texts<'i, T: Into<Vec<u8>>, I: 'i>(
 /// each region, so a line that came in cleanly from one side, from the trunk
 /// or from another member, is no line of the fix. A side that holds no
 /// file, as the side that deletes the file in a modify/delete conflict, is
-/// read as each base of the conflict that holds one: the fix's lines against
-/// it are its changes over that base, the other side's kept edits and the
-/// fix's own, and a line neither side touched is none of them. Where no base
-/// holds a file, as where both sides added it, that side is read as it is,
-/// so every line of the adopt's file is the fix's against it. The executable
-/// bit is the conflict's merged bit, or the adopt's where the conflict's is
-/// in conflict. A conflict that jj does not write as text (a symlink,
-/// directory or submodule among its terms) is read side by side, each
-/// side's whole value.
+/// read as each base of the conflict that holds one, with that base's own
+/// executable bit: the fix's lines against it are its changes over that
+/// base, the other side's kept edits and the fix's own, and a line neither
+/// side touched is none of them. Only a conflict of more than two terms can
+/// have a side with no file and no base that holds one; that side is read
+/// as no file, so every line of the adopt's file is the fix's against it.
+/// Where both sides added the file, each side holds one and is read as jj
+/// materializes it. A side that holds a file has the conflict's merged
+/// executable bit, so a bit that came in cleanly from one side is no change
+/// of the fix, or its own bit where the merged bit is in conflict. A
+/// conflict that jj does not write as text (a symlink, directory or
+/// submodule among its terms) is read side by side, each side's whole
+/// value.
 fn fix_starts(
     store: &jj_lib::store::Store,
     path: &RepoPath,
@@ -5073,21 +5092,19 @@ fn fix_starts(
         }
         return Ok(starts);
     };
-    let executable = texts.executable.unwrap_or(match tip {
-        own_lines::Value::File { executable, .. } => *executable,
-        _ => false,
-    });
-    let file = |content: Vec<u8>| own_lines::Value::File {
-        executable,
-        content,
-    };
     let has_base = texts.bases.iter().any(Option::is_some);
     for side in texts.sides {
         match side {
-            Some(content) => keep(file(content)),
+            Some((content, own)) => keep(own_lines::Value::File {
+                executable: texts.executable.unwrap_or(own),
+                content,
+            }),
             None if has_base => {
-                for base in texts.bases.iter().flatten() {
-                    keep(file(base.clone()));
+                for (content, executable) in texts.bases.iter().flatten() {
+                    keep(own_lines::Value::File {
+                        executable: *executable,
+                        content: content.clone(),
+                    });
                 }
             }
             None => keep(own_lines::Value::Absent),
