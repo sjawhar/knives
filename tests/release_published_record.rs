@@ -34423,3 +34423,575 @@ fn history_scoping_refuses_an_indexed_unreadable_write() {
     assert_history_scoping_empty_object_store(&fixture);
     assert_history_scoping_invalid_and_ambiguous(&fixture);
 }
+
+// ---- BET-2661 review round 1 ----
+
+/// Finding 1's labs on the fixed branch `integration`: `cut`, C, its first
+/// cut; `absent`, X, an edit that lists `member` and that no reader holds;
+/// `published`, what `integration@origin` names; `newest`, N, the newest
+/// write, an edit the producer never pushed, whose members both readers
+/// hold. `lacking` does not hold N; `concealing` holds it only as an import
+/// of knives' own fetch, which a fixed cut conceals.
+struct ConcealedNewestLab {
+    lab: Lab,
+    home: tempfile::TempDir,
+    lacking: std::path::PathBuf,
+    concealing: std::path::PathBuf,
+    cut: CommitId,
+    absent: CommitId,
+    published: CommitId,
+    newest: CommitId,
+    member: CommitId,
+}
+
+/// A clone of the publish remote, after knives' own fetch where `sync`
+/// says so, with `integration` and each of `branches` tracked, so that both
+/// readers of a [`ConcealedNewestLab`] name each member by the same bookmark.
+fn concealed_newest_reader(
+    (lab, home): (&Lab, &tempfile::TempDir),
+    (name, sync): (&str, bool),
+    branches: &[&str],
+) -> std::path::PathBuf {
+    let reader = fresh_clone(lab, name);
+    if sync {
+        let synced = lab::knives_sync(lab, home, &reader);
+        assert!(went_ahead(&synced), "fixture sync: {}", both(&synced));
+    }
+    for branch in std::iter::once("integration").chain(branches.iter().copied()) {
+        let remote = format!("{branch}@origin");
+        let tracked = supersession_tool(&reader, "jj", &["bookmark", "track", &remote]);
+        assert!(
+            tracked.status.success() || both(&tracked).contains("already tracked"),
+            "fixture track {remote}: {}",
+            both(&tracked)
+        );
+    }
+    reader
+}
+
+/// [`ConcealedNewestLab`] for the supersession route: C, a cut of
+/// `feat/alpha`, pushed; X includes `feat/q`; P drops it again and is
+/// pushed, so P alone qualifies X; then N includes `feat/beta`. X's
+/// published root is removed before either reader is made, and the lacking
+/// reader is made before N exists.
+fn concealed_newest_supersession_lab() -> ConcealedNewestLab {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let home = fixed_home(&lab);
+    let run = |args: &[&str]| {
+        let output = knives_release(&lab, &home, args);
+        assert!(went_ahead(&output), "fixture {args:?}: {}", both(&output));
+    };
+    run(&["cut"]);
+    let cut = publish(&lab);
+    lab.branch("feat/q", "q.txt", "q one\nq two\n");
+    let member = commit_at(&lab, "feat/q");
+    run(&["include", "feat/q"]);
+    let absent = commit_at(&lab, "integration");
+    run(&["drop", "feat/q", "--why", "withdrawn"]);
+    let published = publish(&lab);
+    assert_ne!(published, cut, "fixture: P is a write of its own");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let branches = ["feat/alpha", "feat/q", "feat/beta"];
+    for branch in branches {
+        lab.push_branch(branch);
+    }
+    lab::unpublish(&lab, &absent);
+    let lacking =
+        concealed_newest_reader((&lab, &home), ("concealed-newest-lacking", true), &branches);
+    run(&["include", "feat/beta"]);
+    let newest = commit_at(&lab, "integration");
+    let concealing =
+        concealed_newest_reader((&lab, &home), ("concealed-newest-import", true), &branches);
+    for write in [&cut, &newest] {
+        assert!(
+            !knives::release_model::recorded_write_members(
+                &supersession_event(&home, write),
+                "integration",
+            )
+            .contains(&member),
+            "fixture: neither C nor N lists Q"
+        );
+    }
+    lab::historical_capture::record_before_removal(lab.work_path(), "concealed-newest producer");
+    std::fs::remove_dir_all(lab.work_path()).expect("remove the producer and its operation log");
+    ConcealedNewestLab {
+        lab,
+        home,
+        lacking,
+        concealing,
+        cut,
+        absent,
+        published,
+        newest,
+        member,
+    }
+}
+
+/// [`ConcealedNewestLab`] for the unread-listing route: C, a cut of
+/// `feat/alpha` (two lines) and `feat/delta`, a branch on it, pushed; X
+/// includes `feat/gamma`; N drops `feat/alpha`, which `feat/delta` still
+/// holds, so no write leaves it out and X stays its newest listing; then
+/// `integration@origin` moves to a merge of C and `feat/gamma` made by hand
+/// without `alpha two`, so no later write of the name qualifies X. The
+/// lacking reader takes no knives fetch, so N never reaches it.
+fn concealed_newest_unread_lab() -> ConcealedNewestLab {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    let member = commit_at(&lab, "feat/alpha");
+    let delta = commit_on(&lab, "feat/delta", "feat/alpha", "delta.txt");
+    let home = fixed_home(&lab);
+    let run = |args: &[&str]| {
+        let output = knives_release(&lab, &home, args);
+        assert!(went_ahead(&output), "fixture {args:?}: {}", both(&output));
+    };
+    run(&["cut"]);
+    let cut = publish(&lab);
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    run(&["include", "feat/gamma"]);
+    let absent = commit_at(&lab, "integration");
+    run(&["drop", "feat/alpha", "--why", "delta keeps it"]);
+    let newest = commit_at(&lab, "integration");
+    let parents = release_parents(&lab, "integration");
+    assert!(
+        parents.contains(&delta) && !parents.contains(&member),
+        "fixture: N keeps feat/alpha only through feat/delta: {parents:?}"
+    );
+    let published = compose(&lab, &[cut.as_str(), "feat/gamma"], |work| {
+        std::fs::write(work.join("alpha.txt"), "alpha one\n").expect("write alpha.txt");
+    });
+    assert_eq!(publish(&lab), published);
+    let branches = ["feat/alpha", "feat/delta", "feat/gamma"];
+    for branch in branches {
+        lab.push_branch(branch);
+    }
+    lab::unpublish(&lab, &absent);
+    let lacking = concealed_newest_reader(
+        (&lab, &home),
+        ("concealed-unread-lacking", false),
+        &branches,
+    );
+    let concealing =
+        concealed_newest_reader((&lab, &home), ("concealed-unread-import", true), &branches);
+    assert!(
+        knives::release_model::recorded_write_members(
+            &supersession_event(&home, &cut),
+            "integration",
+        )
+        .contains(&member),
+        "fixture: C lists feat/alpha"
+    );
+    let all = entries(&home);
+    let entry = s02_entry(&home);
+    let baseline = knives::release_model::CompositionBaseline::read(&all, &entry, None);
+    assert_eq!(
+        baseline
+            .listing_write(&member)
+            .expect("a write lists feat/alpha")
+            .commit,
+        absent,
+        "fixture: X is feat/alpha's newest listing"
+    );
+    lab::historical_capture::record_before_removal(lab.work_path(), "concealed-unread producer");
+    std::fs::remove_dir_all(lab.work_path()).expect("remove the producer and its operation log");
+    ConcealedNewestLab {
+        lab,
+        home,
+        lacking,
+        concealing,
+        cut,
+        absent,
+        published,
+        newest,
+        member,
+    }
+}
+
+/// The readers of a [`ConcealedNewestLab`] differ in N alone: each holds C,
+/// the published commit, the member and each of N's members, and neither
+/// holds X; the lacking reader does not hold N, and the concealing reader
+/// holds it only as an import that its operation log never kept visible.
+fn assert_concealed_newest_readers(fixture: &ConcealedNewestLab) {
+    let members = |write: &CommitId| {
+        knives::release_model::recorded_write_members(
+            &supersession_event(&fixture.home, write),
+            "integration",
+        )
+    };
+    assert!(
+        members(&fixture.absent).contains(&fixture.member),
+        "fixture: X lists the member"
+    );
+    let newest_members = members(&fixture.newest);
+    for reader in [&fixture.lacking, &fixture.concealing] {
+        let opened = knives::jj::Repo::open(reader).expect("open a Finding 1 reader");
+        assert_eq!(
+            opened
+                .held_commit(fixture.absent.as_str())
+                .expect("X's index entry"),
+            None,
+            "fixture: no reader holds X"
+        );
+        for held in [&fixture.cut, &fixture.published, &fixture.member]
+            .into_iter()
+            .chain(&newest_members)
+        {
+            assert_eq!(
+                opened
+                    .held_commit(held.as_str())
+                    .expect("a held commit's index entry"),
+                Some(held.clone())
+            );
+        }
+        assert_eq!(
+            opened
+                .publish_ref("integration", "origin")
+                .expect("integration's publish ref"),
+            Some(fixture.published.clone())
+        );
+    }
+    let lacking = knives::jj::Repo::open(&fixture.lacking).expect("open the lacking reader");
+    assert_eq!(
+        lacking
+            .held_commit(fixture.newest.as_str())
+            .expect("N's index entry"),
+        None,
+        "fixture: the lacking reader does not hold N"
+    );
+    let concealing =
+        knives::jj::Repo::open(&fixture.concealing).expect("open the concealing reader");
+    assert_eq!(
+        concealing
+            .local_abandonment(&fixture.newest)
+            .expect("N's operation history"),
+        knives::jj::LocalAbandonment::NeverVisible
+    );
+    let all = entries(&fixture.home);
+    let entry = s02_entry(&fixture.home);
+    let baseline = knives::release_model::CompositionBaseline::read(&all, &entry, None);
+    assert_eq!(
+        baseline.previous_cut.as_ref().expect("C").commit,
+        fixture.cut
+    );
+    assert_eq!(
+        baseline.newest_write.as_ref().expect("N").commit,
+        fixture.newest
+    );
+}
+
+/// `cut --allow-drop N` in `reader`, which must write nothing: the ledger,
+/// the reader's bookmarks and the publish remote's refs stay as they were,
+/// and no raw jj revision error reaches the output. Its exit and output.
+fn concealed_newest_cut(
+    fixture: &ConcealedNewestLab,
+    reader: &std::path::Path,
+) -> (Option<i32>, String) {
+    let before = entries(&fixture.home);
+    let bookmarks = lab::visible_commits_and_bookmarks(reader).1;
+    let origin = fixture.lab.temp_origin();
+    let refs = lab::git_output(&origin, ["for-each-ref"]);
+    let output = supersession_release(
+        (&fixture.lab, &fixture.home),
+        reader,
+        false,
+        &["cut", "--allow-drop", fixture.newest.as_str()],
+    );
+    let out = both(&output);
+    assert_eq!(entries(&fixture.home), before, "{out}");
+    assert_eq!(
+        lab::visible_commits_and_bookmarks(reader).1,
+        bookmarks,
+        "{out}"
+    );
+    assert_eq!(lab::git_output(&origin, ["for-each-ref"]), refs, "{out}");
+    assert!(
+        !out.contains("could not resolve revision")
+            && !out.contains("this reading takes it for a commit the repository does not hold"),
+        "a concealed write must read as one this repository does not hold: {out}"
+    );
+    (output.status.code(), out)
+}
+
+/// The lines of `out` that name any of `named`.
+fn lines_naming<'o>(out: &'o str, named: &[&str]) -> Vec<&'o str> {
+    out.lines()
+        .filter(|line| named.iter().any(|name| line.contains(name)))
+        .collect()
+}
+
+#[test]
+fn a_concealed_newest_write_answers_the_supersession_cut_as_a_clone_without_it() {
+    let fixture = concealed_newest_supersession_lab();
+    assert_concealed_newest_readers(&fixture);
+    let (exit, lacking) = concealed_newest_cut(&fixture, &fixture.lacking);
+    assert_eq!(exit, Some(3), "{lacking}");
+    let superseded = format!(
+        "integration: recorded write {} superseded by published {} on the same release",
+        fixture.absent.short(),
+        fixture.published.short()
+    );
+    assert!(lacking.contains(&superseded), "{lacking}");
+    assert!(
+        lacking.contains("from earlier recorded write(s)")
+            && lacking.contains(&format!("--allow-drop {}", fixture.member.short())),
+        "{lacking}"
+    );
+    let named = [
+        fixture.absent.short(),
+        fixture.member.short(),
+        "feat/q",
+        "q.txt",
+    ];
+    let (concealed_exit, concealing) = concealed_newest_cut(&fixture, &fixture.concealing);
+    assert_eq!(concealed_exit, exit, "{concealing}");
+    assert_eq!(
+        lines_naming(&concealing, &named),
+        lines_naming(&lacking, &named),
+        "{concealing}"
+    );
+}
+
+#[test]
+fn a_concealed_newest_write_answers_the_unread_listing_cut_as_a_clone_without_it() {
+    let fixture = concealed_newest_unread_lab();
+    assert_concealed_newest_readers(&fixture);
+    let absent = fixture.absent.short();
+    let unread = |out: &str| -> Vec<String> {
+        lines_naming(out, &[absent])
+            .into_iter()
+            .filter(|line| line.contains(knives::commands::release::UNREAD_REFERENCE))
+            .map(str::to_owned)
+            .collect()
+    };
+    let fetch = |out: &str| {
+        out.lines()
+            .any(|line| line.contains("fetch ") && line.contains(absent))
+    };
+    let (exit, lacking) = concealed_newest_cut(&fixture, &fixture.lacking);
+    assert_eq!(exit, Some(3), "{lacking}");
+    let reference = unread(&lacking);
+    assert!(!reference.is_empty() && fetch(&lacking), "{lacking}");
+    let (concealed_exit, concealing) = concealed_newest_cut(&fixture, &fixture.concealing);
+    assert_eq!(concealed_exit, exit, "{concealing}");
+    assert_eq!(unread(&concealing), reference, "{concealing}");
+    assert!(fetch(&concealing), "{concealing}");
+}
+
+/// What a refusal or an allowed loss prints for `alpha one`, a line of the
+/// S19 member M that each Finding 2 adopt newly loses.
+const ALPHA_ONE_LOST: &str = "added line lost ‹alpha one›";
+
+/// S19's writer route `id`, written with its loss accepted and its event
+/// checked as S19 checks it: the route and that event, which keeps the
+/// route's member M as a loss reference.
+fn s19_written(id: &str) -> (S19Route, knives::ledger::Entry) {
+    let route = s19_route(id);
+    let args: Vec<_> = route.args.iter().map(String::as_str).collect();
+    let output = s10_run(&route.fixture, &args);
+    assert!(went_ahead(&output), "{id}: {}", both(&output));
+    let native = &route.fixture.native;
+    let event = entries(&native.home).pop().expect("S19 writer event");
+    let name = if id.starts_with("candidate-") {
+        native.next
+    } else {
+        native.release
+    };
+    s19_assert_event_roles(&route, &event, name);
+    s19_assert_event_references(&route, &event, id);
+    (route, event)
+}
+
+/// Rewrite the S19 reader's unpublished `integration` in place, as
+/// `s19_prepare_hand_read` edits such a write, so that `alpha.txt` loses
+/// `alpha one`, a line of M that the written commit still holds, and keeps
+/// every other line.
+fn s19_lose_alpha_one(fixture: &S10LossLab) {
+    let native = &fixture.native;
+    let held = lab::file_at_revision_in(&native.reader, native.release, "alpha.txt");
+    assert!(
+        held.lines().any(|line| line == "alpha one"),
+        "fixture: the written commit holds `alpha one`: {held:?}"
+    );
+    native.lab.jj_at(&native.reader, ["edit", native.release]);
+    std::fs::write(
+        native.reader.join("alpha.txt"),
+        held.replace("alpha one\n", "alpha ONE\n"),
+    )
+    .expect("rewrite alpha one by hand");
+    native
+        .lab
+        .jj_at(&native.reader, ["new", "-r", "main@origin"]);
+}
+
+#[test]
+fn an_adopt_names_a_kept_members_newly_lost_line_once() {
+    let (route, written) = s19_written("adopt-kept-member");
+    let fixture = &route.fixture;
+    let native = &fixture.native;
+    let member = native.member.to_string();
+    assert!(
+        written.inherited_predecessor.is_some()
+            && written.evidence.contains(&member)
+            && written.loss_references.contains(&member)
+            && !written.parents.iter().any(|parent| parent.commit == member),
+        "fixture: W keeps M as a kept member and a loss reference: {written:?}"
+    );
+    s19_lose_alpha_one(fixture);
+    let why = ["adopt", native.release, "--why", "rewritten by hand"];
+    let before = entries(&native.home);
+    let names = lab::visible_commits_and_bookmarks(&native.reader).1;
+    let refused = s10_run(fixture, &why);
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(out.contains("--allow-loss"), "{out}");
+    assert_eq!(out.matches(ALPHA_ONE_LOST).count(), 1, "{out}");
+    s10_unchanged(fixture, &before, &names, &refused);
+    let mut allowing = why.to_vec();
+    allowing.extend(["--allow-loss", "reviewed: alpha one rewritten by hand"]);
+    let allowed = s10_run(fixture, &allowing);
+    let out = both(&allowed);
+    assert!(went_ahead(&allowed), "{out}");
+    assert_eq!(out.matches(ALPHA_ONE_LOST).count(), 1, "{out}");
+    let after = entries(&native.home);
+    assert_eq!(&after[..before.len()], before.as_slice(), "{out}");
+    assert_eq!(after.len(), before.len() + 1, "{out}");
+    let event = after.last().expect("the adopt's event");
+    assert_eq!(
+        event
+            .text
+            .split("; ")
+            .filter(|part| part.starts_with("lost: alpha.txt "))
+            .count(),
+        1,
+        "{event:?}"
+    );
+    assert_eq!(event.loss_references, written.loss_references, "{event:?}");
+}
+
+#[test]
+fn an_adopt_measures_a_member_parents_newly_lost_line_as_a_finding_not_a_superseded_tip() {
+    let (route, written) = s19_written("edit-include-inherited-kept");
+    let fixture = &route.fixture;
+    let native = &fixture.native;
+    let member = native.member.to_string();
+    assert!(
+        written.parents.iter().any(|parent| parent.commit == member)
+            && written.loss_references.contains(&member),
+        "fixture: W keeps M as a member parent and a loss reference: {written:?}"
+    );
+    // Held and checked, W is the baseline the adopt measures against, so a
+    // lost line of its member parent is a finding.
+    assert_eq!(
+        knives::release_model::unchecked_mark(&written),
+        None,
+        "{written:?}"
+    );
+    let commit = CommitId::new(written.evidence.first().expect("W's commit"));
+    let opened = knives::jj::Repo::open(&native.reader).expect("W's reader");
+    assert_eq!(
+        opened.held_commit(commit.as_str()).expect("W held"),
+        Some(commit)
+    );
+    drop(opened);
+    s19_lose_alpha_one(fixture);
+    let before = entries(&native.home);
+    let why = ["adopt", native.release, "--why", "rewritten by hand"];
+    let adopted = s10_run(fixture, &why);
+    let out = both(&adopted);
+    assert_eq!(adopted.status.code(), Some(1), "{out}");
+    assert!(
+        !out.contains("superseded tips")
+            && !out.contains("--allow-loss")
+            && !out.contains(ALPHA_ONE_LOST),
+        "{out}"
+    );
+    assert!(
+        out.lines().any(|line| line.contains("!! feat/alpha: ")
+            && line.contains("added line(s) of alpha.txt absent from the resolution")),
+        "{out}"
+    );
+    let after = entries(&native.home);
+    assert_eq!(&after[..before.len()], before.as_slice(), "{out}");
+    assert_eq!(after.len(), before.len() + 1, "{out}");
+    let event = after.last().expect("the adopt's event");
+    assert_eq!(event.loss_references, written.loss_references, "{event:?}");
+    assert!(!event.text.contains("; why lost: "), "{event:?}");
+}
+
+#[test]
+fn an_adopt_over_a_fixed_cut_goes_ahead_past_a_listed_members_newly_lost_line() {
+    let (route, written) = s19_written("candidate-fixed");
+    let fixture = &route.fixture;
+    let native = &fixture.native;
+    let member = native.member.to_string();
+    assert!(
+        written.inherited_predecessor.is_none()
+            && written.evidence.contains(&member)
+            && written.loss_references.contains(&member)
+            && !written.parents.iter().any(|parent| parent.commit == member),
+        "fixture: W lists M and keeps it as a loss reference, not a parent: {written:?}"
+    );
+    s19_lose_alpha_one(fixture);
+    let before = entries(&native.home);
+    let why = ["adopt", native.release, "--why", "rewritten by hand"];
+    let adopted = s10_run(fixture, &why);
+    let out = both(&adopted);
+    assert!(went_ahead(&adopted), "{out}");
+    assert!(
+        !out.contains("superseded tips")
+            && !out.contains("--allow-loss")
+            && !out.contains(ALPHA_ONE_LOST),
+        "{out}"
+    );
+    let after = entries(&native.home);
+    assert_eq!(&after[..before.len()], before.as_slice(), "{out}");
+    assert_eq!(after.len(), before.len() + 1, "{out}");
+    let event = after.last().expect("the adopt's event");
+    assert_eq!(event.loss_references, written.loss_references, "{event:?}");
+    assert!(!event.text.contains("; why lost: "), "{event:?}");
+}
+
+#[test]
+fn a_concealing_reading_holds_no_commit_it_conceals() {
+    // Given: the history-scoping lab's hidden commit H, which the index holds.
+    let fixture = history_scoping_fixture();
+    let opened = knives::jj::Repo::open(fixture.lab.work_path()).expect("plain reader");
+    assert_eq!(
+        opened
+            .held_commit(fixture.hidden.as_str())
+            .expect("plain reading of H"),
+        Some(fixture.hidden.clone())
+    );
+    // When: a reading conceals H.
+    let concealing = knives::jj::Repo::open(fixture.lab.work_path())
+        .expect("reopen for concealing")
+        .concealing(&fixture.hidden)
+        .expect("conceal H");
+    // Then: H is not held there, every other held commit still is, and an id
+    // that is no full hex commit id, H's own prefix among them, fails as a
+    // read rather than answering absence.
+    assert_eq!(
+        concealing
+            .held_commit(fixture.hidden.as_str())
+            .expect("concealed H"),
+        None
+    );
+    assert_eq!(
+        concealing
+            .held_commit(fixture.write_w.as_str())
+            .expect("held W beside concealed H"),
+        Some(fixture.write_w.clone())
+    );
+    assert_eq!(
+        concealing
+            .held_commit(fixture.absent.as_str())
+            .expect("absent commit beside concealed H"),
+        None
+    );
+    for id in [fixture.hidden.short(), "not-a-commit-id"] {
+        let error = concealing
+            .held_commit(id)
+            .expect_err("an id that is no full hex commit id");
+        assert!(matches!(error, knives::jj::JjError::Read { .. }), "{error}");
+    }
+}
