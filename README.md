@@ -668,16 +668,18 @@ addition of the new one. The release carries the member when all of these hold:
 * A line that the member added to a `CHANGELOG.md` or `RELEASE_NOTES.md` is also held by the
   release-log rule (above).
 
-The rule follows a line by its place in the file, not by its text. A line that another change
-moved, word for word, to another place in the same file is lost where the survival diff deletes it
-at its old place: the same text at the new place does not hold it. Where the move falls inside a
-range that the survival diff replaces, the word step reads the line instead, and the line can be
-held by its words, so which block of a file reads as moved depends on the line diff. Each command
-refuses such a line as it refuses any lost line, and `--allow-loss <reason>` records it; the reason
-can name the place the line moved to. A later reading that carries such a loss forward from an
-earlier release or write (above) matches it by its path and its line in the member's tip, not by
-its text, so a later change that also deletes the line at its new place is not refused for it.
-`--carries` and `--census` carry no loss forward.
+Unless the release-log rule (above) holds it, a line is followed by its place in the file, not by
+its text. The survival diff is the line diff of the member's tip and the release. A line that
+another change moved, word for word, to another place in the same file is lost where that diff
+deletes it at its old place: the same text at the new place does not hold it. Where the move falls
+inside a range that the survival diff replaces, the word step reads the line instead, and the line
+can be held by its words, so which block of a file reads as moved depends on the line diff.
+A command that refuses lost lines treats such a line as it treats its other lost lines: where its
+`--allow-loss <reason>` records those, it records this one too, and the reason can name the place
+the line moved to. A later reading that carries such a loss forward from an earlier release or
+write (above) matches it by its path and its line in the member's tip, not by its text, so a later
+change that also deletes the line at its new place is not refused for it. `--carries` and
+`--census` carry no loss forward.
 
 An edit of another change next to the member's lines, or on the same line, that keeps the member's
 own words does not make the member read missing, unless it puts back what the member removed. A
