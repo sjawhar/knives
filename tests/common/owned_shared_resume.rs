@@ -1502,9 +1502,11 @@ pub(super) fn gr19_forget_replacement() {
     let saved = state_bytes(one);
     let source = source_refs(one);
     let entries = one.entries();
-    let settings =
-        jj_lib::settings::UserSettings::from_config(jj_lib::config::StackedConfig::with_defaults())
-            .expect("native fixture settings");
+    let settings = jj_lib::settings::UserSettings::from_config_and_home_dir(
+        jj_lib::config::StackedConfig::with_defaults(),
+        None,
+    )
+    .expect("native fixture settings");
     let repo_dir = one.checkout.join(".jj/repo");
     let loader = jj_lib::repo::RepoLoader::init_from_file_system(
         &settings,
@@ -1571,8 +1573,10 @@ pub(super) fn gr19_forget_replacement() {
         .rename_workspace(temporary, target.to_owned())
         .expect("register B under A's name");
     working_copy.locked_wc().rename_workspace(target.to_owned());
-    let store = jj_lib::workspace_store::SimpleWorkspaceStore::load(&repo_dir)
-        .expect("load real native path store");
+    let store = jj_lib::simple_workspace_store::SimpleWorkspaceStore::load(
+        &repo_dir.join("workspace_store"),
+    )
+    .expect("load real native path store");
     store
         .forget(&[target])
         .expect("remove the stale A path record");

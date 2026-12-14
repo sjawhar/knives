@@ -40,11 +40,12 @@ use jj_lib::rewrite::{
     duplicate_commits, find_duplicate_divergent_commits, merge_commit_trees, rebase_commit,
 };
 use jj_lib::settings::UserSettings;
+use jj_lib::simple_workspace_store::SimpleWorkspaceStore;
 use jj_lib::transaction::Transaction;
 use jj_lib::tree_merge::resolve_file_values;
 use jj_lib::working_copy::WorkingCopy as _;
 use jj_lib::workspace::Workspace;
-use jj_lib::workspace_store::{SimpleWorkspaceStore, WorkspaceStore as _, WorkspaceStoreError};
+use jj_lib::workspace_store::WorkspaceStore as _;
 use thiserror::Error;
 
 use crate::changelog_union;
@@ -133,7 +134,7 @@ impl Stage {
     /// rebase -b <release> -d <onto>` moves it, with no operation published.
     ///
     /// What moves is jj's own selection for `rebase -b`: the roots of
-    /// `onto..release`, each with every descendant (jj-cli 0.45.1,
+    /// `onto..release`, each with every descendant (jj-cli 0.46.0 of the fork,
     /// `cli/src/commands/rebase.rs`, `plan_rebase_branch`), read at the
     /// staged operation the move starts from. Before it moves anything, jj
     /// is asked, read-only at that same operation, which of those roots
@@ -280,7 +281,7 @@ impl BranchMove {
             base.repo.view().local_tags(),
             head.repo.view().local_tags(),
         ) {
-            for id in then.added_ids().chain(now.added_ids()) {
+            for id in then.adds().flatten().chain(now.adds().flatten()) {
                 if !block_on(base.repo.index().has_id(id)).map_err(|error| staging_error(&error))? {
                     continue;
                 }
@@ -1493,7 +1494,8 @@ impl Repo {
     /// these repositories are worked concurrently, and snapshotting another agent's
     /// working copy would be a mutation.
     pub fn stale_working_copy(&self, path: &Path) -> Option<String> {
-        let settings = UserSettings::from_config(StackedConfig::with_defaults()).ok()?;
+        let settings =
+            UserSettings::from_config_and_home_dir(StackedConfig::with_defaults(), None).ok()?;
         let working_copy = LocalWorkingCopy::load(
             self.repo.store().clone(),
             path.to_owned(),
@@ -2060,22 +2062,28 @@ impl Repo {
         for (branch, targets) in self.repo.view().bookmarks() {
             let name = BranchName::new(branch.as_str());
             if targets.local_target.as_normal().is_none()
-                && targets.local_target.added_ids().next().is_some()
+                && targets.local_target.adds().flatten().next().is_some()
             {
                 found.push((
                     BookmarkRef::Local(name.clone()),
-                    targets.local_target.added_ids().map(commit_id).collect(),
+                    targets
+                        .local_target
+                        .adds()
+                        .flatten()
+                        .map(commit_id)
+                        .collect(),
                 ));
             }
             for (remote, target) in targets.remote_refs {
-                if target.target.as_normal().is_none() && target.target.added_ids().next().is_some()
+                if target.target.as_normal().is_none()
+                    && target.target.adds().flatten().next().is_some()
                 {
                     found.push((
                         BookmarkRef::Remote {
                             branch: name.clone(),
                             remote: RemoteName::new(remote.as_str()),
                         },
-                        target.target.added_ids().map(commit_id).collect(),
+                        target.target.adds().flatten().map(commit_id).collect(),
                     ));
                 }
             }
@@ -2093,7 +2101,7 @@ impl Repo {
             let name = BranchName::new(branch.as_str());
             found.push((
                 BookmarkRef::Local(name.clone()),
-                targets.local_target.added_ids().cloned().collect(),
+                targets.local_target.adds().flatten().cloned().collect(),
             ));
             for (remote, target) in targets.remote_refs {
                 found.push((
@@ -2101,7 +2109,7 @@ impl Repo {
                         branch: name.clone(),
                         remote: RemoteName::new(remote.as_str()),
                     },
-                    target.target.added_ids().cloned().collect(),
+                    target.target.adds().flatten().cloned().collect(),
                 ));
             }
         }
@@ -3775,11 +3783,11 @@ impl Repo {
         release: &CommitId,
     ) -> Result<bool, JjError> {
         let release = self.commit(release.as_str())?;
-        let (rebased, written) = self.rebased_write((write, composed), members)?;
+        let (rebased, member_trees, written) = self.rebased_write((write, composed), members)?;
         if rebased.tree_ids() == release.tree_ids() {
             return Ok(true);
         }
-        let (unioned, _) = union_release_logs(rebased, Some(&written))?;
+        let (unioned, _) = union_release_logs(rebased, &member_trees, Some(&written))?;
         Ok(unioned.tree_ids() == release.tree_ids())
     }
 
@@ -3791,13 +3799,14 @@ impl Repo {
         (write, composed): (&CommitId, &[CommitId]),
         members: &[CommitId],
     ) -> Result<MergedTree, JjError> {
-        let (rebased, written) = self.rebased_write((write, composed), members)?;
-        Ok(union_release_logs(rebased, Some(&written))?.0)
+        let (rebased, member_trees, written) = self.rebased_write((write, composed), members)?;
+        Ok(union_release_logs(rebased, &member_trees, Some(&written))?.0)
     }
 
     /// `write`'s own change rebased onto `members`: merge(`members`) +
     /// `write` - merge(`composed`), the step a release write takes
-    /// ([`duplicated_from`]), and `write`'s own tree, which a union puts
+    /// ([`duplicated_from`]); the trees of `members`, in whose order a union
+    /// writes the sides they hold; and `write`'s own tree, which a union puts
     /// under the blocks the members bring in.
     ///
     /// `composed` is what `write` composes: its parents less its carriers.
@@ -3809,7 +3818,7 @@ impl Repo {
         &self,
         (write, composed): (&CommitId, &[CommitId]),
         members: &[CommitId],
-    ) -> Result<(MergedTree, MergedTree), JjError> {
+    ) -> Result<(MergedTree, Vec<MergedTree>, MergedTree), JjError> {
         let write = self.commit(write.as_str())?;
         let ids = |commits: &[CommitId]| {
             commits
@@ -3847,7 +3856,8 @@ impl Repo {
             })?;
         // Dropped, never committed: the probe leaves no trace in the op log.
         drop(tx);
-        Ok((rebased.tree(), write.tree()))
+        let member_trees = trees_of(self.repo.store(), &member_ids)?;
+        Ok((rebased.tree(), member_trees, write.tree()))
     }
 
     /// Whether all that rests on `commits`, the refs and earlier writes of
@@ -3932,10 +3942,10 @@ impl Repo {
         }
         let mut tagged: HashSet<JjCommitId> = HashSet::new();
         for (_, targets) in self.repo.view().tags() {
-            tagged.extend(targets.local_target.added_ids().cloned());
+            tagged.extend(targets.local_target.adds().flatten().cloned());
             for (remote, remote_ref) in targets.remote_refs {
                 if remote != jj_lib::git::REMOTE_NAME_FOR_LOCAL_GIT_REPO {
-                    tagged.extend(remote_ref.target.added_ids().cloned());
+                    tagged.extend(remote_ref.target.adds().flatten().cloned());
                 }
             }
         }
@@ -4188,8 +4198,20 @@ impl Repo {
                 .remote_refs
                 .iter()
                 .filter(|(remote, _)| *remote != jj_lib::git::REMOTE_NAME_FOR_LOCAL_GIT_REPO)
-                .any(|(_, remote_ref)| remote_ref.target.added_ids().any(|target| *target == id));
-            if on_remote || targets.local_target.added_ids().any(|target| *target == id) {
+                .any(|(_, remote_ref)| {
+                    remote_ref
+                        .target
+                        .adds()
+                        .flatten()
+                        .any(|target| *target == id)
+                });
+            if on_remote
+                || targets
+                    .local_target
+                    .adds()
+                    .flatten()
+                    .any(|target| *target == id)
+            {
                 names.insert(name.as_str().to_owned());
             }
         }
@@ -5537,13 +5559,16 @@ fn command_or_none(result: Result<String, JjError>) -> Result<Option<String>, Jj
 
 /// Drive a jj-lib future to completion without an executor.
 ///
-/// Sound only because every future polled here resolves without suspending:
+/// Sound only because every future polled here resolves without a wakeup:
 /// jj-lib's default store, index and working-copy implementations are
-/// synchronous behind async signatures (as of 0.45.1, `Index::is_ancestor`
-/// and `common_ancestors` included). A future that genuinely waited for a
-/// wakeup (returned `Pending`) would spin here forever, since the noop waker never fires. Re-check
-/// this on every jj-lib bump; the day it stops holding, replace with a real
-/// executor such as `pollster`.
+/// synchronous behind async signatures (as of the sjawhar/jj 0.46.0 build
+/// pinned in Cargo.toml, `Index::is_ancestor` and `common_ancestors`
+/// included). The one that waits, a gitattributes filter driver's, waits on a
+/// oneshot its worker thread fills, and the loop below polls it again until
+/// that thread is done. A future that waited for a wakeup an executor gives
+/// would spin here forever, since the noop waker never fires. Re-check this on
+/// every jj-lib bump; the day it stops holding, replace with a real executor
+/// such as `pollster`.
 fn block_on<F: Future>(future: F) -> F::Output {
     let waker = Waker::noop();
     let mut context = Context::from_waker(waker);
@@ -5882,7 +5907,8 @@ fn finish_release_changes(
             repo.repo
                 .view()
                 .get_local_bookmark(ref_name)
-                .added_ids()
+                .adds()
+                .flatten()
                 .any(|id| id == source.id())
         });
         tx.repo_mut()
@@ -6233,7 +6259,12 @@ fn names_of(view: &jj_lib::view::View, id: &JjCommitId, moved: &MovedName<'_>) -
     let mut reasons = Vec::new();
     let mut named = Vec::new();
     for (name, targets) in view.bookmarks() {
-        if targets.local_target.added_ids().any(|target| target == id) {
+        if targets
+            .local_target
+            .adds()
+            .flatten()
+            .any(|target| target == id)
+        {
             reasons.push(format!("bookmark {} points at it", name.as_str()));
         }
         for (remote, remote_ref) in &targets.remote_refs {
@@ -6242,7 +6273,11 @@ fn names_of(view: &jj_lib::view::View, id: &JjCommitId, moved: &MovedName<'_>) -
                 && remote_ref.is_tracked();
             if *remote != jj_lib::git::REMOTE_NAME_FOR_LOCAL_GIT_REPO
                 && !published_position
-                && remote_ref.target.added_ids().any(|target| target == id)
+                && remote_ref
+                    .target
+                    .adds()
+                    .flatten()
+                    .any(|target| target == id)
             {
                 named.push(format!("{}@{}", name.as_str(), remote.as_str()));
             }
@@ -6253,10 +6288,18 @@ fn names_of(view: &jj_lib::view::View, id: &JjCommitId, moved: &MovedName<'_>) -
             .remote_refs
             .iter()
             .filter(|(remote, _)| *remote != jj_lib::git::REMOTE_NAME_FOR_LOCAL_GIT_REPO);
-        if targets.local_target.added_ids().any(|target| target == id)
-            || remotes
-                .clone()
-                .any(|(_, remote_ref)| remote_ref.target.added_ids().any(|target| target == id))
+        if targets
+            .local_target
+            .adds()
+            .flatten()
+            .any(|target| target == id)
+            || remotes.clone().any(|(_, remote_ref)| {
+                remote_ref
+                    .target
+                    .adds()
+                    .flatten()
+                    .any(|target| target == id)
+            })
         {
             named.push(format!("tag {}", name.as_str()));
         }
@@ -6311,8 +6354,8 @@ fn resolved_parents(
 /// A fresh flat merge of the parents, described, with every release log whose
 /// conflict is a union written resolved, and those logs.
 ///
-/// A fresh merge replaces no earlier release, so a union keeps the sides in
-/// the order jj's merge holds them: the parent order.
+/// A fresh merge replaces no earlier release, so a union writes the sides in
+/// the parent order ([`union_release_logs`]).
 fn merged_release(
     tx: &mut Transaction,
     (parent_commits, parent_ids): (&[jj_lib::commit::Commit], Vec<JjCommitId>),
@@ -6320,7 +6363,11 @@ fn merged_release(
 ) -> Result<(jj_lib::commit::Commit, Vec<UnionedFile>), JjError> {
     let tree = block_on(merge_commit_trees(tx.repo(), parent_commits))
         .map_err(|error| store_error(&error))?;
-    let (tree, unions) = union_release_logs(tree, None)?;
+    let parent_trees: Vec<MergedTree> = parent_commits
+        .iter()
+        .map(jj_lib::commit::Commit::tree)
+        .collect();
+    let (tree, unions) = union_release_logs(tree, &parent_trees, None)?;
     let commit = block_on(
         tx.repo_mut()
             .new_commit(parent_ids, tree)
@@ -6415,9 +6462,10 @@ fn duplicated_from(
 /// and the files it wrote as that plain merge are returned too; `None` (a
 /// cut, a rebase's write) keeps the duplicate as it is. The union goes into
 /// the duplicate by rewriting it in the same transaction, so the write
-/// leaves one visible commit with the duplicate's change id. `source` is
-/// the earlier release: its content of a log goes under the blocks the new
-/// parents bring in.
+/// leaves one visible commit with the duplicate's change id. The union writes
+/// the sides the new parents hold in their order; `source` is the earlier
+/// release: its content of a log goes under the blocks the new parents bring
+/// in.
 fn duplicated_release(
     tx: &mut Transaction,
     (source, message): (&jj_lib::commit::Commit, Option<&str>),
@@ -6447,7 +6495,8 @@ fn duplicated_release(
         Some(new) => edit::ruled_tree(tx.repo(), (source, duplicate.tree()), new)?,
         None => (duplicate.tree(), Vec::new()),
     };
-    let (tree, unions) = union_release_logs(tree, Some(&source.tree()))?;
+    let parent_trees = trees_of(tx.repo().store(), parent_ids)?;
+    let (tree, unions) = union_release_logs(tree, &parent_trees, Some(&source.tree()))?;
     if plain.is_empty() && unions.is_empty() {
         return Ok((duplicate, unions, Vec::new()));
     }
@@ -6477,11 +6526,14 @@ fn duplicated_release(
 /// with one executable bit. A side that deleted the file, a symlink, a
 /// directory, a mode change, or two sides adding the file with no base is a
 /// disagreement about more than the text, and stays a person's.
+/// `parents` are the trees of the release's parents, in its order: the sides
+/// they hold are written in that order ([`sides_in_parent_order`]).
 /// `earlier_release` is the tree of the release this write replaces, where
 /// there is one; its content of a log goes under the blocks the write brings
 /// in, as a person writing the resolution by hand puts it.
 fn union_release_logs(
     tree: MergedTree,
+    parents: &[MergedTree],
     earlier_release: Option<&MergedTree>,
 ) -> Result<(MergedTree, Vec<UnionedFile>), JjError> {
     if !tree.has_conflict() {
@@ -6497,7 +6549,8 @@ fn union_release_logs(
         }
         // The terms the union reads are the conflict's own: a side and the
         // base it is measured from cancel when they are equal.
-        let Some(files) = regular_files(&value.simplify()) else {
+        let value = sides_in_parent_order(value.simplify(), &path, parents)?;
+        let Some(files) = regular_files(&value) else {
             continue;
         };
         let contents = block_on(extract_as_single_hunk(&files.ids, &store, &path))
@@ -6546,6 +6599,84 @@ fn union_release_logs(
     }
     let tree = block_on(builder.write_tree()).map_err(|error| store_error(&error))?;
     Ok((tree, unions))
+}
+
+/// `value`, a conflict at `path`, with the sides that `parents` hold put in
+/// the order of those parents, in the places the conflict gave them; a side
+/// no parent holds stays where it was.
+///
+/// A union writes a conflict's sides in the conflict's order
+/// ([`changelog_union::union_of`]), and jj builds that order as it merges:
+/// the sjawhar/jj fork from 0.46.0, the jj-lib here and the jj binary alike,
+/// merges three or more commits in the order of their commit ids
+/// (sjawhar/jj#4), which differ from one run to the next. Read in that order,
+/// the same members would give a different union each time. A parent holds a
+/// side where its file at `path` has the side's file id; the first such parent
+/// places it.
+pub(super) fn sides_in_parent_order(
+    value: MergedTreeValue,
+    path: &RepoPath,
+    parents: &[MergedTree],
+) -> Result<MergedTreeValue, JjError> {
+    if value.is_resolved() {
+        return Ok(value);
+    }
+    let mut held = Vec::with_capacity(parents.len());
+    for parent in parents {
+        let at_path = block_on(parent.path_value(path)).map_err(|error| store_error(&error))?;
+        held.push(
+            at_path
+                .as_resolved()
+                .and_then(|term| file_id(term.as_ref()))
+                .cloned(),
+        );
+    }
+    let sides: Vec<(Option<usize>, &Option<TreeValue>)> = value
+        .adds()
+        .map(|side| {
+            let parent = file_id(side.as_ref())
+                .and_then(|id| held.iter().position(|file| file.as_ref() == Some(id)));
+            (parent, side)
+        })
+        .collect();
+    let mut by_parent: Vec<(usize, &Option<TreeValue>)> = sides
+        .iter()
+        .filter_map(|&(parent, side)| parent.map(|parent| (parent, side)))
+        .collect();
+    by_parent.sort_by_key(|&(parent, _)| parent);
+    let mut by_parent = by_parent.into_iter().map(|(_, side)| side);
+    let adds: Vec<Option<TreeValue>> = sides
+        .iter()
+        .map(|&(parent, side)| match parent {
+            Some(_) => by_parent.next().unwrap_or(side),
+            None => side,
+        })
+        .cloned()
+        .collect();
+    Ok(Merge::from_removes_adds(value.removes().cloned(), adds))
+}
+
+/// The file id of `term`, where it is a regular file.
+const fn file_id(term: Option<&TreeValue>) -> Option<&FileId> {
+    match term {
+        Some(TreeValue::File { id, .. }) => Some(id),
+        _ => None,
+    }
+}
+
+/// The trees of the commits `ids` names, in that order.
+fn trees_of(
+    store: &Arc<jj_lib::store::Store>,
+    ids: &[JjCommitId],
+) -> Result<Vec<MergedTree>, JjError> {
+    ids.iter()
+        .map(|id| {
+            store
+                .get_commit(id)
+                .map(|commit| commit.tree())
+                .map_err(|error| store_error(&error))
+        })
+        .collect()
 }
 
 /// [`Repo::repeated_headings`] in the repository at `repo` as it stands now.
@@ -7022,14 +7153,14 @@ fn immutable_pins(repo: &dyn jj_lib::repo::Repo) -> Vec<ImmutablePin> {
     let mut pins = Vec::new();
     let view = repo.view();
     for (name, targets) in view.tags() {
-        for id in targets.local_target.added_ids() {
+        for id in targets.local_target.adds().flatten() {
             pins.push(ImmutablePin {
                 commit: id.clone(),
                 label: format!("tag {}", name.as_str()),
             });
         }
         for (remote, remote_ref) in targets.remote_refs {
-            for id in remote_ref.target.added_ids() {
+            for id in remote_ref.target.adds().flatten() {
                 pins.push(ImmutablePin {
                     commit: id.clone(),
                     label: format!("tag {}@{}", name.as_str(), remote.as_str()),
@@ -7041,7 +7172,7 @@ fn immutable_pins(repo: &dyn jj_lib::repo::Repo) -> Vec<ImmutablePin> {
         let trunkish = matches!(name.as_str(), "main" | "master" | "trunk");
         for (remote, remote_ref) in targets.remote_refs {
             if trunkish || !remote_ref.is_tracked() {
-                for id in remote_ref.target.added_ids() {
+                for id in remote_ref.target.adds().flatten() {
                     pins.push(ImmutablePin {
                         commit: id.clone(),
                         label: format!("{}@{}", name.as_str(), remote.as_str()),
@@ -7179,7 +7310,15 @@ fn repo_settings(path: &Path, signing: Signing) -> Result<UserSettings, JjError>
             config.add_layer(kept);
         }
     }
-    UserSettings::from_config(config).map_err(|error| open_error(error.to_string()))
+    UserSettings::from_config_and_home_dir(config, jj_home_dir())
+        .map_err(|error| open_error(error.to_string()))
+}
+
+/// The home directory as the jj CLI reads it (`ConfigEnv`): `$HOME`, made
+/// canonical where it can be. jj expands a leading `~/` in a path setting, such
+/// as `signing.key`, to it.
+fn jj_home_dir() -> Option<PathBuf> {
+    std::env::home_dir().map(|home| home.canonicalize().unwrap_or(home))
 }
 
 /// The configuration a jj CLI process started in this environment would
@@ -7216,9 +7355,7 @@ fn resolved_jj_config(workspace: &Path) -> Result<StackedConfig, JjError> {
     };
     let jj_config = std::env::var("JJ_CONFIG").ok();
     let raw_home = std::env::home_dir();
-    let home = raw_home
-        .as_ref()
-        .map(|home| home.canonicalize().unwrap_or_else(|_| home.clone()));
+    let home = jj_home_dir();
     let config_dir = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
@@ -7585,7 +7722,8 @@ pub fn describe_release(
     let target = repo.commit(commit.as_str())?;
     let before = repo.commit(before.as_str())?;
     assert_mutable(repo.repo.as_ref(), std::slice::from_ref(&target))?;
-    let (tree, unions) = union_release_logs(target.tree(), Some(&before.tree()))?;
+    let parent_trees = trees_of(repo.repo.store(), target.parent_ids())?;
+    let (tree, unions) = union_release_logs(target.tree(), &parent_trees, Some(&before.tree()))?;
     let rewritten = rewrite_description(writing, &repo, &target, (message, Some(tree)), operation)?;
     Ok((rewritten, unions))
 }
@@ -7947,7 +8085,7 @@ impl Repo {
             .repo
             .view()
             .local_tags()
-            .flat_map(|(_, target)| target.added_ids().cloned())
+            .flat_map(|(_, target)| target.adds().flatten().cloned())
             .collect();
         let shown = release.hex();
         let revision_error = revset_error(&shown);
@@ -8130,7 +8268,7 @@ pub fn abandon_tagged_copies(
             .repo
             .view()
             .local_tags()
-            .filter(|(_, target)| target.added_ids().any(|id| id == &original_id))
+            .filter(|(_, target)| target.adds().flatten().any(|id| id == &original_id))
             .map(|(name, _)| name.as_str().to_owned())
             .collect();
         for copy in repo.rewrites_of(original.as_str())? {
@@ -8480,8 +8618,9 @@ impl WorkspaceForgetPreimage {
             None
         };
         let repo_dir = self.repo.join(".jj/repo");
-        let store = if repo_dir.join("workspace_store/index").is_file() {
-            Some(SimpleWorkspaceStore::load(&repo_dir).map_err(|error| failure(&error))?)
+        let store_dir = repo_dir.join("workspace_store");
+        let store = if store_dir.join("index").is_file() {
+            Some(SimpleWorkspaceStore::load(&store_dir).map_err(|error| failure(&error))?)
         } else {
             None
         };
@@ -8500,7 +8639,8 @@ impl WorkspaceForgetPreimage {
             .transpose()
             .map_err(|error| failure(&error))?
             .flatten()
-            .map(|path| comparable_path(&lexically_normal(&repo_dir.join(path))));
+            // jj-lib roots the recorded path at the repository directory.
+            .map(|path| comparable_path(&lexically_normal(&path)));
         if recorded != self.recorded_path {
             return Ok(WorkspaceForget::Changed);
         }
@@ -8631,23 +8771,23 @@ pub fn snapshot_workspace(directory: &Path) -> Result<WorkingCopySnapshot, JjErr
 /// registry's `workspaces` root only says where new ones go, and a workspace
 /// made under an earlier root stays where it was made. Read from the
 /// repository's workspace store in process: jj stores the path relative to
-/// `.jj/repo`, and the `jj workspace root` of the pinned jj refuses to answer
-/// once that directory is gone.
+/// `.jj/repo` and the store answers it rooted there, and the `jj workspace
+/// root` of the pinned jj refuses to answer once that directory is gone.
 fn recorded_workspace_path(repo: &Path, name: &str) -> Result<Option<PathBuf>, JjError> {
     let repo_dir = repo.join(".jj/repo");
     // Loading a store that does not exist creates an empty one; this only reads.
     if !repo_dir.join("workspace_store").join("index").is_file() {
         return Ok(None);
     }
-    let store_error = |error: WorkspaceStoreError| JjError::Open {
+    let store_error = |detail: String| JjError::Open {
         path: repo_dir.display().to_string(),
-        detail: error.to_string(),
+        detail,
     };
-    let recorded = SimpleWorkspaceStore::load(&repo_dir)
-        .map_err(store_error)?
+    let recorded = SimpleWorkspaceStore::load(&repo_dir.join("workspace_store"))
+        .map_err(|error| store_error(error.to_string()))?
         .get_workspace_path(jj_lib::ref_name::WorkspaceName::new(name))
-        .map_err(store_error)?;
-    Ok(recorded.map(|recorded| lexically_normal(&repo_dir.join(recorded))))
+        .map_err(|error| store_error(error.to_string()))?;
+    Ok(recorded.map(|recorded| lexically_normal(&recorded)))
 }
 
 /// Where workspace `name` of `repo` lives: the path jj recorded for it, while
@@ -8879,8 +9019,8 @@ mod tests {
         let expected = repo
             .prepare_workspace_forget(&crate::ids::WorkspaceName::new("guarded"), &destination)
             .expect("capture the old recorded path");
-        let store =
-            super::SimpleWorkspaceStore::load(&checkout.join(".jj/repo")).expect("path store");
+        let store = super::SimpleWorkspaceStore::load(&checkout.join(".jj/repo/workspace_store"))
+            .expect("path store");
         store
             .add(
                 jj_lib::ref_name::WorkspaceName::new("guarded"),
@@ -8968,6 +9108,43 @@ mod tests {
             super::registered_workspace_path(&checkout, "guarded").expect("retained registration"),
             Some(destination)
         );
+    }
+
+    #[test]
+    fn a_workspace_path_read_through_a_relative_checkout_is_where_jj_made_it() {
+        // jj-lib roots the path it recorded at the repository directory; a
+        // second join doubled a relative checkout's prefix. The child runs in
+        // the fixture's directory and names the checkout `repo`, so no test
+        // changes the current directory of this process.
+        // KNIVES_TEST_*: the only names tests/common/isolation.rs keeps.
+        const CHILD: &str = "KNIVES_TEST_RELATIVE_CHECKOUT_CHILD";
+        if let Some(directory) = std::env::var_os(CHILD) {
+            let directory = std::path::PathBuf::from(directory);
+            let found = super::registered_workspace_path(Path::new("repo"), "guarded")
+                .expect("read the registration")
+                .expect("registered");
+            assert_eq!(
+                super::lexically_normal(&directory.join(found)),
+                directory.join("old")
+            );
+            fs::write(directory.join("checked"), "").expect("mark the check");
+            return;
+        }
+        let _lock = environment_lock();
+        let (directory, _checkout, _destination, _environment) = workspace_forget_fixture();
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "jj::tests::a_workspace_path_read_through_a_relative_checkout_is_where_jj_made_it",
+                "--nocapture",
+            ])
+            .env(CHILD, directory.path())
+            .current_dir(directory.path())
+            .status()
+            .expect("run the child");
+        assert!(status.success());
+        // A child that matched no test also exits 0.
+        assert!(directory.path().join("checked").is_file());
     }
 
     #[test]
@@ -10086,6 +10263,172 @@ esac
                 "-looks-like-an-option",
                 "refs/heads/release/*"
             ]
+        );
+    }
+
+    /// The trees and values the `sides_in_parent_order` tests read: a store of
+    /// its own, in a directory the fixture keeps, and the path every tree
+    /// holds its file at.
+    struct SidesFixture {
+        _directory: tempfile::TempDir,
+        store: std::sync::Arc<jj_lib::store::Store>,
+    }
+
+    impl SidesFixture {
+        const PATH: &str = "CHANGELOG.md";
+
+        fn new() -> Self {
+            use jj_lib::repo::Repo as _;
+
+            let directory = tempfile::tempdir().expect("create the store's directory");
+            let settings = jj_lib::settings::UserSettings::from_config_and_home_dir(
+                jj_lib::config::StackedConfig::with_defaults(),
+                None,
+            )
+            .expect("default jj settings");
+            let (_, repo) = super::block_on(jj_lib::workspace::Workspace::init_simple(
+                &settings,
+                directory.path(),
+            ))
+            .expect("initialize a repository");
+            Self {
+                store: repo.store().clone(),
+                _directory: directory,
+            }
+        }
+
+        fn path() -> &'static jj_lib::repo_path::RepoPath {
+            jj_lib::repo_path::RepoPath::from_internal_string(Self::PATH)
+                .expect("a repository path")
+        }
+
+        /// Regular files holding `texts`, each as a conflict's term.
+        fn files<const N: usize>(&self, texts: [&str; N]) -> [Option<super::TreeValue>; N] {
+            texts.map(|text| {
+                let id = super::block_on(self.store.write_file(Self::path(), &mut text.as_bytes()))
+                    .expect("write the file");
+                Some(super::TreeValue::File {
+                    id,
+                    executable: false,
+                    copy_id: super::CopyId::placeholder(),
+                })
+            })
+        }
+
+        /// A tree that holds `term` at the path and nothing else.
+        fn tree(&self, term: Option<&super::TreeValue>) -> super::MergedTree {
+            let empty =
+                super::MergedTree::resolved(self.store.clone(), self.store.empty_tree_id().clone());
+            let mut builder = super::MergedTreeBuilder::new(empty);
+            builder.set_or_remove(
+                Self::path().to_owned(),
+                super::Merge::resolved(term.cloned()),
+            );
+            super::block_on(builder.write_tree()).expect("write the tree")
+        }
+
+        /// `value` with its sides in the order of `parents`.
+        fn ordered(
+            parents: &[super::MergedTree],
+            value: super::MergedTreeValue,
+        ) -> super::MergedTreeValue {
+            super::sides_in_parent_order(value, Self::path(), parents).expect("order the sides")
+        }
+    }
+
+    #[test]
+    fn sides_are_put_in_parent_order_and_the_removes_stay_where_they_were() {
+        // Given: three parents, each holding one side, and a conflict with two
+        // distinct removes whose sides came in another order.
+        let fixture = SidesFixture::new();
+        let [r1, r2] = fixture.files(["r1\n", "r2\n"]);
+        let [s1, s2, s3] = fixture.files(["s1\n", "s2\n", "s3\n"]);
+        let parents = [&s1, &s2, &s3].map(|side| fixture.tree(side.as_ref()));
+        let value = super::Merge::from_removes_adds(
+            [r1.clone(), r2.clone()],
+            [s3.clone(), s1.clone(), s2.clone()],
+        );
+
+        // When/Then: the sides are in the parents' order, and each remove is
+        // where it was.
+        assert_eq!(
+            SidesFixture::ordered(&parents, value),
+            super::Merge::from_removes_adds([r1, r2], [s1, s2, s3])
+        );
+    }
+
+    #[test]
+    fn a_side_two_parents_hold_is_placed_by_the_first_of_them() {
+        // Given: x held by the first and the third parent, y by the second,
+        // and a conflict holding y before x.
+        let fixture = SidesFixture::new();
+        let [base, x, y] = fixture.files(["base\n", "x\n", "y\n"]);
+        let parents = [&x, &y, &x].map(|side| fixture.tree(side.as_ref()));
+        let value = super::Merge::from_removes_adds([base.clone()], [y.clone(), x.clone()]);
+
+        // When/Then: x goes first, as the first parent holds it; placed by
+        // the third, it would stay after y.
+        assert_eq!(
+            SidesFixture::ordered(&parents, value),
+            super::Merge::from_removes_adds([base], [x, y])
+        );
+    }
+
+    #[test]
+    fn a_side_no_parent_holds_stays_in_its_place() {
+        // Given: a held by the first parent, c by the second, and a conflict
+        // of c, n and a, where no parent holds n.
+        let fixture = SidesFixture::new();
+        let [b1, b2] = fixture.files(["b1\n", "b2\n"]);
+        let [a, c, n] = fixture.files(["a\n", "c\n", "n\n"]);
+        let parents = [&a, &c].map(|side| fixture.tree(side.as_ref()));
+        let value = super::Merge::from_removes_adds(
+            [b1.clone(), b2.clone()],
+            [c.clone(), n.clone(), a.clone()],
+        );
+
+        // When/Then: a and c change places, and n stays in the middle.
+        assert_eq!(
+            SidesFixture::ordered(&parents, value),
+            super::Merge::from_removes_adds([b1, b2], [a, n, c])
+        );
+    }
+
+    #[test]
+    fn a_parent_whose_file_is_conflicted_places_no_side() {
+        // Given: a first parent whose file is itself a conflict with x among
+        // its sides, y held by the second parent, z by the third, and a
+        // conflict of z, x and y.
+        let fixture = SidesFixture::new();
+        let [b1, b2, base] = fixture.files(["b1\n", "b2\n", "base\n"]);
+        let [w, x, y, z] = fixture.files(["w\n", "x\n", "y\n", "z\n"]);
+        let conflicted = super::MergedTree::merge_no_resolve(super::Merge::from_vec(vec![
+            (fixture.tree(x.as_ref()), "x".to_owned()),
+            (fixture.tree(base.as_ref()), "base".to_owned()),
+            (fixture.tree(w.as_ref()), "w".to_owned()),
+        ]));
+        assert!(
+            !super::block_on(conflicted.path_value(SidesFixture::path()))
+                .expect("read the conflicted parent")
+                .is_resolved(),
+            "the first parent's file is a conflict"
+        );
+        let parents = [
+            conflicted,
+            fixture.tree(y.as_ref()),
+            fixture.tree(z.as_ref()),
+        ];
+        let value = super::Merge::from_removes_adds(
+            [b1.clone(), b2.clone()],
+            [z.clone(), x.clone(), y.clone()],
+        );
+
+        // When/Then: x stays in the middle, as no parent holds it whole; y
+        // and z take the other places in the parents' order. Placed by the
+        // conflicted parent, x would go first.
+        assert_eq!(
+            SidesFixture::ordered(&parents, value),
+            super::Merge::from_removes_adds([b1, b2], [y, x, z])
         );
     }
 }

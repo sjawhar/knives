@@ -234,19 +234,22 @@ masks, so the question "what is this weird branch" is usually answered before yo
   upstream's repository, or from its origin's when the upstream is a local path. gh takes none
   from the checkout's remotes, so a `gh repo set-default` there changes no report.
   Install: <https://github.com/cli/cli#installation>.
-- `jj` 0.45.1 with jj-vcs/jj#9941. knives embeds `jj-lib` 0.45.1 (pinned in `Cargo.toml`), and
-  the installed `jj` must agree with it about the on-disk repository format. Upstream 0.45.1 lacks
-  #9941 (upstream ships it from 0.46.0), so install the 0.45.1 build that carries it:
+- `jj` built from the sjawhar/jj tag knives' `jj-lib` comes from (the `jj-lib` line in
+  `Cargo.toml`). The installed `jj` must agree with the library about the on-disk repository
+  format and about merge results: from 0.46.0 the fork merges three or more commits in the order of
+  their commit ids (sjawhar/jj#4), and a conflict knives computes must match the one `jj` wrote.
+  Install the build of that tag:
 
   ```
-  t=v0.45.1-sami.20260910-043938
+  t=v0.46.0-sami.20261209-063922
   curl -fsSL "https://github.com/sjawhar/jj/releases/download/$t/jj-$t-x86_64-unknown-linux-musl.tar.gz" \
     | tar xzf - ./jj
   install -Dm755 jj ~/.local/bin/jj
   ```
 
   (On macOS or ARM Linux, take the matching asset from the
-  [same release](https://github.com/sjawhar/jj/releases/tag/v0.45.1-sami.20260910-043938).)
+  [same release](https://github.com/sjawhar/jj/releases/tag/v0.46.0-sami.20261209-063922).) Each
+  knives release names its tag; a newer `jj`, or upstream's, is not supported.
 
 knives reads a checkout's identity through git, so a jj workspace must carry a `.git` file beside
 its `.jj`: work in a colocated jj repository (`jj git init --colocate`, or `jj git clone --colocate`).

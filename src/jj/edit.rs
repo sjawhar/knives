@@ -703,6 +703,10 @@ pub(super) fn ruled_tree(
     }
     let trees = RuleTrees {
         release: source.tree(),
+        old_parents: old_parents
+            .iter()
+            .map(jj_lib::commit::Commit::tree)
+            .collect(),
         new: new.clone(),
         duplicate,
     };
@@ -727,6 +731,8 @@ pub(super) fn ruled_tree(
 struct RuleTrees {
     /// The release in hand's own tree.
     release: MergedTree,
+    /// The trees of the release in hand's own parents, in its order.
+    old_parents: Vec<MergedTree>,
     /// The plain merge of the new parents.
     new: MergedTree,
     /// The duplicate of the release onto the new parents.
@@ -741,7 +747,9 @@ impl RuleTrees {
     /// conflict ([`changed_outside`]).
     ///
     /// A release log ([`changelog_union::eligible`]) whose conflict the union
-    /// joins is left to the union ([`left_to_union`]). Every other path keeps
+    /// joins, its sides read in the order of the release in hand's own parents
+    /// as the union reads them ([`super::sides_in_parent_order`]), is left to
+    /// the union ([`left_to_union`]). Every other path keeps
     /// the duplicate's value where the new merge there, simplified, holds the
     /// same terms as `old`: the same path values, the file id and its mode or
     /// absent, each as many times, among its sides (`adds`) and among its
@@ -763,8 +771,16 @@ impl RuleTrees {
             block_on(tree.path_value(path)).map_err(|error| store_error(&error))
         };
         let release = value_at(&self.release)?;
+        let eligible = changelog_union::eligible(path.as_internal_file_string());
+        let in_parent_order;
+        let old = if eligible {
+            in_parent_order = super::sides_in_parent_order(old.clone(), path, &self.old_parents)?;
+            &in_parent_order
+        } else {
+            old
+        };
         let terms = regular_terms(store, path, old)?;
-        if changelog_union::eligible(path.as_internal_file_string()) {
+        if eligible {
             let earlier = regular_file_content(store, path, &release)?;
             if terms
                 .as_ref()

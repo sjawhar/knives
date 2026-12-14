@@ -20,7 +20,8 @@
 //!
 //! At each conflicting place the union writes the earlier release's block
 //! last where that release inserted its own text there ([`side_order`]), and
-//! the other blocks before it in jj's term order. It writes each block
+//! the other blocks before it in the order of the file's sides, which the
+//! caller puts in the order of the release's parents that hold them. It writes each block
 //! whole, byte for byte, as knives 4.0.1 did, except at the one shape a
 //! reader is sure of: in a file with one `## [Unreleased]` heading line, the
 //! place is inside that section ([`Above`]), and every block written there
@@ -105,7 +106,9 @@ pub struct Union {
 /// not one a union resolves.
 ///
 /// `contents` holds the file's term contents as the composition's tree merge
-/// has them: one add per side, with the bases they are measured from between.
+/// has them: one add per side, with the bases they are measured from between,
+/// the sides the release's parents hold in the order of those parents
+/// (`crate::jj::sides_in_parent_order`).
 /// `options` is the repository's own merge configuration
 /// ([`jj_lib::store::Store::merge_options`]), because a union that split the
 /// file into hunks differently from the merge it stands in for would be
@@ -117,8 +120,8 @@ pub struct Union {
 /// is where a person writing the resolution by hand puts them. It is found
 /// by value and not by index because [`Merge::simplify`] cancels terms, so
 /// no index names it reliably; where it has been cancelled no side matches
-/// and every side keeps the order jj gave it, which is also what a fresh
-/// composition with no earlier release gets. At each conflicting place the
+/// and every side keeps the order `contents` gives it, which is also what a
+/// fresh composition with no earlier release gets. At each conflicting place the
 /// blocks are written whole, or, in a file with one `## [Unreleased]`
 /// heading line, where the place is inside that section and every block
 /// there is plain `### ` lists, their lists are joined ([`place_blocks`]).
@@ -909,8 +912,9 @@ pub fn masks(target: &[u8], base: &[u8], member: &[u8], options: &MergeOptions) 
     }
 }
 
-/// The side indices in the order the union writes them: jj's term order, with
-/// `earlier`, the side holding the earlier release's content, last.
+/// The side indices in the order the union writes them: the order of
+/// `contents`' sides, with `earlier`, the side holding the earlier release's
+/// content, last.
 fn side_order(sides: usize, earlier: Option<usize>) -> Vec<usize> {
     let mut order: Vec<usize> = (0..sides).filter(|side| Some(*side) != earlier).collect();
     order.extend(earlier);
