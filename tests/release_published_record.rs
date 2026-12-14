@@ -9748,6 +9748,73 @@ fn a_member_that_clears_the_executable_bit_a_modify_delete_kept_loses_it() {
 }
 
 #[test]
+fn a_member_that_edits_a_line_beside_a_kept_modify_delete_of_three_parents_carries_the_fix() {
+    use knives::jj::{self, ReferenceHold, ResolutionBaseline};
+    let base = "1\n2\nc\n4\n5\n6\n7\n8\n";
+    let kept = "1\n2\nx\n4\n5\n6\n7\n8\n";
+    // Given: C holds `notes.txt` and `y.txt`; R, on C, changes only `y.txt`;
+    // Q, on C, deletes `notes.txt`; P, on C, changes `c` to `x` and `y.txt`.
+    // The adopt merges R, Q and P in that order, keeps P's `notes.txt` and
+    // resolves `y.txt`, so jj stores `notes.txt` with more terms than it
+    // materializes. M, on the adopt, changes `7`, a line no side touched.
+    let lab = Lab::new();
+    let root = commit_at(&lab, "main@origin");
+    let c = commit_files(
+        &lab,
+        "proof/c",
+        root.as_str(),
+        &[("notes.txt", base), ("y.txt", "y0\n")],
+    );
+    let r = commit_files(&lab, "proof/r", c.as_str(), &[("y.txt", "yR\n")]);
+    let q = notes_commit(&lab, "proof/q", c.as_str(), None);
+    let p = commit_files(
+        &lab,
+        "proof/p",
+        c.as_str(),
+        &[("notes.txt", kept), ("y.txt", "yP\n")],
+    );
+    lab.jj_work([
+        "new",
+        "-r",
+        r.as_str(),
+        "-r",
+        q.as_str(),
+        "-r",
+        p.as_str(),
+        "-m",
+        "proof/adopt",
+    ]);
+    std::fs::write(lab.work_path().join("notes.txt"), kept).expect("resolve notes.txt");
+    std::fs::write(lab.work_path().join("y.txt"), "yR\nyP\n").expect("resolve y.txt");
+    lab.jj_work(["bookmark", "set", "proof/adopt", "-r", "@"]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let adopt = commit_at(&lab, "proof/adopt");
+    let m = commit_files(
+        &lab,
+        "proof/m",
+        adopt.as_str(),
+        &[("notes.txt", "1\n2\nx\n4\n5\n6\nSEVEN\n8\n")],
+    );
+    let repo = jj::Repo::open(lab.work_path()).expect("open repo");
+    let members = [("proof/m".to_owned(), m.clone())];
+    let parents = [r, q, p];
+    let hold = repo
+        .cut_reference_hold(
+            &m,
+            (&adopt, &members),
+            (
+                "notes.txt",
+                (&adopt, ResolutionBaseline::Automerge(&parents)),
+            ),
+        )
+        .expect("read the cut over the resolution");
+
+    // Then: each side is read with its own term's executable bit, so `7`
+    // is no line of the fix, and M's edit of it leaves the fix carried.
+    assert_eq!(hold, ReferenceHold::Carried);
+}
+
+#[test]
 fn a_member_that_edits_a_trunk_line_one_side_of_a_resolved_conflict_brought_in_is_recorded() {
     // Given: `shared.txt` on the trunk, T1; `feat/alpha` on T1 changes `one`
     // to `alpha`; the trunk then changes `five` to `five-trunk`, T2;

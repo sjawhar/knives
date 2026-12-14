@@ -4994,10 +4994,13 @@ struct ConflictTexts {
 /// outside its conflict regions with that term's own text in each region
 /// ([`jj_lib::files::merge`], the split of hunks jj writes its markers by),
 /// with the term's own executable bit, or `None` where the term holds no
-/// file. Where the contents merge cleanly, each term that holds a file has
-/// the one merged text. `None` where jj does not write the conflict as
-/// text: a symlink, directory or submodule conflict, or a value the store
-/// refuses to read.
+/// file. jj materializes the conflict with the term pairs whose files
+/// cancel dropped, as an octopus merge stores them, so each bit is read
+/// from `value` simplified the same way, by file id alone. Where the
+/// contents merge cleanly, each term that holds a file has the one merged
+/// text. `None` where jj does not write the conflict as text (a symlink,
+/// directory or submodule conflict, or a value the store refuses to read),
+/// and where the texts and the simplified terms do not match one to one.
 fn conflict_texts(
     store: &jj_lib::store::Store,
     path: &RepoPath,
@@ -5007,13 +5010,20 @@ fn conflict_texts(
         Some(TreeValue::File { executable, .. }) => Some(*executable),
         _ => None,
     };
-    let base_bits: Vec<Option<bool>> = value.removes().map(bit).collect();
-    let side_bits: Vec<Option<bool>> = value.adds().map(bit).collect();
+    let simplified = value.simplify_by(|term| match term {
+        Some(TreeValue::File { id, .. }) => Some(id.clone()),
+        _ => None,
+    });
+    let base_bits: Vec<Option<bool>> = simplified.removes().map(bit).collect();
+    let side_bits: Vec<Option<bool>> = simplified.adds().map(bit).collect();
     let jj_lib::conflicts::MaterializedTreeValue::FileConflict(file) =
         edit::materialized(store, path, value)?
     else {
         return Ok(None);
     };
+    if file.ids.removes().count() != base_bits.len() || file.ids.adds().count() != side_bits.len() {
+        return Ok(None);
+    }
     let merged = jj_lib::files::merge(&file.contents, store.merge_options());
     if let Some(text) = merged.as_resolved() {
         let each = |bits: &[Option<bool>]| -> Vec<Option<(Vec<u8>, bool)>> {
@@ -5028,6 +5038,10 @@ fn conflict_texts(
         }));
     }
     let (bases, sides) = merged.into_removes_adds();
+    let (bases, sides): (Vec<_>, Vec<_>) = (bases.collect(), sides.collect());
+    if bases.len() != base_bits.len() || sides.len() != side_bits.len() {
+        return Ok(None);
+    }
     Ok(Some(ConflictTexts {
         executable: file.executable,
         bases: held_texts(bases, &base_bits),
@@ -5035,14 +5049,15 @@ fn conflict_texts(
     }))
 }
 
-/// Each of `texts` paired with the executable bit of its term in `bits`:
-/// the text and the bit, or `None` where the term holds no file
-/// ([`conflict_texts`]).
+/// Each of `texts` paired with the executable bit of its term in `bits`,
+/// which the caller checks hold one bit per text: the text and the bit, or
+/// `None` where the term holds no file ([`conflict_texts`]).
 fn held_texts<T: Into<Vec<u8>>>(
-    texts: impl Iterator<Item = T>,
+    texts: Vec<T>,
     bits: &[Option<bool>],
 ) -> Vec<Option<(Vec<u8>, bool)>> {
     texts
+        .into_iter()
         .zip(bits)
         .map(|(text, own)| own.map(|own| (text.into(), own)))
         .collect()
@@ -5060,7 +5075,7 @@ fn held_texts<T: Into<Vec<u8>>>(
 /// read as each base of the conflict that holds one, with that base's own
 /// executable bit: the fix's lines against it are its changes over that
 /// base, the other side's kept edits and the fix's own, and a line neither
-/// side touched is none of them. Only a conflict of more than two terms can
+/// side touched is none of them. Only a conflict of more than two sides can
 /// have a side with no file and no base that holds one; that side is read
 /// as no file, so every line of the adopt's file is the fix's against it.
 /// Where both sides added the file, each side holds one and is read as jj
@@ -9754,6 +9769,69 @@ mod tests {
             .expect("initialize jj");
         assert!(init.status.success(), "{init:?}");
         (directory, [base, linear, merge, changed, restored])
+    }
+
+    #[test]
+    fn fix_starts_reads_each_side_of_an_unsimplified_conflict_with_its_own_terms_bit() {
+        use jj_lib::repo::Repo as _;
+        let _lock = environment_lock();
+        const BASE: &str = "1\n2\nc\n4\n5\n6\n7\n8\n";
+        const KEPT: &str = "1\n2\nx\n4\n5\n6\n7\n8\n";
+        let directory = tempfile::tempdir().expect("create repository");
+        let git = |args: &[&str]| graph_fixture_git(directory.path(), args);
+        let write = |text: &str| {
+            fs::write(directory.path().join("notes.txt"), text).expect("write fixture file");
+            git(&["add", "notes.txt"]);
+        };
+        git(&["init", "-q", "--initial-branch=main"]);
+        git(&["config", "user.name", "Proof"]);
+        git(&["config", "user.email", "proof@example.test"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        write(BASE);
+        git(&["commit", "-qm", "C"]);
+        let c = git(&["rev-parse", "HEAD"]);
+        write(KEPT);
+        git(&["commit", "-qm", "P"]);
+        let p = git(&["rev-parse", "HEAD"]);
+        let init = std::process::Command::new("jj")
+            .args(["git", "init", "--colocate"])
+            .current_dir(directory.path())
+            .output()
+            .expect("initialize jj");
+        assert!(init.status.success(), "{init:?}");
+        let repo = super::Repo::open(directory.path()).expect("open repository");
+        let path = super::internal_path("notes.txt").expect("file path");
+        let term = |commit: &str| {
+            super::path_value_at(&repo.commit(commit).expect("read commit").tree(), path)
+                .expect("read value")
+                .as_resolved()
+                .cloned()
+                .expect("one value")
+        };
+        let (x0, xp) = (term(&c), term(&p));
+        // Given: the conflict an octopus merge of R (which leaves the file),
+        // Q (which deletes it) and P (which changes it) can store: adds x0,
+        // no file and xP, removes x0 twice. jj drops the cancelling x0 pair
+        // and materializes it as no file and xP over x0.
+        let stored = super::Merge::from_vec(vec![x0.clone(), x0.clone(), None, x0, xp]);
+        let tip = super::own_lines::Value::File {
+            executable: false,
+            content: KEPT.as_bytes().to_vec(),
+        };
+
+        let starts =
+            super::fix_starts(repo.repo.store(), path, &tip, &stored).expect("read fix starts");
+
+        // Then: P's side is the adopt's file, so no start; the side with no
+        // file is read as the base, C, so the fix's change is `c` to `x`
+        // alone and no other line is the fix's.
+        assert_eq!(
+            starts,
+            [super::own_lines::Value::File {
+                executable: false,
+                content: BASE.as_bytes().to_vec(),
+            }]
+        );
     }
 
     /// A member change named `member` whose base is `source`, where it is
