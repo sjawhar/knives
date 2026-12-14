@@ -1219,7 +1219,9 @@ pub enum ReleaseAction {
     ///
     /// For each superseded tip the replaced write keeps as a loss reference,
     /// adopt also reads its own lines from its base against the adopted
-    /// tree. A line that write already lacks is not charged again. At a path
+    /// tree. A loss reference that the write also lists as a member or a
+    /// parent is no superseded tip: that member's own reading covers it once.
+    /// A line that write already lacks is not charged again. At a path
     /// it leaves conflicted, carry a line forward only where the newest
     /// listing write before it, held here, lacks it too, and neither its
     /// merged content outside the conflict regions nor any side a region
