@@ -458,10 +458,10 @@ impl Replaced {
             equal,
             composed,
             parents,
-            kept_members,
-            inherited_predecessor,
             loss_references,
             superseded_tips,
+            kept_members,
+            inherited_predecessor,
         }))
     }
 
