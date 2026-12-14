@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::lock::{FileLock, LockWait};
 
 const SESSIONS_DIRECTORY: &str = "hook-sessions";
-const PRUNE_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const PRUNE_AGE: Duration = Duration::from_hours(7 * 24);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoFlags {
@@ -579,7 +579,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let stale = dir.join("claude-code-old.json");
         std::fs::write(&stale, b"{}").unwrap();
-        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 24 * 3600);
+        let old = std::time::SystemTime::now() - std::time::Duration::from_hours(8 * 24);
         std::fs::File::options()
             .write(true)
             .open(&stale)

@@ -23,7 +23,7 @@
     clippy::panic,
     reason = "a fixture or assertion that cannot proceed IS the test failure"
 )]
-// allow: SIZE_OK: 1163 lines - real-binary release-log union scenarios share one set of changelog fixtures and helpers.
+// allow: SIZE_OK: 1188 lines - real-binary release-log union scenarios share one set of changelog fixtures and helpers.
 
 #[path = "common/lab.rs"]
 mod lab;
@@ -719,6 +719,31 @@ fn a_rebase_that_sheds_a_stale_base_says_once_that_the_shed_write_unioned() {
         "{stdout}\n{}",
         event.text
     );
+}
+
+#[test]
+fn a_rebase_that_sheds_a_stale_base_unions_the_logs_in_the_member_order_whatever_order_jj_wrote() {
+    // Given: the release merged by hand over the trunk and both members, its
+    // logs left conflicted with sami11's side first, as the jj binary of the
+    // sjawhar/jj fork from 0.46.0 writes them where sami11's commit id sorts
+    // below split-from-store's; and the upstream trunk advanced.
+    let lab = ygo_lab();
+    member(&lab, SPLIT, &logs(SPLIT_LOG, SPLIT_NOTES));
+    member(&lab, SAMI11, &logs(SAMI11_LOG, SAMI11_NOTES));
+    lab.octopus_with_second_side_first(RELEASE, SPLIT, SAMI11);
+    let (home, _consumer) = release_test_home(&lab);
+    lab.advance_upstream("upstream advance\n");
+
+    // When: the release is rebased onto the advanced trunk.
+    let stdout = release_ok(&lab, &home, &["rebase", "main@upstream"]);
+
+    // Then: each log is the union in the order of the members the release
+    // merges, split-from-store's block on top, as where jj wrote the sides
+    // in that order.
+    assert!(stdout.contains("1 stale base parent(s) shed"), "{stdout}");
+    assert_eq!(conflicts(&lab), Vec::<String>::new(), "{stdout}");
+    assert_release_file(&lab, "CHANGELOG.md", UNION_TWO_LOG);
+    assert_release_file(&lab, "RELEASE_NOTES.md", UNION_TWO_NOTES);
 }
 
 /// A changelog whose `[Unreleased]` section holds `unreleased`, above one

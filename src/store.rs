@@ -1776,6 +1776,8 @@ mod tests {
 
     #[test]
     fn branch_locks_of_two_branches_are_apart_and_one_branch_has_one_holder() {
+        // A child another test starts holds a copy of a lock until it execs.
+        let _environment = crate::config::test_support::environment_lock();
         // Given: feat/alpha's and fix/v1's locks held, and a wait that gives
         // up at its first try, so a lock someone holds reads as held at once.
         let dir = tempfile::tempdir().unwrap();
@@ -1905,6 +1907,8 @@ mod tests {
 
     #[test]
     fn a_locked_reread_reads_what_another_writer_saved_and_holds_the_forks_lock() {
+        // A child another test starts holds a copy of a lock until it execs.
+        let _environment = crate::config::test_support::environment_lock();
         // Given: a writer that opened the store with no lock and made a
         // change, and another writer's claim saved after that open.
         let dir = tempfile::tempdir().unwrap();
