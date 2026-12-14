@@ -555,7 +555,7 @@ lacks, is reported as `stacked-history`, and the plan stops calling the cut `fla
 whose side parents the release already carries brings nothing but the member's own line:
 `include` takes such a branch beside the members it merges, a named `advance` takes one that
 continues a member (the one the last event recorded under its name, keeping the others it
-merged, or else, where the record names none of the members it holds under a branch, the one
+merged, or else, where the record names none of the members it holds under its name, the one
 it is built on whose history holds the others, below), and both name the merge. The members of
 the release in hand are its member parents
 and each member that the newest recorded write at the release's commit keeps without merging
