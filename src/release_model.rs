@@ -437,6 +437,11 @@ pub struct StackedHistoryContext<'a> {
     /// merge measure and counted when the commits the branch brings are
     /// listed, so the list holds only what the release would gain.
     pub replaced: Option<&'a CommitId>,
+    /// The release in hand, for an edit and the plan's note on a local
+    /// branch: an `advance` of one of its members to a tip built on that
+    /// member is read past what this commit holds ([`carries_member_line`]).
+    /// `None` where a branch stands alone.
+    pub release: Option<&'a CommitId>,
 }
 
 /// Change ids of every commit the ledger records knives writing under one of
@@ -1155,17 +1160,20 @@ pub fn last_recorded_parents<'a>(entries: &'a [Entry], release: &str) -> &'a [Re
         .unwrap_or_default()
 }
 
-/// The member a successor of `branch` replaces, or `None`.
+/// The member a successor of `branch`, at `tip`, replaces, or `None`.
 ///
 /// The one member `lookup` found, or, among several, the one the last event
-/// recorded under this branch's own name (`recorded`). `None` when there is
-/// none, or the members are ambiguous.
+/// recorded under this branch's own name (`recorded`), else, where it
+/// recorded none of them so, the one the branch is built on
+/// ([`built_on_member`]). `None` when there is none, or the members are
+/// ambiguous.
 pub fn replaced_member<'a>(
+    context: StackedHistoryContext<'_>,
     recorded: &[RecordedParent],
     lookup: &'a MemberLookup,
-    branch: &str,
-) -> Option<&'a CommitId> {
-    match lookup.parents.as_slice() {
+    (branch, tip): (&str, &CommitId),
+) -> Result<Option<&'a CommitId>, jj::JjError> {
+    Ok(match lookup.parents.as_slice() {
         [] => None,
         [member] => Some(member),
         many => {
@@ -1174,10 +1182,101 @@ pub fn replaced_member<'a>(
                 .filter(|member| recorded_under(recorded, member, branch));
             match (own.next(), own.next()) {
                 (Some(member), None) => Some(member),
-                _ => None,
+                (None, _) => built_on_member(context, recorded, lookup, (branch, tip))?,
+                (Some(_), Some(_)) => None,
             }
         }
+    })
+}
+
+/// Among the several members `lookup` found by succession, none of which the
+/// last event recorded under this branch's own name, the one that succeeds
+/// every other one, where `tip` is its new tip, built on it
+/// ([`release_holding`]), or `None`.
+///
+/// A member built on earlier writes of the release holds the members those
+/// writes merged, or an earlier commit of their change, so a later state of
+/// it succeeds them too: the branch continues that one member, the old tip,
+/// and the others come with it. The record of a release of plain commits
+/// names no member under a branch, and a write names a member parent whose
+/// bookmark had moved on under none.
+fn built_on_member<'a>(
+    context: StackedHistoryContext<'_>,
+    recorded: &[RecordedParent],
+    lookup: &'a MemberLookup,
+    (branch, tip): (&str, &CommitId),
+) -> Result<Option<&'a CommitId>, jj::JjError> {
+    let repo = context.repo;
+    if lookup.evidence != MemberEvidence::Succession {
+        return Ok(None);
     }
+    // The old tip is the found member in `tip`'s history that no other one
+    // there descends from; this pass ends at it, whatever the order.
+    let mut newest: Option<&CommitId> = None;
+    for member in &lookup.parents {
+        if !repo.is_ancestor(member, tip)? {
+            continue;
+        }
+        newest = match newest {
+            Some(held) if !repo.is_ancestor(held, member)? => Some(held),
+            _ => Some(member),
+        };
+    }
+    let Some(newest) = newest else {
+        return Ok(None);
+    };
+    let succession = MemberSuccession::of(repo, context.trunks, newest)?;
+    for other in lookup.parents.iter().filter(|other| *other != newest) {
+        if !succession.succeeds(other)? {
+            return Ok(None);
+        }
+    }
+    Ok(release_holding(context, recorded, newest, (branch, tip))?.map(|_| newest))
+}
+
+/// The release in hand ([`StackedHistoryContext::release`]) and the commits
+/// `tip` brings past it, where `tip` is the new tip of `member`, one of its
+/// members (`context.carried`) that it holds, built on it: the release holds
+/// none of the commits `tip` has past `member`, and each of them has
+/// `member` in its history. A tip built on a later commit the release holds,
+/// such as a member a later write dropped that its carrier still holds, a
+/// branch rebuilt on the trunk that merges `member` back, and one with a
+/// trunk line of its own that merges it are not built on it. Where the last
+/// event recorded `member` under a branch, only a branch of that name is its
+/// new tip. `None` otherwise.
+fn release_holding<'a>(
+    context: StackedHistoryContext<'a>,
+    recorded: &[RecordedParent],
+    member: &CommitId,
+    (branch, tip): (&str, &CommitId),
+) -> Result<Option<(&'a CommitId, HashSet<CommitId>)>, jj::JjError> {
+    let repo = context.repo;
+    let Some(release) = context.release else {
+        return Ok(None);
+    };
+    let names = || {
+        recorded
+            .iter()
+            .filter(|parent| parent.commit == member.as_str())
+            .flat_map(|parent| &parent.branches)
+    };
+    if !context.carried.contains(member)
+        || (names().next().is_some() && !names().any(|name| name == branch))
+        || !repo.is_ancestor(member, release)?
+        || !repo.is_ancestor(member, tip)?
+    {
+        return Ok(None);
+    }
+    let past: HashSet<CommitId> = repo
+        .commit_ids_between(std::slice::from_ref(release), tip)?
+        .into_iter()
+        .collect();
+    for commit in repo.commit_ids_between(std::slice::from_ref(member), tip)? {
+        if !past.contains(&commit) || !repo.is_ancestor(member, &commit)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some((release, past)))
 }
 
 /// Whether the last event recorded `member` under the bookmark `branch`.
@@ -1195,9 +1294,10 @@ fn recorded_under(recorded: &[RecordedParent], member: &CommitId, branch: &str) 
 /// succession. A branch one of whose members the last event recorded under
 /// its own name continues that member, however many others it merged:
 /// `advance` replaces that one and measures it against the rest. Otherwise,
-/// several members: it merges them. One: it merges that member when,
-/// measured against the other members, its history carries that member's
-/// line ([`MemberHistory::Stacked`]).
+/// several members: it merges them, unless one of them is the member it is
+/// built on ([`built_on_member`]), which counts as the one member below.
+/// One: it merges that member when, measured against the other members, its
+/// history carries that member's line ([`MemberHistory::Stacked`]).
 pub fn integrates(
     context: StackedHistoryContext<'_>,
     recorded: &[RecordedParent],
@@ -1216,20 +1316,31 @@ pub fn integrates(
     {
         return Ok(false);
     }
-    match lookup.parents.as_slice() {
-        [] => Ok(false),
-        [member] => Ok(matches!(
-            carries_member_line(context, member, (branch, tip))?,
-            MemberHistory::Stacked(_)
-        )),
-        _ => Ok(true),
-    }
+    let member = match lookup.parents.as_slice() {
+        [] => return Ok(false),
+        [member] => member,
+        _ => match built_on_member(context, recorded, lookup, (branch, tip))? {
+            Some(member) => member,
+            None => return Ok(true),
+        },
+    };
+    Ok(matches!(
+        carries_member_line(context, recorded, member, (branch, tip))?,
+        MemberHistory::Stacked(_)
+    ))
 }
 
 /// `tip`'s history measured against the members other than `member`, as an
 /// `advance` that replaces `member` measures it.
+///
+/// Where `tip` is the new tip of `member`, built on it, which the release in
+/// hand holds ([`release_holding`], `recorded` being the last event's parent
+/// set), the release already holds every merge under that old tip, so the
+/// branch is read past what the release holds first ([`past_the_release`]);
+/// a branch that is not admitted there is measured as every other.
 pub fn carries_member_line(
     context: StackedHistoryContext<'_>,
+    recorded: &[RecordedParent],
     member: &CommitId,
     (branch, tip): (&str, &CommitId),
 ) -> Result<MemberHistory, jj::JjError> {
@@ -1239,15 +1350,74 @@ pub fn carries_member_line(
         .filter(|parent| *parent != member)
         .cloned()
         .collect();
-    member_history(
-        StackedHistoryContext {
-            carried: &others,
-            replaced: Some(member),
-            ..context
-        },
-        branch,
-        tip,
-    )
+    let measured = StackedHistoryContext {
+        carried: &others,
+        replaced: Some(member),
+        ..context
+    };
+    if let Some(held) = release_holding(context, recorded, member, (branch, tip))?
+        && let Some(history) = past_the_release(measured, held, tip)?
+    {
+        return Ok(history);
+    }
+    member_history(measured, branch, tip)
+}
+
+/// [`carries_member_line`] of a branch built on the old tip it replaces
+/// (`context.replaced`), where `release`, the release in hand, holds that old
+/// tip and `past` is what the branch brings past `release`
+/// ([`release_holding`]): each merge the release's history holds is
+/// carried. `Some` where, past `release`, the branch has no release cut and
+/// no merge whose side line lies past the trunk and the other members: it
+/// brings only its own commits past the release, landed on the release cuts
+/// the release holds ([`MemberHistory::Landed`]) or on its merges
+/// ([`MemberHistory::CarriedMerges`]). `None` where its history past the
+/// trunk has no merge, and where something past the release counts.
+fn past_the_release(
+    context: StackedHistoryContext<'_>,
+    (release, past): (&CommitId, HashSet<CommitId>),
+    tip: &CommitId,
+) -> Result<Option<MemberHistory>, jj::JjError> {
+    let repo = context.repo;
+    let merge_commits = repo.merge_commits_between(context.trunks, tip)?;
+    let merges: Vec<CommitId> = merge_commits
+        .iter()
+        .filter(|(_, joins)| *joins)
+        .map(|(merge, _)| merge.clone())
+        .collect();
+    if merges.is_empty() {
+        return Ok(None);
+    }
+    let mut releases = 0;
+    for (merge, _) in &merge_commits {
+        if context.releases.contains_key(merge)
+            || context
+                .written
+                .contains(&repo.change_id_of(merge.as_str())?)
+        {
+            if past.contains(merge) {
+                return Ok(None);
+            }
+            releases += 1;
+        }
+    }
+    let mut bases = context.trunks.to_vec();
+    bases.extend(context.carried.iter().cloned());
+    if repo
+        .merges_with_side_lines(&bases, tip)?
+        .iter()
+        .any(|merge| past.contains(merge))
+    {
+        return Ok(None);
+    }
+    let mut held = bases;
+    held.push(release.clone());
+    let own = repo.commit_ids_between(&held, tip)?.len();
+    Ok(Some(if releases == 0 {
+        MemberHistory::CarriedMerges { merges, own }
+    } else {
+        MemberHistory::Landed { releases, own }
+    }))
 }
 
 /// The newest structural cut event, optionally scoped to a release name.

@@ -2257,6 +2257,7 @@ fn plan_scanned(
         carried: &member_commits,
         written: &written,
         replaced: None,
+        release: Some(&commit),
     });
     if let Some(context) = stacked_context {
         member_histories(context, &members, &member_parents, &mut plan)?;
@@ -2393,11 +2394,14 @@ fn merge_branch_verdict(
     if crate::release_model::integrates(members, recorded, lookup, (branch, tip))? {
         return Ok(Ok(true));
     }
-    let Some(replaced) = crate::release_model::replaced_member(recorded, lookup, branch) else {
+    let Some(replaced) =
+        crate::release_model::replaced_member(members, recorded, lookup, (branch, tip))?
+    else {
         return Ok(Ok(false));
     };
     Ok(
-        match crate::release_model::carries_member_line(members, replaced, (branch, tip))? {
+        match crate::release_model::carries_member_line(members, recorded, replaced, (branch, tip))?
+        {
             MemberHistory::Stacked(stacked) => Err(format!(
                 "{}; rebase it off the trunk before advancing onto it",
                 stacked.detail

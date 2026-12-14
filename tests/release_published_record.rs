@@ -6441,6 +6441,61 @@ fn landing_on_a_recorded_write() -> (Lab, tempfile::TempDir, CommitId, CommitId)
     (lab, home, p1, land)
 }
 
+/// W0, a cut of `feat/alpha` (`alpha one`, `alpha two`) and `feat/beta`,
+/// pushed; `feat/under`, a commit on W0; `feat/land`, a commit on
+/// `feat/under`, whose bookmark then moves on by a commit; then P1,
+/// published by hand as a merge of W0, `feat/under`, `feat/land`'s old tip
+/// and `feat/gamma`, and cut: `feat/under` a member parent that the record
+/// names under its branch, and the old tip a member parent that it names
+/// under none, as a write names a member whose bookmark had moved on.
+/// Returns the lab, its home and the old tip.
+fn unnamed_landing_on_a_recorded_write() -> (Lab, tempfile::TempDir, CommitId) {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "fixture: {}", both(&first));
+    let w0 = publish(&lab);
+    let under = commit_files(&lab, "feat/under", w0.as_str(), &[("under.txt", "under\n")]);
+    let land = commit_files(&lab, "feat/land", "feat/under", &[("land.txt", "land\n")]);
+    commit_files(&lab, "feat/land", "feat/land", &[("land-two.txt", "two\n")]);
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    let parents = [w0.as_str(), "feat/under", land.as_str(), "feat/gamma"];
+    compose(&lab, &parents, |_| {});
+    publish(&lab);
+    let cut = knives_release(&lab, &home, &["cut"]);
+    assert!(went_ahead(&cut), "fixture: {}", both(&cut));
+    let event = newest_event(&home);
+    let names = |commit: &CommitId| {
+        event
+            .parents
+            .iter()
+            .find(|parent| parent.commit == commit.as_str())
+            .map(|parent| parent.branches.clone())
+    };
+    assert!(
+        names(&land) == Some(Vec::new()) && names(&under) == Some(vec!["feat/under".to_owned()]),
+        "fixture: P1 names `feat/under` under its branch and `feat/land`'s old tip under none: \
+         {event:?}"
+    );
+    (lab, home, land)
+}
+
+/// [`unnamed_landing_on_a_recorded_write`], then a second commit on
+/// `feat/land` past its old tip. Returns the lab, its home, the old tip and
+/// the new one.
+fn unnamed_landing_grown_by_two() -> (Lab, tempfile::TempDir, CommitId, CommitId) {
+    let (lab, home, old) = unnamed_landing_on_a_recorded_write();
+    let new = commit_files(
+        &lab,
+        "feat/land",
+        "feat/land",
+        &[("land-three.txt", "three\n")],
+    );
+    (lab, home, old, new)
+}
+
 /// [`landing_on_a_recorded_write`]; then P, published by hand as one plain
 /// commit on P1, tagged, and recorded with `cut --at P`: one carrier parent,
 /// P1, no member parent, and a record that keeps `feat/land` through that
@@ -6579,6 +6634,268 @@ fn an_include_of_a_member_parent_built_on_a_write_the_release_holds_names_advanc
     // When: `include feat/land` runs over P1, and the plan.
     // Then: both name `advance`, and the include writes nothing.
     assert_include_names_advance(&lab, &home);
+}
+
+#[test]
+fn an_advance_of_an_unnamed_member_parent_built_on_a_write_the_release_holds_moves_it() {
+    // Given: [`unnamed_landing_grown_by_two`].
+    let (lab, home, old, new) = unnamed_landing_grown_by_two();
+
+    // When: `advance feat/land` runs over P1.
+    let advanced = knives_release(&lab, &home, &["advance", "feat/land"]);
+
+    // Then: the record names the old tip under no branch, so the branch
+    // continues it, though it names `feat/under`, a member under it, under
+    // its own branch; it moves the member as above.
+    assert_landing_advanced((&lab, &home), &advanced, (&old, &new));
+}
+
+#[test]
+fn an_include_of_an_unnamed_member_parent_built_on_a_write_the_release_holds_names_advance() {
+    // Given: [`unnamed_landing_grown_by_two`].
+    let (lab, home, _, _) = unnamed_landing_grown_by_two();
+
+    // When: `include feat/land` runs over P1, and the plan.
+    // Then: both name `advance`, and the include writes nothing.
+    assert_include_names_advance(&lab, &home);
+}
+
+/// Assert that each of `runs`, an `advance` and an `include` of `branch`,
+/// is refused with the stacked-history finding, which names `named`, and
+/// that the ledger still holds `before` entries.
+fn assert_refused_as_stacked(
+    home: &tempfile::TempDir,
+    (branch, runs): (&str, &[std::process::Output]),
+    named: &CommitId,
+    before: usize,
+) {
+    for run in runs {
+        let out = both(run);
+        assert_eq!(run.status.code(), Some(3), "{out}");
+        assert!(
+            out.contains(&format!("branch {branch}'s history"))
+                && out.contains("so it carries everything those merges carried")
+                && out.contains(named.short())
+                && out.contains("rebase it off the trunk before"),
+            "{out}"
+        );
+    }
+    assert_eq!(entries(home).len(), before);
+}
+
+/// A merge of `branch` and `side`, under `branch`'s bookmark; the merge.
+fn merge_into(lab: &Lab, branch: &str, side: &str) -> CommitId {
+    let message = format!("merge {side} into {branch}");
+    lab.jj_work(["new", "-r", branch, "-r", side, "-m", message.as_str()]);
+    lab.jj_work(["bookmark", "set", branch, "-r", "@"]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    commit_at(lab, branch)
+}
+
+#[test]
+fn an_advance_of_a_kept_member_that_merges_a_line_the_release_lacks_is_refused() {
+    // Given: [`plain_release_keeping_a_landing`]; then `feat/delta`, a branch
+    // off the trunk that the release does not hold, and `feat/land` grown by
+    // a commit, a merge of it and `feat/delta`, and a commit on that merge.
+    let (lab, home, _) = plain_release_keeping_a_landing();
+    lab.branch("feat/delta", "delta.txt", "delta\n");
+    commit_files(&lab, "feat/land", "feat/land", &[("land-two.txt", "two\n")]);
+    let merge = merge_into(&lab, "feat/land", "feat/delta");
+    commit_files(
+        &lab,
+        "feat/land",
+        "feat/land",
+        &[("land-three.txt", "three\n")],
+    );
+    let before = entries(&home).len();
+
+    // When: `advance feat/land`, then `include feat/land`, run over P.
+    let runs = [
+        knives_release(&lab, &home, &["advance", "feat/land"]),
+        knives_release(&lab, &home, &["include", "feat/land"]),
+    ];
+
+    // Then: past what P holds, the merge brings in `feat/delta`, so each is
+    // refused with the stacked-history finding, which names the merge, and
+    // writes nothing.
+    assert_refused_as_stacked(&home, ("feat/land", &runs), &merge, before);
+}
+
+#[test]
+fn a_branch_on_a_member_a_later_write_dropped_is_refused_though_the_carrier_holds_its_merges() {
+    // Given: [`landing_on_a_recorded_write`]; then `feat/drop`, built on
+    // `feat/land`, a member P1 keeps that holds the others under it, and
+    // holding a merge of `feat/delta`, a line no member holds; P2, published
+    // by hand as a merge of P1 and `feat/drop`, and cut; then `drop
+    // feat/drop`, published by releases.md's fast-forward recipe and cut with
+    // `--allow-drop`: A, whose carrier P2 holds `feat/drop` and its merge, and
+    // whose record keeps `feat/land` and no longer `feat/drop`; then a commit
+    // on `feat/drop`.
+    let (lab, home, p1, _) = landing_on_a_recorded_write();
+    lab.branch("feat/delta", "delta.txt", "delta\n");
+    commit_files(&lab, "feat/drop", "feat/land", &[("drop.txt", "drop\n")]);
+    let merge = merge_into(&lab, "feat/drop", "feat/delta");
+    compose(&lab, &[p1.as_str(), "feat/drop"], |_| {});
+    publish(&lab);
+    let cut = knives_release(&lab, &home, &["cut"]);
+    assert!(went_ahead(&cut), "fixture: {}", both(&cut));
+    let dropped = knives_release(&lab, &home, &["drop", "feat/drop", "--why", "withdrawn"]);
+    assert!(dropped.status.success(), "fixture: {}", both(&dropped));
+    recipe_publish(&lab, &home);
+    let recorded = knives_release(&lab, &home, &["cut", "--allow-drop", merge.short()]);
+    assert!(went_ahead(&recorded), "fixture: {}", both(&recorded));
+    let event = newest_event(&home);
+    assert!(
+        records_dropped(&event, &merge)
+            && !records_member(&event, &merge)
+            && records_member(&event, &commit_at(&lab, "feat/land")),
+        "fixture: A's record drops `feat/drop` and keeps `feat/land`: {event:?}"
+    );
+    commit_files(&lab, "feat/drop", "feat/drop", &[("drop-two.txt", "two\n")]);
+    let before = entries(&home).len();
+
+    // When: `advance feat/drop`, then `include feat/drop`, run over A.
+    let runs = [
+        knives_release(&lab, &home, &["advance", "feat/drop"]),
+        knives_release(&lab, &home, &["include", "feat/drop"]),
+    ];
+
+    // Then: the branch leaves A's history at `feat/drop`'s old tip, which the
+    // record no longer keeps, not at `feat/land`, so what A's carrier holds
+    // does not count: each is refused with the stacked-history finding, which
+    // names the merge, and writes nothing.
+    assert_refused_as_stacked(&home, ("feat/drop", &runs), &merge, before);
+}
+
+/// Assert main's answer for `branch`, whose tip holds `feat/land`'s old tip
+/// and the members under it and is no new tip of `feat/land`: `advance`
+/// refuses it as a branch that merges those three members and names
+/// `include`, which adds it beside them.
+fn assert_sent_to_include_beside_the_members(lab: &Lab, home: &tempfile::TempDir, branch: &str) {
+    let advanced = knives_release(lab, home, &["advance", branch]);
+    let out = both(&advanced);
+    assert_eq!(advanced.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains(&format!("{branch} merges 3 member(s) of integration"))
+            && out.contains(&format!(
+                "`knives release include {branch}` adds it beside them"
+            )),
+        "{out}"
+    );
+    let included = knives_release(lab, home, &["include", branch]);
+    let out = both(&included);
+    assert!(went_ahead(&included), "{out}");
+    assert!(
+        out.contains(&format!("{branch} builds on 3 member(s) of integration"))
+            && out.contains("which stay members"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_kept_member_rebuilt_on_the_trunk_that_merges_its_old_tip_back_keeps_mains_answer() {
+    // Given: [`plain_release_keeping_a_landing`]; then `feat/land` rebuilt
+    // as a commit on the trunk, a merge of it and the old tip, and a commit
+    // on that merge.
+    let (lab, home, old) = plain_release_keeping_a_landing();
+    commit_files(
+        &lab,
+        "feat/land",
+        "main@origin",
+        &[("land-rebuilt.txt", "rebuilt\n")],
+    );
+    merge_into(&lab, "feat/land", old.as_str());
+    commit_files(&lab, "feat/land", "feat/land", &[("land-two.txt", "two\n")]);
+
+    // When: `advance feat/land`, then `include feat/land`, run over P.
+    // Then: the rebuilt commit does not have the old tip in its history, so
+    // the branch is not built on it, and both answer as on `main`.
+    assert_sent_to_include_beside_the_members(&lab, &home, "feat/land");
+}
+
+#[test]
+fn a_branch_with_its_own_trunk_line_that_merges_a_kept_member_keeps_mains_answer() {
+    // Given: [`plain_release_keeping_a_landing`]; then `feat/own`, two
+    // commits on the trunk and a merge of them and `feat/land`'s tip.
+    let (lab, home, _) = plain_release_keeping_a_landing();
+    commit_files(&lab, "feat/own", "main@origin", &[("own.txt", "own\n")]);
+    commit_files(&lab, "feat/own", "feat/own", &[("own-two.txt", "two\n")]);
+    merge_into(&lab, "feat/own", "feat/land");
+
+    // When: `advance feat/own`, then `include feat/own`, run over P.
+    // Then: its own line does not have `feat/land` in its history, so it is
+    // no new tip of `feat/land`, and both answer as on `main`.
+    assert_sent_to_include_beside_the_members(&lab, &home, "feat/own");
+}
+
+#[test]
+fn a_branch_of_another_name_on_a_named_member_parents_tip_keeps_mains_answer() {
+    // Given: [`landing_on_a_recorded_write`], whose record names `feat/land`
+    // under its branch; then `feat/other`, a commit on `feat/land`'s tip.
+    let (lab, home, _, land) = landing_on_a_recorded_write();
+    commit_files(
+        &lab,
+        "feat/other",
+        land.as_str(),
+        &[("other.txt", "other\n")],
+    );
+
+    // When: `advance feat/other`, then `include feat/other`, run over P1.
+    // Then: the record names `feat/land` as that member's branch, so
+    // `feat/other` is no new tip of it, and both answer as on `main`.
+    assert_sent_to_include_beside_the_members(&lab, &home, "feat/other");
+}
+
+#[test]
+fn an_advance_of_a_kept_member_whose_commit_rewrites_another_members_line_is_refused_until_allowed()
+{
+    // Given: [`plain_release_keeping_a_landing`]; then `feat/land` grown by a
+    // commit that rewrites `alpha two`, a line that `feat/alpha`, a member P
+    // keeps, added to `alpha.txt`.
+    let (lab, home, old) = plain_release_keeping_a_landing();
+    commit_files(
+        &lab,
+        "feat/land",
+        "feat/land",
+        &[("alpha.txt", "alpha one\nalpha TWO\n")],
+    );
+    let before = entries(&home).len();
+
+    // When: `advance feat/land` runs over P, then again with `--allow-loss`.
+    let refused = knives_release(&lab, &home, &["advance", "feat/land"]);
+    let after_refusal = entries(&home).len();
+    let reason = "feat/land rewrote a line of feat/alpha";
+    let allowed = knives_release(
+        &lab,
+        &home,
+        &["advance", "feat/land", "--allow-loss", reason],
+    );
+
+    // Then: the first is not refused as stacked but for that lost line,
+    // which it names, under the old tip that holds it, with its remedy, and
+    // writes nothing; the second writes the release and records the line.
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(!out.contains("history past the trunk carries"), "{out}");
+    assert!(
+        out.contains(&format!(
+            "alpha.txt would lose feat/land@{}'s lines",
+            old.short()
+        )) && out.contains("alpha two")
+            && out.contains("--allow-loss"),
+        "{out}"
+    );
+    assert_eq!(after_refusal, before, "{out}");
+    let out = both(&allowed);
+    assert!(allowed.status.success(), "{out}");
+    let edit = newest_event(&home);
+    assert!(
+        edit.text.contains(&format!(
+            "; lost: alpha.txt (feat/land@{}: 1 line(s)); why lost: {reason}",
+            old.short()
+        )),
+        "{edit:?}"
+    );
 }
 
 #[test]

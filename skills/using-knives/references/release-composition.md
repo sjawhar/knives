@@ -22,6 +22,8 @@ An `advance` over a rewrite of the member's own lines is refused for each line o
 
 An advance keeps every old tip its pass reads as a loss reference, whether or not it records a lost line. It leaves conflicted paths for a person, and `adopt` reads those tips against the person's resolution ([releases.md](releases.md#knives-release-adopt)). A tip the pass does not read, as under `advance --from` with a new tip that does not hold it, gets no reference. A loss reference is no member.
 
+An `advance` of a member to a tip built on it reads the tip past what the release in hand holds: a member built on earlier writes of the release moves, and `include` of it names `advance`. A stacked-history refusal of such a tip names a merge or release cut past what the release holds, a line the tip would bring in; no flag passes it.
+
 An edit or cut whose `refs/knives/…` push the publish remote refuses writes and records nothing, and moves no bookmark. Make the remote take the push and run the same command again ([releases.md](releases.md#when-a-writes-push-is-refused)).
 
 A dated or series cut can read an absent listing cut against a held stand-in only from the [seven evidence conditions](releases.md#an-absent-listing-cut). A later loss still needs a reason. A descendant-only listing is not a stand-in.
