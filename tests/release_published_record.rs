@@ -9748,6 +9748,48 @@ fn a_member_that_clears_the_executable_bit_a_modify_delete_kept_loses_it() {
 }
 
 #[test]
+fn a_member_that_edits_a_line_after_a_modify_delete_of_only_the_bit_carries_the_fix() {
+    use knives::own_lines::LostKind;
+    let base = "1\n2\nc\n4\n5\n6\n7\n8\n";
+    // Given: C's file has no executable bit; P, on C, only sets the bit, so
+    // P and C hold the same file and jj cancels them when it writes the
+    // conflict; Q deletes the file; the adopt keeps P's file with the bit;
+    // M, on the adopt, changes `7` and keeps the bit.
+    let edited = cut_hold_over_a_kept_modify_delete_with_bits(
+        (base, base),
+        (base, "1\n2\nc\n4\n5\n6\nSEVEN\n8\n"),
+        [false, true, true, true],
+    );
+
+    // Then: against C, the base of the side with no file, the fix changes
+    // the bit alone, so M's edit of `7` leaves the fix carried.
+    assert_eq!(edited, knives::jj::ReferenceHold::Carried);
+
+    // And: an M that clears the bit loses the fix's one change.
+    let cleared = cut_hold_over_a_kept_modify_delete_with_bits(
+        (base, base),
+        (base, base),
+        [false, true, true, false],
+    );
+    let knives::jj::ReferenceHold::Lost(losses) = &cleared else {
+        panic!("not lost: {cleared:?}");
+    };
+    let lost: Vec<(&str, LostKind, Option<&str>)> = losses
+        .iter()
+        .flat_map(|loss| {
+            loss.lines
+                .iter()
+                .map(|lost| (loss.member.as_str(), lost.kind, lost.text.as_deref()))
+        })
+        .collect();
+    assert_eq!(
+        lost,
+        [("proof/m", LostKind::Mode, Some("executable yes"))],
+        "{cleared:?}"
+    );
+}
+
+#[test]
 fn a_member_that_edits_a_line_beside_a_kept_modify_delete_of_three_parents_carries_the_fix() {
     use knives::jj::{self, ReferenceHold, ResolutionBaseline};
     let base = "1\n2\nc\n4\n5\n6\n7\n8\n";
@@ -9759,28 +9801,28 @@ fn a_member_that_edits_a_line_beside_a_kept_modify_delete_of_three_parents_carri
     // materializes. M, on the adopt, changes `7`, a line no side touched.
     let lab = Lab::new();
     let root = commit_at(&lab, "main@origin");
-    let c = commit_files(
+    let trunk = commit_files(
         &lab,
         "proof/c",
         root.as_str(),
         &[("notes.txt", base), ("y.txt", "y0\n")],
     );
-    let r = commit_files(&lab, "proof/r", c.as_str(), &[("y.txt", "yR\n")]);
-    let q = notes_commit(&lab, "proof/q", c.as_str(), None);
-    let p = commit_files(
+    let leaves = commit_files(&lab, "proof/r", trunk.as_str(), &[("y.txt", "yR\n")]);
+    let deletes = notes_commit(&lab, "proof/q", trunk.as_str(), None);
+    let changes = commit_files(
         &lab,
         "proof/p",
-        c.as_str(),
+        trunk.as_str(),
         &[("notes.txt", kept), ("y.txt", "yP\n")],
     );
     lab.jj_work([
         "new",
         "-r",
-        r.as_str(),
+        leaves.as_str(),
         "-r",
-        q.as_str(),
+        deletes.as_str(),
         "-r",
-        p.as_str(),
+        changes.as_str(),
         "-m",
         "proof/adopt",
     ]);
@@ -9789,18 +9831,18 @@ fn a_member_that_edits_a_line_beside_a_kept_modify_delete_of_three_parents_carri
     lab.jj_work(["bookmark", "set", "proof/adopt", "-r", "@"]);
     lab.jj_work(["new", "-r", "main@origin"]);
     let adopt = commit_at(&lab, "proof/adopt");
-    let m = commit_files(
+    let member = commit_files(
         &lab,
         "proof/m",
         adopt.as_str(),
         &[("notes.txt", "1\n2\nx\n4\n5\n6\nSEVEN\n8\n")],
     );
     let repo = jj::Repo::open(lab.work_path()).expect("open repo");
-    let members = [("proof/m".to_owned(), m.clone())];
-    let parents = [r, q, p];
+    let members = [("proof/m".to_owned(), member.clone())];
+    let parents = [leaves, deletes, changes];
     let hold = repo
         .cut_reference_hold(
-            &m,
+            &member,
             (&adopt, &members),
             (
                 "notes.txt",

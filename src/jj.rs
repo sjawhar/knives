@@ -5075,9 +5075,12 @@ fn held_texts<T: Into<Vec<u8>>>(
 /// read as each base of the conflict that holds one, with that base's own
 /// executable bit: the fix's lines against it are its changes over that
 /// base, the other side's kept edits and the fix's own, and a line neither
-/// side touched is none of them. Only a conflict of more than two sides can
-/// have a side with no file and no base that holds one; that side is read
-/// as no file, so every line of the adopt's file is the fix's against it.
+/// side touched is none of them. Where jj cancels every such base against a
+/// side that holds the same file, as where that side changed only the
+/// executable bit, each base of `based` as stored that holds a file is read
+/// as its own value. Only a conflict of more than two sides can have a side
+/// with no file and no base that holds one; that side is read as no file,
+/// so every line of the adopt's file is the fix's against it.
 /// Where both sides added the file, each side holds one and is read as jj
 /// materializes it. A side that holds a file has the conflict's merged
 /// executable bit, so a bit that came in cleanly from one side is no change
@@ -5122,7 +5125,20 @@ fn fix_starts(
                     });
                 }
             }
-            None => keep(own_lines::Value::Absent),
+            None => {
+                let mut stored = false;
+                for base in based.removes().flatten() {
+                    keep(own_value(
+                        store,
+                        path,
+                        &Merge::resolved(Some(base.clone())),
+                    )?);
+                    stored = true;
+                }
+                if !stored {
+                    keep(own_lines::Value::Absent);
+                }
+            }
         }
     }
     Ok(starts)
@@ -9774,9 +9790,9 @@ mod tests {
     #[test]
     fn fix_starts_reads_each_side_of_an_unsimplified_conflict_with_its_own_terms_bit() {
         use jj_lib::repo::Repo as _;
-        let _lock = environment_lock();
         const BASE: &str = "1\n2\nc\n4\n5\n6\n7\n8\n";
         const KEPT: &str = "1\n2\nx\n4\n5\n6\n7\n8\n";
+        let _lock = environment_lock();
         let directory = tempfile::tempdir().expect("create repository");
         let git = |args: &[&str]| graph_fixture_git(directory.path(), args);
         let write = |text: &str| {
