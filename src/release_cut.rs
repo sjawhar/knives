@@ -1836,6 +1836,7 @@ impl Withdrawal {
             pr: None,
             parents: Vec::new(),
             fix_files: Vec::new(),
+            decided_files: Vec::new(),
             loss_references: Vec::new(),
             claim_change: None,
             claim_change_why: None,
@@ -3116,6 +3117,23 @@ impl CompositionGate<'_> {
         Ok((baseline, fixes))
     }
 
+    /// The release whose decision records may decide a file of a fix by
+    /// hand that a cut recording a commit leaves undecided
+    /// ([`release::apply_decision_records`]): the name `cut NAME --at`
+    /// records ([`Self::record`]), or the fixed release branch, whose cut
+    /// records its publish remote's commit or `--at`'s. `None` on a dated
+    /// line or a series otherwise: a cut knives writes there holds a
+    /// candidate, which is no commit yet.
+    fn decided_release(&self) -> Option<String> {
+        if let Some((name, _)) = self.record {
+            return Some(name.to_owned());
+        }
+        match self.entry.release_scheme() {
+            ReleaseScheme::Fixed(branch) => Some(branch.as_str().to_owned()),
+            ReleaseScheme::Dated | ReleaseScheme::Series(_) => None,
+        }
+    }
+
     /// The records of the baseline in the order the gate's messages name
     /// them, with the record the gate holds, or `None` when the ledger
     /// records neither. A cut names its previous cut first, the composition
@@ -3499,7 +3517,20 @@ fn recorded_composition_check(
             fixes: &gate.fixes,
         },
     )?;
-    for line in &check.stand_ins {
+    // A cut that records a commit reads its release's decision records for
+    // each file it leaves undecided, and only those: no flag lets a cut go
+    // ahead over an undecided fix, and only a record bound to that file's
+    // exact bytes at that commit decides it ([`release::apply_decision_records`]).
+    if let (release::CutSubject::Committed(commit), Some(release)) =
+        (&*subject, gate.decided_release())
+    {
+        let cut = release::DecidableCut {
+            release,
+            commit: (*commit).clone(),
+        };
+        release::apply_decision_records(gate.opened, gate.ledger, cut, &mut check)?;
+    }
+    for line in check.stand_ins.iter().chain(&check.decided) {
         println!("{line}");
     }
     if let Some((name, in_hand)) = gate.in_hand {
@@ -3946,8 +3977,11 @@ fn uncarried_cut_lines(
 /// with its remedy. If an undecided fix, unread member or unproven drop still
 /// refuses a cut after a loss reason was given, the loss is named without
 /// asking for that reason again. After them, what each member lacks follows
-/// ([`lacking_lines`]). An undecided fix is never stated: no waiver lets the
-/// subject go ahead.
+/// ([`lacking_lines`]). An undecided fix is never stated: no flag lets the
+/// subject go ahead over it. Only a decision record of the release, which
+/// its owner records with evidence (`knives release decide`), bound to that
+/// file's exact bytes at the commit a cut records, decides it, and the file
+/// is then no longer undecided ([`release::apply_decision_records`]).
 fn refusal_lines(
     repo: &RepoName,
     held: HeldRecords<'_>,
@@ -4002,7 +4036,11 @@ fn refusal_lines(
     lines.extend(unread_lines(repo, held, &check.unread));
     lines.extend(unproven_lines(repo, held, &check.unproven));
     lines.extend(fix_lines(repo, held, &check.dropped_fixes, allowed));
-    lines.extend(undecided_lines(repo, held, &check.undecided_fixes));
+    lines.extend(undecided_lines(
+        repo,
+        held,
+        (&check.undecided_fixes, check.decidable.as_ref()),
+    ));
     if !allowed {
         let drops = drop_names(held, check);
         lines.push(refusal_remedy(
@@ -4373,13 +4411,15 @@ fn in_files(shown: &[String]) -> String {
 /// <commit> leaves undecided the fix by hand of <release>'s adopt <commit>,
 /// in <n> file(s): <files>` ([`HeldRecords::refusing`], [`fix_title`],
 /// [`in_files`]), then a line for each file that says why
-/// ([`undecided_line`]). No waiver states one, so there is no statement to
-/// give. The adopt's release and commit and each path are escaped
-/// ([`inline_human_text`]).
+/// ([`undecided_line`]), and how a decision record settles it
+/// ([`decision_remedy`]) at `decidable`, the cut whose commit decision
+/// records may name ([`release::CompositionCheck::decidable`]). No waiver
+/// states one, so there is no statement to give. The adopt's release and
+/// commit and each path are escaped ([`inline_human_text`]).
 fn undecided_lines(
     repo: &RepoName,
     held: HeldRecords<'_>,
-    fixes: &[release::UndecidedFix],
+    (fixes, decidable): (&[release::UndecidedFix], Option<&release::DecidableCut>),
 ) -> Vec<String> {
     let mut lines = Vec::new();
     for fix in fixes {
@@ -4395,10 +4435,78 @@ fn undecided_lines(
             in_files(&paths)
         ));
         for (file, path) in fix.files.iter().zip(&paths) {
-            lines.push(undecided_line(repo, (path, &title), &file.why));
+            lines.push(format!(
+                "{}{}",
+                undecided_line(repo, (path, &title), &file.why),
+                decision_remedy(file, decidable)
+            ));
         }
     }
     lines
+}
+
+/// What follows [`undecided_line`] in a cut's refusal over `file`: how a
+/// decision record settles it at `decidable`, the cut that records a commit
+/// ([`release::apply_decision_records`]). Where that commit holds no one
+/// regular file at the path ([`release::FileAtCut::held`]), no record can
+/// bind its bytes and `decide` would refuse one, so it says that no decision
+/// record can decide it (`; no decision record can decide it, since the file
+/// is not one regular file at <commit>`) and names no command. Otherwise,
+/// where the release's records name the file at that commit with another
+/// SHA-256, that they decide nothing (`; a decision record of <release>
+/// names <path> at <commit> with sha256 <hex>, but the file there has sha256
+/// <hex>, so it decides nothing`); then the command that records one, the
+/// cut's full commit and the path filled in for the owner to copy (`; once a
+/// review rules this file correct, the release owner records that with
+/// `knives release decide <release> --at <commit> --path <path> --evidence
+/// <link>`, …`). A candidate, which is no commit yet (`None`), has no commit
+/// to fill in. The release, a ledger entry's subject, the path and each
+/// SHA-256 are escaped ([`inline_human_text`]), and the release and the path
+/// quoted for the shell inside the command ([`shell_word`]).
+fn decision_remedy(
+    file: &release::UndecidedFile,
+    decidable: Option<&release::DecidableCut>,
+) -> String {
+    let Some(cut) = decidable else {
+        return "; a decision record (`knives release decide`) decides a file only at a commit \
+                that a cut records, and this cut is no commit yet"
+            .to_owned();
+    };
+    let unmatched = match file.at_cut.as_ref() {
+        Some(release::FileAtCut { held: None, .. }) => {
+            return format!(
+                "; no decision record can decide it, since the file is not one regular file at {}",
+                cut.commit.short()
+            );
+        }
+        Some(release::FileAtCut {
+            held: Some(held),
+            recorded,
+        }) if !recorded.is_empty() => {
+            let recorded: Vec<String> = recorded
+                .iter()
+                .map(|sha256| inline_human_text(sha256))
+                .collect();
+            format!(
+                "; a decision record of {} names {} at {} with sha256 {}, but the file there has \
+                 sha256 {}, so it decides nothing",
+                inline_human_text(&cut.release),
+                inline_human_text(&file.path),
+                cut.commit.short(),
+                recorded.join(" or "),
+                inline_human_text(held)
+            )
+        }
+        Some(_) | None => String::new(),
+    };
+    format!(
+        "{unmatched}; once a review rules this file correct, the release owner records that with \
+         `knives release decide {} --at {} --path {} --evidence <link>`, which decides this file \
+         at this commit while it holds these bytes",
+        shell_word(&cut.release),
+        cut.commit.as_str(),
+        shell_word(&file.path)
+    )
 }
 
 /// The line of [`undecided_lines`] for one file, `path`, of the fix by hand
@@ -4411,7 +4519,9 @@ fn undecided_lines(
 /// member whose base's line origins a cut cannot prove, a placement of a cut
 /// whose file is not the release's, the bound of either reading, or no clean
 /// order. Each member's name, a bookmark read from the repository, and each
-/// line of a file are escaped ([`inline_human_text`]).
+/// line of a file are escaped ([`inline_human_text`]). An edit's refusal ends
+/// with it; a cut's adds how a decision record settles it
+/// ([`decision_remedy`]).
 pub(crate) fn undecided_line(
     repo: &RepoName,
     (path, title): (&str, &str),
@@ -7188,6 +7298,7 @@ mod tests {
                 files: vec![release::UndecidedFile {
                     path: "file.txt".to_owned(),
                     why: knives::jj::Undecided::NoCleanOrder(vec!["feat/a".to_owned()]),
+                    at_cut: None,
                 }],
             }],
             ..CompositionCheck::default()
@@ -7415,6 +7526,96 @@ mod tests {
         assert_undecided_reason(
             &Undecided::NoCleanOrder(two_members()),
             "its members' changes conflict in every order",
+        );
+    }
+
+    #[test]
+    fn an_undecided_files_refusal_names_the_decision_record_that_settles_it() {
+        use knives::jj::Undecided;
+        let (previous, _) = hostile_recorded_writes();
+        let commit = CommitId::new("abcdef0123456789abcdef0123456789abcdef01");
+        let held = HeldRecords {
+            first: HeldRecord::PreviousCut(&previous),
+            other: None,
+            record: None,
+            past: None,
+            committed: Some(&commit),
+            imported: false,
+        };
+        let fixes = |at_cut| {
+            vec![release::UndecidedFix {
+                name: "integration".to_owned(),
+                commit: CommitId::new("bbbb"),
+                files: vec![release::UndecidedFile {
+                    path: "notes and/file.txt".to_owned(),
+                    why: Undecided::NoCleanOrder(vec!["feat/a".to_owned()]),
+                    at_cut,
+                }],
+            }]
+        };
+        let at_cut = |held: Option<String>, recorded: Vec<String>| {
+            Some(release::FileAtCut { held, recorded })
+        };
+        let decidable = release::DecidableCut {
+            release: "integration".to_owned(),
+            commit: commit.clone(),
+        };
+        let repo = RepoName::new("demo");
+        let cause = "demo: notes and/file.txt: its members' changes conflict in every order, so \
+                     knives cannot read whether this release carries the fix by hand of \
+                     integration's adopt bbbb: feat/a; --allow-drop does not settle this, since \
+                     the release may hold that fix";
+        let remedy = "; once a review rules this file correct, the release owner records that \
+                      with `knives release decide integration --at \
+                      abcdef0123456789abcdef0123456789abcdef01 --path 'notes and/file.txt' \
+                      --evidence <link>`, which decides this file at this commit while it holds \
+                      these bytes";
+
+        // A cut that records a commit, which holds the file as one regular
+        // file: the cause, then the command, with the cut's full commit and
+        // the file filled in.
+        let regular = at_cut(Some("bb".repeat(32)), Vec::new());
+        let lines = undecided_lines(&repo, held, (&fixes(regular), Some(&decidable)));
+        assert_eq!(lines.get(1), Some(&format!("{cause}{remedy}")), "{lines:?}");
+
+        // A record whose SHA-256 is not the file's there: the cause, that the
+        // record decides nothing, then the command.
+        let unmatched = at_cut(Some("bb".repeat(32)), vec!["aa".repeat(32)]);
+        let lines = undecided_lines(&repo, held, (&fixes(unmatched), Some(&decidable)));
+        assert_eq!(
+            lines.get(1),
+            Some(&format!(
+                "{cause}; a decision record of integration names notes and/file.txt at \
+                 abcdef012345 with sha256 {}, but the file there has sha256 {}, so it decides \
+                 nothing{remedy}",
+                "aa".repeat(32),
+                "bb".repeat(32)
+            )),
+            "{lines:?}"
+        );
+
+        // A file that is not one regular file at the cut's commit, named by a
+        // record or not: no record can decide it, so no command that `decide`
+        // would refuse.
+        let not_regular = format!(
+            "{cause}; no decision record can decide it, since the file is not one regular file \
+             at abcdef012345"
+        );
+        for recorded in [Vec::new(), vec!["aa".repeat(32)]] {
+            let absent = at_cut(None, recorded);
+            let lines = undecided_lines(&repo, held, (&fixes(absent), Some(&decidable)));
+            assert_eq!(lines.get(1), Some(&not_regular), "{lines:?}");
+        }
+
+        // A candidate, which is no commit yet: no command to fill in.
+        let lines = undecided_lines(&repo, held, (&fixes(None), None));
+        assert_eq!(
+            lines.get(1),
+            Some(&format!(
+                "{cause}; a decision record (`knives release decide`) decides a file only at a \
+                 commit that a cut records, and this cut is no commit yet"
+            )),
+            "{lines:?}"
         );
     }
 

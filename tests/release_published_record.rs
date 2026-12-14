@@ -8654,7 +8654,7 @@ fn hand_fix_f9_cut(
 #[test]
 fn the_real_f9f5_cut_refuses_an_unproved_synthetic_baseline() {
     let cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
-    let (output, _, _, adopt) = hand_fix_f9_cut(&cut, false, true);
+    let (output, _, cut_id, adopt) = hand_fix_f9_cut(&cut, false, true);
     assert_eq!(output.status.code(), Some(3), "{}", both(&output));
     assert!(
         both(&output).contains(&format!("adopt {}", adopt.short())),
@@ -8683,6 +8683,16 @@ fn the_real_f9f5_cut_refuses_an_unproved_synthetic_baseline() {
         out.contains(" rebuilt on its members, which no commit holds"),
         "{out}"
     );
+    // And: the refusal names the decision record that settles it, with the
+    // cut's full commit and the file filled in.
+    assert!(
+        out.contains(&format!(
+            "`knives release decide integration --at {} --path {F9_PATH} --evidence <link>`",
+            cut_id.as_str()
+        )),
+        "{out}"
+    );
+    assert!(out.contains("--allow-drop does not settle this"), "{out}");
 }
 
 /// A graph-certified hand fix: the adopt inserts `fix` after `a` in
@@ -9209,6 +9219,403 @@ fn an_undecided_fix_does_not_repeat_a_given_loss_reason() {
         !with.contains("re-run with --allow-loss <reason>"),
         "{with}"
     );
+}
+
+/// The f9 case's changelog, the one file of its fix by hand.
+const F9_PATH: &str = "packages/coding-agent/CHANGELOG.md";
+
+/// The review that ruled the f9 cut's changelog correct, as a decision
+/// record's evidence.
+const F9_REVIEW: &str = "dispatch://INFRA-9003/comment/34c4379c-39c0-464b-9827-aac003268c1f";
+
+/// The SHA-256 of `bytes` in lowercase hex, as a decision record gives it,
+/// computed here apart from knives' own.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
+/// `knives release decide integration --at <cut> --path <path> --evidence
+/// <F9_REVIEW>`.
+fn decide(lab: &Lab, home: &tempfile::TempDir, cut: &str, path: &str) -> std::process::Output {
+    knives_release(
+        lab,
+        home,
+        &[
+            "decide",
+            "integration",
+            "--at",
+            cut,
+            "--path",
+            path,
+            "--evidence",
+            F9_REVIEW,
+        ],
+    )
+}
+
+/// `cut --at <the f9 case's cut>` with the reason for its lost lines given,
+/// as [`hand_fix_f9_cut`] runs it.
+fn cut_f9(history: &F9History) -> std::process::Output {
+    knives_release(
+        &history.lab,
+        &history.home,
+        &[
+            "cut",
+            "--at",
+            history.cut.as_str(),
+            "--allow-loss",
+            "the member intentionally deleted the line",
+        ],
+    )
+}
+
+/// The f9 case with its real cut, and its changelog decided at that cut
+/// through `knives release decide`; the decision record it wrote.
+fn decided_f9_case() -> (F9History, knives::ledger::Entry) {
+    let cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
+    let history = hand_fix_f9_case((&cut, false));
+    let before = entries(&history.home);
+    let decided = decide(&history.lab, &history.home, history.cut.as_str(), F9_PATH);
+    assert_eq!(decided.status.code(), Some(0), "{}", both(&decided));
+    let mut after = entries(&history.home);
+    assert_eq!(after.len(), before.len() + 1, "{}", both(&decided));
+    let record = after.pop().expect("the decision record");
+    (history, record)
+}
+
+/// Replace the one decision record of the ledger in `home` with the same
+/// record changed by `change`: written straight into the ledger, as a hand
+/// or another writer may write it, since `decide` computes what it records.
+fn rewrite_decision(home: &tempfile::TempDir, change: impl FnOnce(&mut knives::ledger::Entry)) {
+    let ledger = knives::ledger::Ledger::at(lab::ledger_path(home.path()));
+    let mut decisions = ledger
+        .entry_reads()
+        .expect("list the ledger")
+        .into_iter()
+        .filter_map(|(path, read)| {
+            let entry = read.expect("read an entry");
+            (!entry.decided_files.is_empty()).then_some((path, entry))
+        });
+    let (path, mut record) = decisions.next().expect("a decision record");
+    assert!(decisions.next().is_none(), "one decision record");
+    std::fs::remove_file(path).expect("remove the decision record");
+    change(&mut record);
+    ledger.append(&record).expect("write the changed record");
+}
+
+#[test]
+fn the_real_f9f5_cut_records_with_a_decision_record_for_its_changelog() {
+    // Given: the real f9 case, whose cut leaves its changelog's fix by hand
+    // undecided, and the release owner's decision record for that file at
+    // that cut, written through `knives release decide`.
+    let (history, record) = decided_f9_case();
+    let cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
+    let others = entries(&history.home);
+    let adopt_event = others
+        .iter()
+        .rev()
+        .find(|entry| entry.text.contains("adopted:"))
+        .expect("the adopt's event");
+
+    // Then: the record is a ledger event of the release, by the owner as
+    // every event records them, with the review as its evidence, and it binds
+    // the path whole, the cut's full commit and the SHA-256 of the file's
+    // bytes there.
+    assert_eq!(record.subject.as_deref(), Some("integration"), "{record:?}");
+    assert_eq!(record.kind, knives::ledger::Kind::Event, "{record:?}");
+    assert_eq!(record.owner, adopt_event.owner, "{record:?}");
+    assert_eq!(record.email, adopt_event.email, "{record:?}");
+    assert_eq!(record.evidence, vec![F9_REVIEW.to_owned()], "{record:?}");
+    assert_eq!(history.cut.as_str().len(), 40, "a full commit id");
+    assert_eq!(
+        record.decided_files,
+        vec![knives::ledger::DecidedFile {
+            path: F9_PATH.to_owned(),
+            sha256: sha256_hex(cut.as_bytes()),
+            cut: history.cut.as_str().to_owned(),
+        }],
+        "{record:?}"
+    );
+    assert!(
+        record.parents.is_empty() && record.fix_files.is_empty(),
+        "{record:?}"
+    );
+
+    // When: the cut of that commit runs.
+    let before = entries(&history.home);
+    let output = cut_f9(&history);
+
+    // Then: the record decides the file, the cut says so, and the cut goes
+    // ahead and records the commit.
+    let out = both(&output);
+    assert!(
+        out.contains(&format!(
+            "recorded published composition integration@origin ({}) as the cut",
+            history.cut.short()
+        )),
+        "{out}"
+    );
+    assert!(went_ahead(&output), "{out}");
+    assert!(!out.contains("undecided"), "{out}");
+    assert!(
+        out.contains(&format!(
+            "{F9_PATH}: decided at {} by a decision record",
+            history.cut.short()
+        )),
+        "{out}"
+    );
+    let after = entries(&history.home);
+    assert_eq!(after.len(), before.len() + 1, "{out}");
+    let event = after.last().expect("the cut event");
+    assert!(event.text.starts_with("cut integration as "), "{event:?}");
+    assert_eq!(
+        event.evidence.first().map(String::as_str),
+        Some(history.cut.as_str()),
+        "{event:?}"
+    );
+}
+
+#[test]
+fn a_decision_record_whose_sha256_differs_leaves_the_f9_fix_undecided() {
+    // Given: the f9 case's decision record, its SHA-256 written over by
+    // another file's: the reference's changelog.
+    let (history, _) = decided_f9_case();
+    let cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
+    let reference = hand_fix_f9_fixture("reference", "ea2ad846fda75d665d4bb2dda7f89d3fa33d2220");
+    let wrong = sha256_hex(reference.as_bytes());
+    rewrite_decision(&history.home, |record| {
+        record.decided_files[0].sha256.clone_from(&wrong);
+    });
+
+    // When: the cut runs.
+    let before = entries(&history.home);
+    let output = cut_f9(&history);
+
+    // Then: the fix stays undecided, the cut is refused and records nothing,
+    // and the refusal says that the record's SHA-256 is not the file's.
+    let out = both(&output);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert_eq!(entries(&history.home), before, "{out}");
+    assert!(out.contains("leaves undecided"), "{out}");
+    assert!(
+        out.contains(&format!(
+            "a decision record of integration names {F9_PATH} at {} with sha256 {wrong}, but the \
+             file there has sha256 {}, so it decides nothing",
+            history.cut.short(),
+            sha256_hex(cut.as_bytes())
+        )),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_decision_record_for_another_path_does_not_decide_the_f9_changelog() {
+    // Given: the f9 case's decision record moved to another path, its
+    // commit and SHA-256 those of the changelog at the cut.
+    let (history, _) = decided_f9_case();
+    rewrite_decision(&history.home, |record| {
+        record.decided_files[0].path = "packages/coding-agent/README.md".to_owned();
+    });
+
+    // When: the cut runs.
+    let before = entries(&history.home);
+    let output = cut_f9(&history);
+
+    // Then: the changelog stays undecided and the cut is refused.
+    let out = both(&output);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert_eq!(entries(&history.home), before, "{out}");
+    assert!(out.contains("leaves undecided"), "{out}");
+    assert!(!out.contains("by a decision record"), "{out}");
+    assert!(
+        !out.contains("a decision record of integration names"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_decision_record_for_another_cut_commit_does_not_decide_the_f9_cut() {
+    // Given: the f9 case's decision record moved to another commit, the
+    // reference, its path and SHA-256 those of the changelog at the cut.
+    let (history, _) = decided_f9_case();
+    let reference = history.reference.as_str().to_owned();
+    rewrite_decision(&history.home, |record| {
+        record.decided_files[0].cut.clone_from(&reference);
+    });
+
+    // When: the cut runs.
+    let before = entries(&history.home);
+    let output = cut_f9(&history);
+
+    // Then: the changelog stays undecided and the cut is refused.
+    let out = both(&output);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert_eq!(entries(&history.home), before, "{out}");
+    assert!(out.contains("leaves undecided"), "{out}");
+    assert!(!out.contains("by a decision record"), "{out}");
+}
+
+#[test]
+fn a_decision_record_of_another_release_does_not_decide_the_f9_cut() {
+    // Given: the f9 case's decision record moved to another release, its
+    // commit, path and SHA-256 those of the changelog at the cut.
+    let (history, _) = decided_f9_case();
+    rewrite_decision(&history.home, |record| {
+        record.subject = Some("release/2026-12-01".to_owned());
+    });
+
+    // When: the cut of `integration` runs.
+    let before = entries(&history.home);
+    let output = cut_f9(&history);
+
+    // Then: the changelog stays undecided and the cut is refused: a record
+    // of another release names nothing of this one.
+    let out = both(&output);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert_eq!(entries(&history.home), before, "{out}");
+    assert!(out.contains("leaves undecided"), "{out}");
+    assert!(!out.contains("by a decision record"), "{out}");
+    assert!(
+        !out.contains("a decision record of integration names"),
+        "{out}"
+    );
+}
+
+/// The f9 case composed with `cut_file`, its ledger holding the real case's
+/// decision record, made through `decide` for the real cut's changelog at
+/// the real cut, and that record bound to this case's cut, written straight
+/// into the ledger; the cut of it then, and the SHA-256 of the real cut's
+/// changelog.
+fn f9_variant_with_the_real_decision(cut_file: &str) -> (std::process::Output, String) {
+    let (_real, record) = decided_f9_case();
+    let history = hand_fix_f9_case((cut_file, false));
+    let ledger = knives::ledger::Ledger::at(lab::ledger_path(history.home.path()));
+    ledger
+        .append(&record)
+        .expect("copy the real decision record");
+    let mut rebound = record.clone();
+    rebound.decided_files[0].cut = history.cut.as_str().to_owned();
+    ledger
+        .append(&rebound)
+        .expect("write the record bound to this cut");
+    let output = cut_f9(&history);
+    (output, record.decided_files[0].sha256.clone())
+}
+
+#[test]
+fn the_real_decision_does_not_decide_an_f9_cut_missing_one_adopted_line() {
+    // Given: the INFRA-3368 control whose changelog lacks one line the fix
+    // added, with the real case's decision record.
+    let cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
+    let line = "- Fixed the browser extension opening multiple connections at startup and reconnecting after saving its browser id, which could make newly opened tabs disappear\n";
+    assert_eq!(cut.matches(line).count(), 1);
+
+    // When: its cut runs.
+    let (output, real) = f9_variant_with_the_real_decision(&cut.replacen(line, "", 1));
+
+    // Then: the fix stays undecided, and the record bound to this cut does
+    // not match its bytes.
+    let out = both(&output);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(out.contains("leaves undecided"), "{out}");
+    assert!(!out.contains("by a decision record"), "{out}");
+    assert!(
+        out.contains(&format!(
+            "with sha256 {real}, but the file there has sha256 "
+        )),
+        "{out}"
+    );
+}
+
+#[test]
+fn the_real_decision_does_not_decide_an_f9_cut_with_a_line_from_neither_side() {
+    // Given: the INFRA-3368 control whose changelog holds a line neither
+    // side holds, with the real case's decision record.
+    let mut cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
+    cut.push_str("- A line from neither side.\n");
+
+    // When: its cut runs.
+    let (output, real) = f9_variant_with_the_real_decision(&cut);
+
+    // Then: the fix stays undecided, and the record bound to this cut does
+    // not match its bytes.
+    let out = both(&output);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(out.contains("leaves undecided"), "{out}");
+    assert!(!out.contains("by a decision record"), "{out}");
+    assert!(
+        out.contains(&format!(
+            "with sha256 {real}, but the file there has sha256 "
+        )),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_decision_record_refuses_a_path_that_is_no_regular_file_at_the_commit() {
+    // Given: the f9 case, whose cut holds `packages/coding-agent` as a
+    // directory and no `packages/absent.md`.
+    let cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
+    let history = hand_fix_f9_case((&cut, false));
+    let before = entries(&history.home);
+
+    for path in ["packages/coding-agent", "packages/absent.md"] {
+        // When: a decision record is asked for that path at the cut.
+        let output = decide(&history.lab, &history.home, history.cut.as_str(), path);
+
+        // Then: it is refused, and nothing is recorded.
+        let out = both(&output);
+        assert_eq!(output.status.code(), Some(3), "{path}: {out}");
+        assert!(
+            out.contains(&format!(
+                "refusing to decide {path} at {}: it is not one regular file there",
+                history.cut.short()
+            )),
+            "{path}: {out}"
+        );
+        assert_eq!(entries(&history.home), before, "{path}: {out}");
+    }
+
+    // And: a commit that cannot be read is refused, and so is a name that is
+    // no release of the fork, which is a usage error.
+    let unread = decide(&history.lab, &history.home, "0123456789ab", F9_PATH);
+    assert_eq!(unread.status.code(), Some(3), "{}", both(&unread));
+    assert!(
+        both(&unread).contains("refusing to decide"),
+        "{}",
+        both(&unread)
+    );
+    let foreign = knives_release(
+        &history.lab,
+        &history.home,
+        &[
+            "decide",
+            "feat/gamma",
+            "--at",
+            history.cut.as_str(),
+            "--path",
+            F9_PATH,
+            "--evidence",
+            F9_REVIEW,
+        ],
+    );
+    assert_eq!(foreign.status.code(), Some(2), "{}", both(&foreign));
+    assert!(
+        both(&foreign).contains(
+            "feat/gamma is no release of any series of this fork, whose releases are named \
+             integration"
+        ),
+        "{}",
+        both(&foreign)
+    );
+    assert_eq!(entries(&history.home), before);
 }
 
 fn assert_f9_automerge(

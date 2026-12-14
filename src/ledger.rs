@@ -356,6 +356,17 @@ pub struct Entry {
     /// knives wrote: a reader then reads the files from the text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fix_files: Vec<FixFile>,
+    /// The files a release owner decided at one cut commit each, each path
+    /// whole, with the SHA-256 of its exact bytes there and the cut's full
+    /// commit id: written by `knives release decide`, one file per event,
+    /// whose subject is the release. A cut of that release at that commit
+    /// reads a file of a fix by hand that it leaves undecided as carried
+    /// only where such a record names that commit and that path and the
+    /// file's bytes there have that SHA-256
+    /// ([`crate::commands::release::apply_decision_records`]). Empty on every
+    /// other entry. An older knives ignores the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decided_files: Vec<DecidedFile>,
     /// The superseded tips a release write keeps as loss references. A
     /// dated or series cut keeps each member whose lines it records as lost
     /// (`; lost: …` in its text) that is no member parent of the cut but
@@ -488,6 +499,19 @@ pub enum FixChange {
     Unknown,
 }
 
+/// One file of one cut commit of a release, decided by its owner
+/// ([`Entry::decided_files`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecidedFile {
+    /// The repository-internal path, `/`-separated, whole.
+    pub path: String,
+    /// The SHA-256 of the file's exact bytes at [`Self::cut`], in lowercase
+    /// hex, which `knives release decide` reads from the commit itself.
+    pub sha256: String,
+    /// The cut's full commit id.
+    pub cut: String,
+}
+
 /// The machine surface of an entry file: every 1.1 field except the text,
 /// which is the markdown body rather than a TOML value, so prose reads and
 /// writes as prose.
@@ -529,6 +553,8 @@ struct Frontmatter {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     fix_files: Vec<FixFile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    decided_files: Vec<DecidedFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     loss_references: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     claim_change: Option<String>,
@@ -564,6 +590,7 @@ impl Frontmatter {
             pr: entry.pr,
             parents: entry.parents.clone(),
             fix_files: entry.fix_files.clone(),
+            decided_files: entry.decided_files.clone(),
             loss_references: entry.loss_references.clone(),
             claim_change: entry.claim_change.clone(),
             claim_change_why: entry.claim_change_why.clone(),
@@ -609,6 +636,7 @@ impl Frontmatter {
             pr: self.pr,
             parents: self.parents,
             fix_files: self.fix_files,
+            decided_files: self.decided_files,
             loss_references: self.loss_references,
             claim_change: self.claim_change,
             claim_change_why: self.claim_change_why,
@@ -1386,6 +1414,9 @@ pub struct Draft<'a> {
     /// The files of an `adopt`'s fix by hand, whole ([`Entry::fix_files`]);
     /// empty for every other entry.
     pub fix_files: Vec<FixFile>,
+    /// The file a `knives release decide` decided at one cut commit
+    /// ([`Entry::decided_files`]); empty for every other entry.
+    pub decided_files: Vec<DecidedFile>,
     /// The superseded tips the write keeps as loss references
     /// ([`Entry::loss_references`]); empty for every other entry.
     pub loss_references: Vec<String>,
@@ -1429,6 +1460,7 @@ impl<'a> Draft<'a> {
             pr,
             parents: Vec::new(),
             fix_files: Vec::new(),
+            decided_files: Vec::new(),
             loss_references: Vec::new(),
             claim_change: None,
             claim_change_why: None,
@@ -1621,6 +1653,7 @@ impl Scribe {
             pr: draft.pr,
             parents: draft.parents.clone(),
             fix_files: draft.fix_files.clone(),
+            decided_files: draft.decided_files.clone(),
             loss_references: draft.loss_references.clone(),
             claim_change: draft.claim_change.clone(),
             claim_change_why: draft.claim_change_why.clone(),
@@ -1958,6 +1991,7 @@ mod tests {
             pr: None,
             parents: Vec::new(),
             fix_files: Vec::new(),
+            decided_files: Vec::new(),
             loss_references: Vec::new(),
             disposition: None,
             statement: None,
@@ -2254,6 +2288,47 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_decisions_decided_files_round_trip_whole_and_an_event_without_them_reads_none() {
+        // Given: a decision event that binds one file of one cut commit by
+        // the SHA-256 of its bytes, at a path that holds a separator.
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::at(dir.path().join("a-repo"));
+        let decision = Entry {
+            kind: Kind::Event,
+            evidence: vec!["https://example.com/review/1".to_owned()],
+            decided_files: vec![DecidedFile {
+                path: "packages/x, y/CHANGELOG.md".to_owned(),
+                sha256: "ab".repeat(32),
+                cut: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            }],
+            ..entry(
+                Some("integration"),
+                "decided integration at 0123456789abcdef0123456789abcdef01234567",
+            )
+        };
+
+        // When: it is written and read back, and an event of the same shape
+        // with no list, as every other event and an older knives write it,
+        // is read.
+        ledger.append(&decision).unwrap();
+        let text = std::fs::read_to_string(only_file(ledger.path())).unwrap();
+        let read = ledger.read().unwrap().entries;
+        let older = read_one(&adopt_file(""));
+
+        // Then: the file reads back whole, as its own list beside
+        // `fix_files`, and the event without the list decides nothing.
+        assert_eq!(read, vec![decision]);
+        assert!(text.contains("[[decided_files]]\n"), "{text}");
+        assert!(
+            text.contains(
+                "sha256 = \"abababababababababababababababababababababababababababababababab\""
+            ),
+            "{text}"
+        );
+        assert!(older.decided_files.is_empty(), "{older:?}");
     }
 
     #[test]

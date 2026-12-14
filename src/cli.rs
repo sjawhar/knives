@@ -1293,6 +1293,49 @@ pub enum ReleaseAction {
         #[arg(long, value_name = "REASON", value_parser = reason_text)]
         allow_loss: Option<String>,
     },
+    /// Record the release owner's decision that one file of one cut commit
+    /// carries the fixes by hand that the cut leaves undecided there.
+    ///
+    /// A cut that cannot read whether it carries a fix by hand at a file
+    /// leaves the file undecided and refuses, and no flag lets it go ahead
+    /// (`--allow-drop` and `--allow-loss` do not). Once a review rules the
+    /// file correct, its owner records that here: one ledger event of
+    /// RELEASE, with the owner and email as every event records them, the
+    /// review as its evidence, and the file bound by its path, whole, the
+    /// full commit id of COMMIT and the SHA-256 of the file's exact bytes at
+    /// COMMIT, which knives reads from the commit itself (the event's
+    /// `decided_files`; an older knives ignores it). Where COMMIT cannot be
+    /// read, or PATH is not one resolved regular file there (absent, a
+    /// directory, a symlink or a conflict), it refuses (exit 3) and writes
+    /// nothing; a RELEASE that is no release of the fork is a usage error
+    /// (exit 2).
+    ///
+    /// A cut of RELEASE at exactly COMMIT that leaves the file undecided,
+    /// for any cause, then reads it as carried, and only while the file's
+    /// bytes there have that SHA-256: a record whose SHA-256 is not the
+    /// file's decides nothing, and the refusal says so. Nothing else
+    /// changes: a file the cut lacks stays lacked, and a record decides no
+    /// other file, no other commit and no other release, and nothing for an
+    /// `adopt` or an edit. The undecided refusal of a cut that records a
+    /// commit gives this command with its commit and file filled in, where
+    /// the commit holds the file as one regular file. It writes no commit and
+    /// moves no bookmark; like every release write, it pulls the ledger first
+    /// and writes under the fork's lock.
+    Decide {
+        /// The release the cut records: its dated release name, or the
+        /// configured fixed release branch.
+        release: String,
+        /// The cut's commit; the record keeps its full commit id.
+        #[arg(long, value_name = "COMMIT")]
+        at: String,
+        /// The file, a repository path, `/`-separated.
+        #[arg(long, value_name = "PATH")]
+        path: String,
+        /// A link to the review that rules the file correct: the record's
+        /// evidence. It must not be blank.
+        #[arg(long, value_name = "LINK", value_parser = evidence_token)]
+        evidence: String,
+    },
     /// The release's parents, or whether a revision's content is carried.
     ///
     /// Bare: count, commits, and who still holds each parent — the repository's
