@@ -2118,22 +2118,36 @@ fn text_paths<'a>(lists: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
     paths
 }
 
-/// Whether `list`, one list of files in an `adopt` event's text, holds
-/// `path` whole: `path` is a run of its pieces, which `, ` joins
-/// ([`text_pieces`]), so the match reads a path of any width, unlike the
-/// capped enumeration of [`text_paths`]. The run is bounded by the list's
-/// ends or by `, `, so a piece's own text that merely holds `path` does not
-/// match.
-fn list_names(list: &str, path: &str) -> bool {
-    !path.is_empty()
-        && (list == path
-            || list
-                .strip_prefix(path)
-                .is_some_and(|rest| rest.starts_with(", "))
-            || list
-                .strip_suffix(path)
-                .is_some_and(|rest| rest.ends_with(", "))
-            || list.contains(&format!(", {path}, ")))
+/// Whether `raw`, the whole fix region of an `adopt` event's text
+/// ([`FixNames::Text`]), names `path` whole: `path` occurs in it between two
+/// of the separators the writer puts around a file, so a path of any width
+/// matches, a separator in it too. The writer begins each list with `: ` and
+/// joins its files with `, ` ([`adopted_text`]), and ends a list with `; `
+/// or ` (`, so the run is bounded on the left by `: ` or `, ` and on the
+/// right by `, `, `; `, ` (` or the end. The writer wrote each file of the
+/// fix there, so every file matches; a part after the lists may hold a path
+/// the fix did not change, which then matches too, so the match reads an
+/// extra file where the text is ambiguous, never one less.
+fn names_in_raw(raw: &str, path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let mut from = 0;
+    while let Some(rel) = raw[from..].find(path) {
+        let at = from + rel;
+        let before = &raw[..at];
+        let after = &raw[at + path.len()..];
+        let left = before.ends_with(": ") || before.ends_with(", ");
+        let right = after.is_empty()
+            || after.starts_with(", ")
+            || after.starts_with("; ")
+            || after.starts_with(" (");
+        if left && right {
+            return true;
+        }
+        from = at + 1;
+    }
+    false
 }
 
 /// What an `adopt` event of `release`, or the cut event of a release of
@@ -2177,7 +2191,11 @@ pub fn adopted_fix_text<'a>(entry: &'a Entry, release: &str) -> AdoptedFixText<'
         .rsplit_once("; parents: ")
         .map_or(parts, |(parts, _)| parts);
     let (resolved, beyond) = text_lists(parts);
-    AdoptedFixText(FixNames::Text { resolved, beyond })
+    AdoptedFixText(FixNames::Text {
+        raw: parts,
+        resolved,
+        beyond,
+    })
 }
 
 /// What an `adopt` event names as the files of its fix by hand, read once
@@ -2192,10 +2210,13 @@ enum FixNames<'a> {
     Nothing,
     /// Its `fix_files` list ([`Entry::fix_files`]).
     Listed(&'a [FixFile]),
-    /// Its text alone, as an older knives writes it: the files resolved by
-    /// hand, then those changed beyond the baseline's conflicts
-    /// ([`text_lists`]).
+    /// Its text alone, as an older knives writes it: `raw` is the whole
+    /// fix region of the event's text, the files resolved by hand and those
+    /// changed beyond the baseline's conflicts and every part after them up
+    /// to the parents ([`adopted_fix_parts`]); `resolved` and `beyond` are
+    /// the two lists that region begins with ([`text_lists`]).
     Text {
+        raw: &'a str,
         resolved: &'a str,
         beyond: Option<&'a str>,
     },
@@ -2219,7 +2240,9 @@ impl AdoptedFixText<'_> {
                     from_text: false,
                 }
             }
-            FixNames::Text { resolved, beyond } => AdoptedFixFiles {
+            FixNames::Text {
+                resolved, beyond, ..
+            } => AdoptedFixFiles {
                 files: text_paths(std::iter::once(resolved).chain(beyond))
                     .into_iter()
                     .map(str::to_owned)
@@ -2233,21 +2256,23 @@ impl AdoptedFixText<'_> {
     /// fix by hand.
     ///
     /// A `fix_files` list names it where the list holds it. An older event
-    /// names it in its text, so it names `path` where one of the text's
-    /// lists holds `path` whole, as a run of its pieces that `, ` joins: not
-    /// the capped enumeration of [`Self::files`], which cannot read back a
-    /// path of more than [`TEXT_PATH_PIECES`] pieces, but a match of the
-    /// whole path against the whole list, so it names a wide path too. A
-    /// list that holds a path which holds `, ` names a piece of it as well,
-    /// the one ambiguity the text cannot resolve, so a caller that must not
-    /// read an extra file reads the list exactly instead.
+    /// names it in its text, which emits each path unescaped, so neither
+    /// separator a path may hold is read back: a `, ` reads the path as
+    /// pieces, and a list-ending ` ; why: ` and its kin
+    /// ([`RESOLVED_LIST_ENDS`]) cut a list short. So the text does not read a
+    /// path's pieces back as the path, and this reads `path` against the whole
+    /// fix region whole ([`names_in_raw`]): the writer wrote each file of the
+    /// fix there between its separators, so the region holds every file whole,
+    /// a wide one too, and holds a file the fix did not change only where a
+    /// part names it. A path that holds a separator may match a piece of
+    /// another path, so the match reads an extra file where the text is
+    /// ambiguous, never one less: a reader that holds a fix to its own files
+    /// reads one more file there, never loses one.
     pub fn names(&self, path: &str) -> bool {
         match self.0 {
             FixNames::Nothing => false,
             FixNames::Listed(listed) => listed.iter().any(|file| file.path == path),
-            FixNames::Text { resolved, beyond } => {
-                list_names(resolved, path) || beyond.is_some_and(|list| list_names(list, path))
-            }
+            FixNames::Text { raw, .. } => names_in_raw(raw, path),
         }
     }
 }
