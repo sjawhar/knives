@@ -688,7 +688,13 @@ fn dispatch_release(
             at,
             path,
             evidence,
-        }) => run_release_decide(fork, (&release, &at, &path, &evidence), bound),
+            resolution_only,
+        }) => run_release_decide(
+            fork,
+            (&release, &at, &path, &evidence),
+            resolution_only,
+            bound,
+        ),
     }
 }
 

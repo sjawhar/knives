@@ -3637,6 +3637,7 @@ mod carrier_tests {
             }],
             fix_files: Vec::new(),
             decided_files: Vec::new(),
+            resolution_files: Vec::new(),
             loss_references: Vec::new(),
             claim_change: None,
             claim_change_why: None,
