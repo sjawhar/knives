@@ -672,7 +672,12 @@ resolutions (`jj::edit::parent_terms`, using `find_recursive_merge_commits`).
 jj resolves every step of an octopus merge, so equal sides can become one before a
 later parent introduces a conflict. Comparing only that result loses their counts.
 A matching new merge must also have the same unresolved parent terms or hunks
-(`RuleTrees::same_parent_terms`), after the usual side/base cancellation. This
+(`RuleTrees::same_parent_terms`), after the usual side/base cancellation. Both are
+read with no same-change resolution: each term's own value at the path
+(`jj::edit::terms_at`, never `MergedTree::path_value`), and hunks merged with
+`SameChange::Keep`. jj's same-change rule reads three equal sides over two bases
+as the plain side, as it reads two over one, so with it a dropped member that
+wrote one of those sides would leave both readings equal. This
 comparison never supplies the written tree: that remains jj's actual plain merge.
 A release that left every original conflict hunk open still keeps the duplicate,
 and release-log union eligibility is still read from the actual old merge.

@@ -21,7 +21,7 @@ use jj_lib::conflicts::{
 use jj_lib::diff::{ContentDiff, DiffHunkKind};
 use jj_lib::files::{MergeResult, merge_hunks};
 use jj_lib::matchers::EverythingMatcher;
-use jj_lib::merge::Merge;
+use jj_lib::merge::{Merge, SameChange};
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::repo::Repo as _;
@@ -731,7 +731,9 @@ pub(super) fn ruled_tree(
 
 /// Intermediate merges can resolve equal sides before another parent adds a
 /// conflict. R11 counts those sides separately, so its identity check reads
-/// the recursive terms before any intermediate resolution, never as output.
+/// the recursive terms before any intermediate resolution, as one tree for
+/// each term. The merge of those trees is never output, and is read only
+/// term by term ([`terms_at`]).
 fn parent_terms(
     repo: &dyn jj_lib::repo::Repo,
     parents: &[jj_lib::backend::CommitId],
@@ -850,23 +852,41 @@ impl RuleTrees {
 
     /// A matching resolved merge alone cannot prove that the conflict's side
     /// counts stayed the same: equal sides may have merged before the conflict.
+    /// So the recursive terms of both parent sets are compared, each read term
+    /// by term ([`terms_at`]), and where they differ, their conflict hunks,
+    /// each hunk merged with every side it has: jj's same-change rule would
+    /// join equal sides in a hunk as it joins them in the whole file.
     fn same_parent_terms(&self, path: &RepoPath) -> Result<bool, JjError> {
-        let value_at = |tree: &MergedTree| {
-            block_on(tree.path_value(path))
-                .map(|value| value.simplify())
-                .map_err(|error| store_error(&error))
-        };
-        let old = value_at(&self.old_terms)?;
-        let new = value_at(&self.new_terms)?;
+        let old = terms_at(&self.old_terms, path)?;
+        let new = terms_at(&self.new_terms, path)?;
         if same_terms(old.adds(), new.adds()) && same_terms(old.removes(), new.removes()) {
             return Ok(true);
         }
         let store = self.duplicate.store();
-        let Some(answered) = conflict_at(store, path, &old)? else {
+        let counted = MergeOptions {
+            same_change: SameChange::Keep,
+            ..store.merge_options().clone()
+        };
+        let Some(answered) = conflict_with(store, path, &old, &counted)? else {
             return Ok(false);
         };
-        Ok(conflict_at(store, path, &new)?.as_ref() == Some(&answered))
+        Ok(conflict_with(store, path, &new, &counted)?.as_ref() == Some(&answered))
     }
+}
+
+/// The value at `path` of each tree of `terms`, the recursive terms of a set
+/// of parents ([`parent_terms`]), as one merge, with each side that equals a
+/// base cancelled ([`Merge::simplify`]) and nothing else resolved.
+/// [`MergedTree::path_value`] would also resolve, by jj's same-change rule,
+/// a merge whose sides left after that cancellation all hold one value: three
+/// a sides over two y bases would read as plain a, as two a sides over one y
+/// base would.
+fn terms_at(terms: &MergedTree, path: &RepoPath) -> Result<MergedTreeValue, JjError> {
+    let trees = block_on(terms.trees()).map_err(|error| store_error(&error))?;
+    let values = trees
+        .try_map(|tree| block_on(tree.path_value(path)))
+        .map_err(|error| store_error(&error))?;
+    Ok(values.simplify())
 }
 
 /// The terms of `value`, a conflict, as the contents of regular files, read
@@ -939,6 +959,16 @@ fn conflict_at(
     path: &RepoPath,
     value: &MergedTreeValue,
 ) -> Result<Option<ConflictHunks>, JjError> {
+    conflict_with(store, path, value, store.merge_options())
+}
+
+/// [`conflict_at`], with its hunks merged by `options`.
+fn conflict_with(
+    store: &jj_lib::store::Store,
+    path: &RepoPath,
+    value: &MergedTreeValue,
+    options: &MergeOptions,
+) -> Result<Option<ConflictHunks>, JjError> {
     let value = value.simplify();
     if value.is_resolved() {
         return Ok(None);
@@ -947,8 +977,7 @@ fn conflict_at(
         return Ok(Some(ConflictHunks::Whole(value)));
     };
     Ok(Some(ConflictHunks::Text(hunk_list(&merge_hunks(
-        &terms,
-        store.merge_options(),
+        &terms, options,
     )))))
 }
 
