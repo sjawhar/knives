@@ -1491,6 +1491,8 @@ pub(crate) struct KeptReadings {
     pub(crate) superseded: Vec<CommitId>,
     /// The same-name supersessions those references used.
     pub(crate) supersessions: release::SupersessionEvidence,
+    /// Each kept member whose lines were read: one with no base is not.
+    pub(crate) compared: Vec<CommitId>,
 }
 
 /// R11 compares with the tree in hand. A Historical kept member also needs
@@ -1790,6 +1792,7 @@ pub(crate) fn read_kept_members<'m, 'p>(
         let Some(base) = base.into_commit() else {
             continue;
         };
+        read.compared.push(member.clone());
         let mut lines = read_lines(label, (&base, member))?;
         let against_reference = match read_reference {
             ReadReference::WhereLost => lines.lost.iter().any(lost_by_write),
@@ -3191,5 +3194,53 @@ mod tests {
                  ffff is visible",
             ]
         );
+    }
+
+    /// A kept member with no base, one the trunk holds on its first-parent
+    /// line that no other parent gives a base, is read for no line, so it is
+    /// no reading an adopt counts; a kept member read from its fork point is.
+    #[test]
+    fn a_kept_member_with_no_base_is_not_compared() {
+        // Given: trunk T on X on C0, Y forked at C0, and a release on T and
+        // Y that holds Y's line.
+        let directory = tempfile::tempdir().expect("fixture directory");
+        let repository = crate::jj_fixture::repository(directory.path());
+        let commit = |parents: &[&str], file| crate::jj_fixture::commit(&repository, parents, file);
+        let c0 = commit(&["root()"], "c0.txt");
+        let x = commit(&[c0.as_str()], "x.txt");
+        let trunk = commit(&[x.as_str()], "t.txt");
+        let y = commit(&[c0.as_str()], "y.txt");
+        let release = commit(&[trunk.as_str(), y.as_str()], "r.txt");
+        crate::jj_fixture::jj(&repository, &["new", "root()"]);
+        let opened = knives::jj::Repo::open(&repository).expect("open the fixture");
+        let entry: knives::config::RepoEntry =
+            toml::from_str("upstream = \"upstream\"\norigin = \"origin\"\n").expect("entry");
+        let pins = knives::release_pins::Pins::for_release(&[], "integration");
+        let baseline = LazyCompositionBaseline::new(&[], &entry);
+
+        // When: X and Y are read as kept members, T the release's one other
+        // parent, which holds X's tip, so X has no base.
+        let read = read_kept_members(
+            (&opened, &pins, &baseline),
+            ("integration", &trunk, std::slice::from_ref(&trunk)),
+            [("feat/x", &x), ("feat/y", &y)],
+            (
+                |label: &str, change: (&CommitId, &CommitId)| {
+                    opened.member_lines(label, change, &release)
+                },
+                ReadReference::WhereMissing,
+                |_: &str, _: &CommitId, _: Option<&RecordedCut>| {
+                    anyhow::anyhow!("no listing reference is read here")
+                },
+            ),
+        )
+        .expect("read the kept members");
+
+        // Then: only Y is compared, and X's no-base line is said.
+        assert_eq!(read.compared, [y]);
+        let unread = HeldBase::Unread
+            .line("feat/x", "integration")
+            .expect("the no-base line");
+        assert!(read.readings.contains(&unread), "{:?}", read.readings);
     }
 }

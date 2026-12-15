@@ -372,10 +372,12 @@ pub struct Entry {
     /// lines it records as lost (`; lost: …` in its text) that is no member
     /// parent of the cut but that a member parent holds in its history.
     /// An `advance` keeps each old tip its pass reads because the new tip
-    /// holds it, whether or not it records a lost line. An `adopt` reads as a
-    /// tip, against the adopted tree, every loss reference of the write it
-    /// replaces but one among that write's parents or kept members, and keeps
-    /// each loss reference here too.
+    /// holds it, whether or not it records a lost line. An `adopt` reads
+    /// each loss reference of the write it replaces exactly once: a member
+    /// parent of the adopted commit by its measure, a member kept through an
+    /// inherited predecessor against its listing reference, and every other
+    /// one as a tip against the adopted tree. It keeps each loss reference
+    /// here too.
     ///
     /// Every affected writer also appends each accepted lost member whose
     /// line comparison used qualified same-name published supersession.

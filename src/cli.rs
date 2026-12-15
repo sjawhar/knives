@@ -1219,8 +1219,15 @@ pub enum ReleaseAction {
     ///
     /// For each superseded tip the replaced write keeps as a loss reference,
     /// adopt also reads its own lines from its base against the adopted
-    /// tree. It does not read a loss reference as a tip where it is one of
-    /// that write's parents or kept members; it reads every other one.
+    /// tree. It reads each loss reference exactly once: a member parent of
+    /// the commit by its measure of that member, a member kept through an
+    /// inherited predecessor against its listing reference, and every other
+    /// one as a tip, one whose rewrite the commit merges and one with no
+    /// base included. Over an unchecked or absent write, the measure counts
+    /// a member parent's lines against the automerge and charges none. A
+    /// tip that the commit's parents reach has no change of its own to
+    /// read, and adopt says so. A tip this repository does not hold refuses
+    /// the adopt.
     /// A line that write already lacks is not charged again. At a path
     /// it leaves conflicted, carry a line forward only where the newest
     /// listing write before it, held here, lacks it too, and neither its

@@ -375,11 +375,8 @@ struct Replaced {
     /// Each loss reference its event keeps, which this adopt keeps too
     /// ([`adopt_event`]).
     loss_references: Vec<CommitId>,
-    /// The superseded tips read against the adopted tree
-    /// ([`superseded_tip_losses`]): every loss reference but those among the
-    /// replaced write's parents or kept members, which are not read as tips.
-    superseded_tips: Vec<CommitId>,
-    /// Kept members are not parent or superseded-tip records.
+    /// The listed members that are not parents, where the write has an
+    /// inherited predecessor, which [`kept_member_losses`] chooses from.
     kept_members: Vec<CommitId>,
     inherited_predecessor: Option<CommitId>,
 }
@@ -445,11 +442,6 @@ impl Replaced {
             .iter()
             .map(|tip| CommitId::new(tip.as_str()))
             .collect();
-        let superseded_tips = loss_references
-            .iter()
-            .filter(|&tip| !kept_members.contains(tip) && !is_parent(tip))
-            .cloned()
-            .collect();
         Ok(Some(Self {
             write,
             here,
@@ -457,10 +449,23 @@ impl Replaced {
             composed,
             parents,
             loss_references,
-            superseded_tips,
             kept_members,
             inherited_predecessor,
         }))
+    }
+
+    /// The loss references read as superseded tips against the adopted tree
+    /// ([`superseded_tip_losses`]): every one that no other reader of this
+    /// adopt compared. `forked` is the member parents [`lost_lines`] reads,
+    /// and `kept` the kept members [`read_kept_members`] read. A rewrite
+    /// that `lost_lines` reads does not compare the reference it rewrites.
+    fn superseded_tips(&self, forked: &[CommitId], kept: &[CommitId]) -> Vec<CommitId> {
+        self.loss_references
+            .iter()
+            .filter(|tip| !forked.contains(tip))
+            .filter(|tip| !kept.contains(tip))
+            .cloned()
+            .collect()
     }
 
     /// Whether the write is the baseline a resolution is measured against
@@ -929,12 +934,14 @@ impl Adoption<'_> {
 }
 
 /// Measure the commit against its baseline, or `None` after refusing a change
-/// beyond the baseline's conflicts without `--why`, or a superseded tip's
-/// lost lines without `--allow-loss`.
+/// beyond the baseline's conflicts without `--why`, a loss reference this
+/// repository does not hold, or a superseded tip's lost lines without
+/// `--allow-loss`.
 #[allow(
     clippy::too_many_lines,
-    reason = "an adopt's baseline, member, kept-member and superseded-tip readings and their one \
-              loss refusal are measured together"
+    reason = "an adopt's baseline, member, kept-member and superseded-tip readings, the check \
+              that every loss reference they read is held, and their one loss refusal are \
+              measured together"
 )]
 fn measure<'a>(
     adopting: &Adopting<'_, '_>,
@@ -993,12 +1000,23 @@ fn measure<'a>(
     }
     let lost = lost_lines(&held.opened, &forked, (&held.commit, &changes))?;
     let baseline = LazyCompositionBaseline::new(adopting.ledger, entry);
+    if refuses_an_unheld_reference(adopting)? {
+        return Ok(None);
+    }
     let mut kept = kept_member_losses(adopting, (&members, &trunk), &pins, &baseline)?;
+    // Every loss reference this adopt carries, those `adopt_event` copies
+    // from W and the supersession losses it appends, is read exactly once:
+    // by `lost_lines`, by the kept-member reading, or here as a tip. None is
+    // both in `forked` and compared by the kept-member reading, because
+    // `kept_member_losses` skips a member of the commit and every member
+    // `forked` holds is one.
+    let read: Vec<CommitId> = forked.iter().map(|(_, tip, _)| (*tip).clone()).collect();
+    let tips = replaced.superseded_tips(&read, &kept.read.compared);
     let mut tip_losses = superseded_tip_losses(
         adopting,
-        (&provenance, &trunk),
-        (&pins, &baseline),
-        &mut kept.read.supersessions,
+        (&tips, &provenance, &trunk),
+        (&pins, &baseline, &members),
+        (&mut kept.read.supersessions, &mut kept.read.readings),
     )?;
     kept.read.readings.extend(kept.read.supersessions.lines());
     let superseded = !tip_losses.is_empty();
@@ -1048,7 +1066,8 @@ fn measure<'a>(
     }))
 }
 
-/// Inherited kept members are neither real parents nor superseded tips.
+/// The kept members this adopt reads against their listing references, and
+/// what that reading compared ([`KeptReadings::compared`]).
 #[derive(Default)]
 struct KeptMembers {
     members: Vec<CommitId>,
@@ -1139,24 +1158,59 @@ fn kept_member_losses(
     Ok(kept)
 }
 
-/// The lines of each superseded tip O that the write W this adopt replaces
-/// keeps as a loss reference, that the adopted tree loses. O is read from
-/// its own base as the gate reads a recorded member. W's already-lost lines
-/// are carried forward; at its conflicted paths [`carry_tip_losses`]
-/// requires the earlier listing write and every added side to lack them.
+/// Whether the adopt refused because this repository does not hold a loss
+/// reference of the write it replaces: no reader can read that reference's
+/// own lines, and the adopt never skips one.
+fn refuses_an_unheld_reference(adopting: &Adopting<'_, '_>) -> anyhow::Result<bool> {
+    let (fork, held, replaced) = (adopting.fork, adopting.held, adopting.replaced);
+    for reference in &replaced.loss_references {
+        if held.opened.held_commit(reference.as_str())?.is_none() {
+            println!(
+                "{}: refusing to adopt {} at {}: {} keeps {} as a loss reference, whose own \
+                 lines this adopt reads; {}; nothing written",
+                fork.name,
+                held.shown_name(),
+                held.commit.short(),
+                release::described_write(&replaced.write),
+                inline_human_text(reference.short()),
+                release::UNREAD_REFERENCE
+            );
+            println!(
+                "{}: fetch {} with `knives sync`, then run the adopt again",
+                fork.name,
+                inline_human_text(reference.short())
+            );
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The lines of each superseded tip O, of `tips`, that the write W this
+/// adopt replaces keeps as a loss reference ([`Replaced::superseded_tips`]),
+/// that the adopted tree loses. O is read from its own base as the gate
+/// reads a recorded member. W's already-lost lines are carried forward; at
+/// its conflicted paths [`carry_tip_losses`] requires the earlier listing
+/// write and every added side to lack them. A tip that the commit's parents
+/// reach has no change of its own to read; `readings` says so
+/// ([`HeldBase::Unread`]).
 fn superseded_tip_losses(
     adopting: &Adopting<'_, '_>,
-    (provenance, trunk): (&[(String, CommitId)], &CommitId),
-    (pins, baseline): (&knives::release_pins::Pins, &LazyCompositionBaseline<'_>),
-    supersessions: &mut release::SupersessionEvidence,
+    (tips, provenance, trunk): (&[CommitId], &[(String, CommitId)], &CommitId),
+    (pins, baseline, members): (
+        &knives::release_pins::Pins,
+        &LazyCompositionBaseline<'_>,
+        &[CommitId],
+    ),
+    (supersessions, readings): (&mut release::SupersessionEvidence, &mut Vec<String>),
 ) -> anyhow::Result<Vec<knives::jj::EditLoss>> {
     let (held, replaced) = (adopting.held, adopting.replaced);
     let mut losses = Vec::new();
-    if replaced.superseded_tips.is_empty() {
+    if tips.is_empty() {
         return Ok(losses);
     }
     let opened = &held.opened;
-    for tip in &replaced.superseded_tips {
+    for tip in tips {
         let mut label = tip.short().to_owned();
         for (source, parent) in provenance {
             if opened.is_ancestor(tip, parent)? {
@@ -1168,6 +1222,19 @@ fn superseded_tip_losses(
         let base = pins
             .member_base(opened, (tip, trunk), &ordinary)?
             .unwrap_or(ordinary);
+        if base == *tip {
+            // `measure` already named a member parent with no base of its
+            // own, so the reference keeps one line.
+            if !members.contains(tip) {
+                readings.push(format!(
+                    "  {}: its lines are not read: the trunk holds it and a parent of {} \
+                     reaches it",
+                    inline_human_text(&label),
+                    inline_human_text(&held.name)
+                ));
+            }
+            continue;
+        }
         let mut lines = opened.member_lines(&label, (&base, tip), &held.commit)?;
         if !lines.lost.is_empty() {
             carry_tip_losses(

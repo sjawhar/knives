@@ -26,6 +26,14 @@ mod release_edit;
 mod release_rebase;
 mod release_recording;
 
+#[cfg(test)]
+mod jj_fixture;
+/// The unit tests' environment: the one every integration test runs git, jj
+/// and knives in, set once for the process before `main`.
+#[cfg(test)]
+#[path = "../tests/common/isolation.rs"]
+mod test_isolation;
+
 use std::process::ExitCode;
 
 use branch_verbs::{FinishOptions, run_finish, run_track};
