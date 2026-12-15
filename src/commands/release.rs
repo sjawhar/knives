@@ -6750,6 +6750,19 @@ impl FixReferences<'_> {
 /// beyond them ([`measured_fix_files`]). A deletion is content: the file's
 /// absence is the fix there.
 ///
+/// Where `measure` is an automerge of the adopt's composition, which stands
+/// in for the write the adopt replaced where that write is no baseline here
+/// ([`fix_baseline`]), only the files that `event` names are files of the
+/// fix. The adopt measured its fix against that write, which carries each
+/// earlier fix by hand of the release, and the automerge carries none of
+/// them, so the change against it also holds those earlier fixes. They are
+/// the earlier adopts' own fixes, each held as its own adopt holds it, never
+/// this adopt's: so a clone without the replaced write charges this adopt
+/// with the files it fixed, as one that holds the write does. An older
+/// event names those files in its text, so there a path that its lists do
+/// not give whole ([`crate::release_model::TEXT_PATH_PIECES`]) is no file of
+/// the fix.
+///
 /// An event without its `fix_files` list, as an older knives writes it,
 /// names its files in its text alone, which gives back a path that holds a
 /// separator in pieces ([`crate::release_model::AdoptedFixFiles::from_text`]).
@@ -6771,12 +6784,19 @@ fn adopted_fix(
         .into_iter()
         .filter(|file| jj::is_repository_path(file))
         .collect();
+    let stand_in = matches!(measure, FixBaseline::Adopted { replaced: None, .. });
+    let only = stand_in.then(|| named.clone());
     let named = if from_text {
         repo.held_paths(adopt, &named)?
     } else {
         named
     };
-    let files = measured_fix_files(repo, (measure.baseline(), adopt), named, references)?;
+    let files = measured_fix_files(
+        repo,
+        (measure.baseline(), adopt),
+        (named, only.as_deref()),
+        references,
+    )?;
     Ok((!files.is_empty()).then(|| AdoptedFix {
         name: name.to_owned(),
         commit: adopt.clone(),
@@ -6798,15 +6818,23 @@ fn adopted_fix(
 /// A file of `named`, the files that the adopt's event names, each once,
 /// that the change leaves out is one that nothing here measures: its hold
 /// lasts while its reference holds there what the adopt holds, nothing at
-/// both included. A file with no reference stays held.
+/// both included. A file with no reference stays held. With `only`, the
+/// event's named files before any is dropped for the adopt's tree, a file of
+/// the change that `only` does not hold is no file of the fix
+/// ([`adopted_fix`]).
 fn measured_fix_files(
     repo: &Repo,
     (baseline, adopt): (jj::ResolutionBaseline<'_>, &CommitId),
-    named: Vec<String>,
+    (named, only): (Vec<String>, Option<&[String]>),
     references: &mut FixReferences<'_>,
 ) -> Result<Vec<HeldFile>, jj::JjError> {
     let changes = jj::resolution_changes(repo, baseline, adopt)?;
-    let touched: Vec<String> = changes.resolved.into_iter().chain(changes.beyond).collect();
+    let touched: Vec<String> = changes
+        .resolved
+        .into_iter()
+        .chain(changes.beyond)
+        .filter(|path| only.is_none_or(|only| only.contains(path)))
+        .collect();
     let mut uncarried: Vec<(CommitId, Vec<String>)> = Vec::new();
     let mut files = Vec::new();
     for path in &touched {
