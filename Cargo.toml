@@ -1,6 +1,6 @@
 [package]
 name = "knives"
-version = "7.2.1"
+version = "7.3.0"
 description = "Multi-fork, multi-agent maintenance"
 edition = "2024"
 rust-version = "1.97.1"
