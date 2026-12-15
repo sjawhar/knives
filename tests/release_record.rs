@@ -3373,6 +3373,43 @@ fn a_clone_without_the_replaced_write_refuses_a_text_adopts_fix_it_cannot_name()
     assert_eq!(ledger_entries(&home), entries, "{out}");
 }
 
+#[test]
+fn a_clone_without_the_replaced_write_charges_a_text_adopt_only_its_own_named_file() {
+    // Given: [`replaced_edit_unfetched_lab`], whose second clone holds
+    // neither the first adopt nor the edit the second adopt replaced; both
+    // adopt events rewritten as a knives from before the `fix_files` list
+    // writes them, so each names its file in its text alone; and the next
+    // release merged by hand there with the second adopt's fix `second.txt`
+    // and without the first's `first.txt`.
+    let (lab, home, first, second) = replaced_edit_unfetched_lab(false);
+    without_fix_files(&home, RELEASE);
+    let commit = second_fix_only_merge_in_second_clone(&lab);
+
+    // When: it is recorded in the second clone.
+    let recorded = cut_in_second_clone(
+        &lab,
+        &home,
+        &["release/2026-08-05", "--at", commit.as_str()],
+    );
+
+    // Then: it is recorded. The second adopt's text names only `second.txt`,
+    // which the record carries, so the record does not charge it for the
+    // first adopt's `first.txt`; the first adopt, which the clone cannot
+    // read, holds nothing here and is named.
+    let out = text(&recorded);
+    assert!(!charges_adopt(&out, &second), "{out}");
+    assert!(!out.contains("first.txt"), "{out}");
+    assert_eq!(recorded.status.code(), Some(0), "{out}");
+    assert!(
+        out.contains(&recorded_line("release/2026-08-05", &commit)),
+        "{out}"
+    );
+    assert!(
+        out.contains(&holds_nothing_for(&first, "this record")),
+        "{out}"
+    );
+}
+
 /// Each file of the fork's ledger that holds an `adopt` event of `name`:
 /// its path, its frontmatter and its text.
 fn adopt_event_files(

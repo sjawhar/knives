@@ -2118,6 +2118,24 @@ fn text_paths<'a>(lists: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
     paths
 }
 
+/// Whether `list`, one list of files in an `adopt` event's text, holds
+/// `path` whole: `path` is a run of its pieces, which `, ` joins
+/// ([`text_pieces`]), so the match reads a path of any width, unlike the
+/// capped enumeration of [`text_paths`]. The run is bounded by the list's
+/// ends or by `, `, so a piece's own text that merely holds `path` does not
+/// match.
+fn list_names(list: &str, path: &str) -> bool {
+    !path.is_empty()
+        && (list == path
+            || list
+                .strip_prefix(path)
+                .is_some_and(|rest| rest.starts_with(", "))
+            || list
+                .strip_suffix(path)
+                .is_some_and(|rest| rest.ends_with(", "))
+            || list.contains(&format!(", {path}, ")))
+}
+
 /// What an `adopt` event of `release`, or the cut event of a release of
 /// plain commits ([`plain_commits_carrier`]), names as the files of its fix
 /// by hand, read once ([`AdoptedFixText::files`]).
@@ -2208,6 +2226,28 @@ impl AdoptedFixText<'_> {
                     .collect(),
                 from_text: true,
             },
+        }
+    }
+
+    /// Whether the event names `path`, a repository path, as a file of its
+    /// fix by hand.
+    ///
+    /// A `fix_files` list names it where the list holds it. An older event
+    /// names it in its text, so it names `path` where one of the text's
+    /// lists holds `path` whole, as a run of its pieces that `, ` joins: not
+    /// the capped enumeration of [`Self::files`], which cannot read back a
+    /// path of more than [`TEXT_PATH_PIECES`] pieces, but a match of the
+    /// whole path against the whole list, so it names a wide path too. A
+    /// list that holds a path which holds `, ` names a piece of it as well,
+    /// the one ambiguity the text cannot resolve, so a caller that must not
+    /// read an extra file reads the list exactly instead.
+    pub fn names(&self, path: &str) -> bool {
+        match self.0 {
+            FixNames::Nothing => false,
+            FixNames::Listed(listed) => listed.iter().any(|file| file.path == path),
+            FixNames::Text { resolved, beyond } => {
+                list_names(resolved, path) || beyond.is_some_and(|list| list_names(list, path))
+            }
         }
     }
 }
