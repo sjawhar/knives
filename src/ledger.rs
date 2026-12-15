@@ -386,8 +386,8 @@ pub struct Entry {
     /// each loss reference of the write it replaces exactly once: a member
     /// parent of the adopted commit by its measure, a member kept through an
     /// inherited predecessor against its listing reference, and every other
-    /// one as a tip against the adopted tree. It keeps each loss reference
-    /// here too.
+    /// one, one with no base included, as a tip against the adopted tree. It
+    /// keeps each loss reference here too.
     ///
     /// Every affected writer also appends each accepted lost member whose
     /// line comparison used qualified same-name published supersession.

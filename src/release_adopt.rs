@@ -1191,9 +1191,10 @@ fn refuses_an_unheld_reference(adopting: &Adopting<'_, '_>) -> anyhow::Result<bo
 /// that the adopted tree loses. O is read from its own base as the gate
 /// reads a recorded member. W's already-lost lines are carried forward; at
 /// its conflicted paths [`carry_tip_losses`] requires the earlier listing
-/// write and every added side to lack them. A tip that the commit's parents
-/// reach has no change of its own to read; `readings` says so
-/// ([`HeldBase::Unread`]).
+/// write and every added side to lack them. A tip that the trunk contains
+/// and the commit's parents reach has no change of its own to read;
+/// `readings` says so, except for a member parent of the commit, which
+/// [`measure`] already named.
 fn superseded_tip_losses(
     adopting: &Adopting<'_, '_>,
     (tips, provenance, trunk): (&[CommitId], &[(String, CommitId)], &CommitId),

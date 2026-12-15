@@ -7472,7 +7472,12 @@ enum LedgerDrop<'b> {
 /// record keeps through its carrier, read at `delta`'s base). A member that
 /// only some other earlier write listed is not asked about, so a drop, an
 /// `include` of a branch built on the member, and a drop of that branch
-/// leave a drop of the member alone. It is a drop where no member of the
+/// leave a drop of the member alone. The gate also holds the release to each
+/// member listed only by an absent intermediate write that a later
+/// published write of its name supersedes
+/// ([`CompositionBaseline::superseded_obligations`]): neither record lists
+/// it, so this answers [`LedgerDrop::NoDrop`] for it, and its lines and the
+/// ordinary loss and drop rules decide it. It is a drop where no member of the
 /// release being checked is it, stands for it as a rewrite
 /// ([`Repo::standing_rewrites_of`]) or holds it in its history, such as a
 /// branch built on it, and where the write that left it out

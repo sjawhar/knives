@@ -2745,7 +2745,10 @@ pub fn last_series_cut(entries: &[Entry], entry: &RepoEntry) -> Option<RecordedC
 /// ([`Self::writes`]) that [`Self::read_against`] keeps. Whether a member is
 /// a drop is read from the members of the release being checked and from
 /// the write that left it out ([`Self::left_out`],
-/// [`crate::commands::release::uncarried_recorded_members`]).
+/// [`crate::commands::release::uncarried_recorded_members`]). Beside the two
+/// records, the gate holds the subject to each member listed only by an
+/// absent intermediate write that a later published write of its name
+/// supersedes ([`Self::superseded_obligations`]).
 #[derive(Debug)]
 pub struct CompositionBaseline<'a> {
     pub previous_cut: Option<RecordedCut>,
