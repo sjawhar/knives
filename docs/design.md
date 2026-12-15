@@ -672,15 +672,20 @@ resolutions (`jj::edit::parent_terms`, using `find_recursive_merge_commits`).
 jj resolves every step of an octopus merge, so equal sides can become one before a
 later parent introduces a conflict. Comparing only that result loses their counts.
 A matching new merge must also have the same unresolved parent terms or hunks
-(`RuleTrees::same_parent_terms`), after the usual side/base cancellation. Both are
-read with no same-change resolution: each term's own value at the path
-(`jj::edit::terms_at`, never `MergedTree::path_value`), and hunks merged with
-`SameChange::Keep`. jj's same-change rule reads three equal sides over two bases
-as the plain side, as it reads two over one, so with it a dropped member that
-wrote one of those sides would leave both readings equal. This
-comparison never supplies the written tree: that remains jj's actual plain merge.
-A release that left every original conflict hunk open still keeps the duplicate,
-and release-log union eligibility is still read from the actual old merge.
+(`RuleTrees::same_parent_terms`), after the usual side/base cancellation. The
+terms are read with no same-change resolution — each term's own value at the path
+(`jj::edit::terms_at`), never `MergedTree::path_value`, which would read three
+equal sides over two bases as the plain side. Where the whole-file term multisets
+differ, the conflict hunks are compared, but the flattened recursive terms can
+put a genuine side in a base and read a conflicted region as one value, so a
+hunk's own shape cannot tell a cleanly merged region from a conflicted one. Only
+a hunk holding one of the sides the actual plain merge leaves conflicted is
+counted (`jj::edit::contested_hunks`, with the sides of `answered`): a change to
+how many parents wrote a region the actual merge resolves — cleanly or by same
+change — is no part of the hand resolution. This comparison never supplies the
+written tree: that remains jj's actual plain merge. A release that left every
+original conflict hunk open still keeps the duplicate, and release-log union
+eligibility is still read from the actual old merge.
 
 Each write a release command records is published before its event is appended (`ledger_retention::Publication::root`, `Publication::push`): its commit is kept under a create-only local root, `refs/knives/cuts/<full commit id>` for a cut of every kind (a knives cut, a `cut --at` record, a fixed branch's record of its publish remote's commit), `refs/knives/adopts/<id>` for an adopt and `refs/knives/edits/<id>` for every other edit (`include`, `drop`, `advance`, `rebase`, and the drop of landed members after a rebase), and that ref is pushed to the fork's publish remote (`RepoEntry::publish_remote`: `release` where the entry has its own release remote, else `origin`) under the same name, never forced, carrying the commit's ancestors. A remote that already holds the ref at that commit is a success. The publish remote is where every clone of the fork fetches from, as `git notes` keeps its notes under a namespace the tool pushes on purpose; the ledger's repository is not, since its fetch maps `refs/knives/*` to machine refs. A publish remote whose push URL names another repository than its fetch URL, each as git expands it (`ledger_git::remote_urls`, compared with `remote_url::same_remote`), is refused before anything is pushed, with no event appended and no bookmark moved, and the error names the remote, its fetch URL and each push URL (`ledger_retention::PublishError::PushesElsewhere`). The writer a recording command records with (`main::scribe_for`, `Scribe::publishing_to`) appends no event of a write this process did not publish (`ledger_retention::before_record`), and a withdrawal names no new commit and publishes nothing, so `cut --corrects` publishes the cut before any withdrawal. A write is published before the operation that makes or moves a bookmark to it is committed. Every recording command (a cut, `cut --at`, a fixed branch's record, `cut --corrects`, `adopt`, `include`, `drop`, `advance`, and `rebase` with its drop of landed members) stages its write and pushes it between two locked passes (below): the cut's rebuild and name (`jj::Candidate::stage`), the bookmark `cut --at` makes, adopt's rewrite of the parent lines (`jj::describe_commit`), an edit (`jj::EditCandidate::stage`), and the rebase's whole chain (the write that sheds stale bases, the move, the restore of the pushed release names, the re-describe, the cleanup of the copies the move made and the drop of landed members) land only after the push and the second pass's checks, adopt abandons earlier writes only then, and a fixed branch's record makes no operation at all. So a refused push appends no event and leaves every bookmark where it was, and the same command makes and records the write again once the remote takes the push, with no `adopt`. A rebase records two writes, its re-describe and the drop of landed members after it: it stages both on one chain, pushes both before either event, and appends them in order once both land; the drop reads the rebased release as its source, with no carrier and no plain commit left by the write before the move, so it needs no event of the rebase. A refused push of either leaves only the unpublished stage: no bookmark moved, nothing is put back, and another session's operations and every working-copy snapshot stand as they were. A step of the rebase that fails before the push leaves nothing either, and its held report, which describes writes that never land, is not printed. The error names the commit, the remote, the ref and git's answer (`ledger_retention::PublishError`).
 
