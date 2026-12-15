@@ -117,16 +117,22 @@ fn records_member(event: &knives::ledger::Entry, commit: &CommitId) -> bool {
         && !records_carrier(event, commit)
 }
 
-/// Whether `revision`'s tree holds `file`: `jj file show` exits 0 with a
-/// warning for a path it does not find, so the test is the bytes it prints.
-fn has_file(lab: &Lab, revision: &str, file: &str) -> bool {
+/// `file` at `revision` in `repository`, or `None` where `jj file show`
+/// prints no bytes: it refuses a path the tree does not hold.
+fn file_text_in(repository: &std::path::Path, revision: &str, file: &str) -> Option<String> {
     let output = std::process::Command::new("jj")
         .args(["--ignore-working-copy", "file", "show", "-r", revision])
         .arg(format!("root:{file}"))
-        .current_dir(lab.work_path())
+        .current_dir(repository)
         .output()
         .expect("run jj file show");
-    output.status.success() && !output.stdout.is_empty()
+    (output.status.success() && !output.stdout.is_empty())
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Whether `revision`'s tree holds `file` ([`file_text_in`]).
+fn has_file(lab: &Lab, revision: &str, file: &str) -> bool {
+    file_text_in(lab.work_path(), revision, file).is_some()
 }
 
 /// Each value the `  name each drop: --allow-drop …` line of `out` gives,
@@ -34855,7 +34861,12 @@ fn an_adopt_names_a_kept_members_newly_lost_line_once() {
     let refused = s10_run(fixture, &why);
     let out = both(&refused);
     assert_eq!(refused.status.code(), Some(3), "{out}");
-    assert!(out.contains("--allow-loss"), "{out}");
+    // A kept member the predecessor holds is read against its reference,
+    // never again as a superseded tip.
+    assert!(
+        out.contains("--allow-loss") && !out.contains("superseded tips"),
+        "{out}"
+    );
     assert_eq!(out.matches(ALPHA_ONE_LOST).count(), 1, "{out}");
     s10_unchanged(fixture, &before, &names, &refused);
     let mut allowing = why.to_vec();
@@ -34947,16 +34958,12 @@ fn s19_written_listed_tip() -> (S19Route, knives::ledger::Entry) {
     (route, written)
 }
 
-/// `adopt --why` of the S19 release, refused naming `lost`, a line of M,
-/// once and `spared` never, writing nothing; then again with
-/// `--allow-loss`, which goes ahead, names `lost` once and appends one
-/// event that records one loss at `alpha.txt` and keeps `references`. The
-/// refusal's output.
-fn s19_adopt_charging(
-    fixture: &S10LossLab,
-    (lost, spared): (&str, &str),
-    references: &[String],
-) -> String {
+/// `adopt --why` of the S19 release, refused naming `lost`, a line of M read
+/// as a superseded tip, once and `spared` never, writing nothing; then
+/// again with `--allow-loss`, which goes ahead, names `lost` once and
+/// appends one event that records one loss at `alpha.txt` and keeps
+/// `references`.
+fn s19_adopt_charging(fixture: &S10LossLab, (lost, spared): (&str, &str), references: &[String]) {
     let native = &fixture.native;
     let why = ["adopt", native.release, "--why", "rewritten by hand"];
     let before = entries(&native.home);
@@ -34964,7 +34971,10 @@ fn s19_adopt_charging(
     let refused = s10_run(fixture, &why);
     let out = both(&refused);
     assert_eq!(refused.status.code(), Some(3), "{out}");
-    assert!(out.contains("--allow-loss"), "{out}");
+    assert!(
+        out.contains("--allow-loss") && out.contains("superseded tips"),
+        "{out}"
+    );
     assert_eq!(out.matches(lost).count(), 1, "{out}");
     assert!(!out.contains(spared), "{out}");
     s10_unchanged(fixture, &before, &names, &refused);
@@ -34988,7 +34998,6 @@ fn s19_adopt_charging(
         "{event:?}"
     );
     assert_eq!(event.loss_references, references, "{event:?}");
-    out
 }
 
 #[test]
@@ -34997,15 +35006,17 @@ fn an_adopt_over_a_fixed_cut_charges_a_listed_members_newly_lost_line() {
     let fixture = &route.fixture;
     s19_lose_alpha_one(fixture);
     // W already lacks M's `alpha two`, so only `alpha one` is charged.
-    let refused = s19_adopt_charging(
+    s19_adopt_charging(
         fixture,
         (ALPHA_ONE_LOST, ALPHA_TWO_LOST),
         &written.loss_references,
     );
-    assert!(refused.contains("superseded tips"), "{refused}");
     s19_next_cut(&route);
 }
 
+/// A1 reads M, a member W lists and no parent of W, and only the tip
+/// reading reads it there. A1's event keeps M only as a loss reference, so
+/// at A2 M is a plain loss reference, which every adopt reads as a tip.
 #[test]
 fn an_adopt_over_an_adopt_reads_a_listed_member_as_a_tip_each_time() {
     let (route, written) = s19_written_listed_tip();
@@ -35015,23 +35026,1296 @@ fn an_adopt_over_an_adopt_reads_a_listed_member_as_a_tip_each_time() {
         fixture,
         ("alpha one\nalpha TWO\n", "alpha ONE\nalpha two\n"),
     );
-    let first = s19_adopt_charging(
+    s19_adopt_charging(
         fixture,
         (ALPHA_ONE_LOST, ALPHA_TWO_LOST),
         &written.loss_references,
     );
-    assert!(first.contains("superseded tips"), "{first}");
     // A2 loses `alpha two`, which A1 holds; A1 already lacks `alpha one`.
     s19_write_alpha(
         fixture,
         ("alpha ONE\nalpha two\n", "alpha ONE\nalpha TWO\n"),
     );
-    let second = s19_adopt_charging(
+    s19_adopt_charging(
         fixture,
         (ALPHA_TWO_LOST, ALPHA_ONE_LOST),
         &written.loss_references,
     );
-    assert!(second.contains("superseded tips"), "{second}");
+}
+
+/// What a loss of `kappa one`, the first line of K, reads as.
+const KAPPA_ONE_LOST: &str = "added line lost ‹kappa one›";
+/// The same for `kappa three`, K's last line.
+const KAPPA_THREE_LOST: &str = "added line lost ‹kappa three›";
+
+/// A fixed branch whose Historical record H names its predecessor Hp, then
+/// `feat/kappa`, which joins after H, so Hp never holds its first commit K:
+/// X includes K, and P, published, drops it again, so P alone qualifies X.
+/// A commit of its own on `feat/kappa` then leaves out `kappa two`, and P2,
+/// a merge of P and that commit, is published by hand. X's root is
+/// removed, a reader is cloned from the publish remote, and it records P2,
+/// accepting the loss of `kappa two`, read past X. That record W keeps K in
+/// its evidence and as its one loss reference, not as a parent, and names
+/// an inherited predecessor. Returns the lab, its home, the reader and K.
+fn kept_loss_reference_hp_never_held() -> (Lab, tempfile::TempDir, std::path::PathBuf, CommitId) {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let home = fixed_home(&lab);
+    let run = |args: &[&str]| {
+        let output = knives_release(&lab, &home, args);
+        assert!(went_ahead(&output), "fixture {args:?}: {}", both(&output));
+    };
+    run(&["cut"]);
+    let first = publish(&lab);
+    let fix = [("fix.txt", "predecessor fix\n")];
+    let predecessor = supersession_on(&lab, "integration", &[first.as_str()], &fix);
+    publish(&lab);
+    record_publication(&lab, &home, ("integration", &predecessor));
+    run(&["cut", "--at", predecessor.as_str()]);
+    let m1 = supersession_on(
+        &lab,
+        "feat/m1",
+        &[predecessor.as_str()],
+        &[("m1.txt", "m1\n")],
+    );
+    let m2 = supersession_on(
+        &lab,
+        "feat/m2",
+        &[predecessor.as_str()],
+        &[("m2.txt", "m2\n")],
+    );
+    let held = supersession_on(&lab, "integration", &[m1.as_str(), m2.as_str()], &[]);
+    publish(&lab);
+    record_publication(&lab, &home, ("integration", &held));
+    let tree_revision = format!("{}^{{tree}}", held.as_str());
+    let tree = lab::git_output(&lab.temp_origin(), ["rev-parse", &tree_revision]);
+    run(&[
+        "cut",
+        "--at",
+        held.as_str(),
+        "--predecessor",
+        predecessor.as_str(),
+        "--member",
+        m1.as_str(),
+        "--member",
+        m2.as_str(),
+        "--tree",
+        &tree,
+    ]);
+    lab.branch(
+        "feat/kappa",
+        "kappa.txt",
+        "kappa one\nkappa two\nkappa three\n",
+    );
+    let kappa = commit_at(&lab, "feat/kappa");
+    run(&["include", "feat/kappa"]);
+    let absent = commit_at(&lab, "integration");
+    run(&["drop", "feat/kappa", "--why", "fixture: kappa withdrawn"]);
+    publish(&lab);
+    let remaining = [("kappa.txt", "kappa one\nkappa three\n")];
+    commit_files(&lab, "feat/kappa", "feat/kappa", &remaining);
+    let published = compose(&lab, &["integration", "feat/kappa"], |work| {
+        std::fs::write(work.join("kappa.txt"), "kappa one\nkappa three\n")
+            .expect("write kappa.txt");
+    });
+    assert_eq!(publish(&lab), published, "fixture: P2 is published by hand");
+    let branches = ["feat/alpha", "feat/m1", "feat/m2", "feat/kappa"];
+    for branch in branches {
+        lab.push_branch(branch);
+    }
+    lab::unpublish(&lab, &absent);
+    let reader = concealed_newest_reader((&lab, &home), ("kept-loss-reader", false), &branches);
+    let args = ["cut", "--allow-loss", "review: kappa two left out"];
+    let recorded = supersession_release((&lab, &home), &reader, false, &args);
+    let out = both(&recorded);
+    assert!(went_ahead(&recorded), "fixture W: {out}");
+    let written = newest_event(&home);
+    let member = kappa.to_string();
+    assert!(
+        written.inherited_predecessor.is_some()
+            && written.evidence.contains(&member)
+            && written.loss_references == [member.clone()]
+            && !written.parents.iter().any(|parent| parent.commit == member),
+        "fixture: W keeps K as a kept member and its loss reference: {written:?}\n{out}"
+    );
+    (lab, home, reader, kappa)
+}
+
+/// Rewrite the reader's `integration` in place: `kappa.txt`, which holds
+/// `held`, holds `content` instead.
+fn write_kappa(lab: &Lab, reader: &std::path::Path, (held, content): (&str, &str)) {
+    assert_eq!(
+        lab::file_at_revision_in(reader, "integration", "kappa.txt"),
+        held,
+        "fixture: kappa.txt before the hand change"
+    );
+    lab.jj_at(reader, ["edit", "integration"]);
+    std::fs::write(reader.join("kappa.txt"), content).expect("rewrite kappa.txt by hand");
+    lab.jj_at(reader, ["new", "-r", "main@origin"]);
+}
+
+/// `adopt --why` of the reader's `integration`, refused naming `lost`, a
+/// line of K read as a superseded tip, once and `spared` never, writing
+/// nothing; then again with `--allow-loss`, which goes ahead and appends
+/// one event that keeps K as its one loss reference.
+fn adopt_charging_kappa(
+    (lab, home, reader): (&Lab, &tempfile::TempDir, &std::path::Path),
+    (lost, spared): (&str, &str),
+    kappa: &CommitId,
+) {
+    let run = |args: &[&str]| supersession_release((lab, home), reader, false, args);
+    let why = ["adopt", "integration", "--why", "rewritten by hand"];
+    let before = entries(home);
+    let names = lab::visible_commits_and_bookmarks(reader).1;
+    let refused = run(&why);
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains("--allow-loss") && out.contains("superseded tips"),
+        "{out}"
+    );
+    assert_eq!(out.matches(lost).count(), 1, "{out}");
+    assert!(!out.contains(spared), "{out}");
+    assert_eq!(entries(home), before, "{out}");
+    assert_eq!(lab::visible_commits_and_bookmarks(reader).1, names, "{out}");
+    let mut allowing = why.to_vec();
+    allowing.extend(["--allow-loss", "reviewed: rewritten by hand"]);
+    let allowed = run(&allowing);
+    let out = both(&allowed);
+    // A member parent's lost line is a finding of the adopt's measure, so it
+    // can exit 1 as well as 0.
+    assert!(went_ahead(&allowed), "{out}");
+    let after = entries(home);
+    assert_eq!(&after[..before.len()], before.as_slice(), "{out}");
+    assert_eq!(after.len(), before.len() + 1, "{out}");
+    let event = after.last().expect("the adopt's event");
+    assert_eq!(event.loss_references, [kappa.to_string()], "{event:?}");
+    assert!(!event.evidence.contains(&kappa.to_string()), "{event:?}");
+}
+
+/// An include of a new member over the reader's adopt, then a cut: neither
+/// charges a line again.
+fn kappa_next_cut((lab, home, reader): (&Lab, &tempfile::TempDir, &std::path::Path)) {
+    lab.jj_at(reader, ["new", "-r", "main@origin", "-m", "feat/next"]);
+    std::fs::write(reader.join("next.txt"), "next\n").expect("write next.txt");
+    lab.jj_at(reader, ["bookmark", "create", "feat/next", "-r", "@"]);
+    lab.jj_at(reader, ["new", "-r", "main@origin"]);
+    for args in [&["include", "feat/next"][..], &["cut"][..]] {
+        let output = supersession_release((lab, home), reader, false, args);
+        let out = both(&output);
+        assert!(went_ahead(&output), "{args:?}: {out}");
+        assert!(
+            !out.contains("--allow-loss")
+                && !out.lines().any(|line| line.contains("added line lost")),
+            "{args:?}: {out}"
+        );
+    }
+}
+
+/// An adopt over a record W whose inherited predecessor never held K, a
+/// member W keeps as a loss reference: only the tip reading reads K, so the
+/// adopt refuses the line of K it newly loses, and later writes do not
+/// charge it again.
+#[test]
+fn an_adopt_reads_a_kept_loss_reference_its_predecessor_never_held_as_a_tip() {
+    // Given: [`kept_loss_reference_hp_never_held`]'s W, which holds
+    // `kappa one` and `kappa three` of K.
+    let (lab, home, reader, kappa) = kept_loss_reference_hp_never_held();
+    // When: W loses `kappa one` by hand, and the reader adopts it.
+    write_kappa(
+        &lab,
+        &reader,
+        ("kappa one\nkappa three\n", "kappa ONE\nkappa three\n"),
+    );
+    // Then: the adopt refuses `kappa one` once and writes nothing; with
+    // `--allow-loss` it records the line and keeps K once.
+    let context = (&lab, &home, reader.as_path());
+    adopt_charging_kappa(context, (KAPPA_ONE_LOST, KAPPA_THREE_LOST), &kappa);
+    // And: the next include and cut charge no line again.
+    kappa_next_cut(context);
+}
+
+/// An adopt A2 over the adopt A1 of
+/// [`an_adopt_reads_a_kept_loss_reference_its_predecessor_never_held_as_a_tip`]
+/// charges only the further line of K it loses, once.
+#[test]
+fn an_adopt_over_an_adopt_reads_a_kept_loss_reference_its_predecessor_never_held() {
+    let (lab, home, reader, kappa) = kept_loss_reference_hp_never_held();
+    let context = (&lab, &home, reader.as_path());
+    write_kappa(
+        &lab,
+        &reader,
+        ("kappa one\nkappa three\n", "kappa ONE\nkappa three\n"),
+    );
+    adopt_charging_kappa(context, (KAPPA_ONE_LOST, KAPPA_THREE_LOST), &kappa);
+    // A2 loses `kappa three`, which A1 holds; A1 already lacks `kappa one`.
+    write_kappa(
+        &lab,
+        &reader,
+        ("kappa ONE\nkappa three\n", "kappa ONE\nkappa THREE\n"),
+    );
+    adopt_charging_kappa(context, (KAPPA_THREE_LOST, KAPPA_ONE_LOST), &kappa);
+}
+
+/// The parents of the S19 reader's release in hand.
+fn s19_parents(fixture: &S10LossLab) -> Vec<CommitId> {
+    let native = &fixture.native;
+    knives::jj::Repo::open(&native.reader)
+        .expect("open the reader for the release's parents")
+        .parent_commits(native.release)
+        .expect("read the release's parents")
+}
+
+/// How many times `event` keeps `commit` among its loss references.
+fn loss_reference_count(event: &knives::ledger::Entry, commit: &CommitId) -> usize {
+    event
+        .loss_references
+        .iter()
+        .filter(|reference| *reference == commit.as_str())
+        .count()
+}
+
+/// The lines of `out` that report a finding (`!! …`).
+fn finding_lines(out: &str) -> Vec<&str> {
+    out.lines()
+        .filter(|line| line.trim_start().starts_with("!! "))
+        .collect()
+}
+
+/// Assert, as a fixture fact, that `event` is checked and keeps `member` as
+/// a member parent and once as a loss reference.
+fn assert_parent_loss_reference(event: &knives::ledger::Entry, member: &CommitId) {
+    assert!(
+        event
+            .parents
+            .iter()
+            .any(|parent| parent.commit == member.as_str())
+            && loss_reference_count(event, member) == 1
+            && knives::release_model::unchecked_mark(event).is_none(),
+        "fixture: a checked write keeps {} as a member parent and a loss reference: {event:?}",
+        member.short()
+    );
+}
+
+/// Assert, as a fixture fact, that `event` keeps `member` in its evidence
+/// and as a loss reference, not as a parent: the event's inherited
+/// predecessor, which it must name.
+fn assert_kept_loss_reference(event: &knives::ledger::Entry, member: &CommitId) -> CommitId {
+    let kept = member.to_string();
+    assert!(
+        event.evidence.contains(&kept)
+            && event.loss_references.contains(&kept)
+            && !event.parents.iter().any(|parent| parent.commit == kept),
+        "fixture: the write keeps {} as a kept member and a loss reference: {event:?}",
+        member.short()
+    );
+    knives::release_model::inherited_predecessor(event).expect("fixture: the write names Hp")
+}
+
+/// `commit` described again by hand in the S19 reader, which rewrites it
+/// and every commit on it: its one standing rewrite.
+fn s19_reword(fixture: &S10LossLab, commit: &CommitId) -> CommitId {
+    let reader = &fixture.native.reader;
+    let describe = [
+        "describe",
+        "-r",
+        commit.as_str(),
+        "-m",
+        "reworded by hand",
+        "--ignore-immutable",
+    ];
+    lab::jj_in(reader, &describe);
+    let rewrites = knives::jj::Repo::open(reader)
+        .expect("open the reader for the rewrite")
+        .standing_rewrites_of(commit)
+        .expect("read the standing rewrites");
+    let [rewrite] = rewrites.as_slice() else {
+        panic!(
+            "fixture: {} has one standing rewrite: {rewrites:?}",
+            commit.short()
+        );
+    };
+    rewrite.clone()
+}
+
+/// [`s19_prepare_hand_read`] of the S19 reader's release in hand, which the
+/// publish remote does not hold: a file no member writes, changed by hand
+/// in place, so the release keeps its parents.
+fn s19_change_a_file_by_hand(fixture: &S10LossLab) {
+    let parents = s19_parents(fixture);
+    s19_prepare_hand_read(fixture, fixture.native.release);
+    assert_eq!(
+        s19_parents(fixture),
+        parents,
+        "fixture: the hand change keeps the release's parents"
+    );
+}
+
+/// A cut of the S19 reader's release with `--allow-loss reason`, run again
+/// with each drop it names stated where it refuses them. The cut records.
+fn s19_cut_stating_drops(fixture: &S10LossLab, reason: &str) {
+    let cut = ["cut", "--allow-loss", reason];
+    let first = s10_run(fixture, &cut);
+    if !went_ahead(&first) {
+        let out = both(&first);
+        assert!(
+            out.contains("  name each drop: "),
+            "fixture: the cut records or names the drops it refuses: {out}"
+        );
+        let drops = named_drops(&out);
+        let mut stated = cut.to_vec();
+        stated.extend(drops.iter().map(String::as_str));
+        let second = s10_run(fixture, &stated);
+        assert!(
+            went_ahead(&second),
+            "fixture: the cut records with its drops stated: {}",
+            both(&second)
+        );
+    }
+}
+
+/// `commit` landed on the lab's trunk from the S19 reader: `main@upstream`
+/// merges it, as upstream merges a pull request.
+fn s19_land(fixture: &S10LossLab, commit: &CommitId) {
+    let reader = &fixture.native.reader;
+    let landing: [&[&str]; 5] = [
+        &[
+            "new",
+            "-r",
+            "main@upstream",
+            "-r",
+            commit.as_str(),
+            "-m",
+            "land by merge",
+        ],
+        &["bookmark", "track", "main@upstream"],
+        &["bookmark", "set", "main", "-r", "@", "--allow-backwards"],
+        &["git", "push", "--remote", "upstream", "--bookmark", "main"],
+        &["new", "-r", "main@origin"],
+    ];
+    for step in landing {
+        lab::jj_in(reader, step);
+    }
+    let opened = knives::jj::Repo::open(reader).expect("open the reader after the landing");
+    let trunk = opened.resolve_commit("main@upstream").expect("the trunk");
+    assert!(
+        opened
+            .is_ancestor(commit, &trunk)
+            .expect("read the trunk's ancestry"),
+        "fixture: the trunk merges {}",
+        commit.short()
+    );
+}
+
+/// Assert the shape of a landing past A's base for K, the S19 member: Hp,
+/// `predecessor`, holds K, A's members base against the trunk holds K too,
+/// and A does not merge K.
+fn s19_assert_landed_past_the_base(fixture: &S10LossLab, predecessor: &CommitId) {
+    let native = &fixture.native;
+    let member = &native.member;
+    let opened = knives::jj::Repo::open(&native.reader).expect("open the landed reader");
+    let release = opened.resolve_commit(native.release).expect("A's commit");
+    let trunk = opened.resolve_commit("main@upstream").expect("the trunk");
+    let base = knives::commands::release::members_base(&opened, &release, &trunk)
+        .expect("A's members base");
+    assert!(
+        opened
+            .is_ancestor(member, predecessor)
+            .expect("read Hp's ancestry"),
+        "fixture: Hp holds K"
+    );
+    assert!(
+        opened
+            .is_ancestor(member, &base)
+            .expect("read the base's ancestry"),
+        "fixture: A's members base holds K"
+    );
+    assert!(
+        !opened
+            .parent_commits(native.release)
+            .expect("read A's parents")
+            .contains(member),
+        "fixture: A does not merge K"
+    );
+}
+
+/// R1's W on S19's inherited lab; K, its member parent `feat/alpha`,
+/// described again by hand to K'; then a cut over K' ([`s19_cut_stating_drops`]):
+/// W2, which merges K' and keeps K in its evidence, neither a parent nor a
+/// loss reference, and whose inherited predecessor holds K. Returns the
+/// route, K and K'.
+fn kept_member_carried_by_its_rewrite() -> (S19Route, CommitId, CommitId) {
+    let (route, _) = s19_written("edit-include-inherited-kept");
+    let fixture = &route.fixture;
+    let native = &fixture.native;
+    let member = native.member.clone();
+    let rewrite = s19_reword(fixture, &member);
+    s19_cut_stating_drops(fixture, "reviewed: the release over K'");
+    let written = entries(&native.home).pop().expect("W2's event");
+    let (kept, merged) = (member.to_string(), rewrite.to_string());
+    assert!(
+        written.text.starts_with("cut ")
+            && written.parents.iter().any(|parent| parent.commit == merged)
+            && !written.parents.iter().any(|parent| parent.commit == kept)
+            && written.evidence.contains(&kept)
+            && !written.loss_references.contains(&kept),
+        "fixture: W2 merges K' and keeps K in its evidence alone: {written:?}"
+    );
+    let predecessor =
+        knives::release_model::inherited_predecessor(&written).expect("fixture: W2 names Hp");
+    assert!(
+        knives::jj::Repo::open(&native.reader)
+            .expect("open the reader")
+            .is_ancestor(&member, &predecessor)
+            .expect("read Hp's ancestry"),
+        "fixture: Hp holds K"
+    );
+    (route, member, rewrite)
+}
+
+/// R2: over an unchecked W, an adopt counts a parent loss reference's lost line and charges none.
+#[test]
+fn an_adopt_over_an_unchecked_write_counts_a_parent_loss_reference_without_charging_it() {
+    let (route, written) = s19_written("edit-include-inherited-kept");
+    let fixture = &route.fixture;
+    let native = &fixture.native;
+    let member = native.member.to_string();
+    let commit = CommitId::new(written.evidence.first().expect("W's commit"));
+    change_evidence_event(&native.home, &commit, |event| {
+        event.text.push_str("; unchecked: no match");
+    });
+    let marked = supersession_event(&native.home, &commit);
+    assert!(
+        marked.parents.iter().any(|parent| parent.commit == member)
+            && marked.loss_references.contains(&member)
+            && knives::release_model::unchecked_mark(&marked)
+                == Some(knives::release_model::UNCHECKED_NO_MATCH),
+        "fixture: W, unchecked, keeps L as a member parent and a loss reference: {marked:?}"
+    );
+    assert!(
+        s19_parents(fixture).contains(&native.member),
+        "fixture: A merges L"
+    );
+    s19_lose_alpha_one(fixture);
+    let before = entries(&native.home);
+    let adopted = s10_run(
+        fixture,
+        &["adopt", native.release, "--why", "rewritten by hand"],
+    );
+    let out = both(&adopted);
+    assert_eq!(adopted.status.code(), Some(0), "{out}");
+    assert!(out.contains("baseline: an automerge"), "{out}");
+    assert!(
+        finding_lines(&out).is_empty()
+            && !out.contains("superseded tips")
+            && !out.contains("kept member")
+            && !out.contains(ALPHA_ONE_LOST)
+            && !out.contains("--allow-loss"),
+        "{out}"
+    );
+    let after = entries(&native.home);
+    assert_eq!(after.len(), before.len() + 1, "{out}");
+    let event = after.last().expect("the adopt's event");
+    assert_eq!(loss_reference_count(event, &native.member), 1, "{event:?}");
+}
+
+/// R3: an adopt that merges only L's standing rewrite reads L, a parent loss reference, as a tip.
+#[test]
+fn an_adopt_reads_a_parent_loss_reference_whose_rewrite_it_merges_as_a_tip() {
+    let (route, written) = s19_written("edit-include-inherited-kept");
+    let fixture = &route.fixture;
+    let native = &fixture.native;
+    assert_parent_loss_reference(&written, &native.member);
+    let opened = knives::jj::Repo::open(&native.reader).expect("open the reader");
+    let trunk = opened.resolve_commit("main@upstream").expect("the trunk");
+    assert!(
+        opened
+            .held_commit(native.member.as_str())
+            .expect("read L's index entry")
+            .is_some()
+            && !opened
+                .is_ancestor(&native.member, &trunk)
+                .expect("read the trunk's ancestry"),
+        "fixture: this clone holds L, and the trunk does not"
+    );
+    drop(opened);
+    let rewrite = s19_reword(fixture, &native.member);
+    let parents = s19_parents(fixture);
+    assert!(
+        parents.contains(&rewrite) && !parents.contains(&native.member),
+        "fixture: A merges L', not L: {parents:?}"
+    );
+    s19_lose_alpha_one(fixture);
+    let why = ["adopt", native.release, "--why", "rewritten by hand"];
+    let before = entries(&native.home);
+    let names = lab::visible_commits_and_bookmarks(&native.reader).1;
+    let refused = s10_run(fixture, &why);
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains("superseded tips") && out.contains("--allow-loss"),
+        "{out}"
+    );
+    assert_eq!(out.matches(ALPHA_ONE_LOST).count(), 1, "{out}");
+    assert!(!out.contains(ALPHA_TWO_LOST), "{out}");
+    assert!(
+        out.lines()
+            .any(|line| line.contains("would lose") && line.contains(native.member.short())),
+        "{out}"
+    );
+    s10_unchanged(fixture, &before, &names, &refused);
+    let mut allowing = why.to_vec();
+    allowing.extend(["--allow-loss", "reviewed: alpha one rewritten by hand"]);
+    let allowed = s10_run(fixture, &allowing);
+    let out = both(&allowed);
+    assert!(went_ahead(&allowed), "{out}");
+    assert_eq!(out.matches(ALPHA_ONE_LOST).count(), 1, "{out}");
+    let after = entries(&native.home);
+    assert_eq!(after.len(), before.len() + 1, "{out}");
+    let event = after.last().expect("the adopt's event");
+    assert_eq!(loss_reference_count(event, &native.member), 1, "{event:?}");
+    assert!(records_lost(event, &native.member), "{event:?}");
+}
+
+/// R4u: an adopt refuses a loss reference this clone does not hold, naming it, W and its fetch.
+#[test]
+fn an_adopt_refuses_a_loss_reference_this_clone_does_not_hold_naming_its_fetch() {
+    let (route, written) = s19_written_listed_tip();
+    let fixture = &route.fixture;
+    let native = &fixture.native;
+    let unheld = CommitId::new(NO_COMMIT);
+    assert_eq!(
+        knives::jj::Repo::open(&native.reader)
+            .expect("open the reader")
+            .held_commit(NO_COMMIT)
+            .expect("read the reference's index entry"),
+        None,
+        "fixture: this clone does not hold the reference"
+    );
+    let commit = CommitId::new(written.evidence.first().expect("W's commit"));
+    change_evidence_event(&native.home, &commit, |event| {
+        event.loss_references.push(NO_COMMIT.to_owned());
+    });
+    let changed = supersession_event(&native.home, &commit);
+    assert!(
+        loss_reference_count(&changed, &unheld) == 1
+            && !changed.evidence.iter().any(|member| member == NO_COMMIT)
+            && !changed
+                .parents
+                .iter()
+                .any(|parent| parent.commit == NO_COMMIT),
+        "fixture: W keeps the reference as a loss reference alone: {changed:?}"
+    );
+    s19_change_a_file_by_hand(fixture);
+    let before = entries(&native.home);
+    let names = lab::visible_commits_and_bookmarks(&native.reader).1;
+    let refused = s10_run(
+        fixture,
+        &["adopt", native.release, "--why", "a file by hand"],
+    );
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    let short = unheld.short();
+    assert!(
+        out.lines().any(|line| {
+            line.contains(knives::commands::release::UNREAD_REFERENCE)
+                && line.contains(short)
+                && line.contains(commit.short())
+        }),
+        "{out}"
+    );
+    let fetch = format!("fetch {short} with `knives sync`, then run the adopt again");
+    assert!(out.lines().any(|line| line.ends_with(&fetch)), "{out}");
+    s10_unchanged(fixture, &before, &names, &refused);
+}
+
+/// R7: an adopt rebased past a kept member's landing charges none of its lines and keeps it once.
+#[test]
+fn an_adopt_rebased_past_a_landed_kept_member_charges_none_of_its_lines() {
+    let (route, written) = s19_written("adopt-kept-member");
+    let fixture = &route.fixture;
+    let native = &fixture.native;
+    let predecessor = assert_kept_loss_reference(&written, &native.member);
+    s19_land(fixture, &native.member);
+    let rebase = [
+        "rebase",
+        "-b",
+        native.release,
+        "-d",
+        "main@upstream",
+        "--ignore-immutable",
+    ];
+    lab::jj_in(&native.reader, &rebase);
+    lab::jj_in(&native.reader, &["new", "-r", "main@origin"]);
+    s19_assert_landed_past_the_base(fixture, &predecessor);
+    s19_lose_alpha_one(fixture);
+    let before = entries(&native.home);
+    let adopted = s10_run(
+        fixture,
+        &["adopt", native.release, "--why", "rewritten by hand"],
+    );
+    let out = both(&adopted);
+    assert_eq!(adopted.status.code(), Some(0), "{out}");
+    assert!(
+        finding_lines(&out).is_empty()
+            && !out.contains(ALPHA_ONE_LOST)
+            && !out.contains("superseded tips")
+            && !out.contains("--allow-loss"),
+        "{out}"
+    );
+    // K landed by a merge, so the trunk does not hold it on its first-parent
+    // line: the tip reader gives its own reason for reading no line of K.
+    let short = native.member.short();
+    let read = format!(
+        ": its lines are not read: the trunk holds it and a parent of {} reaches it",
+        native.release
+    );
+    assert!(
+        out.lines()
+            .any(|line| line.contains(short) && line.ends_with(&read)),
+        "{out}"
+    );
+    assert!(
+        !out.lines()
+            .any(|line| line.contains(short) && line.contains("first-parent line")),
+        "{out}"
+    );
+    let after = entries(&native.home);
+    assert_eq!(after.len(), before.len() + 1, "{out}");
+    let event = after.last().expect("the adopt's event");
+    assert!(
+        loss_reference_count(event, &native.member) == 1
+            && !event
+                .text
+                .split("; ")
+                .any(|part| part.starts_with("lost: ")),
+        "{event:?}"
+    );
+}
+
+/// R7a: past a member parent's landing, its lost line is one finding, and the kept member unread.
+#[test]
+fn an_adopt_over_a_landed_member_parent_finds_its_line_once_and_never_reads_the_kept_member() {
+    let (route, written) = s19_written("adopt-kept-member");
+    let fixture = &route.fixture;
+    let native = &fixture.native;
+    let predecessor = assert_kept_loss_reference(&written, &native.member);
+    let opened = knives::jj::Repo::open(&native.reader).expect("open the reader");
+    let landed = opened.resolve_commit("feat/m1").expect("feat/m1's commit");
+    let holds = opened
+        .is_ancestor(&native.member, &landed)
+        .expect("read feat/m1's ancestry");
+    drop(opened);
+    assert!(
+        holds && s19_parents(fixture).contains(&landed),
+        "fixture: A merges feat/m1, which holds K"
+    );
+    s19_land(fixture, &landed);
+    s19_assert_landed_past_the_base(fixture, &predecessor);
+    s19_lose_alpha_one(fixture);
+    let before = entries(&native.home);
+    let adopted = s10_run(
+        fixture,
+        &["adopt", native.release, "--why", "rewritten by hand"],
+    );
+    let out = both(&adopted);
+    assert_eq!(adopted.status.code(), Some(1), "{out}");
+    let findings = finding_lines(&out);
+    assert!(
+        matches!(findings.as_slice(), [finding]
+            if finding.contains("!! feat/m1: ") && finding.contains("alpha.txt")),
+        "{out}"
+    );
+    assert!(
+        !out.contains("kept member")
+            && !out.contains("superseded tips")
+            && !out.contains(ALPHA_ONE_LOST)
+            && !out.contains("--allow-loss"),
+        "{out}"
+    );
+    let after = entries(&native.home);
+    assert_eq!(after.len(), before.len() + 1, "{out}");
+    let event = after.last().expect("the adopt's event");
+    assert_eq!(loss_reference_count(event, &native.member), 1, "{event:?}");
+}
+
+/// R10k: an adopt that merges K's standing rewrite finds its lost line there and never reads K.
+#[test]
+fn an_adopt_never_reads_a_kept_member_whose_merged_rewrite_carries_it() {
+    let (route, member, rewrite) = kept_member_carried_by_its_rewrite();
+    let fixture = &route.fixture;
+    let native = &fixture.native;
+    let parents = s19_parents(fixture);
+    assert!(
+        parents.contains(&rewrite) && !parents.contains(&member),
+        "fixture: A merges K', not K: {parents:?}"
+    );
+    s19_lose_alpha_one(fixture);
+    let before = entries(&native.home);
+    let adopted = s10_run(
+        fixture,
+        &["adopt", native.release, "--why", "rewritten by hand"],
+    );
+    let out = both(&adopted);
+    assert_eq!(adopted.status.code(), Some(1), "{out}");
+    assert!(
+        finding_lines(&out)
+            .iter()
+            .any(|line| line.contains("!! feat/alpha: ") && line.contains("alpha.txt")),
+        "{out}"
+    );
+    assert!(
+        !out.contains("kept member") && !out.contains(ALPHA_ONE_LOST),
+        "{out}"
+    );
+    let after = entries(&native.home);
+    assert_eq!(after.len(), before.len() + 1, "{out}");
+    let event = after.last().expect("the adopt's event");
+    assert!(!event.evidence.contains(&member.to_string()), "{event:?}");
+}
+
+/// R10m: an adopt that merges K in place of its rewrite finds K's lost line once, as a parent's.
+#[test]
+fn an_adopt_merging_a_kept_member_in_place_of_its_rewrite_finds_its_line_once() {
+    let (route, member, rewrite) = kept_member_carried_by_its_rewrite();
+    let fixture = &route.fixture;
+    let native = &fixture.native;
+    let swapped: Vec<String> = s19_parents(fixture)
+        .iter()
+        .map(|parent| {
+            if *parent == rewrite {
+                member.to_string()
+            } else {
+                parent.to_string()
+            }
+        })
+        .collect();
+    let mut rebase = vec!["rebase", "-r", native.release];
+    for parent in &swapped {
+        rebase.extend(["-d", parent.as_str()]);
+    }
+    lab::jj_in(&native.reader, &rebase);
+    lab::jj_in(&native.reader, &["new", "-r", "main@origin"]);
+    let parents = s19_parents(fixture);
+    assert!(
+        parents.contains(&member) && !parents.contains(&rewrite),
+        "fixture: A merges K in place of K': {parents:?}"
+    );
+    s19_lose_alpha_one(fixture);
+    let before = entries(&native.home);
+    let adopted = s10_run(
+        fixture,
+        &["adopt", native.release, "--why", "rewritten by hand"],
+    );
+    let out = both(&adopted);
+    assert_eq!(adopted.status.code(), Some(1), "{out}");
+    let charged: Vec<&str> = finding_lines(&out)
+        .into_iter()
+        .filter(|line| line.contains(member.short()))
+        .collect();
+    assert!(
+        matches!(charged.as_slice(), [line] if line.contains("alpha.txt")),
+        "{out}"
+    );
+    assert!(
+        !out.contains("kept member") && !out.contains(ALPHA_ONE_LOST),
+        "{out}"
+    );
+    let after = entries(&native.home);
+    assert_eq!(after.len(), before.len() + 1, "{out}");
+    let event = after.last().expect("the adopt's event");
+    assert!(event.evidence.contains(&member.to_string()), "{event:?}");
+}
+
+/// R15: an adopt over an advance reads the old tip, which Hp holds, as a tip and charges it once.
+#[test]
+fn an_adopt_over_an_advance_reads_the_old_tip_its_predecessor_holds_as_a_tip() {
+    let (route, _) = s19_written("edit-include-inherited-kept");
+    let fixture = &route.fixture;
+    let native = &fixture.native;
+    let (reader, old_tip) = (&native.reader, native.member.to_string());
+    lab::jj_in(reader, &["new", "-r", &old_tip, "-m", "alpha next"]);
+    std::fs::write(reader.join("alpha-next.txt"), "alpha next\n")
+        .expect("write the new tip's file");
+    lab::jj_in(
+        reader,
+        &[
+            "bookmark",
+            "set",
+            "feat/alpha",
+            "-r",
+            "@",
+            "--allow-backwards",
+        ],
+    );
+    lab::jj_in(reader, &["new", "-r", "main@origin"]);
+    let advanced = s10_run(fixture, &["advance", "feat/alpha"]);
+    assert!(
+        went_ahead(&advanced),
+        "fixture: the advance writes W: {}",
+        both(&advanced)
+    );
+    let written = entries(&native.home).pop().expect("W's event");
+    assert!(
+        loss_reference_count(&written, &native.member) == 1
+            && !written.evidence.contains(&old_tip)
+            && !written
+                .parents
+                .iter()
+                .any(|parent| parent.commit == old_tip),
+        "fixture: W keeps O as a loss reference alone: {written:?}"
+    );
+    let predecessor =
+        knives::release_model::inherited_predecessor(&written).expect("fixture: W names Hp");
+    assert!(
+        knives::jj::Repo::open(reader)
+            .expect("open the reader")
+            .is_ancestor(&native.member, &predecessor)
+            .expect("read Hp's ancestry")
+            && !s19_parents(fixture).contains(&native.member),
+        "fixture: Hp holds O, and A does not merge it"
+    );
+    s19_lose_alpha_one(fixture);
+    let why = ["adopt", native.release, "--why", "rewritten by hand"];
+    let before = entries(&native.home);
+    let names = lab::visible_commits_and_bookmarks(reader).1;
+    let refused = s10_run(fixture, &why);
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains("superseded tips") && out.contains("--allow-loss"),
+        "{out}"
+    );
+    assert_eq!(out.matches(ALPHA_ONE_LOST).count(), 1, "{out}");
+    s10_unchanged(fixture, &before, &names, &refused);
+    let mut allowing = why.to_vec();
+    allowing.extend(["--allow-loss", "reviewed: alpha one rewritten by hand"]);
+    let allowed = s10_run(fixture, &allowing);
+    let out = both(&allowed);
+    assert_eq!(allowed.status.code(), Some(1), "{out}");
+    let after = entries(&native.home);
+    assert_eq!(after.len(), before.len() + 1, "{out}");
+    let event = after.last().expect("the adopt's event");
+    assert_eq!(loss_reference_count(event, &native.member), 1, "{event:?}");
+    assert_eq!(
+        event
+            .text
+            .split("; ")
+            .filter(|part| part.starts_with("lost: alpha.txt "))
+            .count(),
+        1,
+        "{event:?}"
+    );
+}
+
+/// R16a: an adopt over an adopt that read a kept member reads it again and charges nothing again.
+#[test]
+fn an_adopt_over_an_adopt_that_read_a_kept_member_charges_no_line_of_it_again() {
+    let (route, written) = s19_written("adopt-kept-member");
+    let fixture = &route.fixture;
+    let native = &fixture.native;
+    let predecessor = assert_kept_loss_reference(&written, &native.member);
+    assert!(
+        knives::jj::Repo::open(&native.reader)
+            .expect("open the reader")
+            .is_ancestor(&native.member, &predecessor)
+            .expect("read Hp's ancestry"),
+        "fixture: Hp holds L"
+    );
+    s19_lose_alpha_one(fixture);
+    let why = ["adopt", native.release, "--why", "rewritten by hand"];
+    let mut allowing = why.to_vec();
+    allowing.extend(["--allow-loss", "reviewed: alpha one rewritten by hand"]);
+    let first = s10_run(fixture, &allowing);
+    assert!(
+        went_ahead(&first),
+        "fixture: A1 records alpha one lost: {}",
+        both(&first)
+    );
+    let a1_event = entries(&native.home).pop().expect("A1's event");
+    assert_eq!(
+        assert_kept_loss_reference(&a1_event, &native.member),
+        predecessor,
+        "fixture: A1 names W's Hp"
+    );
+    assert!(
+        loss_reference_count(&a1_event, &native.member) == 1
+            && a1_event
+                .text
+                .split("; ")
+                .filter(|part| part.starts_with("lost: alpha.txt (feat/alpha: "))
+                .count()
+                == 1,
+        "fixture: A1 records alpha one lost and keeps L once: {a1_event:?}"
+    );
+    let a1 = CommitId::new(a1_event.evidence.first().expect("A1's commit"));
+    s19_change_a_file_by_hand(fixture);
+    let before = entries(&native.home);
+    let adopted = s10_run(fixture, &why);
+    let out = both(&adopted);
+    assert_eq!(adopted.status.code(), Some(0), "{out}");
+    assert!(
+        out.lines().any(|line| {
+            line.contains("kept member read against")
+                && line.contains(native.member.short())
+                && line.contains(a1.short())
+        }),
+        "{out}"
+    );
+    assert!(
+        !out.contains(ALPHA_ONE_LOST)
+            && !out.contains("superseded tips")
+            && !out.contains("--allow-loss"),
+        "{out}"
+    );
+    let after = entries(&native.home);
+    assert_eq!(after.len(), before.len() + 1, "{out}");
+    let event = after.last().expect("A2's event");
+    assert!(
+        event.evidence.contains(&native.member.to_string())
+            && loss_reference_count(event, &native.member) == 1
+            && !event
+                .text
+                .split("; ")
+                .any(|part| part.starts_with("lost: ")),
+        "{event:?}"
+    );
+}
+
+/// R16c: an adopt over an adopt that compared a parent loss reference finds its lost line once.
+#[test]
+fn an_adopt_over_an_adopt_that_compared_a_parent_loss_reference_finds_its_lost_line_once() {
+    let (route, written) = s19_written("edit-include-inherited-kept");
+    let fixture = &route.fixture;
+    let native = &fixture.native;
+    assert_parent_loss_reference(&written, &native.member);
+    s19_change_a_file_by_hand(fixture);
+    let first = s10_run(
+        fixture,
+        &["adopt", native.release, "--why", "a file by hand"],
+    );
+    assert_eq!(
+        first.status.code(),
+        Some(0),
+        "fixture: A1 records and finds nothing: {}",
+        both(&first)
+    );
+    assert_parent_loss_reference(
+        &entries(&native.home).pop().expect("A1's event"),
+        &native.member,
+    );
+    assert!(
+        s19_parents(fixture).contains(&native.member),
+        "fixture: A2 merges L"
+    );
+    s19_lose_alpha_one(fixture);
+    let before = entries(&native.home);
+    let adopted = s10_run(
+        fixture,
+        &["adopt", native.release, "--why", "rewritten by hand"],
+    );
+    let out = both(&adopted);
+    assert_eq!(adopted.status.code(), Some(1), "{out}");
+    let findings = finding_lines(&out);
+    assert!(
+        matches!(findings.as_slice(), [finding]
+            if finding.contains("!! feat/alpha: ") && finding.contains("alpha.txt")),
+        "{out}"
+    );
+    assert!(
+        !out.contains("kept member")
+            && !out.contains("superseded tips")
+            && !out.contains(ALPHA_ONE_LOST)
+            && !out.contains("--allow-loss"),
+        "{out}"
+    );
+    let after = entries(&native.home);
+    assert_eq!(after.len(), before.len() + 1, "{out}");
+    let event = after.last().expect("A2's event");
+    assert!(
+        event
+            .parents
+            .iter()
+            .any(|parent| parent.commit == native.member.as_str())
+            && loss_reference_count(event, &native.member) == 1,
+        "{event:?}"
+    );
+}
+
+/// R16c': an adopt over an adopt that found a parent's lost line does not charge it again.
+#[test]
+fn an_adopt_over_an_adopt_that_found_a_parent_lost_line_does_not_charge_it_again() {
+    let (route, written) = s19_written("edit-include-inherited-kept");
+    let fixture = &route.fixture;
+    let native = &fixture.native;
+    assert_parent_loss_reference(&written, &native.member);
+    s19_lose_alpha_one(fixture);
+    let first = s10_run(
+        fixture,
+        &["adopt", native.release, "--why", "rewritten by hand"],
+    );
+    let out = both(&first);
+    assert!(
+        first.status.code() == Some(1) && finding_lines(&out).len() == 1,
+        "fixture: A1 records alpha one lost as a finding: {out}"
+    );
+    assert_parent_loss_reference(
+        &entries(&native.home).pop().expect("A1's event"),
+        &native.member,
+    );
+    s19_change_a_file_by_hand(fixture);
+    let before = entries(&native.home);
+    let adopted = s10_run(
+        fixture,
+        &["adopt", native.release, "--why", "a file by hand"],
+    );
+    let out = both(&adopted);
+    assert_eq!(adopted.status.code(), Some(0), "{out}");
+    assert!(
+        finding_lines(&out).is_empty()
+            && !out.contains(ALPHA_ONE_LOST)
+            && !out.contains("superseded tips")
+            && !out.contains("--allow-loss"),
+        "{out}"
+    );
+    let after = entries(&native.home);
+    assert_eq!(after.len(), before.len() + 1, "{out}");
+    let event = after.last().expect("A2's event");
+    assert_eq!(loss_reference_count(event, &native.member), 1, "{event:?}");
+}
+
+/// R3's W; L, its member parent `feat/alpha`, described again by hand to
+/// L'; then A1, an adopt of a file changed by hand, which merges L' and
+/// finds nothing. A1 records L as a parent and once as a loss reference,
+/// and L' in its evidence, and its inherited predecessor does not hold L'.
+/// Returns the route and L'.
+fn adopt_over_a_rewritten_parent_loss_reference() -> (S19Route, CommitId) {
+    let (route, written) = s19_written("edit-include-inherited-kept");
+    let fixture = &route.fixture;
+    let native = &fixture.native;
+    assert_parent_loss_reference(&written, &native.member);
+    let rewrite = s19_reword(fixture, &native.member);
+    let parents = s19_parents(fixture);
+    assert!(
+        parents.contains(&rewrite) && !parents.contains(&native.member),
+        "fixture: A1 merges L', not L: {parents:?}"
+    );
+    s19_change_a_file_by_hand(fixture);
+    let adopted = s10_run(
+        fixture,
+        &["adopt", native.release, "--why", "a file by hand"],
+    );
+    let out = both(&adopted);
+    assert!(
+        adopted.status.code() == Some(0) && finding_lines(&out).is_empty(),
+        "fixture: A1 records and finds nothing: {out}"
+    );
+    let event = entries(&native.home).pop().expect("A1's event");
+    assert!(
+        event
+            .parents
+            .iter()
+            .any(|parent| parent.commit == native.member.as_str())
+            && event.evidence.contains(&rewrite.to_string())
+            && loss_reference_count(&event, &native.member) == 1,
+        "fixture: A1 records L as a parent and once as a loss reference, and L' in its \
+         evidence: {event:?}"
+    );
+    let predecessor =
+        knives::release_model::inherited_predecessor(&event).expect("fixture: A1 names Hp");
+    assert!(
+        !knives::jj::Repo::open(&native.reader)
+            .expect("open the reader")
+            .is_ancestor(&rewrite, &predecessor)
+            .expect("read Hp's ancestry"),
+        "fixture: Hp does not hold L'"
+    );
+    (route, rewrite)
+}
+
+/// R16d: an adopt over an adopt that merged L's rewrite reads L, its loss reference, as a tip.
+#[test]
+fn an_adopt_over_an_adopt_that_merged_a_rewrite_reads_its_loss_reference_as_a_tip() {
+    let (route, rewrite) = adopt_over_a_rewritten_parent_loss_reference();
+    let fixture = &route.fixture;
+    let native = &fixture.native;
+    s19_lose_alpha_one(fixture);
+    let why = ["adopt", native.release, "--why", "rewritten by hand"];
+    let before = entries(&native.home);
+    let names = lab::visible_commits_and_bookmarks(&native.reader).1;
+    let refused = s10_run(fixture, &why);
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains("superseded tips") && out.contains("--allow-loss"),
+        "{out}"
+    );
+    assert_eq!(out.matches(ALPHA_ONE_LOST).count(), 1, "{out}");
+    assert!(
+        out.lines()
+            .any(|line| line.contains("would lose") && line.contains(native.member.short())),
+        "{out}"
+    );
+    s10_unchanged(fixture, &before, &names, &refused);
+    let mut allowing = why.to_vec();
+    allowing.extend(["--allow-loss", "reviewed: alpha one rewritten by hand"]);
+    let allowed = s10_run(fixture, &allowing);
+    let out = both(&allowed);
+    assert_eq!(allowed.status.code(), Some(1), "{out}");
+    assert_eq!(
+        finding_lines(&out)
+            .iter()
+            .filter(|line| line.contains("!! feat/alpha: ") && line.contains("alpha.txt"))
+            .count(),
+        1,
+        "{out}"
+    );
+    assert!(!out.contains("kept member"), "{out}");
+    let after = entries(&native.home);
+    assert_eq!(after.len(), before.len() + 1, "{out}");
+    let event = after.last().expect("A2's event");
+    let merged = rewrite.to_string();
+    assert_eq!(loss_reference_count(event, &native.member), 1, "{event:?}");
+    assert_eq!(
+        event
+            .text
+            .split("; ")
+            .filter(|part| part.starts_with("lost: alpha.txt "))
+            .count(),
+        1,
+        "{event:?}"
+    );
+    assert_eq!(
+        event
+            .evidence
+            .iter()
+            .filter(|member| **member == merged)
+            .count(),
+        1,
+        "{event:?}"
+    );
+}
+
+/// R18n: after an include over W, the next cut charges none of K's lines, as K2 removed kappa two.
+#[test]
+fn the_next_cut_after_an_include_over_a_kept_loss_reference_charges_nothing() {
+    let (lab, home, reader, kappa) = kept_loss_reference_hp_never_held();
+    let member = kappa.to_string();
+    let written = CommitId::new(newest_event(&home).evidence.first().expect("W's commit"));
+    let opened = knives::jj::Repo::open(&reader).expect("open the reader");
+    let k2 = opened
+        .resolve_commit("feat/kappa")
+        .expect("K2, feat/kappa's tip");
+    let k2_parents = opened.parent_commits(k2.as_str()).expect("K2's parents");
+    drop(opened);
+    let holds_kappa_two = |commit: &CommitId| {
+        file_text_in(&reader, commit.as_str(), "kappa.txt")
+            .is_some_and(|text| text.contains("kappa two"))
+    };
+    assert!(
+        k2_parents.as_slice() == std::slice::from_ref(&kappa)
+            && holds_kappa_two(&kappa)
+            && !holds_kappa_two(&k2),
+        "fixture: K2, on K alone, removes kappa two itself: {k2_parents:?}"
+    );
+    let before = entries(&home).len();
+    kappa_next_cut((&lab, &home, reader.as_path()));
+    let after = entries(&home);
+    let include = after
+        .iter()
+        .skip(before)
+        .find(|event| event.text.contains("included feat/next"))
+        .expect("the include's event");
+    assert!(
+        include
+            .parents
+            .iter()
+            .any(|parent| parent.commit == k2.as_str())
+            && !include.evidence.contains(&member)
+            && !include.loss_references.contains(&member),
+        "fixture: the include merges K2 and keeps K in neither its evidence nor its loss \
+         references: {include:?}"
+    );
+    let cut = after.last().expect("the cut's event");
+    assert!(cut.text.starts_with("cut "), "{cut:?}");
+    let cut_commit = CommitId::new(cut.evidence.first().expect("the cut's commit"));
+    assert!(
+        cut.parents
+            .iter()
+            .any(|parent| parent.commit == k2.as_str())
+            && !cut
+                .parents
+                .iter()
+                .any(|parent| holds_kappa_two(&CommitId::new(parent.commit.as_str())))
+            && !holds_kappa_two(&cut_commit),
+        "fixture: the cut lacks kappa two only through K2: {cut:?}"
+    );
+    assert_eq!(
+        supersession_event(&home, &written).loss_references,
+        [member],
+        "W keeps K's accepted loss"
+    );
+}
+
+/// C1: an adopt over its carrier and members finds a lost line under the member, not the carrier.
+#[test]
+fn an_adopt_over_its_carrier_and_members_finds_a_lost_line_under_the_member_alone() {
+    let (route, written) = s19_written("record-fixed-plain-no-inherited");
+    let fixture = &route.fixture;
+    let native = &fixture.native;
+    let label = knives::release_model::carrier_label(native.release);
+    let carrier = written
+        .parents
+        .iter()
+        .find(|parent| parent.branches == [label.as_str()])
+        .map(|parent| CommitId::new(parent.commit.as_str()))
+        .expect("fixture: W merges its carrier");
+    assert_eq!(
+        knives::release_model::unchecked_mark(&supersession_event(&native.home, &carrier)),
+        None,
+        "fixture: the carrier is a checked recorded write"
+    );
+    let members = format!("parents({carrier})");
+    let rebase = [
+        "rebase",
+        "-r",
+        native.release,
+        "-d",
+        carrier.as_str(),
+        "-d",
+        members.as_str(),
+    ];
+    lab::jj_in(&native.reader, &rebase);
+    lab::jj_in(&native.reader, &["new", "-r", "main@origin"]);
+    let parents = s19_parents(fixture);
+    assert!(
+        parents.contains(&carrier) && parents.len() > 1,
+        "fixture: A merges the carrier and its members: {parents:?}"
+    );
+    assert!(
+        lab::file_at_revision_in(&native.reader, carrier.as_str(), "alpha.txt")
+            .lines()
+            .any(|line| line == "alpha one"),
+        "fixture: the carrier holds alpha one"
+    );
+    s19_lose_alpha_one(fixture);
+    let adopted = s10_run(
+        fixture,
+        &["adopt", native.release, "--why", "rewritten by hand"],
+    );
+    let out = both(&adopted);
+    assert_eq!(adopted.status.code(), Some(1), "{out}");
+    let findings = finding_lines(&out);
+    let alpha: Vec<&str> = findings
+        .iter()
+        .copied()
+        .filter(|line| line.contains("alpha.txt"))
+        .collect();
+    assert!(
+        matches!(alpha.as_slice(), [finding] if finding.contains("!! feat/alpha: ")),
+        "{out}"
+    );
+    assert!(!findings.iter().any(|line| line.contains(&label)), "{out}");
 }
 
 #[test]

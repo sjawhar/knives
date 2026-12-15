@@ -1737,6 +1737,88 @@ fn an_edit_and_an_adopt_read_no_line_of_a_fast_forwarded_member_every_parent_hol
     assert!(has_line(&out, &no_base_line(A)), "{out}");
 }
 
+/// The release's newest event in the fork's ledger, rewritten to keep
+/// `member` among its loss references, as no knives command writes it here.
+fn keep_as_loss_reference(home: &tempfile::TempDir, member: &knives::ids::CommitId) {
+    let newest = newest_event(home);
+    let ledger = knives::ledger::Ledger::at(home.path().join("ledger").join("demo"));
+    let (path, mut event) = ledger
+        .entry_reads()
+        .expect("read the ledger's event files")
+        .into_iter()
+        .map(|(path, event)| (path, event.expect("parse an event file")))
+        .find(|(_, event)| *event == newest)
+        .expect("the newest event's file");
+    event.loss_references.push(member.to_string());
+    std::fs::remove_file(path).expect("remove the event's file");
+    ledger.append(&event).expect("write the event again");
+}
+
+/// R4: an adopt keeps a loss reference whose lines no base lets it read, and charges none of them.
+#[test]
+fn an_adopt_keeps_a_loss_reference_it_reads_no_line_of_and_charges_nothing() {
+    // Given (K14 33): A, fast-forwarded onto the trunk, a parent of W, the
+    // rebase's write, which keeps A as a loss reference; then A's entry
+    // taken out of CHANGELOG.md by hand.
+    let (lab, home) = rebased_onto_a_fast_forwarded_member();
+    let member = commit_at(&lab, A);
+    let written = newest_event(&home);
+    assert!(
+        written
+            .parents
+            .iter()
+            .any(|parent| parent.commit == member.as_str())
+            && !written.loss_references.contains(&member.to_string()),
+        "fixture: W merges A and keeps no loss reference of it: {written:?}"
+    );
+    assert!(
+        knives::jj::Repo::open(&lab.work)
+            .expect("open the work checkout")
+            .is_ancestor(&member, &commit_at(&lab, "main@upstream"))
+            .expect("read the trunk's ancestry"),
+        "fixture: the trunk holds A"
+    );
+    keep_as_loss_reference(&home, &member);
+    let count = |event: &knives::ledger::Entry| {
+        event
+            .loss_references
+            .iter()
+            .filter(|reference| *reference == member.as_str())
+            .count()
+    };
+    assert_eq!(
+        count(&newest_event(&home)),
+        1,
+        "fixture: W keeps A once as a loss reference"
+    );
+    edit_by_hand(&lab, RELEASE, &[("CHANGELOG.md", &without_a_entry())]);
+    let before = ledger_entries(&home).len();
+
+    // When: the release is adopted with a reason.
+    let adopted = adopt_why(&lab, &home, "take out A's entry");
+
+    // Then: it is recorded; the measure reads no line of A and says so
+    // once, since the tip reader names no member parent again; it charges
+    // nothing and asks for no `--allow-loss`, and the adopt keeps A once as
+    // a loss reference.
+    let out = text(&adopted);
+    assert_eq!(adopted.status.code(), Some(0), "{out}");
+    assert_eq!(
+        out.lines().filter(|line| *line == no_base_line(A)).count(),
+        1,
+        "{out}"
+    );
+    let tip_line = format!("@{}: its lines are not read", member.short());
+    assert!(!out.lines().any(|line| line.contains(&tip_line)), "{out}");
+    assert!(
+        !out.contains("added line lost") && !out.contains("--allow-loss"),
+        "{out}"
+    );
+    assert_eq!(ledger_entries(&home).len(), before + 1, "{out}");
+    let event = newest_event(&home);
+    assert_eq!(count(&event), 1, "{event:?}");
+}
+
 #[test]
 fn an_edit_and_an_adopt_read_a_fast_forwarded_member_from_a_parent_below_it() {
     // Given (K14 34): (20)'s shape, where M and D fork at T0, the trunk

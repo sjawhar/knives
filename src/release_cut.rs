@@ -8436,6 +8436,58 @@ mod tests {
         }
     }
 
+    /// One member's two losses, merged in each order the gate meets
+    /// ([`release::CompositionCheck::add_lost`]). Inside the gate a fix-line
+    /// charge, which reads no supersession, comes before the member's own
+    /// line read past a write that same-name supersession reached
+    /// ([`sort_out_losses`]); a record's audit lost parent, read that way,
+    /// comes before the gate's charge ([`recorded_composition_check`]). The
+    /// member is named once and keeps its supersession provenance, so its
+    /// accepted loss still adds its loss reference.
+    #[test]
+    fn a_member_lost_by_a_fix_line_and_a_superseded_reading_keeps_its_provenance() {
+        let line = |text: &str, fix: Option<release::LostFix>| release::LostLine {
+            lost: Lost {
+                path: "notes.txt".to_owned(),
+                kind: knives::own_lines::LostKind::Added,
+                line: Some(1),
+                text: Some(text.to_owned()),
+                carried_forward: false,
+                conflict: None,
+            },
+            release: None,
+            fix,
+        };
+        let fix_charge = || release::LostMember {
+            lines: vec![line(
+                "new",
+                Some(release::LostFix {
+                    name: "release/old".to_owned(),
+                    commit: CommitId::new("bbbb"),
+                }),
+            )],
+            ..lost_member()
+        };
+        let superseded = || release::LostMember {
+            supersession: true,
+            lines: vec![line("gamma two", None)],
+            ..lost_member()
+        };
+        for (order, first, second) in [
+            ("fix charge first", fix_charge(), superseded()),
+            ("superseded reading first", superseded(), fix_charge()),
+        ] {
+            let mut check = CompositionCheck::default();
+            check.add_lost(first);
+            check.add_lost(second);
+            assert_eq!(check.lost.len(), 1, "{order}: {:?}", check.lost);
+            for merged in &check.lost {
+                assert!(merged.supersession, "{order}: {merged:?}");
+                assert_eq!(merged.lines.len(), 2, "{order}: {merged:?}");
+            }
+        }
+    }
+
     #[test]
     fn unread_evidence_remains_the_blocker_after_a_loss_reason() {
         let (_, write) = hostile_recorded_writes();
