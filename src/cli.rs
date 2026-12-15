@@ -820,7 +820,12 @@ pub enum ReleaseAction {
     /// held that the commit lacks is the member's. Where this repository
     /// does not hold that write, the cut is refused and names its fetch,
     /// unless the dated or series cut's ledger evidence proves a held
-    /// stand-in with the same composition (releases.md, "An absent listing
+    /// stand-in with the same composition, or the same-name published
+    /// supersession rule skips that write: a later recorded write of the
+    /// same release name, held here, is published, and nothing publishes
+    /// the absent write itself. The member is then read against the next
+    /// older write that lists it, by these same rules, or with no line
+    /// carried forward where none does (releases.md, "An absent listing
     /// cut"). A descendant-only listing never stands in. A
     /// member of the previous cut or of the newest recorded write (a member
     /// parent of that write, or a member that its record keeps through its
@@ -989,7 +994,8 @@ pub enum ReleaseAction {
         /// `--at` below a newer published head, that older release is
         /// recorded in place of the chain; record the later ones after it,
         /// the oldest first. The composition in hand must be that commit,
-        /// and the publish remote must not hold WRITE. This repository's
+        /// and the publish remote must not hold WRITE, nor may a tag or a
+        /// `record: published` note name it. This repository's
         /// operation history must show WRITE visible before it became hidden.
         /// A fetched hidden write alone is not abandoned here. An incomplete
         /// history refuses the correction. With WRITE it withdraws each
@@ -1000,13 +1006,17 @@ pub enum ReleaseAction {
         /// `include`, `drop`, `advance` or `rebase`, the chain steps to the
         /// next older recorded write, which may not be the write the edit was
         /// made on: it is withdrawn only where this repository holds it and
-        /// its operation history shows it abandoned here. Any other write
-        /// there ends the chain and stays recorded, and the cut is held
-        /// against it. A write the publish remote holds ends the chain and
-        /// stays recorded, and the chain ends after a write that is neither
-        /// such an edit nor an `adopt` that names a write, such as a cut. The
-        /// ledger keeps every event: no reader takes a withdrawn write for a
-        /// write of the branch again.
+        /// its operation history shows it abandoned here, or where a later
+        /// recorded write of the branch that this repository holds is
+        /// published without holding the stepped write, and this clone does
+        /// not keep the stepped write visible, which needs neither its object
+        /// nor its operation history. Any other write there ends the chain
+        /// and stays recorded, and the cut is held against it. A write the
+        /// publish remote holds, or that a tag or a `record: published` note
+        /// names, ends the chain and stays recorded, and the chain ends after
+        /// a write that is neither such an edit nor an `adopt` that names a
+        /// write, such as a cut. The ledger keeps every event: no reader takes
+        /// a withdrawn write for a write of the branch again.
         #[arg(long, value_name = "WRITE")]
         corrects: Option<String>,
     },
@@ -1160,9 +1170,10 @@ pub enum ReleaseAction {
     /// release lacks, is lost too: the old tip is read from its own base
     /// against the newest recorded write that lists it, so a line that write
     /// already lacked is not lost again. Where this repository does not
-    /// hold that write and the same seven-condition rule as the cut's
-    /// proves no stand-in, the advance is refused, names its fetch and
-    /// writes nothing, whatever `--allow-loss` gives.
+    /// hold that write, and neither the cut's seven-condition stand-in rule
+    /// nor its same-name published supersession rule resolves it, the
+    /// advance is refused, names its fetch and writes nothing, whatever
+    /// `--allow-loss` gives.
     /// The event keeps every old tip this pass reads as a loss reference,
     /// whether or not it records a lost line. A conflicted path is left for
     /// a person; `adopt` reads those tips against the resolution. A tip the
@@ -1219,12 +1230,24 @@ pub enum ReleaseAction {
     ///
     /// For each superseded tip the replaced write keeps as a loss reference,
     /// adopt also reads its own lines from its base against the adopted
-    /// tree. A line that write already lacks is not charged again. At a path
-    /// it leaves conflicted, carry a line forward only where the newest
-    /// listing write before it, held here, lacks it too, and neither its
-    /// merged content outside the conflict regions nor any side a region
+    /// tree. It reads each loss reference exactly once: a member parent of
+    /// the commit by its measure of that member, a member kept through an
+    /// inherited predecessor against its listing reference, and every other
+    /// one as a tip, one whose rewrite the commit merges and one with no
+    /// base included. Over an unchecked or absent write, the measure counts
+    /// a member parent's lines against the automerge and charges none. A
+    /// tip that the trunk contains and the commit's parents reach has no
+    /// change of its own to read, and adopt says so (for a member parent,
+    /// in the base lines it prints when it records). A tip this repository
+    /// does not hold refuses the adopt.
+    /// A line that write already lacks is not charged again. At a path
+    /// it leaves conflicted, carry a line forward only where the tip's held
+    /// reference before that write lacks it too (its newest listing write
+    /// before that write, held here, or the held write that the cut's
+    /// same-name published supersession rule reaches from it), and neither
+    /// its merged content outside the conflict regions nor any side a region
     /// adds holds it. A region's bases do not count. Where the regions or
-    /// that earlier write cannot be read, carry nothing forward there.
+    /// that reference cannot be read, carry nothing forward there.
     /// Without `--allow-loss`, each remaining lost line refuses the adopt
     /// (exit 3, nothing written), naming the line. With the flag, its event
     /// records the loss as `include --allow-loss` does. The event keeps each

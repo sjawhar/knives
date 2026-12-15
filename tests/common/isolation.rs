@@ -2,7 +2,7 @@
 //!
 //! Included by `tests/common/lab.rs`, which every integration test that starts
 //! git, jj or knives includes, by `tests/view_compat.rs`, and by the library's
-//! unit tests (`src/lib.rs`).
+//! and the binary's unit tests (`src/lib.rs`, `src/main.rs`).
 //!
 //! A test process inherits the environment of whoever runs the suite: a
 //! developer's shell, CI, or an agent session. Left as it is, every git, jj and
