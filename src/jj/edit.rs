@@ -21,7 +21,7 @@ use jj_lib::conflicts::{
 use jj_lib::diff::{ContentDiff, DiffHunkKind};
 use jj_lib::files::{MergeResult, merge_hunks};
 use jj_lib::matchers::EverythingMatcher;
-use jj_lib::merge::Merge;
+use jj_lib::merge::{Merge, SameChange};
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::repo::Repo as _;
@@ -731,7 +731,9 @@ pub(super) fn ruled_tree(
 
 /// Intermediate merges can resolve equal sides before another parent adds a
 /// conflict. R11 counts those sides separately, so its identity check reads
-/// the recursive terms before any intermediate resolution, never as output.
+/// the recursive terms before any intermediate resolution, as one tree for
+/// each term. The merge of those trees is never output, and is read only
+/// term by term ([`terms_at`]).
 fn parent_terms(
     repo: &dyn jj_lib::repo::Repo,
     parents: &[jj_lib::backend::CommitId],
@@ -836,7 +838,7 @@ impl RuleTrees {
             None,
         ) || ((same_merge
             || keeps_duplicate(&answered, None, conflict_at(store, path, &new)?.as_ref()))
-            && self.same_parent_terms(path)?)
+            && self.same_parent_terms(path, &answered)?)
             || simplified == value_at(&self.duplicate)?.simplify()
         {
             return Ok(None);
@@ -850,23 +852,55 @@ impl RuleTrees {
 
     /// A matching resolved merge alone cannot prove that the conflict's side
     /// counts stayed the same: equal sides may have merged before the conflict.
-    fn same_parent_terms(&self, path: &RepoPath) -> Result<bool, JjError> {
-        let value_at = |tree: &MergedTree| {
-            block_on(tree.path_value(path))
-                .map(|value| value.simplify())
-                .map_err(|error| store_error(&error))
-        };
-        let old = value_at(&self.old_terms)?;
-        let new = value_at(&self.new_terms)?;
+    /// So the recursive terms of both parent sets are read term by term
+    /// ([`terms_at`]), with no same-change resolution to hide a repeated side.
+    /// Where their whole-file multisets differ, their conflict hunks are
+    /// compared, counting only the hunks that lie in the actual conflict:
+    /// `answered`, the conflict the plain merge of the release in hand's own
+    /// parents leaves at the path, names the sides it holds, and a hunk of the
+    /// recursive terms with none of those sides is a region the actual merge
+    /// resolves on its own, no part of the hand resolution
+    /// ([`contested_hunks`]). The flattened recursive terms can put a genuine
+    /// side in a base and read a conflicted region as one value, so a region's
+    /// own shape cannot tell the two apart; the actual conflict's sides can.
+    fn same_parent_terms(
+        &self,
+        path: &RepoPath,
+        answered: &ConflictHunks,
+    ) -> Result<bool, JjError> {
+        let old = terms_at(&self.old_terms, path)?;
+        let new = terms_at(&self.new_terms, path)?;
         if same_terms(old.adds(), new.adds()) && same_terms(old.removes(), new.removes()) {
             return Ok(true);
         }
+        let actual_sides: Vec<&[u8]> = match answered {
+            ConflictHunks::Text(hunks) => hunks
+                .iter()
+                .flat_map(|hunk| hunk.sides.iter().map(Vec::as_slice))
+                .collect(),
+            ConflictHunks::Whole(_) => Vec::new(),
+        };
         let store = self.duplicate.store();
-        let Some(answered) = conflict_at(store, path, &old)? else {
+        let Some(answered_terms) = contested_hunks(store, path, &old, &actual_sides)? else {
             return Ok(false);
         };
-        Ok(conflict_at(store, path, &new)?.as_ref() == Some(&answered))
+        Ok(contested_hunks(store, path, &new, &actual_sides)?.as_ref() == Some(&answered_terms))
     }
+}
+
+/// The value at `path` of each tree of `terms`, the recursive terms of a set
+/// of parents ([`parent_terms`]), as one merge, with each side that equals a
+/// base cancelled ([`Merge::simplify`]) and nothing else resolved.
+/// [`MergedTree::path_value`] would also resolve, by jj's same-change rule,
+/// a merge whose sides left after that cancellation all hold one value: three
+/// a sides over two y bases would read as plain a, as two a sides over one y
+/// base would.
+fn terms_at(terms: &MergedTree, path: &RepoPath) -> Result<MergedTreeValue, JjError> {
+    let trees = block_on(terms.trees()).map_err(|error| store_error(&error))?;
+    let values = trees
+        .try_map(|tree| block_on(tree.path_value(path)))
+        .map_err(|error| store_error(&error))?;
+    Ok(values.simplify())
 }
 
 /// The terms of `value`, a conflict, as the contents of regular files, read
@@ -952,6 +986,54 @@ fn conflict_at(
     )))))
 }
 
+/// The hunks of the conflict that the recursive parent terms `value` leave at
+/// `path` that lie in the actual conflict, each read with every side it has,
+/// so a repeated side counts ([`same_parent_terms`]).
+///
+/// Each hunk is merged with [`SameChange::Keep`], so equal sides are not
+/// joined into one. A hunk is kept only where one of its sides is a side of
+/// `actual`, the sides the actual plain merge leaves conflicted at the path:
+/// a hunk with none of them is a region the actual merge resolves, cleanly or
+/// by same change, so the hand resolution never answered it, and a change to
+/// how many parents wrote it there is no change to the conflict. The flattened
+/// recursive terms can put a genuine side in a base and read a conflicted
+/// region as one value, so a hunk's own shape cannot tell a cleanly merged
+/// region from a conflicted one; the actual conflict's sides can. `None` where
+/// `value` is resolved.
+fn contested_hunks(
+    store: &jj_lib::store::Store,
+    path: &RepoPath,
+    value: &MergedTreeValue,
+    actual: &[&[u8]],
+) -> Result<Option<ConflictHunks>, JjError> {
+    let value = value.simplify();
+    if value.is_resolved() {
+        return Ok(None);
+    }
+    let Some(terms) = regular_terms(store, path, &value)? else {
+        return Ok(Some(ConflictHunks::Whole(value)));
+    };
+    let keep = MergeOptions {
+        same_change: SameChange::Keep,
+        ..store.merge_options().clone()
+    };
+    let MergeResult::Conflict(hunks) = merge_hunks(&terms, &keep) else {
+        return Ok(Some(ConflictHunks::Text(Vec::new())));
+    };
+    let hunks = hunks
+        .iter()
+        .map(Merge::simplify)
+        .filter(|hunk| !hunk.is_resolved())
+        .map(|hunk| conflict_hunk(&hunk))
+        .filter(|hunk| {
+            hunk.sides
+                .iter()
+                .any(|side| actual.contains(&side.as_slice()))
+        })
+        .collect();
+    Ok(Some(ConflictHunks::Text(hunks)))
+}
+
 /// The unresolved hunks of `merged`, the merge hunks of a conflict between
 /// regular files, in file order ([`ConflictHunk`]).
 ///
@@ -967,14 +1049,19 @@ fn hunk_list(merged: &MergeResult) -> Vec<ConflictHunk> {
         .iter()
         .map(Merge::simplify)
         .filter(|hunk| !hunk.is_resolved())
-        .map(|hunk| {
-            let mut bases: Vec<Vec<u8>> = hunk.removes().map(|term| term.to_vec()).collect();
-            let mut sides: Vec<Vec<u8>> = hunk.adds().map(|term| term.to_vec()).collect();
-            bases.sort_unstable();
-            sides.sort_unstable();
-            ConflictHunk { bases, sides }
-        })
+        .map(|hunk| conflict_hunk(&hunk))
         .collect()
+}
+
+/// One unresolved merge hunk read as spec R11 compares it: its bases and its
+/// sides, each sorted, so each is a multiset that counts how often each text
+/// occurs ([`ConflictHunk`]).
+fn conflict_hunk<T: AsRef<[u8]>>(hunk: &Merge<T>) -> ConflictHunk {
+    let mut bases: Vec<Vec<u8>> = hunk.removes().map(|term| term.as_ref().to_vec()).collect();
+    let mut sides: Vec<Vec<u8>> = hunk.adds().map(|term| term.as_ref().to_vec()).collect();
+    bases.sort_unstable();
+    sides.sort_unstable();
+    ConflictHunk { bases, sides }
 }
 
 /// Whether spec R11 keeps the duplicate's value at a path where the plain
@@ -1091,8 +1178,8 @@ mod tests {
     use jj_lib::repo_path::RepoPath;
 
     use super::{
-        BroughtLines, ConflictHunks, RuleTrees, block_on, changed_outside, counted_lines,
-        hunk_list, keeps_duplicate, left_to_union, padded,
+        BroughtLines, ConflictHunks, RuleTrees, block_on, changed_outside, conflict_at,
+        counted_lines, hunk_list, keeps_duplicate, left_to_union, padded,
     };
     use crate::changelog_union::test_support::merge_options;
     use crate::own_lines::{Lost, LostKind, Placed, PlacedLost};
@@ -1250,9 +1337,12 @@ mod tests {
         assert!(old_terms.is_resolved());
         assert!(new_terms.is_resolved());
         assert_ne!(old_terms, new_terms);
+        let answered = conflict_at(trees.duplicate.store(), path, &old_value)
+            .expect("read the actual conflict")
+            .expect("the actual plain merge conflicts");
         assert!(
             !trees
-                .same_parent_terms(path)
+                .same_parent_terms(path, &answered)
                 .expect("compare resolved parent terms")
         );
         let (written, hand_change_left_out) = trees
@@ -1261,6 +1351,85 @@ mod tests {
             .expect("distinct resolved parent terms must write the plain merge");
         assert_eq!(written, old_value);
         assert!(!hand_change_left_out);
+    }
+
+    #[test]
+    fn a_count_change_in_a_cleanly_merged_region_keeps_a_resolution_elsewhere() {
+        let directory = tempfile::tempdir().expect("create the store's directory");
+        let settings = jj_lib::settings::UserSettings::from_config_and_home_dir(
+            jj_lib::config::StackedConfig::with_defaults(),
+            None,
+        )
+        .expect("default jj settings");
+        let (_, repo) = block_on(jj_lib::workspace::Workspace::init_simple(
+            &settings,
+            directory.path(),
+        ))
+        .expect("initialize a repository");
+        let store = repo.store();
+        let path = RepoPath::from_internal_string("f").expect("a repository path");
+        let file = |text: &str| {
+            let id = block_on(store.write_file(path, &mut text.as_bytes())).expect("write a file");
+            let empty = MergedTree::resolved(store.clone(), store.empty_tree_id().clone());
+            let mut builder = MergedTreeBuilder::new(empty);
+            builder.set_or_remove(
+                path.to_owned(),
+                Merge::normal(TreeValue::File {
+                    id,
+                    executable: false,
+                    copy_id: CopyId::placeholder(),
+                }),
+            );
+            block_on(builder.write_tree()).expect("write a file tree")
+        };
+        let merge = |trees: Vec<MergedTree>| {
+            MergedTree::merge_no_resolve(Merge::from_vec(
+                trees
+                    .into_iter()
+                    .map(|tree| (tree, String::new()))
+                    .collect::<Vec<_>>(),
+            ))
+        };
+        // `f` has two regions far apart, a context line between them so each is
+        // its own hunk. A and P both change the top to `shared` (a cleanly
+        // merged region); A changes the bottom to `aside` and D to `dside` (a
+        // conflict), resolved by hand to A's side.
+        let base = file("one\nmid\ntwo\n");
+        let a = file("shared\nmid\naside\n");
+        let p = file("shared\nmid\ntwo\n");
+        let d = file("one\nmid\ndside\n");
+        let release = file("shared\nmid\naside\n");
+        let flat = |extra: Option<&MergedTree>| {
+            let mut parts = vec![base.clone(), base.clone(), a.clone(), base.clone()];
+            if let Some(p) = extra {
+                parts.push(p.clone());
+                parts.push(base.clone());
+            }
+            parts.push(d.clone());
+            merge(parts)
+        };
+        let old = block_on(flat(Some(&p)).resolve()).expect("merge the old parents");
+        let new = block_on(flat(None).resolve()).expect("merge the new parents");
+        let old_value = block_on(old.path_value(path)).expect("read the old conflict");
+        assert!(!old_value.is_resolved(), "the bottom region conflicts");
+        let trees = RuleTrees {
+            release: release.clone(),
+            old_terms: flat(Some(&p)),
+            new_terms: flat(None),
+            old_parents: vec![base.clone(), a.clone(), d],
+            new,
+            duplicate: release,
+        };
+        // Dropping P changes how many parents wrote the cleanly merged top
+        // region, but the bottom conflict the resolution answered is unchanged,
+        // so the rule keeps the resolution and names nothing.
+        assert!(
+            trees
+                .ruled(path, &old_value)
+                .expect("apply the rule")
+                .is_none(),
+            "a count change in a cleanly merged region must not reopen the conflict"
+        );
     }
 
     #[test]
