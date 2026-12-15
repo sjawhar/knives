@@ -1099,7 +1099,19 @@ fn prepare_consumer(consumer: Consumer, gate: bool) -> Prepared {
         }
         _ => fixture(false),
     };
-    let first = history.record();
+    let first = match consumer {
+        // M1 puts the trunk's `sensitive.txt` line back over P1's fix by
+        // hand: a loss of the fix's line, which `--allow-loss` records.
+        Consumer::OldHeld | Consumer::ScopedHorizon => {
+            history.record_losing_fix_lines(&[("sensitive.txt", "predecessor line", M1)])
+        }
+        // M2 changes P1's `fix.txt` line: a loss of the fix's line, which
+        // `--allow-loss` records.
+        Consumer::Audit | Consumer::AuditCommitted | Consumer::Members => {
+            history.record_losing_fix_lines(&[("fix.txt", "predecessor retained fix", M2)])
+        }
+        _ => history.record(),
+    };
     let mut target = history.m1.clone();
     let mut audit_revision = None;
     let (args, expected): (Vec<String>, i32) = match consumer {

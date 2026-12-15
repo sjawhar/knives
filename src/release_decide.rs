@@ -28,7 +28,7 @@ use knives::bind::Fork;
 use knives::cli::Exit;
 use knives::commands::claim::Bound;
 use knives::commands::release;
-use knives::ids::CommitId;
+use knives::ids::{CommitId, RepoName};
 use knives::jj::Repo;
 use knives::ledger::{DecidedFile, Draft, inline_human_text, problem_human_text};
 use knives::store::ForkLock;
@@ -45,6 +45,7 @@ use super::scribe_for;
 pub(crate) fn run_release_decide(
     fork: &Fork<'_>,
     (release, at, path, evidence): (&str, &str, &str, &str),
+    resolution_only: bool,
     bound: Bound<'_>,
 ) -> anyhow::Result<Exit> {
     let repo = &fork.name;
@@ -99,30 +100,73 @@ pub(crate) fn run_release_decide(
         }
     };
     let sha256 = release::sha256_hex(&bytes);
-    let draft = Draft {
-        evidence: vec![evidence.to_owned()],
-        decided_files: vec![DecidedFile {
-            path: path.to_owned(),
-            sha256: sha256.clone(),
-            cut: commit.as_str().to_owned(),
-        }],
-        ..Draft::event(
-            Some(release),
+    let file = DecidedFile {
+        path: path.to_owned(),
+        sha256: sha256.clone(),
+        cut: commit.as_str().to_owned(),
+    };
+    let (decided_files, resolution_files, text) = if resolution_only {
+        (
+            Vec::new(),
+            vec![file],
+            format!(
+                "decided {release} at {}: {path} (sha256 {sha256}) is a reviewed new file of the \
+                 cut's resolution",
+                commit.as_str()
+            ),
+        )
+    } else {
+        (
+            vec![file],
+            Vec::new(),
             decision_text((release, &commit), (path, &sha256)),
-            None,
         )
     };
+    let draft = Draft {
+        evidence: vec![evidence.to_owned()],
+        decided_files,
+        resolution_files,
+        ..Draft::event(Some(release), text, None)
+    };
     scribe_for(fork, bound)?.record(&draft)?;
-    let (release, path) = (inline_human_text(release), inline_human_text(path));
-    println!(
-        "{repo}: recorded the decision that {path} at {} carries the fixes by hand a cut of \
-         {release} there leaves undecided: sha256 {sha256}, evidence {}; a cut of {release} at \
-         {} reads that file so while it holds these bytes; nothing was committed",
-        commit.short(),
-        inline_human_text(evidence),
-        commit.short()
+    report_recorded(
+        repo,
+        (release, path, evidence),
+        (&commit, &sha256),
+        resolution_only,
     );
     Ok(Exit::Ok)
+}
+
+/// Confirm on stdout that `knives release decide` recorded its decision of
+/// `path` at `commit`, whose bytes have `sha256`, for `release` with
+/// `evidence`: a reviewed resolution-only new file, or a fix-by-hand
+/// decision.
+fn report_recorded(
+    repo: &RepoName,
+    (release, path, evidence): (&str, &str, &str),
+    (commit, sha256): (&CommitId, &str),
+    resolution_only: bool,
+) {
+    let (release, path) = (inline_human_text(release), inline_human_text(path));
+    if resolution_only {
+        println!(
+            "{repo}: recorded the decision that {path} at {} is a reviewed new file of the cut's \
+             resolution: sha256 {sha256}, evidence {}; it decides only that file at that commit \
+             while it holds these bytes; nothing was committed",
+            commit.short(),
+            inline_human_text(evidence),
+        );
+    } else {
+        println!(
+            "{repo}: recorded the decision that {path} at {} carries the fixes by hand a cut of \
+             {release} there leaves undecided: sha256 {sha256}, evidence {}; a cut of {release} at \
+             {} reads that file so while it holds these bytes; nothing was committed",
+            commit.short(),
+            inline_human_text(evidence),
+            commit.short()
+        );
+    }
 }
 
 /// The text of the decision event that binds `path`, whose bytes at
