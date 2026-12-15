@@ -4490,6 +4490,20 @@ mod adopted_fix_tests {
         assert!(!fix.names("é.txt"), "{entry:?}");
         assert!(fix.names("pré.txt"), "{entry:?}");
     }
+
+    #[test]
+    fn names_reads_a_resolved_only_marker_name_the_parsed_list_would_cut_short() {
+        // Given: a text adopt whose only list is the files resolved by hand,
+        // one file whose name holds `; why: `, which the event's parsed list
+        // ends at ([`RESOLVED_LIST_ENDS`]), with no beyond list after it. A
+        // reader of the parsed list would read `repair` and miss the file.
+        let entry = adopted("resolved by hand: repair; why: keep.txt; why: a repair");
+        let fix = adopted_fix_text(&entry, "integration");
+
+        // Then: the whole-text match reads the file whole, so a stand-in clone
+        // holds the fix to it and does not drop it.
+        assert!(fix.names("repair; why: keep.txt"), "{entry:?}");
+    }
 }
 
 #[cfg(test)]
