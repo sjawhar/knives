@@ -6758,10 +6758,13 @@ impl FixReferences<'_> {
 /// them, so the change against it also holds those earlier fixes. They are
 /// the earlier adopts' own fixes, each held as its own adopt holds it, never
 /// this adopt's: so a clone without the replaced write charges this adopt
-/// with the files it fixed, as one that holds the write does. An older
-/// event names those files in its text, so there a path that its lists do
-/// not give whole ([`crate::release_model::TEXT_PATH_PIECES`]) is no file of
-/// the fix.
+/// with the files it fixed, as one that holds the write does. Only an event
+/// that lists its files exactly ([`Entry::fix_files`]) names them well enough
+/// to hold its fix to its own files so: an older event names them in its text,
+/// which does not read a path of more than
+/// [`crate::release_model::TEXT_PATH_PIECES`] pieces back whole, so a
+/// stand-in clone keeps the whole change there and refuses the record rather
+/// than lose a fix the text cannot name.
 ///
 /// An event without its `fix_files` list, as an older knives writes it,
 /// names its files in its text alone, which gives back a path that holds a
@@ -6784,8 +6787,14 @@ fn adopted_fix(
         .into_iter()
         .filter(|file| jj::is_repository_path(file))
         .collect();
+    // The filter holds only where the event lists its files exactly. An
+    // older event names them in its text, which does not read a path of more
+    // than `TEXT_PATH_PIECES` pieces back whole, so its named set can lack a
+    // real fix file; filtering the change to it would drop that file. Such an
+    // event keeps the whole change, so a stand-in clone refuses the record
+    // rather than lose a fix it cannot name.
     let stand_in = matches!(measure, FixBaseline::Adopted { replaced: None, .. });
-    let only = stand_in.then(|| named.clone());
+    let only = (stand_in && !from_text).then(|| named.clone());
     let named = if from_text {
         repo.held_paths(adopt, &named)?
     } else {
