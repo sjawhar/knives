@@ -6750,6 +6750,23 @@ impl FixReferences<'_> {
 /// beyond them ([`measured_fix_files`]). A deletion is content: the file's
 /// absence is the fix there.
 ///
+/// Where `measure` is an automerge of the adopt's composition, which stands
+/// in for the write the adopt replaced where that write is no baseline here
+/// ([`fix_baseline`]), only the files that `event` names are files of the
+/// fix. The adopt measured its fix against that write, which carries each
+/// earlier fix by hand of the release, and the automerge carries none of
+/// them, so the change against it also holds those earlier fixes. They are
+/// the earlier adopts' own fixes, each held as its own adopt holds it, never
+/// this adopt's: so a clone without the replaced write charges this adopt
+/// with the files it fixed, as one that holds the write does. `event` names
+/// those files ([`AdoptedFixText::names`]): a `fix_files` list holds each
+/// one, and an older event's text holds each one whole, as a run of its
+/// pieces, so the match reads a wide path too, not only one the capped
+/// enumeration of its named files gives back. The one path it cannot read is
+/// one that holds `, `, which the text names no better than its pieces: the
+/// match keeps a piece of it, so a stand-in clone refuses rather than lose a
+/// fix, and the record names the piece.
+///
 /// An event without its `fix_files` list, as an older knives writes it,
 /// names its files in its text alone, which gives back a path that holds a
 /// separator in pieces ([`crate::release_model::AdoptedFixFiles::from_text`]).
@@ -6764,7 +6781,8 @@ fn adopted_fix(
     (name, (event, adopt)): (&str, (&Entry, &CommitId)),
     references: &mut FixReferences<'_>,
 ) -> Result<Option<AdoptedFix>, jj::JjError> {
-    let named = crate::release_model::adopted_fix_text(event, name).files();
+    let fix_text = crate::release_model::adopted_fix_text(event, name);
+    let named = fix_text.files();
     let from_text = named.from_text;
     let named: Vec<String> = named
         .files
@@ -6776,7 +6794,19 @@ fn adopted_fix(
     } else {
         named
     };
-    let files = measured_fix_files(repo, (measure.baseline(), adopt), named, references)?;
+    // In a stand-in clone, the change against the automerge holds this adopt's
+    // fix and every earlier fix the replaced write carried, so hold the change
+    // to the files this adopt's event names ([`AdoptedFixText::names`]). The
+    // match reads a path whole, so it keeps a wide path a text event cannot
+    // enumerate, and drops an inherited file the event does not name.
+    let stand_in = matches!(measure, FixBaseline::Adopted { replaced: None, .. });
+    let filter = stand_in.then_some(&fix_text);
+    let files = measured_fix_files(
+        repo,
+        (measure.baseline(), adopt),
+        (named, filter),
+        references,
+    )?;
     Ok((!files.is_empty()).then(|| AdoptedFix {
         name: name.to_owned(),
         commit: adopt.clone(),
@@ -6798,15 +6828,26 @@ fn adopted_fix(
 /// A file of `named`, the files that the adopt's event names, each once,
 /// that the change leaves out is one that nothing here measures: its hold
 /// lasts while its reference holds there what the adopt holds, nothing at
-/// both included. A file with no reference stays held.
+/// both included. A file with no reference stays held. With `filter`, this
+/// adopt's event ([`AdoptedFixText`]) in a stand-in clone, a file of the
+/// change the event does not name is no file of the fix: it is an earlier
+/// fix the replaced write carried, held by its own adopt ([`adopted_fix`]).
 fn measured_fix_files(
     repo: &Repo,
     (baseline, adopt): (jj::ResolutionBaseline<'_>, &CommitId),
-    named: Vec<String>,
+    (named, filter): (
+        Vec<String>,
+        Option<&crate::release_model::AdoptedFixText<'_>>,
+    ),
     references: &mut FixReferences<'_>,
 ) -> Result<Vec<HeldFile>, jj::JjError> {
     let changes = jj::resolution_changes(repo, baseline, adopt)?;
-    let touched: Vec<String> = changes.resolved.into_iter().chain(changes.beyond).collect();
+    let touched: Vec<String> = changes
+        .resolved
+        .into_iter()
+        .chain(changes.beyond)
+        .filter(|path| filter.is_none_or(|fix| fix.names(path)))
+        .collect();
     let mut uncarried: Vec<(CommitId, Vec<String>)> = Vec::new();
     let mut files = Vec::new();
     for path in &touched {

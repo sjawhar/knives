@@ -3117,6 +3117,376 @@ fn a_record_in_a_clone_without_the_write_an_adopt_replaced_holds_the_file_it_nam
     assert_eq!(ledger_entries(&home), entries, "{out}");
 }
 
+/// RELEASE, a knives cut of `feat/alpha` and `feat/beta`, fixed by hand at
+/// `first.txt` and adopted; with `first_fetched`, RELEASE pushed there and
+/// the second clone fetched, so that clone holds the first adopt. Then, in
+/// the work checkout, `feat/gamma` included, an edit that carries
+/// `first.txt` and is never pushed; that edit fixed by hand at `second.txt`
+/// and adopted, measured against the edit; the three branches and RELEASE
+/// pushed, and the second clone fetched. That clone holds the second adopt
+/// and not the edit it replaced, so it measures the second adopt's fix
+/// against an automerge of its members, which also differs from the adopt
+/// at `first.txt`: the first adopt's fix, which the edit carried. Returns
+/// the first adopt's commit and the second's.
+fn replaced_edit_unfetched_lab(
+    first_fetched: bool,
+) -> (Lab, tempfile::TempDir, CommitId, CommitId) {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = release_test_home(&lab);
+    let cut = knives_release(&lab, &home, &["cut", RELEASE]);
+    assert_eq!(cut.status.code(), Some(0), "{}", text(&cut));
+    let first = fix_by_hand(
+        (&lab, &home),
+        RELEASE,
+        &[("first.txt", Some("the first fix\n"))],
+        "the first fix by hand",
+    );
+    if first_fetched {
+        for branch in ["feat/alpha", "feat/beta", RELEASE] {
+            lab.push_branch(branch);
+        }
+        fetch_second_clone(&lab);
+    }
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    let included = knives_release(&lab, &home, &["include", "feat/gamma"]);
+    assert_eq!(included.status.code(), Some(0), "{}", text(&included));
+    let edit = commit_at(&lab, RELEASE);
+    assert_eq!(
+        file_at_revision(&lab, RELEASE, "first.txt"),
+        "the first fix\n",
+        "the edit carries the first fix"
+    );
+    let second = fix_by_hand(
+        (&lab, &home),
+        RELEASE,
+        &[("second.txt", Some("the second fix\n"))],
+        "the second fix by hand",
+    );
+    let measured = newest_event(&home, RELEASE);
+    assert!(
+        measured.text.contains(&format!(
+            "measured against the recorded edit {}; changed beyond the baseline's conflicts: \
+             second.txt (why:",
+            edit.short()
+        )),
+        "the second adopt measured its fix, second.txt alone, against the edit: {measured:?}"
+    );
+    for branch in ["feat/alpha", "feat/beta", "feat/gamma", RELEASE] {
+        lab.push_branch(branch);
+    }
+    if first_fetched {
+        lab.jj_at(&lab.second, ["git", "fetch", "--all-remotes"]);
+    } else {
+        fetch_second_clone(&lab);
+    }
+    assert!(
+        second_clone_holds(&lab, &second)
+            && !second_clone_holds(&lab, &edit)
+            && second_clone_holds(&lab, &first) == first_fetched,
+        "the second clone holds the second adopt, not the edit it replaced, and the first adopt \
+         only where it was fetched"
+    );
+    (lab, home, first, second)
+}
+
+/// The next release merged by hand in the second clone of `feat/alpha`,
+/// `feat/beta` and `feat/gamma` as origin holds them, with `second.txt` as
+/// the second adopt holds it and without `first.txt`, and no ref on it.
+/// Returns its commit.
+fn second_fix_only_merge_in_second_clone(lab: &Lab) -> CommitId {
+    lab.jj_at(
+        &lab.second,
+        [
+            "new",
+            "-r",
+            "feat/alpha@origin",
+            "-r",
+            "feat/beta@origin",
+            "-r",
+            "feat/gamma@origin",
+            "-m",
+            "the next release, merged by hand",
+        ],
+    );
+    std::fs::write(lab.second.join("second.txt"), "the second fix\n").expect("write second.txt");
+    lab.jj_at(&lab.second, ["new"]);
+    CommitId::new(lab.revision(&lab.second, "@-", "commit_id").trim())
+}
+
+/// Whether `out` names RELEASE's adopt `adopt` as one whose fix by hand a
+/// commit lacks or leaves undecided.
+fn charges_adopt(out: &str, adopt: &CommitId) -> bool {
+    out.contains(&format!(
+        "the fix by hand of {RELEASE}'s adopt {}, in",
+        adopt.short()
+    ))
+}
+
+#[test]
+fn a_clone_without_the_edit_an_adopt_replaced_holds_that_adopt_to_its_own_files_alone() {
+    // Given: [`replaced_edit_unfetched_lab`], whose second clone holds
+    // neither the first adopt nor the edit the second adopt replaced; and the
+    // next release merged by hand there with the second adopt's fix and
+    // without the first's.
+    let (lab, home, first, second) = replaced_edit_unfetched_lab(false);
+    let commit = second_fix_only_merge_in_second_clone(&lab);
+
+    // When: it is recorded in the second clone.
+    let recorded = cut_in_second_clone(
+        &lab,
+        &home,
+        &["release/2026-08-05", "--at", commit.as_str()],
+    );
+
+    // Then: it is recorded. The second adopt's fix is `second.txt`, which the
+    // record carries; `first.txt` is the first adopt's fix, and that adopt,
+    // which the clone does not hold, holds nothing here and is named.
+    let out = text(&recorded);
+    assert!(!charges_adopt(&out, &second), "{out}");
+    assert_eq!(recorded.status.code(), Some(0), "{out}");
+    assert!(
+        out.contains(&recorded_line("release/2026-08-05", &commit)),
+        "{out}"
+    );
+    assert!(
+        out.contains(&holds_nothing_for(&first, "this record")),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_clone_without_the_edit_an_adopt_replaced_charges_an_earlier_fix_to_the_adopt_that_made_it() {
+    // Given: [`replaced_edit_unfetched_lab`], whose second clone holds the
+    // first adopt and not the edit the second adopt replaced; and the next
+    // release merged by hand there with the second adopt's fix and without
+    // the first's.
+    let (lab, home, first, second) = replaced_edit_unfetched_lab(true);
+    let commit = second_fix_only_merge_in_second_clone(&lab);
+    let entries = ledger_entries(&home);
+
+    // When: it is recorded in the second clone.
+    let recorded = cut_in_second_clone(
+        &lab,
+        &home,
+        &["release/2026-08-05", "--at", commit.as_str()],
+    );
+
+    // Then: it is refused for `first.txt`, naming the first adopt, which made
+    // that fix, and never the second, whose fix the record carries. Nothing
+    // is written.
+    let out = text(&recorded);
+    assert!(!charges_adopt(&out, &second), "{out}");
+    assert_eq!(recorded.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains(&format!(
+            "demo: refusing to record release/2026-08-05 at {}: it does not carry the fix by hand \
+             of {RELEASE}'s adopt {}, in 1 file(s): first.txt\n",
+            commit.short(),
+            first.short()
+        )),
+        "{out}"
+    );
+    assert_eq!(ledger_entries(&home), entries, "{out}");
+}
+
+#[test]
+fn a_clone_without_the_replaced_write_refuses_a_text_adopts_fix_it_cannot_name() {
+    // Given: RELEASE, a knives cut of `feat/alpha` and `feat/beta`; then
+    // `feat/gamma` included, an edit that is never pushed; then that edit
+    // fixed by hand at one file whose path joins 17 pieces with `, `, one
+    // more than an older event's text is read for, and adopted, its event as
+    // a knives from before the `fix_files` list writes it. The branches and
+    // RELEASE are pushed and the second clone fetched, so it holds the adopt
+    // and not the edit it replaced, and measures the adopt's fix against an
+    // automerge whose text cannot name the 17-piece file.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = release_test_home(&lab);
+    let cut = knives_release(&lab, &home, &["cut", RELEASE]);
+    assert_eq!(cut.status.code(), Some(0), "{}", text(&cut));
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    let included = knives_release(&lab, &home, &["include", "feat/gamma"]);
+    assert_eq!(included.status.code(), Some(0), "{}", text(&included));
+    let edit = commit_at(&lab, RELEASE);
+    let seventeen = (1..=17)
+        .map(|piece| format!("p{piece:02}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let adopt = fix_by_hand(
+        (&lab, &home),
+        RELEASE,
+        &[(seventeen.as_str(), Some("the fix\n"))],
+        "a fix by hand of a wide path",
+    );
+    without_fix_files(&home, RELEASE);
+    for branch in ["feat/alpha", "feat/beta", "feat/gamma", RELEASE] {
+        lab.push_branch(branch);
+    }
+    fetch_second_clone(&lab);
+    assert!(
+        second_clone_holds(&lab, &adopt) && !second_clone_holds(&lab, &edit),
+        "the second clone holds the adopt and not the edit it replaced"
+    );
+    // and: the next release merged by hand there, a plain merge of the three
+    // branches with no file added beyond them, so the only fix it lacks is
+    // the 17-piece file.
+    lab.jj_at(
+        &lab.second,
+        [
+            "new",
+            "-r",
+            "feat/alpha@origin",
+            "-r",
+            "feat/beta@origin",
+            "-r",
+            "feat/gamma@origin",
+            "-m",
+            "the next release, merged by hand",
+        ],
+    );
+    lab.jj_at(&lab.second, ["new"]);
+    let commit = CommitId::new(lab.revision(&lab.second, "@-", "commit_id").trim());
+    let entries = ledger_entries(&home);
+
+    // When: it is recorded in the second clone.
+    let recorded = cut_in_second_clone(
+        &lab,
+        &home,
+        &["release/2026-08-05", "--at", commit.as_str()],
+    );
+
+    // Then: it is refused, naming the adopt and its 17-piece file. The text
+    // cannot name that file whole, so the clone does not drop it: it keeps
+    // the whole change and refuses. Nothing is written.
+    let out = text(&recorded);
+    assert_eq!(recorded.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains(&format!(
+            "it does not carry the fix by hand of {RELEASE}'s adopt {}, in 1 file(s): {seventeen}\n",
+            adopt.short()
+        )),
+        "{out}"
+    );
+    assert_eq!(ledger_entries(&home), entries, "{out}");
+}
+
+#[test]
+fn a_clone_without_the_replaced_write_charges_a_text_adopt_only_its_own_named_file() {
+    // Given: [`replaced_edit_unfetched_lab`], whose second clone holds
+    // neither the first adopt nor the edit the second adopt replaced; both
+    // adopt events rewritten as a knives from before the `fix_files` list
+    // writes them, so each names its file in its text alone; and the next
+    // release merged by hand there with the second adopt's fix `second.txt`
+    // and without the first's `first.txt`.
+    let (lab, home, first, second) = replaced_edit_unfetched_lab(false);
+    without_fix_files(&home, RELEASE);
+    let commit = second_fix_only_merge_in_second_clone(&lab);
+
+    // When: it is recorded in the second clone.
+    let recorded = cut_in_second_clone(
+        &lab,
+        &home,
+        &["release/2026-08-05", "--at", commit.as_str()],
+    );
+
+    // Then: it is recorded. The second adopt's text names only `second.txt`,
+    // which the record carries, so the record does not charge it for the
+    // first adopt's `first.txt`; the first adopt, which the clone cannot
+    // read, holds nothing here and is named.
+    let out = text(&recorded);
+    assert!(!charges_adopt(&out, &second), "{out}");
+    assert!(!out.contains("first.txt"), "{out}");
+    assert_eq!(recorded.status.code(), Some(0), "{out}");
+    assert!(
+        out.contains(&recorded_line("release/2026-08-05", &commit)),
+        "{out}"
+    );
+    assert!(
+        out.contains(&holds_nothing_for(&first, "this record")),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_clone_without_the_replaced_write_refuses_a_text_adopts_fix_whose_name_holds_a_marker() {
+    // Given: RELEASE cut; `feat/gamma` included, an edit never pushed; that
+    // edit fixed by hand at one file whose path holds `; why: `, a part the
+    // event's text ends a list at, and adopted, its event as a knives from
+    // before the `fix_files` list writes it; the branches and RELEASE pushed
+    // and the second clone fetched, so it holds the adopt and not the edit it
+    // replaced.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = release_test_home(&lab);
+    let cut = knives_release(&lab, &home, &["cut", RELEASE]);
+    assert_eq!(cut.status.code(), Some(0), "{}", text(&cut));
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    let included = knives_release(&lab, &home, &["include", "feat/gamma"]);
+    assert_eq!(included.status.code(), Some(0), "{}", text(&included));
+    let edit = commit_at(&lab, RELEASE);
+    let marked = "repair; why: keep.txt";
+    let adopt = fix_by_hand(
+        (&lab, &home),
+        RELEASE,
+        &[(marked, Some("the fix\n"))],
+        "a fix by hand of a path that holds a marker",
+    );
+    without_fix_files(&home, RELEASE);
+    for branch in ["feat/alpha", "feat/beta", "feat/gamma", RELEASE] {
+        lab.push_branch(branch);
+    }
+    fetch_second_clone(&lab);
+    assert!(
+        second_clone_holds(&lab, &adopt) && !second_clone_holds(&lab, &edit),
+        "the second clone holds the adopt and not the edit it replaced"
+    );
+    // and: the next release merged by hand there, a plain merge of the three
+    // branches, so the only fix it lacks is the marker file.
+    lab.jj_at(
+        &lab.second,
+        [
+            "new",
+            "-r",
+            "feat/alpha@origin",
+            "-r",
+            "feat/beta@origin",
+            "-r",
+            "feat/gamma@origin",
+            "-m",
+            "the next release, merged by hand",
+        ],
+    );
+    lab.jj_at(&lab.second, ["new"]);
+    let commit = CommitId::new(lab.revision(&lab.second, "@-", "commit_id").trim());
+    let entries = ledger_entries(&home);
+
+    // When: it is recorded in the second clone.
+    let recorded = cut_in_second_clone(
+        &lab,
+        &home,
+        &["release/2026-08-05", "--at", commit.as_str()],
+    );
+
+    // Then: it is refused, naming the adopt and its marker file. The event's
+    // text ends a list at `; why: `, so a reader of its lists would miss the
+    // file; the whole-text match reads it whole, so the clone keeps it and
+    // refuses rather than record a release that lacks it.
+    let out = text(&recorded);
+    assert_eq!(recorded.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains(&format!(
+            "it does not carry the fix by hand of {RELEASE}'s adopt {}, in 1 file(s): {marked}\n",
+            adopt.short()
+        )),
+        "{out}"
+    );
+    assert_eq!(ledger_entries(&home), entries, "{out}");
+}
+
 /// Each file of the fork's ledger that holds an `adopt` event of `name`:
 /// its path, its frontmatter and its text.
 fn adopt_event_files(
