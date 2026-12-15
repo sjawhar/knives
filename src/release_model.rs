@@ -2121,6 +2121,41 @@ fn text_paths<'a>(lists: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
     paths
 }
 
+/// Whether `raw`, the whole fix region of an `adopt` event's text
+/// ([`FixNames::Text`]), names `path` whole: `path` occurs in it between two
+/// of the separators the writer puts around a file, so a path of any width
+/// matches, a separator in it too. The writer begins each list with `: ` and
+/// joins its files with `, ` ([`adopted_text`]), and ends a list with `; `
+/// or ` (`, so the run is bounded on the left by `: ` or `, ` and on the
+/// right by `, `, `; `, ` (` or the end. The writer wrote each file of the
+/// fix there, so every file matches; a part after the lists may hold a path
+/// the fix did not change, which then matches too, so the match reads an
+/// extra file where the text is ambiguous, never one less.
+fn names_in_raw(raw: &str, path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let mut from = 0;
+    while let Some(rel) = raw[from..].find(path) {
+        let at = from + rel;
+        let before = &raw[..at];
+        let after = &raw[at + path.len()..];
+        let left = before.ends_with(": ") || before.ends_with(", ");
+        let right = after.is_empty()
+            || after.starts_with(", ")
+            || after.starts_with("; ")
+            || after.starts_with(" (");
+        if left && right {
+            return true;
+        }
+        // Advance past this occurrence's first character, to the next char
+        // boundary, so an overlapping later occurrence is still found and a
+        // multi-byte character is never split (`raw[from..]` would panic).
+        from = at + raw[at..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
 /// What an `adopt` event of `release`, or the cut event of a release of
 /// plain commits ([`plain_commits_carrier`]), names as the files of its fix
 /// by hand, read once ([`AdoptedFixText::files`]).
@@ -2162,7 +2197,11 @@ pub fn adopted_fix_text<'a>(entry: &'a Entry, release: &str) -> AdoptedFixText<'
         .rsplit_once("; parents: ")
         .map_or(parts, |(parts, _)| parts);
     let (resolved, beyond) = text_lists(parts);
-    AdoptedFixText(FixNames::Text { resolved, beyond })
+    AdoptedFixText(FixNames::Text {
+        raw: parts,
+        resolved,
+        beyond,
+    })
 }
 
 /// What an `adopt` event names as the files of its fix by hand, read once
@@ -2177,10 +2216,13 @@ enum FixNames<'a> {
     Nothing,
     /// Its `fix_files` list ([`Entry::fix_files`]).
     Listed(&'a [FixFile]),
-    /// Its text alone, as an older knives writes it: the files resolved by
-    /// hand, then those changed beyond the baseline's conflicts
-    /// ([`text_lists`]).
+    /// Its text alone, as an older knives writes it: `raw` is the whole
+    /// fix region of the event's text, the files resolved by hand and those
+    /// changed beyond the baseline's conflicts and every part after them up
+    /// to the parents ([`adopted_fix_parts`]); `resolved` and `beyond` are
+    /// the two lists that region begins with ([`text_lists`]).
     Text {
+        raw: &'a str,
         resolved: &'a str,
         beyond: Option<&'a str>,
     },
@@ -2204,13 +2246,39 @@ impl AdoptedFixText<'_> {
                     from_text: false,
                 }
             }
-            FixNames::Text { resolved, beyond } => AdoptedFixFiles {
+            FixNames::Text {
+                resolved, beyond, ..
+            } => AdoptedFixFiles {
                 files: text_paths(std::iter::once(resolved).chain(beyond))
                     .into_iter()
                     .map(str::to_owned)
                     .collect(),
                 from_text: true,
             },
+        }
+    }
+
+    /// Whether the event names `path`, a repository path, as a file of its
+    /// fix by hand.
+    ///
+    /// A `fix_files` list names it where the list holds it. An older event
+    /// names it in its text, which emits each path unescaped, so neither
+    /// separator a path may hold is read back: a `, ` reads the path as
+    /// pieces, and a list-ending ` ; why: ` and its kin
+    /// ([`RESOLVED_LIST_ENDS`]) cut a list short. So the text does not read a
+    /// path's pieces back as the path, and this reads `path` against the whole
+    /// fix region whole ([`names_in_raw`]): the writer wrote each file of the
+    /// fix there between its separators, so the region holds every file whole,
+    /// a wide one too, and holds a file the fix did not change only where a
+    /// part names it. A path that holds a separator may match a piece of
+    /// another path, so the match reads an extra file where the text is
+    /// ambiguous, never one less: a reader that holds a fix to its own files
+    /// reads one more file there, never loses one.
+    pub fn names(&self, path: &str) -> bool {
+        match self.0 {
+            FixNames::Nothing => false,
+            FixNames::Listed(listed) => listed.iter().any(|file| file.path == path),
+            FixNames::Text { raw, .. } => names_in_raw(raw, path),
         }
     }
 }
@@ -4735,6 +4803,64 @@ mod adopted_fix_tests {
                 "{parts}"
             );
         }
+    }
+
+    #[test]
+    fn names_reads_a_text_adopts_own_file_whole_and_no_embedded_other() {
+        // Given: a text adopt that resolved a file by hand whose name holds a
+        // list-ending marker, and one changed beyond the conflicts whose name
+        // holds a multi-byte character.
+        let entry = adopted(
+            "resolved by hand: repair; why: keep.txt; changed beyond the baseline's conflicts: \
+             café.txt (why: a repair)",
+        );
+        let fix = adopted_fix_text(&entry, "integration");
+
+        // Then: it names each own file whole, from the resolved list and the
+        // beyond list alike, a marker-bearing and a multi-byte name included.
+        assert!(fix.names("repair; why: keep.txt"), "resolved marker name");
+        assert!(fix.names("café.txt"), "beyond multi-byte name");
+
+        // And: it does not name a file it did not change where the name is a
+        // substring at no separator boundary. The check for a path embedded
+        // inside a multi-byte character must not panic.
+        assert!(
+            !fix.names("é.txt"),
+            "embedded in café.txt, no left boundary"
+        );
+        assert!(!fix.names("other.txt"), "absent");
+        // The marker in `repair; why: keep.txt` reads as a separator, so the
+        // match reads `keep.txt` as named too: an extra file where the text is
+        // ambiguous, which a stand-in clone charges and refuses over, never
+        // one less.
+        assert!(fix.names("keep.txt"), "over-read at the `why: ` boundary");
+    }
+
+    #[test]
+    fn names_does_not_split_a_multi_byte_character_when_a_match_is_rejected() {
+        // Given: a text adopt that resolved `pré.txt` by hand, which holds the
+        // inherited path `é.txt` as a substring starting inside `pr`.
+        let entry = adopted("resolved by hand: pré.txt");
+        let fix = adopted_fix_text(&entry, "integration");
+
+        // Then: the inherited `é.txt` is not named, and the search past its
+        // rejected occurrence advances over the whole `é` without panicking.
+        assert!(!fix.names("é.txt"), "{entry:?}");
+        assert!(fix.names("pré.txt"), "{entry:?}");
+    }
+
+    #[test]
+    fn names_reads_a_resolved_only_marker_name_the_parsed_list_would_cut_short() {
+        // Given: a text adopt whose only list is the files resolved by hand,
+        // one file whose name holds `; why: `, which the event's parsed list
+        // ends at ([`RESOLVED_LIST_ENDS`]), with no beyond list after it. A
+        // reader of the parsed list would read `repair` and miss the file.
+        let entry = adopted("resolved by hand: repair; why: keep.txt; why: a repair");
+        let fix = adopted_fix_text(&entry, "integration");
+
+        // Then: the whole-text match reads the file whole, so a stand-in clone
+        // holds the fix to it and does not drop it.
+        assert!(fix.names("repair; why: keep.txt"), "{entry:?}");
     }
 }
 

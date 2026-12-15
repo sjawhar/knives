@@ -781,13 +781,18 @@ fn a_conflicted_hunk_whose_sides_the_release_changed_counts_as_answered() {
 
 /// A release of M, A, P and D cut together, with `f` x on the trunk, a for
 /// A, a again for P (a cherry-pick of A) and d for D: `f` conflicts, and is
-/// resolved by hand to a and adopted. Returns the lab and its home.
-fn cherry_pick_resolved() -> (Lab, tempfile::TempDir) {
+/// resolved by hand to a and adopted. jj merges three or more parents in the
+/// order of their commit ids, so whether D's id sorts after both A's and P's
+/// decides whether jj joins A's and P's equal sides before D's conflicts
+/// with them: `d_last` picks which ([`order_d`]). Returns the lab and its
+/// home.
+fn cherry_pick_resolved(d_last: bool) -> (Lab, tempfile::TempDir) {
     let lab = trunk_with(&[("f", "x\n")]);
     member(&lab, M, &[("m.txt", "m\n")]);
     member(&lab, A, &[("f", "a\n")]);
     member(&lab, P, &[("f", "a\n")]);
     member(&lab, D, &[("f", "d\n")]);
+    order_d(&lab, d_last);
     let (home, _consumer) = release_test_home(&lab);
     let cut = release_ran(&lab, &home, &["cut", RELEASE]);
     assert_eq!(conflicts_of(&lab, RELEASE), ["f"], "{cut}");
@@ -796,39 +801,66 @@ fn cherry_pick_resolved() -> (Lab, tempfile::TempDir) {
     (lab, home)
 }
 
+/// Reword A, P and D until D's commit id sorts after both A's and P's
+/// exactly when `last`. A commit id is a hash, so each rewording draws the
+/// three places anew; rewording D alone could not pass an A or P whose id
+/// sorts near the top.
+fn order_d(lab: &Lab, last: bool) {
+    for attempt in 0..64 {
+        let (a, p, d) = (commit_at(lab, A), commit_at(lab, P), commit_at(lab, D));
+        if (d.as_str() > a.as_str() && d.as_str() > p.as_str()) == last {
+            return;
+        }
+        for member in [A, P, D] {
+            let message = format!("{member}, reworded {attempt}");
+            lab.jj_work(["describe", "-r", member, "-m", message.as_str()]);
+        }
+    }
+    panic!("fixture: no rewording put D's commit id where asked");
+}
+
 #[test]
 fn a_dropped_cherry_pick_changes_a_sides_count_and_the_plain_merge_is_written() {
-    // Given (K14 21): `f` resolved by hand to a, which A and its
-    // cherry-pick P both write.
-    let (lab, home) = cherry_pick_resolved();
+    for d_last in [true, false] {
+        // Given (K14 21): `f` resolved by hand to a, which A and its
+        // cherry-pick P both write, with D's commit id after both of theirs
+        // and then before one.
+        let (lab, home) = cherry_pick_resolved(d_last);
 
-    // When: the cherry-pick is dropped.
-    let dropped = release_ok(&lab, &home, &["drop", P, "--why", "a duplicate"]);
+        // When: the cherry-pick is dropped.
+        let dropped = release_ok(&lab, &home, &["drop", P, "--why", "a duplicate"]);
 
-    // Then: a's side counts once now, so `f` holds the conflict of the plain
-    // merge of M, A and D, never x, and the output reports it.
-    assert_eq!(conflicts_of(&lab, RELEASE), ["f"], "{dropped}");
-    let expected = hunks(&plain(&lab, &[M, A, D], "f"));
-    assert!(!expected.is_empty(), "the plain merge leaves no conflict");
-    assert_eq!(hunks(&show(&lab, "f")), expected, "{dropped}");
-    assert!(dropped.contains(&left_for_a_person(&["f"])), "{dropped}");
-    assert!(dropped.contains(&written_line("f", true)), "{dropped}");
+        // Then, in either order: a's side counts once now, so `f` holds the
+        // conflict of the plain merge of M, A and D, never x, and the output
+        // reports it.
+        let out = format!("d_last={d_last}: {dropped}");
+        assert_eq!(conflicts_of(&lab, RELEASE), ["f"], "{out}");
+        let expected = hunks(&plain(&lab, &[M, A, D], "f"));
+        assert!(!expected.is_empty(), "the plain merge leaves no conflict");
+        assert_eq!(hunks(&show(&lab, "f")), expected, "{out}");
+        assert!(dropped.contains(&left_for_a_person(&["f"])), "{out}");
+        assert!(dropped.contains(&written_line("f", true)), "{out}");
+    }
 }
 
 #[test]
 fn an_equal_repeat_of_a_side_keeps_the_resolution() {
-    // Given: `f` resolved by hand to a, which A and its cherry-pick P both
-    // write, and Q, which changes another file.
-    let (lab, home) = cherry_pick_resolved();
-    member(&lab, Q, &[("q.txt", "q\n")]);
+    for d_last in [true, false] {
+        // Given: `f` resolved by hand to a, which A and its cherry-pick P
+        // both write, in either order of D's commit id against theirs, and
+        // Q, which changes another file.
+        let (lab, home) = cherry_pick_resolved(d_last);
+        member(&lab, Q, &[("q.txt", "q\n")]);
 
-    // When: Q is included, which keeps A and P.
-    let included = release_ok(&lab, &home, &["include", Q]);
+        // When: Q is included, which keeps A and P.
+        let included = release_ok(&lab, &home, &["include", Q]);
 
-    // Then: `f` keeps the resolution, and nothing names it.
-    assert!(conflicts_of(&lab, RELEASE).is_empty(), "{included}");
-    assert_eq!(show(&lab, "f"), "a\n", "{included}");
-    assert!(!included.contains(&written_prefix("f")), "{included}");
+        // Then: `f` keeps the resolution, and nothing names it.
+        let out = format!("d_last={d_last}: {included}");
+        assert!(conflicts_of(&lab, RELEASE).is_empty(), "{out}");
+        assert_eq!(show(&lab, "f"), "a\n", "{out}");
+        assert!(!included.contains(&written_prefix("f")), "{out}");
+    }
 }
 
 #[test]
