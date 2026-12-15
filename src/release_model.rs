@@ -2145,7 +2145,10 @@ fn names_in_raw(raw: &str, path: &str) -> bool {
         if left && right {
             return true;
         }
-        from = at + 1;
+        // Advance past this occurrence's first character, to the next char
+        // boundary, so an overlapping later occurrence is still found and a
+        // multi-byte character is never split (`raw[from..]` would panic).
+        from = at + raw[at..].chars().next().map_or(1, char::len_utf8);
     }
     false
 }
@@ -4442,6 +4445,50 @@ mod adopted_fix_tests {
                 "{parts}"
             );
         }
+    }
+
+    #[test]
+    fn names_reads_a_text_adopts_own_file_whole_and_no_embedded_other() {
+        // Given: a text adopt that resolved a file by hand whose name holds a
+        // list-ending marker, and one changed beyond the conflicts whose name
+        // holds a multi-byte character.
+        let entry = adopted(
+            "resolved by hand: repair; why: keep.txt; changed beyond the baseline's conflicts: \
+             café.txt (why: a repair)",
+        );
+        let fix = adopted_fix_text(&entry, "integration");
+
+        // Then: it names each own file whole, from the resolved list and the
+        // beyond list alike, a marker-bearing and a multi-byte name included.
+        assert!(fix.names("repair; why: keep.txt"), "resolved marker name");
+        assert!(fix.names("café.txt"), "beyond multi-byte name");
+
+        // And: it does not name a file it did not change where the name is a
+        // substring at no separator boundary. The check for a path embedded
+        // inside a multi-byte character must not panic.
+        assert!(
+            !fix.names("é.txt"),
+            "embedded in café.txt, no left boundary"
+        );
+        assert!(!fix.names("other.txt"), "absent");
+        // The marker in `repair; why: keep.txt` reads as a separator, so the
+        // match reads `keep.txt` as named too: an extra file where the text is
+        // ambiguous, which a stand-in clone charges and refuses over, never
+        // one less.
+        assert!(fix.names("keep.txt"), "over-read at the `why: ` boundary");
+    }
+
+    #[test]
+    fn names_does_not_split_a_multi_byte_character_when_a_match_is_rejected() {
+        // Given: a text adopt that resolved `pré.txt` by hand, which holds the
+        // inherited path `é.txt` as a substring starting inside `pr`.
+        let entry = adopted("resolved by hand: pré.txt");
+        let fix = adopted_fix_text(&entry, "integration");
+
+        // Then: the inherited `é.txt` is not named, and the search past its
+        // rejected occurrence advances over the whole `é` without panicking.
+        assert!(!fix.names("é.txt"), "{entry:?}");
+        assert!(fix.names("pré.txt"), "{entry:?}");
     }
 }
 
