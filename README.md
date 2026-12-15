@@ -830,6 +830,16 @@ instead `no decision record can decide it, since the file is not one regular
 file at <commit>`. A candidate is no commit yet, so its refusal says instead
 that a decision record decides a file only at a commit that a cut records.
 
+For a new regular file created only by a published cut's merge resolution,
+whose unexplained drift prevents recording the cut, the release owner can
+instead record its review with `knives release decide RELEASE --at COMMIT
+--path PATH --evidence LINK --resolution-only`. The event stores the full
+commit, path and SHA-256 in a separate `resolution_files` list. A cut of that
+release at that commit reads the file as reviewed only if its bytes match and
+it is absent from the previous release, the upstream trunk and every merge
+parent. This does not settle member losses, existing-file drift or an
+undecided fix by hand. Older knives ignore this list.
+
 When an undecided fix, unread member or unproven drop refuses the cut after `--allow-loss` already
 gave a reason, the refusal does not ask for it again. Nothing is recorded.
 

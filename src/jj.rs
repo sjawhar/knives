@@ -3270,6 +3270,14 @@ impl Repo {
         regular_file_content(self.repo.store(), path, &value)
     }
 
+    /// Whether `path` is absent, rather than a non-file or conflict, at the
+    /// given commit. An unreadable commit or tree is an error.
+    pub fn path_absent(&self, revision: &CommitId, path: &str) -> Result<bool, JjError> {
+        let path = internal_path(path)?;
+        let value = path_value_at(&self.commit(revision.as_str())?.tree(), path)?;
+        Ok(matches!(value.as_resolved(), Some(None)))
+    }
+
     /// Whether `path` (repository-internal, `/`-separated) holds the same
     /// value at `first` and `second`: the same file, symlink, directory or
     /// conflict, or nothing at either.

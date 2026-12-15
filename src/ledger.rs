@@ -367,6 +367,16 @@ pub struct Entry {
     /// other entry. An older knives ignores the field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decided_files: Vec<DecidedFile>,
+    /// New files a `knives release decide --resolution-only` reviewed: a
+    /// file created only by one cut's merge resolution, with the SHA-256 of
+    /// its exact bytes there and the cut's full commit id. A cut of that
+    /// release at that commit reads such a file, which no member or trunk
+    /// explains, as reviewed rather than unexplained drift, only where a
+    /// record names that commit and that path and the file's bytes there
+    /// have that SHA-256. Empty on every other entry. An older knives
+    /// ignores the field, so it never settles a fix by hand.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolution_files: Vec<DecidedFile>,
     /// The superseded tips and accepted lost members a release write keeps
     /// as loss references. A dated or series cut keeps each member whose
     /// lines it records as lost (`; lost: …` in its text) that is no member
@@ -565,6 +575,8 @@ struct Frontmatter {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     decided_files: Vec<DecidedFile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    resolution_files: Vec<DecidedFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     loss_references: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     claim_change: Option<String>,
@@ -601,6 +613,7 @@ impl Frontmatter {
             parents: entry.parents.clone(),
             fix_files: entry.fix_files.clone(),
             decided_files: entry.decided_files.clone(),
+            resolution_files: entry.resolution_files.clone(),
             loss_references: entry.loss_references.clone(),
             claim_change: entry.claim_change.clone(),
             claim_change_why: entry.claim_change_why.clone(),
@@ -647,6 +660,7 @@ impl Frontmatter {
             parents: self.parents,
             fix_files: self.fix_files,
             decided_files: self.decided_files,
+            resolution_files: self.resolution_files,
             loss_references: self.loss_references,
             claim_change: self.claim_change,
             claim_change_why: self.claim_change_why,
@@ -1427,6 +1441,10 @@ pub struct Draft<'a> {
     /// The file a `knives release decide` decided at one cut commit
     /// ([`Entry::decided_files`]); empty for every other entry.
     pub decided_files: Vec<DecidedFile>,
+    /// The reviewed resolution-only new files a `knives release decide
+    /// --resolution-only` recorded ([`Entry::resolution_files`]); empty for
+    /// every other entry.
+    pub resolution_files: Vec<DecidedFile>,
     /// The superseded tips the write keeps as loss references
     /// ([`Entry::loss_references`]); empty for every other entry.
     pub loss_references: Vec<String>,
@@ -1471,6 +1489,7 @@ impl<'a> Draft<'a> {
             parents: Vec::new(),
             fix_files: Vec::new(),
             decided_files: Vec::new(),
+            resolution_files: Vec::new(),
             loss_references: Vec::new(),
             claim_change: None,
             claim_change_why: None,
@@ -1664,6 +1683,7 @@ impl Scribe {
             parents: draft.parents.clone(),
             fix_files: draft.fix_files.clone(),
             decided_files: draft.decided_files.clone(),
+            resolution_files: draft.resolution_files.clone(),
             loss_references: draft.loss_references.clone(),
             claim_change: draft.claim_change.clone(),
             claim_change_why: draft.claim_change_why.clone(),
@@ -2002,6 +2022,7 @@ mod tests {
             parents: Vec::new(),
             fix_files: Vec::new(),
             decided_files: Vec::new(),
+            resolution_files: Vec::new(),
             loss_references: Vec::new(),
             disposition: None,
             statement: None,
@@ -2339,6 +2360,43 @@ mod tests {
             "{text}"
         );
         assert!(older.decided_files.is_empty(), "{older:?}");
+    }
+
+    #[test]
+    fn a_resolution_files_list_round_trips_whole_and_is_absent_from_other_events() {
+        // Given: a decision event that binds one reviewed resolution-only
+        // new file of one cut commit by the SHA-256 of its bytes.
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::at(dir.path().join("a-repo"));
+        let decision = Entry {
+            kind: Kind::Event,
+            evidence: vec!["https://example.com/review/2".to_owned()],
+            resolution_files: vec![DecidedFile {
+                path: "packages/catalog/test/guard.test.ts".to_owned(),
+                sha256: "cd".repeat(32),
+                cut: "89abcdef0123456789abcdef0123456789abcdef".to_owned(),
+            }],
+            ..entry(
+                Some("integration"),
+                "decided integration at 89abcdef0123456789abcdef0123456789abcdef",
+            )
+        };
+
+        // When: it is written and read back, and an event of the same shape
+        // with no list, as every other event and an older knives write it,
+        // is read.
+        ledger.append(&decision).unwrap();
+        let text = std::fs::read_to_string(only_file(ledger.path())).unwrap();
+        let read = ledger.read().unwrap().entries;
+        let older = read_one(&adopt_file(""));
+
+        // Then: the file reads back in its own list, separate from
+        // `decided_files` so an older knives never settles a fix by hand
+        // with it, and the event without the list carries none.
+        assert_eq!(read, vec![decision]);
+        assert!(text.contains("[[resolution_files]]\n"), "{text}");
+        assert!(!text.contains("[[decided_files]]\n"), "{text}");
+        assert!(older.resolution_files.is_empty(), "{older:?}");
     }
 
     #[test]
