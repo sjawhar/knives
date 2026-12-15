@@ -1344,6 +1344,10 @@ pub enum ReleaseAction {
         /// evidence. It must not be blank.
         #[arg(long, value_name = "LINK", value_parser = evidence_token)]
         evidence: String,
+        /// Decide a new file created only in this cut's merge resolution.
+        /// It does not decide any fix by hand.
+        #[arg(long)]
+        resolution_only: bool,
     },
     /// The release's parents, or whether a revision's content is carried.
     ///

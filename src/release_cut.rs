@@ -1839,6 +1839,7 @@ impl Withdrawal {
             parents: Vec::new(),
             fix_files: Vec::new(),
             decided_files: Vec::new(),
+            resolution_files: Vec::new(),
             loss_references: Vec::new(),
             claim_change: None,
             claim_change_why: None,
@@ -5892,6 +5893,43 @@ fn checked_committed_cut(
         historical.require_predecessor_bases(cut.commit, &audit)?;
     }
     audit.leave_fixes_to_gate(&gate.fixes);
+    // A separate decision may explain only a new regular file made in this
+    // merge's resolution. It never settles member losses or existing paths.
+    if cut.parents.len() >= 2
+        && let (Some(release), Some((previous, _))) =
+            (gate.decided_release(), cut.context.drift_from)
+    {
+        let records = gate.ledger.iter().filter(|entry| {
+            entry.kind.is_event() && entry.subject.as_deref() == Some(release.as_str())
+        });
+        let mut remaining = Vec::new();
+        for path in std::mem::take(&mut audit.unexplained) {
+            let bytes = gate.opened.file_bytes(cut.commit, &path)?;
+            let mut absent = gate.opened.path_absent(previous, &path)?
+                && gate.opened.path_absent(cut.context.upstream_trunk, &path)?;
+            for parent in cut.parents {
+                absent &= gate.opened.path_absent(parent, &path)?;
+            }
+            let decided = bytes.as_ref().is_some_and(|bytes| {
+                let hash = release::sha256_hex(bytes);
+                records.clone().any(|entry| {
+                    entry.resolution_files.iter().any(|file| {
+                        file.cut == cut.commit.as_str() && file.path == path && file.sha256 == hash
+                    })
+                })
+            });
+            if absent && decided {
+                println!(
+                    "{repo}: {}: reviewed new resolution file decided at {}",
+                    inline_human_text(&path),
+                    cut.commit.short()
+                );
+            } else {
+                remaining.push(path);
+            }
+        }
+        audit.unexplained = remaining;
+    }
     let mut lost = match gate.in_hand {
         Some((name, _)) if gate.record.is_none() => {
             lost_parents(repo, &mut audit, (gate, name, cut.commit), allow_drop)?

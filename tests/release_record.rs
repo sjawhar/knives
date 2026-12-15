@@ -622,6 +622,201 @@ fn a_change_no_member_explains_is_refused_outside_a_stacked_series() {
 }
 
 #[test]
+fn a_reviewed_resolution_only_new_file_can_be_recorded_at_its_cut() {
+    // The previous cut and each member lack the file; only the new merge
+    // resolution creates it, as in the published 60c09c1f cut.
+    let (lab, home) = hand_cut_lab();
+    let previous = record(&lab, &home, RELEASE, &commit_at(&lab, RELEASE));
+    assert_eq!(previous.status.code(), Some(0), "{}", text(&previous));
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    lab.jj_work([
+        "new",
+        "-r",
+        "feat/alpha",
+        "-r",
+        "feat/beta",
+        "-r",
+        "feat/gamma",
+        "-m",
+        "reviewed resolution",
+    ]);
+    std::fs::write(lab.work_path().join("guard.txt"), "reviewed resolution\n")
+        .expect("write the new file");
+    lab.jj_work(["new"]);
+    let commit = commit_of(&lab, "@-");
+    let name = "release/2026-08-05";
+
+    let refused = record(&lab, &home, name, &commit);
+    assert_eq!(refused.status.code(), Some(3), "{}", text(&refused));
+    assert!(text(&refused).contains("guard.txt"), "{}", text(&refused));
+    let decision = knives_release(
+        &lab,
+        &home,
+        &[
+            "decide",
+            name,
+            "--at",
+            commit.as_str(),
+            "--path",
+            "guard.txt",
+            "--evidence",
+            "https://example.com/review",
+            "--resolution-only",
+        ],
+    );
+    assert_eq!(decision.status.code(), Some(0), "{}", text(&decision));
+    let recorded = record(&lab, &home, name, &commit);
+    assert!(
+        matches!(recorded.status.code(), Some(0 | 1)),
+        "{}",
+        text(&recorded)
+    );
+    assert!(
+        text(&recorded).contains("as its cut"),
+        "{}",
+        text(&recorded)
+    );
+    assert_eq!(
+        newest_event(&home, name).anchor.as_deref(),
+        Some(commit.as_str())
+    );
+}
+
+#[test]
+fn a_resolution_decision_is_bound_to_the_file_its_bytes_and_a_new_file() {
+    // The cut adds a new resolution file, guard.txt, and also drifts an
+    // existing file, alpha.txt, that feat/alpha holds. A resolution decision
+    // explains only the new file at its exact bytes.
+    let (lab, home) = hand_cut_lab();
+    let previous = record(&lab, &home, RELEASE, &commit_at(&lab, RELEASE));
+    assert_eq!(previous.status.code(), Some(0), "{}", text(&previous));
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    lab.jj_work([
+        "new",
+        "-r",
+        "feat/alpha",
+        "-r",
+        "feat/beta",
+        "-r",
+        "feat/gamma",
+        "-m",
+        "reviewed resolution",
+    ]);
+    std::fs::write(lab.work_path().join("guard.txt"), "reviewed resolution\n")
+        .expect("write the new file");
+    // alpha.txt exists on feat/alpha; changing it in the merge is drift of
+    // an existing file, which a resolution decision must never explain.
+    std::fs::write(lab.work_path().join("alpha.txt"), "drifted in the merge\n")
+        .expect("drift the existing file");
+    lab.jj_work(["new"]);
+    let commit = commit_of(&lab, "@-");
+    let name = "release/2026-08-06";
+    let decide = |path: &str| {
+        knives_release(
+            &lab,
+            &home,
+            &[
+                "decide",
+                name,
+                "--at",
+                commit.as_str(),
+                "--path",
+                path,
+                "--evidence",
+                "https://example.com/review",
+                "--resolution-only",
+            ],
+        )
+    };
+
+    // A decision for the drifting existing file does not explain it: still refused.
+    assert_eq!(decide("alpha.txt").status.code(), Some(0));
+    let existing = record(&lab, &home, name, &commit);
+    assert_eq!(existing.status.code(), Some(3), "{}", text(&existing));
+    assert!(text(&existing).contains("alpha.txt"), "{}", text(&existing));
+
+    // With the new file decided too, the drifting existing file still refuses it.
+    assert_eq!(decide("guard.txt").status.code(), Some(0));
+    let still = record(&lab, &home, name, &commit);
+    assert_eq!(still.status.code(), Some(3), "{}", text(&still));
+    assert!(text(&still).contains("alpha.txt"), "{}", text(&still));
+    assert!(
+        text(&still).contains("guard.txt: reviewed new resolution file decided"),
+        "{}",
+        text(&still)
+    );
+}
+
+#[test]
+fn a_resolution_decision_with_other_bytes_does_not_explain_the_new_file() {
+    // A decision recorded against the wrong bytes of the new file leaves it
+    // unexplained, as the file-bound decision record is bound to exact bytes.
+    let (lab, home) = hand_cut_lab();
+    let previous = record(&lab, &home, RELEASE, &commit_at(&lab, RELEASE));
+    assert_eq!(previous.status.code(), Some(0), "{}", text(&previous));
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    lab.jj_work([
+        "new",
+        "-r",
+        "feat/alpha",
+        "-r",
+        "feat/beta",
+        "-r",
+        "feat/gamma",
+        "-m",
+        "reviewed resolution",
+    ]);
+    std::fs::write(lab.work_path().join("guard.txt"), "reviewed resolution\n")
+        .expect("write the new file");
+    lab.jj_work(["new"]);
+    let commit = commit_of(&lab, "@-");
+    // A second commit holds the same new file with different bytes; a
+    // decision at it binds a different SHA-256 for guard.txt.
+    lab.jj_work(["new", "-r", commit.as_str(), "-m", "other bytes"]);
+    std::fs::write(lab.work_path().join("guard.txt"), "other bytes\n")
+        .expect("rewrite the new file");
+    lab.jj_work(["new"]);
+    let other = commit_of(&lab, "@-");
+    let name = "release/2026-08-07";
+
+    let decision = knives_release(
+        &lab,
+        &home,
+        &[
+            "decide",
+            name,
+            "--at",
+            other.as_str(),
+            "--path",
+            "guard.txt",
+            "--evidence",
+            "https://example.com/review",
+            "--resolution-only",
+        ],
+    );
+    assert_eq!(decision.status.code(), Some(0), "{}", text(&decision));
+    let refused = record(&lab, &home, name, &commit);
+    assert_eq!(refused.status.code(), Some(3), "{}", text(&refused));
+    assert!(text(&refused).contains("guard.txt"), "{}", text(&refused));
+
+    // Bind the same wrong hash to the actual commit in a separate event.
+    // This isolates the hash check from the commit check.
+    let ledger = Ledger::at(lab::ledger_path(home.path()));
+    let mut wrong = ledger
+        .read()
+        .expect("read ledger")
+        .entries
+        .into_iter()
+        .find(|entry| !entry.resolution_files.is_empty())
+        .expect("resolution decision");
+    wrong.resolution_files[0].cut = commit.as_str().to_owned();
+    ledger.append(&wrong).expect("write wrong-hash decision");
+    let refused = record(&lab, &home, name, &commit);
+    assert_eq!(refused.status.code(), Some(3), "{}", text(&refused));
+    assert!(text(&refused).contains("guard.txt"), "{}", text(&refused));
+}
+
+#[test]
 fn a_first_record_with_a_change_no_member_explains_is_refused() {
     // Given: the series' first release, merged by hand of two branches, with
     // a file added in the merge itself that no member has. No release of the
