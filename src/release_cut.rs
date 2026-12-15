@@ -1969,20 +1969,24 @@ impl Withdrawal {
 /// which the publish remote holds ([`fixed_record_at`]); the publish
 /// remote's commit must be neither the write, nor a rewrite that stands for
 /// it, nor a descendant of either, as a write it holds was published
-/// ([`unpushed_newest_write`]); and this repository's operation history must
-/// show the exact write visible before it became hidden
+/// ([`unpushed_newest_write`]); no tag or `record: published` note may name
+/// the write; and this repository's operation history must show the exact
+/// write visible before it became hidden
 /// ([`knives::jj::Repo::local_abandonment`]): a correction withdraws only a
 /// write that this clone made and then abandoned. A hidden import proves
 /// nothing, and one clone never withdraws another clone's live write.
 ///
 /// With WRITE it withdraws each earlier write that WRITE replaces, directly
-/// or through the writes below it, and that the publish remote never held
-/// ([`replaced_writes`]): each write an `adopt` names, whether or not this
-/// repository holds it, and each write the chain steps to below an edit by
-/// `include`, `drop`, `advance` or `rebase` that this repository holds and
-/// abandoned. Withdrawn alone, WRITE would leave such a write as the newest
-/// recorded write, and the record would be refused. Any other write ends
-/// the chain and stays recorded.
+/// or through the writes below it, that the publish remote never held and
+/// that no tag or `record: published` note names ([`replaced_writes`]):
+/// each write an `adopt` names, whether or not this repository holds it,
+/// and each write the chain steps to below an edit by `include`, `drop`,
+/// `advance` or `rebase` that this repository holds and abandoned, or that
+/// a later recorded write of the branch, held here and published without
+/// holding it, supersedes while this clone does not keep it visible.
+/// Withdrawn alone, WRITE could leave such a write as the newest recorded
+/// write, and the record would be refused. Any other write ends the chain
+/// and stays recorded.
 ///
 /// Each refusal of a write that this clone did not abandon says how to
 /// keep it, and the way on without it, each by a command that works in

@@ -2018,7 +2018,10 @@ pub fn adopted_fix_replaces<'a>(entry: &'a Entry, release: &str) -> Option<&'a s
 /// `None` for every other event, a cut and an edit by `include`, `drop`,
 /// `advance` or `rebase` among them: below such an edit `cut --corrects`
 /// steps to the next older recorded write instead, which it withdraws only
-/// where this clone holds it and abandoned it ([`composes_afresh`]).
+/// where this clone holds it and abandoned it ([`composes_afresh`]), or
+/// where a later recorded write of `release`, held here and published
+/// without holding it, supersedes it while this clone does not keep it
+/// visible.
 pub fn adopt_replaces<'a>(entry: &'a Entry, release: &str) -> Option<&'a str> {
     let replaced = adopt_replaced_text(entry, release)?;
     let (commit, _) = replaced.split_once("; ").unwrap_or((replaced, ""));

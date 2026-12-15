@@ -912,9 +912,11 @@ struct Adoption<'a> {
     supersessions: release::SupersessionEvidence,
     /// The reason that states those losses, where there are any.
     allow_loss: Option<&'a str>,
-    /// The line for each member that the trunk holds on its first-parent
-    /// line: the base it was read from, or that none of its lines was read
-    /// ([`HeldBase::line`]).
+    /// The lines the report prints for the member bases: for each member
+    /// parent not read from its fork point, the base it was read from or
+    /// that none of its lines was read ([`HeldBase::line`]); then the lines
+    /// of the kept-member and superseded-tip readings and of the same-name
+    /// supersessions they used.
     bases: Vec<String>,
     /// Whether the baseline is a recorded write ([`Replaced::is_baseline`]).
     /// An automerge stands in for a write this repository does not hold or
@@ -1224,8 +1226,8 @@ fn superseded_tip_losses(
             .member_base(opened, (tip, trunk), &ordinary)?
             .unwrap_or(ordinary);
         if base == *tip {
-            // `measure` already named a member parent with no base of its
-            // own, so the reference keeps one line.
+            // `measure`'s base lines already name a member parent with no
+            // base of its own, so the tip reader adds no second line.
             if !members.contains(tip) {
                 readings.push(format!(
                     "  {}: its lines are not read: the trunk holds it and a parent of {} \
