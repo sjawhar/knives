@@ -912,7 +912,8 @@ built on it; the record reads that member's own change from P1. A member built
 below P1, whose history does not hold P1 (one built on a commit of P1's history
 or of the trunk, say), may hold only recorded writes P1 holds, each checked, and
 the record and every later reader read its own change from the commit where its
-history meets P1's (the commit of P1's history it is built on). Supply
+history meets P1's (the commit of P1's history it is built on); one whose history
+meets P1's at no one commit is refused. Supply
 every real Git parent exactly once with `--member`.
 None can be a carrier or a recorded release write. Partial evidence, a different
 tree, unavailable objects, or use outside fixed-branch `cut --at` refuses.
@@ -920,9 +921,12 @@ Both recording passes require readable commits, trees and blobs for the evidence
 including the selected member bases and listing references. Matching object IDs
 or a successful retention push do not replace those local reads. This clone must
 hold each recorded write of the branch that is newer than P1 in the branch's
-write order, or the record refuses and names it with `knives sync`; a write older
-than P1 in that order, such as a superseded write an older knives recorded
-without publishing it, is not read and need not be held.
+write order, or the record refuses and names it with `knives sync`. A write older
+than P1 in that order, such as a superseded edit an older knives recorded without
+publishing it, need not be held where it holds no fix by hand. One that holds a fix
+(an adopt, or a record of plain commits that lists fix files) refuses the record,
+naming it and its fix's files, unless a later recorded cut's event records going
+without that fix: a fix nothing here can read is unknown, never held.
 
 The record changes neither published commit nor tree. It has `kind = "historical"`,
 the ordinary cut-event prefix, current writer and time, explicit predecessor and

@@ -1630,6 +1630,55 @@ fn checked_historical<'l>(
         "refusing historical record {commit}: predecessor {predecessor} is no active recorded \
          write of {name}; record it first"
     );
+    // A write older than the predecessor that this repository does not hold
+    // is passed over only where it holds no fix by hand. An adopt's fix, or
+    // the fix of a record of plain commits, that nothing here can read is
+    // unknown, never held: the record is refused, naming the write and its
+    // fix's files, unless a later recorded cut's event records going
+    // without that fix (`; without the fix by hand of …`,
+    // `restated_delta`), which accounts for it.
+    let events: Vec<_> = knives::release_model::recorded_write_events(ledger, name).collect();
+    let mut past = false;
+    let mut unread = Vec::new();
+    for (at, (event, write)) in events.iter().enumerate() {
+        let held = opened.resolve_commit(write.commit.as_str()).ok();
+        if !past {
+            past = held.as_ref() == Some(&predecessor);
+            continue;
+        }
+        let holds_fix = knives::release_model::adopted_fix_replaces(event, name).is_some()
+            || (knives::release_model::plain_commits_carrier(event, name).is_some()
+                && !event.fix_files.is_empty());
+        if held.is_some() || !holds_fix {
+            continue;
+        }
+        let without = format!(
+            "; without {}",
+            knives::release_model::fix_title((name, &write.commit), str::to_owned)
+        );
+        let accounted = events.iter().take(at).any(|(later, later_write)| {
+            later_write.kind == knives::release_model::RecordedWriteKind::Cut
+                && later.text.contains(&without)
+        });
+        if !accounted {
+            let files = knives::release_model::adopted_fix_text(event, name)
+                .files()
+                .files
+                .join(", ");
+            unread.push(format!(
+                "{name}'s adopt {} holds a fix by hand in {files}",
+                write.commit.short()
+            ));
+        }
+    }
+    anyhow::ensure!(
+        unread.is_empty(),
+        "refusing historical record {commit}: this repository does not hold these writes \
+         older than predecessor {predecessor}, and no later recorded cut records going without \
+         their fixes, so nothing here can tell whether {commit} keeps them: {}; fetch the \
+         ledger's objects with `knives sync`, then run the command again",
+        unread.join("; ")
+    );
     // Parent-role validation also excludes active writes of another name.
     // This does not supply Pins, which use only the reader's scoped events.
     let withdrawn = knives::release_model::Withdrawn::read(ledger);
@@ -1739,6 +1788,17 @@ fn checked_historical<'l>(
                      that predecessor does not hold"
                 );
             }
+            // Every reader reads the member from where its history meets the
+            // predecessor's ([`knives::release_pins::Pins::member_base`]); where
+            // they meet at no one commit below the member, no reader could
+            // agree with the record on where its own change starts.
+            let met = opened.fork_point_of(std::slice::from_ref(member), &predecessor)?;
+            anyhow::ensure!(
+                met != predecessor && met != *member && opened.is_ancestor(&met, member)?,
+                "refusing historical record {commit}: member {member} is built below \
+                 predecessor {predecessor}, and their histories meet at no one commit, so no \
+                 reader can tell where its own change starts; nothing was recorded"
+            );
             continue;
         }
         let mut newest = None;

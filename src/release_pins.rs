@@ -176,7 +176,12 @@ impl Pins {
             }
             let mut associated = false;
             for member in &pin.members {
-                if repo.held_commit(member.as_str())?.is_none() {
+                // Only a member the record took as built below its
+                // predecessor: a successor of one built on it that was
+                // rewritten off it keeps the legacy reading.
+                if repo.held_commit(member.as_str())?.is_none()
+                    || repo.is_ancestor(predecessor, member)?
+                {
                     continue;
                 }
                 let succession = match succession.get_or_insert_with(|| {

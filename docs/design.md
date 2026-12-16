@@ -838,8 +838,13 @@ could be newer than P1 in a member's history. A write older than P1 in that orde
 need not be held: a member built on P1 finds its newest applicable write at or
 before P1, and a member built below P1 is read against every write the repository
 holds, since a write it does not hold is in the history of no commit it holds. So a
-superseded write that an older knives recorded without publishing it does not
-refuse the record. Both recording passes use
+superseded edit that an older knives recorded without publishing it does not
+refuse the record. An older write it does not hold that holds a fix by hand (an
+adopt, `adopted_fix_replaces`, or a record of plain commits that lists fix files)
+does: nothing here can read that fix, and a fix unread is unknown, never held. The
+refusal names each such write and its fix's files, unless a later recorded cut's
+event records going without that fix (`; without the fix by hand of …`), which
+accounts for it. Both recording passes use
 `checked_committed_cut` and the ordinary composition gate. The record also checks
 that the reading of each member built on P1 starts at P1
 (`HistoricalRecord::require_predecessor_bases`). A member built below P1 is read
@@ -849,8 +854,12 @@ takes a tip that is, or succeeds, a member of a Historical record whose
 predecessor the tip does not hold to that fork point (`Pins::below_base`), so
 every later reader reads it from the same base. Where the histories do not meet
 in one commit below the tip, two such records meet it at different commits, or
-the meeting is below the tip's ordinary base, the ordinary reading stays. A
-recorded member this repository does not hold is passed over there, never read.
+the meeting is below the tip's ordinary base, the ordinary reading stays; the
+record refuses a member built below P1 whose history meets P1's at no one commit,
+so no recorded member reaches the first case. Only a recorded member built below
+its record's predecessor takes this base: a successor of a member built on it
+that was rewritten off it keeps the ordinary reading. A recorded member this
+repository does not hold is passed over there, never read.
 A failed retention-ref push appends no event.
 Repeating a recorded composition keeps the ordinary no-duplicate refusal.
 

@@ -858,6 +858,76 @@ fn historical_an_unheld_older_write_is_not_asked_for() {
     );
 }
 
+/// An older write this clone does not hold is passed over only where it
+/// holds no fix by hand: an adopt's fix that nothing here can read is
+/// unknown, never held. An adopt recorded before P1, which no clone holds,
+/// whose fix is `old-fix.txt`, refuses the record, naming the adopt and its
+/// fix's files, and nothing is written; where a later recorded cut's event
+/// records going without that fix (`; without the fix by hand of …`), the
+/// fix is accounted for, and the record goes ahead.
+fn historical_an_unheld_older_adopt_with_a_fix_refuses_unless_a_later_cut_accounts_for_it() {
+    for accounted in [false, true] {
+        let history = fixture(false);
+        let entries = ledger_entries(&history.home);
+        let p1_cut = entries
+            .iter()
+            .find(|entry| {
+                knives::release_model::recorded_write(entry, RELEASE)
+                    .is_some_and(|write| write.commit == history.p1)
+            })
+            .expect("P1's cut")
+            .clone();
+        let recorded_at: jiff::Timestamp = p1_cut.ts.parse().expect("P1's cut timestamp");
+        let absent = CommitId::new("5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a");
+        let mut adopt = p1_cut.clone();
+        adopt.ts = jiff::Timestamp::from_nanosecond(recorded_at.as_nanosecond() - 1)
+            .expect("one nanosecond before P1's cut")
+            .to_string();
+        adopt.kind = Kind::Event;
+        adopt.historical = None;
+        adopt.evidence = vec![absent.to_string(), history.inherited.to_string()];
+        adopt.parents = vec![knives::ledger::RecordedParent {
+            commit: history.inherited.to_string(),
+            branches: vec![INHERITED.to_owned()],
+        }];
+        adopt.text = format!(
+            "edited {RELEASE} as {} (change qqqqqqqqqqqq) with 1 parent(s): adopted: replaces \
+             the recorded cut {}; measured against the recorded cut {}; changed beyond the \
+             baseline's conflicts: old-fix.txt (why: protected old hand fix)",
+            absent.short(),
+            history.w0.short(),
+            history.w0.short()
+        );
+        adopt.fix_files = vec![knives::ledger::FixFile {
+            path: "old-fix.txt".to_owned(),
+            change: knives::ledger::FixChange::Beyond,
+        }];
+        Ledger::at(ledger_path(history.home.path()))
+            .append(&adopt)
+            .expect("encode another machine's adopt");
+        if accounted {
+            let mut later = p1_cut.clone();
+            later.text = format!(
+                "{}; without the fix by hand of {RELEASE}'s adopt {}, in 1 file(s): old-fix.txt",
+                p1_cut.text,
+                absent.short()
+            );
+            replace_event(&history.home, &p1_cut, &later);
+            history.record();
+            continue;
+        }
+        let output = history.untouched(&history.args());
+        let message = text(&output);
+        assert!(
+            message.contains(&format!(
+                "{RELEASE}'s adopt {} holds a fix by hand in old-fix.txt",
+                absent.short()
+            )),
+            "{message}"
+        );
+    }
+}
+
 /// The real members of a published composition need not all be built on
 /// P1. M1 holds P1, so the record inherits P1 through it; `feat/below` is
 /// built on W0, a recorded write that P1 holds, and `feat/fresh` on the
@@ -1020,6 +1090,54 @@ fn historical_a_member_below_on_an_unrecorded_commit_reads_from_it() {
     );
     history.assert_base(&history.m1, &history.p1);
     history.assert_base(&on_inherited, &history.inherited);
+}
+
+/// A member built below the predecessor whose history meets the
+/// predecessor's at no one commit has no base every reader can agree on:
+/// `feat/crossed` merges M1 and M2, as P2 does, without P2, so the two
+/// histories meet at both. The record refuses it, naming the member, and
+/// writes nothing.
+fn historical_a_member_below_meeting_the_predecessor_at_two_commits_refuses() {
+    let history = fixture(false);
+    history.record();
+    let stacked = on(
+        &history.lab,
+        "feat/m3",
+        &[history.p2.as_str()],
+        &[("m3.txt", "m3 one\nm3 two\n")],
+    );
+    let crossed = on(
+        &history.lab,
+        "feat/crossed",
+        &[history.m1.as_str(), history.m2.as_str()],
+        &[("crossed.txt", "crossed one\ncrossed two\n")],
+    );
+    let subject = compose(&history.lab, &[stacked.as_str(), crossed.as_str()], &[]);
+    publish(&history.lab);
+    publication(&history.lab, &history.home, &subject);
+    let tree = git_tree(&history.lab, &subject);
+    let output = history.untouched(&[
+        "cut",
+        "--at",
+        subject.as_str(),
+        "--predecessor",
+        history.p2.as_str(),
+        "--member",
+        stacked.as_str(),
+        "--member",
+        crossed.as_str(),
+        "--tree",
+        &tree,
+    ]);
+    let message = text(&output);
+    assert!(
+        message.contains(&format!(
+            "member {crossed} is built below predecessor {}, and their histories meet at no \
+             one commit",
+            history.p2
+        )),
+        "{message}"
+    );
 }
 
 /// A member that does not hold P1 still may not hold a recorded write that
@@ -2734,8 +2852,16 @@ fn historical_evidence_refusals() {
                 historical_an_unheld_older_write_is_not_asked_for,
             ),
             (
+                "E11-unheld-older-adopt-with-a-fix",
+                historical_an_unheld_older_adopt_with_a_fix_refuses_unless_a_later_cut_accounts_for_it,
+            ),
+            (
                 "E5-member-below-on-a-write-it-lacks",
                 historical_a_member_below_the_predecessor_on_a_write_it_lacks_refuses,
+            ),
+            (
+                "E5-member-below-meeting-at-two-commits",
+                historical_a_member_below_meeting_the_predecessor_at_two_commits_refuses,
             ),
         ],
     );
