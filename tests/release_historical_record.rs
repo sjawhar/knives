@@ -861,12 +861,14 @@ fn historical_an_unheld_older_write_is_not_asked_for() {
 /// An older write this clone does not hold is passed over only where it
 /// holds no fix by hand: an adopt's fix that nothing here can read is
 /// unknown, never held. An adopt recorded before P1, which no clone holds,
-/// whose fix is `old-fix.txt`, refuses the record, naming the adopt and its
-/// fix's files, and nothing is written; where a later recorded cut's event
-/// records going without that fix (`; without the fix by hand of …`), the
-/// fix is accounted for, and the record goes ahead.
+/// whose fix is `old-fix.txt` and `kept-fix.txt`, refuses the record,
+/// naming the adopt and each file of its fix that nothing accounts for.
+/// A later recorded cut's event that records going without the fix at both
+/// files accounts for it, and the record goes ahead; one that names only
+/// `old-fix.txt` leaves `kept-fix.txt` outstanding, and the record is
+/// refused naming that file alone.
 fn historical_an_unheld_older_adopt_with_a_fix_refuses_unless_a_later_cut_accounts_for_it() {
-    for accounted in [false, true] {
+    for waived in [None, Some("old-fix.txt"), Some("old-fix.txt, kept-fix.txt")] {
         let history = fixture(false);
         let entries = ledger_entries(&history.home);
         let p1_cut = entries
@@ -893,37 +895,48 @@ fn historical_an_unheld_older_adopt_with_a_fix_refuses_unless_a_later_cut_accoun
         adopt.text = format!(
             "edited {RELEASE} as {} (change qqqqqqqqqqqq) with 1 parent(s): adopted: replaces \
              the recorded cut {}; measured against the recorded cut {}; changed beyond the \
-             baseline's conflicts: old-fix.txt (why: protected old hand fix)",
+             baseline's conflicts: old-fix.txt, kept-fix.txt (why: protected old hand fix)",
             absent.short(),
             history.w0.short(),
             history.w0.short()
         );
-        adopt.fix_files = vec![knives::ledger::FixFile {
-            path: "old-fix.txt".to_owned(),
-            change: knives::ledger::FixChange::Beyond,
-        }];
+        adopt.fix_files = ["old-fix.txt", "kept-fix.txt"]
+            .into_iter()
+            .map(|path| knives::ledger::FixFile {
+                path: path.to_owned(),
+                change: knives::ledger::FixChange::Beyond,
+            })
+            .collect();
         Ledger::at(ledger_path(history.home.path()))
             .append(&adopt)
             .expect("encode another machine's adopt");
-        if accounted {
+        if let Some(files) = waived {
             let mut later = p1_cut.clone();
             later.text = format!(
-                "{}; without the fix by hand of {RELEASE}'s adopt {}, in 1 file(s): old-fix.txt",
+                "{}; without the fix by hand of {RELEASE}'s adopt {}, in {} file(s): {files}",
                 p1_cut.text,
-                absent.short()
+                absent.short(),
+                files.split(", ").count()
             );
             replace_event(&history.home, &p1_cut, &later);
+        }
+        if waived == Some("old-fix.txt, kept-fix.txt") {
             history.record();
             continue;
         }
+        let outstanding = if waived.is_some() {
+            "kept-fix.txt"
+        } else {
+            "old-fix.txt, kept-fix.txt"
+        };
         let output = history.untouched(&history.args());
         let message = text(&output);
         assert!(
             message.contains(&format!(
-                "{RELEASE}'s adopt {} holds a fix by hand in old-fix.txt",
+                "{RELEASE}'s adopt {} holds a fix by hand in {outstanding}",
                 absent.short()
             )),
-            "{message}"
+            "waived {waived:?}: {message}"
         );
     }
 }
