@@ -1464,14 +1464,19 @@ struct HistoricalRecord<'l> {
     evidence: knives::ledger::Historical,
     predecessor: CommitId,
     members: Vec<CommitId>,
+    /// Each member built below the predecessor, which its history does not
+    /// hold ([`checked_historical`]).
+    below: Vec<CommitId>,
     publication_tags: [Vec<String>; 2],
     publication_notes: release::PublishedNotes<'l>,
 }
 
 impl HistoricalRecord<'_> {
     /// Hold the audit of `commit`, the recorded commit, to the evidence: it
-    /// read every real member, each from the explicit predecessor, which it
-    /// says for each member as it holds it. Called in both passes, before
+    /// read every real member, each built on the explicit predecessor from
+    /// it and each built below it from its own base, where the predecessor's
+    /// pin does not reach ([`knives::release_pins::Pins::member_base`]), which
+    /// it says for each member as it holds it. Called in both passes, before
     /// any other reader of the audit.
     fn require_predecessor_bases(
         &self,
@@ -1483,6 +1488,17 @@ impl HistoricalRecord<'_> {
             "refusing historical record {commit}: not every real member was read"
         );
         for reading in &audit.members {
+            if self.below.contains(&reading.commit) {
+                println!(
+                    "  {}@{}: own change read from its own base {}, below Historical \
+                     predecessor {}",
+                    inline_human_text(&reading.label),
+                    reading.commit.short(),
+                    reading.fork_point,
+                    self.predecessor
+                );
+                continue;
+            }
             anyhow::ensure!(
                 reading.fork_point == self.predecessor,
                 "refusing historical record {commit}: member {} was read from {}, not its \
@@ -1582,14 +1598,15 @@ fn checked_historical<'l>(
     }
     // Each active write of this name, newest first, by the full id this
     // repository resolves it to, so one the ledger gives short is compared
-    // by its full id, down to the predecessor. Every member holds the
-    // predecessor (below), so each member's newest applicable write is the
-    // predecessor or a write read before it here: a write after it, older in
-    // the branch's write order, is read by nothing, and this repository need
-    // not hold it. A write before it that this repository does not hold may
-    // be newer than the predecessor in a member's history, and nothing here
-    // can read whether it is: the record is refused, never read without it,
-    // which could accept a predecessor that write superseded.
+    // by its full id, down to the predecessor. A member built on the
+    // predecessor finds its newest applicable write at or before it here
+    // (below), and a member built below it is read against the writes this
+    // repository holds, since a write it does not hold is in no history it
+    // holds: a write after the predecessor, older in the branch's write
+    // order, need not be held. A write before it that this repository does
+    // not hold may be newer than the predecessor in a member's history, and
+    // nothing here can read whether it is: the record is refused, never read
+    // without it, which could accept a predecessor that write superseded.
     let mut active = Vec::new();
     for (_, write) in knives::release_model::recorded_write_events(ledger, name) {
         let Ok(held) = opened.resolve_commit(write.commit.as_str()) else {
@@ -1666,12 +1683,64 @@ fn checked_historical<'l>(
         input.tree,
         tree.as_deref().unwrap_or("none")
     );
+    // A member built on the predecessor inherits it, so the predecessor must
+    // be the newest applicable write in its history. A member built below
+    // the predecessor, on a commit of its history or of the trunk, inherits
+    // none of it and may hold only writes the predecessor holds, so the
+    // newest write the record inherits is still the predecessor; its own
+    // change is read from its own base
+    // ([`HistoricalRecord::require_predecessor_bases`]). At least one member
+    // must be built on the predecessor, or the record inherits nothing of it.
+    let mut below = Vec::new();
     for member in &parents {
         anyhow::ensure!(
-            predecessor != *member && opened.is_ancestor(&predecessor, member)?,
+            predecessor != *member,
             "refusing historical record {commit}: predecessor {predecessor} is not strictly \
              before real member {member}"
         );
+        if !opened.is_ancestor(&predecessor, member)? {
+            below.push(member.clone());
+        }
+    }
+    anyhow::ensure!(
+        below.len() < parents.len(),
+        "refusing historical record {commit}: predecessor {predecessor} is not strictly before \
+         any real member, so the record would inherit nothing of it"
+    );
+    // Every active write of this name, newest first, as the ledger gives it,
+    // read for a member built below the predecessor. Each one the member
+    // holds is read, never only its newest: writes neither of which holds the
+    // other keep the ledger's order, so the newest one the member holds may
+    // be one the predecessor holds while an older one is not. A write this
+    // repository does not hold is in no history it holds, and the member's
+    // whole history is held ([`knives::jj::Repo::in_history_of`]).
+    let mut recorded = None;
+    for member in &parents {
+        if below.contains(member) {
+            let writes: &Vec<CommitId> = recorded.get_or_insert_with(|| {
+                knives::release_model::recorded_write_events(ledger, name)
+                    .map(|(_, write)| write.commit)
+                    .collect()
+            });
+            let writes: Vec<&CommitId> = writes.iter().collect();
+            let held: Vec<&CommitId> = writes
+                .iter()
+                .zip(opened.in_history_of(&writes, member)?)
+                .filter_map(|(write, held)| held.then_some(*write))
+                .collect();
+            let lacked = held
+                .iter()
+                .zip(opened.in_history_of(&held, &predecessor)?)
+                .find_map(|(write, inherited)| (!inherited).then_some(*write));
+            if let Some(write) = lacked {
+                anyhow::bail!(
+                    "refusing historical record {commit}: member {member} does not hold \
+                     predecessor {predecessor} and holds {name}'s recorded write {write}, which \
+                     that predecessor does not hold"
+                );
+            }
+            continue;
+        }
         let mut newest = None;
         for write in &active {
             if opened.is_resolved_ancestor(write, member)? {
@@ -1696,6 +1765,7 @@ fn checked_historical<'l>(
         predecessor,
         // Preserve Git's order. Supplied order does not fabricate parent roles.
         members: parents,
+        below,
     }))
 }
 

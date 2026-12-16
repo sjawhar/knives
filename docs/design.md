@@ -821,17 +821,27 @@ A fixed branch can record a historical composition whose real parents are all
 members, not a carrier, with `cut --at P2 --predecessor P1 --member M1 --member M2
 --tree TREE2`. `release_cut::checked_historical` checks both publications, the
 publish remote's hold of P2, P1's active recorded identity under that same name,
-its ancestry and newest-applicable-write position in every member's history,
-the exact parent set and the resolved Git tree. It resolves each active recorded
-write of the name to its full id first, newest first in the branch's write order
-down to P1, and refuses with exit `3`, naming the write, when the repository does
-not hold one: an unread write newer than P1 could be newer than P1 in a member's
-history. A write older than P1 in that order is read by nothing, since P1 is in
-every member's history, so the repository need not hold it: a superseded write
-that an older knives recorded without publishing it does not refuse the record.
-Both recording passes use
+the exact parent set, the resolved Git tree and each member's history. At least
+one member must be built on P1 (hold it in its history), or the record would
+inherit nothing of P1, and P1 must be the newest applicable write in the history
+of each member built on it. A member built below P1, on a commit of P1's history
+or of the trunk, as a member composed beside those stacked on the release is,
+inherits nothing of P1: the newest write of the name in its history, if any, must
+be one P1 holds, so P1 stays the newest write the record inherits. It resolves
+each active recorded write of the name to its full id first, newest first in the
+branch's write order down to P1, and refuses with exit `3`, naming the write, when
+the repository does not hold one: an unread write newer than P1 could be newer
+than P1 in a member's history. A write older than P1 in that order need not be
+held: a member built on P1 finds its newest applicable write at or before P1, and
+a member built below P1 is read against the older writes the repository holds,
+since a write it does not hold is in the history of no commit it holds. So a
+superseded write that an older knives recorded without publishing it does not
+refuse the record. Both recording passes use
 `checked_committed_cut` and the ordinary composition gate. The record also checks
-that every actual member reading starts at the explicit predecessor.
+that the reading of each member built on P1 starts at P1
+(`HistoricalRecord::require_predecessor_bases`); a member built below P1 is read
+from its own base, which no Historical pin moves (`release_pins::Pins::member_base`
+skips a predecessor the tip does not hold).
 A failed retention-ref push appends no event.
 Repeating a recorded composition keeps the ordinary no-duplicate refusal.
 

@@ -967,10 +967,13 @@ pub enum ReleaseAction {
         /// composition at REV. Requires --member and --tree on a fixed branch.
         ///
         /// Use: `knives release cut --at P2 --predecessor P1 --member M1
-        /// --member M2 --tree TREE`. Both releases must be published, P1 must
-        /// be the newest active recorded write in every member's history,
-        /// and TREE and the complete real-parent set must match P2.
-        /// Inherited members and hand fixes remain separate obligations.
+        /// --member M2 --tree TREE`. Both releases must be published, at least
+        /// one member must be built on P1, P1 must be the newest active
+        /// recorded write in the history of each member built on it, a member
+        /// built below P1 may hold only recorded writes P1 holds, and TREE and
+        /// the complete real-parent set must match P2. A member built on P1 is
+        /// read from P1, one built below it from its own base. Inherited
+        /// members and hand fixes remain separate obligations.
         ///
         /// This writes Historical. Clients without Historical support, including
         /// the published v6.1.21 and v6.1.24 binaries, refuse release recording

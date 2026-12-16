@@ -181,10 +181,13 @@ knives release cut --at <P2> --predecessor <P1> \
 ```
 
 Repeat `--member` for every real parent, exactly once. Each must be a member,
-not a recorded write or carrier. P1 must be the newest active recorded write
-of this fixed name in each member's history. The publish remote must hold P2.
-This clone must hold every recorded write of the name newer than P1 in the
-branch's write order; one older than P1 is not read.
+not a recorded write or carrier. At least one member must be built on P1, and
+P1 must be the newest active recorded write of this fixed name in each such
+member's history. A member built below P1, on a commit of P1's history or of
+the trunk, may hold only recorded writes P1 holds; its own change is read from
+its own base. The publish remote must hold P2. This clone must hold every
+recorded write of the name newer than P1 in the branch's write order; one
+older than P1 is not asked for.
 `--predecessor`, `--member` and `--tree` form one evidence object and require fixed-branch `--at`.
 Without it, ordinary unknown-parent refusals remain unchanged.
 

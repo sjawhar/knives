@@ -44,8 +44,10 @@ knives release cut --at "$P2" --predecessor "$P1" \
 ```
 
 `TREE2` is P2's full Git tree ID. Supply every real Git parent exactly once.
-P1 must be an active recorded write of the same fixed name and the newest
-applicable write in every member's history. Both releases need publication
+P1 must be an active recorded write of the same fixed name. At least one member
+must be built on P1, and P1 must be the newest applicable write in each such
+member's history; a member built below P1 may hold only recorded writes P1
+holds and is read from its own base. Both releases need publication
 evidence; the publish remote must hold P2. Missing, partial or contradictory
 evidence refuses. Without evidence, the ordinary unknown-parent refusal stays.
 

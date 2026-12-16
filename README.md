@@ -891,9 +891,10 @@ knives release --series 9.2 members release/9.2/2026-11-17-speed-8.1 --verify
 
 ### Explicit historical compositions on a fixed branch
 
-When every real parent is a member built on an earlier published release,
-ordinary `cut --at` still refuses to infer their roles. Supply the complete
-evidence object instead. Record the published predecessor first:
+When the real parents are members, at least one of them built on an earlier
+published release, ordinary `cut --at` still refuses to infer their roles.
+Supply the complete evidence object instead. Record the published predecessor
+first:
 
 ```sh
 knives release cut --at "$P1"
@@ -905,8 +906,12 @@ knives release cut --at "$P2" --predecessor "$P1" \
 Use full commit IDs for the frozen inputs and the full Git tree ID for `TREE2`.
 Both P1 and P2 must have a tag or a `record: published` note of the fixed branch.
 The publish remote must hold P2, directly or in its branch history. P1 must be
-an active recorded write of that same branch and the newest recorded write in
-each member's history. Supply every real Git parent exactly once with `--member`.
+an active recorded write of that same branch. At least one member must be built
+on P1, and P1 must be the newest recorded write in the history of each member
+built on it; the record reads that member's own change from P1. A member built
+below P1, on a commit of P1's history or of the trunk, may hold only recorded
+writes P1 holds, and the record reads its own change from its own base. Supply
+every real Git parent exactly once with `--member`.
 None can be a carrier or a recorded release write. Partial evidence, a different
 tree, unavailable objects, or use outside fixed-branch `cut --at` refuses.
 Both recording passes require readable commits, trees and blobs for the evidence,

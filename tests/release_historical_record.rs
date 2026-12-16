@@ -858,6 +858,217 @@ fn historical_an_unheld_older_write_is_not_asked_for() {
     );
 }
 
+/// The real members of a published composition need not all be built on
+/// P1. M1 holds P1, so the record inherits P1 through it; `feat/below` is
+/// built on W0, a recorded write that P1 holds, and `feat/fresh` on the
+/// trunk. Neither holds a write that P1 does not hold, so P1 is still the
+/// newest write the composition inherits. The record reads M1 from P1 and
+/// each other member from its own base, and a later reader does the same.
+fn historical_members_built_below_the_predecessor_read_from_their_own_bases() {
+    let history = fixture(false);
+    let below = on(
+        &history.lab,
+        "feat/below",
+        &[history.w0.as_str()],
+        &[("below.txt", "below one\nbelow two\n")],
+    );
+    let fresh = on(
+        &history.lab,
+        "feat/fresh",
+        &["main@origin"],
+        &[("fresh.txt", "fresh one\nfresh two\n")],
+    );
+    let subject = compose(
+        &history.lab,
+        &[history.m1.as_str(), below.as_str(), fresh.as_str()],
+        &[],
+    );
+    publish(&history.lab);
+    publication(&history.lab, &history.home, &subject);
+    let tree = git_tree(&history.lab, &subject);
+    let before = ledger_entries(&history.home).len();
+    let output = run(
+        &history.lab,
+        &history.home,
+        &[
+            "cut",
+            "--at",
+            subject.as_str(),
+            "--predecessor",
+            history.p1.as_str(),
+            "--member",
+            history.m1.as_str(),
+            "--member",
+            below.as_str(),
+            "--member",
+            fresh.as_str(),
+            "--tree",
+            &tree,
+        ],
+    );
+    ran(&output);
+    let message = text(&output);
+    let entries = ledger_entries(&history.home);
+    assert_eq!(entries.len(), before + 1, "{message}");
+    let event = entries.last().expect("the record");
+    assert_eq!(event.evidence.first(), Some(&subject.to_string()));
+    assert_eq!(event.kind, Kind::Historical);
+    assert_eq!(
+        event.historical,
+        Some(Historical {
+            predecessor: history.p1.to_string(),
+            tree,
+        })
+    );
+    let parents: Vec<_> = event
+        .parents
+        .iter()
+        .map(|parent| parent.commit.as_str())
+        .collect();
+    assert_eq!(
+        parents,
+        [history.m1.as_str(), below.as_str(), fresh.as_str()],
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!(
+            "{M1}@{}: own change read from Historical predecessor {}",
+            history.m1.short(),
+            history.p1
+        )),
+        "{message}"
+    );
+    for (label, member) in [("feat/below", &below), ("feat/fresh", &fresh)] {
+        assert!(
+            message.contains(&format!(
+                "{label}@{}: own change read from its own base",
+                member.short()
+            )),
+            "{message}"
+        );
+    }
+    history.assert_base(&history.m1, &history.p1);
+    for member in [&below, &fresh] {
+        let (_, reading) = history.audit(member);
+        assert_ne!(reading["fork_point"], history.p1.as_str(), "{reading}");
+        assert_eq!(reading["reading"], "carried", "{reading}");
+    }
+}
+
+/// A member that does not hold P1 still may not hold a recorded write that
+/// P1 does not hold: the composition would inherit that write beside P1.
+/// Such a write newer than P1 in the branch's write order, one older than
+/// P1 in that order, and one older than W0, a write the member also holds
+/// and P1 holds, each refuses the record, naming the write: the member's
+/// newest write, W0 in the last case, does not stand for every write it
+/// holds, since the order puts writes neither of which holds the other in
+/// the order the ledger recorded them.
+fn historical_a_member_below_the_predecessor_on_a_write_it_lacks_refuses() {
+    /// Record `side` as an edit of the release written one nanosecond
+    /// before the record of `before`, as another machine's edit is.
+    fn side_edit_before(history: &History, side: &CommitId, parent: &CommitId, before: &CommitId) {
+        let entries = ledger_entries(&history.home);
+        let record = entries
+            .iter()
+            .find(|entry| {
+                knives::release_model::recorded_write(entry, RELEASE)
+                    .is_some_and(|write| write.commit == *before)
+            })
+            .expect("the later write's record");
+        let recorded_at: jiff::Timestamp = record.ts.parse().expect("its timestamp");
+        let mut edit = record.clone();
+        edit.ts = jiff::Timestamp::from_nanosecond(recorded_at.as_nanosecond() - 1)
+            .expect("one nanosecond before it")
+            .to_string();
+        edit.kind = Kind::Event;
+        edit.historical = None;
+        edit.evidence = vec![side.to_string(), parent.to_string()];
+        edit.parents = vec![knives::ledger::RecordedParent {
+            commit: parent.to_string(),
+            branches: Vec::new(),
+        }];
+        edit.text = format!(
+            "edited {RELEASE} as {} (change zzzzzzzzzzzz) with 1 parent(s): fixture side edit",
+            side.short()
+        );
+        Ledger::at(ledger_path(history.home.path()))
+            .append(&edit)
+            .expect("encode a side edit");
+    }
+
+    for case in ["newer", "older", "hidden"] {
+        let history = fixture(false);
+        let (side, on_side) = if case == "hidden" {
+            let side = compose(
+                &history.lab,
+                &["main@origin"],
+                &[("side.txt", "a side release\n")],
+            );
+            side_edit_before(&history, &side, &history.inherited, &history.w0);
+            let on_side = on(
+                &history.lab,
+                "feat/on-side",
+                &[side.as_str(), history.w0.as_str()],
+                &[("on-side.txt", "on the side\n")],
+            );
+            (side, on_side)
+        } else {
+            let side = compose(
+                &history.lab,
+                &[history.w0.as_str()],
+                &[
+                    ("fix.txt", "predecessor retained fix\n"),
+                    ("side.txt", "a side release\n"),
+                ],
+            );
+            if case == "newer" {
+                publish(&history.lab);
+                publication(&history.lab, &history.home, &side);
+                ran(&run(
+                    &history.lab,
+                    &history.home,
+                    &["cut", "--at", side.as_str()],
+                ));
+            } else {
+                side_edit_before(&history, &side, &history.w0, &history.p1);
+            }
+            let on_side = on(
+                &history.lab,
+                "feat/on-side",
+                &[side.as_str()],
+                &[("on-side.txt", "on the side\n")],
+            );
+            (side, on_side)
+        };
+        let subject = compose(&history.lab, &[history.m1.as_str(), on_side.as_str()], &[]);
+        publish(&history.lab);
+        publication(&history.lab, &history.home, &subject);
+        let tree = git_tree(&history.lab, &subject);
+        let output = history.untouched(&[
+            "cut",
+            "--at",
+            subject.as_str(),
+            "--predecessor",
+            history.p1.as_str(),
+            "--member",
+            history.m1.as_str(),
+            "--member",
+            on_side.as_str(),
+            "--tree",
+            &tree,
+        ]);
+        let message = text(&output);
+        assert!(
+            message.contains(&format!(
+                "member {on_side} does not hold predecessor {} and holds {RELEASE}'s \
+                 recorded write {side}, which that predecessor does not hold",
+                history.p1
+            )),
+            "{case}: {message}"
+        );
+    }
+}
+
 /// E6 with the newer write given short: a ledger may give a write by a
 /// short id, and the record reads one this repository holds by the full id
 /// it resolves to. P2, recorded and then stored short, is newer than P1 in
@@ -2401,6 +2612,10 @@ fn historical_records_real_topology_and_inherited_provenance() {
                 "H2-one-real-member",
                 historical_one_real_member_is_not_replaced_by_its_own_merge_parents,
             ),
+            (
+                "H2-members-below-predecessor",
+                historical_members_built_below_the_predecessor_read_from_their_own_bases,
+            ),
             ("H4-durable-fields", durable_fields_and_current_stamping),
             ("H5-H6", inherited_updates_and_independent_machine),
             (
@@ -2446,6 +2661,10 @@ fn historical_evidence_refusals() {
             (
                 "E11-unheld-older-write",
                 historical_an_unheld_older_write_is_not_asked_for,
+            ),
+            (
+                "E5-member-below-on-a-write-it-lacks",
+                historical_a_member_below_the_predecessor_on_a_write_it_lacks_refuses,
             ),
         ],
     );
