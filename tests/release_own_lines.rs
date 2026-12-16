@@ -3240,6 +3240,47 @@ fn a_landing_on_a_rebased_member_never_hides_a_line_it_dropped() {
 }
 
 #[test]
+fn a_put_back_on_a_base_that_holds_the_path_as_a_symlink_stays_lost() {
+    // Given: the trunk's `f.txt` holds `keep` and `old`; the first cut of
+    // `feat/alpha`, which removes `old`, and `feat/beta`; a newer trunk
+    // makes `f.txt` a symlink; `feat/c`, built on that trunk, makes `f.txt`
+    // a text file again holding `keep` and `old`; NEXT, made by hand of
+    // `feat/c` and `feat/beta`, holds `old`.
+    let lab = trunk_with(&[("f.txt", "keep\nold\n")]);
+    lab.branch("feat/alpha", "f.txt", "keep\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = home_after_first_cut(&lab);
+    let trunk_file = lab.maintainer.join("f.txt");
+    std::fs::remove_file(&trunk_file).expect("remove the trunk's f.txt");
+    symlink("beta.txt", &trunk_file);
+    let added = Command::new("git")
+        .arg("-C")
+        .arg(&lab.maintainer)
+        .args(["add", "f.txt"])
+        .output()
+        .expect("run git add f.txt");
+    assert!(added.status.success(), "fixture: git add f.txt: {added:?}");
+    lab.upstream_trunk_file("notes.txt", "notes\n");
+    lab.mirror_upstream_trunk_to_origin();
+    branch_on(&lab, "main@upstream", "feat/c", |work| {
+        std::fs::remove_file(work.join("f.txt")).expect("remove the f.txt symlink");
+        write_file(work, "f.txt", "keep\nold\n");
+    });
+    let next = hand_release(&lab, NEXT, &["feat/c", "feat/beta"], |_| {});
+
+    // When: NEXT is recorded.
+    let recorded = record(&lab, &home, NEXT, &next);
+
+    // Then: `feat/c`'s base holds `f.txt` as a symlink, no text that held
+    // `feat/alpha`'s removal, so its change undid nothing of `feat/alpha`:
+    // the record is refused naming `old` as put back.
+    let out = text(&recorded);
+    assert_eq!(recorded.status.code(), Some(REFUSED), "{out}");
+    assert!(out.contains("removed line put back ‹old›"), "{out}");
+    assert!(!out.contains("carried as rewritten by"), "{out}");
+}
+
+#[test]
 fn a_reworded_member_carries_as_a_parent_and_never_under_a_landing() {
     for under_landing in [true, false] {
         // Given: the first cut of `feat/alpha` (`alpha one`, `alpha two`)

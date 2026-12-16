@@ -155,7 +155,9 @@ pub enum Reading {
     /// that the release before it did not lack too.
     Inconclusive,
     /// The release lacks only what the release before it lacked too
-    /// ([`MemberLines::carry_forward`]).
+    /// ([`MemberLines::carry_forward`]), or what another member replaced by
+    /// a commit of its own ([`MemberLines::carry_forward_rewritten`]), or the
+    /// member's own change replays onto the release with no change.
     CarriedForward,
 }
 
@@ -179,7 +181,9 @@ pub struct Lost {
     /// conflict, where it is (`in the release` or `at the member's tip`).
     pub text: Option<String>,
     /// Whether the release before this one lacks the same line too
-    /// ([`MemberLines::carry_forward`]).
+    /// ([`MemberLines::carry_forward`]), another member replaced it by a
+    /// commit of its own ([`MemberLines::carry_forward_rewritten`]), or the
+    /// member's own change replays onto the release with no change.
     pub carried_forward: bool,
     /// For a conflict, which side holds it: the member's tip or the
     /// release; `None` for every other kind. The report names the side by
@@ -226,6 +230,23 @@ impl LostKind {
     /// conflict, or a file the member adds that the release changed.
     pub const fn unreadable(self) -> bool {
         matches!(self, Self::Conflict | Self::AddedFileChanged)
+    }
+}
+
+impl Lost {
+    /// Whether another member's commit can rewrite this entry
+    /// ([`MemberLines::carry_forward_rewritten`]): a line that the member
+    /// added ([`LostKind::Added`], [`LostKind::WordLimit`]), a line that it
+    /// removed and the release holds again ([`LostKind::Removed`]), the
+    /// other half of a line it replaced, or a text file that it changed and
+    /// the release no longer holds ([`GONE_FILE`]). A mode, another path
+    /// read whole and a path the rule cannot read are not.
+    #[must_use]
+    pub fn rewritable(&self) -> bool {
+        matches!(
+            self.kind,
+            LostKind::Added | LostKind::WordLimit | LostKind::Removed
+        ) || (self.kind == LostKind::File && self.text.as_deref() == Some(GONE_FILE))
     }
 }
 
@@ -375,6 +396,54 @@ impl MemberLines {
         self.reading = self.settled();
     }
 
+    /// Carries forward each lost entry that another member replaced by a
+    /// commit of its own, and returns how many it carried forward. `base`
+    /// and each of `tips` are this member's readings, from the same fork
+    /// point and tip, against that commit's parent and against later
+    /// versions: the commit, each later commit on any way from it to the
+    /// release that changes the path, and each later recorded write that
+    /// holds the commit. An entry is that commit's rewrite where `base`
+    /// reads the path line by line and lacks no entry of its path and line
+    /// ([`rewrite_key`]), so the commit starts from a version that holds
+    /// it, and every one of `tips` lacks one, so the commit takes it away
+    /// and nothing later puts it back ([`lacks_entry`], as a fix's line is
+    /// charged to the member whose own commits change it). A base that
+    /// holds no line to read there, as a conflict or a file read whole such
+    /// as a binary file ([`blinds_lines`]), shows nothing held. Whether the
+    /// release holds the commit's own change is the caller's to read
+    /// (`release::read_carried_rewrites`). Only an entry another member's
+    /// commit can rewrite is asked ([`Lost::rewritable`]); one already
+    /// carried forward is left as it is.
+    pub fn carry_forward_rewritten(&mut self, (base, tips): (&Self, &[&Self])) -> usize {
+        let blind: HashSet<&str> = base
+            .lost
+            .iter()
+            .filter(|lost| blinds_lines(lost))
+            .map(|lost| lost.path.as_str())
+            .collect();
+        let lacked: HashSet<_> = base.lost.iter().map(rewrite_key).collect();
+        let taken: Vec<HashSet<_>> = tips
+            .iter()
+            .map(|tip| tip.lost.iter().map(rewrite_key).collect())
+            .collect();
+        let mut carried = 0;
+        for lost in &mut self.lost {
+            let key = rewrite_key(lost);
+            if !lost.carried_forward
+                && lost.rewritable()
+                && !blind.contains(lost.path.as_str())
+                && !lacked.contains(&key)
+                && !taken.is_empty()
+                && taken.iter().all(|tip| tip.contains(&key))
+            {
+                lost.carried_forward = true;
+                carried += 1;
+            }
+        }
+        self.reading = self.settled();
+        carried
+    }
+
     /// Whether every path the member cannot be read at holds its unresolved
     /// conflict at the member's tip ([`ConflictAt::Tip`]), whether or not
     /// the release holds one there too: [`Self::read_path`] records a path
@@ -434,6 +503,39 @@ impl MemberLines {
 /// linear time.
 const fn line_key(lost: &Lost) -> (LostKind, &str, Option<u32>) {
     (lost.kind, lost.path.as_str(), lost.line)
+}
+
+/// The key that [`MemberLines::carry_forward_rewritten`] matches a lost
+/// entry by: its [`line_key`], with a line lost by the word limit
+/// ([`LostKind::WordLimit`]) counted as an added line lost
+/// ([`LostKind::Added`]), since a reading against one version can lose the
+/// line by either, so a base that lacks the line by either kind does not
+/// hold it; and, for a path read whole ([`LostKind::File`]), its text, so a
+/// file absent from one version ([`GONE_FILE`]) is not matched by a file
+/// that another holds as not text ([`TEXT_FILE`]).
+fn rewrite_key(lost: &Lost) -> ((LostKind, &str, Option<u32>), Option<&str>) {
+    let kind = match lost.kind {
+        LostKind::WordLimit => LostKind::Added,
+        kind => kind,
+    };
+    let text = if kind == LostKind::File {
+        lost.text.as_deref()
+    } else {
+        None
+    };
+    ((kind, lost.path.as_str(), lost.line), text)
+}
+
+/// Whether `lost`, an entry of a reading against the parent of another
+/// member's commit, shows that the parent holds no line of the member's to
+/// read at its path: a path read whole there ([`LostKind::File`]: a binary
+/// file, a text file where the parent holds one that is not text, or no
+/// file), or a conflict ([`LostKind::Conflict`]). A file the member adds
+/// that the parent holds with other lines too
+/// ([`LostKind::AddedFileChanged`]) still holds each of the member's lines,
+/// so it blinds nothing.
+const fn blinds_lines(lost: &Lost) -> bool {
+    matches!(lost.kind, LostKind::File | LostKind::Conflict)
 }
 
 /// The key that [`MemberLines::carry_forward`] matches a lost entry by: its
@@ -2140,6 +2242,225 @@ mod tests {
             .collect();
         assert_eq!(forward, [(Some(2), true), (Some(4), false)]);
         assert_eq!(candidate.reading, Reading::Missing);
+    }
+
+    #[test]
+    fn a_line_another_members_own_change_rewrote_is_carried_forward() {
+        // Given: a member that adds `kept two`, and a release that holds
+        // `kept 2` there; another member's base holds `kept two`, and its
+        // tip `kept 2`: its own change rewrote the line
+        let (fork, tip) = (file("kept one\n"), file("kept one\nkept two\n"));
+        let mut lines = read(
+            "f.txt",
+            fork.clone(),
+            tip.clone(),
+            file("kept one\nkept 2\n"),
+        );
+        let base = read(
+            "f.txt",
+            fork.clone(),
+            tip.clone(),
+            file("kept one\nkept two\n"),
+        );
+        let rewrote = read("f.txt", fork, tip, file("kept one\nkept 2\n"));
+        assert_eq!(lines.reading, Reading::Missing);
+
+        // When: the reading carries forward what that change rewrote
+        let carried = lines.carry_forward_rewritten((&base, &[&rewrote]));
+
+        // Then: the line is carried forward, and the member with it
+        assert_eq!(carried, 1);
+        assert!(lines.lost.iter().all(|lost| lost.carried_forward));
+        assert_eq!(lines.reading, Reading::CarriedForward);
+    }
+
+    #[test]
+    fn a_line_of_an_added_file_another_members_base_holds_with_more_lines_is_carried_forward() {
+        // Given: a member that adds `f.txt` with `a` and `b`, and a release
+        // that holds `a`, `B` and `c`; another member's base holds `a`, `b`
+        // and `c`, every line of the member's file and one more, and its tip
+        // `a`, `B` and `c`: its own change rewrote `b`
+        let (fork, tip) = (Value::Absent, file("a\nb\n"));
+        let mut lines = read("f.txt", fork.clone(), tip.clone(), file("a\nB\nc\n"));
+        let base = read("f.txt", fork.clone(), tip.clone(), file("a\nb\nc\n"));
+        let rewrote = read("f.txt", fork, tip, file("a\nB\nc\n"));
+        let kinds: Vec<_> = base.lost.iter().map(|lost| lost.kind).collect();
+        assert_eq!(kinds, [LostKind::AddedFileChanged]);
+
+        // When: the reading carries forward what that change rewrote
+        let carried = lines.carry_forward_rewritten((&base, &[&rewrote]));
+
+        // Then: the base held each of the member's lines, so the rewritten
+        // `b` is carried forward
+        assert_eq!(carried, 1);
+        assert_eq!(lines.reading, Reading::CarriedForward);
+    }
+
+    #[test]
+    fn a_line_another_members_base_already_lacked_stays_lost() {
+        // Given: a member that adds `kept two`, which the release lacks;
+        // another member's base and tip both lack it, as a member stacked
+        // on it that keeps its own base does, and a third member's base
+        // and tip both hold it
+        let (fork, tip) = (file("kept one\n"), file("kept one\nkept two\n"));
+        let mut lines = read("f.txt", fork.clone(), tip.clone(), file("kept one\n"));
+        let lacked = read("f.txt", fork.clone(), tip.clone(), file("kept one\n"));
+        let held = read("f.txt", fork, tip, file("kept one\nkept two\n"));
+
+        // When: the reading carries forward what either change rewrote
+        let carried = lines.carry_forward_rewritten((&lacked, &[&lacked]))
+            + lines.carry_forward_rewritten((&held, &[&held]));
+
+        // Then: neither change rewrote it, so it stays lost
+        assert_eq!(carried, 0);
+        assert_eq!(lines.reading, Reading::Missing);
+        assert!(lines.lost.iter().all(|lost| !lost.carried_forward));
+    }
+
+    #[test]
+    fn a_removed_line_another_members_own_change_put_back_is_carried_forward() {
+        // Given: a member that replaces `old` with `new`, and a release
+        // that holds `old` again; another member's base holds the member's
+        // `new`, and its tip `old`: its own change put the replaced line
+        // back, as 66511bc3 put back what oh-my-pi's members replaced
+        let (fork, tip) = (file("keep\nold\n"), file("keep\nnew\n"));
+        let mut lines = read("f.txt", fork.clone(), tip.clone(), file("keep\nold\n"));
+        let base = read("f.txt", fork.clone(), tip.clone(), file("keep\nnew\n"));
+        let put_back = read("f.txt", fork, tip, file("keep\nold\n"));
+        assert_eq!(
+            lost(&lines),
+            [
+                (LostKind::Added, Some(2), Some("new")),
+                (LostKind::Removed, Some(2), Some("old")),
+            ]
+        );
+
+        // When: the reading carries forward what that change rewrote
+        let carried = lines.carry_forward_rewritten((&base, &[&put_back]));
+
+        // Then: both halves of the member's replacement are carried
+        // forward: the line it added and the line it removed
+        assert_eq!(carried, 2);
+        assert_eq!(lines.reading, Reading::CarriedForward);
+    }
+
+    #[test]
+    fn a_changed_file_another_members_own_change_deleted_is_carried_forward() {
+        // Given: a member that adds `b` to `f.txt`, and a release that no
+        // longer holds the file; another member's base holds the member's
+        // file, and its tip holds no file there: its own change deleted it
+        let (fork, tip) = (file("a\n"), file("a\nb\n"));
+        let mut lines = read("f.txt", fork.clone(), tip.clone(), Value::Absent);
+        let base = read("f.txt", fork.clone(), tip.clone(), file("a\nb\n"));
+        let deleted = read("f.txt", fork, tip, Value::Absent);
+        assert_eq!(
+            lost(&lines),
+            [
+                (LostKind::File, None, Some(GONE_FILE)),
+                (LostKind::Added, Some(2), Some("b")),
+            ]
+        );
+
+        // When: the reading carries forward what that change rewrote
+        let carried = lines.carry_forward_rewritten((&base, &[&deleted]));
+
+        // Then: the file and its line are carried forward
+        assert_eq!(carried, 2);
+        assert_eq!(lines.reading, Reading::CarriedForward);
+    }
+
+    #[test]
+    fn a_changed_file_another_members_change_made_binary_stays_lost() {
+        // Given: a member that adds `b` to `f.txt`, and a release that no
+        // longer holds the file; another member's base holds the member's
+        // file, and its tip holds a binary file there: its change replaced
+        // the text, but did not delete the file
+        let (fork, tip) = (file("a\n"), file("a\nb\n"));
+        let mut lines = read("f.txt", fork.clone(), tip.clone(), Value::Absent);
+        let base = read("f.txt", fork.clone(), tip.clone(), file("a\nb\n"));
+        let binary = read("f.txt", fork, tip, file("\0bin\n"));
+        assert_eq!(lost(&binary), [(LostKind::File, None, Some(TEXT_FILE))]);
+
+        // When: the reading carries forward what that change rewrote
+        let carried = lines.carry_forward_rewritten((&base, &[&binary]));
+
+        // Then: the file absent from the release is not the binary file
+        // the change left, so nothing is carried forward
+        assert_eq!(carried, 0);
+        assert_eq!(lines.reading, Reading::Missing);
+    }
+
+    #[test]
+    fn a_line_another_members_base_holds_as_a_binary_file_stays_lost() {
+        // Given: a member that adds `f.txt` as text, and a release with no
+        // file there; another member's base holds `f.txt` as a binary file,
+        // and its tip holds no file there: its change deleted the binary
+        // file, never the member's text
+        let (fork, tip) = (Value::Absent, file("a\nb\n"));
+        let mut lines = read("f.txt", fork.clone(), tip.clone(), Value::Absent);
+        let binary = read("f.txt", fork.clone(), tip.clone(), file("\0bin\n"));
+        let deleted = read("f.txt", fork, tip, Value::Absent);
+        assert_eq!(lost(&binary), [(LostKind::File, None, Some(TEXT_FILE))]);
+
+        // When: the reading carries forward what that change rewrote
+        let carried = lines.carry_forward_rewritten((&binary, &[&deleted]));
+
+        // Then: the base held no line of the member's, so nothing is
+        // carried forward
+        assert_eq!(carried, 0);
+        assert_eq!(lines.reading, Reading::Missing);
+    }
+
+    #[test]
+    fn a_line_another_members_base_leaves_conflicted_stays_lost() {
+        // Given: a member that adds `kept two`, which the release lacks;
+        // another member's base leaves the path conflicted, and its tip
+        // lacks the line
+        let (fork, tip) = (file("kept one\n"), file("kept one\nkept two\n"));
+        let mut lines = read("f.txt", fork.clone(), tip.clone(), file("kept one\n"));
+        let conflicted = read("f.txt", fork.clone(), tip.clone(), Value::Conflict);
+        let lacked = read("f.txt", fork, tip, file("kept one\n"));
+
+        // When: the reading carries forward what that change rewrote
+        let carried = lines.carry_forward_rewritten((&conflicted, &[&lacked]));
+
+        // Then: no reading shows that the base held the line, so nothing is
+        // carried forward
+        assert_eq!(carried, 0);
+        assert_eq!(lines.reading, Reading::Missing);
+    }
+
+    #[test]
+    fn a_line_another_members_base_lost_by_the_word_limit_stays_lost() {
+        // Given: a member that changes `key = 1` to `key = 2`, and a
+        // release that holds `key = 3`; another member's base holds
+        // `key = 2` followed by more words than the word step follows, so
+        // its reading loses the line by the word limit, and its tip holds
+        // `key = 3`
+        let (fork, tip) = (file("keep\nkey = 1\nend\n"), file("keep\nkey = 2\nend\n"));
+        let over = format!("keep\nkey = 2{}\nend\n", " w".repeat(30_001));
+        let mut lines = read(
+            "big.txt",
+            fork.clone(),
+            tip.clone(),
+            file("keep\nkey = 3\nend\n"),
+        );
+        let base = read("big.txt", fork.clone(), tip.clone(), file(&over));
+        let rewrote = read("big.txt", fork, tip, file("keep\nkey = 3\nend\n"));
+        assert!(
+            base.lost
+                .iter()
+                .any(|lost| lost.kind == LostKind::WordLimit)
+        );
+        assert!(lines.lost.iter().any(|lost| lost.kind == LostKind::Added));
+
+        // When: the reading carries forward what that change rewrote
+        let carried = lines.carry_forward_rewritten((&base, &[&rewrote]));
+
+        // Then: the base's reading lacks the line, under another kind, so
+        // the base is not shown to hold it, and nothing is carried forward
+        assert_eq!(carried, 0);
+        assert_eq!(lines.reading, Reading::Missing);
     }
 
     #[test]

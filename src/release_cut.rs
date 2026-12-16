@@ -3977,7 +3977,13 @@ fn recorded_composition_check(
         };
         release::apply_decision_records(gate.opened, gate.ledger, cut, &mut check)?;
     }
-    for line in check.stand_ins.iter().chain(&check.decided) {
+    for line in check
+        .stand_ins
+        .iter()
+        .chain(&check.replayed)
+        .chain(&check.rewritten)
+        .chain(&check.decided)
+    {
         println!("{line}");
     }
     for line in check.supersessions.lines() {
