@@ -181,23 +181,8 @@ knives release cut --at <P2> --predecessor <P1> \
 ```
 
 Repeat `--member` for every real parent, exactly once. Each must be a member,
-not a recorded write or carrier. At least one member must be built on P1, and
-P1 must be the newest active recorded write of this fixed name in each such
-member's history. A member built below P1, whose history does not hold P1 (one
-built on a commit of P1's history or of the trunk, say), may hold only recorded
-writes P1 holds, each one checked; its own change is read from the commit where
-its history meets P1's, the commit of P1's history it is built on, or from its
-own trunk base where that is newer. One whose
-history meets P1's at no one commit is refused, and so is one the trunk already
-holds.
-The publish remote must hold P2. This clone must hold every
-recorded write of the name newer than P1 in the branch's write order. One older
-than P1 that it does not hold is not asked for unless it holds a fix by hand (an
-adopt): then the record refuses, naming each file of the fix, until it is
-fetched or `--allow-drop` records the loss: `--allow-drop <adopt>` for the whole
-fix, or `--allow-drop <adopt>:<file>` for one file where its event lists the
-files. A list held only in the event's text is ambiguous: only the whole-fix
-form names it.
+not a recorded write or carrier. P1 must be the newest active recorded write
+of this fixed name in each member's history. The publish remote must hold P2.
 `--predecessor`, `--member` and `--tree` form one evidence object and require fixed-branch `--at`.
 Without it, ordinary unknown-parent refusals remain unchanged.
 
