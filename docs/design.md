@@ -842,10 +842,14 @@ superseded edit that an older knives recorded without publishing it does not
 refuse the record. An older write it does not hold that holds a fix by hand (an
 adopt, `adopted_fix_replaces`, or a record of plain commits that lists fix files)
 does: nothing here can read that fix, and a fix unread is unknown, never held. The
-refusal names each such write and each file of its fix that `--allow-drop
-<write>:<file>` does not name; a name states the record going without that file.
-No event's text accounts for such a file: a cut's text carries a free-text
-`--allow-loss` reason, so no clause in it is evidence. Both recording passes use
+refusal names each such write and each file of its fix that `--allow-drop` does
+not name: `--allow-drop <write>` names the whole fix, and `--allow-drop
+<write>:<file>` one file of a fix whose event lists its files (`fix_files`); a
+list read from the event's text alone (`AdoptedFixFiles::from_text`) is
+ambiguous, so no value names one file of it. The record's event states each fix
+it goes without (`HistoricalRecord::unread_drops`). No event's text accounts for
+such a fix: a cut's text carries a free-text `--allow-loss` reason, so no clause
+in it is evidence. Both recording passes use
 `checked_committed_cut` and the ordinary composition gate. The record also checks
 that the reading of each member built on P1 starts at P1
 (`HistoricalRecord::require_predecessor_bases`). A member built below P1 is read

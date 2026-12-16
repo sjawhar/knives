@@ -927,10 +927,13 @@ write order, or the record refuses and names it with `knives sync`. A write olde
 than P1 in that order, such as a superseded edit an older knives recorded without
 publishing it, need not be held where it holds no fix by hand. One that holds a fix
 (an adopt, or a record of plain commits that lists fix files) refuses the record,
-naming it and each file of its fix, unless `--allow-drop <write>:<file>` names
-that file, which records going without it: a fix nothing here can read is
-unknown, never held, and no event's text, which can carry a free-text
-`--allow-loss` reason, accounts for it.
+naming it and each file of its fix, until it is fetched or `--allow-drop` states
+the loss: `--allow-drop <write>` for the whole fix, or `--allow-drop
+<write>:<file>` for one file where its event lists the files (`fix_files`). A
+list read from the event's text alone is ambiguous, so only the whole-fix form
+names it. The record's event states each fix it goes without. A fix nothing here
+can read is unknown, never held, and no event's text, which can carry a
+free-text `--allow-loss` reason, accounts for it.
 
 The record changes neither published commit nor tree. It has `kind = "historical"`,
 the ordinary cut-event prefix, current writer and time, explicit predecessor and

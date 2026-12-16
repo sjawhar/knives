@@ -1052,6 +1052,9 @@ pub(crate) fn run_release(
                     composition: None,
                     plain: route.plain(),
                     historical: route.historical().map(|record| &record.evidence),
+                    unread_drops: route
+                        .historical()
+                        .map_or(&[][..], |record| record.unread_drops.as_slice()),
                     inherited_predecessor: in_hand_reading
                         .as_ref()
                         .and_then(|reading| reading.inherited_predecessor.as_ref()),
@@ -1355,6 +1358,7 @@ pub(crate) fn run_release(
             composition: None,
             plain: None,
             historical: None,
+            unread_drops: &[],
             inherited_predecessor: in_hand_reading
                 .as_ref()
                 .and_then(|reading| reading.inherited_predecessor.as_ref()),
@@ -1465,6 +1469,10 @@ struct HistoricalRecord<'l> {
     evidence: knives::ledger::Historical,
     predecessor: CommitId,
     members: Vec<CommitId>,
+    /// What the record goes without that this repository does not hold, as
+    /// `--allow-drop` named it: each a `without the fix by hand of …` part
+    /// its event's text states ([`checked_historical`]).
+    unread_drops: Vec<String>,
     /// Each member built below the predecessor, which its history does not
     /// hold, with where their histories meet ([`checked_historical`]).
     below: Vec<(CommitId, CommitId)>,
@@ -1649,42 +1657,76 @@ fn checked_historical<'l>(
     // is passed over only where it holds no fix by hand. An adopt's fix, or
     // the fix of a record of plain commits, that nothing here can read is
     // unknown, never held: the record is refused, naming the write and each
-    // file of its fix, unless `--allow-drop <write>:<file>` names that file,
-    // which states the record going without it. No event's text accounts
-    // for such a file: a cut's text carries an `--allow-loss` reason that is
-    // free text, so no clause in it is evidence that a cut went without a fix.
+    // file of its fix, unless `--allow-drop` states the record going without
+    // it. `--allow-drop <write>` names the whole fix; `--allow-drop
+    // <write>:<file>` names one file of a fix whose event lists its files
+    // (`fix_files`). A fix whose files are read from its event's text alone
+    // ([`knives::release_model::AdoptedFixFiles::from_text`]) is ambiguous,
+    // since one path that holds `, ` reads as two: no value names one file
+    // of it, only the whole fix. No event's text accounts for such a fix: a
+    // cut's text carries an `--allow-loss` reason that is free text, so no
+    // clause in it is evidence that a cut went without a fix.
     let mut past = false;
-    let mut unread = Vec::new();
+    let (mut unread, mut unread_drops) = (Vec::new(), Vec::new());
     for (event, write) in knives::release_model::recorded_write_events(ledger, name) {
         let held = opened.resolve_commit(write.commit.as_str()).ok();
         if !past {
             past = held.as_ref() == Some(&predecessor);
             continue;
         }
-        let holds_fix = knives::release_model::adopted_fix_replaces(event, name).is_some()
+        let adopt = knives::release_model::adopted_fix_replaces(event, name).is_some();
+        let holds_fix = adopt
             || (knives::release_model::plain_commits_carrier(event, name).is_some()
                 && !event.fix_files.is_empty());
         if held.is_some() || !holds_fix {
             continue;
         }
         let fix = knives::release_model::adopted_fix_text(event, name).files();
-        let mut outstanding = Vec::new();
+        let whole = allow_drop.names(|value| names_commit(value, &write.commit));
+        let (mut dropped, mut outstanding) = (Vec::new(), Vec::new());
         for file in &fix.files {
-            if allow_drop.file(&write.commit, file) {
-                allow_drop.state([format!(
-                    "{repo}: recorded without {}{}, which this repository does not hold",
-                    knives::release_model::fix_title((name, &write.commit), inline_human_text),
-                    in_files(&[inline_human_text(file)])
-                )]);
+            let named = whole
+                || (!fix.from_text
+                    && allow_drop.names(|value| {
+                        value.split_once(':').is_some_and(|(commit, path)| {
+                            path == file && names_commit(commit, &write.commit)
+                        })
+                    }));
+            if named {
+                dropped.push(file.clone());
             } else {
                 outstanding.push(file.as_str());
             }
         }
+        if !dropped.is_empty() {
+            let shown: Vec<String> = dropped.iter().map(|file| inline_human_text(file)).collect();
+            allow_drop.state([format!(
+                "{repo}: recorded without {}{}, which this repository does not hold",
+                knives::release_model::fix_title((name, &write.commit), inline_human_text),
+                in_files(&shown)
+            )]);
+            unread_drops.push(format!(
+                "without {}{}, which this repository does not hold",
+                knives::release_model::fix_title((name, &write.commit), str::to_owned),
+                in_files(&dropped)
+            ));
+        }
         if !outstanding.is_empty() {
             unread.push(format!(
-                "{name}'s adopt {} holds a fix by hand in {}",
+                "{name}'s {} {} holds a fix by hand in {}{}",
+                if adopt {
+                    "adopt"
+                } else {
+                    "record of plain commits"
+                },
                 write.commit.short(),
-                outstanding.join(", ")
+                outstanding.join(", "),
+                if fix.from_text {
+                    " (its event names these files only in its text, so only `--allow-drop` \
+                     with the write alone names them)"
+                } else {
+                    ""
+                }
             ));
         }
     }
@@ -1693,8 +1735,8 @@ fn checked_historical<'l>(
         "refusing historical record {commit}: this repository does not hold these writes \
          older than predecessor {predecessor}, so nothing here can tell whether {commit} keeps \
          their fixes by hand: {}; fetch the ledger's objects with `knives sync` and run the \
-         command again, or name each file the release goes without with `--allow-drop \
-         <adopt>:<file>`",
+         command again, or state what the release goes without with `--allow-drop <write>` \
+         for a whole fix or `--allow-drop <write>:<file>` for one listed file",
         unread.join("; ")
     );
     // Parent-role validation also excludes active writes of another name.
@@ -1856,6 +1898,7 @@ fn checked_historical<'l>(
         // Preserve Git's order. Supplied order does not fabricate parent roles.
         members: parents,
         below: met_at,
+        unread_drops,
     }))
 }
 
@@ -5712,6 +5755,10 @@ struct CompletedCut<'a> {
     /// its fix by hand. `None` for every other cut.
     plain: Option<&'a PlainRelease>,
     historical: Option<&'a knives::ledger::Historical>,
+    /// The parts a Historical record's event states for each fix by hand it
+    /// goes without that this repository does not hold
+    /// ([`HistoricalRecord::unread_drops`]).
+    unread_drops: &'a [String],
     inherited_predecessor: Option<&'a CommitId>,
 }
 
@@ -5792,6 +5839,9 @@ fn cut_event(
             evidence.predecessor, evidence.tree
         )
     });
+    let historical: String = std::iter::once(historical)
+        .chain(cut.unread_drops.iter().map(|part| format!("; {part}")))
+        .collect();
     let carried_writes = if cut.carriers.is_empty() {
         String::new()
     } else {
@@ -6515,6 +6565,7 @@ fn record_hand_cut(
         composition: Some(&composed.members),
         plain: None,
         historical: None,
+        unread_drops: &[],
         inherited_predecessor: None,
     };
     let unpushed = held.published.is_none();

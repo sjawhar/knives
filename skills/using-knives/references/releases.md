@@ -192,7 +192,10 @@ The publish remote must hold P2. This clone must hold every
 recorded write of the name newer than P1 in the branch's write order. One older
 than P1 that it does not hold is not asked for unless it holds a fix by hand (an
 adopt): then the record refuses, naming each file of the fix, until it is
-fetched or `--allow-drop <adopt>:<file>` names the file, recording the loss.
+fetched or `--allow-drop` records the loss: `--allow-drop <adopt>` for the whole
+fix, or `--allow-drop <adopt>:<file>` for one file where its event lists the
+files. A list held only in the event's text is ambiguous: only the whole-fix
+form names it.
 `--predecessor`, `--member` and `--tree` form one evidence object and require fixed-branch `--at`.
 Without it, ordinary unknown-parent refusals remain unchanged.
 

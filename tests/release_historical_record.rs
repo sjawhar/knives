@@ -866,10 +866,21 @@ fn historical_an_unheld_older_write_is_not_asked_for() {
 /// and nothing is written. A later cut's event text that holds a clause
 /// going without that fix (as a free-text `--allow-loss` reason can) is no
 /// evidence: the record still refuses. `--allow-drop <adopt>:<file>` for
-/// `old-fix.txt` alone leaves `kept-fix.txt` outstanding; for both files the
-/// record goes ahead, stating the loss.
+/// `old-fix.txt` alone leaves `kept-fix.txt` outstanding; for both files,
+/// or `--allow-drop <adopt>` for the whole fix, the record goes ahead,
+/// stating the loss. Where the adopt's event names its files only in its
+/// text (no `fix_files`), the list is ambiguous: `--allow-drop
+/// <adopt>:<file>` names none of it, and only `--allow-drop <adopt>` does.
 fn historical_an_unheld_older_adopt_with_a_fix_refuses_unless_a_later_cut_accounts_for_it() {
-    for case in ["none", "text", "one", "both"] {
+    for case in [
+        "none",
+        "text",
+        "one",
+        "both",
+        "whole",
+        "text-list-one",
+        "text-list-whole",
+    ] {
         let history = fixture(false);
         let entries = ledger_entries(&history.home);
         let p1_cut = entries
@@ -901,13 +912,18 @@ fn historical_an_unheld_older_adopt_with_a_fix_refuses_unless_a_later_cut_accoun
             history.w0.short(),
             history.w0.short()
         );
-        adopt.fix_files = ["old-fix.txt", "kept-fix.txt"]
-            .into_iter()
-            .map(|path| knives::ledger::FixFile {
-                path: path.to_owned(),
-                change: knives::ledger::FixChange::Beyond,
-            })
-            .collect();
+        // P1's cut lists its own fix; a text-only adopt lists none.
+        adopt.fix_files = if case.starts_with("text-list") {
+            Vec::new()
+        } else {
+            ["old-fix.txt", "kept-fix.txt"]
+                .into_iter()
+                .map(|path| knives::ledger::FixFile {
+                    path: path.to_owned(),
+                    change: knives::ledger::FixChange::Beyond,
+                })
+                .collect()
+        };
         Ledger::at(ledger_path(history.home.path()))
             .append(&adopt)
             .expect("encode another machine's adopt");
@@ -925,36 +941,49 @@ fn historical_an_unheld_older_adopt_with_a_fix_refuses_unless_a_later_cut_accoun
         let kept = format!("{}:kept-fix.txt", absent.short());
         let mut args = history.args();
         match case {
-            "one" => args.extend(["--allow-drop", old.as_str()]),
+            "one" | "text-list-one" => args.extend(["--allow-drop", old.as_str()]),
             "both" => args.extend(["--allow-drop", old.as_str(), "--allow-drop", kept.as_str()]),
+            "whole" | "text-list-whole" => args.extend(["--allow-drop", absent.short()]),
             _ => {}
         }
-        if case == "both" {
+        if matches!(case, "both" | "whole" | "text-list-whole") {
             let before = ledger_entries(&history.home).len();
             let output = run(&history.lab, &history.home, &args);
             ran(&output);
-            assert_eq!(
-                ledger_entries(&history.home).len(),
-                before + 1,
-                "{}",
-                text(&output)
+            let message = text(&output);
+            let entries = ledger_entries(&history.home);
+            assert_eq!(entries.len(), before + 1, "{message}");
+            let stated = format!(
+                "without the fix by hand of {RELEASE}'s adopt {}",
+                absent.short()
+            );
+            assert!(
+                message.contains(&format!("recorded {stated}")),
+                "{case}: {message}"
+            );
+            let event = entries.last().expect("the record");
+            assert_eq!(event.kind, Kind::Historical, "{case}");
+            assert!(
+                event.text.contains(&format!("; {stated}, in ")),
+                "{case}: {}",
+                event.text
             );
             continue;
         }
-        let outstanding = if case == "one" {
-            "kept-fix.txt"
-        } else {
-            "old-fix.txt, kept-fix.txt"
-        };
         let output = history.untouched(&args);
         let message = text(&output);
-        assert!(
-            message.contains(&format!(
-                "{RELEASE}'s adopt {} holds a fix by hand in {outstanding}",
+        let named = match case {
+            "one" => format!(
+                "{RELEASE}'s adopt {} holds a fix by hand in kept-fix.txt",
                 absent.short()
-            )),
-            "{case}: {message}"
-        );
+            ),
+            "text-list-one" => "only `--allow-drop` with the write alone names them".to_owned(),
+            _ => format!(
+                "{RELEASE}'s adopt {} holds a fix by hand in old-fix.txt, kept-fix.txt",
+                absent.short()
+            ),
+        };
+        assert!(message.contains(&named), "{case}: {message}");
     }
 }
 

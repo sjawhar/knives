@@ -1882,7 +1882,7 @@ fn compare_prepared(prepared: &Prepared, mutant: &Mutant, consumer: Consumer, di
                 "{control_text}"
             );
             let p1 = prepared.history.p1.as_str();
-            let reading = format!("{M1}: read from historical predecessor {p1}");
+            let reading = format!("{M1}: read from {p1}, the base a Historical record gives it");
             assert!(
                 head_text.contains(&reading) && !control_text.contains(&reading),
                 "only the head reads {M1} from P1 {p1}:\n{head_text}\n{control_text}"
@@ -1955,7 +1955,10 @@ fn compare_prepared(prepared: &Prepared, mutant: &Mutant, consumer: Consumer, di
             );
         }
         Consumer::Drop => {
-            let base = format!("read from historical predecessor {}", prepared.history.p1);
+            let base = format!(
+                "read from {}, the base a Historical record gives it",
+                prepared.history.p1
+            );
             assert!(head_text.contains(&base) && !control_text.contains(&base));
             let (control_tree, parents) = git_facts(
                 &prepared.history.lab,
@@ -2338,7 +2341,7 @@ fn assert_head_outcome(prepared: &Prepared, consumer: Consumer) {
             );
             assert!(
                 rendered.contains(&format!(
-                    "{M1}: read from historical predecessor {}",
+                    "{M1}: read from {}, the base a Historical record gives it",
                     prepared.history.p1
                 )),
                 "{rendered}"

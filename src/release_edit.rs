@@ -1360,7 +1360,7 @@ impl HeldBase {
         match self {
             Self::Fork(_) => None,
             Self::Pinned(base) => Some(format!(
-                "  {}: read from historical predecessor {}",
+                "  {}: read from {}, the base a Historical record gives it",
                 inline_human_text(member),
                 base
             )),
