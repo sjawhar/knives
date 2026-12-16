@@ -953,9 +953,17 @@ fn historical_an_unheld_older_adopt_with_a_fix_refuses_unless_a_later_cut_accoun
             let message = text(&output);
             let entries = ledger_entries(&history.home);
             assert_eq!(entries.len(), before + 1, "{message}");
+            // A listed fix names its files; a text-only one names none, since
+            // its text cannot tell its files apart.
             let stated = format!(
-                "without the fix by hand of {RELEASE}'s adopt {}",
-                absent.short()
+                "without the fix by hand of {RELEASE}'s adopt {}{}, which this repository does \
+                 not hold",
+                absent.short(),
+                if case == "text-list-whole" {
+                    ", every file of it"
+                } else {
+                    ", in 2 file(s): old-fix.txt, kept-fix.txt"
+                }
             );
             assert!(
                 message.contains(&format!("recorded {stated}")),
@@ -964,7 +972,7 @@ fn historical_an_unheld_older_adopt_with_a_fix_refuses_unless_a_later_cut_accoun
             let event = entries.last().expect("the record");
             assert_eq!(event.kind, Kind::Historical, "{case}");
             assert!(
-                event.text.contains(&format!("; {stated}, in ")),
+                event.text.contains(&format!("; {stated}")),
                 "{case}: {}",
                 event.text
             );
@@ -1053,6 +1061,49 @@ fn historical_an_older_fix_lost_refuses_whether_or_not_its_adopt_is_held(held: b
     let opened = knives::jj::Repo::open(history.lab.work_path()).expect("repo");
     assert_eq!(opened.resolve_commit(old_adopt.as_str()).is_ok(), held);
     history.untouched(&history.args());
+}
+
+/// A member built below the predecessor on W0 that also merges a trunk
+/// commit newer than W0's: the record's own audit reads it from W0, where it
+/// meets P1's history, but every later reader reads it from its ordinary
+/// trunk base, the newer trunk commit, as W0 is below it. The record refuses
+/// rather than record a reading no later reader repeats, naming both bases.
+fn historical_a_member_below_read_from_another_base_than_later_readers_refuses() {
+    let history = fixture(false);
+    history
+        .lab
+        .upstream_trunk_file("newer-trunk.txt", "newer trunk\n");
+    let both = on(
+        &history.lab,
+        "feat/w0-and-trunk",
+        &[history.w0.as_str(), "main@upstream"],
+        &[("both.txt", "both one\nboth two\n")],
+    );
+    let subject = compose(&history.lab, &[history.m1.as_str(), both.as_str()], &[]);
+    publish(&history.lab);
+    publication(&history.lab, &history.home, &subject);
+    let tree = git_tree(&history.lab, &subject);
+    let output = history.untouched(&[
+        "cut",
+        "--at",
+        subject.as_str(),
+        "--predecessor",
+        history.p1.as_str(),
+        "--member",
+        history.m1.as_str(),
+        "--member",
+        both.as_str(),
+        "--tree",
+        &tree,
+    ]);
+    let message = text(&output);
+    assert!(
+        message.contains(&format!(
+            "member {both} is built below predecessor {}, and every later reader reads it from",
+            history.p1
+        )),
+        "{message}"
+    );
 }
 
 /// A member built below the predecessor on a trunk commit newer than any P1
@@ -3102,6 +3153,10 @@ fn historical_evidence_refusals() {
             (
                 "E5-member-below-on-the-trunk",
                 historical_a_member_below_that_the_trunk_holds_refuses,
+            ),
+            (
+                "E5-member-below-read-from-another-base",
+                historical_a_member_below_read_from_another_base_than_later_readers_refuses,
             ),
         ],
     );

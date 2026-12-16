@@ -186,7 +186,8 @@ P1 must be the newest active recorded write of this fixed name in each such
 member's history. A member built below P1, whose history does not hold P1 (one
 built on a commit of P1's history or of the trunk, say), may hold only recorded
 writes P1 holds, each one checked; its own change is read from the commit where
-its history meets P1's, the commit of P1's history it is built on. One whose
+its history meets P1's, the commit of P1's history it is built on, or from its
+own trunk base where that is newer. One whose
 history meets P1's at no one commit is refused, and so is one the trunk already
 holds.
 The publish remote must hold P2. This clone must hold every

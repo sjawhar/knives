@@ -909,7 +909,11 @@ pub enum ReleaseAction {
         /// that it never kept visible and the publish remote does not hold),
         /// each by at least its first 12
         /// characters; or a file of a fix by hand by its path, or
-        /// `ADOPT:PATH` for one adopt's fix alone. The refusal lists each drop
+        /// `ADOPT:PATH` for one adopt's fix alone. On a Historical record
+        /// (`--predecessor`), the fix by hand of a write older than P1 that
+        /// this repository does not hold is dropped by `WRITE` (the whole
+        /// fix) or `WRITE:PATH` (one file, only where its event lists its
+        /// files). The refusal lists each drop
         /// and gives its `--allow-drop`. A drop that no DROP names still
         /// refuses, and so does a DROP that names no drop, such as a member
         /// whose lines the cut lost, which `--allow-loss` records.

@@ -914,7 +914,7 @@ or of the trunk, say), may hold only recorded writes P1 holds, each checked, and
 the record and every later reader read its own change from the commit where its
 history meets P1's (the commit of P1's history it is built on), or from its own
 trunk base where that is newer; one whose history meets P1's at no one commit is
-refused, and so is one the trunk already holds (every later reader takes it as a
+refused, and so is one the trunk already holds (`members --verify` takes it as a
 base) or one the record would read from another base than a later reader. Supply
 every real Git parent exactly once with `--member`.
 None can be a carrier or a recorded release write. Partial evidence, a different

@@ -74,7 +74,11 @@ pub(crate) enum ReleaseInvocation {
 /// recorded write where this repository does not hold it, by its commit (at
 /// least its first 12 characters), and a file of a fix by hand by its path,
 /// for every adopt that the subject lacks there, or as `ADOPT:PATH` for that
-/// adopt alone. A drop that no value names refuses the write, and so does a
+/// adopt alone. On a Historical record, the fix by hand of a write older
+/// than the predecessor that this repository does not hold is named by the
+/// write's commit (the whole fix) or `WRITE:PATH` (one file of a fix whose
+/// event lists its files), never by a bare path ([`checked_historical`]).
+/// A drop that no value names refuses the write, and so does a
 /// value that names nothing the write drops ([`AllowDrop::settle`]), a
 /// member whose lines it lost among them: that member is no drop, and
 /// `--allow-loss` records its lines ([`release::CompositionCheck::lost`]).
@@ -1699,16 +1703,36 @@ fn checked_historical<'l>(
             }
         }
         if !dropped.is_empty() {
-            let shown: Vec<String> = dropped.iter().map(|file| inline_human_text(file)).collect();
+            // A list read from the event's text holds every way the text may
+            // split into paths, never the fix's files, so a drop of it (only
+            // the whole fix) is stated without a list.
+            let (shown, listed) = if fix.from_text {
+                (
+                    ", every file of it".to_owned(),
+                    ", every file of it".to_owned(),
+                )
+            } else {
+                let shown: Vec<String> =
+                    dropped.iter().map(|file| inline_human_text(file)).collect();
+                (in_files(&shown), in_files(&dropped))
+            };
+            // `fix_title` names every write an adopt; this one may be a
+            // record of plain commits.
+            let kind = if adopt {
+                "adopt"
+            } else {
+                "record of plain commits"
+            };
             allow_drop.state([format!(
-                "{repo}: recorded without {}{}, which this repository does not hold",
-                knives::release_model::fix_title((name, &write.commit), inline_human_text),
-                in_files(&shown)
+                "{repo}: recorded without the fix by hand of {}'s {kind} {}{shown}, which this \
+                 repository does not hold",
+                inline_human_text(name),
+                write.commit.short()
             )]);
             unread_drops.push(format!(
-                "without {}{}, which this repository does not hold",
-                knives::release_model::fix_title((name, &write.commit), str::to_owned),
-                in_files(&dropped)
+                "without the fix by hand of {name}'s {kind} {}{listed}, which this repository \
+                 does not hold",
+                write.commit.short()
             ));
         }
         if !outstanding.is_empty() {
