@@ -1474,8 +1474,8 @@ struct HistoricalRecord<'l> {
 impl HistoricalRecord<'_> {
     /// Hold the audit of `commit`, the recorded commit, to the evidence: it
     /// read every real member, each built on the explicit predecessor from
-    /// it and each built below it from its own base, where the predecessor's
-    /// pin does not reach ([`knives::release_pins::Pins::member_base`]), which
+    /// it and each built below it from the base its pin gives it, the newest
+    /// recorded write in its history ([`knives::release_pins::Pins::member_base`]), which
     /// it says for each member as it holds it. Called in both passes, before
     /// any other reader of the audit.
     fn require_predecessor_bases(
@@ -1688,7 +1688,7 @@ fn checked_historical<'l>(
     // the predecessor, on a commit of its history or of the trunk, inherits
     // none of it and may hold only writes the predecessor holds, so the
     // newest write the record inherits is still the predecessor; its own
-    // change is read from its own base
+    // change is read from the newest recorded write in its history
     // ([`HistoricalRecord::require_predecessor_bases`]). At least one member
     // must be built on the predecessor, or the record inherits nothing of it.
     let mut below = Vec::new();

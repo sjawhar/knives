@@ -938,19 +938,32 @@ fn historical_members_built_below_the_predecessor_read_from_their_own_bases() {
         )),
         "{message}"
     );
-    for (label, member) in [("feat/below", &below), ("feat/fresh", &fresh)] {
+    // `feat/below` is read from W0, the newest recorded write in its
+    // history, and `feat/fresh` from the trunk commit it is built on: by
+    // the record and by every later reader alike.
+    let fresh_base = CommitId::new(lab::git_output(
+        history.lab.work_path(),
+        ["rev-parse", &format!("{fresh}^")],
+    ));
+    for (label, member, base) in [
+        ("feat/below", &below, &history.w0),
+        ("feat/fresh", &fresh, &fresh_base),
+    ] {
         assert!(
             message.contains(&format!(
-                "{label}@{}: own change read from its own base",
-                member.short()
+                "{label}@{}: own change read from its own base {base}, below Historical \
+                 predecessor {}",
+                member.short(),
+                history.p1
             )),
             "{message}"
         );
     }
     history.assert_base(&history.m1, &history.p1);
+    history.assert_base(&below, &history.w0);
+    history.assert_base(&fresh, &fresh_base);
     for member in [&below, &fresh] {
         let (_, reading) = history.audit(member);
-        assert_ne!(reading["fork_point"], history.p1.as_str(), "{reading}");
         assert_eq!(reading["reading"], "carried", "{reading}");
     }
 }

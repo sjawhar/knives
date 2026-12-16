@@ -824,24 +824,30 @@ publish remote's hold of P2, P1's active recorded identity under that same name,
 the exact parent set, the resolved Git tree and each member's history. At least
 one member must be built on P1 (hold it in its history), or the record would
 inherit nothing of P1, and P1 must be the newest applicable write in the history
-of each member built on it. A member built below P1, on a commit of P1's history
-or of the trunk, as a member composed beside those stacked on the release is,
-inherits nothing of P1: the newest write of the name in its history, if any, must
-be one P1 holds, so P1 stays the newest write the record inherits. It resolves
-each active recorded write of the name to its full id first, newest first in the
-branch's write order down to P1, and refuses with exit `3`, naming the write, when
-the repository does not hold one: an unread write newer than P1 could be newer
-than P1 in a member's history. A write older than P1 in that order need not be
-held: a member built on P1 finds its newest applicable write at or before P1, and
-a member built below P1 is read against the older writes the repository holds,
-since a write it does not hold is in the history of no commit it holds. So a
+of each member built on it. A member built below P1, whose history does not hold
+P1 (as a member composed beside those stacked on the release is, built on a commit
+of P1's history or of the trunk), inherits nothing of P1: every recorded write of
+the name in its history must be one P1 holds, so P1 stays the newest write the
+record inherits. Every such write is read (`Repo::in_history_of`), not only the
+newest: writes neither of which holds the other keep the ledger's order, so the
+newest one the member holds may be one P1 holds while an older one is not. It
+resolves each active recorded write of the name to its full id first, newest
+first in the branch's write order down to P1, and refuses with exit `3`, naming
+the write, when the repository does not hold one: an unread write newer than P1
+could be newer than P1 in a member's history. A write older than P1 in that order
+need not be held: a member built on P1 finds its newest applicable write at or
+before P1, and a member built below P1 is read against every write the repository
+holds, since a write it does not hold is in the history of no commit it holds. So a
 superseded write that an older knives recorded without publishing it does not
 refuse the record. Both recording passes use
 `checked_committed_cut` and the ordinary composition gate. The record also checks
 that the reading of each member built on P1 starts at P1
-(`HistoricalRecord::require_predecessor_bases`); a member built below P1 is read
-from its own base, which no Historical pin moves (`release_pins::Pins::member_base`
-skips a predecessor the tip does not hold).
+(`HistoricalRecord::require_predecessor_bases`). A member built below P1 is read
+from the newest recorded write in its history, which P1 holds, or from its own
+base where it holds none, and every later reader reads it from the same base:
+`release_pins::Pins::member_base` takes a tip that is, or succeeds, a member of a
+Historical record whose predecessor the tip does not hold to that write
+(`Pins::below_base`), where the record's own audit found it on the member's line.
 A failed retention-ref push appends no event.
 Repeating a recorded composition keeps the ordinary no-duplicate refusal.
 
