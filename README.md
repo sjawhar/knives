@@ -911,7 +911,11 @@ None can be a carrier or a recorded release write. Partial evidence, a different
 tree, unavailable objects, or use outside fixed-branch `cut --at` refuses.
 Both recording passes require readable commits, trees and blobs for the evidence,
 including the selected member bases and listing references. Matching object IDs
-or a successful retention push do not replace those local reads.
+or a successful retention push do not replace those local reads. This clone must
+hold each recorded write of the branch that is newer than P1 in the branch's
+write order, or the record refuses and names it with `knives sync`; a write older
+than P1 in that order, such as a superseded write an older knives recorded
+without publishing it, is not read and need not be held.
 
 The record changes neither published commit nor tree. It has `kind = "historical"`,
 the ordinary cut-event prefix, current writer and time, explicit predecessor and

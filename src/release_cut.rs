@@ -1582,10 +1582,14 @@ fn checked_historical<'l>(
     }
     // Each active write of this name, newest first, by the full id this
     // repository resolves it to, so one the ledger gives short is compared
-    // by its full id. A write this repository does not hold may be newer
-    // than the predecessor in a member's history, and nothing here can read
-    // whether it is: the record is refused, never read without it, which
-    // could accept a predecessor that write superseded.
+    // by its full id, down to the predecessor. Every member holds the
+    // predecessor (below), so each member's newest applicable write is the
+    // predecessor or a write read before it here: a write after it, older in
+    // the branch's write order, is read by nothing, and this repository need
+    // not hold it. A write before it that this repository does not hold may
+    // be newer than the predecessor in a member's history, and nothing here
+    // can read whether it is: the record is refused, never read without it,
+    // which could accept a predecessor that write superseded.
     let mut active = Vec::new();
     for (_, write) in knives::release_model::recorded_write_events(ledger, name) {
         let Ok(held) = opened.resolve_commit(write.commit.as_str()) else {
@@ -1598,7 +1602,11 @@ fn checked_historical<'l>(
                 write.commit
             );
         };
+        let reached = held == predecessor;
         active.push(held);
+        if reached {
+            break;
+        }
     }
     anyhow::ensure!(
         active.contains(&predecessor),

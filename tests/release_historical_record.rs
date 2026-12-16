@@ -778,6 +778,86 @@ fn historical_an_unheld_newer_write_refuses_naming_its_fetch() {
     assert_eq!(retention_refs(&history.lab), refs, "{message}");
 }
 
+/// E11's other side: a write of this name that no clone holds, recorded
+/// before P1, is older than P1 in the branch's write order. Every member
+/// holds P1, so each member's newest applicable write is P1 or a write
+/// newer than it, and nothing reads that older write: the record does not
+/// ask for it, and records P2. The write is an edit another machine
+/// recorded and never published, as an older knives recorded an edit
+/// without pushing its ref; P1's own cut is recorded after it.
+fn historical_an_unheld_older_write_is_not_asked_for() {
+    let history = fixture(false);
+    let entries = ledger_entries(&history.home);
+    let p1_cut = entries
+        .iter()
+        .find(|entry| {
+            knives::release_model::recorded_write(entry, RELEASE)
+                .is_some_and(|write| write.commit == history.p1)
+        })
+        .expect("P1's cut");
+    let recorded_at: jiff::Timestamp = p1_cut.ts.parse().expect("P1's cut timestamp");
+    // No clone of the fixture holds this commit, as none holds the live
+    // ledger's unpublished edit 7458772a.
+    let absent = CommitId::new("7458772a99848dc38ab5821ff7b550c4cf58b2ae");
+    let edit = Entry {
+        ts: jiff::Timestamp::from_nanosecond(recorded_at.as_nanosecond() - 1)
+            .expect("one nanosecond before P1's cut")
+            .to_string(),
+        owner: "another-machine".to_owned(),
+        email: None,
+        subject: Some(RELEASE.to_owned()),
+        kind: Kind::Event,
+        historical: None,
+        inherited_predecessor: None,
+        disposition: None,
+        statement: None,
+        text: format!(
+            "edited {RELEASE} as {} (change ozpvkyxxrvuu) with 1 parent(s): advanced \
+             {INHERITED}; parents: {INHERITED}@{}",
+            absent.short(),
+            history.inherited.short()
+        ),
+        evidence: vec![absent.to_string(), history.inherited.to_string()],
+        anchor: None,
+        anchor_ref: None,
+        pr: None,
+        parents: vec![knives::ledger::RecordedParent {
+            commit: history.inherited.to_string(),
+            branches: vec![INHERITED.to_owned()],
+        }],
+        fix_files: Vec::new(),
+        decided_files: Vec::new(),
+        resolution_files: Vec::new(),
+        loss_references: Vec::new(),
+        claim_change: None,
+        claim_change_why: None,
+        previous_owner: None,
+        previous_kind: None,
+        previous_started: None,
+        previous_last_seen: None,
+        previous_why: None,
+    };
+    Ledger::at(ledger_path(history.home.path()))
+        .append(&edit)
+        .expect("encode another machine's unpublished edit");
+    assert!(
+        knives::jj::Repo::open(history.lab.work_path())
+            .expect("open the fixture")
+            .resolve_commit(absent.as_str())
+            .is_err(),
+        "fixture: the clone must not hold the older edit"
+    );
+    let event = history.record();
+    assert_eq!(event.kind, Kind::Historical);
+    assert_eq!(
+        event.historical,
+        Some(Historical {
+            predecessor: history.p1.to_string(),
+            tree: history.tree.clone(),
+        })
+    );
+}
+
 /// E6 with the newer write given short: a ledger may give a write by a
 /// short id, and the record reads one this repository holds by the full id
 /// it resolves to. P2, recorded and then stored short, is newer than P1 in
@@ -2362,6 +2442,10 @@ fn historical_evidence_refusals() {
             (
                 "E11-unheld-newer-write",
                 historical_an_unheld_newer_write_refuses_naming_its_fetch,
+            ),
+            (
+                "E11-unheld-older-write",
+                historical_an_unheld_older_write_is_not_asked_for,
             ),
         ],
     );
