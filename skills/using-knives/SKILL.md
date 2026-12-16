@@ -36,9 +36,11 @@ knives release cut --at "$P2" --predecessor "$P1" \
 ```
 
 Use P2's full Git tree ID and every real parent exactly once. Both releases
-must be published. P1 must be the newest active recorded write of this name
-in each member's history. Keep inherited members, hand fixes and old-tip
-obligations. Missing evidence is not permission to waive a loss.
+must be published. At least one member must be built on P1, and P1 must be
+the newest active recorded write of this name in each such member's history.
+A member built below P1 may hold only recorded writes P1 holds. Keep inherited
+members, hand fixes and old-tip obligations. Missing evidence is not
+permission to waive a loss.
 
 Historical has a permanent fork-wide compatibility cost. Clients without
 Historical support, including the published v6.1.21 and v6.1.24 binaries, refuse
