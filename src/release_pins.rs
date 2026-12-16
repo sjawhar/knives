@@ -126,7 +126,7 @@ impl Pins {
         }
         let candidates = if exact.is_empty() { successors } else { exact };
         if candidates.is_empty() {
-            return self.below_base(repo, (tip, trunk));
+            return self.below_base(repo, (tip, trunk), unpinned);
         }
         'candidates: for candidate in &candidates {
             for other in &candidates {
@@ -148,14 +148,13 @@ impl Pins {
     /// The base of `tip` where it is, or succeeds, a member of a Historical
     /// record whose predecessor its history does not hold: where its history
     /// meets that predecessor's ([`Repo::fork_point_of`]), the commit of the
-    /// predecessor's history it is built on. That is where the record's own
-    /// audit read it from (the member met its previous release there), so
-    /// every reader reads it from one base, and the record refuses where its
-    /// own audit read the member elsewhere
-    /// (`release_cut::checked_historical`). `None`, the caller's legacy
+    /// predecessor's history it is built on, where that is at or above
+    /// `unpinned`, the tip's ordinary base. `None`, the caller's legacy
     /// reading, where no such record holds the tip, the histories do not
-    /// meet in one commit below the tip, or two such records meet it at
-    /// different commits.
+    /// meet in one commit below the tip, two such records meet it at
+    /// different commits, or the meeting is below `unpinned`. The record
+    /// refuses where its own audit read the member from another base than
+    /// this one gives a later reader (`release_cut::checked_historical`).
     ///
     /// A recorded member this repository does not hold relates to no tip it
     /// holds, so it is passed over, never read: an older record whose member
@@ -164,6 +163,7 @@ impl Pins {
         &self,
         repo: &Repo,
         (tip, trunk): (&CommitId, &CommitId),
+        unpinned: &CommitId,
     ) -> anyhow::Result<Option<CommitId>> {
         let mut succession = None;
         let mut base: Option<CommitId> = None;
@@ -211,10 +211,9 @@ impl Pins {
                 _ => base = Some(met),
             }
         }
-        // No `unpinned` bound: the record reads the member from this commit
-        // and refuses where its own audit read it elsewhere
-        // (`release_cut::checked_historical`), so every reader takes the
-        // same base, above the tip's ordinary base or below it.
-        Ok(base)
+        let Some(base) = base else {
+            return Ok(None);
+        };
+        Ok(repo.is_ancestor(unpinned, &base)?.then_some(base))
     }
 }

@@ -862,13 +862,14 @@ fn historical_an_unheld_older_write_is_not_asked_for() {
 /// holds no fix by hand: an adopt's fix that nothing here can read is
 /// unknown, never held. An adopt recorded before P1, which no clone holds,
 /// whose fix is `old-fix.txt` and `kept-fix.txt`, refuses the record,
-/// naming the adopt and each file of its fix that nothing accounts for.
-/// A later recorded cut's event that records going without the fix at both
-/// files accounts for it, and the record goes ahead; one that names only
-/// `old-fix.txt` leaves `kept-fix.txt` outstanding, and the record is
-/// refused naming that file alone.
+/// naming the adopt and each file of its fix not named by `--allow-drop`,
+/// and nothing is written. A later cut's event text that holds a clause
+/// going without that fix (as a free-text `--allow-loss` reason can) is no
+/// evidence: the record still refuses. `--allow-drop <adopt>:<file>` for
+/// `old-fix.txt` alone leaves `kept-fix.txt` outstanding; for both files the
+/// record goes ahead, stating the loss.
 fn historical_an_unheld_older_adopt_with_a_fix_refuses_unless_a_later_cut_accounts_for_it() {
-    for waived in [None, Some("old-fix.txt"), Some("old-fix.txt, kept-fix.txt")] {
+    for case in ["none", "text", "one", "both"] {
         let history = fixture(false);
         let entries = ledger_entries(&history.home);
         let p1_cut = entries
@@ -910,35 +911,177 @@ fn historical_an_unheld_older_adopt_with_a_fix_refuses_unless_a_later_cut_accoun
         Ledger::at(ledger_path(history.home.path()))
             .append(&adopt)
             .expect("encode another machine's adopt");
-        if let Some(files) = waived {
+        if case == "text" {
             let mut later = p1_cut.clone();
             later.text = format!(
-                "{}; without the fix by hand of {RELEASE}'s adopt {}, in {} file(s): {files}",
+                "{}; why lost: ok; without the fix by hand of {RELEASE}'s adopt {}, in 2 \
+                 file(s): old-fix.txt, kept-fix.txt",
                 p1_cut.text,
-                absent.short(),
-                files.split(", ").count()
+                absent.short()
             );
             replace_event(&history.home, &p1_cut, &later);
         }
-        if waived == Some("old-fix.txt, kept-fix.txt") {
-            history.record();
+        let old = format!("{}:old-fix.txt", absent.short());
+        let kept = format!("{}:kept-fix.txt", absent.short());
+        let mut args = history.args();
+        match case {
+            "one" => args.extend(["--allow-drop", old.as_str()]),
+            "both" => args.extend(["--allow-drop", old.as_str(), "--allow-drop", kept.as_str()]),
+            _ => {}
+        }
+        if case == "both" {
+            let before = ledger_entries(&history.home).len();
+            let output = run(&history.lab, &history.home, &args);
+            ran(&output);
+            assert_eq!(
+                ledger_entries(&history.home).len(),
+                before + 1,
+                "{}",
+                text(&output)
+            );
             continue;
         }
-        let outstanding = if waived.is_some() {
+        let outstanding = if case == "one" {
             "kept-fix.txt"
         } else {
             "old-fix.txt, kept-fix.txt"
         };
-        let output = history.untouched(&history.args());
+        let output = history.untouched(&args);
         let message = text(&output);
         assert!(
             message.contains(&format!(
                 "{RELEASE}'s adopt {} holds a fix by hand in {outstanding}",
                 absent.short()
             )),
-            "waived {waived:?}: {message}"
+            "{case}: {message}"
         );
     }
+}
+
+/// The review of #231's reproduction: an adopt recorded before W0 holds the
+/// fix `old-fix.txt` that P1 keeps, and M1 replaces it, so P2 loses it.
+/// Where this clone holds the adopt, the gate refuses the loss; where it
+/// does not, nothing here can read the fix, and the record refuses all the
+/// same, never reading the fix as held.
+fn historical_an_older_fix_lost_refuses_whether_or_not_its_adopt_is_held(held: bool) {
+    let history = fixture_profile(FixtureShape {
+        trunk_files: &[("old-fix.txt", "protected old hand fix\n")],
+        m1_files: &[("old-fix.txt", "replacement by member\n")],
+        ..FixtureShape::default()
+    });
+    let root = trunk_parent(&history.lab);
+    let older_cut = on(&history.lab, "review/older-cut", &[root.as_str()], &[]);
+    let old_adopt = if held {
+        on(
+            &history.lab,
+            "review/older-adopt",
+            &[root.as_str()],
+            &[("old-fix.txt", "protected old hand fix\n")],
+        )
+    } else {
+        CommitId::new("6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b")
+    };
+    let entries = ledger_entries(&history.home);
+    let w0_event = entries
+        .iter()
+        .find(|event| {
+            knives::release_model::recorded_write(event, RELEASE)
+                .is_some_and(|write| write.commit == history.w0)
+        })
+        .expect("W0 event");
+    let at: jiff::Timestamp = w0_event.ts.parse().expect("W0 time");
+    let mut old = w0_event.clone();
+    old.ts = jiff::Timestamp::from_nanosecond(at.as_nanosecond() - 2)
+        .expect("earlier time")
+        .to_string();
+    old.evidence = vec![older_cut.to_string(), root.to_string()];
+    old.parents = vec![knives::ledger::RecordedParent {
+        commit: root.to_string(),
+        branches: Vec::new(),
+    }];
+    old.fix_files.clear();
+    old.text = format!("cut {RELEASE} as {} with 1 parent(s)", older_cut.short());
+    let ledger = Ledger::at(ledger_path(history.home.path()));
+    ledger.append(&old).expect("older cut record");
+    let mut adopt = old.clone();
+    adopt.ts = jiff::Timestamp::from_nanosecond(at.as_nanosecond() - 1)
+        .expect("earlier time")
+        .to_string();
+    adopt.evidence[0] = old_adopt.to_string();
+    adopt.text = format!(
+        "edited {RELEASE} as {} with 1 parent(s): adopted: replaces the recorded cut {}; \
+         measured against the recorded cut {}; changed beyond the baseline's conflicts: \
+         old-fix.txt",
+        old_adopt.short(),
+        older_cut.short(),
+        older_cut.short()
+    );
+    adopt.fix_files = vec![knives::ledger::FixFile {
+        path: "old-fix.txt".to_owned(),
+        change: knives::ledger::FixChange::Beyond,
+    }];
+    ledger.append(&adopt).expect("older adopt record");
+    let opened = knives::jj::Repo::open(history.lab.work_path()).expect("repo");
+    assert_eq!(opened.resolve_commit(old_adopt.as_str()).is_ok(), held);
+    history.untouched(&history.args());
+}
+
+/// A member built below the predecessor on a trunk commit newer than any P1
+/// holds is read from that commit, its ordinary base, by the record and by
+/// every later reader, never from the older commit where its history meets
+/// P1's: the trunk commits between are no change of its own.
+fn historical_a_member_below_on_a_newer_trunk_reads_from_its_trunk_base() {
+    let history = fixture(false);
+    history
+        .lab
+        .upstream_trunk_file("newer-trunk.txt", "newer trunk\n");
+    let newer = on(
+        &history.lab,
+        "feat/on-newer-trunk",
+        &["main@upstream"],
+        &[("on-newer.txt", "on newer one\non newer two\n")],
+    );
+    let trunk_base = CommitId::new(lab::git_output(
+        history.lab.work_path(),
+        ["rev-parse", &format!("{newer}^")],
+    ));
+    let subject = compose(&history.lab, &[history.m1.as_str(), newer.as_str()], &[]);
+    publish(&history.lab);
+    publication(&history.lab, &history.home, &subject);
+    let tree = git_tree(&history.lab, &subject);
+    let output = run(
+        &history.lab,
+        &history.home,
+        &[
+            "cut",
+            "--at",
+            subject.as_str(),
+            "--predecessor",
+            history.p1.as_str(),
+            "--member",
+            history.m1.as_str(),
+            "--member",
+            newer.as_str(),
+            "--tree",
+            &tree,
+        ],
+    );
+    let message = text(&output);
+    assert_ne!(output.status.code(), Some(3), "{message}");
+    assert!(
+        message.contains("recorded published composition"),
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!(
+            "feat/on-newer-trunk@{}: own change read from its own base {trunk_base}, below \
+             Historical predecessor {}",
+            newer.short(),
+            history.p1
+        )),
+        "{message}"
+    );
+    history.assert_base(&newer, &trunk_base);
 }
 
 /// The real members of a published composition need not all be built on
@@ -2818,6 +2961,10 @@ fn historical_records_real_topology_and_inherited_provenance() {
                 "H2-member-below-on-an-unrecorded-commit",
                 historical_a_member_below_on_an_unrecorded_commit_reads_from_it,
             ),
+            (
+                "H2-member-below-on-a-newer-trunk",
+                historical_a_member_below_on_a_newer_trunk_reads_from_its_trunk_base,
+            ),
             ("H4-durable-fields", durable_fields_and_current_stamping),
             ("H5-H6", inherited_updates_and_independent_machine),
             (
@@ -2868,6 +3015,12 @@ fn historical_evidence_refusals() {
                 "E11-unheld-older-adopt-with-a-fix",
                 historical_an_unheld_older_adopt_with_a_fix_refuses_unless_a_later_cut_accounts_for_it,
             ),
+            ("E11-older-fix-lost-held-adopt", || {
+                historical_an_older_fix_lost_refuses_whether_or_not_its_adopt_is_held(true);
+            }),
+            ("E11-older-fix-lost-unheld-adopt", || {
+                historical_an_older_fix_lost_refuses_whether_or_not_its_adopt_is_held(false);
+            }),
             (
                 "E5-member-below-on-a-write-it-lacks",
                 historical_a_member_below_the_predecessor_on_a_write_it_lacks_refuses,

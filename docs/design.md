@@ -842,24 +842,24 @@ superseded edit that an older knives recorded without publishing it does not
 refuse the record. An older write it does not hold that holds a fix by hand (an
 adopt, `adopted_fix_replaces`, or a record of plain commits that lists fix files)
 does: nothing here can read that fix, and a fix unread is unknown, never held. The
-refusal names each such write and its fix's files, unless a later recorded cut's
-event records going without that fix (`; without the fix by hand of …`), which
-accounts for it. Both recording passes use
+refusal names each such write and each file of its fix that `--allow-drop
+<write>:<file>` does not name; a name states the record going without that file.
+No event's text accounts for such a file: a cut's text carries a free-text
+`--allow-loss` reason, so no clause in it is evidence. Both recording passes use
 `checked_committed_cut` and the ordinary composition gate. The record also checks
 that the reading of each member built on P1 starts at P1
 (`HistoricalRecord::require_predecessor_bases`). A member built below P1 is read
 from the commit where its history meets P1's, the commit of P1's history it is
-built on, as the record's own audit reads it: `release_pins::Pins::member_base`
-takes a tip that is, or succeeds, a member of a Historical record whose
-predecessor the tip does not hold to that fork point (`Pins::below_base`), so
-every later reader reads it from the same base. Where the histories do not meet
-in one commit below the tip, two such records meet it at different commits, or
-the meeting is below the tip's ordinary base, the ordinary reading stays; the
-record refuses a member built below P1 whose history meets P1's at no one commit,
-so no recorded member reaches the first case. Only a recorded member built below
-its record's predecessor takes this base: a successor of a member built on it
-that was rewritten off it keeps the ordinary reading. A recorded member this
-repository does not hold is passed over there, never read.
+built on, where that is at or above its ordinary base, and from its ordinary base
+otherwise: `release_pins::Pins::member_base` takes a tip that is, or succeeds, a
+member of a Historical record whose predecessor the tip does not hold to that fork
+point (`Pins::below_base`). The record computes the base every later reader takes
+and refuses where its own audit read the member from another, so the record and
+every later reader agree. It also refuses a member built below P1 whose history
+meets P1's at no one commit. Only a recorded member built below its record's
+predecessor takes this base: a successor of a member built on it that was
+rewritten off it keeps the ordinary reading. A recorded member this repository
+does not hold is passed over there, never read.
 A failed retention-ref push appends no event.
 Repeating a recorded composition keeps the ordinary no-duplicate refusal.
 

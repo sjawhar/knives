@@ -527,6 +527,7 @@ pub(crate) fn run_release(
                     (repo, &opened, entry),
                     (&ledger, &previous_writes),
                     (&name, commit, evidence),
+                    &allow_drop,
                 )?
                 else {
                     return Ok(Exit::Incomplete);
@@ -1488,16 +1489,16 @@ impl HistoricalRecord<'_> {
             "refusing historical record {commit}: not every real member was read"
         );
         for reading in &audit.members {
-            if let Some((_, met)) = self
+            if let Some((_, later)) = self
                 .below
                 .iter()
                 .find(|(member, _)| *member == reading.commit)
             {
                 anyhow::ensure!(
-                    reading.fork_point == *met,
+                    reading.fork_point == *later,
                     "refusing historical record {commit}: member {} is built below predecessor \
-                     {}, where their histories meet at {met}, but it was read from {}; no later \
-                     reader would read it from there, so nothing was recorded",
+                     {}, and every later reader reads it from {later}, but this record read it \
+                     from {}; nothing was recorded",
                     reading.commit,
                     self.predecessor,
                     reading.fork_point
@@ -1585,6 +1586,7 @@ fn checked_historical<'l>(
     (repo, opened, entry): (&RepoName, &knives::jj::Repo, &knives::config::RepoEntry),
     (ledger, writes): (&'l [knives::ledger::Entry], &EarlierWrites),
     (name, commit, input): (&str, &CommitId, HistoricalInput<'_>),
+    allow_drop: &AllowDrop,
 ) -> anyhow::Result<Option<HistoricalRecord<'l>>> {
     let predecessor = opened.resolve_commit(input.predecessor)?;
     let trunk = opened.resolve_commit(&entry.trunk_ref())?;
@@ -1646,18 +1648,14 @@ fn checked_historical<'l>(
     // A write older than the predecessor that this repository does not hold
     // is passed over only where it holds no fix by hand. An adopt's fix, or
     // the fix of a record of plain commits, that nothing here can read is
-    // unknown, never held: the record is refused, naming the write and the
-    // files of its fix, unless a later recorded cut's event records going
-    // without the fix at every one of those files
-    // (`; without the fix by hand of …, in N file(s): …`, `restated_delta`,
-    // which names only the files that cut went without). A fix whose files
-    // are read from an event's text alone, which cannot tell one path that
-    // holds `, ` from two ([`AdoptedFixFiles::from_text`]), is never
-    // accounted for: the files it names are no list to hold evidence to.
-    let events: Vec<_> = knives::release_model::recorded_write_events(ledger, name).collect();
+    // unknown, never held: the record is refused, naming the write and each
+    // file of its fix, unless `--allow-drop <write>:<file>` names that file,
+    // which states the record going without it. No event's text accounts
+    // for such a file: a cut's text carries an `--allow-loss` reason that is
+    // free text, so no clause in it is evidence that a cut went without a fix.
     let mut past = false;
     let mut unread = Vec::new();
-    for (at, (event, write)) in events.iter().enumerate() {
+    for (event, write) in knives::release_model::recorded_write_events(ledger, name) {
         let held = opened.resolve_commit(write.commit.as_str()).ok();
         if !past {
             past = held.as_ref() == Some(&predecessor);
@@ -1670,16 +1668,16 @@ fn checked_historical<'l>(
             continue;
         }
         let fix = knives::release_model::adopted_fix_text(event, name).files();
-        let title = knives::release_model::fix_title((name, &write.commit), str::to_owned);
-        let mut outstanding: Vec<&str> = fix.files.iter().map(String::as_str).collect();
-        if !fix.from_text {
-            for (later, later_write) in events.iter().take(at) {
-                if later_write.kind != knives::release_model::RecordedWriteKind::Cut {
-                    continue;
-                }
-                for waived in without_fix_files(&later.text, &title) {
-                    outstanding.retain(|file| *file != waived);
-                }
+        let mut outstanding = Vec::new();
+        for file in &fix.files {
+            if allow_drop.file(&write.commit, file) {
+                allow_drop.state([format!(
+                    "{repo}: recorded without {}{}, which this repository does not hold",
+                    knives::release_model::fix_title((name, &write.commit), inline_human_text),
+                    in_files(&[inline_human_text(file)])
+                )]);
+            } else {
+                outstanding.push(file.as_str());
             }
         }
         if !outstanding.is_empty() {
@@ -1693,9 +1691,10 @@ fn checked_historical<'l>(
     anyhow::ensure!(
         unread.is_empty(),
         "refusing historical record {commit}: this repository does not hold these writes \
-         older than predecessor {predecessor}, and no later recorded cut records going without \
-         their fixes, so nothing here can tell whether {commit} keeps them: {}; fetch the \
-         ledger's objects with `knives sync`, then run the command again",
+         older than predecessor {predecessor}, so nothing here can tell whether {commit} keeps \
+         their fixes by hand: {}; fetch the ledger's objects with `knives sync` and run the \
+         command again, or name each file the release goes without with `--allow-drop \
+         <adopt>:<file>`",
         unread.join("; ")
     );
     // Parent-role validation also excludes active writes of another name.
@@ -1808,11 +1807,13 @@ fn checked_historical<'l>(
                      that predecessor does not hold"
                 );
             }
-            // Every reader reads the member from where its history meets the
-            // predecessor's ([`knives::release_pins::Pins::member_base`]); where
-            // they meet at no one commit below the member, no reader could
-            // agree with the record on where its own change starts, and the
-            // audit of the record is held to this commit
+            // A later reader reads the member from where its history meets the
+            // predecessor's, where that is at or above the member's ordinary
+            // base, and from that ordinary base otherwise
+            // ([`knives::release_pins::Pins::member_base`]); where they meet at
+            // no one commit below the member, no reader could agree with the
+            // record on where its own change starts. The audit of the record
+            // is held to the base later readers take
             // ([`HistoricalRecord::require_predecessor_bases`]).
             let met = opened.fork_point_of(std::slice::from_ref(member), &predecessor)?;
             anyhow::ensure!(
@@ -1821,7 +1822,13 @@ fn checked_historical<'l>(
                  predecessor {predecessor}, and their histories meet at no one commit, so no \
                  reader can tell where its own change starts; nothing was recorded"
             );
-            met_at.push((member.clone(), met));
+            let ordinary = opened.unpinned_member_base(member, &trunk, &parents)?;
+            let later = if opened.is_ancestor(&ordinary, &met)? {
+                met
+            } else {
+                ordinary
+            };
+            met_at.push((member.clone(), later));
             continue;
         }
         let mut newest = None;
@@ -4781,31 +4788,6 @@ fn fix_files(files: &[release::HeldFile], render: fn(&str) -> String) -> String 
 /// ([`fix_files`], [`undecided_lines`]).
 fn in_files(shown: &[String]) -> String {
     format!(", in {} file(s): {}", shown.len(), shown.join(", "))
-}
-
-/// The files that `text`, a cut event's text, records that cut going
-/// without, of the fix by hand that `title` names ([`fix_title`]): the part
-/// `; without <title>, in N file(s): F, G` ([`in_files`]).
-///
-/// Empty where the text records no such part, and where its list does not
-/// hold the N files it says, as a path that holds the `, ` the list joins
-/// its files with reads back as two: nothing there is evidence of which
-/// files that cut went without.
-fn without_fix_files<'a>(text: &'a str, title: &str) -> Vec<&'a str> {
-    let opening = format!("without {title}, in ");
-    for part in text.split("; ") {
-        let Some(rest) = part.strip_prefix(opening.as_str()) else {
-            continue;
-        };
-        let Some((count, files)) = rest.split_once(" file(s): ") else {
-            continue;
-        };
-        let shown: Vec<&str> = files.split(", ").collect();
-        if count.parse::<usize>() == Ok(shown.len()) {
-            return shown;
-        }
-    }
-    Vec::new()
 }
 
 /// The lines of [`refusal_lines`] that name each adopt of `fixes`, whose

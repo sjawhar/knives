@@ -189,8 +189,10 @@ writes P1 holds, each one checked; its own change is read from the commit where
 its history meets P1's, the commit of P1's history it is built on, and one whose
 history meets P1's at no one commit is refused.
 The publish remote must hold P2. This clone must hold every
-recorded write of the name newer than P1 in the branch's write order; one
-older than P1 is not asked for.
+recorded write of the name newer than P1 in the branch's write order. One older
+than P1 that it does not hold is not asked for unless it holds a fix by hand (an
+adopt): then the record refuses, naming each file of the fix, until it is
+fetched or `--allow-drop <adopt>:<file>` names the file, recording the loss.
 `--predecessor`, `--member` and `--tree` form one evidence object and require fixed-branch `--at`.
 Without it, ordinary unknown-parent refusals remain unchanged.
 
