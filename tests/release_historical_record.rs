@@ -1277,6 +1277,47 @@ fn historical_a_member_below_on_an_unrecorded_commit_reads_from_it() {
     history.assert_base(&on_inherited, &history.inherited);
 }
 
+/// A member built below the predecessor that the trunk already holds is a
+/// base to every later reader, never a member: `members --verify` leaves a
+/// trunk-reachable parent out of its audit. So the record refuses such a
+/// member, naming it, and writes nothing, rather than record a member no
+/// later reader reads.
+fn historical_a_member_below_that_the_trunk_holds_refuses() {
+    let history = fixture(false);
+    history
+        .lab
+        .upstream_trunk_file("landed.txt", "landed one\nlanded two\n");
+    let landed = CommitId::new(lab::git_output(
+        history.lab.work_path(),
+        ["rev-parse", "upstream/main"],
+    ));
+    let subject = compose(&history.lab, &[history.m1.as_str(), landed.as_str()], &[]);
+    publish(&history.lab);
+    publication(&history.lab, &history.home, &subject);
+    let tree = git_tree(&history.lab, &subject);
+    let output = history.untouched(&[
+        "cut",
+        "--at",
+        subject.as_str(),
+        "--predecessor",
+        history.p1.as_str(),
+        "--member",
+        history.m1.as_str(),
+        "--member",
+        landed.as_str(),
+        "--tree",
+        &tree,
+    ]);
+    let message = text(&output);
+    assert!(
+        message.contains(&format!(
+            "member {landed} is built below predecessor {} and the trunk already holds it",
+            history.p1
+        )),
+        "{message}"
+    );
+}
+
 /// A member built below the predecessor whose history meets the
 /// predecessor's at no one commit has no base every reader can agree on:
 /// `feat/crossed` merges M1 and M2, as P2 does, without P2, so the two
@@ -3057,6 +3098,10 @@ fn historical_evidence_refusals() {
             (
                 "E5-member-below-meeting-at-two-commits",
                 historical_a_member_below_meeting_the_predecessor_at_two_commits_refuses,
+            ),
+            (
+                "E5-member-below-on-the-trunk",
+                historical_a_member_below_that_the_trunk_holds_refuses,
             ),
         ],
     );

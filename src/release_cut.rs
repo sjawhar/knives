@@ -1864,6 +1864,15 @@ fn checked_historical<'l>(
                  predecessor {predecessor}, and their histories meet at no one commit, so no \
                  reader can tell where its own change starts; nothing was recorded"
             );
+            // Every later reader takes a parent the trunk holds as a base,
+            // never a member (`members --verify` leaves it out of its audit),
+            // so a record that kept it would record a member nothing reads.
+            anyhow::ensure!(
+                !opened.is_ancestor(member, &trunk)?,
+                "refusing historical record {commit}: member {member} is built below \
+                 predecessor {predecessor} and the trunk already holds it, so no later reader \
+                 reads it as a member; nothing was recorded"
+            );
             let ordinary = opened.unpinned_member_base(member, &trunk, &parents)?;
             let later = if opened.is_ancestor(&ordinary, &met)? {
                 met

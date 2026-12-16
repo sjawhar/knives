@@ -860,7 +860,8 @@ member of a Historical record whose predecessor the tip does not hold to that fo
 point (`Pins::below_base`). The record computes the base every later reader takes
 and refuses where its own audit read the member from another, so the record and
 every later reader agree. It also refuses a member built below P1 whose history
-meets P1's at no one commit. Only a recorded member built below its record's
+meets P1's at no one commit, and one the trunk already holds, which every later
+reader takes as a base, never a member. Only a recorded member built below its record's
 predecessor takes this base: a successor of a member built on it that was
 rewritten off it keeps the ordinary reading. A recorded member this repository
 does not hold is passed over there, never read.
