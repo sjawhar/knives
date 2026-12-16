@@ -968,6 +968,60 @@ fn historical_members_built_below_the_predecessor_read_from_their_own_bases() {
     }
 }
 
+/// A member built below the predecessor on a commit of its history that no
+/// event records is read from that commit, by the record and by every later
+/// reader: `feat/on-inherited` is built on the tip of `feat/inherited`, a
+/// commit of P1's history below W0, which holds no recorded write, so no
+/// recorded write in its history can stand for its base.
+fn historical_a_member_below_on_an_unrecorded_commit_reads_from_it() {
+    let history = fixture(false);
+    let on_inherited = on(
+        &history.lab,
+        "feat/on-inherited",
+        &[history.inherited.as_str()],
+        &[("on-inherited.txt", "on inherited one\non inherited two\n")],
+    );
+    let subject = compose(
+        &history.lab,
+        &[history.m1.as_str(), on_inherited.as_str()],
+        &[],
+    );
+    publish(&history.lab);
+    publication(&history.lab, &history.home, &subject);
+    let tree = git_tree(&history.lab, &subject);
+    let output = run(
+        &history.lab,
+        &history.home,
+        &[
+            "cut",
+            "--at",
+            subject.as_str(),
+            "--predecessor",
+            history.p1.as_str(),
+            "--member",
+            history.m1.as_str(),
+            "--member",
+            on_inherited.as_str(),
+            "--tree",
+            &tree,
+        ],
+    );
+    ran(&output);
+    let message = text(&output);
+    assert!(
+        message.contains(&format!(
+            "feat/on-inherited@{}: own change read from its own base {}, below Historical \
+             predecessor {}",
+            on_inherited.short(),
+            history.inherited,
+            history.p1
+        )),
+        "{message}"
+    );
+    history.assert_base(&history.m1, &history.p1);
+    history.assert_base(&on_inherited, &history.inherited);
+}
+
 /// A member that does not hold P1 still may not hold a recorded write that
 /// P1 does not hold: the composition would inherit that write beside P1.
 /// Such a write newer than P1 in the branch's write order, one older than
@@ -2628,6 +2682,10 @@ fn historical_records_real_topology_and_inherited_provenance() {
             (
                 "H2-members-below-predecessor",
                 historical_members_built_below_the_predecessor_read_from_their_own_bases,
+            ),
+            (
+                "H2-member-below-on-an-unrecorded-commit",
+                historical_a_member_below_on_an_unrecorded_commit_reads_from_it,
             ),
             ("H4-durable-fields", durable_fields_and_current_stamping),
             ("H5-H6", inherited_updates_and_independent_machine),

@@ -911,8 +911,8 @@ on P1, and P1 must be the newest recorded write in the history of each member
 built on it; the record reads that member's own change from P1. A member built
 below P1, whose history does not hold P1 (one built on a commit of P1's history
 or of the trunk, say), may hold only recorded writes P1 holds, each checked, and
-the record and every later reader read its own change from the newest recorded
-write in its history, or from its own base where it holds none. Supply
+the record and every later reader read its own change from the commit where its
+history meets P1's (the commit of P1's history it is built on). Supply
 every real Git parent exactly once with `--member`.
 None can be a carrier or a recorded release write. Partial evidence, a different
 tree, unavailable objects, or use outside fixed-branch `cut --at` refuses.

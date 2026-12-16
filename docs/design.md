@@ -843,11 +843,14 @@ refuse the record. Both recording passes use
 `checked_committed_cut` and the ordinary composition gate. The record also checks
 that the reading of each member built on P1 starts at P1
 (`HistoricalRecord::require_predecessor_bases`). A member built below P1 is read
-from the newest recorded write in its history, which P1 holds, or from its own
-base where it holds none, and every later reader reads it from the same base:
-`release_pins::Pins::member_base` takes a tip that is, or succeeds, a member of a
-Historical record whose predecessor the tip does not hold to that write
-(`Pins::below_base`), where the record's own audit found it on the member's line.
+from the commit where its history meets P1's, the commit of P1's history it is
+built on, as the record's own audit reads it: `release_pins::Pins::member_base`
+takes a tip that is, or succeeds, a member of a Historical record whose
+predecessor the tip does not hold to that fork point (`Pins::below_base`), so
+every later reader reads it from the same base. Where the histories do not meet
+in one commit below the tip, two such records meet it at different commits, or
+the meeting is below the tip's ordinary base, the ordinary reading stays. A
+recorded member this repository does not hold is passed over there, never read.
 A failed retention-ref push appends no event.
 Repeating a recorded composition keeps the ordinary no-duplicate refusal.
 

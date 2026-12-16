@@ -185,8 +185,8 @@ not a recorded write or carrier. At least one member must be built on P1, and
 P1 must be the newest active recorded write of this fixed name in each such
 member's history. A member built below P1, whose history does not hold P1 (one
 built on a commit of P1's history or of the trunk, say), may hold only recorded
-writes P1 holds, each one checked; its own change is read from the newest
-recorded write in its history, or from its own base where it holds none.
+writes P1 holds, each one checked; its own change is read from the commit where
+its history meets P1's, the commit of P1's history it is built on.
 The publish remote must hold P2. This clone must hold every
 recorded write of the name newer than P1 in the branch's write order; one
 older than P1 is not asked for.

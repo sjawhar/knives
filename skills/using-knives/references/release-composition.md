@@ -47,8 +47,8 @@ knives release cut --at "$P2" --predecessor "$P1" \
 P1 must be an active recorded write of the same fixed name. At least one member
 must be built on P1, and P1 must be the newest applicable write in each such
 member's history; a member built below P1 may hold only recorded writes P1
-holds and is read from the newest recorded write in its history (else its own
-base). Both releases need publication
+holds and is read from the commit where its history meets P1's. Both releases
+need publication
 evidence; the publish remote must hold P2. Missing, partial or contradictory
 evidence refuses. Without evidence, the ordinary unknown-parent refusal stays.
 

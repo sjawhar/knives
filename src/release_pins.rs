@@ -7,7 +7,7 @@ use crate::ids::CommitId;
 use crate::jj::Repo;
 use crate::ledger::{Entry, Kind};
 use crate::release_model::{
-    CompositionBaseline, MemberSuccession, Relation, recorded_write, recorded_write_events,
+    CompositionBaseline, MemberSuccession, Relation, recorded_write_events,
 };
 
 #[derive(Debug)]
@@ -18,18 +18,12 @@ struct Pin {
 
 /// Historical member associations, collected once for one applicable read.
 #[derive(Debug, Default)]
-pub struct Pins {
-    pins: Vec<Pin>,
-    /// Each recorded write of the reader's events, as its event gives it:
-    /// what a member built below a Historical predecessor is read from
-    /// ([`Pins::member_base`]).
-    writes: Vec<CommitId>,
-}
+pub struct Pins(Vec<Pin>);
 
 impl Pins {
     /// Whether this reader has any active Historical evidence.
     pub const fn is_empty(&self) -> bool {
-        self.pins.is_empty()
+        self.0.is_empty()
     }
 
     /// The baseline's active events, after its subject, series, withdrawal
@@ -56,36 +50,29 @@ impl Pins {
     }
 
     fn of_events<'a>(events: impl IntoIterator<Item = &'a Entry>) -> Self {
-        let mut pins = Vec::new();
-        let mut writes = Vec::new();
-        for event in events {
-            if let Some(write) = event
-                .subject
-                .as_deref()
-                .and_then(|subject| recorded_write(event, subject))
-            {
-                writes.push(write.commit);
-            }
-            if event.kind == Kind::Historical
-                && let Some(historical) = event.historical.as_ref()
-            {
-                pins.push(Pin {
-                    predecessor: CommitId::new(historical.predecessor.as_str()),
-                    members: event
-                        .parents
-                        .iter()
-                        .map(|parent| CommitId::new(parent.commit.as_str()))
-                        .collect(),
-                });
-            }
-        }
-        Self { pins, writes }
+        Self(
+            events
+                .into_iter()
+                .filter(|event| event.kind == Kind::Historical)
+                .filter_map(|event| {
+                    let historical = event.historical.as_ref()?;
+                    Some(Pin {
+                        predecessor: CommitId::new(historical.predecessor.as_str()),
+                        members: event
+                            .parents
+                            .iter()
+                            .map(|parent| CommitId::new(parent.commit.as_str()))
+                            .collect(),
+                    })
+                })
+                .collect(),
+        )
     }
 
     /// Join a first record's checked evidence to the same context used for
     /// existing records. Git's real parents are the associated members.
     pub fn pending(&mut self, predecessor: &CommitId, members: &[CommitId]) {
-        self.pins.push(Pin {
+        self.0.push(Pin {
             predecessor: predecessor.clone(),
             members: members.to_vec(),
         });
@@ -94,9 +81,9 @@ impl Pins {
     /// Apply eligibility before exact/succession precedence or ambiguity.
     /// None leaves the caller's complete legacy reading unchanged.
     ///
-    /// A tip that no eligible predecessor reaches, but that is a member, or
-    /// succeeds a member, of a Historical record whose predecessor its
-    /// history does not hold, is a member built below that predecessor
+    /// A tip that no eligible predecessor reaches may still be a member, or
+    /// succeed a member, of a Historical record whose predecessor its history
+    /// does not hold: a member built below that predecessor
     /// ([`Self::below_base`]).
     pub fn member_base(
         &self,
@@ -104,21 +91,20 @@ impl Pins {
         (tip, trunk): (&CommitId, &CommitId),
         unpinned: &CommitId,
     ) -> anyhow::Result<Option<CommitId>> {
-        if self.pins.is_empty() {
+        if self.0.is_empty() {
             return Ok(None);
         }
         let mut succession = None;
         let (mut exact, mut successors) = (Vec::new(), Vec::new());
-        let mut below = Vec::new();
-        for pin in &self.pins {
+        for pin in &self.0 {
             let predecessor = &pin.predecessor;
             // An absent predecessor cannot be an ancestor of a held tip.
             // Ineligible evidence cannot suppress or make another pin ambiguous.
-            if predecessor == tip || repo.resolve_commit(predecessor.as_str()).is_err() {
-                continue;
-            }
-            let reaches = repo.is_ancestor(predecessor, tip)?;
-            if reaches && !repo.is_ancestor(unpinned, predecessor)? {
+            if predecessor == tip
+                || repo.resolve_commit(predecessor.as_str()).is_err()
+                || !repo.is_ancestor(unpinned, predecessor)?
+                || !repo.is_ancestor(predecessor, tip)?
+            {
                 continue;
             }
             let succession = match succession
@@ -129,9 +115,8 @@ impl Pins {
             };
             for member in &pin.members {
                 let candidates = match succession.relation(member)? {
-                    Relation::AtTip if reaches => &mut exact,
-                    Relation::Succeeds if reaches => &mut successors,
-                    Relation::AtTip | Relation::Succeeds => &mut below,
+                    Relation::AtTip => &mut exact,
+                    Relation::Succeeds => &mut successors,
                     Relation::Landed | Relation::Unrelated => continue,
                 };
                 if !candidates.contains(&predecessor) {
@@ -141,7 +126,7 @@ impl Pins {
         }
         let candidates = if exact.is_empty() { successors } else { exact };
         if candidates.is_empty() {
-            return self.below_base(repo, (tip, unpinned), &below);
+            return self.below_base(repo, (tip, trunk), unpinned);
         }
         'candidates: for candidate in &candidates {
             for other in &candidates {
@@ -160,46 +145,69 @@ impl Pins {
         )
     }
 
-    /// The base of `tip`, a member built below each of `predecessors`: the
-    /// newest recorded write in its history, which each of them holds, as
-    /// the record of the composition read it (it holds only writes its
-    /// predecessor holds). `None`, the caller's legacy reading, where
-    /// `predecessors` is empty, no write is in its history, the writes in
-    /// its history are not one line, or that write is below `unpinned` or
-    /// is not held by each predecessor.
+    /// The base of `tip` where it is, or succeeds, a member of a Historical
+    /// record whose predecessor its history does not hold: where its history
+    /// meets that predecessor's ([`Repo::fork_point_of`]), the commit of the
+    /// predecessor's history it is built on. That is where the record's own
+    /// audit read it from (the member met its previous release there), so
+    /// every reader reads it from one base. `None`, the caller's legacy
+    /// reading, where no such record holds the tip, the histories do not
+    /// meet in one commit below the tip, two such records meet it at
+    /// different commits, or the meeting is below `unpinned`.
+    ///
+    /// A recorded member this repository does not hold relates to no tip it
+    /// holds, so it is passed over, never read: an older record whose member
+    /// another clone fetched must not stop this read.
     fn below_base(
         &self,
         repo: &Repo,
-        (tip, unpinned): (&CommitId, &CommitId),
-        predecessors: &[&CommitId],
+        (tip, trunk): (&CommitId, &CommitId),
+        unpinned: &CommitId,
     ) -> anyhow::Result<Option<CommitId>> {
-        if predecessors.is_empty() {
-            return Ok(None);
-        }
-        let writes: Vec<&CommitId> = self.writes.iter().collect();
-        let mut newest: Option<&CommitId> = None;
-        for (write, held) in writes.iter().zip(repo.in_history_of(&writes, tip)?) {
-            if !held {
+        let mut succession = None;
+        let mut base: Option<CommitId> = None;
+        for pin in &self.0 {
+            let predecessor = &pin.predecessor;
+            if predecessor == tip
+                || repo.held_commit(predecessor.as_str())?.is_none()
+                || repo.is_ancestor(predecessor, tip)?
+            {
                 continue;
             }
-            newest = match newest {
-                None => Some(*write),
-                Some(best) if repo.is_ancestor(best, write)? => Some(*write),
-                Some(best) if repo.is_ancestor(write, best)? => Some(best),
-                Some(_) => return Ok(None),
-            };
-        }
-        let Some(base) = newest else {
-            return Ok(None);
-        };
-        if !repo.is_ancestor(unpinned, base)? {
-            return Ok(None);
-        }
-        for predecessor in predecessors {
-            if !repo.is_ancestor(base, predecessor)? {
+            let mut associated = false;
+            for member in &pin.members {
+                if repo.held_commit(member.as_str())?.is_none() {
+                    continue;
+                }
+                let succession = match succession.get_or_insert_with(|| {
+                    MemberSuccession::of(repo, std::slice::from_ref(trunk), tip)
+                }) {
+                    Ok(succession) => succession,
+                    Err(error) => return Err(anyhow::anyhow!("{error}")),
+                };
+                if matches!(
+                    succession.relation(member)?,
+                    Relation::AtTip | Relation::Succeeds
+                ) {
+                    associated = true;
+                    break;
+                }
+            }
+            if !associated {
+                continue;
+            }
+            let met = repo.fork_point_of(std::slice::from_ref(tip), predecessor)?;
+            if met == *tip || !repo.is_ancestor(&met, tip)? {
                 return Ok(None);
             }
+            match &base {
+                Some(other) if *other != met => return Ok(None),
+                _ => base = Some(met),
+            }
         }
-        Ok(Some(repo.resolve_commit(base.as_str())?))
+        let Some(base) = base else {
+            return Ok(None);
+        };
+        Ok(repo.is_ancestor(unpinned, &base)?.then_some(base))
     }
 }

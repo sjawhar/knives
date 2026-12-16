@@ -972,8 +972,8 @@ pub enum ReleaseAction {
         /// recorded write in the history of each member built on it, a member
         /// built below P1 may hold only recorded writes P1 holds, and TREE and
         /// the complete real-parent set must match P2. A member built on P1 is
-        /// read from P1, one built below it from the newest recorded write in
-        /// its history, else its own base. Inherited
+        /// read from P1, one built below it from the commit where its history
+        /// meets P1's. Inherited
         /// members and hand fixes remain separate obligations.
         ///
         /// This writes Historical. Clients without Historical support, including
