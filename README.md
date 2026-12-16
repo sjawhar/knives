@@ -891,9 +891,10 @@ knives release --series 9.2 members release/9.2/2026-11-17-speed-8.1 --verify
 
 ### Explicit historical compositions on a fixed branch
 
-When every real parent is a member built on an earlier published release,
-ordinary `cut --at` still refuses to infer their roles. Supply the complete
-evidence object instead. Record the published predecessor first:
+When the real parents are members, at least one of them built on an earlier
+published release, ordinary `cut --at` still refuses to infer their roles.
+Supply the complete evidence object instead. Record the published predecessor
+first:
 
 ```sh
 knives release cut --at "$P1"
@@ -905,13 +906,34 @@ knives release cut --at "$P2" --predecessor "$P1" \
 Use full commit IDs for the frozen inputs and the full Git tree ID for `TREE2`.
 Both P1 and P2 must have a tag or a `record: published` note of the fixed branch.
 The publish remote must hold P2, directly or in its branch history. P1 must be
-an active recorded write of that same branch and the newest recorded write in
-each member's history. Supply every real Git parent exactly once with `--member`.
+an active recorded write of that same branch. At least one member must be built
+on P1, and P1 must be the newest recorded write in the history of each member
+built on it; the record reads that member's own change from P1. A member built
+below P1, whose history does not hold P1 (one built on a commit of P1's history
+or of the trunk, say), may hold only recorded writes P1 holds, each checked, and
+the record and every later reader read its own change from the commit where its
+history meets P1's (the commit of P1's history it is built on), or from its own
+trunk base where that is newer; one whose history meets P1's at no one commit is
+refused, and so is one the trunk already holds (`members --verify` takes it as a
+base) or one the record would read from another base than a later reader. Supply
+every real Git parent exactly once with `--member`.
 None can be a carrier or a recorded release write. Partial evidence, a different
 tree, unavailable objects, or use outside fixed-branch `cut --at` refuses.
 Both recording passes require readable commits, trees and blobs for the evidence,
 including the selected member bases and listing references. Matching object IDs
-or a successful retention push do not replace those local reads.
+or a successful retention push do not replace those local reads. This clone must
+hold each recorded write of the branch that is newer than P1 in the branch's
+write order, or the record refuses and names it with `knives sync`. A write older
+than P1 in that order, such as a superseded edit an older knives recorded without
+publishing it, need not be held where it holds no fix by hand. One that holds a fix
+(an adopt, or a record of plain commits that lists fix files) refuses the record,
+naming it and each file of its fix, until it is fetched or `--allow-drop` states
+the loss: `--allow-drop <write>` for the whole fix, or `--allow-drop
+<write>:<file>` for one file where its event lists the files (`fix_files`). A
+list read from the event's text alone is ambiguous, so only the whole-fix form
+names it. The record's event states each fix it goes without. A fix nothing here
+can read is unknown, never held, and no event's text, which can carry a
+free-text `--allow-loss` reason, accounts for it.
 
 The record changes neither published commit nor tree. It has `kind = "historical"`,
 the ordinary cut-event prefix, current writer and time, explicit predecessor and

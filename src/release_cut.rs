@@ -74,7 +74,11 @@ pub(crate) enum ReleaseInvocation {
 /// recorded write where this repository does not hold it, by its commit (at
 /// least its first 12 characters), and a file of a fix by hand by its path,
 /// for every adopt that the subject lacks there, or as `ADOPT:PATH` for that
-/// adopt alone. A drop that no value names refuses the write, and so does a
+/// adopt alone. On a Historical record, the fix by hand of a write older
+/// than the predecessor that this repository does not hold is named by the
+/// write's commit (the whole fix) or `WRITE:PATH` (one file of a fix whose
+/// event lists its files), never by a bare path ([`checked_historical`]).
+/// A drop that no value names refuses the write, and so does a
 /// value that names nothing the write drops ([`AllowDrop::settle`]), a
 /// member whose lines it lost among them: that member is no drop, and
 /// `--allow-loss` records its lines ([`release::CompositionCheck::lost`]).
@@ -527,6 +531,7 @@ pub(crate) fn run_release(
                     (repo, &opened, entry),
                     (&ledger, &previous_writes),
                     (&name, commit, evidence),
+                    &allow_drop,
                 )?
                 else {
                     return Ok(Exit::Incomplete);
@@ -1051,6 +1056,9 @@ pub(crate) fn run_release(
                     composition: None,
                     plain: route.plain(),
                     historical: route.historical().map(|record| &record.evidence),
+                    unread_drops: route
+                        .historical()
+                        .map_or(&[][..], |record| record.unread_drops.as_slice()),
                     inherited_predecessor: in_hand_reading
                         .as_ref()
                         .and_then(|reading| reading.inherited_predecessor.as_ref()),
@@ -1354,6 +1362,7 @@ pub(crate) fn run_release(
             composition: None,
             plain: None,
             historical: None,
+            unread_drops: &[],
             inherited_predecessor: in_hand_reading
                 .as_ref()
                 .and_then(|reading| reading.inherited_predecessor.as_ref()),
@@ -1464,14 +1473,23 @@ struct HistoricalRecord<'l> {
     evidence: knives::ledger::Historical,
     predecessor: CommitId,
     members: Vec<CommitId>,
+    /// What the record goes without that this repository does not hold, as
+    /// `--allow-drop` named it: each a `without the fix by hand of …` part
+    /// its event's text states ([`checked_historical`]).
+    unread_drops: Vec<String>,
+    /// Each member built below the predecessor, which its history does not
+    /// hold, with where their histories meet ([`checked_historical`]).
+    below: Vec<(CommitId, CommitId)>,
     publication_tags: [Vec<String>; 2],
     publication_notes: release::PublishedNotes<'l>,
 }
 
 impl HistoricalRecord<'_> {
     /// Hold the audit of `commit`, the recorded commit, to the evidence: it
-    /// read every real member, each from the explicit predecessor, which it
-    /// says for each member as it holds it. Called in both passes, before
+    /// read every real member, each built on the explicit predecessor from
+    /// it and each built below it from the base its pin gives it, where its
+    /// history meets the predecessor's ([`knives::release_pins::Pins::member_base`]), which
+    /// it says for each member as it holds it. Called in both passes, before
     /// any other reader of the audit.
     fn require_predecessor_bases(
         &self,
@@ -1483,6 +1501,30 @@ impl HistoricalRecord<'_> {
             "refusing historical record {commit}: not every real member was read"
         );
         for reading in &audit.members {
+            if let Some((_, later)) = self
+                .below
+                .iter()
+                .find(|(member, _)| *member == reading.commit)
+            {
+                anyhow::ensure!(
+                    reading.fork_point == *later,
+                    "refusing historical record {commit}: member {} is built below predecessor \
+                     {}, and every later reader reads it from {later}, but this record read it \
+                     from {}; nothing was recorded",
+                    reading.commit,
+                    self.predecessor,
+                    reading.fork_point
+                );
+                println!(
+                    "  {}@{}: own change read from its own base {}, below Historical \
+                     predecessor {}",
+                    inline_human_text(&reading.label),
+                    reading.commit.short(),
+                    reading.fork_point,
+                    self.predecessor
+                );
+                continue;
+            }
             anyhow::ensure!(
                 reading.fork_point == self.predecessor,
                 "refusing historical record {commit}: member {} was read from {}, not its \
@@ -1556,6 +1598,7 @@ fn checked_historical<'l>(
     (repo, opened, entry): (&RepoName, &knives::jj::Repo, &knives::config::RepoEntry),
     (ledger, writes): (&'l [knives::ledger::Entry], &EarlierWrites),
     (name, commit, input): (&str, &CommitId, HistoricalInput<'_>),
+    allow_drop: &AllowDrop,
 ) -> anyhow::Result<Option<HistoricalRecord<'l>>> {
     let predecessor = opened.resolve_commit(input.predecessor)?;
     let trunk = opened.resolve_commit(&entry.trunk_ref())?;
@@ -1582,10 +1625,15 @@ fn checked_historical<'l>(
     }
     // Each active write of this name, newest first, by the full id this
     // repository resolves it to, so one the ledger gives short is compared
-    // by its full id. A write this repository does not hold may be newer
-    // than the predecessor in a member's history, and nothing here can read
-    // whether it is: the record is refused, never read without it, which
-    // could accept a predecessor that write superseded.
+    // by its full id, down to the predecessor. A member built on the
+    // predecessor finds its newest applicable write at or before it here
+    // (below), and a member built below it is read against the writes this
+    // repository holds, since a write it does not hold is in no history it
+    // holds: a write after the predecessor, older in the branch's write
+    // order, need not be held. A write before it that this repository does
+    // not hold may be newer than the predecessor in a member's history, and
+    // nothing here can read whether it is: the record is refused, never read
+    // without it, which could accept a predecessor that write superseded.
     let mut active = Vec::new();
     for (_, write) in knives::release_model::recorded_write_events(ledger, name) {
         let Ok(held) = opened.resolve_commit(write.commit.as_str()) else {
@@ -1598,12 +1646,127 @@ fn checked_historical<'l>(
                 write.commit
             );
         };
+        let reached = held == predecessor;
         active.push(held);
+        if reached {
+            break;
+        }
     }
     anyhow::ensure!(
         active.contains(&predecessor),
         "refusing historical record {commit}: predecessor {predecessor} is no active recorded \
          write of {name}; record it first"
+    );
+    // A write older than the predecessor that this repository does not hold
+    // is passed over only where it holds no fix by hand. An adopt's fix, or
+    // the fix of a record of plain commits, that nothing here can read is
+    // unknown, never held: the record is refused, naming the write and each
+    // file of its fix, unless `--allow-drop` states the record going without
+    // it. `--allow-drop <write>` names the whole fix; `--allow-drop
+    // <write>:<file>` names one file of a fix whose event lists its files
+    // (`fix_files`). A fix whose files are read from its event's text alone
+    // ([`knives::release_model::AdoptedFixFiles::from_text`]) is ambiguous,
+    // since one path that holds `, ` reads as two: no value names one file
+    // of it, only the whole fix. No event's text accounts for such a fix: a
+    // cut's text carries an `--allow-loss` reason that is free text, so no
+    // clause in it is evidence that a cut went without a fix.
+    let mut past = false;
+    let (mut unread, mut unread_drops) = (Vec::new(), Vec::new());
+    for (event, write) in knives::release_model::recorded_write_events(ledger, name) {
+        let held = opened.resolve_commit(write.commit.as_str()).ok();
+        if !past {
+            past = held.as_ref() == Some(&predecessor);
+            continue;
+        }
+        let adopt = knives::release_model::adopted_fix_replaces(event, name).is_some();
+        let holds_fix = adopt
+            || (knives::release_model::plain_commits_carrier(event, name).is_some()
+                && !event.fix_files.is_empty());
+        if held.is_some() || !holds_fix {
+            continue;
+        }
+        let fix = knives::release_model::adopted_fix_text(event, name).files();
+        let whole = allow_drop.names(|value| names_commit(value, &write.commit));
+        // A fix read from its event's text is decided whole: the text's list
+        // may split one path into several, or read no path at all (a path
+        // that begins with `; why: ` ends the list where it starts), so only
+        // the whole-write waiver names it, whatever the list reads.
+        let (mut dropped, mut outstanding) = (Vec::new(), Vec::new());
+        if !fix.from_text {
+            for file in &fix.files {
+                let named = whole
+                    || allow_drop.names(|value| {
+                        value.split_once(':').is_some_and(|(commit, path)| {
+                            path == file && names_commit(commit, &write.commit)
+                        })
+                    });
+                if named {
+                    dropped.push(file.clone());
+                } else {
+                    outstanding.push(file.as_str());
+                }
+            }
+        }
+        let (stated, refused) = if fix.from_text {
+            (whole, !whole)
+        } else {
+            (!dropped.is_empty(), !outstanding.is_empty())
+        };
+        // `fix_title` names every write an adopt; this one may be a record
+        // of plain commits.
+        let kind = if adopt {
+            "adopt"
+        } else {
+            "record of plain commits"
+        };
+        if stated {
+            let (shown, listed) = if fix.from_text {
+                (
+                    ", every file of it".to_owned(),
+                    ", every file of it".to_owned(),
+                )
+            } else {
+                let shown: Vec<String> =
+                    dropped.iter().map(|file| inline_human_text(file)).collect();
+                (in_files(&shown), in_files(&dropped))
+            };
+            allow_drop.state([format!(
+                "{repo}: recorded without the fix by hand of {}'s {kind} {}{shown}, which this \
+                 repository does not hold",
+                inline_human_text(name),
+                write.commit.short()
+            )]);
+            unread_drops.push(format!(
+                "without the fix by hand of {name}'s {kind} {}{listed}, which this repository \
+                 does not hold",
+                write.commit.short()
+            ));
+        }
+        if refused {
+            unread.push(if fix.from_text {
+                format!(
+                    "{name}'s {kind} {} holds a fix by hand whose files its event names only in \
+                     its text, so only `--allow-drop {}` names it",
+                    write.commit.short(),
+                    write.commit.short()
+                )
+            } else {
+                format!(
+                    "{name}'s {kind} {} holds a fix by hand in {}",
+                    write.commit.short(),
+                    outstanding.join(", ")
+                )
+            });
+        }
+    }
+    anyhow::ensure!(
+        unread.is_empty(),
+        "refusing historical record {commit}: this repository does not hold these writes \
+         older than predecessor {predecessor}, so nothing here can tell whether {commit} keeps \
+         their fixes by hand: {}; fetch the ledger's objects with `knives sync` and run the \
+         command again, or state what the release goes without with `--allow-drop <write>` \
+         for a whole fix or `--allow-drop <write>:<file>` for one listed file",
+        unread.join("; ")
     );
     // Parent-role validation also excludes active writes of another name.
     // This does not supply Pins, which use only the reader's scoped events.
@@ -1658,12 +1821,96 @@ fn checked_historical<'l>(
         input.tree,
         tree.as_deref().unwrap_or("none")
     );
+    // A member built on the predecessor inherits it, so the predecessor must
+    // be the newest applicable write in its history. A member built below
+    // the predecessor, on a commit of its history or of the trunk, inherits
+    // none of it and may hold only writes the predecessor holds, so the
+    // newest write the record inherits is still the predecessor; its own
+    // change is read from where its history meets the predecessor's
+    // ([`HistoricalRecord::require_predecessor_bases`]). At least one member
+    // must be built on the predecessor, or the record inherits nothing of it.
+    let mut below = Vec::new();
     for member in &parents {
         anyhow::ensure!(
-            predecessor != *member && opened.is_ancestor(&predecessor, member)?,
+            predecessor != *member,
             "refusing historical record {commit}: predecessor {predecessor} is not strictly \
              before real member {member}"
         );
+        if !opened.is_ancestor(&predecessor, member)? {
+            below.push(member.clone());
+        }
+    }
+    anyhow::ensure!(
+        below.len() < parents.len(),
+        "refusing historical record {commit}: predecessor {predecessor} is not strictly before \
+         any real member, so the record would inherit nothing of it"
+    );
+    // Every active write of this name, newest first, as the ledger gives it,
+    // read for a member built below the predecessor. Each one the member
+    // holds is read, never only its newest: writes neither of which holds the
+    // other keep the ledger's order, so the newest one the member holds may
+    // be one the predecessor holds while an older one is not. A write this
+    // repository does not hold is in no history it holds, and the member's
+    // whole history is held ([`knives::jj::Repo::in_history_of`]).
+    let mut recorded = None;
+    let mut met_at = Vec::new();
+    for member in &parents {
+        if below.contains(member) {
+            let writes: &Vec<CommitId> = recorded.get_or_insert_with(|| {
+                knives::release_model::recorded_write_events(ledger, name)
+                    .map(|(_, write)| write.commit)
+                    .collect()
+            });
+            let writes: Vec<&CommitId> = writes.iter().collect();
+            let held: Vec<&CommitId> = writes
+                .iter()
+                .zip(opened.in_history_of(&writes, member)?)
+                .filter_map(|(write, held)| held.then_some(*write))
+                .collect();
+            let lacked = held
+                .iter()
+                .zip(opened.in_history_of(&held, &predecessor)?)
+                .find_map(|(write, inherited)| (!inherited).then_some(*write));
+            if let Some(write) = lacked {
+                anyhow::bail!(
+                    "refusing historical record {commit}: member {member} does not hold \
+                     predecessor {predecessor} and holds {name}'s recorded write {write}, which \
+                     that predecessor does not hold"
+                );
+            }
+            // A later reader reads the member from where its history meets the
+            // predecessor's, where that is at or above the member's ordinary
+            // base, and from that ordinary base otherwise
+            // ([`knives::release_pins::Pins::member_base`]); where they meet at
+            // no one commit below the member, no reader could agree with the
+            // record on where its own change starts. The audit of the record
+            // is held to the base later readers take
+            // ([`HistoricalRecord::require_predecessor_bases`]).
+            let met = opened.fork_point_of(std::slice::from_ref(member), &predecessor)?;
+            anyhow::ensure!(
+                met != predecessor && met != *member && opened.is_ancestor(&met, member)?,
+                "refusing historical record {commit}: member {member} is built below \
+                 predecessor {predecessor}, and their histories meet at no one commit, so no \
+                 reader can tell where its own change starts; nothing was recorded"
+            );
+            // Every later reader takes a parent the trunk holds as a base,
+            // never a member (`members --verify` leaves it out of its audit),
+            // so a record that kept it would record a member nothing reads.
+            anyhow::ensure!(
+                !opened.is_ancestor(member, &trunk)?,
+                "refusing historical record {commit}: member {member} is built below \
+                 predecessor {predecessor} and the trunk already holds it, so no later reader \
+                 reads it as a member; nothing was recorded"
+            );
+            let ordinary = opened.unpinned_member_base(member, &trunk, &parents)?;
+            let later = if opened.is_ancestor(&ordinary, &met)? {
+                met
+            } else {
+                ordinary
+            };
+            met_at.push((member.clone(), later));
+            continue;
+        }
         let mut newest = None;
         for write in &active {
             if opened.is_resolved_ancestor(write, member)? {
@@ -1688,6 +1935,8 @@ fn checked_historical<'l>(
         predecessor,
         // Preserve Git's order. Supplied order does not fabricate parent roles.
         members: parents,
+        below: met_at,
+        unread_drops,
     }))
 }
 
@@ -5544,6 +5793,10 @@ struct CompletedCut<'a> {
     /// its fix by hand. `None` for every other cut.
     plain: Option<&'a PlainRelease>,
     historical: Option<&'a knives::ledger::Historical>,
+    /// The parts a Historical record's event states for each fix by hand it
+    /// goes without that this repository does not hold
+    /// ([`HistoricalRecord::unread_drops`]).
+    unread_drops: &'a [String],
     inherited_predecessor: Option<&'a CommitId>,
 }
 
@@ -5624,6 +5877,9 @@ fn cut_event(
             evidence.predecessor, evidence.tree
         )
     });
+    let historical: String = std::iter::once(historical)
+        .chain(cut.unread_drops.iter().map(|part| format!("; {part}")))
+        .collect();
     let carried_writes = if cut.carriers.is_empty() {
         String::new()
     } else {
@@ -6347,6 +6603,7 @@ fn record_hand_cut(
         composition: Some(&composed.members),
         plain: None,
         historical: None,
+        unread_drops: &[],
         inherited_predecessor: None,
     };
     let unpushed = held.published.is_none();

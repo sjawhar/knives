@@ -821,13 +821,50 @@ A fixed branch can record a historical composition whose real parents are all
 members, not a carrier, with `cut --at P2 --predecessor P1 --member M1 --member M2
 --tree TREE2`. `release_cut::checked_historical` checks both publications, the
 publish remote's hold of P2, P1's active recorded identity under that same name,
-its ancestry and newest-applicable-write position in every member's history,
-the exact parent set and the resolved Git tree. It resolves every active recorded
-write of the name to its full id first, and refuses with exit `3`, naming the write,
-when the repository does not hold one: an unread write could be newer than P1 in a
-member's history. Both recording passes use
+the exact parent set, the resolved Git tree and each member's history. At least
+one member must be built on P1 (hold it in its history), or the record would
+inherit nothing of P1, and P1 must be the newest applicable write in the history
+of each member built on it. A member built below P1, whose history does not hold
+P1 (as a member composed beside those stacked on the release is, built on a commit
+of P1's history or of the trunk), inherits nothing of P1: every recorded write of
+the name in its history must be one P1 holds, so P1 stays the newest write the
+record inherits. Every such write is read (`Repo::in_history_of`), not only the
+newest: writes neither of which holds the other keep the ledger's order, so the
+newest one the member holds may be one P1 holds while an older one is not. It
+resolves each active recorded write of the name to its full id first, newest
+first in the branch's write order down to P1, and refuses with exit `3`, naming
+the write, when the repository does not hold one: an unread write newer than P1
+could be newer than P1 in a member's history. A write older than P1 in that order
+need not be held: a member built on P1 finds its newest applicable write at or
+before P1, and a member built below P1 is read against every write the repository
+holds, since a write it does not hold is in the history of no commit it holds. So a
+superseded edit that an older knives recorded without publishing it does not
+refuse the record. An older write it does not hold that holds a fix by hand (an
+adopt, `adopted_fix_replaces`, or a record of plain commits that lists fix files)
+does: nothing here can read that fix, and a fix unread is unknown, never held. The
+refusal names each such write and each file of its fix that `--allow-drop` does
+not name: `--allow-drop <write>` names the whole fix, and `--allow-drop
+<write>:<file>` one file of a fix whose event lists its files (`fix_files`); a
+list read from the event's text alone (`AdoptedFixFiles::from_text`) is
+ambiguous, so no value names one file of it. The record's event states each fix
+it goes without (`HistoricalRecord::unread_drops`). No event's text accounts for
+such a fix: a cut's text carries a free-text `--allow-loss` reason, so no clause
+in it is evidence. Both recording passes use
 `checked_committed_cut` and the ordinary composition gate. The record also checks
-that every actual member reading starts at the explicit predecessor.
+that the reading of each member built on P1 starts at P1
+(`HistoricalRecord::require_predecessor_bases`). A member built below P1 is read
+from the commit where its history meets P1's, the commit of P1's history it is
+built on, where that is at or above its ordinary base, and from its ordinary base
+otherwise: `release_pins::Pins::member_base` takes a tip that is, or succeeds, a
+member of a Historical record whose predecessor the tip does not hold to that fork
+point (`Pins::below_base`). The record computes the base every later reader takes
+and refuses where its own audit read the member from another, so the record and
+every later reader agree. It also refuses a member built below P1 whose history
+meets P1's at no one commit, and one the trunk already holds, which
+`members --verify` takes as a base, never a member. Only a recorded member built below its record's
+predecessor takes this base: a successor of a member built on it that was
+rewritten off it keeps the ordinary reading. A recorded member this repository
+does not hold is passed over there, never read.
 A failed retention-ref push appends no event.
 Repeating a recorded composition keeps the ordinary no-duplicate refusal.
 

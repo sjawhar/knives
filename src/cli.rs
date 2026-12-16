@@ -909,7 +909,11 @@ pub enum ReleaseAction {
         /// that it never kept visible and the publish remote does not hold),
         /// each by at least its first 12
         /// characters; or a file of a fix by hand by its path, or
-        /// `ADOPT:PATH` for one adopt's fix alone. The refusal lists each drop
+        /// `ADOPT:PATH` for one adopt's fix alone. On a Historical record
+        /// (`--predecessor`), the fix by hand of a write older than P1 that
+        /// this repository does not hold is dropped by `WRITE` (the whole
+        /// fix) or `WRITE:PATH` (one file, only where its event lists its
+        /// files). The refusal lists each drop
         /// and gives its `--allow-drop`. A drop that no DROP names still
         /// refuses, and so does a DROP that names no drop, such as a member
         /// whose lines the cut lost, which `--allow-loss` records.
@@ -967,10 +971,14 @@ pub enum ReleaseAction {
         /// composition at REV. Requires --member and --tree on a fixed branch.
         ///
         /// Use: `knives release cut --at P2 --predecessor P1 --member M1
-        /// --member M2 --tree TREE`. Both releases must be published, P1 must
-        /// be the newest active recorded write in every member's history,
-        /// and TREE and the complete real-parent set must match P2.
-        /// Inherited members and hand fixes remain separate obligations.
+        /// --member M2 --tree TREE`. Both releases must be published, at least
+        /// one member must be built on P1, P1 must be the newest active
+        /// recorded write in the history of each member built on it, a member
+        /// built below P1 may hold only recorded writes P1 holds, and TREE and
+        /// the complete real-parent set must match P2. A member built on P1 is
+        /// read from P1, one built below it from the commit where its history
+        /// meets P1's. Inherited
+        /// members and hand fixes remain separate obligations.
         ///
         /// This writes Historical. Clients without Historical support, including
         /// the published v6.1.21 and v6.1.24 binaries, refuse release recording

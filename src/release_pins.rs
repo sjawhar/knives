@@ -80,6 +80,11 @@ impl Pins {
 
     /// Apply eligibility before exact/succession precedence or ambiguity.
     /// None leaves the caller's complete legacy reading unchanged.
+    ///
+    /// A tip that no eligible predecessor reaches may still be a member, or
+    /// succeed a member, of a Historical record whose predecessor its history
+    /// does not hold: a member built below that predecessor
+    /// ([`Self::below_base`]).
     pub fn member_base(
         &self,
         repo: &Repo,
@@ -121,7 +126,7 @@ impl Pins {
         }
         let candidates = if exact.is_empty() { successors } else { exact };
         if candidates.is_empty() {
-            return Ok(None);
+            return self.below_base(repo, (tip, trunk), unpinned);
         }
         'candidates: for candidate in &candidates {
             for other in &candidates {
@@ -138,5 +143,77 @@ impl Pins {
              No member base was chosen",
             identities.join(", ")
         )
+    }
+
+    /// The base of `tip` where it is, or succeeds, a member of a Historical
+    /// record whose predecessor its history does not hold: where its history
+    /// meets that predecessor's ([`Repo::fork_point_of`]), the commit of the
+    /// predecessor's history it is built on, where that is at or above
+    /// `unpinned`, the tip's ordinary base. `None`, the caller's legacy
+    /// reading, where no such record holds the tip, the histories do not
+    /// meet in one commit below the tip, two such records meet it at
+    /// different commits, or the meeting is below `unpinned`. The record
+    /// refuses where its own audit read the member from another base than
+    /// this one gives a later reader (`release_cut::checked_historical`).
+    ///
+    /// A recorded member this repository does not hold relates to no tip it
+    /// holds, so it is passed over, never read: an older record whose member
+    /// another clone fetched must not stop this read.
+    fn below_base(
+        &self,
+        repo: &Repo,
+        (tip, trunk): (&CommitId, &CommitId),
+        unpinned: &CommitId,
+    ) -> anyhow::Result<Option<CommitId>> {
+        let mut succession = None;
+        let mut base: Option<CommitId> = None;
+        for pin in &self.0 {
+            let predecessor = &pin.predecessor;
+            if predecessor == tip
+                || repo.held_commit(predecessor.as_str())?.is_none()
+                || repo.is_ancestor(predecessor, tip)?
+            {
+                continue;
+            }
+            let mut associated = false;
+            for member in &pin.members {
+                // Only a member the record took as built below its
+                // predecessor: a successor of one built on it that was
+                // rewritten off it keeps the legacy reading.
+                if repo.held_commit(member.as_str())?.is_none()
+                    || repo.is_ancestor(predecessor, member)?
+                {
+                    continue;
+                }
+                let succession = match succession.get_or_insert_with(|| {
+                    MemberSuccession::of(repo, std::slice::from_ref(trunk), tip)
+                }) {
+                    Ok(succession) => succession,
+                    Err(error) => return Err(anyhow::anyhow!("{error}")),
+                };
+                if matches!(
+                    succession.relation(member)?,
+                    Relation::AtTip | Relation::Succeeds
+                ) {
+                    associated = true;
+                    break;
+                }
+            }
+            if !associated {
+                continue;
+            }
+            let met = repo.fork_point_of(std::slice::from_ref(tip), predecessor)?;
+            if met == *tip || !repo.is_ancestor(&met, tip)? {
+                return Ok(None);
+            }
+            match &base {
+                Some(other) if *other != met => return Ok(None),
+                _ => base = Some(met),
+            }
+        }
+        let Some(base) = base else {
+            return Ok(None);
+        };
+        Ok(repo.is_ancestor(unpinned, &base)?.then_some(base))
     }
 }

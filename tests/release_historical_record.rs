@@ -778,6 +778,785 @@ fn historical_an_unheld_newer_write_refuses_naming_its_fetch() {
     assert_eq!(retention_refs(&history.lab), refs, "{message}");
 }
 
+/// E11's other side: a write of this name that no clone holds, recorded
+/// before P1, is older than P1 in the branch's write order. Every member
+/// holds P1, so each member's newest applicable write is P1 or a write
+/// newer than it, and nothing reads that older write: the record does not
+/// ask for it, and records P2. The write is an edit another machine
+/// recorded and never published, as an older knives recorded an edit
+/// without pushing its ref; P1's own cut is recorded after it.
+fn historical_an_unheld_older_write_is_not_asked_for() {
+    let history = fixture(false);
+    let entries = ledger_entries(&history.home);
+    let p1_cut = entries
+        .iter()
+        .find(|entry| {
+            knives::release_model::recorded_write(entry, RELEASE)
+                .is_some_and(|write| write.commit == history.p1)
+        })
+        .expect("P1's cut");
+    let recorded_at: jiff::Timestamp = p1_cut.ts.parse().expect("P1's cut timestamp");
+    // No clone of the fixture holds this commit, as none holds the live
+    // ledger's unpublished edit 7458772a.
+    let absent = CommitId::new("7458772a99848dc38ab5821ff7b550c4cf58b2ae");
+    let edit = Entry {
+        ts: jiff::Timestamp::from_nanosecond(recorded_at.as_nanosecond() - 1)
+            .expect("one nanosecond before P1's cut")
+            .to_string(),
+        owner: "another-machine".to_owned(),
+        email: None,
+        subject: Some(RELEASE.to_owned()),
+        kind: Kind::Event,
+        historical: None,
+        inherited_predecessor: None,
+        disposition: None,
+        statement: None,
+        text: format!(
+            "edited {RELEASE} as {} (change ozpvkyxxrvuu) with 1 parent(s): advanced \
+             {INHERITED}; parents: {INHERITED}@{}",
+            absent.short(),
+            history.inherited.short()
+        ),
+        evidence: vec![absent.to_string(), history.inherited.to_string()],
+        anchor: None,
+        anchor_ref: None,
+        pr: None,
+        parents: vec![knives::ledger::RecordedParent {
+            commit: history.inherited.to_string(),
+            branches: vec![INHERITED.to_owned()],
+        }],
+        fix_files: Vec::new(),
+        decided_files: Vec::new(),
+        resolution_files: Vec::new(),
+        loss_references: Vec::new(),
+        claim_change: None,
+        claim_change_why: None,
+        previous_owner: None,
+        previous_kind: None,
+        previous_started: None,
+        previous_last_seen: None,
+        previous_why: None,
+    };
+    Ledger::at(ledger_path(history.home.path()))
+        .append(&edit)
+        .expect("encode another machine's unpublished edit");
+    assert!(
+        knives::jj::Repo::open(history.lab.work_path())
+            .expect("open the fixture")
+            .resolve_commit(absent.as_str())
+            .is_err(),
+        "fixture: the clone must not hold the older edit"
+    );
+    let event = history.record();
+    assert_eq!(event.kind, Kind::Historical);
+    assert_eq!(
+        event.historical,
+        Some(Historical {
+            predecessor: history.p1.to_string(),
+            tree: history.tree.clone(),
+        })
+    );
+}
+
+/// An older write this clone does not hold is passed over only where it
+/// holds no fix by hand: an adopt's fix that nothing here can read is
+/// unknown, never held. An adopt recorded before P1, which no clone holds,
+/// whose fix is `old-fix.txt` and `kept-fix.txt`, refuses the record,
+/// naming the adopt and each file of its fix not named by `--allow-drop`,
+/// and nothing is written. A later cut's event text that holds a clause
+/// going without that fix (as a free-text `--allow-loss` reason can) is no
+/// evidence: the record still refuses. `--allow-drop <adopt>:<file>` for
+/// `old-fix.txt` alone leaves `kept-fix.txt` outstanding; for both files,
+/// or `--allow-drop <adopt>` for the whole fix, the record goes ahead,
+/// stating the loss. Where the adopt's event names its files only in its
+/// text (no `fix_files`), the list is ambiguous: `--allow-drop
+/// <adopt>:<file>` names none of it, and only `--allow-drop <adopt>` does.
+fn historical_an_unheld_older_adopt_with_a_fix_refuses_unless_a_later_cut_accounts_for_it() {
+    for case in [
+        "none",
+        "text",
+        "one",
+        "both",
+        "whole",
+        "text-list-one",
+        "text-list-whole",
+        // A legacy adopt whose one resolved file is named `; why: file`: its
+        // text's list reads no path at all, and the fix still counts.
+        "text-list-empty",
+        "text-list-empty-whole",
+    ] {
+        let history = fixture(false);
+        let entries = ledger_entries(&history.home);
+        let p1_cut = entries
+            .iter()
+            .find(|entry| {
+                knives::release_model::recorded_write(entry, RELEASE)
+                    .is_some_and(|write| write.commit == history.p1)
+            })
+            .expect("P1's cut")
+            .clone();
+        let recorded_at: jiff::Timestamp = p1_cut.ts.parse().expect("P1's cut timestamp");
+        let absent = CommitId::new("5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a");
+        let mut adopt = p1_cut.clone();
+        adopt.ts = jiff::Timestamp::from_nanosecond(recorded_at.as_nanosecond() - 1)
+            .expect("one nanosecond before P1's cut")
+            .to_string();
+        adopt.kind = Kind::Event;
+        adopt.historical = None;
+        adopt.evidence = vec![absent.to_string(), history.inherited.to_string()];
+        adopt.parents = vec![knives::ledger::RecordedParent {
+            commit: history.inherited.to_string(),
+            branches: vec![INHERITED.to_owned()],
+        }];
+        adopt.text = if case.starts_with("text-list-empty") {
+            format!(
+                "edited {RELEASE} as {} (change qqqqqqqqqqqq) with 1 parent(s): adopted: \
+                 replaces the recorded cut {}; measured against the recorded cut {}; resolved \
+                 by hand: ; why: file",
+                absent.short(),
+                history.w0.short(),
+                history.w0.short()
+            )
+        } else {
+            format!(
+                "edited {RELEASE} as {} (change qqqqqqqqqqqq) with 1 parent(s): adopted: \
+                 replaces the recorded cut {}; measured against the recorded cut {}; changed \
+                 beyond the baseline's conflicts: old-fix.txt, kept-fix.txt (why: protected old \
+                 hand fix)",
+                absent.short(),
+                history.w0.short(),
+                history.w0.short()
+            )
+        };
+        // P1's cut lists its own fix; a text-only adopt lists none.
+        adopt.fix_files = if case.starts_with("text-list") {
+            Vec::new()
+        } else {
+            ["old-fix.txt", "kept-fix.txt"]
+                .into_iter()
+                .map(|path| knives::ledger::FixFile {
+                    path: path.to_owned(),
+                    change: knives::ledger::FixChange::Beyond,
+                })
+                .collect()
+        };
+        Ledger::at(ledger_path(history.home.path()))
+            .append(&adopt)
+            .expect("encode another machine's adopt");
+        if case == "text" {
+            let mut later = p1_cut.clone();
+            later.text = format!(
+                "{}; why lost: ok; without the fix by hand of {RELEASE}'s adopt {}, in 2 \
+                 file(s): old-fix.txt, kept-fix.txt",
+                p1_cut.text,
+                absent.short()
+            );
+            replace_event(&history.home, &p1_cut, &later);
+        }
+        let old = format!("{}:old-fix.txt", absent.short());
+        let kept = format!("{}:kept-fix.txt", absent.short());
+        let mut args = history.args();
+        match case {
+            "one" | "text-list-one" => args.extend(["--allow-drop", old.as_str()]),
+            "both" => args.extend(["--allow-drop", old.as_str(), "--allow-drop", kept.as_str()]),
+            "whole" | "text-list-whole" | "text-list-empty-whole" => {
+                args.extend(["--allow-drop", absent.short()]);
+            }
+            _ => {}
+        }
+        if matches!(
+            case,
+            "both" | "whole" | "text-list-whole" | "text-list-empty-whole"
+        ) {
+            let before = ledger_entries(&history.home).len();
+            let output = run(&history.lab, &history.home, &args);
+            ran(&output);
+            let message = text(&output);
+            let entries = ledger_entries(&history.home);
+            assert_eq!(entries.len(), before + 1, "{message}");
+            // A listed fix names its files; a text-only one names none, since
+            // its text cannot tell its files apart.
+            let stated = format!(
+                "without the fix by hand of {RELEASE}'s adopt {}{}, which this repository does \
+                 not hold",
+                absent.short(),
+                if case.starts_with("text-list") {
+                    ", every file of it"
+                } else {
+                    ", in 2 file(s): old-fix.txt, kept-fix.txt"
+                }
+            );
+            assert!(
+                message.contains(&format!("recorded {stated}")),
+                "{case}: {message}"
+            );
+            let event = entries.last().expect("the record");
+            assert_eq!(event.kind, Kind::Historical, "{case}");
+            assert!(
+                event.text.contains(&format!("; {stated}")),
+                "{case}: {}",
+                event.text
+            );
+            continue;
+        }
+        let output = history.untouched(&args);
+        let message = text(&output);
+        let named = match case {
+            "one" => format!(
+                "{RELEASE}'s adopt {} holds a fix by hand in kept-fix.txt",
+                absent.short()
+            ),
+            "text-list-one" | "text-list-empty" => format!(
+                "{RELEASE}'s adopt {} holds a fix by hand whose files its event names only in \
+                 its text, so only `--allow-drop {}` names it",
+                absent.short(),
+                absent.short()
+            ),
+            _ => format!(
+                "{RELEASE}'s adopt {} holds a fix by hand in old-fix.txt, kept-fix.txt",
+                absent.short()
+            ),
+        };
+        assert!(message.contains(&named), "{case}: {message}");
+    }
+}
+
+/// The review of #231's reproduction: an adopt recorded before W0 holds the
+/// fix `old-fix.txt` that P1 keeps, and M1 replaces it, so P2 loses it.
+/// Where this clone holds the adopt, the gate refuses the loss; where it
+/// does not, nothing here can read the fix, and the record refuses all the
+/// same, never reading the fix as held.
+fn historical_an_older_fix_lost_refuses_whether_or_not_its_adopt_is_held(held: bool) {
+    let history = fixture_profile(FixtureShape {
+        trunk_files: &[("old-fix.txt", "protected old hand fix\n")],
+        m1_files: &[("old-fix.txt", "replacement by member\n")],
+        ..FixtureShape::default()
+    });
+    let root = trunk_parent(&history.lab);
+    let older_cut = on(&history.lab, "review/older-cut", &[root.as_str()], &[]);
+    let old_adopt = if held {
+        on(
+            &history.lab,
+            "review/older-adopt",
+            &[root.as_str()],
+            &[("old-fix.txt", "protected old hand fix\n")],
+        )
+    } else {
+        CommitId::new("6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b")
+    };
+    let entries = ledger_entries(&history.home);
+    let w0_event = entries
+        .iter()
+        .find(|event| {
+            knives::release_model::recorded_write(event, RELEASE)
+                .is_some_and(|write| write.commit == history.w0)
+        })
+        .expect("W0 event");
+    let at: jiff::Timestamp = w0_event.ts.parse().expect("W0 time");
+    let mut old = w0_event.clone();
+    old.ts = jiff::Timestamp::from_nanosecond(at.as_nanosecond() - 2)
+        .expect("earlier time")
+        .to_string();
+    old.evidence = vec![older_cut.to_string(), root.to_string()];
+    old.parents = vec![knives::ledger::RecordedParent {
+        commit: root.to_string(),
+        branches: Vec::new(),
+    }];
+    old.fix_files.clear();
+    old.text = format!("cut {RELEASE} as {} with 1 parent(s)", older_cut.short());
+    let ledger = Ledger::at(ledger_path(history.home.path()));
+    ledger.append(&old).expect("older cut record");
+    let mut adopt = old.clone();
+    adopt.ts = jiff::Timestamp::from_nanosecond(at.as_nanosecond() - 1)
+        .expect("earlier time")
+        .to_string();
+    adopt.evidence[0] = old_adopt.to_string();
+    adopt.text = format!(
+        "edited {RELEASE} as {} with 1 parent(s): adopted: replaces the recorded cut {}; \
+         measured against the recorded cut {}; changed beyond the baseline's conflicts: \
+         old-fix.txt",
+        old_adopt.short(),
+        older_cut.short(),
+        older_cut.short()
+    );
+    adopt.fix_files = vec![knives::ledger::FixFile {
+        path: "old-fix.txt".to_owned(),
+        change: knives::ledger::FixChange::Beyond,
+    }];
+    ledger.append(&adopt).expect("older adopt record");
+    let opened = knives::jj::Repo::open(history.lab.work_path()).expect("repo");
+    assert_eq!(opened.resolve_commit(old_adopt.as_str()).is_ok(), held);
+    history.untouched(&history.args());
+}
+
+/// A member built below the predecessor on W0 that also merges a trunk
+/// commit newer than W0's: the record's own audit reads it from W0, where it
+/// meets P1's history, but every later reader reads it from its ordinary
+/// trunk base, the newer trunk commit, as W0 is below it. The record refuses
+/// rather than record a reading no later reader repeats, naming both bases.
+fn historical_a_member_below_read_from_another_base_than_later_readers_refuses() {
+    let history = fixture(false);
+    history
+        .lab
+        .upstream_trunk_file("newer-trunk.txt", "newer trunk\n");
+    let both = on(
+        &history.lab,
+        "feat/w0-and-trunk",
+        &[history.w0.as_str(), "main@upstream"],
+        &[("both.txt", "both one\nboth two\n")],
+    );
+    let subject = compose(&history.lab, &[history.m1.as_str(), both.as_str()], &[]);
+    publish(&history.lab);
+    publication(&history.lab, &history.home, &subject);
+    let tree = git_tree(&history.lab, &subject);
+    let output = history.untouched(&[
+        "cut",
+        "--at",
+        subject.as_str(),
+        "--predecessor",
+        history.p1.as_str(),
+        "--member",
+        history.m1.as_str(),
+        "--member",
+        both.as_str(),
+        "--tree",
+        &tree,
+    ]);
+    let message = text(&output);
+    assert!(
+        message.contains(&format!(
+            "member {both} is built below predecessor {}, and every later reader reads it from",
+            history.p1
+        )),
+        "{message}"
+    );
+}
+
+/// A member built below the predecessor on a trunk commit newer than any P1
+/// holds is read from that commit, its ordinary base, by the record and by
+/// every later reader, never from the older commit where its history meets
+/// P1's: the trunk commits between are no change of its own.
+fn historical_a_member_below_on_a_newer_trunk_reads_from_its_trunk_base() {
+    let history = fixture(false);
+    history
+        .lab
+        .upstream_trunk_file("newer-trunk.txt", "newer trunk\n");
+    let newer = on(
+        &history.lab,
+        "feat/on-newer-trunk",
+        &["main@upstream"],
+        &[("on-newer.txt", "on newer one\non newer two\n")],
+    );
+    let trunk_base = CommitId::new(lab::git_output(
+        history.lab.work_path(),
+        ["rev-parse", &format!("{newer}^")],
+    ));
+    let subject = compose(&history.lab, &[history.m1.as_str(), newer.as_str()], &[]);
+    publish(&history.lab);
+    publication(&history.lab, &history.home, &subject);
+    let tree = git_tree(&history.lab, &subject);
+    let output = run(
+        &history.lab,
+        &history.home,
+        &[
+            "cut",
+            "--at",
+            subject.as_str(),
+            "--predecessor",
+            history.p1.as_str(),
+            "--member",
+            history.m1.as_str(),
+            "--member",
+            newer.as_str(),
+            "--tree",
+            &tree,
+        ],
+    );
+    let message = text(&output);
+    assert_ne!(output.status.code(), Some(3), "{message}");
+    assert!(
+        message.contains("recorded published composition"),
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!(
+            "feat/on-newer-trunk@{}: own change read from its own base {trunk_base}, below \
+             Historical predecessor {}",
+            newer.short(),
+            history.p1
+        )),
+        "{message}"
+    );
+    history.assert_base(&newer, &trunk_base);
+}
+
+/// The real members of a published composition need not all be built on
+/// P1. M1 holds P1, so the record inherits P1 through it; `feat/below` is
+/// built on W0, a recorded write that P1 holds, and `feat/fresh` on the
+/// trunk. Neither holds a write that P1 does not hold, so P1 is still the
+/// newest write the composition inherits. The record reads M1 from P1 and
+/// each other member from its own base, and a later reader does the same.
+fn historical_members_built_below_the_predecessor_read_from_their_own_bases() {
+    let history = fixture(false);
+    let below = on(
+        &history.lab,
+        "feat/below",
+        &[history.w0.as_str()],
+        &[("below.txt", "below one\nbelow two\n")],
+    );
+    let fresh = on(
+        &history.lab,
+        "feat/fresh",
+        &["main@origin"],
+        &[("fresh.txt", "fresh one\nfresh two\n")],
+    );
+    let subject = compose(
+        &history.lab,
+        &[history.m1.as_str(), below.as_str(), fresh.as_str()],
+        &[],
+    );
+    publish(&history.lab);
+    publication(&history.lab, &history.home, &subject);
+    let tree = git_tree(&history.lab, &subject);
+    let before = ledger_entries(&history.home).len();
+    let output = run(
+        &history.lab,
+        &history.home,
+        &[
+            "cut",
+            "--at",
+            subject.as_str(),
+            "--predecessor",
+            history.p1.as_str(),
+            "--member",
+            history.m1.as_str(),
+            "--member",
+            below.as_str(),
+            "--member",
+            fresh.as_str(),
+            "--tree",
+            &tree,
+        ],
+    );
+    ran(&output);
+    let message = text(&output);
+    let entries = ledger_entries(&history.home);
+    assert_eq!(entries.len(), before + 1, "{message}");
+    let event = entries.last().expect("the record");
+    assert_eq!(event.evidence.first(), Some(&subject.to_string()));
+    assert_eq!(event.kind, Kind::Historical);
+    assert_eq!(
+        event.historical,
+        Some(Historical {
+            predecessor: history.p1.to_string(),
+            tree,
+        })
+    );
+    let parents: Vec<_> = event
+        .parents
+        .iter()
+        .map(|parent| parent.commit.as_str())
+        .collect();
+    assert_eq!(
+        parents,
+        [history.m1.as_str(), below.as_str(), fresh.as_str()],
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!(
+            "{M1}@{}: own change read from Historical predecessor {}",
+            history.m1.short(),
+            history.p1
+        )),
+        "{message}"
+    );
+    // `feat/below` is read from W0, the newest recorded write in its
+    // history, and `feat/fresh` from the trunk commit it is built on: by
+    // the record and by every later reader alike.
+    let fresh_base = CommitId::new(lab::git_output(
+        history.lab.work_path(),
+        ["rev-parse", &format!("{fresh}^")],
+    ));
+    for (label, member, base) in [
+        ("feat/below", &below, &history.w0),
+        ("feat/fresh", &fresh, &fresh_base),
+    ] {
+        assert!(
+            message.contains(&format!(
+                "{label}@{}: own change read from its own base {base}, below Historical \
+                 predecessor {}",
+                member.short(),
+                history.p1
+            )),
+            "{message}"
+        );
+    }
+    history.assert_base(&history.m1, &history.p1);
+    history.assert_base(&below, &history.w0);
+    history.assert_base(&fresh, &fresh_base);
+    for member in [&below, &fresh] {
+        let (_, reading) = history.audit(member);
+        assert_eq!(reading["reading"], "carried", "{reading}");
+    }
+}
+
+/// A member built below the predecessor on a commit of its history that no
+/// event records is read from that commit, by the record and by every later
+/// reader: `feat/on-inherited` is built on the tip of `feat/inherited`, a
+/// commit of P1's history below W0, which holds no recorded write, so no
+/// recorded write in its history can stand for its base.
+fn historical_a_member_below_on_an_unrecorded_commit_reads_from_it() {
+    let history = fixture(false);
+    let on_inherited = on(
+        &history.lab,
+        "feat/on-inherited",
+        &[history.inherited.as_str()],
+        &[("on-inherited.txt", "on inherited one\non inherited two\n")],
+    );
+    let subject = compose(
+        &history.lab,
+        &[history.m1.as_str(), on_inherited.as_str()],
+        &[],
+    );
+    publish(&history.lab);
+    publication(&history.lab, &history.home, &subject);
+    let tree = git_tree(&history.lab, &subject);
+    let output = run(
+        &history.lab,
+        &history.home,
+        &[
+            "cut",
+            "--at",
+            subject.as_str(),
+            "--predecessor",
+            history.p1.as_str(),
+            "--member",
+            history.m1.as_str(),
+            "--member",
+            on_inherited.as_str(),
+            "--tree",
+            &tree,
+        ],
+    );
+    ran(&output);
+    let message = text(&output);
+    assert!(
+        message.contains(&format!(
+            "feat/on-inherited@{}: own change read from its own base {}, below Historical \
+             predecessor {}",
+            on_inherited.short(),
+            history.inherited,
+            history.p1
+        )),
+        "{message}"
+    );
+    history.assert_base(&history.m1, &history.p1);
+    history.assert_base(&on_inherited, &history.inherited);
+}
+
+/// A member built below the predecessor that the trunk already holds is a
+/// base to every later reader, never a member: `members --verify` leaves a
+/// trunk-reachable parent out of its audit. So the record refuses such a
+/// member, naming it, and writes nothing, rather than record a member no
+/// later reader reads.
+fn historical_a_member_below_that_the_trunk_holds_refuses() {
+    let history = fixture(false);
+    history
+        .lab
+        .upstream_trunk_file("landed.txt", "landed one\nlanded two\n");
+    let landed = CommitId::new(lab::git_output(
+        history.lab.work_path(),
+        ["rev-parse", "upstream/main"],
+    ));
+    let subject = compose(&history.lab, &[history.m1.as_str(), landed.as_str()], &[]);
+    publish(&history.lab);
+    publication(&history.lab, &history.home, &subject);
+    let tree = git_tree(&history.lab, &subject);
+    let output = history.untouched(&[
+        "cut",
+        "--at",
+        subject.as_str(),
+        "--predecessor",
+        history.p1.as_str(),
+        "--member",
+        history.m1.as_str(),
+        "--member",
+        landed.as_str(),
+        "--tree",
+        &tree,
+    ]);
+    let message = text(&output);
+    assert!(
+        message.contains(&format!(
+            "member {landed} is built below predecessor {} and the trunk already holds it",
+            history.p1
+        )),
+        "{message}"
+    );
+}
+
+/// A member built below the predecessor whose history meets the
+/// predecessor's at no one commit has no base every reader can agree on:
+/// `feat/crossed` merges M1 and M2, as P2 does, without P2, so the two
+/// histories meet at both. The record refuses it, naming the member, and
+/// writes nothing.
+fn historical_a_member_below_meeting_the_predecessor_at_two_commits_refuses() {
+    let history = fixture(false);
+    history.record();
+    let stacked = on(
+        &history.lab,
+        "feat/m3",
+        &[history.p2.as_str()],
+        &[("m3.txt", "m3 one\nm3 two\n")],
+    );
+    let crossed = on(
+        &history.lab,
+        "feat/crossed",
+        &[history.m1.as_str(), history.m2.as_str()],
+        &[("crossed.txt", "crossed one\ncrossed two\n")],
+    );
+    let subject = compose(&history.lab, &[stacked.as_str(), crossed.as_str()], &[]);
+    publish(&history.lab);
+    publication(&history.lab, &history.home, &subject);
+    let tree = git_tree(&history.lab, &subject);
+    let output = history.untouched(&[
+        "cut",
+        "--at",
+        subject.as_str(),
+        "--predecessor",
+        history.p2.as_str(),
+        "--member",
+        stacked.as_str(),
+        "--member",
+        crossed.as_str(),
+        "--tree",
+        &tree,
+    ]);
+    let message = text(&output);
+    assert!(
+        message.contains(&format!(
+            "member {crossed} is built below predecessor {}, and their histories meet at no \
+             one commit",
+            history.p2
+        )),
+        "{message}"
+    );
+}
+
+/// A member that does not hold P1 still may not hold a recorded write that
+/// P1 does not hold: the composition would inherit that write beside P1.
+/// Such a write newer than P1 in the branch's write order, one older than
+/// P1 in that order, and one older than W0, a write the member also holds
+/// and P1 holds, each refuses the record, naming the write: the member's
+/// newest write, W0 in the last case, does not stand for every write it
+/// holds, since the order puts writes neither of which holds the other in
+/// the order the ledger recorded them.
+fn historical_a_member_below_the_predecessor_on_a_write_it_lacks_refuses() {
+    /// Record `side` as an edit of the release written one nanosecond
+    /// before the record of `before`, as another machine's edit is.
+    fn side_edit_before(history: &History, side: &CommitId, parent: &CommitId, before: &CommitId) {
+        let entries = ledger_entries(&history.home);
+        let record = entries
+            .iter()
+            .find(|entry| {
+                knives::release_model::recorded_write(entry, RELEASE)
+                    .is_some_and(|write| write.commit == *before)
+            })
+            .expect("the later write's record");
+        let recorded_at: jiff::Timestamp = record.ts.parse().expect("its timestamp");
+        let mut edit = record.clone();
+        edit.ts = jiff::Timestamp::from_nanosecond(recorded_at.as_nanosecond() - 1)
+            .expect("one nanosecond before it")
+            .to_string();
+        edit.kind = Kind::Event;
+        edit.historical = None;
+        edit.evidence = vec![side.to_string(), parent.to_string()];
+        edit.parents = vec![knives::ledger::RecordedParent {
+            commit: parent.to_string(),
+            branches: Vec::new(),
+        }];
+        edit.text = format!(
+            "edited {RELEASE} as {} (change zzzzzzzzzzzz) with 1 parent(s): fixture side edit",
+            side.short()
+        );
+        Ledger::at(ledger_path(history.home.path()))
+            .append(&edit)
+            .expect("encode a side edit");
+    }
+
+    for case in ["newer", "older", "hidden"] {
+        let history = fixture(false);
+        let (side, on_side) = if case == "hidden" {
+            let side = compose(
+                &history.lab,
+                &["main@origin"],
+                &[("side.txt", "a side release\n")],
+            );
+            side_edit_before(&history, &side, &history.inherited, &history.w0);
+            let on_side = on(
+                &history.lab,
+                "feat/on-side",
+                &[side.as_str(), history.w0.as_str()],
+                &[("on-side.txt", "on the side\n")],
+            );
+            (side, on_side)
+        } else {
+            let side = compose(
+                &history.lab,
+                &[history.w0.as_str()],
+                &[
+                    ("fix.txt", "predecessor retained fix\n"),
+                    ("side.txt", "a side release\n"),
+                ],
+            );
+            if case == "newer" {
+                publish(&history.lab);
+                publication(&history.lab, &history.home, &side);
+                ran(&run(
+                    &history.lab,
+                    &history.home,
+                    &["cut", "--at", side.as_str()],
+                ));
+            } else {
+                side_edit_before(&history, &side, &history.w0, &history.p1);
+            }
+            let on_side = on(
+                &history.lab,
+                "feat/on-side",
+                &[side.as_str()],
+                &[("on-side.txt", "on the side\n")],
+            );
+            (side, on_side)
+        };
+        let subject = compose(&history.lab, &[history.m1.as_str(), on_side.as_str()], &[]);
+        publish(&history.lab);
+        publication(&history.lab, &history.home, &subject);
+        let tree = git_tree(&history.lab, &subject);
+        let output = history.untouched(&[
+            "cut",
+            "--at",
+            subject.as_str(),
+            "--predecessor",
+            history.p1.as_str(),
+            "--member",
+            history.m1.as_str(),
+            "--member",
+            on_side.as_str(),
+            "--tree",
+            &tree,
+        ]);
+        let message = text(&output);
+        assert!(
+            message.contains(&format!(
+                "member {on_side} does not hold predecessor {} and holds {RELEASE}'s \
+                 recorded write {side}, which that predecessor does not hold",
+                history.p1
+            )),
+            "{case}: {message}"
+        );
+    }
+}
+
 /// E6 with the newer write given short: a ledger may give a write by a
 /// short id, and the record reads one this repository holds by the full id
 /// it resolves to. P2, recorded and then stored short, is newer than P1 in
@@ -2321,6 +3100,18 @@ fn historical_records_real_topology_and_inherited_provenance() {
                 "H2-one-real-member",
                 historical_one_real_member_is_not_replaced_by_its_own_merge_parents,
             ),
+            (
+                "H2-members-below-predecessor",
+                historical_members_built_below_the_predecessor_read_from_their_own_bases,
+            ),
+            (
+                "H2-member-below-on-an-unrecorded-commit",
+                historical_a_member_below_on_an_unrecorded_commit_reads_from_it,
+            ),
+            (
+                "H2-member-below-on-a-newer-trunk",
+                historical_a_member_below_on_a_newer_trunk_reads_from_its_trunk_base,
+            ),
             ("H4-durable-fields", durable_fields_and_current_stamping),
             ("H5-H6", inherited_updates_and_independent_machine),
             (
@@ -2362,6 +3153,36 @@ fn historical_evidence_refusals() {
             (
                 "E11-unheld-newer-write",
                 historical_an_unheld_newer_write_refuses_naming_its_fetch,
+            ),
+            (
+                "E11-unheld-older-write",
+                historical_an_unheld_older_write_is_not_asked_for,
+            ),
+            (
+                "E11-unheld-older-adopt-with-a-fix",
+                historical_an_unheld_older_adopt_with_a_fix_refuses_unless_a_later_cut_accounts_for_it,
+            ),
+            ("E11-older-fix-lost-held-adopt", || {
+                historical_an_older_fix_lost_refuses_whether_or_not_its_adopt_is_held(true);
+            }),
+            ("E11-older-fix-lost-unheld-adopt", || {
+                historical_an_older_fix_lost_refuses_whether_or_not_its_adopt_is_held(false);
+            }),
+            (
+                "E5-member-below-on-a-write-it-lacks",
+                historical_a_member_below_the_predecessor_on_a_write_it_lacks_refuses,
+            ),
+            (
+                "E5-member-below-meeting-at-two-commits",
+                historical_a_member_below_meeting_the_predecessor_at_two_commits_refuses,
+            ),
+            (
+                "E5-member-below-on-the-trunk",
+                historical_a_member_below_that_the_trunk_holds_refuses,
+            ),
+            (
+                "E5-member-below-read-from-another-base",
+                historical_a_member_below_read_from_another_base_than_later_readers_refuses,
             ),
         ],
     );
