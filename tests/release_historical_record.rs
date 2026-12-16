@@ -880,6 +880,10 @@ fn historical_an_unheld_older_adopt_with_a_fix_refuses_unless_a_later_cut_accoun
         "whole",
         "text-list-one",
         "text-list-whole",
+        // A legacy adopt whose one resolved file is named `; why: file`: its
+        // text's list reads no path at all, and the fix still counts.
+        "text-list-empty",
+        "text-list-empty-whole",
     ] {
         let history = fixture(false);
         let entries = ledger_entries(&history.home);
@@ -904,14 +908,26 @@ fn historical_an_unheld_older_adopt_with_a_fix_refuses_unless_a_later_cut_accoun
             commit: history.inherited.to_string(),
             branches: vec![INHERITED.to_owned()],
         }];
-        adopt.text = format!(
-            "edited {RELEASE} as {} (change qqqqqqqqqqqq) with 1 parent(s): adopted: replaces \
-             the recorded cut {}; measured against the recorded cut {}; changed beyond the \
-             baseline's conflicts: old-fix.txt, kept-fix.txt (why: protected old hand fix)",
-            absent.short(),
-            history.w0.short(),
-            history.w0.short()
-        );
+        adopt.text = if case.starts_with("text-list-empty") {
+            format!(
+                "edited {RELEASE} as {} (change qqqqqqqqqqqq) with 1 parent(s): adopted: \
+                 replaces the recorded cut {}; measured against the recorded cut {}; resolved \
+                 by hand: ; why: file",
+                absent.short(),
+                history.w0.short(),
+                history.w0.short()
+            )
+        } else {
+            format!(
+                "edited {RELEASE} as {} (change qqqqqqqqqqqq) with 1 parent(s): adopted: \
+                 replaces the recorded cut {}; measured against the recorded cut {}; changed \
+                 beyond the baseline's conflicts: old-fix.txt, kept-fix.txt (why: protected old \
+                 hand fix)",
+                absent.short(),
+                history.w0.short(),
+                history.w0.short()
+            )
+        };
         // P1's cut lists its own fix; a text-only adopt lists none.
         adopt.fix_files = if case.starts_with("text-list") {
             Vec::new()
@@ -943,10 +959,15 @@ fn historical_an_unheld_older_adopt_with_a_fix_refuses_unless_a_later_cut_accoun
         match case {
             "one" | "text-list-one" => args.extend(["--allow-drop", old.as_str()]),
             "both" => args.extend(["--allow-drop", old.as_str(), "--allow-drop", kept.as_str()]),
-            "whole" | "text-list-whole" => args.extend(["--allow-drop", absent.short()]),
+            "whole" | "text-list-whole" | "text-list-empty-whole" => {
+                args.extend(["--allow-drop", absent.short()]);
+            }
             _ => {}
         }
-        if matches!(case, "both" | "whole" | "text-list-whole") {
+        if matches!(
+            case,
+            "both" | "whole" | "text-list-whole" | "text-list-empty-whole"
+        ) {
             let before = ledger_entries(&history.home).len();
             let output = run(&history.lab, &history.home, &args);
             ran(&output);
@@ -959,7 +980,7 @@ fn historical_an_unheld_older_adopt_with_a_fix_refuses_unless_a_later_cut_accoun
                 "without the fix by hand of {RELEASE}'s adopt {}{}, which this repository does \
                  not hold",
                 absent.short(),
-                if case == "text-list-whole" {
+                if case.starts_with("text-list") {
                     ", every file of it"
                 } else {
                     ", in 2 file(s): old-fix.txt, kept-fix.txt"
@@ -985,7 +1006,12 @@ fn historical_an_unheld_older_adopt_with_a_fix_refuses_unless_a_later_cut_accoun
                 "{RELEASE}'s adopt {} holds a fix by hand in kept-fix.txt",
                 absent.short()
             ),
-            "text-list-one" => "only `--allow-drop` with the write alone names them".to_owned(),
+            "text-list-one" | "text-list-empty" => format!(
+                "{RELEASE}'s adopt {} holds a fix by hand whose files its event names only in \
+                 its text, so only `--allow-drop {}` names it",
+                absent.short(),
+                absent.short()
+            ),
             _ => format!(
                 "{RELEASE}'s adopt {} holds a fix by hand in old-fix.txt, kept-fix.txt",
                 absent.short()

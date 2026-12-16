@@ -1687,25 +1687,39 @@ fn checked_historical<'l>(
         }
         let fix = knives::release_model::adopted_fix_text(event, name).files();
         let whole = allow_drop.names(|value| names_commit(value, &write.commit));
+        // A fix read from its event's text is decided whole: the text's list
+        // may split one path into several, or read no path at all (a path
+        // that begins with `; why: ` ends the list where it starts), so only
+        // the whole-write waiver names it, whatever the list reads.
         let (mut dropped, mut outstanding) = (Vec::new(), Vec::new());
-        for file in &fix.files {
-            let named = whole
-                || (!fix.from_text
-                    && allow_drop.names(|value| {
+        if !fix.from_text {
+            for file in &fix.files {
+                let named = whole
+                    || allow_drop.names(|value| {
                         value.split_once(':').is_some_and(|(commit, path)| {
                             path == file && names_commit(commit, &write.commit)
                         })
-                    }));
-            if named {
-                dropped.push(file.clone());
-            } else {
-                outstanding.push(file.as_str());
+                    });
+                if named {
+                    dropped.push(file.clone());
+                } else {
+                    outstanding.push(file.as_str());
+                }
             }
         }
-        if !dropped.is_empty() {
-            // A list read from the event's text holds every way the text may
-            // split into paths, never the fix's files, so a drop of it (only
-            // the whole fix) is stated without a list.
+        let (stated, refused) = if fix.from_text {
+            (whole, !whole)
+        } else {
+            (!dropped.is_empty(), !outstanding.is_empty())
+        };
+        // `fix_title` names every write an adopt; this one may be a record
+        // of plain commits.
+        let kind = if adopt {
+            "adopt"
+        } else {
+            "record of plain commits"
+        };
+        if stated {
             let (shown, listed) = if fix.from_text {
                 (
                     ", every file of it".to_owned(),
@@ -1715,13 +1729,6 @@ fn checked_historical<'l>(
                 let shown: Vec<String> =
                     dropped.iter().map(|file| inline_human_text(file)).collect();
                 (in_files(&shown), in_files(&dropped))
-            };
-            // `fix_title` names every write an adopt; this one may be a
-            // record of plain commits.
-            let kind = if adopt {
-                "adopt"
-            } else {
-                "record of plain commits"
             };
             allow_drop.state([format!(
                 "{repo}: recorded without the fix by hand of {}'s {kind} {}{shown}, which this \
@@ -1735,23 +1742,21 @@ fn checked_historical<'l>(
                 write.commit.short()
             ));
         }
-        if !outstanding.is_empty() {
-            unread.push(format!(
-                "{name}'s {} {} holds a fix by hand in {}{}",
-                if adopt {
-                    "adopt"
-                } else {
-                    "record of plain commits"
-                },
-                write.commit.short(),
-                outstanding.join(", "),
-                if fix.from_text {
-                    " (its event names these files only in its text, so only `--allow-drop` \
-                     with the write alone names them)"
-                } else {
-                    ""
-                }
-            ));
+        if refused {
+            unread.push(if fix.from_text {
+                format!(
+                    "{name}'s {kind} {} holds a fix by hand whose files its event names only in \
+                     its text, so only `--allow-drop {}` names it",
+                    write.commit.short(),
+                    write.commit.short()
+                )
+            } else {
+                format!(
+                    "{name}'s {kind} {} holds a fix by hand in {}",
+                    write.commit.short(),
+                    outstanding.join(", ")
+                )
+            });
         }
     }
     anyhow::ensure!(
