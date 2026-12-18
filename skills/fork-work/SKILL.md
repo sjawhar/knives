@@ -59,8 +59,8 @@ Read-only investigation is exempt. Placement is your judgment, not a question fo
 
 ## 5. Get your workspace with `knives start`
 
-1. `knives start <branch> --why "what you are doing"` claims the branch and opens a jj workspace on it. Work only there. A `start` that pauses is waiting for another agent's claim lock: let it finish.
-2. When your active work stops, also to wait for review, run `knives finish <branch>`. What it keeps: `knives finish --help`.
+1. `knives start <branch> --why "what you are doing"` claims the branch and opens a jj workspace on it. Work only there. A `start` that pauses may be fetching or making its workspace, or waiting for another agent's lock, which it says (step 2): let it finish.
+2. When your active work stops, also to wait for review, run `knives finish <branch>`. What it keeps: `knives finish --help`. A `start` or `finish` that prints `waiting up to 15m` waits for another command's hold on the lock that line names: the branch's, when another `start` or `finish` of the branch runs, or the ledger's. Let it run, and do not run it again beside itself. Each lock's wait is fifteen minutes on its own, so do not bound the whole command at fifteen minutes.
 3. A subagent that runs as a session of its own runs knives with `KNIVES_OWNER` set to its parent's owner name (the parent reads it from its claim in `knives status` and passes it on), so its `knives start <branch>` resumes the parent's claim. The parent never releases its claim for the subagent.
 4. For a release name, `knives start <release name>` takes the release claim. A hand resolution on the release commit follows step 2 of `maintaining-fork-release`'s `references/release-wide-writes.md`.
 

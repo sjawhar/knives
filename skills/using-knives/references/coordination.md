@@ -22,15 +22,22 @@ A confirmed earlier publication does not prove that the remote claim still has t
 
 ### Locks
 
-- `start` and `finish` hold their branch's lock (`branch-locks/<owner>%2F<name>/<workspace>.lock` beside `state.json`), and the fork's lock only while they read the ledger; `track`, `depends`, `sync`, release writes, the sweep `finish` of a release claim runs, and `ledger migrate` hold the fork's lock (`fork-locks/<owner>/<name>.lock`). `sync` also holds the fork's sync lock (`sync-locks/<owner>%2F<name>.lock`) for its whole run, network included; only another `sync` of the fork waits on it. A command waits up to one minute, with pauses from 20 ms doubling to 2 s, with jitter, only for another that holds the same lock. The `state.json` write takes `state.lock`, also with a one-minute wait. Sighting and hook-session locks wait one second, with pauses from 20 ms to 200 ms.
-- Each lock is the OS advisory lock on its file and ends with its process, also on SIGKILL. Never remove a lock file: a held lock belongs to a running process.
-- When the wait runs out, the command exits `3`:
+- `start` and `finish` hold their branch's lock (`branch-locks/<owner>%2F<name>/<workspace>.lock` beside `state.json`), and the fork's lock only while they read the ledger; `track`, `depends`, `sync`, release writes, the sweep `finish` of a release claim runs, and `ledger migrate` hold the fork's lock (`fork-locks/<owner>/<name>.lock`). `sync` also holds the fork's sync lock (`sync-locks/<owner>%2F<name>.lock`) for its whole run, network included; only another `sync` of the fork waits on it. A command waits for a fork's or sync lock up to one minute, with pauses from 20 ms doubling to 2 s, with jitter, only for another that holds the same lock. A `start` or `finish` waits for its branch's lock as for the ledger's locks below, up to fifteen minutes and with the same line: the holder may be waiting that long for the ledger. The `state.json` write takes `state.lock`, also with a one-minute wait. Sighting and hook-session locks wait one second, with pauses from 20 ms to 200 ms.
+- On a fork that shares its ledger, every command that carries the ledger takes `ledger.lock` (beside `state.json`) or the ledger git directory's `knives-transport.lock`: the claim change of `start` and `finish`, the send at the end of every write, `ledger sweep` and its passes, the pull before a decision, and `ledger migrate`. Each waits up to fifteen minutes for each of them (`KNIVES_LEDGER_LOCK_WAIT`, in whole seconds, replaces that), and its first try that finds one held prints one line on stderr before it waits. One wait is shorter: `ledger migrate` pulls while it holds every fork's lock and `state.lock`, so its pull waits up to one minute for each transport lock. Do not run `ledger migrate` of an older knives beside a newer one: they take the locks in opposite orders, and one of them fails after a minute. The line:
 
   ```text
-  another knives command (pid 4242, holding for 73s) is holding <path>; try again in a moment
+  knives: another knives command (pid 4242, `knives ledger sweep`, holding for 45s) is holding <path>; waiting up to 15m for it
   ```
 
-  With no readable pid it says `holder unknown, lock written 73s ago`.
+  A command that prints it is waiting, not hung: let it finish, and do not start it again beside itself. No line does not prove no wait: the line is best-effort, and is lost where knives cannot make the thread that writes it. A wait of zero (`KNIVES_LEDGER_LOCK_WAIT=0`) prints no line and gives up at its first try. A `ledger sweep` that cannot read the registry or a destination tries `ledger.lock` once, only to record that failure, and does not wait.
+- Each lock is the OS advisory lock on its file and ends with its process, also on SIGKILL. Never remove a lock file: a held lock belongs to a running process.
+- When the wait runs out, the command exits `3` (a pull before a decision instead reports it among that command's problems):
+
+  ```text
+  another knives command (pid 4242, `knives finish feat/x`, holding for 73s) is holding <path>; waited 15m for it; try again in a moment
+  ```
+
+  The holder's command words appear where its knives writes them into the lock file; an older knives writes its pid alone. With no readable pid it says `holder unknown, lock written 73s ago`. The wait reads `15m` after a branch's or a ledger lock's fifteen minutes, `1m` after a fork's, sync or `state.lock`'s minute.
 - If the claim changed while a command ran (an older knives, or a hand edit), the save writes nothing to `state.json` and exits `3`; the workspace and the ledger event stay. Run `knives status` before you retry.
 - A knives older than the fork locks takes only `state.lock`. Do not run it beside this one.
 
