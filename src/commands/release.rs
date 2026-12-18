@@ -21,7 +21,8 @@ use crate::consumer_pins::{
     ConsumerHeadMemo, ConsumerPinSource, scan_consumer_for, scan_consumer_slug_with_heads,
 };
 use crate::detect::{
-    BookmarkTips, Finding, FindingKind, ReleaseParent, Subject, release_parents, stale_parents,
+    BookmarkTips, Finding, FindingKind, RebaseOutcome, ReleaseParent, Subject, release_parents,
+    stale_parents,
 };
 use crate::ids::{
     BookmarkRef, BranchName, CommitId, ReleaseScheme, RemoteName, RepoName, is_our_dated_cut,
@@ -5315,6 +5316,42 @@ impl CutSubject<'_> {
         }
     }
 
+    /// [`Self::member_lines`] at `paths` alone (repository-internal,
+    /// `/`-separated).
+    fn member_lines_at(
+        &self,
+        (repo, label): (&Repo, &str),
+        (fork_point, tip): (&CommitId, &CommitId),
+        paths: &[String],
+    ) -> anyhow::Result<MemberLines> {
+        match self {
+            Self::Candidate(candidate) => {
+                Ok(candidate.member_lines_at(label, (fork_point, tip), paths)?)
+            }
+            Self::Committed(cut) | Self::Adopted(cut) => {
+                Ok(repo.member_lines_at(label, (fork_point, tip), (cut, paths))?)
+            }
+        }
+    }
+
+    /// What `git merge-tree --write-tree --merge-base=<base> <subject>
+    /// <revision>` makes of the net change `revision` makes from `base`,
+    /// with the subject's own `.gitattributes` and git's rename detection
+    /// ([`jj::Repo::git_replay_outcome`]): [`RebaseOutcome::Empty`] where the
+    /// merged tree is the subject's own, so the subject holds that change.
+    fn git_replay_outcome(
+        &self,
+        repo: &Repo,
+        (base, revision): (&CommitId, &CommitId),
+    ) -> anyhow::Result<RebaseOutcome> {
+        match self {
+            Self::Candidate(candidate) => Ok(candidate.git_replay_outcome(revision, base)?),
+            Self::Committed(cut) | Self::Adopted(cut) => {
+                Ok(repo.git_replay_outcome(revision, base, cut)?)
+            }
+        }
+    }
+
     fn changed_files_since(
         &mut self,
         repo: &Path,
@@ -5613,7 +5650,8 @@ fn unpinned_member_base(
 }
 
 /// How many commits of a member's first-parent line are read for the
-/// release it was built on ([`built_on_release`]).
+/// release it was built on ([`built_on_release`], the audit's). A walk that
+/// runs out gives the ordinary base.
 const MOST_LINE_STEPS: usize = 10_000;
 
 /// The release the member at `tip` was built on: the newest commit of its
@@ -6336,6 +6374,18 @@ pub struct CompositionCheck {
     pub unread: Vec<UnreadMember>,
     /// Evidence lines for members read through a proven stand-in.
     pub stand_ins: Vec<String>,
+    /// One line for each recorded member whose lines the subject lacks by
+    /// their reading but whose own change, from the base the gate reads it
+    /// from, replays onto the subject with no change
+    /// ([`CutSubject::git_replay_outcome`]), for the cut to print: the
+    /// subject holds its change, so it is carried.
+    pub replayed: Vec<String>,
+    /// One line for each recorded member whose lost lines a member of the
+    /// release being checked replaced by a commit of its own, naming both
+    /// and the recorded write that commit sits on
+    /// ([`read_carried_rewrites`]), for the cut to print: those lines are
+    /// carried.
+    pub rewritten: Vec<String>,
     /// Typed evidence for every qualified reference or structural fallback.
     pub supersessions: SupersessionEvidence,
     /// The recorded members that the subject lacks a line of, that no member
@@ -7215,10 +7265,18 @@ pub struct CompositionDelta<'a> {
 /// a reading, as at knives 5.1.0 (spec R6): the trunk carries it, and this
 /// subject does not; one that is such a member is read as any member is, so
 /// a kept member that upstream merged after the base stays carried. Every
-/// other member is read from its fork point with the trunk
-/// ([`Repo::change_base`]). One that lacks a line, that no member of the
-/// release being checked is, stands for as a rewrite or holds in its
-/// history, and that an edit that composes the release afresh left out
+/// other member is read from the base the gate reads its own change from
+/// ([`gate_member_base`]): its fork point with the trunk
+/// ([`Repo::change_base`]) or its Historical pin, even where it is built on
+/// an earlier recorded write, whose lines it then holds: no evidence below
+/// narrows that base, so the lines it carries from that write stay its to
+/// hold. One whose lines the subject lacks, but whose own change from that
+/// base replays onto the subject with no change, is carried: the subject
+/// holds its change ([`CutSubject::git_replay_outcome`],
+/// [`CompositionCheck::replayed`]). One that lacks a
+/// line, that no member of the release being checked is, stands for as a
+/// rewrite or holds in its history, and that an edit that composes the
+/// release afresh left out
 /// ([`CompositionBaseline::left_out`]) is a drop ([`ledger_drop`],
 /// [`CompositionCheck::removed`]): it is not read against a write that
 /// lists it, and `--allow-drop` states it. Where whether that write left it
@@ -7232,7 +7290,15 @@ pub struct CompositionDelta<'a> {
 /// forward, and a line it held that the subject lacks still drops the
 /// member. Ancestry through another parent never stands in for that
 /// reading ([`reaches_any`]), and a member that brings the member back ends
-/// its drop without carrying any of its lines.
+/// its drop without carrying any of its lines. A line that the reading
+/// still lacks after that is carried only where a member of the release
+/// being checked replaced that very line by a commit of its own, on a
+/// recorded write that holds the recorded member, and the subject holds
+/// that member's replacement ([`read_carried_rewrites`]). A line that no
+/// member's commit replaced so, as where a merge's resolution wrote it
+/// away, a member stacked on the recorded member dropped it, or a commit
+/// changed the same text at another occurrence, or whose replacement the
+/// subject does not hold, still drops the member.
 /// A member that lacks a line where this repository does not hold that
 /// write, and that write is not the newest one, is unread
 /// ([`CompositionCheck::unread`]) unless the stand-in rule proves its
@@ -7291,6 +7357,7 @@ pub fn uncarried_recorded_members(
                 || !successors.contains(&repo.change_id_of(member.as_str())?)))
     })?;
     check.supersessions.extend_writes(qualified);
+    let mut evidence = RewriteEvidence::of(repo, delta.baseline, delta.parents);
     for member in delta.baseline.members().chain(&additional) {
         if delta.parents.contains(member) {
             continue;
@@ -7322,18 +7389,11 @@ pub fn uncarried_recorded_members(
             check.dropped.push(recorded_member(member, delta.tips));
             continue;
         }
-        // The guard leaves a member that the trunk does not contain, whose
-        // base is its fork point with the trunk, and a member of the release
-        // being checked that the trunk took in after the base, whose base is
-        // where the trunk took it in ([`Repo::release_base`]).
-        let ordinary = repo.unpinned_member_base(member, delta.trunk, delta.parents)?;
-        let base = delta
-            .pins
-            .member_base(repo, (member, delta.trunk), &ordinary)?
-            .unwrap_or(ordinary);
+        let base = gate_member_base(repo, delta, member)?;
         let recorded = recorded_member(member, delta.tips);
-        let lines = subject.member_lines(repo, &recorded.name, (&base, member))?;
-        let (recorded, lines) = if lines.reading == Reading::Missing {
+        let mut lines = subject.member_lines(repo, &recorded.name, (&base, member))?;
+        carry_replayed((repo, &*subject), (member, &base), &mut lines, &mut check)?;
+        let (recorded, mut lines) = if lines.reading == Reading::Missing {
             let read = (recorded, lines);
             let at = (member, &base);
             match read_lacking_member((repo, delta), at, read, &mut check)? {
@@ -7343,6 +7403,14 @@ pub fn uncarried_recorded_members(
         } else {
             (recorded, lines)
         };
+        if lines.reading == Reading::Missing {
+            read_carried_rewrites(
+                (repo, &*subject, delta),
+                (member, &base),
+                (&recorded, &mut lines),
+                (&mut evidence, &mut check.rewritten),
+            )?;
+        }
         if let Some(twin) = excusing_twin(repo, (member, &lines), delta)? {
             check.twins.push((recorded.name, twin));
             check.held.push(member.clone());
@@ -7357,6 +7425,345 @@ pub fn uncarried_recorded_members(
         check.members.push(lines);
     }
     Ok(check)
+}
+
+/// Carry every lost entry of `lines`, the reading of the recorded member at
+/// `member` from `base`, where `git merge-tree --write-tree
+/// --merge-base=<base> <subject> <member>` is clean and gives the subject's
+/// own tree: the subject holds that change, whatever its lines read
+/// ([`CutSubject::git_replay_outcome`]). A conflict git reports, by a merge
+/// driver or `binary` in the subject's `.gitattributes` included, is never
+/// read as empty, and a rename git finds counts as git counts it.
+/// `check` then gets the line the cut prints ([`CompositionCheck::replayed`]).
+fn carry_replayed(
+    (repo, subject): (&Repo, &CutSubject<'_>),
+    (member, base): (&CommitId, &CommitId),
+    lines: &mut MemberLines,
+    check: &mut CompositionCheck,
+) -> anyhow::Result<()> {
+    if lines.reading != Reading::Missing
+        || subject.git_replay_outcome(repo, (base, member))? != RebaseOutcome::Empty
+    {
+        return Ok(());
+    }
+    let replayed = lines.clone();
+    lines.carry_forward(&replayed);
+    check.replayed.push(format!(
+        "  {}: carried: its own change from {} replays onto this cut with no change",
+        inline_human_text(&lines.label),
+        inline_human_text(base.short()),
+    ));
+    Ok(())
+}
+
+/// The base that the composition gate reads the own change of `member`, a
+/// commit this repository holds, from: its fork point with the trunk, or,
+/// for a member of the release being checked that the trunk took in after
+/// the base, where the trunk took it in ([`Repo::unpinned_member_base`]);
+/// or the base a Historical record pins it to ([`Pins::member_base`]). A
+/// recorded member built on an earlier recorded write is read from here
+/// too, never from that write: the write's own record may no longer list
+/// the members whose lines it holds, so the lines it carries are the
+/// member's to hold. A member of the release being checked has its own
+/// commits past this base too ([`read_carried_rewrites`]): no other base
+/// is ever chosen for a member.
+///
+/// [`Pins::member_base`]: crate::release_pins::Pins::member_base
+fn gate_member_base(
+    repo: &Repo,
+    delta: &CompositionDelta<'_>,
+    member: &CommitId,
+) -> anyhow::Result<CommitId> {
+    let ordinary = repo.unpinned_member_base(member, delta.trunk, delta.parents)?;
+    Ok(delta
+        .pins
+        .member_base(repo, (member, delta.trunk), &ordinary)?
+        .unwrap_or(ordinary))
+}
+
+/// The recorded writes of the series that this repository holds
+/// ([`CompositionBaseline::writes`]), newest first, with the members each
+/// lists; the subject's parents it holds; and, read the first time a
+/// recorded member's lost line asks for them ([`read_carried_rewrites`]):
+/// the commits of each member of the release being checked that sit on
+/// those writes ([`Repo::commits_on_writes`]), each candidate's descendants
+/// within the subject's history, and whether the subject holds each
+/// candidate's whole change. These depend on no recorded member, so each is
+/// read once a gate.
+struct RewriteEvidence {
+    written: Vec<CommitId>,
+    listed: Vec<Vec<CommitId>>,
+    heads: Vec<CommitId>,
+    candidates: Option<Vec<(CommitId, Vec<jj::CommitOnWrite>)>>,
+    later: HashMap<CommitId, Vec<CommitId>>,
+    whole: HashMap<CommitId, bool>,
+}
+
+impl RewriteEvidence {
+    fn of(repo: &Repo, baseline: &CompositionBaseline<'_>, parents: &[CommitId]) -> Self {
+        let (written, listed) = baseline
+            .writes
+            .iter()
+            .filter_map(|write| {
+                let commit = repo.resolve_commit(write.commit.as_str()).ok()?;
+                Some((commit, write.members.clone()))
+            })
+            .unzip();
+        Self {
+            written,
+            listed,
+            heads: parents
+                .iter()
+                .filter_map(|parent| repo.resolve_commit(parent.as_str()).ok())
+                .collect(),
+            candidates: None,
+            later: HashMap::new(),
+            whole: HashMap::new(),
+        }
+    }
+
+    /// The commits that descend from `commit` within the subject's history,
+    /// every parent of every merge counted ([`Repo::descendants_within`]).
+    fn later(&mut self, repo: &Repo, commit: &CommitId) -> anyhow::Result<Vec<CommitId>> {
+        if let Some(later) = self.later.get(commit) {
+            return Ok(later.clone());
+        }
+        let later = repo.descendants_within(commit, &self.heads)?;
+        self.later.insert(commit.clone(), later.clone());
+        Ok(later)
+    }
+
+    /// Whether the subject holds the whole change of `on`'s commit, from its
+    /// parent to it, at every path that commit touched: that change, read
+    /// afresh, lacks nothing against the subject, nor against each commit
+    /// that descends from it within the subject's history and changes one
+    /// of those paths, a merge included; and no line of it is held only by
+    /// its words ([`MemberLines::held_by_words`]), as one a later commit
+    /// turned into a comment: such a line is not held.
+    fn whole_change_held(
+        &mut self,
+        (repo, subject): (&Repo, &CutSubject<'_>),
+        on: &jj::CommitOnWrite,
+        name: &str,
+    ) -> anyhow::Result<bool> {
+        if let Some(held) = self.whole.get(&on.commit) {
+            return Ok(*held);
+        }
+        let wholly =
+            |reading: &MemberLines| reading.lost.is_empty() && reading.held_by_words.is_empty();
+        let touched = repo.changed_paths(&on.parent, &on.commit)?;
+        let change = (&on.parent, &on.commit);
+        let mut held = wholly(&subject.member_lines_at((repo, name), change, &touched)?);
+        if held {
+            let later = self.later(repo, &on.commit)?;
+            for newer in repo.touching(&later, &touched)? {
+                if !wholly(&repo.member_lines_at(name, change, (&newer, &touched))?) {
+                    held = false;
+                    break;
+                }
+            }
+        }
+        self.whole.insert(on.commit.clone(), held);
+        Ok(held)
+    }
+}
+
+/// Judge each line of `lines`, the reading against the subject of the
+/// recorded member at `member` from `base`, that a member of the release
+/// being checked replaced by a commit of its own, by that commit.
+///
+/// The candidates are each member's own commits
+/// ([`CompositionDelta::members`], [`Repo::commits_on_writes`]): each with
+/// one parent, past the base the gate reads that member from
+/// ([`gate_member_base`]) and the trunk, through any parent of any merge,
+/// whose parent holds a recorded write of the series that holds the
+/// recorded member, the recorded member an ancestor of that write and not
+/// that write. A merge is never one, since its change is its resolution,
+/// and nor is a commit that a recorded write in that member's own history
+/// already holds, as another member's commit in an older cut the member is
+/// built on: that commit is the write's, not the member's. The paths read
+/// are those of lines still lost where that parent holds a regular file and
+/// the commit another value ([`Repo::changed_file_paths`]), so a parent that
+/// holds the path as a symlink, a submodule, a conflict or nothing shows
+/// nothing held.
+///
+/// Such a commit is evidence where the subject holds its whole change
+/// ([`RewriteEvidence::whole_change_held`]): its own change, from its
+/// parent to it, at every path it touched, read afresh, lacks nothing
+/// against the subject nor against any commit that descends from it within
+/// the subject's history and changes one of those paths, through any parent
+/// of a merge, and holds none of its lines only by their words. So a move or
+/// a rename whose destination the subject lacks, or that a later commit
+/// undid or turned into a comment, carries nothing. Then the recorded
+/// member's reading against that parent holds the line, and its readings
+/// lack it against the commit, against every commit that descends from it
+/// within the subject's history and changes the path, a merge included,
+/// against each recorded write that holds the commit, and, where a recorded
+/// write held the commit, against each newer recorded write that lists the
+/// recorded member and does not hold the commit: the commit took the line
+/// away and nothing on any way to the subject put it back, and a later
+/// recorded write that holds the line again, as a cut that dropped the
+/// commit's member and restored the line, overrules the commit. None of
+/// this reads a merge's parent order, nor which of its ancestors the
+/// subject also lists as parents.
+///
+/// The line is then carried forward, and `rewritten` gets one line for each
+/// such commit that carried anything, naming the recorded member, the
+/// count of its lines that commit carried, the first member, in the order
+/// of the release being checked, whose history holds the commit, the commit
+/// itself, and the recorded write the commit's parent holds (of the newest
+/// that hold the recorded member, the first in commit id order).
+///
+/// Nothing else is evidence. A merge's resolution is no member's commit: a
+/// landing made by merging a release with a branch, or a release made by
+/// hand that a later one merges, carries nothing. A commit on the recorded
+/// member itself or on its own commits, as one of a member stacked on it,
+/// sits on no recorded write that holds the recorded member, unless that
+/// member merged such a write first; nor does one on a write that the
+/// recorded member is built on or beside, or on the trunk's own copy of the
+/// same text: the same bytes at another occurrence are no line of the
+/// recorded member's. A replacement the subject does not hold carries
+/// nothing, as where an earlier write recorded that member's line there as
+/// lost with a reason: that reason was given for the member's line, not
+/// for the recorded member's. Each commit is read by its own change, so a
+/// rename split across commits, one deleting the path and a later one
+/// adding the destination, reads as a deletion, and a deletion is
+/// evidence. Some refusals are made on purpose: a commit whose whole change
+/// is not held carries nothing even where only an unrelated part of it is
+/// gone, a commit whose replacement a later commit of the same member
+/// changed again carries nothing, and where the line reading of the
+/// commit's own change misses its replacement, as another change beside it
+/// can make it do, nothing is carried either: a person reads such a line,
+/// with `--allow-loss`. A line of a fix by hand that a member's own commits
+/// change keeps its own rule, a loss that needs a reason ([`fix_findings`]).
+fn read_carried_rewrites(
+    (repo, subject, delta): (&Repo, &CutSubject<'_>, &CompositionDelta<'_>),
+    (member, base): (&CommitId, &CommitId),
+    (recorded, lines): (&RecordedMember, &mut MemberLines),
+    (evidence, rewritten): (&mut RewriteEvidence, &mut Vec<String>),
+) -> anyhow::Result<()> {
+    if evidence.candidates.is_none() {
+        let mut candidates = Vec::new();
+        for rewriter in delta.members {
+            if repo.resolve_commit(rewriter.as_str()).is_err() {
+                continue;
+            }
+            let bases = [
+                gate_member_base(repo, delta, rewriter)?,
+                delta.trunk.clone(),
+            ];
+            let on = repo.commits_on_writes(&evidence.written, (&bases, rewriter))?;
+            candidates.push((rewriter.clone(), on));
+        }
+        evidence.candidates = Some(candidates);
+    }
+    let candidates = evidence.candidates.take().unwrap_or_default();
+    let mut read = HashSet::new();
+    let mut result = Ok(());
+    'members: for (rewriter, commits) in &candidates {
+        let name = recorded_member_name(rewriter, delta.tips);
+        for on in commits {
+            if !read.insert(on.commit.clone()) {
+                continue;
+            }
+            let lost: Vec<String> = lines
+                .lost
+                .iter()
+                .filter(|lost| !lost.carried_forward && lost.rewritable())
+                .map(|lost| lost.path.as_str())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            if lost.is_empty() {
+                break 'members;
+            }
+            match carry_one_rewrite(
+                (repo, subject, &mut *evidence),
+                (member, base, &name),
+                on,
+                (lines, &lost),
+            ) {
+                Ok(Some((count, write))) if count > 0 => rewritten.push(format!(
+                    "  {}: {count} line(s) carried as rewritten by {}, whose own commit {} on {} \
+                     deleted or replaced them",
+                    inline_human_text(&recorded.name),
+                    inline_human_text(&name),
+                    inline_human_text(on.commit.short()),
+                    inline_human_text(write.short()),
+                )),
+                Ok(_) => {}
+                Err(error) => {
+                    result = Err(error);
+                    break 'members;
+                }
+            }
+        }
+    }
+    evidence.candidates = Some(candidates);
+    result
+}
+
+/// Carry forward each line of `lines` at `lost`, the paths of its lines
+/// still lost, that `on`, a commit of the member `name`'s history on a
+/// recorded write, replaced, by the rule of [`read_carried_rewrites`]; the
+/// count it carried forward, with the recorded write the commit's parent
+/// holds that holds the recorded member at `member`, or `None` where the
+/// commit is no evidence for it.
+fn carry_one_rewrite(
+    (repo, subject, evidence): (&Repo, &CutSubject<'_>, &mut RewriteEvidence),
+    (member, base, name): (&CommitId, &CommitId, &str),
+    on: &jj::CommitOnWrite,
+    (lines, lost): (&mut MemberLines, &[String]),
+) -> anyhow::Result<Option<(usize, CommitId)>> {
+    let mut holder = None;
+    for write in &on.writes {
+        if write != member && repo.is_ancestor(member, write)? {
+            holder = Some(write.clone());
+            break;
+        }
+    }
+    let Some(write) = holder else {
+        return Ok(None);
+    };
+    let paths = repo.changed_file_paths(&on.parent, &on.commit, lost)?;
+    if paths.is_empty() || !evidence.whole_change_held((repo, subject), on, name)? {
+        return Ok(None);
+    }
+    let later = evidence.later(repo, &on.commit)?;
+    let read_at =
+        |version: &CommitId| repo.member_lines_at(&lines.label, (base, member), (version, &paths));
+    let held = read_at(&on.parent)?;
+    let mut tips = vec![read_at(&on.commit)?];
+    for newer in repo.touching(&later, &paths)? {
+        tips.push(read_at(&newer)?);
+    }
+    let mut oldest_holding = None;
+    for (index, written) in evidence.written.iter().enumerate() {
+        if written != &on.commit && repo.is_ancestor(&on.commit, written)? {
+            tips.push(read_at(written)?);
+            oldest_holding = Some(index);
+        }
+    }
+    // The writes are newest first: each write newer than one that held the
+    // commit, that lists the recorded member and does not hold the commit,
+    // dropped it, and where it holds the line the commit carries nothing.
+    for (index, written) in evidence
+        .written
+        .iter()
+        .enumerate()
+        .take(oldest_holding.unwrap_or(0))
+    {
+        let listed = evidence
+            .listed
+            .get(index)
+            .is_some_and(|members| members.contains(member));
+        if listed && !repo.is_ancestor(&on.commit, written)? {
+            tips.push(read_at(written)?);
+        }
+    }
+    let tips: Vec<&MemberLines> = tips.iter().collect();
+    Ok(Some((lines.carry_forward_rewritten((&held, &tips)), write)))
 }
 
 /// The existing file-by-file fix check, shared with writers that separately
@@ -7397,9 +7804,11 @@ pub fn uncarried_recorded_fixes(
 /// left out, is a drop, read against no write that lists it
 /// ([`ledger_drop`], [`CompositionCheck::removed`]); where whether a write
 /// left it out needs a commit this repository does not hold, nothing proves
-/// the drop ([`CompositionCheck::unproven`]). That is asked first: a drop is
-/// read from the members of the release being checked and from the writes'
-/// events, never from the subject's lines. A line of any other member, one
+/// the drop ([`CompositionCheck::unproven`]). That is asked before any other
+/// reading here: a drop is read from the members of the release being
+/// checked and from the writes' events, never from the subject's lines. Only
+/// the replay runs before this ([`carry_replayed`]): a member whose own
+/// change the subject holds is never asked. A line of any other member, one
 /// that a member of that release brings back among them, that the newest
 /// recorded write that lists it already lacked is that write's, carried
 /// forward, as the audit carries it ([`audit_cut`]): a subject is held to
@@ -7890,8 +8299,11 @@ fn excusing_twin(
 /// member's own commits change as a lost line of that member, named as the
 /// gate names a recorded member by `tips` ([`recorded_member`]): no drop,
 /// refused unless `--allow-loss` gives the reason
-/// ([`CompositionCheck::lost`]), as a line of another member that a
-/// member's own commits change is.
+/// ([`CompositionCheck::lost`]), whatever base the member is built on: a
+/// fix by hand is a person's resolution that no member's change records,
+/// so the rule that carries a recorded member's line that a member of the
+/// release rewrote by its own change ([`read_carried_rewrites`]) does not
+/// carry a line of the fix.
 fn fix_findings(
     (repo, subject): (&Repo, &mut impl jj::CompositionTree),
     (fix, members): (&AdoptedFix, &[(String, CommitId)]),

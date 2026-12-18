@@ -2409,7 +2409,7 @@ impl Repo {
 
     /// The net change `revision` makes from `base`, where its own change
     /// starts (spec R6, [`Self::release_base`]), replayed onto `target`, with
-    /// a release log the target holds as a union left out ([`replayed_tree`]).
+    /// a release log the target holds as a union left out ([`replay_outcome`]).
     ///
     /// `--carries` and `--census` read a revision that a release does not
     /// reach this way ([`crate::carriage::check`]). One that the release
@@ -2418,10 +2418,7 @@ impl Repo {
     /// line next to the revision's, though no line of the revision is
     /// missing. The caller passes a revision that the target does not reach,
     /// and [`Self::release_base`] then gives a base that does not descend
-    /// from it, so the change from `base` never runs backwards. A conflict
-    /// counts only at a path of the revision's change: one the target holds
-    /// elsewhere is not the revision's, and the replay carries it along
-    /// unchanged.
+    /// from it, so the change from `base` never runs backwards.
     pub fn base_replay_outcome(
         &self,
         revision: &CommitId,
@@ -2431,30 +2428,83 @@ impl Repo {
         let base = self.commit(base.as_str())?;
         let revision = self.commit(revision.as_str())?;
         let target = self.commit(target.as_str())?;
-        let mut changed = Vec::new();
-        for entry in collect_stream(
-            base.tree()
-                .diff_stream(&revision.tree(), &EverythingMatcher),
-        ) {
-            entry.values.map_err(|error| store_error(&error))?;
-            changed.push(entry.path.as_internal_file_string().to_owned());
-        }
         let mut tx = self.repo.start_transaction();
-        let tree = replayed_tree(&base.tree(), revision.tree(), &target.tree())?;
-        let replayed = replayed_commit(&mut tx, (base.id(), tree), target.id())?;
-        let conflicted = conflicted_paths(&replayed.tree())?
-            .iter()
-            .any(|path| changed.contains(path));
-        let outcome = if conflicted {
-            RebaseOutcome::Conflicted
-        } else if block_on(replayed.is_empty(tx.repo())).map_err(|error| store_error(&error))? {
-            RebaseOutcome::Empty
-        } else {
-            RebaseOutcome::CleanNonEmpty
-        };
+        let outcome = replay_outcome(&mut tx, (&base, &revision), &target);
         // Dropped, never committed: the probe leaves no trace in the op log.
         drop(tx);
-        Ok(outcome)
+        outcome
+    }
+
+    /// What `git merge-tree --write-tree --merge-base=<base> <target>
+    /// <revision>` makes of the net change `revision` makes from `base`,
+    /// run in the git repository jj keeps its objects in, with the target's
+    /// own `.gitattributes` as the attributes (`--attr-source`), so a merge
+    /// driver or `binary` there and git's rename detection count as git
+    /// counts them: [`RebaseOutcome::Conflicted`] where git reports a
+    /// conflict, [`RebaseOutcome::Empty`] where the merged tree is the
+    /// target's own, else [`RebaseOutcome::CleanNonEmpty`]. The composition
+    /// gate reads a recorded member whose own lines a subject lacks this
+    /// way, from the base it reads those lines from: where the replay is
+    /// empty, the subject holds the member's change
+    /// (`release::uncarried_recorded_members`). A commit jj wrote in a
+    /// transaction it has not committed, as a cut's candidate, is in that
+    /// repository already, so git reads it as any other.
+    pub fn git_replay_outcome(
+        &self,
+        revision: &CommitId,
+        base: &CommitId,
+        target: &CommitId,
+    ) -> Result<RebaseOutcome, JjError> {
+        let failed = |detail: String| JjError::Process {
+            program: "git merge-tree".to_owned(),
+            detail,
+        };
+        let backend = self
+            .repo
+            .store()
+            .backend_impl::<jj_lib::git_backend::GitBackend>()
+            .ok_or_else(|| failed("this repository keeps no git objects".to_owned()))?;
+        let git = |args: &[&str]| {
+            crate::bind::git_command()
+                .arg("--git-dir")
+                .arg(backend.git_repo_path())
+                .args(args)
+                .output()
+                .map_err(|error| failed(error.to_string()))
+        };
+        let tree = git(&[
+            "rev-parse",
+            "--verify",
+            &format!("{}^{{tree}}", target.as_str()),
+        ])?;
+        if !tree.status.success() {
+            return Err(failed(String::from_utf8_lossy(&tree.stderr).into_owned()));
+        }
+        let merged = git(&[
+            &format!("--attr-source={}", target.as_str()),
+            "merge-tree",
+            "--write-tree",
+            "--no-messages",
+            &format!("--merge-base={}", base.as_str()),
+            target.as_str(),
+            revision.as_str(),
+        ])?;
+        let first_line = |bytes: &[u8]| {
+            String::from_utf8_lossy(bytes)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
+        };
+        match merged.status.code() {
+            Some(0) if first_line(&merged.stdout) == first_line(&tree.stdout) => {
+                Ok(RebaseOutcome::Empty)
+            }
+            Some(0) => Ok(RebaseOutcome::CleanNonEmpty),
+            Some(1) => Ok(RebaseOutcome::Conflicted),
+            _ => Err(failed(String::from_utf8_lossy(&merged.stderr).into_owned())),
+        }
     }
 
     /// The commits of `target` that `revision` does not reach and that
@@ -2816,6 +2866,191 @@ impl Repo {
             }
         }
         Ok(false)
+    }
+
+    /// The paths of `paths` (repository-internal, `/`-separated) where the
+    /// tree of `left` holds a regular file, resolved, and the tree of
+    /// `right` holds another value, in the order given: where `left` is a
+    /// commit's parent and `right` that commit, the paths whose content or
+    /// executable bit the commit changed, or that it deleted or made
+    /// something other than a regular file.
+    pub fn changed_file_paths(
+        &self,
+        left: &CommitId,
+        right: &CommitId,
+        paths: &[String],
+    ) -> Result<Vec<String>, JjError> {
+        let (left, right) = (
+            self.commit(left.as_str())?.tree(),
+            self.commit(right.as_str())?.tree(),
+        );
+        let mut changed = Vec::new();
+        for path in paths {
+            let internal = internal_path(path)?;
+            let value = |tree: &MergedTree| {
+                block_on(tree.path_value(internal)).map_err(|error| store_error(&error))
+            };
+            let held = value(&left)?;
+            if matches!(held.as_resolved(), Some(Some(TreeValue::File { .. })))
+                && held != value(&right)?
+            {
+                changed.push(path.clone());
+            }
+        }
+        Ok(changed)
+    }
+
+    /// The paths (repository-internal, `/`-separated) where the trees of
+    /// `left` and `right` hold different values, read with no copy records:
+    /// where `left` is a commit's parent and `right` that commit, every path
+    /// the commit touched, added, changed or deleted.
+    pub fn changed_paths(&self, left: &CommitId, right: &CommitId) -> Result<Vec<String>, JjError> {
+        let (left, right) = (
+            self.commit(left.as_str())?.tree(),
+            self.commit(right.as_str())?.tree(),
+        );
+        let mut changed = Vec::new();
+        for entry in collect_stream(left.diff_stream(&right, &EverythingMatcher)) {
+            entry.values.map_err(|error| store_error(&error))?;
+            changed.push(entry.path.as_internal_file_string().to_owned());
+        }
+        Ok(changed)
+    }
+
+    /// Each commit of `bases..tip` with one parent that descends from one of
+    /// `writes` and that no one of `writes` in `tip`'s history holds, each
+    /// with that parent and the newest of `writes` that the parent holds:
+    /// those of them that no other of them the parent holds descends from, in
+    /// commit id order. A merge is left out, and so is a commit below every
+    /// one of `writes`; a commit that came in through any parent of a merge is
+    /// read as one on its first. Where `tip` is a member, `writes` the
+    /// series' recorded writes and `bases` its own base and the trunk, these
+    /// are that member's own commits on a recorded write: a commit that a
+    /// recorded write in its history already holds, as another member's
+    /// commit that an older cut it is built on held, is that write's, not
+    /// the member's. The rewrite credit reads only these
+    /// (`release::read_carried_rewrites`).
+    pub fn commits_on_writes(
+        &self,
+        writes: &[CommitId],
+        (bases, tip): (&[CommitId], &CommitId),
+    ) -> Result<Vec<CommitOnWrite>, JjError> {
+        if writes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let resolve = |commits: &[CommitId]| -> Result<Vec<JjCommitId>, JjError> {
+            commits
+                .iter()
+                .map(|commit| Ok(self.commit(commit.as_str())?.id().clone()))
+                .collect()
+        };
+        let (written, bases) = (resolve(writes)?, resolve(bases)?);
+        let head = ResolvedRevsetExpression::commit(self.commit(tip.as_str())?.id().clone());
+        let written_set = ResolvedRevsetExpression::commits(written.clone());
+        let held_in_history = written_set.intersection(&head.ancestors()).ancestors();
+        let on_writes = written_set
+            .dag_range_to(&head)
+            .intersection(&ResolvedRevsetExpression::commits(bases).range(&head))
+            .minus(&held_in_history);
+        let store = self.repo.store();
+        let mut found = Vec::new();
+        for id in self.revset_ids(on_writes, tip.as_str())? {
+            let commit = store.get_commit(&id).map_err(|error| store_error(&error))?;
+            let [parent] = commit.parent_ids() else {
+                continue;
+            };
+            let parent_writes = ResolvedRevsetExpression::commits(written.clone())
+                .intersection(&ResolvedRevsetExpression::commit(parent.clone()).ancestors())
+                .heads();
+            let mut newest: Vec<CommitId> = self
+                .revset_ids(parent_writes, &parent.hex())?
+                .iter()
+                .map(commit_id)
+                .collect();
+            newest.sort();
+            found.push(CommitOnWrite {
+                commit: commit_id(&id),
+                parent: commit_id(parent),
+                writes: newest,
+            });
+        }
+        found.sort_by(|left, right| left.commit.cmp(&right.commit));
+        Ok(found)
+    }
+
+    /// The commits that descend from `commit` and that one of `heads` holds,
+    /// `commit` itself left out, in commit id order: every way from
+    /// `commit` to a subject whose parents are `heads`, through each parent
+    /// of every merge.
+    pub fn descendants_within(
+        &self,
+        commit: &CommitId,
+        heads: &[CommitId],
+    ) -> Result<Vec<CommitId>, JjError> {
+        let from = self.commit(commit.as_str())?.id().clone();
+        let heads: Vec<JjCommitId> = heads
+            .iter()
+            .map(|head| Ok(self.commit(head.as_str())?.id().clone()))
+            .collect::<Result<_, JjError>>()?;
+        let within = ResolvedRevsetExpression::commit(from.clone())
+            .descendants()
+            .intersection(&ResolvedRevsetExpression::commits(heads).ancestors())
+            .minus(&ResolvedRevsetExpression::commit(from));
+        let mut found: Vec<CommitId> = self
+            .revset_ids(within, commit.as_str())?
+            .iter()
+            .map(commit_id)
+            .collect();
+        found.sort();
+        Ok(found)
+    }
+
+    /// The commits of `commits` that change one of `paths`
+    /// (repository-internal, `/`-separated): whose tree holds there a value
+    /// that at least one of its parents' trees does not, in the order given.
+    /// A commit that holds at every one of `paths` what each of its parents
+    /// holds is left out: it shows nothing that a parent does not.
+    pub fn touching(
+        &self,
+        commits: &[CommitId],
+        paths: &[String],
+    ) -> Result<Vec<CommitId>, JjError> {
+        let internal: Vec<&RepoPath> = paths
+            .iter()
+            .map(|path| internal_path(path))
+            .collect::<Result<_, _>>()?;
+        let store = self.repo.store();
+        let mut found = Vec::new();
+        for commit in commits {
+            let jj = self.commit(commit.as_str())?;
+            let tree = jj.tree();
+            let parents: Vec<MergedTree> = jj
+                .parent_ids()
+                .iter()
+                .map(|parent| {
+                    store
+                        .get_commit(parent)
+                        .map(|parent| parent.tree())
+                        .map_err(|error| store_error(&error))
+                })
+                .collect::<Result<_, _>>()?;
+            let mut touches = false;
+            'paths: for path in &internal {
+                let value = block_on(tree.path_value(path)).map_err(|error| store_error(&error))?;
+                for parent in &parents {
+                    if block_on(parent.path_value(path)).map_err(|error| store_error(&error))?
+                        != value
+                    {
+                        touches = true;
+                        break 'paths;
+                    }
+                }
+            }
+            if touches {
+                found.push(commit.clone());
+            }
+        }
+        Ok(found)
     }
 
     /// [`Self::member_lines`] against `release`, a tree that no published
@@ -3641,10 +3876,14 @@ impl Repo {
     ///
     /// So the fix is carried where no line is lost. Where each lost line is
     /// charged to a member, the fix's lines are lost, each with the members
-    /// it is charged to ([`ReferenceHold::Lost`]), as a line of another
-    /// member that a member's own commits change is lost: `--allow-loss`
-    /// records them. Where a lost line is charged to no member, the fix is
-    /// lacked ([`ReferenceHold::Lacked`]), which no reason records.
+    /// it is charged to ([`ReferenceHold::Lost`]): `--allow-loss` records
+    /// them, whatever base the member is built on. A fix by hand is a
+    /// person's resolution that no member's change records, so the gate's
+    /// rule that carries a recorded member's line that a member of the
+    /// release rewrote by its own change does not carry a line of the fix
+    /// (`release::read_carried_rewrites`). Where a lost line is charged to
+    /// no member, the fix is lacked ([`ReferenceHold::Lacked`]), which no
+    /// reason records.
     fn fix_line_hold(
         &self,
         held: &MergedTreeValue,
@@ -4962,17 +5201,57 @@ impl Repo {
     }
 }
 
+/// The net change `revision` makes from `base`, replayed onto `target` in
+/// `tx`, which the caller drops unwritten, with a release log `target` holds
+/// as a union left out ([`replayed_tree`]): jj's tree merge, which reads no
+/// `.gitattributes` and detects no rename. A conflict counts only at a path
+/// of the revision's change: one the target holds elsewhere is not the
+/// revision's, and the replay carries it along unchanged.
+/// [`RebaseOutcome::Empty`] where the replay leaves `target`'s tree as it
+/// is. `--carries` reads this ([`Repo::base_replay_outcome`]); the
+/// composition gate reads `git merge-tree` itself
+/// ([`Repo::git_replay_outcome`]).
+fn replay_outcome(
+    tx: &mut Transaction,
+    (base, revision): (&jj_lib::commit::Commit, &jj_lib::commit::Commit),
+    target: &jj_lib::commit::Commit,
+) -> Result<RebaseOutcome, JjError> {
+    let mut changed = Vec::new();
+    for entry in collect_stream(
+        base.tree()
+            .diff_stream(&revision.tree(), &EverythingMatcher),
+    ) {
+        entry.values.map_err(|error| store_error(&error))?;
+        changed.push(entry.path.as_internal_file_string().to_owned());
+    }
+    let tree = replayed_tree(&base.tree(), revision.tree(), &target.tree())?;
+    let replayed = replayed_commit(tx, (base.id(), tree), target.id())?;
+    let conflicted = conflicted_paths(&replayed.tree())?
+        .iter()
+        .any(|path| changed.contains(path));
+    Ok(if conflicted {
+        RebaseOutcome::Conflicted
+    } else if block_on(replayed.is_empty(tx.repo())).map_err(|error| store_error(&error))? {
+        RebaseOutcome::Empty
+    } else {
+        RebaseOutcome::CleanNonEmpty
+    })
+}
+
 /// `revision`'s tree, as the synthetic commit of a replay of `base..revision`
 /// onto `target` carries it: every release log whose block `target` already
-/// holds keeps `base`'s content instead.
+/// holds keeps `base`'s content instead, with `revision`'s own executable
+/// bit.
 ///
 /// A union holds a member's block between other members' blocks, so the
 /// member's insertion replayed onto it conflicts where a neighbouring block
 /// ends, although nothing of the member is missing. Where
-/// [`changelog_union::masks`] reads the replay that way, the log carries no
-/// change, and the rest of the member is judged as it always was. Only a log
-/// that is one regular file in all three trees is read; anything else replays
-/// as it is, and a conflict there is the replay's own answer.
+/// [`changelog_union::masks`] reads the replay that way, the log's content
+/// carries no change, and the rest of the member is judged as it always
+/// was. The bit is never masked: a member that sets it replays that change
+/// onto a target that lacks it, as `git merge-tree` reads it. Only a log
+/// that is one regular file in all three trees is read; anything else
+/// replays as it is, and a conflict there is the replay's own answer.
 fn replayed_tree(
     base: &MergedTree,
     revision: MergedTree,
@@ -5002,7 +5281,7 @@ fn replayed_tree(
             &member_content,
             store.merge_options(),
         ) {
-            masked.push((entry.path, values.before));
+            masked.push((entry.path, content_masked(&values.before, &values.after)));
         }
     }
     if masked.is_empty() {
@@ -5013,6 +5292,27 @@ fn replayed_tree(
         builder.set_or_remove(path, value);
     }
     block_on(builder.write_tree()).map_err(|error| store_error(&error))
+}
+
+/// `member`, a resolved regular file, with `base`'s content: a release log
+/// [`replayed_tree`] masks keeps the member's executable bit. Anything else
+/// gives `base` as it is.
+fn content_masked(base: &MergedTreeValue, member: &MergedTreeValue) -> MergedTreeValue {
+    match (base.as_resolved(), member.as_resolved()) {
+        (
+            Some(Some(TreeValue::File { id, .. })),
+            Some(Some(TreeValue::File {
+                executable,
+                copy_id,
+                ..
+            })),
+        ) => Merge::normal(TreeValue::File {
+            id: id.clone(),
+            executable: *executable,
+            copy_id: copy_id.clone(),
+        }),
+        _ => base.clone(),
+    }
 }
 
 /// A scratch child of `base` with `tree`, rebased onto `onto` in `tx`, which
@@ -7591,6 +7891,37 @@ impl Candidate {
         )
     }
 
+    /// [`Self::member_lines`] at `paths` alone (repository-internal,
+    /// `/`-separated), as [`Repo::member_lines_at`] reads a commit.
+    pub fn member_lines_at(
+        &self,
+        label: &str,
+        (fork_point, tip): (&CommitId, &CommitId),
+        paths: &[String],
+    ) -> Result<MemberLines, JjError> {
+        let paths = paths
+            .iter()
+            .map(|path| internal_path(path.as_str()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let matcher = jj_lib::matchers::FilesMatcher::new(paths);
+        self.repo
+            .member_lines_in(label, (fork_point, tip), (&self.commit.tree(), &matcher))
+    }
+
+    /// [`Repo::git_replay_outcome`] with the candidate as the target: what
+    /// `git merge-tree --write-tree --merge-base=<base> <candidate>
+    /// <revision>` makes of the net change `revision` makes from `base`.
+    /// The candidate commit is in jj's git repository though its transaction
+    /// is not committed, so git reads it.
+    pub fn git_replay_outcome(
+        &self,
+        revision: &CommitId,
+        base: &CommitId,
+    ) -> Result<RebaseOutcome, JjError> {
+        self.repo
+            .git_replay_outcome(revision, base, &commit_id(self.commit.id()))
+    }
+
     /// The paths of the change `resolution` holds against `baseline`, the
     /// change [`resolution_changes`] measures, that the candidate does not
     /// carry, replayed onto it in its own scratch transaction
@@ -7643,6 +7974,16 @@ impl Candidate {
         }
         Ok(files)
     }
+}
+
+/// A commit with one parent that sits on a recorded write
+/// ([`Repo::commits_on_writes`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitOnWrite {
+    pub commit: CommitId,
+    pub parent: CommitId,
+    /// The newest of the writes that `parent` holds, in commit id order.
+    pub writes: Vec<CommitId>,
 }
 
 /// The exact signed write an audited cut staged ([`Candidate::stage`]),

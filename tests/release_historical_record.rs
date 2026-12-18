@@ -3073,6 +3073,247 @@ fn historical_one_real_member_is_not_replaced_by_its_own_merge_parents() {
     );
 }
 
+/// How the gate names a member of P1's cut whose lost lines a member of the
+/// record rewrote, as the record prints it: `count` lines, carried as
+/// rewritten by `rewriter`, both named by their local bookmarks.
+fn rewritten_by(lab: &Lab, member: &str, count: usize, rewriter: &str) -> String {
+    format!(
+        "  {member}@{}: {count} line(s) carried as rewritten by {rewriter}@{}",
+        commit_at(lab, member).short(),
+        commit_at(lab, rewriter).short()
+    )
+}
+
+/// P2's record where M1, built on P1 and a member of P2, changed `count`
+/// lines of `feat/inherited`, which P1's cut lists and P2 does not merge:
+/// P2 holds M1's lines in their place. `files` are M1's files beyond
+/// `m1.txt`, and `trunk` and `inherited` the trunk's and
+/// `feat/inherited`'s beyond the fixture's.
+fn record_over_a_carried_rewrite(
+    trunk: &[(&str, &str)],
+    inherited: &[(&str, &str)],
+    files: &[(&str, &str)],
+    count: usize,
+) {
+    let history = fixture_profile(FixtureShape {
+        trunk_files: trunk,
+        inherited_files: inherited,
+        m1_files: files,
+        ..FixtureShape::default()
+    });
+
+    // When: P2 is recorded with P1 as its predecessor.
+    let output = run(&history.lab, &history.home, &history.args());
+
+    // Then: P2 is recorded. The line of `feat/inherited` that M1's own
+    // change, read from P1, rewrote is read by that change, which P2
+    // carries: no line is lost, and the record says which member rewrote
+    // it.
+    let out = text(&output);
+    ran(&output);
+    assert!(!out.contains("added line lost"), "{out}");
+    assert!(
+        out.contains(&rewritten_by(&history.lab, INHERITED, count, M1)),
+        "{out}"
+    );
+    let event = history.event();
+    assert!(!event.text.contains("; lost:"), "{event:?}");
+}
+
+fn historical_a_line_a_carried_member_rewrote_is_read_by_its_change() {
+    // Given: `feat/inherited`, which P1's cut lists, holds `kept one` and
+    // `kept two`; M1, built on P1, rewrites `kept two` as `kept 2`.
+    record_over_a_carried_rewrite(&[], &[], &[("inherited.txt", "kept one\nkept 2\n")], 1);
+}
+
+fn historical_a_line_a_carried_member_indented_is_read_by_its_change() {
+    // Given: the trunk's `indent.txt` holds `deep line` one tab deep;
+    // `feat/inherited`, which P1's cut lists, moves it two tabs deep, and
+    // M1, built on P1, three: the same text at another indent.
+    record_over_a_carried_rewrite(
+        &[("indent.txt", "\tdeep line\n")],
+        &[("indent.txt", "\t\tdeep line\n")],
+        &[("indent.txt", "\t\t\tdeep line\n")],
+        1,
+    );
+}
+
+fn historical_lines_a_carried_member_indented_in_a_moved_block_are_read_by_its_change() {
+    // Given: `feat/inherited`, which P1's cut lists, adds `m1 alpha` and
+    // `m2 beta` above a closing brace of `block.txt`; M1, built on P1,
+    // writes two new lines in their place and moves `feat/inherited`'s
+    // lines below the brace, one tab deeper, with the trunk's lines. The
+    // line diff of `feat/inherited`'s tip and P2 pairs its two lines with
+    // M1's new ones across the unchanged brace, so the word step reads them
+    // as lost though P2 holds their text at another indent: the shape in
+    // which oh-my-pi's afe40511 lost, by text, the lines that 66511bc3
+    // indented again (session-maintenance.ts, completion-bridge.ts).
+    record_over_a_carried_rewrite(
+        &[("block.txt", "start\n}\n\tother one\n\tother two\nend\n")],
+        &[(
+            "block.txt",
+            "start\n\tm1 alpha\n\tm2 beta\n}\n\tother one\n\tother two\nend\n",
+        )],
+        &[(
+            "block.txt",
+            "start\n\tnew a\n\tnew b\n}\n\t\tm1 alpha\n\t\tm2 beta\n\t\tother one\n\t\tother two\nend\n",
+        )],
+        2,
+    );
+}
+
+fn historical_a_landing_below_the_predecessor_never_carries_a_line_it_dropped() {
+    // Given: `feat/inherited`, which P1's cut lists, holds `kept one` and
+    // `kept two`; `feat/land`, built on `feat/inherited` and not on P1,
+    // deletes `kept two`; P2 merges M1, built on P1, and `feat/land`. The
+    // Historical record reads `feat/land` from where its history meets
+    // P1's: `feat/inherited` itself.
+    let history = fixture_profile(FixtureShape {
+        p2_note: false,
+        ..FixtureShape::default()
+    });
+    let land = on(
+        &history.lab,
+        "feat/land",
+        &[history.inherited.as_str()],
+        &[("inherited.txt", "kept one\n")],
+    );
+    let p2 = compose(&history.lab, &[history.m1.as_str(), land.as_str()], &[]);
+    publish(&history.lab);
+    publication(&history.lab, &history.home, &p2);
+    let tree = git_tree(&history.lab, &p2);
+
+    // When: P2 is recorded with P1 as its predecessor.
+    let refused = history.untouched(&[
+        "cut",
+        "--at",
+        p2.as_str(),
+        "--predecessor",
+        history.p1.as_str(),
+        "--member",
+        history.m1.as_str(),
+        "--member",
+        land.as_str(),
+        "--tree",
+        &tree,
+    ]);
+
+    // Then: the record is refused and writes nothing: `feat/land` is built
+    // on `feat/inherited`, so its change starts on `feat/inherited`'s own
+    // history, and the line it dropped is lost, named for
+    // `feat/inherited`.
+    let out = text(&refused);
+    assert!(
+        out.contains("inherited.txt:2: added line lost ‹kept two›"),
+        "{out}"
+    );
+    assert!(out.contains(&format!("    {INHERITED}@")), "{out}");
+    assert!(!out.contains("carried as rewritten by"), "{out}");
+}
+
+fn historical_a_line_no_carried_member_rewrote_stays_lost() {
+    // Given: `feat/inherited`, which P1's cut lists, holds `kept one` and
+    // `kept two`; no member changes `inherited.txt`, and P2 itself, by its
+    // own merge, holds `kept 2` in place of `kept two`.
+    let history = fixture_profile(FixtureShape {
+        p2_files: &[("inherited.txt", "kept one\nkept 2\n")],
+        ..FixtureShape::default()
+    });
+
+    // When: P2 is recorded with P1 as its predecessor.
+    let refused = history.untouched(&history.args());
+
+    // Then: the record is refused and writes nothing: no member of P2
+    // rewrote `kept two`, so it is lost, named for `feat/inherited`.
+    let out = text(&refused);
+    assert!(
+        out.contains("inherited.txt:2: added line lost ‹kept two›"),
+        "{out}"
+    );
+    assert!(out.contains(&format!("    {INHERITED}@")), "{out}");
+    assert!(!out.contains("carried as rewritten by"), "{out}");
+}
+
+fn historical_a_rewrite_the_record_lost_stays_lost() {
+    // Given: M1, built on P1, rewrites `feat/inherited`'s `kept two` as
+    // `kept 2`, and P2, by its own merge, holds `kept 3` there: neither
+    // line.
+    let history = fixture_profile(FixtureShape {
+        m1_files: &[("inherited.txt", "kept one\nkept 2\n")],
+        p2_files: &[("inherited.txt", "kept one\nkept 3\n")],
+        ..FixtureShape::default()
+    });
+
+    // When: P2 is recorded with P1 as its predecessor.
+    let refused = history.untouched(&history.args());
+
+    // Then: the record is refused and writes nothing, naming M1's own line
+    // that P2 lacks: M1 answers for its change on its own reading. P2 holds
+    // no line of M1's change there, so M1's rewrite carries nothing, and
+    // `feat/inherited`'s `kept two` is lost too.
+    let out = text(&refused);
+    assert!(
+        out.contains("inherited.txt:2: added line lost ‹kept 2›"),
+        "{out}"
+    );
+    assert!(out.contains(&format!("    {M1}@")), "{out}");
+    assert!(
+        out.contains("inherited.txt:2: added line lost ‹kept two›"),
+        "{out}"
+    );
+    assert!(out.contains(&format!("    {INHERITED}@")), "{out}");
+    assert!(!out.contains("carried as rewritten by"), "{out}");
+}
+
+fn historical_a_member_built_on_a_recorded_write_still_holds_that_writes_lines() {
+    // Given: P2, recorded as a plain record whose carrier is P1 and whose
+    // members are M1 and M2, both built on P1, and `feat/inherited`, built
+    // on the trunk; then P3, whose carrier is P2 and whose new member
+    // `feat/n` is built on the trunk, and which drops `feat/inherited`'s
+    // `kept two`. P3 keeps M1, M2 and `feat/inherited` through its carrier,
+    // so the gate reads each by its own lines.
+    let history = fixture_profile(FixtureShape {
+        ordinary_carrier: true,
+        ..FixtureShape::default()
+    });
+    ran(&run(
+        &history.lab,
+        &history.home,
+        &["cut", "--at", history.p2.as_str()],
+    ));
+    let n = on(
+        &history.lab,
+        "feat/n",
+        &["main@origin"],
+        &[("n.txt", "n\n")],
+    );
+    let p3 = compose(
+        &history.lab,
+        &[history.p2.as_str(), n.as_str()],
+        &[("inherited.txt", "kept one\n")],
+    );
+    publish(&history.lab);
+    publication(&history.lab, &history.home, &p3);
+
+    // When: P3 is recorded.
+    let refused = history.untouched(&["cut", "--at", p3.as_str()]);
+
+    // Then: the record is refused for `feat/inherited`, read from its fork
+    // point with the trunk: `kept two` is lost. M1 and M2 are read from
+    // their fork point with the trunk too, never from P1: a record of P1
+    // need not list every member whose lines it holds, so P1's lines that
+    // M1 and M2 carry are theirs to hold, and both are named for `kept two`.
+    let out = text(&refused);
+    assert!(
+        out.contains("inherited.txt:2: added line lost ‹kept two›"),
+        "{out}"
+    );
+    assert!(out.contains(&format!("    {INHERITED}@")), "{out}");
+    assert!(out.contains(&format!("    {M1}@")), "{out}");
+    assert!(out.contains(&format!("    {M2}@")), "{out}");
+    assert!(!out.contains("carried as rewritten by"), "{out}");
+}
+
 /// Every row executes the real CLI; the labels also partition its captures.
 fn inventory(name: &str, rows: &[(&str, fn())]) {
     eprintln!("Historical inventory {name}");
@@ -3291,6 +3532,62 @@ fn historical_preservation_controls() {
 }
 
 #[test]
+fn historical_carried_rewrite_r1_a_rewritten_line() {
+    lab::historical_capture::case(
+        "R1-rewritten",
+        historical_a_line_a_carried_member_rewrote_is_read_by_its_change,
+    );
+}
+
+#[test]
+fn historical_carried_rewrite_r2_an_indented_line() {
+    lab::historical_capture::case(
+        "R2-indented",
+        historical_a_line_a_carried_member_indented_is_read_by_its_change,
+    );
+}
+
+#[test]
+fn historical_carried_rewrite_r3_control_no_member_rewrote() {
+    lab::historical_capture::case(
+        "R3-control-no-member-rewrote",
+        historical_a_line_no_carried_member_rewrote_stays_lost,
+    );
+}
+
+#[test]
+fn historical_carried_rewrite_r4_control_the_rewrite_lost() {
+    lab::historical_capture::case(
+        "R4-control-rewrite-lost",
+        historical_a_rewrite_the_record_lost_stays_lost,
+    );
+}
+
+#[test]
+fn historical_carried_rewrite_r5_lines_indented_in_a_moved_block() {
+    lab::historical_capture::case(
+        "R5-moved-indented-block",
+        historical_lines_a_carried_member_indented_in_a_moved_block_are_read_by_its_change,
+    );
+}
+
+#[test]
+fn historical_carried_rewrite_r6_control_a_landing_below_the_predecessor() {
+    lab::historical_capture::case(
+        "R6-control-landing-below-predecessor",
+        historical_a_landing_below_the_predecessor_never_carries_a_line_it_dropped,
+    );
+}
+
+#[test]
+fn historical_carried_rewrite_r7_a_member_built_on_a_recorded_write() {
+    lab::historical_capture::case(
+        "R7-member-built-on-a-recorded-write",
+        historical_a_member_built_on_a_recorded_write_still_holds_that_writes_lines,
+    );
+}
+
+#[test]
 fn historical_record_preservation_refusals() {
     lab::historical_capture::case("HL1-HL3", historical_command_omission_variants);
 }
@@ -3369,6 +3666,13 @@ fn historical_external_binary_scenarios() {
     historical_history_scope_and_legacy_differentials();
     historical_consumer_inventory();
     historical_preservation_controls();
+    historical_carried_rewrite_r1_a_rewritten_line();
+    historical_carried_rewrite_r2_an_indented_line();
+    historical_carried_rewrite_r3_control_no_member_rewrote();
+    historical_carried_rewrite_r4_control_the_rewrite_lost();
+    historical_carried_rewrite_r5_lines_indented_in_a_moved_block();
+    historical_carried_rewrite_r6_control_a_landing_below_the_predecessor();
+    historical_carried_rewrite_r7_a_member_built_on_a_recorded_write();
     historical_record_preservation_refusals();
     historical_recording_state_transitions();
     historical_reader_writer_inventory();
