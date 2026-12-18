@@ -127,35 +127,60 @@ impl Kept {
 
 /// Fold what the passes since the last call did into the [`sweep_record`]
 /// beside `root`: each tally's discards are added to its fork's, and what
-/// each destination's pull found skipped replaces what was kept for it; a
-/// destination no longer here is dropped. Called with the lock held, so no
-/// other sweep's fold is lost. A discard stays in its tally to fold again
-/// until the record holding it is written.
+/// each destination's pull since the last call found skipped replaces what
+/// was kept for it; with `prune`, a destination no longer here is dropped.
+/// Called with the lock held, so no other sweep's fold is lost. A discard
+/// stays in its tally to fold again until the record holding it is
+/// written: it is a count to add. A pull's skipped count is offered once,
+/// written or not: it is an observation of that moment, and a sweep's later
+/// pass that pulled nothing there must not write it over a newer one
+/// another command recorded meanwhile. A sweep passes no `prune` once
+/// another command may have held the lock since it found its destinations
+/// (it waited for the lock, or let it go): that command may have joined a
+/// destination the sweep never found, and recorded what that one skips.
 pub(super) fn keep(
     root: &Path,
     destinations: &[Destination],
     tallies: &mut [Tally],
+    prune: bool,
+) -> Result<(), SweepError> {
+    let written = fold(root, destinations, tallies, prune);
+    for tally in tallies {
+        if written.is_ok() {
+            tally.unkept.clear();
+        }
+        tally.skipped_unkept = false;
+    }
+    written
+}
+
+/// The read, fold and write of [`keep`].
+fn fold(
+    root: &Path,
+    destinations: &[Destination],
+    tallies: &[Tally],
+    prune: bool,
 ) -> Result<(), SweepError> {
     let mut kept = Kept::read(root)?;
     let now = jiff::Timestamp::now().to_string();
     let mut present = BTreeSet::new();
-    for (destination, tally) in destinations.iter().zip(tallies.iter()) {
+    for (destination, tally) in destinations.iter().zip(tallies) {
         let through = destination.describe();
         kept.discarded_now(&tally.unkept, &now);
-        if let Some(skipped) = &tally.skipped {
+        if tally.skipped_unkept
+            && let Some(skipped) = &tally.skipped
+        {
             kept.pulled_through(&through, skipped);
         }
         present.insert(through);
     }
-    for by in kept.skipped.values_mut() {
-        by.retain(|through, _| present.contains(through));
+    if prune {
+        for by in kept.skipped.values_mut() {
+            by.retain(|through, _| present.contains(through));
+        }
     }
     kept.skipped.retain(|_, by| !by.is_empty());
-    kept.write(root)?;
-    for tally in tallies {
-        tally.unkept.clear();
-    }
-    Ok(())
+    kept.write(root)
 }
 
 /// Fold `tally`'s discards into the [`sweep_record`] beside `root`, as

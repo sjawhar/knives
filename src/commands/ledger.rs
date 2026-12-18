@@ -297,8 +297,11 @@ pub struct Moved {
 /// statement reached the ledger and is on disk: each written entry, and each
 /// directory up to the config home, is flushed first, so a crash between the
 /// save and the kernel's own writeback cannot lose a statement from both
-/// places. The ledger's sweep lock is held while its
-/// directories move, so no sweep commits a half-moved fork. The workspace
+/// places. The ledger's sweep lock is held while its directories move, so no
+/// sweep commits a half-moved fork; it is taken before every other lock, so
+/// a migration never waits up to fifteen minutes for it while it holds every
+/// fork's lock and the state file's, which other writers give up on after a
+/// minute. The workspace
 /// sightings in `seen.json` beside the state file move last, under its own
 /// lock: a sidecar that cannot be read is a problem, but one that never
 /// holds the statements back.
@@ -323,7 +326,19 @@ pub fn migrate(
     owner: &str,
     dry_run: bool,
 ) -> anyhow::Result<Migrated> {
-    // Every registered fork's lock first, in the order writers take theirs: a
+    // Where a fork's ledger directory must move, the ledger's lock before any
+    // other: its wait is long, and the locks below are ones other writers
+    // wait for one minute only. No command of this version takes the
+    // ledger's lock while it holds a fork's lock or the state file's, so
+    // this order cannot deadlock. A migrate of 7.3.4 or older takes them the
+    // other way round; beside it, one of the two fails after a minute.
+    let sweep = match registry.as_ref() {
+        Ok(registry) if !dry_run && unmigrated(root, &registry.former_names()).next().is_some() => {
+            Some(FileLock::acquire_ledger(root)?.0)
+        }
+        _ => None,
+    };
+    // Every registered fork's lock next, in the order writers take theirs: a
     // writer of a fork's statements, pull request records or release events
     // reads the ledger it decides from under its fork's lock, so none decides
     // from a ledger directory this run is moving. `start` and `finish` hold
@@ -355,11 +370,20 @@ pub fn migrate(
         ..Migrated::default()
     };
     if unmigrated(root, &former).next().is_some() {
-        let _sweep = (!dry_run)
-            .then(|| FileLock::acquire(root, crate::lock::LockWait::TRANSPORT))
-            .transpose()?;
-        move_ledgers(root, &former, &mut migrated);
+        if dry_run || sweep.is_some() {
+            move_ledgers(root, &former, &mut migrated);
+        } else {
+            // A directory that appeared after the look before the locks: the
+            // ledger's lock is never taken after a fork's, so it waits for
+            // the next run.
+            migrated.problems.push(
+                "a ledger directory under a former fork name appeared while this migration \
+                 ran; it was not moved: run `knives ledger migrate` again"
+                    .to_owned(),
+            );
+        }
     }
+    drop(sweep);
     let (renamed, refused) = store.rename_forks(&former);
     migrated.renamed = renamed;
     migrated.problems.extend(refused.iter().map(|refused| {
@@ -451,7 +475,15 @@ fn migrate_statements(
             .collect();
         ledger_sweep::unpullable(root, registry, &forks, &moved)
     } else {
-        let pulled = ledger_sweep::pull_at(root, registry, &forks);
+        // Under every fork's lock and `state.lock`, which other writers wait
+        // one minute for: the pull waits no longer than they do, and a fork
+        // it could not pull keeps its statements for the next run.
+        let pulled = ledger_sweep::pull_at_within(
+            root,
+            registry,
+            &forks,
+            crate::lock::LockWait::CLAIM.deadline,
+        );
         forks
             .iter()
             .map(|fork| ((*fork).clone(), pulled.failed_for(fork)))

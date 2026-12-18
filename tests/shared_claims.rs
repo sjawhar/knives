@@ -2740,6 +2740,434 @@ fn a_finish_whose_release_cannot_be_sent_releases_nothing() {
     }
 }
 
+/// Hold machine `home`'s ledger lock (`ledger.lock`), naming this process
+/// as a `knives ledger sweep` in it, as a running sweep holds and names it,
+/// until the file is dropped.
+fn hold_ledger_lock(home: &Path) -> std::fs::File {
+    hold_lock(&home.join("ledger.lock"))
+}
+
+/// Hold the lock whose file is `path`, naming this process as a `knives
+/// ledger sweep` in it, until the file is dropped.
+fn hold_lock(path: &Path) -> std::fs::File {
+    let mut file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .expect("open the lock");
+    file.lock().expect("take the lock");
+    file.set_len(0).expect("empty the lock");
+    std::io::Write::write_all(
+        &mut file,
+        format!("{} knives ledger sweep\n", std::process::id()).as_bytes(),
+    )
+    .expect("name the holder");
+    file
+}
+
+/// The line a command prints when its first try finds `home`'s ledger lock
+/// held by [`hold_ledger_lock`]'s holder, up to its age, and after it.
+fn waiting_for_the_ledger_lock(home: &Path) -> (String, String) {
+    (
+        format!(
+            "knives: another knives command (pid {}, `knives ledger sweep`, holding for ",
+            std::process::id()
+        ),
+        format!(
+            "s) is holding {}; waiting up to ",
+            home.join("ledger.lock").display()
+        ),
+    )
+}
+
+#[test]
+fn a_finish_waits_past_a_minute_for_the_ledger_lock_says_whom_it_waits_for_and_releases() {
+    // Given: owner one's claim of a branch on the ledger, and the ledger's
+    // lock held, as a running sweep holds it, which names itself there.
+    let shared = Shared::new();
+    let one = &shared.one;
+    one.start("owner-one");
+    let held = hold_ledger_lock(one.home.path());
+
+    // When: owner one finishes the branch, and the holder lets go only once
+    // the finish has waited longer than a minute, the wait every ledger
+    // write gave up after.
+    let mut finish = one
+        .command("owner-one", &["--text", "finish", BRANCH, "--repo", "demo"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn the finish");
+    let lines = lab::StderrLines::of(&mut finish);
+    let (prefix, suffix) = waiting_for_the_ledger_lock(one.home.path());
+    let said = lines.wait_for(&prefix);
+    let said_while_held = finish.try_wait().expect("poll the finish").is_none();
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(70) {
+        if finish.try_wait().expect("poll the finish").is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let still_waiting = finish.try_wait().expect("poll the finish").is_none();
+    drop(held);
+    let finished = finish.wait_with_output().expect("collect the finish");
+    let stderr = lines.all();
+
+    // Then: while the holder held the lock it said whom it waited for and
+    // for how long at most, and it went on waiting past the minute, saying
+    // nothing more of the lock; then it released the claim on the ledger
+    // and here, and removed the workspace.
+    let said = said.unwrap_or_else(|| panic!("the finish never said it waited: {stderr}"));
+    assert!(said_while_held, "the line came after the wait: {stderr}");
+    assert!(said.ends_with(&format!("{suffix}15m for it")), "{said}");
+    assert!(
+        still_waiting,
+        "the finish stopped waiting within 70 s: {:?}\n{stderr}",
+        finished.status
+    );
+    assert!(finished.status.success(), "{stderr}");
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| line.starts_with(&prefix))
+            .count(),
+        1,
+        "{stderr}"
+    );
+    assert!(
+        stdout_of(&finished).contains("claim released"),
+        "{}",
+        stdout_of(&finished)
+    );
+    assert!(shared.claim(BRANCH).is_none());
+    assert_eq!(one.claim(BRANCH), Value::Null);
+    assert!(!one.workspace(BRANCH).exists());
+}
+
+#[test]
+fn a_finish_whose_ledger_lock_stays_held_gives_up_at_its_bound_and_releases_nothing() {
+    // Given: owner one's claim of a branch on the ledger, and the ledger's
+    // lock held for the whole test, as by a holder that hung.
+    let shared = Shared::new();
+    let one = &shared.one;
+    one.start("owner-one");
+    let before = (
+        shared.claim(BRANCH).map(|held| held.commit),
+        one.claim(BRANCH),
+        one.entries(),
+        one.machine_ref(),
+    );
+    let _held = hold_ledger_lock(one.home.path());
+
+    // When: owner one finishes the branch, with the wait bounded at three
+    // seconds.
+    let began = Instant::now();
+    let refused = one
+        .command("owner-one", &["--text", "finish", BRANCH, "--repo", "demo"])
+        .env("KNIVES_LEDGER_LOCK_WAIT", "3")
+        .output()
+        .expect("run knives finish");
+    let took = began.elapsed();
+
+    // Then: it said whom it waited for and for how long at most, waited
+    // that long, and exited 3, naming the holder, the lock, the wait, and
+    // how to try again.
+    let stderr = stderr_of(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{stderr}");
+    assert!(
+        took >= Duration::from_secs(3) && took < Duration::from_secs(60),
+        "{took:?}\n{stderr}"
+    );
+    let (prefix, suffix) = waiting_for_the_ledger_lock(one.home.path());
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.starts_with(&prefix) && line.ends_with(&format!("{suffix}3s for it"))),
+        "{stderr}"
+    );
+    let lock = one.home.path().join("ledger.lock");
+    assert!(
+        stderr.contains(&format!(
+            "nothing was released: the ledger {LEDGER} could not be written ({}): another \
+             knives command (pid {}, `knives ledger sweep`, holding for ",
+            one.root().join(".git").display(),
+            std::process::id()
+        )) && stderr.contains(&format!(
+            "s) is holding {}; waited 3s for it; try again in a moment; run `knives finish \
+             {BRANCH}` again",
+            lock.display()
+        )),
+        "{stderr}"
+    );
+    // And: nothing was released: the claim ref, this machine's copy, its
+    // entries and its ref are as they were, and so is the workspace.
+    let after = (
+        shared.claim(BRANCH).map(|held| held.commit),
+        one.claim(BRANCH),
+        one.entries(),
+        one.machine_ref(),
+    );
+    assert_eq!(after, before);
+    assert!(one.workspace(BRANCH).join(".jj").is_dir());
+}
+
+#[test]
+fn a_start_that_finds_the_ledger_lock_held_says_whom_it_waits_for_and_claims_once_it_is_free() {
+    // Given: the ledger's lock held, as a running sweep holds it.
+    let shared = Shared::new();
+    let one = &shared.one;
+    let held = hold_ledger_lock(one.home.path());
+
+    // When: owner one starts a branch nobody holds, and the holder lets go
+    // once the start has said it waits for the lock.
+    let mut start = one
+        .command(
+            "owner-one",
+            &[
+                "--text", "start", BRANCH, "--repo", "demo", "--why", "port it",
+            ],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn the start");
+    let lines = lab::StderrLines::of(&mut start);
+    let (prefix, suffix) = waiting_for_the_ledger_lock(one.home.path());
+    let said = lines.wait_for(&prefix);
+    let said_while_held = start.try_wait().expect("poll the start").is_none();
+    drop(held);
+    let started = start.wait_with_output().expect("collect the start");
+    let stderr = lines.all();
+
+    // Then: while the holder held the lock it said whom it waited for, once,
+    // and then it took the claim on the ledger.
+    let said = said.unwrap_or_else(|| panic!("the start never said it waited: {stderr}"));
+    assert!(said_while_held, "the line came after the wait: {stderr}");
+    assert!(said.ends_with(&format!("{suffix}15m for it")), "{said}");
+    assert!(started.status.success(), "{stderr}");
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| line.starts_with(&prefix))
+            .count(),
+        1,
+        "{stderr}"
+    );
+    assert_eq!(
+        shared
+            .claim(BRANCH)
+            .map(|held| held.get("owner").to_owned()),
+        Some("owner-one".to_owned())
+    );
+}
+
+#[test]
+fn a_finish_that_finds_the_transport_lock_held_says_whom_it_waits_for_and_releases_once_it_is_free()
+{
+    // Given: owner one's claim of a branch on the ledger, and the transport
+    // lock of machine one's ledger git directory held, as a fetch or push
+    // through it holds it.
+    let shared = Shared::new();
+    let one = &shared.one;
+    one.start("owner-one");
+    let lock = one.root().join(".git").join("knives-transport.lock");
+    let held = hold_lock(&lock);
+
+    // When: owner one finishes the branch, and the holder lets go once the
+    // finish has said it waits for that lock.
+    let mut finish = one
+        .command("owner-one", &["--text", "finish", BRANCH, "--repo", "demo"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn the finish");
+    let lines = lab::StderrLines::of(&mut finish);
+    let prefix = format!(
+        "knives: another knives command (pid {}, `knives ledger sweep`, holding for ",
+        std::process::id()
+    );
+    let said = lines.wait_for(&prefix);
+    let said_while_held = finish.try_wait().expect("poll the finish").is_none();
+    drop(held);
+    let finished = finish.wait_with_output().expect("collect the finish");
+    let stderr = lines.all();
+
+    // Then: while the holder held the transport lock it said so, naming that
+    // lock and the longest it waits, and then it released the claim.
+    let said = said.unwrap_or_else(|| panic!("the finish never said it waited: {stderr}"));
+    assert!(said_while_held, "the line came after the wait: {stderr}");
+    assert!(
+        said.ends_with(&format!(
+            "s) is holding {}; waiting up to 15m for it",
+            lock.display()
+        )),
+        "{said}"
+    );
+    assert!(finished.status.success(), "{stderr}");
+    assert!(shared.claim(BRANCH).is_none());
+    assert_eq!(one.claim(BRANCH), Value::Null);
+}
+
+/// Write a note on `machine`'s ledger of the lab fork, not yet sent, as a
+/// command of another session writes one; `n` keeps its file and its time
+/// its own.
+fn write_unsent_note(machine: &Machine, n: u32, text: &str) {
+    let directory = machine.root().join(FORK);
+    std::fs::create_dir_all(&directory).expect("make the fork's ledger directory");
+    std::fs::write(
+        directory.join(format!("20261218T000000.{n:09}Z-{n:04x}.md")),
+        format!(
+            "+++\nts = \"2026-12-18T00:00:00.{n:09}Z\"\nowner = \"owner-two\"\nkind = \"note\"\n\
+             +++\n{text}\n"
+        ),
+    )
+    .expect("write the note");
+}
+
+/// A `pre-receive` hook that writes `claim` or `machine` to `<gates>/pushes`
+/// for each push, as it updates a claim ref or machine refs alone, and holds
+/// it until its gate exists, having written the gate's name and `.waiting`
+/// first: the n-th push of machine refs alone at `<gates>/gate-<n>`, every
+/// claim push at `<gates>/claim`. Up to four minutes, then it refuses the
+/// push.
+fn gated_pushes(gates: &Path) -> String {
+    format!(
+        "#!/bin/sh\ngates='{}'\nrefs=$(cat)\ncase \"$refs\" in\n\
+         *refs/knives-claims/*) echo claim >> \"$gates/pushes\"; gate=claim ;;\n\
+         *) n=$(grep -c machine \"$gates/pushes\" 2>/dev/null)\n\
+         \x20  echo machine >> \"$gates/pushes\"; gate=gate-$(( ${{n:-0}} + 1 )) ;;\nesac\n\
+         : > \"$gates/$gate.waiting\"\ni=0\n\
+         while [ ! -e \"$gates/$gate\" ]; do\n  i=$((i + 1))\n\
+         \x20 if [ \"$i\" -gt 2400 ]; then echo \"$gate never opened\" >&2; exit 1; fi\n\
+         \x20 sleep 0.1\ndone\n",
+        gates.display()
+    )
+}
+
+/// Wait until `path` exists, failing if `child` exits first or four minutes
+/// pass.
+fn wait_for_file(path: &Path, child: &mut Child) {
+    let began = Instant::now();
+    while !path.exists() {
+        if let Some(status) = child.try_wait().expect("poll the command") {
+            panic!(
+                "the command exited ({status:?}) before {} existed",
+                path.display()
+            );
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(240),
+            "{} never existed",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_sweep_lets_the_ledger_lock_go_between_passes_so_a_waiting_finish_goes_first() {
+    // Given: owner one's claim of a branch on the ledger, a note on machine
+    // one not yet sent, and a remote that holds each push until the test
+    // lets it through.
+    let shared = Shared::new();
+    let one = &shared.one;
+    one.start("owner-one");
+    write_unsent_note(one, 1, "before the sweep");
+    let gates = tempfile::tempdir().expect("gate directory");
+    shared.hook("pre-receive", &gated_pushes(gates.path()));
+    let gate = |name: &str| gates.path().join(name);
+
+    // When: a sweep runs; while its first pass is held at its push, another
+    // note arrives and owner one finishes the branch, which waits for the
+    // ledger's lock; then the first push goes through.
+    let mut sweep = one
+        .command("owner-one", &["--json", "ledger", "sweep"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn the sweep");
+    wait_for_file(&gate("gate-1.waiting"), &mut sweep);
+    write_unsent_note(one, 2, "during the first pass");
+    let mut finish = one
+        .command("owner-one", &["--text", "finish", BRANCH, "--repo", "demo"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn the finish");
+    let waited = lab::waits_for_a_lock(&mut finish, &one.home.path().join("ledger.lock"));
+    std::fs::write(gate("gate-1"), "").expect("open the first gate");
+    // Until the finish's claim push waits at its gate, or a second push of
+    // the sweep's does: only a sweep that held the lock past its first pass
+    // pushes again before the finish, which waits for the lock, pushes.
+    let began = Instant::now();
+    let mut first_after = None;
+    while began.elapsed() < Duration::from_secs(120) && first_after.is_none() {
+        first_after = ["claim.waiting", "gate-2.waiting"]
+            .into_iter()
+            .find(|name| gate(name).exists());
+        if finish.try_wait().expect("poll the finish").is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // While the finish's push waits, a third note arrives, after the
+    // finish's commit: only a sweep that takes the lock again for another
+    // pass sends it.
+    if first_after == Some("claim.waiting") {
+        write_unsent_note(one, 3, "while the finish pushes");
+    }
+    for name in ["claim", "gate-2", "gate-3", "gate-4"] {
+        std::fs::write(gate(name), "").expect("open a gate");
+    }
+    let finished = finish.wait_with_output().expect("collect the finish");
+    let swept = sweep.wait_with_output().expect("collect the sweep");
+    let pushes = std::fs::read_to_string(gate("pushes")).unwrap_or_default();
+
+    // Then: the finish took the lock between the sweep's passes: the remote
+    // took the sweep's first push, then the finish's claim push, then the
+    // sweep's second, which carried the third note.
+    assert!(
+        waited,
+        "the finish did not wait for the ledger lock: {}",
+        stderr_of(&finished)
+    );
+    assert_eq!(
+        first_after,
+        Some("claim.waiting"),
+        "the sweep held the ledger's lock into a second pass while the finish waited; pushes: \
+         {pushes:?}\nfinish: {}\nsweep: {}",
+        stderr_of(&finished),
+        stderr_of(&swept)
+    );
+    assert_eq!(
+        pushes.lines().collect::<Vec<_>>(),
+        ["machine", "claim", "machine"],
+        "{pushes:?}\nsweep: {}",
+        stderr_of(&swept)
+    );
+    assert!(finished.status.success(), "{}", stderr_of(&finished));
+    assert!(shared.claim(BRANCH).is_none());
+    assert_eq!(one.claim(BRANCH), Value::Null);
+    // And: the sweep finished, and all three notes are on the remote.
+    assert!(
+        swept.status.success(),
+        "{}\n{}",
+        stdout_of(&swept),
+        stderr_of(&swept)
+    );
+    let listed = shared.listed("machine-one");
+    for n in [1_u32, 2, 3] {
+        let note = format!("{FORK}/20261218T000000.{n:09}Z-{n:04x}.md");
+        assert!(
+            listed.contains(&note),
+            "{note} is not on the remote: {listed:?}"
+        );
+    }
+}
+
 #[test]
 fn a_seize_that_loses_to_a_finish_takes_nothing() {
     // Given: owner one's claim of a branch, taken on machine one, and owner

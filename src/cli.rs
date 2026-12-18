@@ -699,8 +699,13 @@ pub enum LedgerAction {
     /// Every command that writes an entry sends it before it exits, and exits
     /// 3 naming the ledger when it could not, so this is typed to send what a
     /// write could not, or to pull. One sweep or send runs at a time: a sweep
-    /// that finds another running waits for it, up to a minute, then runs its
-    /// own pass and reports that, with the command it waited for.
+    /// that finds another running says so on stderr (best effort) and waits
+    /// for it, up to fifteen minutes (`KNIVES_LEDGER_LOCK_WAIT`, in whole
+    /// seconds, replaces that), then runs its own pass and reports that,
+    /// with the pid of the process it waited for where the lock file names
+    /// one. Where a pass finds new entries written meanwhile, the sweep lets
+    /// the lock go for a second, so a command already waiting for it can
+    /// take it first, then takes it again for another pass.
     /// A fork's ledger travels when its `repos.toml` entry names, as
     /// `ledger`, the repository its ledger belongs to. It goes through a git
     /// directory over the ledger root whose `origin` is that repository and

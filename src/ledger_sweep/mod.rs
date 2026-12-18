@@ -7,10 +7,12 @@
 //! ([`send_now`]): other machines decide from what the remote holds, so an
 //! entry left here for some later command to carry is one they cannot see.
 //! A send and a sweep are single-flight: each waits for the ledger's lock,
-//! up to a minute, and then runs its own pass, so a burst of writes goes out
-//! one after another, each finding sent what an earlier one carried. A sweep
-//! is run by hand, to send what a write could not or to pull, and its caller
-//! reads its outcome; the problems of either are kept in the [`sweep_log`].
+//! up to fifteen minutes and saying whom it waits for
+//! ([`FileLock::acquire_ledger`]), and then runs its own pass, so a burst of
+//! writes goes out one after another, each finding sent what an earlier one
+//! carried. A sweep is run by hand, to send what a write could not or to
+//! pull, and its caller reads its outcome; the problems of either are kept
+//! in the [`sweep_log`].
 //!
 //! A command that decides something from the ledger pulls first ([`pull`]),
 //! and decides only from a ledger it could pull, or says it could not. A
@@ -21,6 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::config::{ConfigError, Registry};
 use crate::ids::UpstreamName;
@@ -46,7 +49,7 @@ pub use destinations::{
     shared_fork, unpullable,
 };
 use kept::keep;
-pub use pulled::{Backlog, Pulled, pull, pull_at};
+pub use pulled::{Backlog, Pulled, pull, pull_at, pull_at_within};
 pub use sent::{SentNow, Unsent, send_now};
 
 /// The remote every destination pushes to and pulls from.
@@ -148,6 +151,12 @@ pub struct Tally {
     /// By fork, the discards not yet in the [`sweep_record`].
     #[serde(skip)]
     unkept: BTreeMap<String, usize>,
+    /// Whether `skipped` came from a pull since the last fold into the
+    /// [`sweep_record`] ([`keep`]): a sweep's later pass that pulls nothing
+    /// through this destination must not write the old counts over newer
+    /// ones another command recorded meanwhile.
+    #[serde(skip)]
+    skipped_unkept: bool,
     /// Each peer entry the sweep's last pull did not write
     /// ([`ledger_git::Materialised::unwritten`]): one it could not read, or
     /// one whose contents disagree. A problem of the sweep, never a failure
@@ -186,6 +195,7 @@ impl Tally {
             // to send; [`sweep`] counts every other one when it ends.
             unsent: destination.repository.forks().is_empty().then_some(0),
             unkept: BTreeMap::new(),
+            skipped_unkept: false,
             unwritten: Vec::new(),
             failed: false,
         }
@@ -249,19 +259,93 @@ pub fn run(root: &Path, registry: Result<Registry, ConfigError>) -> Result<Swept
     }
 }
 
+/// How long a sweep stays off the ledger's lock between two passes before
+/// it takes the lock again: twice the longest pause a ledger waiter takes
+/// between its tries ([`LockWait::LEDGER`]'s ceiling), so every command
+/// already waiting tries the lock while the sweep is off it, and one of them
+/// can take it first; one the scheduler holds back past the second can miss
+/// it, and waits on.
+const PASS_YIELD: Duration = LockWait::LEDGER.ceiling.saturating_mul(2);
+
+/// `problems`, then each peer entry the last pull through each of `tallies`
+/// did not write ([`Tally::unwritten`]), each line once: the problems a
+/// sweep reports and its log holds.
+fn with_unwritten(problems: &[String], tallies: &[Tally]) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    problems
+        .iter()
+        .chain(tallies.iter().flat_map(|tally| tally.unwritten.iter()))
+        .filter(|line| seen.insert(line.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// Between two passes of a [`sweep`]: write `log`, where there is one, under
+/// `lock`, let the lock go, stay off it for [`PASS_YIELD`] and take it
+/// again. With the lock, whether the log may no longer be the sweep's:
+/// another command wrote or removed it meanwhile, or the sweep's own write
+/// failed, so it cannot tell what it left there. `Err` is the problem of a
+/// wait for the lock again that ran out. The log is written under the lock
+/// alone, so a later sweep's or send's is never overwritten by this one's;
+/// one that cannot be written goes to `problems`, and the next pass still
+/// runs.
+fn yield_the_lock(
+    root: &Path,
+    lock: Option<FileLock>,
+    log: Option<&[String]>,
+    problems: &mut Vec<String>,
+) -> Result<(FileLock, bool), String> {
+    let wrote = log.map(|log| record(root, log).map_err(|error| problems.push(error.to_string())));
+    drop(lock);
+    std::thread::sleep(PASS_YIELD);
+    let (again, _) = FileLock::acquire_ledger(root).map_err(|error| {
+        format!("could not take the ledger's lock again for another pass: {error}")
+    })?;
+    // Only a log that is gone reads as no log; one that cannot be read is
+    // not known to be the sweep's.
+    let rewritten = match wrote {
+        None => false,
+        Some(Err(())) => true,
+        Some(Ok(text)) => match std::fs::read_to_string(sweep_log(root)) {
+            Ok(found) => Some(found) != text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => text.is_some(),
+            Err(_) => true,
+        },
+    };
+    Ok((again, rewritten))
+}
+
 /// Commit, pull and push each of `destinations`, single-flight.
 ///
 /// The lock beside `root` is waited for as long as a ledger repository's
-/// transport lock is, and one still held at that deadline is a failure. The
-/// holder passes over every destination, looks again, and lets go only when
-/// a look finds nothing new, so an entry written during a pass goes too.
+/// transport lock is, and one still held at that deadline is a failure.
+/// Under it the sweep passes over every destination and looks again. Where
+/// the look finds something new, an entry written during the pass, the
+/// sweep writes its log, lets the lock go and stays off it for
+/// [`PASS_YIELD`], so that a command already waiting for it (the claim
+/// change of a `start` or a `finish`, a write's send) can take it first,
+/// then takes it again and makes another pass. So an entry written during a
+/// pass still goes, in the sweep's next pass or with the command that held
+/// the lock between passes, and a sweep holds the lock for one pass at a
+/// time, however long entries keep arriving. A wait for the lock again that
+/// runs out ends the sweep: the caller's report says so, and the log holds
+/// the problems of the passes before it, as the sweep wrote it when it let
+/// the lock go. Where another command wrote or removed the log while the
+/// sweep was off the lock, that command's record is newer than anything the
+/// sweep knew, and may hold what the sweep cannot look at again (its
+/// registry, a destination it never found): the sweep leaves the log as that
+/// command left it, from then on, and its own problems go to the caller's
+/// report alone.
 ///
 /// Each [`Destinations::unreached`] fork, each [`Destinations::unclaimed`]
 /// directory and each peer entry the last pull through a destination did not
 /// write ([`ledger_git::Materialised::unwritten`]) is one of the sweep's
-/// problems, so it is in the [`sweep_log`] until it is fixed. What the
-/// passes discarded and left unread goes to the [`sweep_record`] before the
-/// lock is let go.
+/// problems, so it is in the [`sweep_log`] until it is fixed. What each
+/// pass discarded and left unread goes to the [`sweep_record`] before the
+/// lock is let go after it. Only a sweep that found the lock free at once,
+/// before its first yield, drops from that record a destination it did not
+/// find ([`keep`]): once another command may have held the lock since the
+/// sweep found its destinations, that command may have joined one more.
 pub fn sweep(root: &Path, destinations: &Destinations) -> Result<Swept, SweepError> {
     let Destinations {
         found,
@@ -278,12 +362,20 @@ pub fn sweep(root: &Path, destinations: &Destinations) -> Result<Swept, SweepErr
         .chain(unclaimed.iter().cloned())
         .collect();
     let mut tallies: Vec<Tally> = found.iter().map(Tally::of).collect();
+    // Whether the log is still the sweep's to write: not once another
+    // command wrote or removed it during a yield. Whether the record may
+    // drop the destinations this sweep did not find: only while no other
+    // command can have held the lock since it found them, so not once it
+    // waited for the lock at first, nor after a yield.
+    let mut logging = true;
     let started = std::time::Instant::now();
-    let (lock, holder) = FileLock::acquire_noting_holder(root, LockWait::TRANSPORT)?;
+    let (held, holder) = FileLock::acquire_ledger(root)?;
+    let mut prune = holder.is_none();
     let waited = holder.map(|holder: LockHolder| Waited {
         pid: holder.pid,
         seconds: started.elapsed().as_secs(),
     });
+    let mut lock = Some(held);
     loop {
         for (destination, tally) in found.iter().zip(&mut tallies) {
             if tally.active() {
@@ -292,20 +384,30 @@ pub fn sweep(root: &Path, destinations: &Destinations) -> Result<Swept, SweepErr
                 problems.extend(failures);
             }
         }
+        if let Err(error) = keep(root, found, &mut tallies, prune) {
+            problems.push(error.to_string());
+        }
         if !anything_new(found, &mut tallies, &mut problems) {
             break;
         }
+        let log = logging.then(|| with_unwritten(&problems, &tallies));
+        match yield_the_lock(root, lock.take(), log.as_deref(), &mut problems) {
+            Ok((again, rewritten)) => {
+                prune = false;
+                logging &= !rewritten;
+                lock = Some(again);
+            }
+            Err(problem) => {
+                problems.push(problem);
+                break;
+            }
+        }
     }
-    if let Err(error) = keep(root, found, &mut tallies) {
-        problems.push(error.to_string());
+    if lock.is_some() && logging {
+        record(root, &with_unwritten(&problems, &tallies))?;
     }
-    problems.extend(
-        tallies
-            .iter()
-            .flat_map(|tally| tally.unwritten.iter().cloned()),
-    );
-    record(root, &problems)?;
     drop(lock);
+    let mut problems = with_unwritten(&problems, &tallies);
     for (destination, tally) in found.iter().zip(&mut tallies) {
         if destination.repository.forks().is_empty() {
             continue;
@@ -342,8 +444,8 @@ pub fn sweep(root: &Path, destinations: &Destinations) -> Result<Swept, SweepErr
 /// sweep, so an entry this machine wrote meanwhile would wait for the next.
 fn pass(destination: &Destination, tally: &mut Tally) -> Vec<String> {
     let failed = |error: SweepError| format!("{}: {error}", destination.describe());
-    let _transport = match FileLock::acquire(destination.transport_lock(), LockWait::TRANSPORT) {
-        Ok(lock) => lock,
+    let _transport = match FileLock::acquire_ledger(destination.transport_lock()) {
+        Ok((lock, _)) => lock,
         Err(error) => return vec![failed(error.into())],
     };
     let (done, pulled) = pull_held(destination);
@@ -354,6 +456,7 @@ fn pass(destination: &Destination, tally: &mut Tally) -> Vec<String> {
             .map(|(_, problem)| format!("{}: {problem}", destination.describe()))
             .collect();
         tally.skipped = Some(done.skipped);
+        tally.skipped_unkept = true;
     }
     let mut failures: Vec<String> = pulled.into_iter().map(failed).collect();
     match send(destination, tally) {
@@ -518,20 +621,21 @@ fn anything_new(
     any
 }
 
-/// Leave `problems` in the sweep log, or remove it when there are none.
-/// Called with the lock held, so a later sweep's record is never overwritten
-/// by an earlier one's.
-fn record(root: &Path, problems: &[String]) -> Result<(), SweepError> {
+/// Leave `problems` in the sweep log, or remove it when there are none; the
+/// text it left, `None` for no log. Called with the lock held, so a later
+/// sweep's record is never overwritten by an earlier one's.
+fn record(root: &Path, problems: &[String]) -> Result<Option<String>, SweepError> {
     let log = sweep_log(root);
     if problems.is_empty() {
-        return remove_if_present(log);
+        return remove_if_present(log).map(|()| None);
     }
     let mut text = format!("{} the last ledger sweep failed:\n", jiff::Timestamp::now());
     for problem in problems {
         text.push_str(problem);
         text.push('\n');
     }
-    std::fs::write(&log, text).map_err(|source| SweepError::Write { path: log, source })
+    std::fs::write(&log, &text).map_err(|source| SweepError::Write { path: log, source })?;
+    Ok(Some(text))
 }
 
 /// Remove `path`; one already gone is fine.

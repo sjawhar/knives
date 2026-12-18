@@ -1006,9 +1006,12 @@ impl SyncLock {
 ///   `start` or `finish` holds ([`BranchLock::try_acquire`]).
 ///
 /// It is taken before any other lock the command takes: the fork's, the
-/// ledger's and the transport lock, in that order, as every other command
-/// takes those it takes, so no two commands each hold one the other waits
-/// for; the reap's tries under the fork's lock wait for nothing.
+/// ledger's and the transport lock, in that order. No command takes the
+/// ledger's lock while it holds a fork's lock or the state file's (`ledger
+/// migrate` takes the ledger's lock first, then the fork locks), so no two
+/// commands each hold one the other waits for; the reap's tries under the
+/// fork's lock wait for nothing. A `start` or `finish` waits for it as for
+/// the ledger's locks ([`BranchLock::acquire_beside`]).
 ///
 /// The lock is the workspace's the branch's work lives in, named with the
 /// branch's slashes flattened ([`crate::commands::wip::workspace_for`]), so
@@ -1033,7 +1036,12 @@ impl BranchLock {
     }
 
     /// The lock of `branch` of `repo` beside the state file at `state`,
-    /// waited for as a claim writer waits ([`LockWait::CLAIM`]).
+    /// waited for as the ledger's locks are, saying whom it waits for
+    /// ([`FileLock::acquire_announced`] with [`LockWait::ledger`]): its
+    /// holder, a `start` or `finish` of the same branch, holds it across its
+    /// claim change, which may wait that long for each of the ledger's
+    /// locks, so a wait of one minute would fail a wave of starts of one
+    /// branch on a busy ledger.
     ///
     /// # Errors
     ///
@@ -1043,7 +1051,13 @@ impl BranchLock {
         repo: &UpstreamName,
         branch: &BranchName,
     ) -> Result<Self, LockError> {
-        Self::acquire_at(state, repo, branch, LockWait::CLAIM)
+        Ok(Self {
+            _held: FileLock::acquire_announced(
+                &Self::target(state, repo, branch),
+                LockWait::ledger(),
+            )?
+            .0,
+        })
     }
 
     /// The lock of `branch` of `repo` beside the state file at its default
@@ -1063,6 +1077,7 @@ impl BranchLock {
         )
     }
 
+    #[cfg(test)]
     fn acquire_at(
         state: &Path,
         repo: &UpstreamName,

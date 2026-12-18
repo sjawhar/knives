@@ -7,8 +7,9 @@
 //! sweep would ([`filtered_pending`]), and pushes the claim and this
 //! machine's ref together. It holds the ledger's lock and then the
 //! destination's transport lock, the order a sweep takes them in: either
-//! may wait for the other, up to a minute for the ledger's lock, and the
-//! one order means the two never deadlock. Where the push applied nothing,
+//! may wait for the other, as long as every carrier of the ledger waits
+//! ([`FileLock::acquire_ledger`]), and the one order means the two never
+//! deadlock. Where the push applied nothing,
 //! everything here goes back as it was; where its outcome is unknown,
 //! nothing does, since the remote may yet apply it and only the new commit
 //! keeps this machine's ref a fast-forward of what it applies.
@@ -23,7 +24,7 @@ use crate::ledger::LedgerError;
 use crate::ledger_git::{
     self, ClaimPush, ClaimPushed, ClaimRecord, ClaimRef, ClaimSeen, HeldClaim, Refusal, Repository,
 };
-use crate::lock::{FileLock, LockWait};
+use crate::lock::FileLock;
 
 /// Why a claim could not be read or changed.
 ///
@@ -178,8 +179,8 @@ pub enum NotApplied {
 /// `record` appends recording it.
 ///
 /// Under the ledger's lock beside the root, then the destination's
-/// transport lock, each waited for as long as a sweep waits, and never in
-/// the other order:
+/// transport lock, each waited for as a sweep waits for it
+/// ([`FileLock::acquire_ledger`]), and never in the other order:
 ///
 /// 1. `record` appends the entry (with [`crate::ledger::Scribe::record_to`],
 ///    so it is listed in [`crate::ledger::appended`]) and returns its path;
@@ -214,9 +215,9 @@ pub fn change_claim<B: Becomes>(
         },
         problems: Vec::new(),
     };
-    let locks = FileLock::acquire(root, LockWait::TRANSPORT).and_then(|ledger| {
-        FileLock::acquire(shared.destination.transport_lock(), LockWait::TRANSPORT)
-            .map(|transport| (ledger, transport))
+    let locks = FileLock::acquire_ledger(root).and_then(|(ledger, _)| {
+        FileLock::acquire_ledger(shared.destination.transport_lock())
+            .map(|(transport, _)| (ledger, transport))
     });
     let _locks = match locks {
         Ok(locks) => locks,

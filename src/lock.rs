@@ -3,12 +3,21 @@
 //! Without it a JSON sidecar is last-writer-wins: two writers that interleave
 //! read, decide and write both see the old state, both report success, and the
 //! second erases the first. The claim store, each fork's records in it, and
-//! the two sidecars (sightings, the hook's session state) all take one.
+//! the two sidecars (sightings, the hook's session state) all take one. So do
+//! the ledger's own lock and each ledger repository's transport lock, which
+//! every command that carries the ledger to or from its remote takes
+//! ([`FileLock::acquire_ledger`]).
 
+use std::ffi::OsString;
 use std::fs::{File, TryLockError};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
+
+/// The environment variable that replaces [`LockWait::LEDGER`]'s deadline,
+/// in whole seconds ([`LockWait::ledger`]).
+pub const LEDGER_LOCK_WAIT: &str = "KNIVES_LEDGER_LOCK_WAIT";
 
 /// How long a writer waits for the lock and how it spaces its attempts.
 ///
@@ -19,6 +28,11 @@ pub(crate) struct LockWait {
     pub deadline: Duration,
     pub floor: Duration,
     pub ceiling: Duration,
+    /// Where set, the longest pause starts at `ceiling` and shrinks to
+    /// `floor` over this much of the wait, in place of growing: a waiter
+    /// that has waited longer tries more often, so when the holder lets go
+    /// it tends to take the lock before a waiter that came after it.
+    pub seniority: Option<Duration>,
 }
 
 impl LockWait {
@@ -30,6 +44,7 @@ impl LockWait {
         deadline: Duration::from_secs(60),
         floor: Duration::from_millis(20),
         ceiling: Duration::from_secs(2),
+        seniority: None,
     };
 
     /// One second, for the best-effort sidecar locks (`seen`, the hook's
@@ -38,27 +53,71 @@ impl LockWait {
         deadline: Duration::from_secs(1),
         floor: Duration::from_millis(20),
         ceiling: Duration::from_millis(200),
+        seniority: None,
     };
 
-    /// One minute, for a ledger repository's transport lock: a sweep's pass
-    /// holds it across a fetch and a push, so a command pulling before it
-    /// decides waits out one network round trip rather than failing on it.
-    /// A sweep, and a write sending what it wrote, wait as long for the
-    /// ledger's own lock.
-    pub(crate) const TRANSPORT: Self = Self {
-        deadline: Duration::from_secs(60),
+    /// Fifteen minutes, for the ledger's own lock (`ledger.lock`) and each
+    /// ledger repository's transport lock: the claim change of `start` and
+    /// `finish`, the send at the end of every write, a sweep and each of its
+    /// passes, and the pull before a decision all take them, and each holds
+    /// them across a fetch or a push. On a machine many agents share, one
+    /// sweep held `ledger.lock` for more than 305 s and each claim change
+    /// for 28 s to 56 s, with the lock held in 898 of 900 one-second samples
+    /// (sami-devbox, 2026-12-18, INFRA-9271): a waiter must outlast a sweep
+    /// and several claim changes ahead of it, where a one-minute wait failed
+    /// `finish` again and again. Many commands wait at once there, so a
+    /// waiter's pauses shrink as its wait grows ([`Self::seniority`]): one
+    /// that has waited five minutes tries every 20 ms, one that just began
+    /// every half second at most, so the older one tends to take the lock
+    /// first when its holder lets go. That biases the race; it queues no
+    /// one: a newer command can still win on its first, immediate try.
+    pub(crate) const LEDGER: Self = Self {
+        deadline: Duration::from_mins(15),
         floor: Duration::from_millis(20),
-        ceiling: Duration::from_secs(2),
+        ceiling: Duration::from_millis(500),
+        seniority: Some(Duration::from_mins(5)),
     };
+
+    /// [`Self::LEDGER`], with the deadline [`LEDGER_LOCK_WAIT`] names in
+    /// whole seconds, when it names one.
+    pub(crate) fn ledger() -> Self {
+        let deadline = std::env::var(LEDGER_LOCK_WAIT)
+            .ok()
+            .and_then(|seconds| seconds.trim().parse().ok())
+            .map_or(Self::LEDGER.deadline, Duration::from_secs);
+        Self {
+            deadline,
+            ..Self::LEDGER
+        }
+    }
 }
 
-/// The lock file a wait gave up on: the holder's pid when the file names one,
-/// and the file's age either way.
-#[derive(Debug)]
+/// How many words of a command, after `knives`, a lock file names
+/// ([`command_words`]): `knives release cut <name>` is the longest that
+/// tells two writers apart.
+const COMMAND_WORDS: usize = 4;
+
+/// The most characters of a command a lock file names, or a message shows.
+const COMMAND_CHARS: usize = 200;
+
+/// The longest a command waits, once its wait for a lock ends, for the
+/// thread that writes its waiting line ([`FileLock::acquire_announced`]):
+/// long enough for any stderr that is read, short enough that one nobody
+/// reads costs a moment.
+const LINE_WAIT: Duration = Duration::from_millis(250);
+
+/// The lock file a wait found held: the holder's pid and command when the
+/// file names them, and the file's age either way.
+#[derive(Debug, Clone)]
 pub struct LockHolder {
     /// `None` for a lock file without a pid: one whose holder had not written
     /// its pid yet, or one written by something other than this lock.
     pub pid: Option<u32>,
+    /// What the holder runs, as it wrote it after its pid: `knives` and the
+    /// words of its command up to its first option (`knives finish feat/x`),
+    /// one line. `None` where the file names no pid, or a pid alone, as a
+    /// knives before INFRA-9271 writes it.
+    pub command: Option<String>,
     pub held_for: Duration,
 }
 
@@ -76,30 +135,89 @@ pub enum LockError {
         path: PathBuf,
         reason: std::io::Error,
     },
-    #[error("{}", held_message(path, holder))]
-    Held { path: PathBuf, holder: LockHolder },
+    /// Another command still held the lock at the end of a wait of
+    /// `waited`; `holder` is whom the lock file named then.
+    #[error("{}", held_message(path, holder, *waited))]
+    Held {
+        path: PathBuf,
+        holder: LockHolder,
+        waited: Duration,
+    },
 }
 
-fn held_message(path: &Path, holder: &LockHolder) -> String {
-    let secs = holder.held_for.as_secs();
-    let who = holder.pid.map_or_else(
-        || format!("holder unknown, lock written {secs}s ago"),
-        |pid| format!("pid {pid}, holding for {secs}s"),
-    );
+fn held_message(path: &Path, holder: &LockHolder, waited: Duration) -> String {
     format!(
-        "another knives command ({who}) is holding {}; try again in a moment",
-        path.display()
+        "another knives command ({}) is holding {}; waited {} for it; try again in a moment",
+        holder_text(holder),
+        shown(path),
+        span(waited)
     )
 }
 
-/// Uniform in `[floor, min(ceiling, floor * 2^attempt)]`: `random` is scaled
-/// onto the span rather than reduced modulo it, so `0` is the floor and
-/// `u64::MAX` the cap.
-fn pause(attempt: u32, wait: LockWait, random: u64) -> Duration {
-    let cap = wait
-        .floor
-        .saturating_mul(1 << attempt.min(16))
-        .min(wait.ceiling);
+/// `path` as a message shows it: each control character in it (a newline,
+/// an escape) U+FFFD, so the message stays one line a terminal shows as it
+/// is, whatever the config home's name holds.
+fn shown(path: &Path) -> String {
+    path.display()
+        .to_string()
+        .chars()
+        .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
+        .collect()
+}
+
+/// Who holds a lock, as a message names it: `pid 4242, `knives finish
+/// feat/x`, holding for 73s`, or `holder unknown, lock written 73s ago`
+/// where the lock file names no pid.
+fn holder_text(holder: &LockHolder) -> String {
+    let secs = holder.held_for.as_secs();
+    match (holder.pid, &holder.command) {
+        (None, _) => format!("holder unknown, lock written {secs}s ago"),
+        (Some(pid), None) => format!("pid {pid}, holding for {secs}s"),
+        (Some(pid), Some(command)) => format!("pid {pid}, `{command}`, holding for {secs}s"),
+    }
+}
+
+/// A wait in whole minutes where it is one, else in seconds: `15m`, `61s`.
+fn span(wait: Duration) -> String {
+    let secs = wait.as_secs();
+    if secs >= 60 && secs.is_multiple_of(60) {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// What a command prints when its first try of the ledger's lock, or of a
+/// ledger repository's transport lock, finds it held: who holds it, and the
+/// longest this command waits for it ([`FileLock::acquire_ledger`]).
+fn waiting_line(path: &Path, holder: &LockHolder, deadline: Duration) -> String {
+    format!(
+        "knives: another knives command ({}) is holding {}; waiting up to {} for it",
+        holder_text(holder),
+        shown(path),
+        span(deadline)
+    )
+}
+
+/// Uniform in `[floor, cap]`: `random` is scaled onto the span rather than
+/// reduced modulo it, so `0` is the floor and `u64::MAX` the cap. The cap is
+/// `min(ceiling, floor * 2^attempt)`; with a [`LockWait::seniority`], it is
+/// `ceiling` when the wait began and falls in a straight line to `floor` once
+/// it has `waited` that long.
+fn pause(attempt: u32, wait: LockWait, random: u64, waited: Duration) -> Duration {
+    let cap = match wait.seniority {
+        None => wait
+            .floor
+            .saturating_mul(1 << attempt.min(16))
+            .min(wait.ceiling),
+        Some(seniority) if seniority.is_zero() => wait.floor,
+        Some(seniority) => {
+            let spread = wait.ceiling.saturating_sub(wait.floor).as_nanos();
+            let left = seniority.saturating_sub(waited).as_nanos();
+            let share = spread * left / seniority.as_nanos();
+            wait.floor + Duration::from_nanos(u64::try_from(share).unwrap_or(u64::MAX))
+        }
+    };
     let span = u64::try_from(cap.saturating_sub(wait.floor).as_nanos()).unwrap_or(u64::MAX);
     let scaled = (u128::from(random) * (u128::from(span) + 1)) >> 64;
     let jitter = u64::try_from(scaled).unwrap_or(span);
@@ -115,21 +233,75 @@ pub(crate) fn random_u64() -> u64 {
         .finish()
 }
 
-/// The lock file's first token is the holder's pid; a file without one has an
-/// unknown holder but still an age. The waiter opened this file itself moments
-/// ago, so a read or stat failure here is the filesystem failing and is
-/// reported as that, not as a lock held by nobody.
-fn read_holder(path: &Path) -> Result<LockHolder, std::io::Error> {
-    let text = std::fs::read_to_string(path)?;
-    let pid: Option<u32> = text
-        .split_whitespace()
-        .next()
-        .and_then(|token| token.parse().ok());
-    let held_for = std::fs::metadata(path)?
-        .modified()?
-        .elapsed()
+/// The most bytes of a lock file a waiter reads to name its holder: a pid
+/// and a command of [`COMMAND_CHARS`] characters fit, whatever their bytes.
+const HOLDER_BYTES: usize = 1024;
+
+/// Whom the lock file names, read through `file`, the waiter's own open
+/// handle on it, so a path that changed since it opened the file (an older
+/// knives unlinks its lock file) cannot fail the wait. Its first line is the
+/// holder's pid, then what it runs ([`THIS_COMMAND`]); a file without a pid
+/// has an unknown holder but still an age, from its mtime. The file is read
+/// as text whatever its bytes, at most [`HOLDER_BYTES`] of them, and its
+/// command as one short line, since another program may have written it.
+/// What cannot be read names nobody, and an age that cannot be read is
+/// zero: naming the holder is for the reader, and never ends a wait.
+fn read_holder(file: &File) -> LockHolder {
+    use std::os::unix::fs::FileExt as _;
+    let mut bytes = [0_u8; HOLDER_BYTES];
+    let read = file.read_at(&mut bytes, 0).unwrap_or(0);
+    let text = String::from_utf8_lossy(bytes.get(..read).unwrap_or_default());
+    let line = text.lines().next().unwrap_or_default().trim();
+    let (first, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    let pid: Option<u32> = first.parse().ok();
+    let command = pid
+        .map(|_| one_line(rest.trim()))
+        .filter(|command| !command.is_empty());
+    let held_for = file
+        .metadata()
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
         .unwrap_or_default();
-    Ok(LockHolder { pid, held_for })
+    LockHolder {
+        pid,
+        command,
+        held_for,
+    }
+}
+
+/// What this process writes after its pid in a lock file it takes: the
+/// [`command_words`] of its arguments.
+static THIS_COMMAND: LazyLock<String> =
+    LazyLock::new(|| command_words(std::env::args_os().skip(1)));
+
+/// `knives` and the words of the command `args` run up to its first option,
+/// past the options before it (`--text finish feat/x --why …` is `knives
+/// finish feat/x`), at most [`COMMAND_WORDS`] of them: enough for a waiter to
+/// name what it waits for, and none of an option's value, such as a `--why`
+/// or `-m` text.
+fn command_words(args: impl IntoIterator<Item = OsString>) -> String {
+    let mut line = String::from("knives");
+    for word in args
+        .into_iter()
+        .skip_while(|arg| arg.to_string_lossy().starts_with('-'))
+        .take_while(|arg| !arg.to_string_lossy().starts_with('-'))
+        .take(COMMAND_WORDS)
+    {
+        line.push(' ');
+        line.push_str(&word.to_string_lossy());
+    }
+    one_line(&line)
+}
+
+/// `text` as one line of at most [`COMMAND_CHARS`] characters, each control
+/// character (a newline, an escape) U+FFFD, so it can go to a terminal as it
+/// is.
+fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
+        .take(COMMAND_CHARS)
+        .collect()
 }
 
 /// The operating system's advisory lock on `<stem>.lock` beside the file it
@@ -140,8 +312,10 @@ fn read_holder(path: &Path) -> Result<LockHolder, std::io::Error> {
 /// itself is never unlinked: it is the shared inode every waiter locks, and
 /// deleting it by path after an unlock would put two waiters on two different
 /// inodes, each holding "the" lock. After acquiring, the holder writes its pid
-/// into the file so a waiter that gives up can name who it waited on; the
-/// file's mtime gives the age.
+/// and what it runs into the file, so a waiter can name who it waits on; the
+/// file's mtime gives the age. Before it lets go, the holder empties the
+/// file, so a waiter that reads it between this holder and the next names
+/// nobody, rather than a holder that has gone.
 ///
 /// A knives that takes this path by exclusive create and unlinks it on drop
 /// reads the persistent file as always held, and holds no OS lock while it
@@ -151,7 +325,16 @@ fn read_holder(path: &Path) -> Result<LockHolder, std::io::Error> {
 #[derive(Debug)]
 pub(crate) struct FileLock {
     /// Dropping the handle releases the lock.
-    _file: File,
+    file: File,
+}
+
+impl Drop for FileLock {
+    /// Empty the file while the lock is still held: the handle closes, and
+    /// the lock goes, only after this. A failure leaves the old name, which
+    /// only a message reads.
+    fn drop(&mut self) {
+        let _ = self.file.set_len(0);
+    }
 }
 
 impl FileLock {
@@ -159,6 +342,73 @@ impl FileLock {
     /// guarded by `state.lock`. Waits per `wait`, then gives up loudly:
     /// blocking forever would hide a holder that has hung.
     pub(crate) fn acquire(target: &Path, wait: LockWait) -> Result<Self, LockError> {
+        Self::acquire_seeing(target, wait, None::<fn(&Path, &LockHolder)>)
+    }
+
+    /// [`Self::acquire`] of the ledger's own lock or a ledger repository's
+    /// transport lock, waited for as [`LockWait::ledger`] says
+    /// ([`Self::acquire_announced`]). Every command that carries the ledger
+    /// takes these two locks this way, so none gives up sooner than another,
+    /// but for `ledger migrate`'s pull, which holds every fork's lock and
+    /// `state.lock` and so waits no longer than their own waiters do
+    /// ([`crate::ledger_sweep::pull_at_within`]).
+    pub(crate) fn acquire_ledger(target: &Path) -> Result<(Self, Option<LockHolder>), LockError> {
+        Self::acquire_announced(target, LockWait::ledger())
+    }
+
+    /// [`Self::acquire`] that says so when it waits: with whom the lock file
+    /// named when the first try found it held, `None` when it was free at
+    /// once.
+    ///
+    /// When the first try finds the lock held, one line on stderr names the
+    /// lock, its holder and the longest this command waits, before the wait:
+    /// a command that waits minutes in silence reads as one that hung. A
+    /// wait of zero says nothing, as it does not wait. The line is written
+    /// from a thread of its own, so a stderr that blocks (a full pipe nobody
+    /// reads) holds the line, never the wait or its deadline; once the wait
+    /// ends, the command waits up to [`LINE_WAIT`] more for that thread, so
+    /// a wait that ends at once still leaves its line before the command
+    /// goes on and exits. Where no thread can be made, the line is lost and
+    /// the wait goes on: the wait matters more than its line, and a write on
+    /// this thread could block it.
+    pub(crate) fn acquire_announced(
+        target: &Path,
+        wait: LockWait,
+    ) -> Result<(Self, Option<LockHolder>), LockError> {
+        let mut seen = None;
+        let mut written = None;
+        let acquired = Self::acquire_seeing(
+            target,
+            wait,
+            Some(|path: &Path, holder: &LockHolder| {
+                if !wait.deadline.is_zero() {
+                    let line = waiting_line(path, holder, wait.deadline);
+                    let (done, finished) = std::sync::mpsc::channel();
+                    let spawned = std::thread::Builder::new()
+                        .name("lock-wait-line".to_owned())
+                        .spawn(move || {
+                            let _ = writeln!(std::io::stderr(), "{line}");
+                            let _ = done.send(());
+                        });
+                    written = spawned.ok().map(|_| finished);
+                }
+                seen = Some(holder.clone());
+            }),
+        );
+        if let Some(finished) = written {
+            let _ = finished.recv_timeout(LINE_WAIT);
+        }
+        Ok((acquired?, seen))
+    }
+
+    /// [`Self::acquire`], calling `seeing`, where there is one, with the lock
+    /// file and its holder when the first try finds the lock held, before
+    /// the wait.
+    fn acquire_seeing(
+        target: &Path,
+        wait: LockWait,
+        mut seeing: Option<impl FnOnce(&Path, &LockHolder)>,
+    ) -> Result<Self, LockError> {
         let (path, file) = open(target)?;
         let started = std::time::Instant::now();
         let mut attempt = 0u32;
@@ -166,16 +416,24 @@ impl FileLock {
             match file.try_lock() {
                 Ok(()) => break,
                 Err(TryLockError::WouldBlock) => {
+                    if let Some(seeing) = seeing.take() {
+                        seeing(&path, &read_holder(&file));
+                    }
                     let elapsed = started.elapsed();
                     if elapsed >= wait.deadline {
-                        let holder = read_holder(&path).map_err(|reason| LockError::Io {
-                            path: path.clone(),
-                            reason,
-                        })?;
-                        return Err(LockError::Held { path, holder });
+                        let holder = read_holder(&file);
+                        // The bound it waited, not the clock: a scheduler
+                        // late by a second must not make the message read
+                        // `901s` for a wait of fifteen minutes.
+                        return Err(LockError::Held {
+                            path,
+                            holder,
+                            waited: wait.deadline,
+                        });
                     }
                     let remaining = wait.deadline.saturating_sub(elapsed);
-                    std::thread::sleep(pause(attempt, wait, random_u64()).min(remaining));
+                    let pause = pause(attempt, wait, random_u64(), elapsed);
+                    std::thread::sleep(pause.min(remaining));
                     attempt += 1;
                 }
                 Err(TryLockError::Error(reason)) => {
@@ -198,28 +456,15 @@ impl FileLock {
         }
     }
 
-    /// [`Self::acquire`], with the holder it waited for: `None` when the
-    /// lock was free at once, else whom the lock file named as the wait
-    /// began. For a caller that reports having waited.
-    pub(crate) fn acquire_noting_holder(
-        target: &Path,
-        wait: LockWait,
-    ) -> Result<(Self, Option<LockHolder>), LockError> {
-        if let Some(lock) = Self::try_acquire(target)? {
-            return Ok((lock, None));
-        }
-        let path = target.with_extension("lock");
-        let holder = read_holder(&path).map_err(|reason| LockError::Io { path, reason })?;
-        Ok((Self::acquire(target, wait)?, Some(holder)))
-    }
-
-    /// Ours now: name ourselves for whoever waits on us. A write failure is
-    /// not a lock failure, only a nameless holder in the give-up message.
+    /// Ours now: name ourselves for whoever waits on us, in one write, so a
+    /// waiter never reads half the line. A write failure is not a lock
+    /// failure, only a nameless holder in the give-up message.
     fn held(mut file: File) -> Self {
         if file.set_len(0).is_ok() {
-            let _ = writeln!(file, "{}", std::process::id());
+            let line = format!("{} {}\n", std::process::id(), *THIS_COMMAND);
+            let _ = file.write_all(line.as_bytes());
         }
-        Self { _file: file }
+        Self { file }
     }
 }
 
@@ -253,6 +498,7 @@ mod tests {
         deadline: Duration::from_millis(200),
         floor: Duration::from_millis(5),
         ceiling: Duration::from_millis(40),
+        seniority: None,
     };
 
     #[test]
@@ -410,7 +656,7 @@ mod tests {
     fn pauses_double_to_the_ceiling_and_never_drop_below_the_floor() {
         for attempt in 0..12 {
             for random in [0, 1, u64::MAX / 3, u64::MAX] {
-                let pause = pause(attempt, QUICK, random);
+                let pause = pause(attempt, QUICK, random, Duration::ZERO);
                 let cap = QUICK
                     .floor
                     .saturating_mul(1 << attempt.min(16))
@@ -422,8 +668,179 @@ mod tests {
                 );
             }
         }
-        assert_eq!(pause(0, QUICK, 0), QUICK.floor);
-        assert_eq!(pause(10, QUICK, u64::MAX), QUICK.ceiling);
+        assert_eq!(pause(0, QUICK, 0, Duration::ZERO), QUICK.floor);
+        assert_eq!(pause(10, QUICK, u64::MAX, Duration::ZERO), QUICK.ceiling);
+    }
+
+    #[test]
+    fn pauses_with_seniority_shrink_from_the_ceiling_to_the_floor_as_the_wait_grows() {
+        let wait = LockWait::LEDGER;
+        let seniority = wait.seniority.expect("the ledger wait has a seniority");
+        // A wait that just began pauses up to the ceiling, from its first
+        // attempt: no doubling up from the floor.
+        assert_eq!(pause(0, wait, u64::MAX, Duration::ZERO), wait.ceiling);
+        // Half way, up to half way between the floor and the ceiling.
+        let half = pause(0, wait, u64::MAX, seniority / 2);
+        let middle = wait.floor + wait.ceiling.saturating_sub(wait.floor) / 2;
+        assert!(
+            half.abs_diff(middle) <= Duration::from_millis(1),
+            "{half:?} is not {middle:?}"
+        );
+        // Once the wait has lasted the seniority, and after, the floor alone.
+        for waited in [seniority, seniority * 2, Duration::MAX] {
+            for random in [0, u64::MAX / 3, u64::MAX] {
+                assert_eq!(pause(30, wait, random, waited), wait.floor, "{waited:?}");
+            }
+        }
+        // And no pause leaves [floor, ceiling].
+        for waited in [Duration::ZERO, seniority / 3, seniority] {
+            for random in [0, 1, u64::MAX / 3, u64::MAX] {
+                let pause = pause(3, wait, random, waited);
+                assert!(
+                    pause >= wait.floor && pause <= wait.ceiling,
+                    "{pause:?} at {waited:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_ledger_wait_is_fifteen_minutes_unless_the_environment_names_seconds() {
+        use crate::config::test_support::{EnvironmentGuard, environment_lock};
+        let _lock = environment_lock();
+        let environment = EnvironmentGuard::capture(&[LEDGER_LOCK_WAIT]);
+        for (value, expected) in [
+            (None, Duration::from_mins(15)),
+            (Some("3"), Duration::from_secs(3)),
+            (Some(" 120 "), Duration::from_mins(2)),
+            (Some("0"), Duration::ZERO),
+            (Some("soon"), Duration::from_mins(15)),
+            (Some("-1"), Duration::from_mins(15)),
+            (Some(""), Duration::from_mins(15)),
+        ] {
+            match value {
+                Some(value) => environment.set(LEDGER_LOCK_WAIT, value),
+                None => environment.remove(LEDGER_LOCK_WAIT),
+            }
+            let wait = LockWait::ledger();
+            assert_eq!(wait.deadline, expected, "{value:?}");
+            assert_eq!(wait.seniority, LockWait::LEDGER.seniority, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_holder_names_its_command_up_to_the_first_option_without_option_values() {
+        let words = |args: &[&str]| command_words(args.iter().map(OsString::from));
+        assert_eq!(
+            words(&["--text", "finish", "feat/x", "--why", "port it"]),
+            "knives finish feat/x"
+        );
+        assert_eq!(words(&["ledger", "sweep"]), "knives ledger sweep");
+        assert_eq!(
+            words(&["--json", "notch", "-m", "secret plans", "--repo", "demo"]),
+            "knives notch"
+        );
+        assert_eq!(
+            words(&["release", "cut", "rel/1", "extra", "more", "words"]),
+            "knives release cut rel/1 extra"
+        );
+        assert_eq!(words(&[]), "knives");
+        // A word with a newline or an escape in it stays on one line.
+        assert_eq!(
+            words(&["start", "a\nb\u{1b}[31m"]),
+            "knives start a\u{FFFD}b\u{FFFD}[31m"
+        );
+    }
+
+    #[test]
+    fn a_lock_file_names_its_holders_pid_and_command_and_a_waiter_reads_both() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let path = dir.path().join("state.json");
+        let held = FileLock::acquire(&path, QUICK).expect("first writer");
+
+        // The holder's line: its pid, then what it runs.
+        let text = std::fs::read_to_string(path.with_extension("lock")).expect("read the lock");
+        assert_eq!(text, format!("{} {}\n", std::process::id(), *THIS_COMMAND));
+        assert!(THIS_COMMAND.starts_with("knives"), "{}", *THIS_COMMAND);
+
+        // A waiter that gives up names both.
+        let error = FileLock::acquire(&path, QUICK).expect_err("held");
+        let LockError::Held { holder, waited, .. } = &error else {
+            panic!("expected a Held error, got {error:?}");
+        };
+        assert_eq!(holder.pid, Some(std::process::id()));
+        assert_eq!(holder.command.as_deref(), Some(THIS_COMMAND.as_str()));
+        assert!(*waited >= QUICK.deadline, "{waited:?}");
+        let text = error.to_string();
+        assert!(
+            text.starts_with(&format!(
+                "another knives command (pid {}, `{}`, holding for ",
+                std::process::id(),
+                *THIS_COMMAND
+            )) && text.ends_with(&format!(
+                "s) is holding {}; waited 0s for it; try again in a moment",
+                path.with_extension("lock").display()
+            )),
+            "{text}"
+        );
+        drop(held);
+    }
+
+    #[test]
+    fn a_holder_empties_its_lock_file_as_it_lets_go_so_the_next_waiter_names_nobody() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let path = dir.path().join("state.json");
+        let held = FileLock::acquire(&path, QUICK).expect("first writer");
+        let lock = path.with_extension("lock");
+        assert_ne!(std::fs::read(&lock).expect("read the lock"), b"");
+        drop(held);
+        assert_eq!(std::fs::read(&lock).expect("read the lock"), b"");
+        let holder = read_holder(&File::open(&lock).expect("open the lock file"));
+        assert_eq!(holder.pid, None);
+    }
+
+    #[test]
+    fn a_lock_file_an_older_knives_or_another_program_wrote_reads_safely() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let lock = dir.path().join("state.lock");
+        for (bytes, pid, command) in [
+            // An older knives: its pid alone.
+            (&b"4242\n"[..], Some(4242), None),
+            // This knives.
+            (
+                b"4242 knives finish feat/x\n",
+                Some(4242),
+                Some("knives finish feat/x"),
+            ),
+            // A command with an escape, and a second line, which is not read.
+            (
+                b"4242 knives\x1b[31m red\nsecond line\n",
+                Some(4242),
+                Some("knives\u{FFFD}[31m red"),
+            ),
+            // Bytes that are not UTF-8.
+            (
+                b"4242 knives \xff\xfe\n",
+                Some(4242),
+                Some("knives \u{FFFD}\u{FFFD}"),
+            ),
+            // No pid: nobody named, and no command either.
+            (b"knives finish feat/x\n", None, None),
+            (b"", None, None),
+        ] {
+            std::fs::write(&lock, bytes).expect("write the lock file");
+            let holder = read_holder(&File::open(&lock).expect("open the lock file"));
+            assert_eq!(holder.pid, pid, "{bytes:?}");
+            assert_eq!(holder.command.as_deref(), command, "{bytes:?}");
+        }
+        // A long command is cut to one bounded line.
+        let long = format!("4242 knives {}\n", "x".repeat(COMMAND_CHARS * 2));
+        std::fs::write(&lock, long).expect("write the lock file");
+        let holder = read_holder(&File::open(&lock).expect("open the lock file"));
+        assert_eq!(
+            holder.command.map(|command| command.chars().count()),
+            Some(COMMAND_CHARS)
+        );
     }
 
     #[test]
@@ -461,19 +878,19 @@ mod tests {
     }
 
     #[test]
-    fn a_wait_names_the_holder_it_waited_for_and_a_free_lock_names_none() {
+    fn a_ledger_wait_names_the_holder_it_waited_for_and_a_free_lock_names_none() {
+        use crate::config::test_support::{EnvironmentGuard, environment_lock};
+        let _lock = environment_lock();
+        let environment = EnvironmentGuard::capture(&[LEDGER_LOCK_WAIT]);
+        environment.remove(LEDGER_LOCK_WAIT);
         let dir = tempfile::tempdir().expect("state dir");
         let path = dir.path().join("ledger");
-        let (held, holder) = FileLock::acquire_noting_holder(&path, QUICK).expect("free lock");
+        let (held, holder) = FileLock::acquire_ledger(&path).expect("free lock");
         assert!(holder.is_none(), "{holder:?}");
         let (started, waiting) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn(move || {
             started.send(()).expect("say the wait started");
-            let patient = LockWait {
-                deadline: Duration::from_secs(10),
-                ..QUICK
-            };
-            FileLock::acquire_noting_holder(&path, patient).map(|(_, holder)| holder)
+            FileLock::acquire_ledger(&path).map(|(_, holder)| holder)
         });
         // The waiter tries the lock as soon as it starts; it is let go well
         // after, so the try finds it held however the threads are scheduled.
@@ -483,10 +900,80 @@ mod tests {
         let holder = waiter
             .join()
             .expect("waiter thread")
-            .expect("acquired after release");
+            .expect("acquired after release")
+            .expect("the first try found it held");
+        assert_eq!(holder.pid, Some(std::process::id()));
+        assert_eq!(holder.command.as_deref(), Some(THIS_COMMAND.as_str()));
+    }
+
+    #[test]
+    fn a_ledger_wait_gives_up_at_the_deadline_the_environment_names() {
+        use crate::config::test_support::{EnvironmentGuard, environment_lock};
+        let _lock = environment_lock();
+        let environment = EnvironmentGuard::capture(&[LEDGER_LOCK_WAIT]);
+        environment.set(LEDGER_LOCK_WAIT, "1");
+        let dir = tempfile::tempdir().expect("state dir");
+        let path = dir.path().join("ledger");
+        let _held = FileLock::acquire_ledger(&path).expect("free lock");
+
+        let started = std::time::Instant::now();
+        let error = FileLock::acquire_ledger(&path).expect_err("held past the deadline");
+        let waited = started.elapsed();
+
+        assert!(
+            waited >= Duration::from_secs(1) && waited < Duration::from_secs(5),
+            "{waited:?}"
+        );
+        let text = error.to_string();
+        assert!(
+            text.contains(&format!("(pid {}, `", std::process::id()))
+                && text.contains(&format!(
+                    "is holding {}; waited 1s for it",
+                    path.with_extension("lock").display()
+                )),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_waiting_line_names_the_lock_its_holder_and_the_longest_wait() {
+        let holder = LockHolder {
+            pid: Some(4242),
+            command: Some("knives ledger sweep".to_owned()),
+            held_for: Duration::from_secs(45),
+        };
         assert_eq!(
-            holder.map(|holder| holder.pid),
-            Some(Some(std::process::id()))
+            waiting_line(
+                Path::new("/home/u/.config/knives/ledger.lock"),
+                &holder,
+                Duration::from_mins(15)
+            ),
+            "knives: another knives command (pid 4242, `knives ledger sweep`, holding for 45s) \
+             is holding /home/u/.config/knives/ledger.lock; waiting up to 15m for it"
+        );
+        let nameless = LockHolder {
+            pid: None,
+            command: None,
+            held_for: Duration::from_secs(7),
+        };
+        assert_eq!(
+            waiting_line(Path::new("/l.lock"), &nameless, Duration::from_secs(90)),
+            "knives: another knives command (holder unknown, lock written 7s ago) is holding \
+             /l.lock; waiting up to 90s for it"
+        );
+        // A path with a newline or an escape in it stays on one line, in
+        // the waiting line and in the give-up message alike.
+        let odd = Path::new("/home/u\n\u{1b}[31m/ledger.lock");
+        let line = waiting_line(odd, &nameless, Duration::from_secs(90));
+        assert!(!line.contains('\n') && !line.contains('\u{1b}'), "{line:?}");
+        assert!(
+            line.contains("/home/u\u{FFFD}\u{FFFD}[31m/ledger.lock"),
+            "{line:?}"
+        );
+        let message = held_message(odd, &nameless, Duration::from_secs(90));
+        assert!(
+            !message.contains('\n') && !message.contains('\u{1b}'),
+            "{message:?}"
         );
     }
 }
