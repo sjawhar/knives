@@ -660,6 +660,67 @@ fn finish_touches_nothing_before_it_holds_the_branchs_lock() {
 }
 
 #[test]
+fn a_finish_waiting_for_its_branchs_lock_says_whom_it_waits_for_and_waits_as_the_ledger_does() {
+    // Given: another command about this branch holds its lock, as a `start`
+    // or `finish` of it holds it while it waits for the ledger's locks
+    let lab = Lab::new();
+    let (home, _consumer) = release_test_home(&lab);
+    let workspace = start(&lab, &home);
+    let _held = knives::store::BranchLock::acquire_beside(
+        &home.path().join("state.json"),
+        &knives::ids::UpstreamName::new("demo"),
+        &knives::ids::BranchName::new("feat/gamma"),
+    )
+    .expect("hold the branch's lock");
+
+    // When: a finish runs, with the ledger's wait bounded at two seconds
+    let began = std::time::Instant::now();
+    let refused = lab::knives_command(
+        &lab.work,
+        home.path(),
+        lab.temp_path(),
+        &["--text", "finish", "feat/gamma", "--repo", "demo"],
+    )
+    .env("KNIVES_OWNER", OWNER)
+    .env("KNIVES_LEDGER_LOCK_WAIT", "2")
+    .output()
+    .expect("run finish");
+    let took = began.elapsed();
+
+    // Then: it said whom it waited for, waited the ledger's wait, not a
+    // claim lock's minute, and gave up naming the wait; it took nothing
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(3), "{}", shown(&refused));
+    assert!(
+        took >= std::time::Duration::from_secs(2) && took < std::time::Duration::from_secs(40),
+        "{took:?}\n{stderr}"
+    );
+    let lock = home.path().join("branch-locks/demo/feat-gamma.lock");
+    let prefix = format!(
+        "knives: another knives command (pid {}, `",
+        std::process::id()
+    );
+    let suffix = format!("is holding {}; waiting up to 2s for it", lock.display());
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| line.starts_with(&prefix) && line.ends_with(&suffix))
+            .count(),
+        1,
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "is holding {}; waited 2s for it; try again in a moment",
+            lock.display()
+        )),
+        "{stderr}"
+    );
+    assert!(workspace.is_dir(), "the workspace went without the lock");
+    assert!(claim_held(&home), "the claim went without the lock");
+}
+
+#[test]
 fn finish_reads_the_ledger_under_the_forks_lock() {
     // Given: a writer of the whole fork, as `knives ledger migrate` is while
     // it moves the fork's ledger, holds the fork's lock

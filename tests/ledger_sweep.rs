@@ -238,15 +238,28 @@ fn a_burst_of_concurrent_sweeps_makes_one_commit_and_no_error() {
         outputs.push(child.wait_with_output().expect("wait for a sweep"));
     }
 
-    // Then: every sweep succeeded and said nothing on stderr, the machine's
-    // ref holds exactly one commit carrying all twelve, and it reached the
-    // remote; no sweep left a failure behind.
+    // Then: every sweep succeeded and said nothing on stderr but, for one
+    // that found the lock held, the one line naming whom it waited for; the
+    // machine's ref holds exactly one commit carrying all twelve, and it
+    // reached the remote; no sweep left a failure behind.
+    let lock = home.path().join("ledger.lock");
     for output in &outputs {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let lines: Vec<&str> = stderr.lines().collect();
         assert!(
-            output.status.success() && output.stderr.is_empty(),
-            "a sweep failed: {:?}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
+            output.status.success()
+                && lines.len() <= 1
+                && lines.iter().all(|line| {
+                    // A holder names itself just after it takes the lock, so
+                    // a waiter that read the file first names nobody.
+                    line.starts_with("knives: another knives command (")
+                        && line.ends_with(&format!(
+                            " is holding {}; waiting up to 15m for it",
+                            lock.display()
+                        ))
+                }),
+            "a sweep failed: {:?}\n{stderr}",
+            output.status
         );
     }
     let git_dir = root.join(".git");
@@ -282,7 +295,8 @@ fn a_write_that_finds_the_ledger_lock_held_waits_for_it_and_then_sends() {
     share(home.path(), "alpha", &remote);
     let held = hold_sweep_lock(home.path());
 
-    // When: a note is written, and the holder lets go a moment later.
+    // When: a note is written, and the holder lets go once the write has
+    // said it waits for the lock.
     let mut child = lab::knives_command(
         &lab.work,
         home.path(),
@@ -301,19 +315,38 @@ fn a_write_that_finds_the_ledger_lock_held_waits_for_it_and_then_sends() {
     .stderr(std::process::Stdio::piped())
     .spawn()
     .expect("start knives notch");
-    std::thread::sleep(Duration::from_secs(2));
+    let lines = lab::StderrLines::of(&mut child);
+    let said = lines.wait_for("knives: another knives command");
     let early = child.try_wait().expect("look at the write");
     drop(held);
     let wrote = child.wait_with_output().expect("wait for the write");
+    let stderr = lines.all();
 
-    // Then: it waited for the holder rather than leave its note behind, and
-    // the note is on the remote when it exits.
-    let stderr = String::from_utf8_lossy(&wrote.stderr);
+    // Then: while the holder held the lock it said so in one line, and it
+    // waited for the holder rather than leave its note behind; the note is
+    // on the remote when it exits.
+    let said = said.unwrap_or_else(|| panic!("the write never said it waited: {stderr}"));
     assert!(
         early.is_none(),
         "the write exited under the held lock: {stderr}"
     );
+    assert!(
+        said.starts_with("knives: another knives command (holder unknown, lock written ")
+            && said.ends_with(&format!(
+                "s ago) is holding {}; waiting up to 15m for it",
+                home.path().join("ledger.lock").display()
+            )),
+        "{said}"
+    );
     assert!(wrote.status.success(), "{stderr}");
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| line.starts_with("knives: another knives command"))
+            .count(),
+        1,
+        "{stderr}"
+    );
     assert_eq!(entries_on(&remote, "alpha"), 1);
 }
 
@@ -1022,13 +1055,26 @@ fn a_burst_of_concurrent_writes_reaches_the_remote_without_a_failure() {
         })
         .collect();
 
-    // Then: every write succeeds and says nothing on stderr.
+    // Then: every write succeeds and says nothing on stderr but, for one
+    // whose send found the lock held, the one line naming whom it waited
+    // for (a holder names itself just after it takes the lock, so a waiter
+    // that read the file first names nobody).
+    let lock = home.path().join("ledger.lock");
     for child in children {
         let output = child.wait_with_output().expect("wait for a write");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let lines: Vec<&str> = stderr.lines().collect();
         assert!(
-            output.status.success() && output.stderr.is_empty(),
-            "a write failed: {}",
-            String::from_utf8_lossy(&output.stderr)
+            output.status.success()
+                && lines.len() <= 1
+                && lines.iter().all(|line| {
+                    line.starts_with("knives: another knives command (")
+                        && line.ends_with(&format!(
+                            " is holding {}; waiting up to 15m for it",
+                            lock.display()
+                        ))
+                }),
+            "a write failed: {stderr}"
         );
     }
     // And: when the last one has exited, every note is on the remote, and

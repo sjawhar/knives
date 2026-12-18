@@ -560,8 +560,8 @@ pub fn pending(repository: &Repository, machine: &str) -> Result<Pending, GitErr
 ///
 /// Ref-lock failures are not retried here. Every production caller holds the
 /// git directory's `knives-transport.lock`, so another knives ledger fetch
-/// cannot race this one. A retry would also keep that lock for another
-/// 60-second transport deadline, past what a waiting command is promised.
+/// cannot race this one. A retry would also hold that lock for another
+/// 60-second transport deadline, which every command waiting on it waits out.
 pub fn fetch(repository: &Repository, remote: &str) -> Result<Vec<MachineRef>, GitError> {
     let remote = ref_component("remote", remote)?;
     transport(repository.git().args([

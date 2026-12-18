@@ -1204,7 +1204,9 @@ pub fn knives_command_with_binary(
         .args(args)
         .current_dir(cwd)
         .env("KNIVES_CONFIG_HOME", config_home)
-        .env("HOME", scan_home);
+        .env("HOME", scan_home)
+        // The ledger's lock wait is the binary's own unless a test sets it.
+        .env_remove("KNIVES_LEDGER_LOCK_WAIT");
     command
 }
 
@@ -1244,9 +1246,10 @@ pub fn has_open(pid: u32, path: &Path) -> bool {
 /// exited; whether it waits. It waits while it holds the file open and
 /// another holds the lock: a knives command keeps a lock's file open for
 /// the whole wait, so a test sees the wait itself, with no clock. A knives
-/// command gives up a lock it has waited a minute for, and exits; the poll's
-/// own bound, four minutes, ends a child that hangs elsewhere as a failure,
-/// never a verdict.
+/// command gives up a claim lock it has waited a minute for, and the
+/// ledger's locks after fifteen minutes, and exits; the poll's own bound,
+/// four minutes, ends a child that hangs elsewhere as a failure, never a
+/// verdict.
 pub fn waits_for_a_lock(child: &mut std::process::Child, lock: &Path) -> bool {
     for _ in 0..12_000 {
         if has_open(child.id(), lock) && !lock_is_free(lock) {
@@ -1259,6 +1262,55 @@ pub fn waits_for_a_lock(child: &mut std::process::Child, lock: &Path) -> bool {
     }
     let _ = child.kill();
     panic!("the command neither waited for a lock nor exited in four minutes");
+}
+
+/// The lines a child writes to stderr, as it writes them, for a test that
+/// must see a line while the command still runs, and the whole of its
+/// stderr once it closes.
+pub struct StderrLines {
+    lines: std::sync::mpsc::Receiver<String>,
+    all: std::thread::JoinHandle<String>,
+}
+
+impl StderrLines {
+    /// Read `child`'s piped stderr from now on.
+    pub fn of(child: &mut std::process::Child) -> Self {
+        use std::io::BufRead as _;
+        let stderr = child.stderr.take().expect("the command's stderr is piped");
+        let (send, lines) = std::sync::mpsc::channel();
+        let all = std::thread::spawn(move || {
+            let mut all = String::new();
+            for line in std::io::BufReader::new(stderr)
+                .lines()
+                .map_while(Result::ok)
+            {
+                all.push_str(&line);
+                all.push('\n');
+                let _ = send.send(line);
+            }
+            all
+        });
+        Self { lines, all }
+    }
+
+    /// The next line that starts with `prefix`, waiting up to four minutes;
+    /// `None` when stderr closed, or the time ran out, before one came.
+    pub fn wait_for(&self, prefix: &str) -> Option<String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) if line.starts_with(prefix) => return Some(line),
+                Ok(_) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// All the child wrote to stderr, once it closed it.
+    pub fn all(self) -> String {
+        self.all.join().expect("read the command's stderr")
+    }
 }
 
 /// Whether nobody holds the lock whose file is `path`: nobody ever made it,

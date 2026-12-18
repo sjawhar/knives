@@ -24,7 +24,7 @@ use crate::config::Registry;
 use crate::ids::UpstreamName;
 use crate::ledger::{Appended, inline_human_text, problem_human_text};
 use crate::ledger_git;
-use crate::lock::{FileLock, LockWait};
+use crate::lock::FileLock;
 
 /// A fork with entries this command wrote that its ledger's remote does not
 /// hold once [`send_now`] is done.
@@ -188,9 +188,11 @@ pub fn send_now(root: &Path, registry: &Registry, appended: &[Appended]) -> Sent
         sent.unsent.sort_by(|one, other| one.fork.cmp(&other.fork));
         return sent;
     }
-    match FileLock::acquire(root, LockWait::TRANSPORT) {
-        Ok(_lock) => {
-            if let Some(passed) = pass_each(root, &reached, &carried, &mut sent) {
+    match FileLock::acquire_ledger(root) {
+        // A send that waited for the lock prunes nothing from the record:
+        // the holder may have joined a destination this send never found.
+        Ok((_lock, holder)) => {
+            if let Some(passed) = pass_each(root, &reached, &carried, &mut sent, holder.is_none()) {
                 let mut logged: Vec<String> = setup_problems(root, &routed, Ok(&reached.unreached))
                     .into_values()
                     .flatten()
@@ -306,12 +308,18 @@ fn lacked<'w, 'a>(
 /// entry of `carried`, under the ledger's lock, which the caller holds; each
 /// entry still lacking goes to `sent` as unsent. Every problem of the
 /// passes is returned, for the sweep log; `None` when no destination lacked
-/// one, so that nothing passed and nothing is to be recorded.
+/// one, so that nothing passed and nothing is to be recorded. `prune` is
+/// [`keep`]'s.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the send's root, destinations, entries, outcome and prune choice are one pass's inputs"
+)]
 fn pass_each(
     root: &Path,
     reached: &Destinations,
     carried: &[Vec<Written<'_>>],
     sent: &mut SentNow,
+    prune: bool,
 ) -> Option<Vec<String>> {
     let mut logged = Vec::new();
     let mut passed = false;
@@ -346,7 +354,7 @@ fn pass_each(
     if !passed {
         return None;
     }
-    if let Err(error) = keep(root, &reached.found, &mut tallies) {
+    if let Err(error) = keep(root, &reached.found, &mut tallies, prune) {
         logged.push(error.to_string());
     }
     for tally in &tallies {

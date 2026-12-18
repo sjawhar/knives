@@ -179,6 +179,35 @@ pub fn pull(registry: &Registry, forks: &[&UpstreamName]) -> Pulled {
 /// each fork asked about: any of them may be the one reading its ledger
 /// without them.
 pub fn pull_at(root: &Path, registry: &Registry, forks: &[&UpstreamName]) -> Pulled {
+    pull_waiting(root, registry, forks, LockWait::ledger())
+}
+
+/// [`pull_at`] that waits at most `deadline` for each transport lock.
+///
+/// For a caller holding locks other writers wait no longer than that for,
+/// so its pull never keeps them waiting past their own bound. A lock still
+/// held at the deadline is a problem of the forks the destination carries,
+/// as any failed pull is.
+pub fn pull_at_within(
+    root: &Path,
+    registry: &Registry,
+    forks: &[&UpstreamName],
+    deadline: std::time::Duration,
+) -> Pulled {
+    let ledger = LockWait::ledger();
+    let wait = LockWait {
+        deadline: deadline.min(ledger.deadline),
+        ..ledger
+    };
+    pull_waiting(root, registry, forks, wait)
+}
+
+fn pull_waiting(
+    root: &Path,
+    registry: &Registry,
+    forks: &[&UpstreamName],
+    wait: LockWait,
+) -> Pulled {
     let mut pulled = Pulled {
         root: root.to_owned(),
         ..Pulled::default()
@@ -214,7 +243,7 @@ pub fn pull_at(root: &Path, registry: &Registry, forks: &[&UpstreamName]) -> Pul
         if carried.is_empty() {
             continue;
         }
-        let (done, failures) = pull_one(&destination);
+        let (done, failures) = pull_one(&destination, wait);
         if let Some(done) = done {
             for (path, problem) in done.unwritten() {
                 if let Some(fork) = carried.iter().find(|fork| path.starts_with(fork.as_str())) {
@@ -246,10 +275,14 @@ pub fn pull_at(root: &Path, registry: &Registry, forks: &[&UpstreamName]) -> Pul
     pulled
 }
 
-/// [`pull_held`] under the destination's transport lock.
-fn pull_one(destination: &Destination) -> (Option<ledger_git::Materialised>, Vec<SweepError>) {
-    match FileLock::acquire(destination.transport_lock(), LockWait::TRANSPORT) {
-        Ok(_transport) => pull_held(destination),
+/// [`pull_held`] under the destination's transport lock, waited for as
+/// `wait` says, saying so when it waits.
+fn pull_one(
+    destination: &Destination,
+    wait: LockWait,
+) -> (Option<ledger_git::Materialised>, Vec<SweepError>) {
+    match FileLock::acquire_announced(destination.transport_lock(), wait) {
+        Ok((_transport, _)) => pull_held(destination),
         Err(error) => (None, vec![error.into()]),
     }
 }
