@@ -4,11 +4,11 @@ Read this when a checkout does not bind or binds twice, before you register a fo
 
 ## `knives register`
 
-- The entry goes into the file that its `paste this into …` line names. That file is `repos.toml`, or the source file of a rendered `repos.toml`: one that a tool writes from a source file and that does not keep a paste. The file `repos.toml.source-sha256`, beside `repos.toml`, names that source file.
-- If the line names no file, ask the human which file holds the entry. Edit no file.
-- If `knives register` prints a name that an entry already has, compare that entry's `origin` with `git remote get-url origin` in the checkout. If they match, the entry is this fork under an old upstream URL: ask the human to correct the entry's `upstream`, and do not add a second entry.
-- If they differ, ask the human to give the pasted entry an unused name in its `[repos.<name>]` header.
-- If it prints `already registered as <name>`, change nothing.
+- The entry goes into the file that its `paste this into …` line names. That file is `repos.toml`, or, when a tool writes `repos.toml` from a source file, that source file: a paste into `repos.toml` does not survive the tool's next write. `repos.toml.source-sha256`, beside `repos.toml`, names the source file.
+- When `repos.toml.source-sha256` names no single existing source file, the line names no file and says not to paste into `repos.toml`. Then ask the human which file holds the entry, and edit no file.
+- `knives register` prints an entry only when no entry has this checkout's `upstream`. If the name it prints is already an entry's, compare that entry's `origin` with `git remote get-url origin` in the checkout. If they match, the entry is this fork under an old upstream URL: ask the human to correct the entry's `upstream`, and do not add a second entry.
+- If the two `origin` values differ, ask the human to give the pasted entry an unused name in its `[repos.<name>]` header.
+- If `knives register` prints `already registered as <name>`, change nothing.
 
 ## Registry traps
 
