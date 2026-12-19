@@ -56,13 +56,7 @@ You own the requested outcome, not only the dispatched PRs.
 - Run owners and their reviewers on a strong model, not a fast tier, which works the steps as a checklist.
 - A claim held outside this sweep: report its `why` and continue. A quiet `seen` does not prove the holder died. Never force a claim or restore the jj operation log.
 - Read [references/owners.md](references/owners.md) before you dispatch an owner: what each dispatch holds.
-
-Release-only members are yours, with the same claim, evidence and independent review as an owner's PR:
-
-- Claim a named branch before anyone edits it. An anonymous member (a release parent no branch names) gets no new branch.
-- Before any drop, read [references/drop-sweep.md](references/drop-sweep.md) and follow it.
-- Classify with evidence (supplied upstream, proposed upstream, downstream configuration, obsolete) in `knives notch <branch> -m ... --evidence ...`, or on the release for an anonymous member.
-- Invent no PRs. Do not include an open PR in a release automatically.
+- Release-only members (release parents with no open PR) are yours: read [references/release-only-members.md](references/release-only-members.md) before you claim, classify or drop one.
 
 **Done when:** each open PR has an owner or a named blocker, and each release-only item an owner or a disposition.
 
@@ -78,12 +72,7 @@ Release-only members are yours, with the same claim, evidence and independent re
 
 Do this step when the request includes releases, upstream debt or consumption.
 
-- Classify each member in the release notch before you compose it:
-  - `upstream-PR <url>`: an open or merged upstream PR carries it.
-  - `upstream-pending, placement <notch anchor or commit>`: its `placement:` notch and commit body record the UPSTREAM verdict, the defect or gap, and the reproduction or red→green test its upstream PR opens from.
-  - `neither`: drop it or return it to its author. Never compose it.
-- A classification is disclosure, not a gate: an `upstream-pending` member ships when the release is gated and published.
-- Read [references/release-and-consumers.md](references/release-and-consumers.md) whenever you do this step, and do its five stages in order.
+- Read [references/release-and-consumers.md](references/release-and-consumers.md) whenever you do this step, and do its five stages in order. Stage 2 classifies each member in the release notch before you compose it.
 - An external prerequisite blocks publication or consumption: record the exact blocker and report the stage **blocked**.
 - Decide membership, naming, rehome and compatible repairs yourself. Ask the human only for missing authority, a change of direction or a conflict with stated intent.
 
@@ -91,14 +80,5 @@ Do this step when the request includes releases, upstream debt or consumption.
 
 ## 6. Report verified outcomes
 
-- Build the report from saved observations and notches. Refresh the population for PRs that moved or merged; never lose a row or an original item's disposition.
-- Statuses stay separate: **accounted for**, **verified**, **published**, **consumed**, **blocked**. A handback proves only accounting. A skipped gate or a unit suite is not end-to-end verification.
-- Each cell cites a notch or saved observation:
-
-  `<repo>#<n>: CI <head-specific run conclusions/pending> / review comments <unresolved, dispositions> / review <fresh-context verdict> / e2e <surface evidence or not run> / forbidden <remaining hits>`
-
-  `<repo>/<release>: composition <verified|blocked> / published <revision|not published> / consumers <resolved revisions|blocked> / runtime <evidence|not run>`
-
-- A release-only member row gives its owner or disposition, carriage and verification, with no claimed PR review.
-- Pending CI stays yours after handback: watch it with a background watcher and repair failures. Approval-gated `action_required` stays **unrun**: reproduce the job locally. Do not ask maintainers to approve workflows.
+- Read [references/report.md](references/report.md) before you write the report: how to build it, its separate statuses, the row for each PR, release and release-only member, and pending CI.
 - Do not open unsolicited PRs or issues, go around credential gates, or change shared configuration to make a gate green.
