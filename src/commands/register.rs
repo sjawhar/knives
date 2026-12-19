@@ -210,8 +210,7 @@ pub fn run(target: Option<PathBuf>, registry: &Registry) -> anyhow::Result<Exit>
                     shown(&registry_path)
                 ),
                 Rendering::Unknown(record) => format!(
-                    "paste this into the file {} is rendered from, not into {} itself: a render keeps {} beside it, which names no one existing source file; an entry pasted into {} does not last",
-                    shown(&registry_path),
+                    "paste this into the file {} is rendered from, not into it: {} is a render's record, and knives could not read exactly one existing source file from it; an entry pasted into {} does not last",
                     shown(&registry_path),
                     shown(&record),
                     shown(&registry_path)
@@ -239,8 +238,8 @@ enum Rendering {
     From(PathBuf),
     /// A record is there, at this path, but names no one existing source:
     /// it has no `source` line, a relative one, one whose file is gone, two
-    /// that disagree, or it is not text. The registry is still rendered, so
-    /// a paste into it does not last either.
+    /// or more, it is not text, or it cannot be read. The registry is still
+    /// rendered, so a paste into it does not last either.
     Unknown(PathBuf),
 }
 
@@ -257,8 +256,12 @@ fn rendering(registry: &Path) -> Rendering {
     let mut record = registry.as_os_str().to_owned();
     record.push(".source-sha256");
     let record = PathBuf::from(record);
-    let Ok(bytes) = std::fs::read(&record) else {
-        return Rendering::None;
+    let bytes = match std::fs::read(&record) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Rendering::None,
+        // Unreadable (permissions, a directory at its path): a record is there, so the
+        // registry is rendered whatever it says.
+        Err(_) => return Rendering::Unknown(record),
     };
     let Ok(text) = String::from_utf8(bytes) else {
         return Rendering::Unknown(record);

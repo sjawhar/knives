@@ -79,11 +79,12 @@ fn assert_names_the_registry(home: &tempfile::TempDir, stderr: &str) {
 /// The hint says the registry is rendered but names no file to paste into.
 fn assert_names_no_source(home: &tempfile::TempDir, stderr: &str) {
     let registry = home.path().join("repos.toml");
+    let record = home.path().join("repos.toml.source-sha256");
     assert!(
         stderr.contains(&format!(
-            "paste this into the file {} is rendered from, not into {} itself",
+            "paste this into the file {} is rendered from, not into it: {} is a render's record",
             registry.display(),
-            registry.display()
+            record.display()
         )),
         "{stderr}"
     );
@@ -169,6 +170,29 @@ fn a_record_with_no_usable_source_still_warns_off_the_rendered_registry() {
         assert_names_no_source(&home, &stderr);
         assert!(!stderr.contains("to register:"), "{case}: {stderr}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_record_that_cannot_be_read_still_warns_off_the_rendered_registry() {
+    // Only a missing record means nothing renders the registry: one that is there but
+    // cannot be read still marks a rendered copy.
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = tempfile::tempdir().expect("config home");
+    let source = existing_source(&home, "dotfiles");
+    let record = home.path().join("repos.toml.source-sha256");
+    std::fs::write(&record, render_record(&[&source.display().to_string()])).expect("record");
+    std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    if std::fs::read(&record).is_ok() {
+        // Root reads a mode-000 file; this case cannot be made here.
+        return;
+    }
+    let lab = lab::Lab::new();
+    std::fs::write(home.path().join("repos.toml"), "").expect("empty registry");
+    let output = knives(&lab, &home, &["--text", "register"]);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "{stderr}");
+    assert_names_no_source(&home, &stderr);
 }
 
 #[test]
