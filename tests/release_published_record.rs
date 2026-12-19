@@ -156,7 +156,7 @@ fn cut_dropping(lab: &Lab, home: &tempfile::TempDir, drops: &[String]) -> std::p
     knives_release(lab, home, &args)
 }
 
-/// releases.md's fast-forward recipe for a fixed branch, as written: every
+/// release-publishing.md's fast-forward recipe for a fixed branch, as written: every
 /// parent in order, then the published head; the tree put back; adopt with
 /// its --why; push.
 fn recipe_publish(lab: &Lab, home: &tempfile::TempDir) -> CommitId {
@@ -197,7 +197,7 @@ fn a_landing_placed_first_by_the_fast_forward_recipe_stays_a_member_through_two_
     // of W0, then `feat/land` (a commit on W0, a member built on a recorded
     // write), then `feat/beta`, pushed and
     // recorded by the cut; `feat/gamma` included and published by
-    // releases.md's fast-forward recipe, so `feat/land` is the published
+    // release-publishing.md's fast-forward recipe, so `feat/land` is the published
     // commit's first parent; then `feat/delta` included (edit 1).
     let lab = Lab::new();
     lab.branch("feat/alpha", "alpha.txt", "alpha\n");
@@ -4727,7 +4727,7 @@ fn no_edit_or_adopt_writes_over_a_published_release_no_event_records() {
     }));
 
     // `adopt`: an unpushed `include` over W0, then P1 published by hand over
-    // W0, then releases.md's fast-forward of the include onto P1.
+    // W0, then release-publishing.md's fast-forward of the include onto P1.
     let lab = Lab::new();
     lab.branch("feat/alpha", "alpha.txt", "alpha\n");
     let home = fixed_home(&lab);
@@ -5948,7 +5948,7 @@ fn went_ahead(output: &std::process::Output) -> bool {
 /// C, a cut of `feat/m` (`m one`, `m two`) and `feat/n`, pushed; then in the
 /// work checkout `include feat/x` (E1, which lists M, N and X), `drop
 /// feat/m` (E2, which lists N and X) and, where `drop_x`, `drop feat/x` (E3,
-/// which lists N); then releases.md's fast-forward recipe and its adopt (A),
+/// which lists N); then release-publishing.md's fast-forward recipe and its adopt (A),
 /// pushed. No remote holds E1 or E2: edits are never pushed. Where `drop_x`,
 /// A does not merge `feat/x`, so the push does not send its commit either.
 /// Returns the lab, its home, [E1, A] and [M, X].
@@ -6110,7 +6110,7 @@ fn a_drop_the_clone_cannot_prove_is_refused_naming_the_fetch() {
 #[test]
 fn a_member_dropped_before_a_fast_forward_is_a_drop_not_a_loss() {
     // Given: W0, a cut of `feat/alpha` and `feat/beta`, pushed; `drop
-    // feat/beta`, an edit; then releases.md's fast-forward recipe, which
+    // feat/beta`, an edit; then release-publishing.md's fast-forward recipe, which
     // gives A1 the parents `feat/alpha` and W0, the carrier, whose history
     // holds `feat/beta`; adopted and pushed.
     let lab = Lab::new();
@@ -6499,7 +6499,7 @@ fn an_edit_over_a_recorded_release_of_plain_commits_that_changes_no_file_reads_i
 #[test]
 fn a_drop_before_the_recipe_stays_a_drop_at_the_record_of_a_missed_release_on_the_adopt() {
     // Given: W0, a cut of `feat/alpha` and `feat/beta`, pushed; E, `drop
-    // feat/beta`, an edit; then releases.md's fast-forward recipe, which
+    // feat/beta`, an edit; then release-publishing.md's fast-forward recipe, which
     // gives A1 the parents `feat/alpha` and W0, the carrier, whose history
     // holds `feat/beta`, adopted and pushed; P, published by hand as a merge
     // of A1 and `feat/gamma`, tagged and not recorded, whose history does
@@ -6837,7 +6837,7 @@ fn a_drop_over_a_recorded_release_of_plain_commits_is_a_drop() {
         "{edit:?}"
     );
 
-    // When: releases.md's fast-forward recipe makes A, on E's member and P,
+    // When: release-publishing.md's fast-forward recipe makes A, on E's member and P,
     // the published head, with E's tree, adopts A and pushes it; then a
     // plain cut runs.
     let a = recipe_publish(&lab, &home);
@@ -7334,7 +7334,7 @@ fn a_drop_of_a_member_the_carrier_keeps_drops_it() {
         "{edit:?}"
     );
 
-    // When: releases.md's fast-forward recipe makes A, on E's member and P,
+    // When: release-publishing.md's fast-forward recipe makes A, on E's member and P,
     // the published head, with E's tree, adopts A and pushes it; then a
     // plain cut runs.
     let a = recipe_publish(&lab, &home);
@@ -7590,7 +7590,7 @@ fn an_include_over_a_release_that_keeps_members_keeps_its_resolution_of_a_file_t
         "{out}"
     );
 
-    // When: releases.md's fast-forward steps publish the edit, then a plain
+    // When: release-publishing.md's fast-forward steps publish the edit, then a plain
     // cut runs.
     let a = recipe_publish(&lab, &home);
     let cut = knives_release(&lab, &home, &["cut"]);
@@ -7623,7 +7623,7 @@ fn an_include_over_a_release_that_keeps_members_keeps_its_resolution_of_a_file_t
 /// then `feat/land` merged upstream by a merge commit as pull request #7;
 /// then `knives start` and the bare `knives release rebase`, which moves
 /// `feat/alpha` and `feat/beta` onto that merge and retires `feat/land` as
-/// landed; then releases.md's fast-forward recipe, which adopts A1 and pushes
+/// landed; then release-publishing.md's fast-forward recipe, which adopts A1 and pushes
 /// it; then a plain cut, which records A1. The trunk holds `feat/land`, and
 /// A1's carrier W0 holds it in its history. Returns the lab, its home, A1 and
 /// `feat/land`'s commit.
@@ -7774,7 +7774,7 @@ fn a_kept_member_a_member_parent_rewrites_is_dropped_with_that_parent() {
 fn a_drop_made_again_after_a_branch_built_on_the_member_stays_a_drop() {
     // Given: W0, the first cut of `feat/m` and `feat/n`, pushed; then E1,
     // `drop feat/m`; E2, `include feat/m-next`, a branch built on `feat/m`;
-    // E3, `drop feat/m-next`; then releases.md's fast-forward recipe, which
+    // E3, `drop feat/m-next`; then release-publishing.md's fast-forward recipe, which
     // gives A3 the member `feat/n` and W0 as carrier, adopts it and pushes it.
     let lab = Lab::new();
     lab.branch("feat/m", "m.txt", "m one\nm two\n");
@@ -7940,7 +7940,7 @@ fn a_kept_member_a_member_parent_rewrites_is_read_as_that_parent_by_include_and_
 
 /// W0, the first cut of `feat/m` (`m one`, `m two`) and `feat/n`, pushed;
 /// then E1, `drop feat/m`; E2, `include feat/m-next`, a branch built on
-/// `feat/m`; E3, `drop feat/m-next`; then releases.md's fast-forward recipe,
+/// `feat/m`; E3, `drop feat/m-next`; then release-publishing.md's fast-forward recipe,
 /// which gives A3 the member `feat/n` and W0 as carrier, adopts it and pushes
 /// it; then the cut with `--allow-drop <feat/m>`, which records A3 with
 /// `feat/m` dropped. Returns the lab, its home and the commits of `feat/m`,
@@ -8434,7 +8434,7 @@ fn a_kept_member_that_only_another_trunk_view_reaches_stays_a_member_and_no_drop
     assert_edit_at_integration(&lab, &edit);
     assert!(recorded_member_parents(&edit).contains(&k), "{edit:?}");
 
-    // When: releases.md's fast-forward recipe publishes the edit as A, an
+    // When: release-publishing.md's fast-forward recipe publishes the edit as A, an
     // adopt, and a plain cut runs.
     let a = recipe_publish(&lab, &home);
     let cut = knives_release(&lab, &home, &["cut"]);
@@ -8510,7 +8510,7 @@ fn a_kept_member_upstream_merged_after_the_base_stays_a_member_until_a_rebase() 
     assert_edit_at_integration(&lab, &edit);
     assert!(recorded_member_parents(&edit).contains(&k), "{edit:?}");
 
-    // When: releases.md's fast-forward recipe publishes the edit as A, an
+    // When: release-publishing.md's fast-forward recipe publishes the edit as A, an
     // adopt, and a plain cut runs.
     let a = recipe_publish(&lab, &home);
     let cut = knives_release(&lab, &home, &["cut"]);
@@ -8685,7 +8685,7 @@ fn a_member_kept_through_a_carrier_an_older_include_lists_unlabelled_is_no_drop(
     // P's `alpha.txt` and whose unlabelled parent W0 holds `feat/alpha`.
     let (lab, home, _, [alpha, _, _]) = older_include_over_a_kept_member(true);
 
-    // When: releases.md's fast-forward recipe publishes E1 as A, an adopt,
+    // When: release-publishing.md's fast-forward recipe publishes E1 as A, an adopt,
     // and a plain cut runs.
     let a = recipe_publish(&lab, &home);
     let cut = knives_release(&lab, &home, &["cut"]);
@@ -8867,7 +8867,7 @@ fn an_unproven_drop_names_the_later_edit_that_left_the_member_out() {
     // E1, the older `include feat/delta`, takes `alpha two` out, and its
     // unlabelled parent W0 still holds `feat/alpha`. Then `feat/x`, a branch
     // off the trunk, and E2, `include feat/x`; E3, `drop feat/x`;
-    // releases.md's fast-forward recipe, which adopts A and pushes it; a
+    // release-publishing.md's fast-forward recipe, which adopts A and pushes it; a
     // second clone, which fetches A; then `feat/x` pushed, which that clone
     // does not fetch. E2 qualifies through published A, so its omitted
     // `feat/x` remains an intermediate-write obligation too.
@@ -9059,7 +9059,7 @@ fn an_unproven_drop_does_not_repeat_a_given_loss_reason() {
 }
 
 /// W0, the first cut of `feat/alpha`, pushed; then `include feat/beta` and
-/// releases.md's fast-forward recipe, which adopts A1 on W0 and pushes it,
+/// release-publishing.md's fast-forward recipe, which adopts A1 on W0 and pushes it,
 /// and A1 tagged: a published release whose one record is the recipe's
 /// adopt, which is no cut event; then P2, published by hand as a merge of A1
 /// and `feat/gamma`, and tagged. Returns the lab, its home, A1 and P2.
@@ -9177,7 +9177,7 @@ fn the_plain_cut_of_a_release_on_an_adopt_records_it_after_the_at_record() {
 }
 
 /// W0, the first cut of `feat/alpha` (`alpha one`, `alpha two`), pushed;
-/// then `include feat/beta` (E), unpublished; then releases.md's
+/// then `include feat/beta` (E), unpublished; then release-publishing.md's
 /// fast-forward recipe, as [`recipe_publish`] runs it, which builds A1 from
 /// E's parents and W0, with `alpha two` taken out of `alpha.txt` by hand
 /// before its adopt; A1 pushed and tagged: a published release whose one
@@ -9484,7 +9484,7 @@ fn a_drop_of_a_member_that_leaves_the_resolved_file_keeps_the_resolution() {
 /// W0, the first cut of `feat/alpha` and `feat/beta`, which both add
 /// `shared.txt`, so the cut leaves it conflicted; the conflict resolved by
 /// hand to `alpha` then `beta` and adopted as A1, a fix by hand, pushed; then
-/// `include feat/delta`, which adds `delta.txt`, and releases.md's
+/// `include feat/delta`, which adds `delta.txt`, and release-publishing.md's
 /// fast-forward recipe, which adopts A2 and pushes it. A2 holds A1's
 /// `shared.txt` as it is: it is the file's reference, and the fix is held
 /// there. Returns the lab, its home, A1 and A2.
