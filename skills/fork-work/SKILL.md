@@ -49,20 +49,14 @@ Read-only investigation is exempt. Placement is your judgment, not a question fo
 
 ## 4. Ship the fork member, and open the upstream PR alongside
 
-1. Push one commit on the release's shared base to the fork remote. Record it with `knives notch`.
-2. Give the tip and the red→green evidence to the release-claim holder, who includes it in the release in hand and publishes. Nobody holds the release claim: do this yourself (`maintaining-fork-release`).
-3. The consumer pins the published name and deploys.
-
-- A release member is a branch on the fork remote. Record its review by branch and exact SHA, not as a PR: pull requests target `upstream` only, never the fork. Only `knives release` puts a member in a release.
-- The release owner's process opens the upstream PR (`pr-preflight`) from a commit with an `Omp-Session` trailer, once the `placement:` notch says UPSTREAM. It gates nothing: not the release, the pin or the deploy. Ask nobody; wait for no approval.
-- After it opens, its review rounds, body edits, rebases and close are the owning session's work, not a human's.
+Read [references/shipping-a-member.md](references/shipping-a-member.md) before you do any of these to a member: push it, record its review, give it to the release-claim holder, pin or deploy its release, or open or work on its upstream PR.
 
 ## 5. Get your workspace with `knives start`
 
 1. `knives start <branch> --why "what you are doing"` claims the branch and opens a jj workspace on it. Work only there. A `start` that pauses may be fetching or making its workspace, or waiting for another agent's lock, which it says (step 2): let it finish.
 2. When your active work stops, also to wait for review, run `knives finish <branch>`. What it keeps: `knives finish --help`. A `start` or `finish` that prints `waiting up to 15m` waits for another command's hold on the lock that line names: the branch's, when another `start` or `finish` of the branch runs, or the ledger's. Let it run, and do not run it again beside itself. Each lock's wait is fifteen minutes on its own, so do not bound the whole command at fifteen minutes.
 3. A subagent that runs as a session of its own runs knives with `KNIVES_OWNER` set to its parent's owner name (the parent reads it from its claim in `knives status` and passes it on), so its `knives start <branch>` resumes the parent's claim. The parent never releases its claim for the subagent.
-4. For a release name, `knives start <release name>` takes the release claim. A hand resolution on the release commit follows step 2 of `maintaining-fork-release`'s `references/release-wide-writes.md`.
+4. For a release name, `knives start <release name>` takes the release claim. Before you change the release commit by hand, for any reason, follow step 2 of [`maintaining-fork-release`'s release-wide writes](../maintaining-fork-release/references/release-wide-writes.md).
 
 ## 6. Never improvise
 
