@@ -1,6 +1,6 @@
 # Recording a published historical composition
 
-Read this before you record a release already published on a fixed release branch with `knives release cut --at <P2> --predecessor <P1>`.
+Read this before you record, with `knives release cut --at`, releases already published on a fixed release branch.
 
 ## Historical recording on a fixed branch
 
@@ -45,7 +45,7 @@ readability check. A successful retention push does not replace these reads.
 
 The Historical record keeps real parents separate from the inherited predecessor.
 Member-own-line readers use eligible predecessor pins from their own active history.
-Keep the predecessor's inherited members, hand fixes and old-tip obligations: each remains a separate obligation.
+When you record P2, keep the predecessor's inherited members, hand fixes and old tips: each stays a separate obligation.
 Later ordinary records remain `kind = "event"`. Their optional
 `inherited_predecessor` retains the history link without adding a Git parent.
 The original Historical entry remains part of the ledger.

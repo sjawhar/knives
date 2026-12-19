@@ -32,10 +32,10 @@ Run `knives ledger migrate` once on each machine. Read [references/ledger.md](re
 - Read [references/coordination.md](references/coordination.md) before `sync`, `preflight`, `start`, `finish`, `track` or `depends`, and when a command waits on a lock.
 - Read [references/ledger.md](references/ledger.md) before you read or write `knives notch`, set up ledger sharing, or run `knives ledger sweep` or `migrate`.
 - Read [references/release-composition.md](references/release-composition.md) before you plan, cut, `include`, `drop`, `advance` or `rebase` a release, or read `release members`.
-- Read [references/release-adopt.md](references/release-adopt.md) before you adopt a hand change on the release commit, when a release write refuses and names `knives release adopt`, and when a release write prints `could not check` or `is published`.
-- Read [references/release-refusals.md](references/release-refusals.md) when the publish remote refuses a write's push, when a refusal names a write this clone does not hold, or when `cut --corrects` names a hidden write.
-- Read [references/release-publishing.md](references/release-publishing.md) before you push a release. Read [references/release-historical.md](references/release-historical.md) before you record a release already published on a fixed release branch with `knives release cut --at <P2> --predecessor <P1>`.
-- Read [references/releases.md](references/releases.md) when a member's newest listing write is a cut this clone does not hold (an absent listing cut), and when `knives release reap` keeps a cut.
+- Read [references/release-adopt.md](references/release-adopt.md) before you adopt a hand change on the release commit, when a release write refuses and tells you to run `knives release adopt`, and when a release write prints `could not check` or `is published`.
+- Read [references/release-refusals.md](references/release-refusals.md) when the publish remote refuses a write's push, when a release write refuses or stops with an error after its push, when a refusal names a write this clone does not hold, or when `cut --corrects` names a hidden write.
+- Read [references/release-publishing.md](references/release-publishing.md) before you push a release. Read [references/release-historical.md](references/release-historical.md) before you record, with `knives release cut --at`, releases already published on a fixed release branch.
+- Read [references/releases.md](references/releases.md) when a member's listing reference is a cut this clone does not hold (an absent listing cut), and when `knives release reap` keeps a cut.
 - Read [references/configuration.md](references/configuration.md) when a checkout does not bind or binds twice, before you register a fork or edit `repos.toml` or `[trust]`, and when you configure the OpenCode plugin.
 
 ## What changes state
