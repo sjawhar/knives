@@ -613,7 +613,9 @@ lacks, is reported as `stacked-history`, and the plan stops calling the cut `fla
 whose side parents the release already carries brings nothing but the member's own line:
 `include` takes such a branch beside the members it merges, a named `advance` takes one that
 continues a member (the one the last event recorded under its name, keeping the others it
-merged), and both name the merge. The members of the release in hand are its member parents
+merged, or else, where the record names none of the members it holds under its name, the one
+it is built on whose history holds the others, below), and both name the merge. The members of
+the release in hand are its member parents
 and each member that the newest recorded write at the release's commit keeps without merging
 it, as the record of a release that merges one member onto its carrier keeps the carrier's
 recorded members (`; keeps <n> recorded member(s) it does not merge`), which the release holds
@@ -636,9 +638,20 @@ against every member: a branch whose merge joins a kept member is included as on
 joins a member parent is, and one whose merge brings in a commit that no member and no trunk
 position holds is still refused: the refusal lists the commits the branch brings past the
 trunk and every member, which are the commits the release does not carry, and so no commit of
-a kept member. `drop` and `advance` find a kept member as a member, a bare `advance` names one
-whose branch moved, `include` of a branch that moved past one points at `advance`, `rebase`
-moves it with the member parents, and the plan lists it among the members. Every edit over
+a kept member. An `advance` of a member that the release in hand holds, to a tip built on it
+(the release holds none of the commits the tip has past the member, and each of them has the
+member in its history; where the record names the member under a branch, only a branch of
+that name), reads the tip past what the release holds: each merge and release cut the
+release's history holds is carried, so a member built on earlier writes of the release, whose
+old tip holds the members those writes merged, moves as the one member the branch continues,
+and what it reports that the member brings is the tip's commits that the release does not
+hold; a merge or release cut past the release is measured as above. A tip built on a later
+commit the release holds, such as a member a later write dropped that a carrier still holds,
+is not built on the member under it, nor is a branch rebuilt on the trunk, or with a trunk
+line of its own, that merges the member. `drop` and `advance` find
+a kept member as a member, a bare `advance` names one whose branch moved, `include` of a
+branch that moved past one points at `advance`, `rebase` moves it with the member parents,
+and the plan lists it among the members. Every edit over
 such a release, `include` of a new member among them, composes every member afresh, the kept
 ones among its parents, measured against them, and keeps the release's own change over them,
 what it resolved over its members; its loss check reads a kept member's lines as any member's.

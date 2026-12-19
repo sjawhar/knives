@@ -317,9 +317,10 @@ impl EditContext<'_> {
     /// Refuse, saying why, a branch whose history past the trunk carries more
     /// than its own line: `None` after refusing. Otherwise whether its history
     /// carries merges whose side lines the release's other members already
-    /// carry, said once when it does. `replacing` are the parents the branch
-    /// would replace: they do not count as carried, exactly as the plan
-    /// measures a member against the others once it is in.
+    /// carry, said once when it does. `replacing` is the parent the branch
+    /// would replace: it does not count as carried, exactly as the plan
+    /// measures a member against the others once it is in
+    /// ([`carries_member_line`]).
     ///
     /// Membership is the parent set, and a parent that carries a release merge
     /// carries every member of that release: the cut is not flat however many
@@ -333,21 +334,15 @@ impl EditContext<'_> {
         &self,
         branch: &str,
         tip: &knives::ids::CommitId,
-        (before, replacing): (&str, &[knives::ids::CommitId]),
+        (before, replacing): (&str, Option<&knives::ids::CommitId>),
     ) -> anyhow::Result<Option<bool>> {
-        let carried: Vec<knives::ids::CommitId> = self
-            .stacked
-            .carried
-            .iter()
-            .filter(|parent| !replacing.contains(parent))
-            .cloned()
-            .collect();
-        let context = StackedHistoryContext {
-            carried: &carried,
-            replaced: replacing.first(),
-            ..self.stacked
+        let history = match replacing {
+            Some(member) => {
+                carries_member_line(self.stacked, self.recorded, member, (branch, tip))?
+            }
+            None => member_history(self.stacked, branch, tip)?,
         };
-        match member_history(context, branch, tip)? {
+        match history {
             MemberHistory::Linear => Ok(Some(false)),
             MemberHistory::CarriedMerges { merges, own } => {
                 let listed: Vec<&str> = merges.iter().map(knives::ids::CommitId::short).collect();
@@ -414,6 +409,22 @@ impl EditContext<'_> {
         )?)
     }
 
+    /// The member `branch`, at `tip`, replaces among those `lookup` found
+    /// ([`knives::release_model::replaced_member`]).
+    fn replaced_member<'l>(
+        &self,
+        branch: &str,
+        tip: &knives::ids::CommitId,
+        lookup: &'l MemberLookup,
+    ) -> anyhow::Result<Option<&'l CommitId>> {
+        Ok(knives::release_model::replaced_member(
+            self.stacked,
+            self.recorded,
+            lookup,
+            (branch, tip),
+        )?)
+    }
+
     /// Whether a bare `advance` takes `branch`, at `tip`, as a candidate. A
     /// branch carrying more than its own line is refused, and one whose merges
     /// the release already carries is left to the verb named for it: a bare
@@ -430,14 +441,14 @@ impl EditContext<'_> {
             MemberHistory::CarriedMerges { .. } | MemberHistory::Landed { .. } => {
                 if !release.parents.contains(tip) {
                     let lookup = self.member_parents(branch, tip)?;
-                    let replaced = (!self.integrates(branch, tip, &lookup)?)
-                        .then(|| {
-                            knives::release_model::replaced_member(self.recorded, &lookup, branch)
-                        })
-                        .flatten();
+                    let replaced = if self.integrates(branch, tip, &lookup)? {
+                        None
+                    } else {
+                        self.replaced_member(branch, tip, &lookup)?
+                    };
                     if let Some(member) = replaced
                         && let MemberHistory::Stacked(stacked) =
-                            carries_member_line(self.stacked, member, (branch, tip))?
+                            carries_member_line(self.stacked, self.recorded, member, (branch, tip))?
                     {
                         println!(
                             "{repo}: {}; rebase it off the trunk before advancing onto it",
@@ -911,6 +922,7 @@ fn edit_release_pass(
             carried: &release.parents,
             written: &written,
             replaced: None,
+            release: Some(&release.commit),
         },
     };
     let outcome = match change {
@@ -2470,7 +2482,7 @@ fn include_edit(
     if context.refuse_if_other_series(target, &tip, "including it")? {
         return Ok(EditOutcome::Settled(Exit::Incomplete));
     }
-    let Some(merged) = context.admit_history(target, &tip, ("including it", &[]))? else {
+    let Some(merged) = context.admit_history(target, &tip, ("including it", None))? else {
         return Ok(EditOutcome::Settled(Exit::Incomplete));
     };
     let lookup = context.member_parents(target, &tip)?;
@@ -2489,15 +2501,15 @@ fn include_edit(
             lookup.parents.len(),
             listed.join(", ")
         );
-    } else if let Some(parent) =
-        knives::release_model::replaced_member(context.recorded, &lookup, target)
-            .or_else(|| lookup.parents.first())
+    } else if let Some(parent) = context
+        .replaced_member(target, &tip, &lookup)?
+        .or_else(|| lookup.parents.first())
     {
         // A successor that carries its member's line past the other members
         // (its own earlier tip merged back in) is refused by `advance` too.
         if merged
             && let MemberHistory::Stacked(stacked) =
-                carries_member_line(context.stacked, parent, (target, &tip))?
+                carries_member_line(context.stacked, context.recorded, parent, (target, &tip))?
         {
             println!(
                 "{repo}: {}; rebase it off the trunk before advancing onto it",
@@ -2850,10 +2862,9 @@ fn advance_named_members(
         let Some(lookup) = context.named_advance_lookup(branch.as_str(), &tip)? else {
             return Ok(None);
         };
-        // One member it continues, or among several the one recorded under
-        // this branch's own name: the others it merged stay.
-        let replaced =
-            knives::release_model::replaced_member(context.recorded, &lookup, branch.as_str());
+        // One member it continues: among several, the one recorded under this
+        // branch's own name, else the one it is built on; the others stay.
+        let replaced = context.replaced_member(branch.as_str(), &tip, &lookup)?;
         match (lookup.parents.as_slice(), replaced) {
             ([], _) => {
                 println!(
@@ -2867,11 +2878,7 @@ fn advance_named_members(
                 // Measured against the members it does not replace, as the plan
                 // measures it once it is in.
                 if context
-                    .admit_history(
-                        branch.as_str(),
-                        &tip,
-                        ("advancing onto it", std::slice::from_ref(parent)),
-                    )?
+                    .admit_history(branch.as_str(), &tip, ("advancing onto it", Some(parent)))?
                     .is_none()
                 {
                     return Ok(None);
@@ -2940,11 +2947,7 @@ fn advance_named_member_from(
         return Ok(None);
     }
     if context
-        .admit_history(
-            branch.as_str(),
-            &tip,
-            ("advancing onto it", std::slice::from_ref(old)),
-        )?
+        .admit_history(branch.as_str(), &tip, ("advancing onto it", Some(old)))?
         .is_none()
     {
         return Ok(None);

@@ -24,6 +24,8 @@ A supplied `--allow-loss` reason does not waive unread evidence or an unproven m
 
 An advance keeps every old tip its pass reads as a loss reference, whether or not it records a lost line. It leaves conflicted paths for a person, and `adopt` reads those tips against the person's resolution ([releases.md](releases.md#knives-release-adopt)). A tip the pass does not read, as under `advance --from` with a new tip that does not hold it, gets no reference. A loss reference adds no membership.
 
+An `advance` of a member to a tip built on it reads the tip past what the release in hand holds: a member built on earlier writes of the release moves, and `include` of it names `advance`. A stacked-history refusal of such a tip names a merge or release cut past what the release holds, a line the tip would bring in; no flag passes it.
+
 An edit or cut whose `refs/knives/…` push the publish remote refuses writes and records nothing, and moves no bookmark. Make the remote take the push and run the same command again ([releases.md](releases.md#when-a-writes-push-is-refused)).
 
 Absent listing writes follow the shared [stand-in and same-name published supersession rule](releases.md#an-absent-listing-cut), without waiving a loss or drop.

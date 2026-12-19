@@ -640,6 +640,7 @@ fn settle_rows_after_phases(
                 carried: &[],
                 written: &std::collections::BTreeSet::new(),
                 replaced: None,
+                release: None,
             },
             input.tips,
         )?);

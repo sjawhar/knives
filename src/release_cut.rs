@@ -7376,6 +7376,7 @@ fn stacked_branches(
         carried: &[],
         written: &std::collections::BTreeSet::new(),
         replaced: None,
+        release: None,
     };
     let mut stacked = Vec::new();
     for (branch, tip) in carried {
