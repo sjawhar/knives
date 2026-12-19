@@ -4,6 +4,7 @@ Read this when a checkout does not bind or binds twice, before you register a fo
 
 ## `knives register`
 
+- The entry goes into the file its last line names: `repos.toml`, or the file a render makes `repos.toml` from (named in the record `repos.toml.source-sha256` beside it). A paste into a rendered `repos.toml` does not survive the render.
 - Replace any section of the name it prints; never add a duplicate.
 
 ## Registry traps
