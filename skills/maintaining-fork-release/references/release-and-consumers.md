@@ -8,7 +8,12 @@ Read this whenever you do step 5. Do the five stages in order.
 2. **Compose the intended release** with `include`, `advance`, `drop --why`, `rebase` and `cut`, behind the barrier in [release-wide-writes.md](release-wide-writes.md).
    - Advance repaired members to verified heads. Include an unreleased PR only when it is intended and ready to ship.
    - Read the real consumer pins before you choose an in-place edit or a new cut. When an edit is refused, follow the remedy the refusal names. Make no parallel lineage and no forced ref move, and keep required old refs reachable.
-   - Classify each member (SKILL.md step 5), and apply the `fork-work` ownership test again. A policy-shaped member is a missing capability (UPSTREAM, with its PR in the same work) or consumer work, which is `neither`.
+   - Before you classify a member, apply the `fork-work` ownership test to it again. A policy-shaped member is a missing capability (UPSTREAM, with its PR in the same work) or consumer work, which is `neither`.
+   - Classify each member in the release notch before you compose it:
+     - `upstream-PR <url>`: an open or merged upstream PR carries it.
+     - `upstream-pending, placement <notch anchor or commit>`: its `placement:` notch and commit body record the UPSTREAM verdict, the defect or gap, and the reproduction or red→green test its upstream PR opens from.
+     - `neither`: drop it or return it to its author. Never compose it.
+   - A classification is disclosure, not a gate: an `upstream-pending` member ships when the release is gated and published.
    - Before any parent leaves the candidate, read [drop-sweep.md](drop-sweep.md) and finish its sweep for every leaving parent, not only those a reviewer named. Without a finished sweep, keep the parent or its rebuild.
    - A heading, `--why`, `--allow-drop`, the drop note or a quiet orphan gate says nothing about the content behind a parent. A member's own content can be superseded while a line that reaches the release only through it is not.
    - For absent listing writes, keep the obligations and allowances in the shared [same-name published supersession rule](../../using-knives/references/releases.md#an-absent-listing-cut).

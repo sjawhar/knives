@@ -76,19 +76,8 @@ Each line of the net diff gets a verdict in a `record:` notch row with its path 
 - **`dropped`** cites the notch or ruling behind the commit that wrote the line (`file annotate -r <parent>`). A composition parent speaks only for the composition.
 - Alternatively, `dropped` cites a search of each consumer's pinned revision that shows no use, including a configuration key or keyword the consumer sets and the fork reads. A literal name match is not this search.
 - A **removed** line that the candidate still has needs a verdict: why the deletion is not necessary, or a lost deletion.
-- A line with no verdict is a **loss to restore**, however much of its path or hunk is settled.
-
-## Restoring a loss
-
-- Restore by block and merge. Never type it. A **block** is the removed and added lines between two context lines.
-- A block with a printed line goes back whole, with its settled lines. A settled line next to a loss can be part of the lost code.
-- Put each block of the parent copy with no printed line back to its fork side. Then merge: `git merge-file -p "$t/cand" "$t/fork" "$t/restore"`, with the fork copy from `file show -r <fork>`. Rule on what it lands and on each conflict.
-  - A line the candidate already holds at that place comes out once and is `carried`.
-  - A place that the candidate rewrote is a conflict. Read it by hand, with the restore side as the lost block. `git merge-file --diff3` shows the full place.
-  - A shared run of four or more lines with a letter or digit comes out once, between two conflicts. Each side needs it.
-- Never use a two-way `diff` of parent and candidate. It pairs lines by text and loses parts of the block.
-- The restore is a member, classified like others, never a drop. When the candidate does that work in a different place, put the restore there.
+- A line with no verdict is a **loss to restore**, however much of its path or hunk is settled. Restore it as [restoring-a-loss.md](restoring-a-loss.md) says.
 
 ## Finished
 
-The sweep is finished when each line that the passes print, the merge lands or a non-head holds has its own `record:` row: per path, those lines less the lines the rows name print nothing. One row per path, or a path list, does not do this, and non-head lines can be on paths that no swept diff lists.
+The sweep is finished when each line that the passes print, the [restore merge](restoring-a-loss.md) lands or a non-head holds has its own `record:` row: per path, those lines less the lines the rows name print nothing. One row per path, or a path list, does not do this, and non-head lines can be on paths that no swept diff lists.
