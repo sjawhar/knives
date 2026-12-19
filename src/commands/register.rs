@@ -168,10 +168,11 @@ pub fn snippet(name: &str, entry: &RepoEntry) -> Result<String, toml::ser::Error
 /// The snippet stays raw: it is TOML for a person to paste into
 /// `repos.toml`, so it must arrive as the file needs it, and TOML is the
 /// reader that escapes it — `toml` writes a control character in a string as
-/// `\u001B`, never as a byte a terminal acts on. The path the line under it
-/// names ([`default_config_path`]) is built from the environment this
-/// process was started in, not from its own words, so it is escaped like
-/// every other path printed here.
+/// `\u001B`, never as a byte a terminal acts on. The paths the line under it
+/// names ([`default_config_path`], and the record and source [`rendering`]
+/// reads) come from the environment and a file this process did not write,
+/// not from its own words, so they are escaped like every other path printed
+/// here.
 ///
 /// # Errors
 ///
@@ -195,9 +196,28 @@ pub fn run(target: Option<PathBuf>, registry: &Registry) -> anyhow::Result<Exit>
                 eprintln!("  warning: {}", inline_human_text(warning));
             }
             print!("{}", snippet(&name, &entry)?);
+            let registry_path = default_config_path();
+            let shown = |path: &Path| inline_human_text(&path.display().to_string());
+            let paste = match rendering(&registry_path) {
+                Rendering::None => format!(
+                    "paste this into {} to register; hooks reload the registry on every event, so it takes effect on the next tool call",
+                    shown(&registry_path)
+                ),
+                Rendering::From(source) => format!(
+                    "paste this into {} to register: {} is rendered from it, so an entry pasted into {} does not last; knives reads the entry after the next render that succeeds",
+                    shown(&source),
+                    shown(&registry_path),
+                    shown(&registry_path)
+                ),
+                Rendering::Unknown(record) => format!(
+                    "paste this into the file {} is rendered from, not into it: {} is a render's record, and knives could not read exactly one existing source file from it; an entry pasted into {} does not last",
+                    shown(&registry_path),
+                    shown(&record),
+                    shown(&registry_path)
+                ),
+            };
             eprintln!(
-                "paste this into {} to register; hooks reload the registry on every event, so it takes effect on the next tool call\n  convention: origin = your fork (push target, PR heads); upstream = the maintainer's repo (fetch only)",
-                inline_human_text(&default_config_path().display().to_string())
+                "{paste}\n  convention: origin = your fork (push target, PR heads); upstream = the maintainer's repo (fetch only)"
             );
             Ok(Exit::Ok)
         }
@@ -205,6 +225,54 @@ pub fn run(target: Option<PathBuf>, registry: &Registry) -> anyhow::Result<Exit>
             eprintln!("{}", problem_human_text(&line));
             Ok(Exit::Usage)
         }
+    }
+}
+
+/// Whether the registry is written by a render from another file, and from
+/// which, as the record a render keeps beside it says.
+#[derive(Debug, PartialEq, Eq)]
+enum Rendering {
+    /// No record: a person edits the registry itself.
+    None,
+    /// The record names one existing file by its absolute path.
+    From(PathBuf),
+    /// A record is there, at this path, but names no one existing source:
+    /// it has no `source` line, a relative one, one whose file is gone, two
+    /// or more, it is not text, or it cannot be read. The registry is still
+    /// rendered, so a paste into it does not last either.
+    Unknown(PathBuf),
+}
+
+/// Read the record a render keeps beside `registry`:
+/// `<registry>.source-sha256`, whose line `source <path>` holds the absolute
+/// path of the file the registry is rendered from. An entry pasted into a
+/// rendered registry does not survive the render (it is replaced, or the
+/// render refuses to run until it is moved), so [`run`] names the source.
+///
+/// A relative path would be read against the caller's directory, not the
+/// render's, and a path whose file does not exist (a source since moved, or
+/// a name the record could not hold on one line) is not a place to paste.
+fn rendering(registry: &Path) -> Rendering {
+    let mut record = registry.as_os_str().to_owned();
+    record.push(".source-sha256");
+    let record = PathBuf::from(record);
+    let bytes = match std::fs::read(&record) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Rendering::None,
+        // Unreadable (permissions, a directory at its path): a record is there, so the
+        // registry is rendered whatever it says.
+        Err(_) => return Rendering::Unknown(record),
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Rendering::Unknown(record);
+    };
+    let mut named = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("source "))
+        .map(PathBuf::from);
+    match (named.next(), named.next()) {
+        (Some(source), None) if source.is_absolute() && source.is_file() => Rendering::From(source),
+        _ => Rendering::Unknown(record),
     }
 }
 
