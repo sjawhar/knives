@@ -1,6 +1,6 @@
 # Recording a published historical composition
 
-Read this before you record, with `knives release cut --at`, releases already published on a fixed release branch.
+Read this before you run `knives release cut --at` to record releases already published on a fixed release branch.
 
 ## Historical recording on a fixed branch
 

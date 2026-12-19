@@ -1,15 +1,15 @@
 # Release routing, absent listing cuts and reap
 
-Read this when a member's listing reference is a cut this clone does not hold (an absent listing cut), and when `knives release reap` keeps a cut. Composition and edits: [release-composition.md](release-composition.md).
+Read this when the recorded write a member is read against (its listing reference) is a cut this clone does not hold, and when `knives release reap` keeps a cut. Composition and edits: [release-composition.md](release-composition.md).
 
 What a carrier is: `knives release cut --help`.
 
 The other release cases have their own references:
 
 - Before you adopt a hand change on the release commit, when a release write refuses and tells you to run `knives release adopt`, and when a release write prints `could not check` or `is published`: [release-adopt.md](release-adopt.md).
-- When the publish remote refuses a write's push, when a release write refuses or stops with an error after its push, when a refusal names a write this clone does not hold, or when `cut --corrects` names a hidden write: [release-refusals.md](release-refusals.md).
+- When the publish remote refuses a write's push, when a release write refuses or stops with an error after it has pushed, when a refusal names a write this clone does not hold, or when `cut --corrects` names a hidden write: [release-refusals.md](release-refusals.md).
 - Before you push a release: [release-publishing.md](release-publishing.md).
-- Before you record, with `knives release cut --at`, releases already published on a fixed release branch: [release-historical.md](release-historical.md).
+- Before you run `knives release cut --at` to record releases already published on a fixed release branch: [release-historical.md](release-historical.md).
 
 ## An absent listing cut
 
