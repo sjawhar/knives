@@ -25,35 +25,6 @@ Run `knives ledger migrate` once on each machine. Read [references/ledger.md](re
 10. After any hand change on a release commit, run `knives release adopt <name>` before the next release write.
 11. Before a raw `jj rebase` of a branch, run fork-work's bidirectional gate (§7).
 
-## Recording a published historical composition
-
-On a fixed release branch, record P1 first, then supply complete evidence:
-
-```sh
-knives release cut --at "$P1"
-knives release cut --at "$P2" --predecessor "$P1" \
-  --member "$M1" --member "$M2" --tree "$TREE2"
-```
-
-Use P2's full Git tree ID and every real parent exactly once. Both releases
-must be published. At least one member must be built on P1, and P1 must be
-the newest active recorded write of this name in each such member's history.
-A member built below P1 may hold only recorded writes P1 holds. Keep inherited
-members, hand fixes and old-tip obligations. Missing evidence is not
-permission to waive a loss.
-
-Historical has a permanent fork-wide compatibility cost. Clients without
-Historical support, including the published v6.1.21 and v6.1.24 binaries, refuse
-release recording on that ledger. Each machine sharing it MUST update knives.
-NEVER change the kind for an unsupported client.
-Ordinary later records remain Event and retain `inherited_predecessor`.
-
-This is not a universal ref-write fence. A Historical entry arriving between
-passes can leave a pushed retention ref. Confirmation refuses without a
-successful composition event or named-bookmark move. Treat that ref as
-unrecorded. Transport, maintenance and tracking keep their actual semantics.
-
-
 ## Which reference to read
 
 - Read [references/reports.md](references/reports.md) when you read `repos` or `audit` output.
@@ -61,13 +32,13 @@ unrecorded. Transport, maintenance and tracking keep their actual semantics.
 - Read [references/coordination.md](references/coordination.md) before `sync`, `preflight`, `start`, `finish`, `track` or `depends`, and when a command waits on a lock.
 - Read [references/ledger.md](references/ledger.md) before you read or write `knives notch`, set up ledger sharing, or run `knives ledger sweep` or `migrate`.
 - Read [references/release-composition.md](references/release-composition.md) before you plan, cut, `include`, `drop`, `advance` or `rebase` a release, or read `release members`.
-- Read [references/releases.md](references/releases.md) before you adopt a hand change, when a release write prints `could not check` or `is published`, when a reap keeps a cut, and before you push a release.
+- Read [references/releases.md](references/releases.md) before you adopt a hand change, when a release write refuses or prints `could not check` or `is published`, when a reap keeps a cut, before you push a release, and before you record an already published composition on a fixed release branch. It names the reference for each case.
 - Read [references/configuration.md](references/configuration.md) when a checkout does not bind or binds twice, before you register a fork or edit `repos.toml` or `[trust]`, and when you configure the OpenCode plugin.
 
 ## What changes state
 
 - Which commands write: each command's `--help`.
-- Release commands never push a release name or a member branch. Each command that records a write pushes only that write's own ref, `refs/knives/{cuts,edits,adopts}/<id>`, to the publish remote before it records it. Publish as [references/releases.md](references/releases.md#publishing) says.
+- Release commands never push a release name or a member branch. Each command that records a write pushes only that write's own ref, `refs/knives/{cuts,edits,adopts}/<id>`, to the publish remote before it records it. Publish as [references/release-publishing.md](references/release-publishing.md#publishing) says.
 - `knives hook claude-code|opencode` is harness plumbing. Do not run it.
 
 ## Is this content carried?
