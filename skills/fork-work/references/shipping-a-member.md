@@ -1,6 +1,6 @@
 # Ship the fork member, and open the upstream PR alongside
 
-Read this before you push a fork member to the fork remote, record its review, give it to the release-claim holder, pin its release in the consumer, or open or work on its upstream pull request.
+Read this before you push a fork member to the fork remote, record its review, give it to the release-claim holder, pin or deploy its release in the consumer, or open or work on its upstream pull request.
 
 1. Push one commit on the release's shared base to the fork remote. Record it with `knives notch`.
 2. Give the tip and the red→green evidence to the release-claim holder, who includes it in the release in hand and publishes. Nobody holds the release claim: do this yourself (`maintaining-fork-release`).

@@ -49,7 +49,7 @@ Read-only investigation is exempt. Placement is your judgment, not a question fo
 
 ## 4. Ship the fork member, and open the upstream PR alongside
 
-Before you push a member, record its review, give it to the release-claim holder, pin its release in the consumer, or open or work on its upstream PR, read [references/shipping-a-member.md](references/shipping-a-member.md).
+Before you push a member, record its review, give it to the release-claim holder, pin or deploy its release in the consumer, or open or work on its upstream PR, read [references/shipping-a-member.md](references/shipping-a-member.md).
 
 ## 5. Get your workspace with `knives start`
 
