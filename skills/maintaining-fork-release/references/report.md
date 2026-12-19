@@ -1,6 +1,6 @@
 # Reporting verified outcomes
 
-Read this before you write any report of this work, interim or final (SKILL.md step 6).
+Read this before you write any report of this work, interim or final.
 
 - Build the report from saved observations and notches. Refresh the population for PRs that moved or merged; never lose a row or an original item's disposition.
 - Statuses stay separate: **accounted for**, **verified**, **published**, **consumed**, **blocked**. A handback proves only accounting. A skipped gate or a unit suite is not end-to-end verification.

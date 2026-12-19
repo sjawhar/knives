@@ -12,6 +12,7 @@ You own the requested outcome, not only the dispatched PRs.
 - A PR-only request ends at verified PR maintenance: no release or deployment change. Upstream debt or good releases also need step 5.
 - Obey explicit exclusions, for example "no deployment".
 - `fork-work` governs workspace entry, `using-knives` command semantics, `using-jj` version control.
+- Read [references/report.md](references/report.md) before you write any report of this work, interim or final: how to build it, its separate statuses, and the row for each PR, release and release-only member.
 
 ## 1. Read `knives notch` first
 
@@ -81,5 +82,4 @@ Do this step when the request includes releases, upstream debt or consumption.
 
 ## 6. Report verified outcomes
 
-- Read [references/report.md](references/report.md) before you write the report: how to build it, its separate statuses, and the row for each PR, release and release-only member.
 - Do not open unsolicited PRs or issues, go around credential gates, or change shared configuration to make a gate green.

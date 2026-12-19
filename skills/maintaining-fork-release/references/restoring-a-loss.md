@@ -1,6 +1,6 @@
 # Restoring a loss
 
-Read this when a line of a drop sweep's net diff has no verdict: it is a loss to restore. `$t` and `<fork>` are as in [drop-sweep.md](drop-sweep.md). `$t/cand` and `$t/par` are the candidate and parent copies that the count pass in drop-sweep.md writes. Write `$t/fork` with `jj --ignore-working-copy file show -r <fork> 'root:"<path>"' > "$t/fork"`. Copy `$t/par` to `$t/restore`; the steps below change that copy.
+Read this when a line of a drop sweep's net diff has no verdict: it is a loss to restore. `$t` and `<fork>` are as in [drop-sweep.md](drop-sweep.md). `$t/cand` and `$t/par` are the candidate and parent copies of the loss's `<path>`, as the count pass in drop-sweep.md writes them; run its two `file show` lines again for `<path>` if a later path overwrote them. Write `$t/fork` with `jj --ignore-working-copy file show -r <fork> 'root:"<path>"' > "$t/fork"`; when `<fork>` names several heads, write it from their merged tree instead, `$g show <tree>:<path> > "$t/fork"`, as drop-sweep.md's net diff does. Copy `$t/par` to `$t/restore`; the steps below change that copy.
 
 - Restore by block and merge. Never type it. A **block** is the removed and added lines between two context lines.
 - A block with a printed line goes back whole, with its settled lines. A settled line next to a loss can be part of the lost code.
