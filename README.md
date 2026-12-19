@@ -407,10 +407,12 @@ roots = ["~/projects/company"]        # every repository under these directories
 A fork entry does not grant guidance; `[trust]` does, and it follows the
 repository wherever it is cloned. From anywhere inside a checkout,
 `knives register` prints the entry for it; nothing writes the file for you.
-It says which file to paste the entry into: `repos.toml`, or, when a tool
-renders `repos.toml` from another file and keeps a record beside it,
-`repos.toml.source-sha256`, with a line `source <absolute path>`, that file.
-A paste into a rendered `repos.toml` is replaced at its next render.
+It says which file to paste the entry into. That is `repos.toml`, unless a
+tool renders `repos.toml` from another file and keeps a record beside it,
+`repos.toml.source-sha256`: an entry pasted into a rendered `repos.toml` does
+not survive the render. When the record has one line `source <absolute path>`
+and that file exists, it names that file; otherwise it says to paste into the
+file `repos.toml` is rendered from, and names the record.
 Trust is decided for the repository of the nearest `.git` above a file: a repository nested in
 another never borrows the outer one's identity, and one with no remotes matches only by `roots`.
 

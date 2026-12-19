@@ -36,17 +36,15 @@ fn register_prints_a_snippet_for_an_unregistered_checkout() {
 }
 
 /// The record a render keeps beside the registry it wrote: four lines of what
-/// the render depends on and wrote, then, where `source` is given, the line
-/// naming the file it rendered.
-fn render_record(source: Option<&str>) -> String {
-    let lines = "sha256 0000\nworkspaces /w\nrender 1111\ncopy 2222\n";
-    source.map_or_else(
-        || lines.to_owned(),
-        |source| format!("{lines}source {source}\n"),
+/// the render depends on and wrote, then one `source` line for each path given.
+fn render_record(sources: &[&str]) -> String {
+    sources.iter().fold(
+        "sha256 0000\nworkspaces /w\nrender 1111\ncopy 2222\n".to_owned(),
+        |record, source| format!("{record}source {source}\n"),
     )
 }
 
-fn register_hint(home: &tempfile::TempDir, record: Option<&str>) -> String {
+fn register_hint(home: &tempfile::TempDir, record: Option<&[u8]>) -> String {
     let lab = lab::Lab::new();
     std::fs::write(home.path().join("repos.toml"), "").expect("empty registry");
     if let Some(record) = record {
@@ -58,13 +56,39 @@ fn register_hint(home: &tempfile::TempDir, record: Option<&str>) -> String {
     stderr
 }
 
-#[test]
-fn register_names_the_registry_when_nothing_renders_it() {
-    let home = tempfile::tempdir().expect("config home");
+/// A source file that exists, under HOME, as a render's source does.
+fn existing_source(home: &tempfile::TempDir, name: &str) -> std::path::PathBuf {
+    let source = home.path().join(name).join("knives/repos.toml");
+    std::fs::create_dir_all(source.parent().expect("parent")).expect("source dir");
+    std::fs::write(&source, "").expect("source");
+    source
+}
+
+/// The hint says to paste into the registry itself, as before this change.
+fn assert_names_the_registry(home: &tempfile::TempDir, stderr: &str) {
     let registry = home.path().join("repos.toml");
-    let stderr = register_hint(&home, None);
     assert!(
         stderr.contains(&format!(
+            "paste this into {} to register; hooks reload",
+            registry.display()
+        )),
+        "{stderr}"
+    );
+}
+
+/// The hint says the registry is rendered but names no file to paste into.
+fn assert_names_no_source(home: &tempfile::TempDir, stderr: &str) {
+    let registry = home.path().join("repos.toml");
+    assert!(
+        stderr.contains(&format!(
+            "paste this into the file {} is rendered from, not into {} itself",
+            registry.display(),
+            registry.display()
+        )),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains(&format!(
             "paste this into {} to register",
             registry.display()
         )),
@@ -73,31 +97,22 @@ fn register_names_the_registry_when_nothing_renders_it() {
 }
 
 #[test]
-fn register_names_the_registry_when_its_render_record_names_no_source() {
-    // Control: the record an older render wrote names no source, so the hint is today's.
+fn register_names_the_registry_when_nothing_renders_it() {
+    // Control: with no record beside it, the registry is the file a person edits.
     let home = tempfile::tempdir().expect("config home");
-    let registry = home.path().join("repos.toml");
-    let stderr = register_hint(&home, Some(&render_record(None)));
-    assert!(
-        stderr.contains(&format!(
-            "paste this into {} to register",
-            registry.display()
-        )),
-        "{stderr}"
-    );
+    let stderr = register_hint(&home, None);
+    assert_names_the_registry(&home, &stderr);
 }
 
 #[test]
 fn register_names_the_source_a_rendered_registry_is_made_from() {
-    // A paste into a rendered copy is deleted by its next render: on 2026-12-19 a render
-    // deleted a [repos.pulumi] entry pasted where this line said to paste it.
+    // A paste into a rendered copy does not survive its render: a render deleted an entry
+    // pasted where this line used to say to paste it.
     let home = tempfile::tempdir().expect("config home");
     let registry = home.path().join("repos.toml");
-    let source = home.path().join("dotfiles/knives/repos.toml");
-    let stderr = register_hint(
-        &home,
-        Some(&render_record(Some(&source.display().to_string()))),
-    );
+    let source = existing_source(&home, "dotfiles");
+    let record = render_record(&[&source.display().to_string()]);
+    let stderr = register_hint(&home, Some(record.as_bytes()));
     assert!(
         stderr.contains(&format!("paste this into {} to register", source.display())),
         "{stderr}"
@@ -114,18 +129,63 @@ fn register_names_the_source_a_rendered_registry_is_made_from() {
 }
 
 #[test]
-fn register_names_the_registry_when_the_record_names_a_relative_source() {
-    // A relative path would be read against the caller's directory, not the render's.
+fn a_record_with_no_usable_source_still_warns_off_the_rendered_registry() {
+    // A record without one existing absolute source: the copy is still rendered (an older
+    // render's record, or a render that refused to replace a hand edit and so never wrote
+    // the newer record), so the registry is not the place to paste either.
     let home = tempfile::tempdir().expect("config home");
-    let registry = home.path().join("repos.toml");
-    let stderr = register_hint(&home, Some(&render_record(Some("knives/repos.toml"))));
+    let one = existing_source(&home, "one").display().to_string();
+    let two = existing_source(&home, "two").display().to_string();
+    let missing = home
+        .path()
+        .join("gone/knives/repos.toml")
+        .display()
+        .to_string();
+    let cases: [(&str, Vec<u8>); 6] = [
+        ("no source line", render_record(&[]).into_bytes()),
+        (
+            "a relative source",
+            render_record(&["knives/repos.toml"]).into_bytes(),
+        ),
+        (
+            "a source that does not exist",
+            render_record(&[&missing]).into_bytes(),
+        ),
+        (
+            "a relative line, then an absolute one",
+            render_record(&["knives/repos.toml", &one]).into_bytes(),
+        ),
+        (
+            "two absolute sources",
+            render_record(&[&one, &two]).into_bytes(),
+        ),
+        (
+            "a record that is not text",
+            b"sha256 \xff\xfe\nsource /x\n".to_vec(),
+        ),
+    ];
+    for (case, record) in cases {
+        let stderr = register_hint(&home, Some(&record));
+        assert_names_no_source(&home, &stderr);
+        assert!(!stderr.contains("to register:"), "{case}: {stderr}");
+    }
+}
+
+#[test]
+fn the_source_path_from_the_record_is_escaped_before_it_is_printed() {
+    // The record is a file, not knives' own words: a terminal control sequence in the
+    // source's name must not reach the terminal.
+    let home = tempfile::tempdir().expect("config home");
+    let source = existing_source(&home, "x\u{1b}]0;t\u{7}");
+    let record = render_record(&[&source.display().to_string()]);
+    let stderr = register_hint(&home, Some(record.as_bytes()));
     assert!(
-        stderr.contains(&format!(
-            "paste this into {} to register",
-            registry.display()
-        )),
-        "{stderr}"
+        stderr.contains("to register:"),
+        "the source was named: {stderr}"
     );
+    assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
+    assert!(!stderr.contains('\u{7}'), "{stderr:?}");
+    assert!(stderr.contains('\u{FFFD}'), "{stderr:?}");
 }
 
 #[test]
