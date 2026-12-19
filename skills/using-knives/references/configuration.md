@@ -4,7 +4,8 @@ Read this when a checkout does not bind or binds twice, before you register a fo
 
 ## `knives register`
 
-- Replace any section of the name it prints; never add a duplicate.
+- The entry goes into the file its `paste this into …` line names: `repos.toml`, or the file a render makes `repos.toml` from, which the record `repos.toml.source-sha256` beside it names. A paste into a rendered `repos.toml` does not survive the render. When that record names no single existing file, the line names none and says not to paste into `repos.toml`.
+- If the name it prints is already another entry's, ask the human to choose an unused name. If it says `already registered as <name>`, change nothing.
 
 ## Registry traps
 

@@ -12,7 +12,7 @@ Do this before you read code too.
 1. Run `knives repos`. Not listed: this skill does not apply. Listed: other agents share it, and a checkout exists.
 2. `not on this machine` means the scan of `~` found none, not that none exists. Before you clone, `cd` into a likely checkout and run `knives status`.
 3. `ambiguous: N checkouts`: do not pick one. Ask.
-4. Should be managed but is not listed: run `knives register` in it and give the snippet it prints to the human for `repos.toml`. Do not edit `repos.toml`.
+4. Should be managed but is not listed: run `knives register` in it and give the human the snippet and its `paste this into …` line, word for word. That line names `repos.toml` or, where a render writes `repos.toml` from another file, that file; when it names none, ask the human which file it is. Do not edit any of these files.
 
 ## 2. Read the status and the notches
 
