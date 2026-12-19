@@ -4,11 +4,11 @@ Read this when a checkout does not bind or binds twice, before you register a fo
 
 ## `knives register`
 
-- The entry goes into the file that its `paste this into …` line names. That file is `repos.toml`. When a tool writes `repos.toml` from a source file, the entry goes into that source file: a paste into `repos.toml` does not survive the tool's next write. `repos.toml.source-sha256`, beside `repos.toml`, names the source file.
-- When `repos.toml.source-sha256` names no single existing source file, the line names no file and says not to paste into `repos.toml`. Then ask the human which file holds the entry, and edit no file.
-- `knives register` prints an entry only when no entry has this checkout's `upstream`. If the name it prints is already an entry's, compare that entry's `origin` with `git remote get-url origin` in the checkout. If they match, the entry is this fork under an old upstream URL: ask the human to correct the entry's `upstream`, and do not add a second entry.
-- If the two `origin` values differ, ask the human to give the pasted entry an unused name in its `[repos.<name>]` header.
-- If `knives register` prints `already registered as <name>`, change nothing.
+- The entry goes into the file that its `paste this into …` line names. With no `repos.toml.source-sha256` beside `repos.toml`, that file is `repos.toml`. When that record names exactly one existing source file by absolute path, a tool writes `repos.toml` from that file, and the line names it: a paste into `repos.toml` does not survive the tool's next write.
+- When that record cannot be read, or does not name exactly one existing source file, the line names no file to paste into. Ask the human which file holds the entry, and edit no file.
+- `knives register` prints `already registered as <name>` when an entry's `upstream` is this checkout's `upstream` remote (knives compares host and path, ignoring case, scheme, user, port and a final `.git`). Then change nothing.
+- Otherwise it prints an entry. Before you give it to the human, run `knives status` in the checkout. If its `problems` say the checkout `has <fork>'s origin, but its upstream remote is …`, the checkout is that fork with another upstream, and a second entry is wrong. Ask the human which upstream is right; that line names both fixes, the checkout's `upstream` remote or the entry's `upstream`.
+- If the name `knives register` prints is already an entry's, ask the human to give the pasted entry an unused name in its `[repos.<name>]` header.
 
 ## Registry traps
 

@@ -1,6 +1,6 @@
 # When a release write is refused
 
-Read this when a release write refuses: its push, a write this clone does not hold, or a correction that names a hidden write.
+Read this when the publish remote refuses a write's push, when a refusal names a write this clone does not hold, or when `cut --corrects` names a hidden write.
 
 ## When a write's push is refused
 

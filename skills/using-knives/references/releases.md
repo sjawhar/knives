@@ -1,17 +1,15 @@
-# Recording, repairing, reaping and publishing a release
+# Release routing, absent listing cuts and reap
 
-Read this when you finish a release by hand, when a write refuses or prints `could not check` or `is published`, when a reap keeps a cut, before you push a release, and before you record a published composition. Composition and edits: [release-composition.md](release-composition.md).
+Read this when a member's newest listing write is a cut this clone does not hold (an absent listing cut), and when `knives release reap` keeps a cut. Composition and edits: [release-composition.md](release-composition.md).
 
 What a carrier is: `knives release cut --help`.
 
-Then read the reference for the case:
+The other release cases have their own references:
 
-- Before you adopt a hand change on the release commit, and when a write prints `could not check` or `is published`: [release-adopt.md](release-adopt.md).
-- When a release write refuses (its push, a write this clone does not hold, or a correction that names a hidden write): [release-refusals.md](release-refusals.md).
+- Before you adopt a hand change on the release commit, when a release write refuses and names `knives release adopt`, and when a release write prints `could not check` or `is published`: [release-adopt.md](release-adopt.md).
+- When the publish remote refuses a write's push, when a refusal names a write this clone does not hold, or when `cut --corrects` names a hidden write: [release-refusals.md](release-refusals.md).
 - Before you push a release: [release-publishing.md](release-publishing.md).
-- Before you record an already published composition on a fixed release branch: [release-historical.md](release-historical.md).
-- When a member's listing reference is an absent cut: the section below.
-- When a reap keeps a cut: the last section below.
+- Before you record a release already published on a fixed release branch with `knives release cut --at <P2> --predecessor <P1>`: [release-historical.md](release-historical.md).
 
 ## An absent listing cut
 

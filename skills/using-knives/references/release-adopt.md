@@ -1,6 +1,6 @@
 # Recording a hand change on a release
 
-Read this before you adopt a hand change on the release commit, and when a release write prints `could not check` or `is published`.
+Read this before you adopt a hand change on the release commit, when a release write refuses and names `knives release adopt`, and when a release write prints `could not check` or `is published`.
 
 ## `knives release adopt`
 
