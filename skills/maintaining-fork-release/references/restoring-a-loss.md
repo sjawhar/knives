@@ -1,6 +1,6 @@
 # Restoring a loss
 
-Read this when a line of a drop sweep's net diff has no verdict: it is a loss to restore. `$t`, `<candidate>`, `<parent>` and `<fork>` are as in [drop-sweep.md](drop-sweep.md).
+Read this when a line of a drop sweep's net diff has no verdict: it is a loss to restore. `$t` and `<fork>` are as in [drop-sweep.md](drop-sweep.md). `$t/cand` is the candidate copy its count pass writes. `$t/fork` is the fork copy, and `$t/restore` is the parent copy with the lost blocks put back.
 
 - Restore by block and merge. Never type it. A **block** is the removed and added lines between two context lines.
 - A block with a printed line goes back whole, with its settled lines. A settled line next to a loss can be part of the lost code.

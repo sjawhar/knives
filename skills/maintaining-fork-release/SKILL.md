@@ -56,7 +56,7 @@ You own the requested outcome, not only the dispatched PRs.
 - Run owners and their reviewers on a strong model, not a fast tier, which works the steps as a checklist.
 - A claim held outside this sweep: report its `why` and continue. A quiet `seen` does not prove the holder died. Never force a claim or restore the jj operation log.
 - Read [references/owners.md](references/owners.md) before you dispatch an owner: what each dispatch holds.
-- Release-only members (release parents with no open PR) are yours: read [references/release-only-members.md](references/release-only-members.md) before you claim, classify or drop one.
+- Release-only members (release parents with no open PR) are yours: read [references/release-only-members.md](references/release-only-members.md) before you do any work on one.
 
 **Done when:** each open PR has an owner or a named blocker, and each release-only item an owner or a disposition.
 
@@ -65,6 +65,7 @@ You own the requested outcome, not only the dispatched PRs.
 - When an owner sends a packet, a handback or a `decision:`, read [references/owners.md](references/owners.md): the relay checks, accepted dispositions, and which questions reach the human.
 - The claim holder writes the branch. A lone branch's rebase follows `fork-work`. A release-member rebase is yours.
 - Before a release-wide write (a release rebase, a `rehome needed` handback, a hand resolution on the release commit), read [references/release-wide-writes.md](references/release-wide-writes.md): the claim barrier, the per-member checks and the `adopt` record.
+- Pending CI stays yours after handback: watch it with a background watcher and repair failures. Approval-gated `action_required` stays **unrun**: reproduce the job locally. Do not ask maintainers to approve workflows.
 
 **Done when:** each packet has a verdict, each handback agrees with notches and current state, and each integration change has preserved-content evidence.
 
@@ -72,7 +73,7 @@ You own the requested outcome, not only the dispatched PRs.
 
 Do this step when the request includes releases, upstream debt or consumption.
 
-- Read [references/release-and-consumers.md](references/release-and-consumers.md) whenever you do this step, and do its five stages in order. Stage 2 classifies each member in the release notch before you compose it.
+- Read [references/release-and-consumers.md](references/release-and-consumers.md) whenever you do this step, and do its five stages in order. In stage 2, classify each member in the release notch before you compose the release.
 - An external prerequisite blocks publication or consumption: record the exact blocker and report the stage **blocked**.
 - Decide membership, naming, rehome and compatible repairs yourself. Ask the human only for missing authority, a change of direction or a conflict with stated intent.
 
@@ -80,5 +81,5 @@ Do this step when the request includes releases, upstream debt or consumption.
 
 ## 6. Report verified outcomes
 
-- Read [references/report.md](references/report.md) before you write the report: how to build it, its separate statuses, the row for each PR, release and release-only member, and pending CI.
+- Read [references/report.md](references/report.md) before you write the report: how to build it, its separate statuses, and the row for each PR, release and release-only member.
 - Do not open unsolicited PRs or issues, go around credential gates, or change shared configuration to make a gate green.

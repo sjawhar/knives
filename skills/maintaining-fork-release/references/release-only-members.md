@@ -1,6 +1,6 @@
 # Release-only members
 
-Read this before you claim, classify or drop a release-only member: a release parent with no open PR.
+Read this before you do any work on a release-only member: a release parent with no open PR.
 
 Release-only members are yours, with the same claim, evidence and independent review as an owner's PR:
 
