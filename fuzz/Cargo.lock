@@ -1708,7 +1708,7 @@ dependencies = [
 
 [[package]]
 name = "knives"
-version = "7.3.5"
+version = "7.3.6"
 dependencies = [
  "anyhow",
  "clap",
