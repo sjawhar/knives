@@ -317,25 +317,56 @@ fn a_flag_ahead_of_the_command_does_not_take_the_commands_place() {
     assert_eq!(found[0].1["args"], serde_json::json!(["view", "5"]));
 }
 
-#[test]
-fn a_call_stopped_by_sigterm_records_itself_and_still_dies_by_the_signal() {
-    // Given: an agent's watch whose gh runs for a while, and a caller that stops
-    // knives with SIGTERM, as a tool's timeout does.
-    let scratch = tempfile::tempdir().expect("scratch");
-    let log = scratch.path().join("calls");
-    let mut command = knives_gh_command(
-        scratch.path(),
+/// How [`start_watch`] starts knives.
+#[derive(Clone, Copy)]
+enum Launch {
+    /// As it is.
+    Plain,
+    /// In a process group of its own, as a shell's job.
+    OwnGroup,
+    /// As the argument of this program, such as `nohup`.
+    Under(&'static str),
+}
+
+/// An agent's `gh run watch` started through knives as `launch` says, whose
+/// gh marks that it started, then sleeps `secs` and exits 7. Returns once gh
+/// has started.
+fn start_watch(root: &Path, log: &Path, secs: u32, launch: Launch) -> std::process::Child {
+    let knives = knives_gh_command(
+        root,
         &["run", "watch", "9", "-R", "acme/widgets"],
-        &[("KNIVES_GH_CALL_LOG_DIR", &log)],
+        &[("KNIVES_GH_CALL_LOG_DIR", log)],
         &[("OMP_SESSION_ID", SESSION)],
     );
-    let started = scratch.path().join("started");
+    let started = root.join("started");
     fs::write(
-        scratch.path().join("gh"),
-        format!("#!/bin/sh\n: > '{}'\nsleep 5\n", started.display()),
+        root.join("gh"),
+        format!(
+            "#!/bin/sh\n: > '{}'\nsleep {secs}\nexit 7\n",
+            started.display()
+        ),
     )
     .expect("write sleeping gh");
-    let mut child = command
+    let mut command = match launch {
+        Launch::Plain | Launch::OwnGroup => knives,
+        Launch::Under(wrapper) => {
+            let mut command = Command::new(wrapper);
+            command.arg(knives.get_program()).args(knives.get_args());
+            for (name, value) in knives.get_envs() {
+                if let Some(value) = value {
+                    command.env(name, value);
+                }
+            }
+            if let Some(dir) = knives.get_current_dir() {
+                command.current_dir(dir);
+            }
+            command
+        }
+    };
+    if matches!(launch, Launch::OwnGroup) {
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    }
+    let child = command
         .stdout(std::process::Stdio::null())
         .spawn()
         .expect("start knives gh");
@@ -344,13 +375,27 @@ fn a_call_stopped_by_sigterm_records_itself_and_still_dies_by_the_signal() {
         assert!(std::time::Instant::now() < deadline, "gh never started");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+    child
+}
 
-    // When: knives gets SIGTERM while gh runs.
+/// `kill -<signal> <target>`, which must succeed.
+fn kill(signal: &str, target: &str) {
     let killed = Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
+        .args([signal, "--", target])
         .status()
         .expect("run kill");
-    assert!(killed.success());
+    assert!(killed.success(), "kill {signal} {target}");
+}
+
+#[test]
+fn a_call_stopped_by_sigterm_records_itself_and_still_dies_by_the_signal() {
+    // Given: an agent's watch whose gh runs for a while.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let log = scratch.path().join("calls");
+    let mut child = start_watch(scratch.path(), &log, 5, Launch::Plain);
+
+    // When: knives alone gets SIGTERM while gh runs, as from a tool's timeout.
+    kill("-TERM", &child.id().to_string());
     let status = child.wait().expect("wait for knives");
 
     // Then: knives died by SIGTERM, as before, and the call has its one record
@@ -363,6 +408,46 @@ fn a_call_stopped_by_sigterm_records_itself_and_still_dies_by_the_signal() {
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0].1["command"], "run");
     assert_eq!(found[0].1["exit_code"], 143);
+}
+
+#[test]
+fn a_call_whose_process_group_gets_sigterm_records_itself_and_dies_by_it() {
+    // Given: an agent's watch in a process group of its own, as a shell's job.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let log = scratch.path().join("calls");
+    let mut child = start_watch(scratch.path(), &log, 5, Launch::OwnGroup);
+
+    // When: the whole group gets SIGTERM, so gh ends at the same moment.
+    kill("-TERM", &format!("-{}", child.id()));
+    let status = child.wait().expect("wait for knives");
+
+    // Then: knives still died by the signal, not with an exit code of its own,
+    // and the call has its one record.
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(15)
+    );
+    let found = records(&log);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].1["exit_code"], 143);
+}
+
+#[test]
+fn a_signal_the_call_started_with_ignored_stays_ignored() {
+    // Given: an agent's watch under nohup, which starts it with SIGHUP ignored.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let log = scratch.path().join("calls");
+    let mut child = start_watch(scratch.path(), &log, 2, Launch::Under("nohup"));
+
+    // When: knives gets SIGHUP while gh runs.
+    kill("-HUP", &child.id().to_string());
+    let status = child.wait().expect("wait for knives");
+
+    // Then: knives went on, as before, and ended with gh's own exit code.
+    assert_eq!(status.code(), Some(7), "{status:?}");
+    let found = records(&log);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].1["exit_code"], 7);
 }
 
 #[test]
@@ -406,9 +491,16 @@ fn a_log_path_that_is_no_regular_file_changes_nothing_and_holds_nothing() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
 
-    // Then: gh's exit code, and the FIFO is left as it was.
+    // Then: gh's exit code, the FIFO is left as it was, and knives wrote no
+    // record anywhere else: the FIFO is the only entry below the log.
     assert_eq!(status.code(), Some(7));
     assert!(fs::metadata(&fifo).expect("fifo").file_type().is_fifo());
+    let entries: Vec<_> = fs::read_dir(&log)
+        .expect("log")
+        .flat_map(|day| fs::read_dir(day.expect("day").path()).expect("read day"))
+        .map(|entry| entry.expect("entry").path())
+        .collect();
+    assert_eq!(entries, vec![fifo]);
 }
 
 /// Today's UTC day, as the records' directories name it.

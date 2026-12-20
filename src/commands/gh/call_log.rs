@@ -10,7 +10,9 @@
 //!
 //! Where it goes: `KNIVES_GH_CALL_LOG_DIR`, else an agent box's durable host
 //! disk (`$AGENTBOX_DURABLE/knives/gh-calls`, which every box on the host
-//! binds at that path and which outlives the box), else
+//! binds at that path and which outlives the box), else, for a session on the
+//! host itself, that same disk at `/mnt/durable/$USER/knives/gh-calls` when
+//! the directory exists, so host and box calls land in one tree; else
 //! `$XDG_STATE_HOME/knives/gh-calls`. Below it, one directory per UTC day and
 //! one file per box, `<day>/<box>.jsonl`, each line appended in one write.
 //! Nothing ships the lines off the host: count them where they are.
@@ -176,43 +178,92 @@ fn take(pending: &Mutex<Option<Pending>>) -> Option<Pending> {
 /// takes the shell's code for it, 128 + the signal. The calls a caller's
 /// timeout stops this way, a `gh run watch` above all, are the ones that run
 /// longest and spend the most. SIGKILL cannot be caught, so a call it ends
-/// has no record. gh, which knives starts after this, runs with each signal's
-/// default action: exec resets a caught signal.
+/// has no record.
+///
+/// The thread holds the record's lock from the signal until the signal ends
+/// the process: a signal sent to the whole process group also ends gh, and
+/// the main thread's [`Call::finish`] then waits on that lock rather than
+/// exit with a code of its own before the line is written. A signal the
+/// process started with ignored (a `nohup` or a background job's) is left
+/// ignored, by knives and by the gh it execs, as before: a caught signal
+/// would reach gh at its default action. The thread registers its own
+/// handlers, so a thread that cannot start leaves every signal as it was.
 fn record_on_signal(pending: Arc<Mutex<Option<Pending>>>) {
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
-    let Ok(mut signals) = signal_hook::iterator::Signals::new([SIGTERM, SIGINT, SIGHUP]) else {
+    let ignored = ignored_signals();
+    let caught: Vec<i32> = [SIGTERM, SIGINT, SIGHUP]
+        .into_iter()
+        .filter(|signal| {
+            u32::try_from(*signal - 1)
+                .ok()
+                .and_then(|bit| 1_u64.checked_shl(bit))
+                .is_some_and(|bit| ignored & bit == 0)
+        })
+        .collect();
+    if caught.is_empty() {
         return;
-    };
+    }
     let _ = std::thread::Builder::new()
         .name("gh-call-signal".to_owned())
         .spawn(move || {
+            let Ok(mut signals) = signal_hook::iterator::Signals::new(&caught) else {
+                return;
+            };
             let Some(signal) = signals.forever().next() else {
                 return;
             };
-            if let Some(pending) = take(&pending) {
-                pending.write(128 + signal);
-            }
-            let _ = signal_hook::low_level::emulate_default_handler(signal);
-            std::process::exit(128 + signal);
+            end_by_signal(&pending, signal);
         });
+}
+
+/// Writes the record unless the call wrote it, then ends the process by
+/// `signal`, holding the record's lock throughout: the main thread's
+/// [`Call::finish`] waits on it rather than exit with a code of its own.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the lock is held until the signal ends the process"
+)]
+fn end_by_signal(pending: &Mutex<Option<Pending>>, signal: i32) -> ! {
+    let mut held = pending.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(pending) = held.take() {
+        pending.write(128 + signal);
+    }
+    let _ = signal_hook::low_level::emulate_default_handler(signal);
+    std::process::exit(128 + signal);
+}
+
+/// The signals this process ignores, as the `SigIgn` mask of
+/// `/proc/self/status` gives them (bit n-1 for signal n); none when it cannot
+/// be read, and then every signal is caught.
+fn ignored_signals() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status.lines().find_map(|line| {
+                let mask = line.strip_prefix("SigIgn:")?.trim();
+                u64::from_str_radix(mask, 16).ok()
+            })
+        })
+        .unwrap_or(0)
 }
 
 impl Pending {
     /// Append this call's one line, with `exit_code`.
     fn write(&self, exit_code: i32) {
         let box_name = box_name();
-        let args = &self.args;
-        let (command, words) = command_and_words(args);
-        let api = args.first().is_some_and(|word| word == "api");
+        let (at, command, words) = command_and_words(&self.args);
+        // From the subcommand on, as the `gh api` readers read a call.
+        let call = self.args.get(at..).unwrap_or_default();
+        let api = command.as_deref() == Some("api");
         let record = Record {
             time: self.started.to_string(),
             session_id: session_id(),
             box_name: &box_name,
             command,
             args: words,
-            method: api.then(|| api_method(args)),
+            method: if api { api_method(call) } else { None },
             path: if api {
-                super::api_endpoint(args).map(clean)
+                super::api_endpoint(call).and_then(kept)
             } else {
                 None
             },
@@ -256,7 +307,8 @@ fn agent_context() -> bool {
 /// (`$XDG_RUNTIME_DIR/agentbox-session`, `session=<id>`), else the session of
 /// omp's transcript (`PI_SESSION_FILE`), which omp's eval kernel carries in
 /// place of the others: the id in its name (`<stamp>_<id>.jsonl`), or, for a
-/// subagent's transcript (`<stamp>_<id>/<name>.jsonl`), in its directory's.
+/// subagent's transcript at any depth (`<stamp>_<id>/<name>/…/<name>.jsonl`),
+/// in the name of the nearest directory above it that carries one.
 fn session_id() -> Option<String> {
     let set = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
     let id_after_stamp = |name: &str| {
@@ -280,8 +332,11 @@ fn session_id() -> Option<String> {
         })
         .or_else(|| {
             let file = PathBuf::from(set("PI_SESSION_FILE")?);
-            id_after_stamp(file.file_stem()?.to_str()?)
-                .or_else(|| id_after_stamp(file.parent()?.file_name()?.to_str()?))
+            id_after_stamp(file.file_stem()?.to_str()?).or_else(|| {
+                file.ancestors()
+                    .skip(1)
+                    .find_map(|dir| id_after_stamp(dir.file_name()?.to_str()?))
+            })
         })
 }
 
@@ -306,8 +361,12 @@ fn box_name() -> String {
 }
 
 /// The directory the records go to ([`LOG_DIR_ENV`], an agent box's durable
-/// disk, then the state home), or None where none of them is set. A relative
-/// value is ignored, as the XDG base directory specification says.
+/// disk, the host's durable disk, then the state home), or None where none of
+/// them is set. A relative value is ignored, as the XDG base directory
+/// specification says. The host's durable disk is `/mnt/durable/$USER`, the
+/// directory the agent box launcher binds into every box as
+/// `AGENTBOX_DURABLE`; a box with none has `AGENTBOX_DURABLE=none`, which
+/// skips it.
 fn log_dir() -> Option<PathBuf> {
     let absolute = |name| {
         std::env::var_os(name)
@@ -318,6 +377,16 @@ fn log_dir() -> Option<PathBuf> {
         return Some(dir);
     }
     if let Some(durable) = absolute("AGENTBOX_DURABLE") {
+        return Some(durable.join("knives").join("gh-calls"));
+    }
+    let host_durable = std::env::var_os("AGENTBOX_DURABLE")
+        .is_none()
+        .then(|| std::env::var_os("USER"))
+        .flatten()
+        .filter(|user| !user.is_empty())
+        .map(|user| Path::new("/mnt/durable").join(user))
+        .filter(|dir| dir.is_dir());
+    if let Some(durable) = host_durable {
         return Some(durable.join("knives").join("gh-calls"));
     }
     let state = absolute("XDG_STATE_HOME")
@@ -341,23 +410,27 @@ fn append(dir: &Path, name: &str, line: &[u8]) -> std::io::Result<()> {
     file.write_all(line)
 }
 
-/// gh's subcommand and the words after it that a record keeps. Flags ahead of
-/// the subcommand, and their values, are passed over (`gh -R acme/widgets pr
-/// view 5` is `pr` and `view 5`). After it come at most two words, up to the
-/// first flag, since a flag's value can be a body, and up to the first word
-/// [`kept`] refuses; one alone for `gh search`, whose second word is the
-/// query.
-fn command_and_words(args: &[String]) -> (Option<Cow<'_, str>>, Vec<Cow<'_, str>>) {
+/// Where gh's subcommand stands in `args`, the subcommand, and the words after
+/// it that a record keeps. Ahead of the subcommand gh reads every flag but
+/// `-h`, `--help` and `--version` as taking a value, the next word unless the
+/// flag carries it (`--repo=x`, `-Rx`), so those words are passed over: `gh -R
+/// acme/widgets pr view 5` is `pr` with `view 5`, and `gh -f a=b api x` is
+/// `api`. After it come at most two words, up to the first flag, since a
+/// flag's value can be a body, and up to the first word [`kept`] refuses; one
+/// alone for `gh search`, whose second word is the query.
+fn command_and_words(args: &[String]) -> (usize, Option<Cow<'_, str>>, Vec<Cow<'_, str>>) {
     let words = super::before_terminator(args);
     let mut index = 0;
     while let Some(word) = words.get(index) {
         if !word.starts_with('-') {
             break;
         }
-        index += if super::takes_value(word) { 2 } else { 1 };
+        let carries_value = word.contains('=') || (!word.starts_with("--") && word.len() > 2);
+        let bare = matches!(word.as_str(), "-h" | "--help" | "--version");
+        index += if carries_value || bare { 1 } else { 2 };
     }
     let Some(command) = words.get(index) else {
-        return (None, Vec::new());
+        return (index, None, Vec::new());
     };
     let keep = if command == "search" { 1 } else { 2 };
     let kept_words = words
@@ -368,7 +441,7 @@ fn command_and_words(args: &[String]) -> (Option<Cow<'_, str>>, Vec<Cow<'_, str>
         .map_while(|word| kept(word))
         .take(keep)
         .collect();
-    (kept(command), kept_words)
+    (index, kept(command), kept_words)
 }
 
 /// The prefixes of GitHub's tokens: an App installation's, an OAuth app's, a
@@ -415,9 +488,11 @@ fn truncate(word: &str) -> &str {
     word.get(..end).unwrap_or_default()
 }
 
-/// The HTTP method a `gh api` call asks for: its last `-X`/`--method`, in
-/// upper case, else POST when it adds a parameter, else GET, as gh decides.
-fn api_method(args: &[String]) -> String {
+/// The HTTP method a `gh api` call asks for, `args` from `api` on: its last
+/// `-X`/`--method`, in upper case, else POST when it adds a parameter, else
+/// GET, as gh decides; None for a named method a record keeps no word of
+/// ([`kept`]).
+fn api_method(args: &[String]) -> Option<String> {
     let words = super::before_terminator(args);
     let mut method = None;
     let mut parameters = false;
@@ -446,8 +521,8 @@ fn api_method(args: &[String]) -> String {
         }
     }
     method.map_or_else(
-        || if parameters { "POST" } else { "GET" }.to_owned(),
-        |method| truncate(&method).to_ascii_uppercase(),
+        || Some(if parameters { "POST" } else { "GET" }.to_owned()),
+        |method| kept(&method).map(|method| method.to_ascii_uppercase()),
     )
 }
 
@@ -474,8 +549,15 @@ mod tests {
             (&["api", "repos/a/b", "-H", "-f", "--jq", "-X"], "GET"),
             (&["api", "repos/a/b", "--", "-XPOST"], "GET"),
         ] {
-            assert_eq!(api_method(&words(args)), method, "{args:?}");
+            assert_eq!(
+                api_method(&words(args)).as_deref(),
+                Some(method),
+                "{args:?}"
+            );
         }
+        // A named method a record keeps no word of: free text or a token.
+        assert_eq!(api_method(&words(&["api", "-X", "a b", "x"])), None);
+        assert_eq!(api_method(&words(&["api", "-X", "ghp_x", "x"])), None);
     }
 
     #[test]
@@ -515,9 +597,19 @@ mod tests {
             ),
             (&["status"], Some("status"), &[]),
             (&["--version"], None, &[]),
+            // gh reads a flag ahead of the subcommand as taking a value.
+            (&["-f", "password=hunter2", "api", "x"], Some("api"), &["x"]),
+            (
+                &["-t", "Fixit", "issue", "create"],
+                Some("issue"),
+                &["create"],
+            ),
+            (&["--repo=a/b", "pr", "list"], Some("pr"), &["list"]),
+            (&["-Ra/b", "pr", "list"], Some("pr"), &["list"]),
+            (&["--help", "pr"], Some("pr"), &[]),
         ] {
             let owned = words(args);
-            let (got_command, got) = command_and_words(&owned);
+            let (_, got_command, got) = command_and_words(&owned);
             assert_eq!(got_command.as_deref(), command, "{args:?}");
             assert_eq!(got, expected, "{args:?}");
         }
@@ -539,15 +631,19 @@ mod tests {
             ("repos/a/b/pulls", "repos/a/b/pulls"),
             (
                 // Split so that no added line reads as a URL with a password.
-                concat!("https://x-access-token:", "placeholder", "@github.com/a/b"),
-                "https://github.com/a/b",
+                concat!(
+                    "https://x-access-token:",
+                    "placeholder",
+                    "@forge.example/a/b"
+                ),
+                "https://forge.example/a/b",
             ),
             (
-                "https://user@api.github.com/repos/a/b",
-                "https://api.github.com/repos/a/b",
+                "https://user@api.forge.example/repos/a/b",
+                "https://api.forge.example/repos/a/b",
             ),
-            ("user:token@github.com/a/b", "github.com/a/b"),
-            ("git@github.com:a/b", "git@github.com:a/b"),
+            ("user:token@forge.example/a/b", "forge.example/a/b"),
+            ("git@forge.example:a/b", "git@forge.example:a/b"),
         ] {
             assert_eq!(clean(word), expected, "{word}");
         }

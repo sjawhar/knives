@@ -672,6 +672,7 @@ pub enum Command {
     /// also appends one JSON line naming the session, the box, the command,
     /// the token's profile and the exit code, never a token or a body, to
     /// `KNIVES_GH_CALL_LOG_DIR`, else `$AGENTBOX_DURABLE/knives/gh-calls`,
+    /// else on the host `/mnt/durable/$USER/knives/gh-calls` when it exists,
     /// else `$XDG_STATE_HOME/knives/gh-calls`. The `--` is required so gh's
     /// flags (its own --json among them) are never parsed as ours.
     Gh {
