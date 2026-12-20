@@ -14,6 +14,8 @@ use std::process::{Command, Stdio};
 
 use crate::ledger::{inline_human_text, problem_human_text};
 
+mod call_log;
+
 const DEFAULT_HOST: &str = "github.com";
 
 const GIT_WRAPPER: &str = r#"#!/bin/bash
@@ -65,6 +67,9 @@ const DETACHED_BOOKMARK: &str = "__jj_detached__";
 /// routed, compensates for jj's detached HEAD on `gh pr`, and relays gh's inherited
 /// terminal I/O and exit code unchanged.
 ///
+/// In an agent context each call that is not handed back to the shim appends
+/// one record of itself ([`call_log`]).
+///
 /// Every successful execution path exits the process, making the `Infallible` success type
 /// compiler-checked.
 ///
@@ -79,7 +84,7 @@ pub fn run(args: &[String]) -> anyhow::Result<std::convert::Infallible> {
         // The shim applies the agent-context rules and the routing include, then
         // re-enters knives with the depth marker and KNIVES_REAL_GH set, so that pass
         // mints normally. Recursion is bounded by construction; the shim's depth
-        // guard is the backstop.
+        // guard is the backstop. That pass, not this one, records the call.
         let error = Command::new(&shim).args(args).exec();
         eprintln!(
             "knives gh: cannot exec {}: {}",
@@ -88,29 +93,52 @@ pub fn run(args: &[String]) -> anyhow::Result<std::convert::Infallible> {
         );
         std::process::exit(126);
     }
+    let call = call_log::Call::start(args);
+    let outcome = run_gh(args, &call);
+    // An error goes back to main, which prints it and exits with Incomplete.
+    let code = outcome.as_ref().map_or_else(
+        |_| i32::from(crate::cli::Exit::Incomplete.code()),
+        |code| *code,
+    );
+    call.finish(code);
+    std::process::exit(outcome?);
+}
+
+/// [`run`]'s call once it is knives' own: gh's exit code, or knives' own
+/// refusal's.
+fn run_gh(args: &[String], call: &call_log::Call) -> anyhow::Result<i32> {
     let Ok(real_gh) = real_gh() else {
         eprintln!("knives gh: real gh not found");
-        std::process::exit(127);
+        return Ok(127);
     };
     let mut gh = Command::new(real_gh);
     if is_auth_command(args) {
         // Verbatim, and before the PR scanner: `gh auth token --hostname pr --user view`
         // would otherwise read as `gh pr view` and die on a bookmark it never needed.
         gh.args(args);
-        std::process::exit(gh_exit_code(&mut gh, None));
+        return Ok(gh_exit_code(&mut gh, None));
     }
     let cwd = std::env::current_dir()?;
     // The target a watching call re-mints for when it outlives its token; only a
     // token knives minted can be renewed, never an inherited GH_TOKEN.
     let mut checkout_guess = None;
-    let renew = if std::env::var_os("GH_TOKEN").is_none()
-        && let Some(routed) = routed_token(args, &cwd)
-    {
-        gh.env("GH_TOKEN", routed.token);
-        if routed.checkout_guess {
-            checkout_guess = Some(routed.target.clone());
+    let renew = if std::env::var_os("GH_TOKEN").is_none() {
+        match routed_token(args, &cwd) {
+            Err(code) => return Ok(code),
+            Ok(None) => None,
+            Ok(Some(routed)) => {
+                call.minted(
+                    &routed.minted.profile,
+                    credential_path(&routed.target).and_then(|path| path.split('/').next()),
+                    &routed.minted.token,
+                );
+                gh.env("GH_TOKEN", routed.minted.token);
+                if routed.checkout_guess {
+                    checkout_guess = Some(routed.target.clone());
+                }
+                restarts_on_fresh_token(args).then_some(routed.target)
+            }
         }
-        restarts_on_fresh_token(args).then_some(routed.target)
     } else {
         None
     };
@@ -118,11 +146,10 @@ pub fn run(args: &[String]) -> anyhow::Result<std::convert::Infallible> {
 
     let Some((subcommand, _)) = pr_subcommand(args) else {
         gh.args(args);
-        let code = match checkout_guess {
+        return Ok(match checkout_guess {
             Some(target) => gh_exit_code_naming_a_guessed_route(&mut gh, &target, &cwd),
             None => gh_exit_code(&mut gh, renew),
-        };
-        std::process::exit(code);
+        });
     };
     // Unlike the shim, non-PR calls bypass this read-only probe: only PR calls use
     // its result, so delaying it preserves gh arguments while avoiding needless work.
@@ -136,14 +163,14 @@ pub fn run(args: &[String]) -> anyhow::Result<std::convert::Infallible> {
         .is_ok_and(|status| status.success());
     if !in_jj_repo {
         gh.args(args);
-        std::process::exit(gh_exit_code(&mut gh, renew));
+        return Ok(gh_exit_code(&mut gh, renew));
     }
 
     let bookmark = current_bookmark(&cwd);
     let arguments = match subcommand.as_str() {
         "create" if !has_head_flag(args) => {
             let Some(bookmark) = bookmark.as_deref() else {
-                die_no_bookmark();
+                return Ok(no_bookmark());
             };
             let mut arguments = args.to_vec();
             // Before a `--` terminator: after it gh reads every word as a positional.
@@ -157,41 +184,38 @@ pub fn run(args: &[String]) -> anyhow::Result<std::convert::Infallible> {
             if !has_positional_target(&subcommand, args) =>
         {
             let Some(bookmark) = bookmark.as_deref() else {
-                die_no_bookmark();
+                return Ok(no_bookmark());
             };
             inject_positional(args, &subcommand, bookmark)
         }
         _ => args.to_vec(),
     };
-    let exit_code = {
-        let wrapper = tempfile::tempdir()?;
-        std::fs::set_permissions(wrapper.path(), std::fs::Permissions::from_mode(0o700))?;
-        let git = wrapper.path().join("git");
-        std::fs::write(&git, GIT_WRAPPER)?;
-        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755))?;
-        // The wrapper finds its own PATH entry by string comparison with `${0%/*}`, and
-        // gh (Go's `exec.LookPath`) hands it a lexically cleaned `$0`; a TMPDIR spelled
-        // `/tmp//` or `/tmp/./` would otherwise never match. Collecting the components
-        // is that same cleaning.
-        let mut path = wrapper
-            .path()
-            .components()
-            .collect::<PathBuf>()
-            .into_os_string();
-        path.push(":");
-        path.push(std::env::var_os("PATH").unwrap_or_default());
-        gh.args(&arguments).env("PATH", path).env(
-            "_JJ_BOOKMARK",
-            bookmark.as_deref().unwrap_or(DETACHED_BOOKMARK),
-        );
-        gh_exit_code(&mut gh, renew)
-    };
-    std::process::exit(exit_code);
+    let wrapper = tempfile::tempdir()?;
+    std::fs::set_permissions(wrapper.path(), std::fs::Permissions::from_mode(0o700))?;
+    let git = wrapper.path().join("git");
+    std::fs::write(&git, GIT_WRAPPER)?;
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755))?;
+    // The wrapper finds its own PATH entry by string comparison with `${0%/*}`, and
+    // gh (Go's `exec.LookPath`) hands it a lexically cleaned `$0`; a TMPDIR spelled
+    // `/tmp//` or `/tmp/./` would otherwise never match. Collecting the components
+    // is that same cleaning.
+    let mut path = wrapper
+        .path()
+        .components()
+        .collect::<PathBuf>()
+        .into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    gh.args(&arguments).env("PATH", path).env(
+        "_JJ_BOOKMARK",
+        bookmark.as_deref().unwrap_or(DETACHED_BOOKMARK),
+    );
+    Ok(gh_exit_code(&mut gh, renew))
 }
 
-/// A routed call's App token and the target it was minted for.
+/// A routed call's minted App token and the target it was minted for.
 struct Routed {
-    token: String,
+    minted: Minted,
     target: String,
     /// The checkout alone chose the target, for a GraphQL call that names no
     /// owner and no repository: a node id names neither, so the token may be
@@ -200,8 +224,8 @@ struct Routed {
 }
 
 /// The App token this call runs with and the target it was minted for, or None
-/// to leave gh on its own auth. Exits instead when the checkout's git cannot be
-/// read or the helper refuses.
+/// to leave gh on its own auth. Err carries the exit code when the checkout's
+/// git cannot be read or the helper refuses: gh does not run.
 ///
 /// Two values here come from outside this process and reach the terminal
 /// escaped: what git said when the checkout's remotes could not be read
@@ -209,7 +233,7 @@ struct Routed {
 /// the directory this call runs in ([`inline_human_text`]). The remedy is
 /// this module's own `&'static str`, chosen by gh's subcommand, and the
 /// refusal above it is this module's sentence.
-fn routed_token(args: &[String], cwd: &Path) -> Option<Routed> {
+fn routed_token(args: &[String], cwd: &Path) -> Result<Option<Routed>, i32> {
     let resolved = match resolve_target_url(args, cwd) {
         Ok(resolved) => resolved,
         Err(error) => {
@@ -218,7 +242,7 @@ fn routed_token(args: &[String], cwd: &Path) -> Option<Routed> {
             // session has none, so the agent would see gh's login error
             // instead of git's.
             eprintln!("knives gh: {}", problem_human_text(&error.to_string()));
-            std::process::exit(1);
+            return Err(1);
         }
     };
     let target = match resolved {
@@ -227,7 +251,7 @@ fn routed_token(args: &[String], cwd: &Path) -> Option<Routed> {
             eprintln!(
                 "knives gh: the target's owner is no GitHub login, so no App token routes this call; gh runs on its own auth."
             );
-            return None;
+            return Ok(None);
         }
         None => {
             if let Some(remedy) = no_target_remedy(args) {
@@ -236,17 +260,17 @@ fn routed_token(args: &[String], cwd: &Path) -> Option<Routed> {
                     inline_human_text(&cwd.display().to_string())
                 );
             }
-            return None;
+            return Ok(None);
         }
     };
     match mint_token(&target, required_token_lifetime(args)) {
-        Mint::Token(token) => Some(Routed {
-            token,
+        Mint::Token(minted) => Ok(Some(Routed {
+            minted,
             checkout_guess: is_ownerless_graphql(args),
             target,
-        }),
-        Mint::Refused(code) => std::process::exit(code),
-        Mint::Unrouted => None,
+        })),
+        Mint::Refused(code) => Err(code),
+        Mint::Unrouted => Ok(None),
     }
 }
 
@@ -459,8 +483,8 @@ fn gh_exit_code(gh: &mut Command, renew: Option<&str>) -> i32 {
         }
         leave_alternate_screen();
         match mint_token(target, WATCH_TOKEN_LIFETIME) {
-            Mint::Token(token) => {
-                gh.env("GH_TOKEN", token);
+            Mint::Token(minted) => {
+                gh.env("GH_TOKEN", minted.token);
             }
             Mint::Refused(code) => return code,
             Mint::Unrouted => {
@@ -554,7 +578,9 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
         .unwrap_or(1)
 }
 
-fn die_no_bookmark() -> ! {
+/// The refusal of a `gh pr` call that needs a bookmark when `@` has none:
+/// its lines on stderr, and its exit code.
+fn no_bookmark() -> i32 {
     eprintln!("Error: No jj bookmark at current change (@)");
     eprintln!();
     eprintln!("Create one with:");
@@ -562,7 +588,7 @@ fn die_no_bookmark() -> ! {
     eprintln!();
     eprintln!("Or push and create in one step:");
     eprintln!("  jj git push --named=<name>=@");
-    std::process::exit(1);
+    1
 }
 
 /// The first safe bookmark on `@`, if jj can provide one (shim lines 225-237).
@@ -842,7 +868,7 @@ pub(crate) fn credential_path(url: &str) -> Option<&str> {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Mint {
     /// The helper answered with this token; gh runs with it.
-    Token(String),
+    Token(Minted),
     /// No helper is routed for the host, or it answered without a password: gh runs
     /// on its own auth.
     Unrouted,
@@ -850,6 +876,14 @@ pub(crate) enum Mint {
     /// UTF-8, or it could not run — and has already said why on stderr: knives exits
     /// with this code instead of running gh.
     Refused(i32),
+}
+
+/// A token the credential helper minted, and the helper profile that minted
+/// it: the word after `!gh-app-token` in git's `credential.<host>.helper`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Minted {
+    pub(crate) token: String,
+    pub(crate) profile: String,
 }
 
 /// `gh auth …` is about the user's own login, never a routed App: `gh auth status` and
@@ -1046,7 +1080,12 @@ pub(crate) fn mint_token(target_url: &str, min_lifetime: u64) -> Mint {
         .lines()
         .find_map(|line| line.strip_prefix("password=").map(str::to_owned))
         .filter(|token| !token.is_empty())
-        .map_or(Mint::Unrouted, Mint::Token)
+        .map_or(Mint::Unrouted, |token| {
+            Mint::Token(Minted {
+                token,
+                profile: profile.to_owned(),
+            })
+        })
 }
 
 /// [`Named`]'s home: a private module, so the type is public only through the
@@ -2125,7 +2164,13 @@ mod tests {
 
         // Then: the token comes back, the helper saw the credential request, and
         // it was told how long the token must stay valid.
-        assert_eq!(mint, Mint::Token("tok-acme".to_owned()));
+        assert_eq!(
+            mint,
+            Mint::Token(Minted {
+                token: "tok-acme".to_owned(),
+                profile: "acme".to_owned()
+            })
+        );
         let request = std::fs::read_to_string(dir.path().join("gh-app-token.request"))
             .expect("request captured");
         assert!(request.contains("path=acme/work.git"), "{request}");

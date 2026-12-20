@@ -1,0 +1,686 @@
+//! One JSON line for each `knives gh` call in an agent context, so the GitHub
+//! REST budget an App installation spends can be counted by session.
+//!
+//! On 2026-12-19 from about 22:59 to 23:29Z the agent App's installation had
+//! no REST calls left, and nothing said which session had spent them. Every
+//! agent session's `gh` runs this command, so this is where each call is
+//! counted. A record never holds a token, a request body, a field value or a
+//! query string: the subcommand, at most two words after it, and for `gh api`
+//! the method and the path alone.
+//!
+//! Where it goes: `KNIVES_GH_CALL_LOG_DIR`, else an agent box's durable host
+//! disk (`$AGENTBOX_DURABLE/knives/gh-calls`, which every box on the host
+//! binds at that path and which outlives the box), else, for a session on the
+//! host itself, that same disk at `/mnt/durable/$USER/knives/gh-calls` when
+//! the directory exists, so host and box calls land in one tree; else
+//! `$XDG_STATE_HOME/knives/gh-calls`. Below it, one directory per UTC day and
+//! one file per box, `<day>/<box>.jsonl`, each line appended in one write.
+//! Nothing ships the lines off the host: count them where they are.
+//!
+//! Writing the record changes no output and no exit code: a record that
+//! cannot be written is dropped without a word.
+
+use std::borrow::Cow;
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+
+use serde::Serialize;
+
+/// The variable that names the directory the records go to, ahead of the
+/// default ([`log_dir`]).
+const LOG_DIR_ENV: &str = "KNIVES_GH_CALL_LOG_DIR";
+
+/// The variables any of which, set and not empty, makes the call an agent's:
+/// the same list `shims/gh` reads in the dotfiles (`agent_context`).
+const AGENT_MARKERS: &[&str] = &[
+    "OMP_SESSION_ID",
+    "PI_SESSION_FILE",
+    "PI_TOOL_BRIDGE_URL",
+    "AGENTBOX_SESSION",
+    "CLAUDECODE",
+    "ENVOY_SESSION_ID",
+    "AGENT_SHIM_AGENT",
+    "LEGION_ROLE",
+    "LEGION_TREE",
+    "LEGION_CONTROLLER",
+    "LEGION_DAEMON_URL",
+];
+
+/// The git config include every agent process carries, which `shims/gh`
+/// exports in each call it takes for an agent's, the ones it takes on its SSH
+/// rule among them.
+const ROUTING_INCLUDE: &str = "gh-app-routes.gitconfig";
+
+/// The most bytes of one argument a record keeps.
+const ARGUMENT_MAX: usize = 200;
+
+/// The flags of `gh api` that add a parameter, which make gh's default
+/// method POST (gh 2.98 `gh api --help`).
+const API_PARAMETER_FLAGS: &[&str] = &["-f", "--raw-field", "-F", "--field", "--input"];
+
+/// How the token gh ran with came to it.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum TokenSource {
+    /// An App installation token (`ghs_`) the profile's `gh-app-token`
+    /// helper minted: the call spends that installation's budget.
+    Installation,
+    /// Another token that helper answered with: the profile's fallback secret
+    /// for an owner the App is not installed on.
+    Fallback,
+    /// The caller's own `GH_TOKEN`, which knives leaves as it is.
+    Inherited,
+    /// None: gh ran on its own auth.
+    None,
+}
+
+/// One call's record, as it is written.
+#[derive(Debug, Serialize)]
+struct Record<'a> {
+    time: String,
+    session_id: Option<String>,
+    #[serde(rename = "box")]
+    box_name: &'a str,
+    command: Option<Cow<'a, str>>,
+    args: Vec<Cow<'a, str>>,
+    method: Option<String>,
+    path: Option<Cow<'a, str>>,
+    profile: Option<&'a str>,
+    owner: Option<&'a str>,
+    token: TokenSource,
+    exit_code: i32,
+}
+
+/// What a call's record holds until it is written.
+#[derive(Debug)]
+struct Pending {
+    started: jiff::Timestamp,
+    args: Vec<String>,
+    profile: Option<String>,
+    owner: Option<String>,
+    token: TokenSource,
+}
+
+/// The record of one call, written once: when knives ends the call, or when
+/// SIGTERM, SIGINT or SIGHUP ends knives first ([`record_on_signal`]).
+#[derive(Debug)]
+pub(super) struct Call {
+    /// None outside an agent context: nothing is written.
+    pending: Option<Arc<Mutex<Option<Pending>>>>,
+    /// The signal delivered to knives, which the signal handler itself stores
+    /// at delivery; 0 for none.
+    signalled: Arc<AtomicUsize>,
+}
+
+impl Call {
+    /// The record of a call with these arguments, started now; one that
+    /// writes nothing outside an agent context ([`agent_context`]).
+    pub(super) fn start(args: &[String]) -> Self {
+        let signalled = Arc::new(AtomicUsize::new(0));
+        if !agent_context() {
+            return Self {
+                pending: None,
+                signalled,
+            };
+        }
+        let pending = Arc::new(Mutex::new(Some(Pending {
+            started: jiff::Timestamp::now(),
+            args: args.to_vec(),
+            profile: None,
+            owner: None,
+            token: if std::env::var_os("GH_TOKEN").is_some() {
+                TokenSource::Inherited
+            } else {
+                TokenSource::None
+            },
+        })));
+        record_on_signal(Arc::clone(&pending), Arc::clone(&signalled));
+        Self {
+            pending: Some(pending),
+            signalled,
+        }
+    }
+
+    /// The call runs with `token`, which the `profile` helper minted for
+    /// `owner`. Only whether it is an installation token is kept.
+    pub(super) fn minted(&self, profile: &str, owner: Option<&str>, token: &str) {
+        let Some(pending) = &self.pending else {
+            return;
+        };
+        if let Some(pending) = pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            pending.profile = Some(profile.to_owned());
+            pending.owner = owner.map(str::to_owned);
+            pending.token = if token.starts_with("ghs_") {
+                TokenSource::Installation
+            } else {
+                TokenSource::Fallback
+            };
+        }
+    }
+
+    /// Append the call's one line, with the exit code knives exits with,
+    /// unless a signal's record was written first. The write holds the
+    /// record's lock, so a signal thread that wakes meanwhile waits for the
+    /// line rather than end the process before it is out. When a caught signal
+    /// was delivered, as when it reached knives and gh together, the call then
+    /// ends by that signal ([`end_by_signal`]), as it did before knives kept a
+    /// record.
+    pub(super) fn finish(&self, exit_code: i32) {
+        let Some(pending) = self.pending.as_deref() else {
+            return;
+        };
+        {
+            let mut held = pending.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(record) = held.take() {
+                record.write(exit_code);
+            }
+        }
+        if let Ok(signal @ 1..) = i32::try_from(self.signalled.load(Ordering::SeqCst)) {
+            end_by_signal(pending, signal);
+        }
+    }
+}
+
+/// Writes the call's record when SIGTERM, SIGINT or SIGHUP ends knives before
+/// the call ends, then dies by that signal, as knives did before: the record
+/// takes the shell's code for it, 128 + the signal. The calls a caller's
+/// timeout stops this way, a `gh run watch` above all, are the ones that run
+/// longest and spend the most. SIGKILL cannot be caught, so a call it ends
+/// has no record.
+///
+/// Each signal's handler stores it in `signalled` at delivery, and the thread
+/// holds the record's lock from its wakeup until the signal ends the process:
+/// a signal sent to the whole process group also ends gh, and the main
+/// thread's [`Call::finish`] then ends the process by the signal too, rather
+/// than exit with a code of its own. A signal the process started with
+/// ignored (a `nohup` or a background job's) is left ignored, by knives and by
+/// the gh it execs, as before: a caught signal would reach gh at its default
+/// action. When which signals are ignored cannot be read, none is caught. The
+/// thread registers the handlers and this returns once they are in place, so
+/// a signal after it is recorded, and a thread that cannot start leaves every
+/// signal as it was.
+fn record_on_signal(pending: Arc<Mutex<Option<Pending>>>, signalled: Arc<AtomicUsize>) {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    let Some(ignored) = ignored_signals() else {
+        return;
+    };
+    let caught: Vec<i32> = [SIGTERM, SIGINT, SIGHUP]
+        .into_iter()
+        .filter(|signal| {
+            u32::try_from(*signal - 1)
+                .ok()
+                .and_then(|bit| 1_u64.checked_shl(bit))
+                .is_some_and(|bit| ignored & bit == 0)
+        })
+        .collect();
+    if caught.is_empty() {
+        return;
+    }
+    let (ready, registered) = mpsc::sync_channel(0);
+    let spawned = std::thread::Builder::new()
+        .name("gh-call-signal".to_owned())
+        .spawn(move || {
+            let Ok(mut signals) = signal_hook::iterator::Signals::new(&caught) else {
+                return;
+            };
+            for &signal in &caught {
+                if let Ok(value) = usize::try_from(signal) {
+                    let _ =
+                        signal_hook::flag::register_usize(signal, Arc::clone(&signalled), value);
+                }
+            }
+            let _ = ready.send(());
+            let Some(signal) = signals.forever().next() else {
+                return;
+            };
+            end_by_signal(&pending, signal);
+        });
+    if spawned.is_ok() {
+        let _ = registered.recv();
+    }
+}
+
+/// Writes the record unless the call wrote it, then ends the process by
+/// `signal`, holding the record's lock throughout: the main thread's
+/// [`Call::finish`] waits on it rather than exit with a code of its own.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the lock is held until the signal ends the process"
+)]
+fn end_by_signal(pending: &Mutex<Option<Pending>>, signal: i32) -> ! {
+    let mut held = pending.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(pending) = held.take() {
+        pending.write(128 + signal);
+    }
+    let _ = signal_hook::low_level::emulate_default_handler(signal);
+    std::process::exit(128 + signal);
+}
+
+/// The signals this process ignores, as the `SigIgn` mask of
+/// `/proc/self/status` gives them (bit n-1 for signal n); None when it cannot
+/// be read.
+fn ignored_signals() -> Option<u64> {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()?
+        .lines()
+        .find_map(|line| {
+            let mask = line.strip_prefix("SigIgn:")?.trim();
+            u64::from_str_radix(mask, 16).ok()
+        })
+}
+
+impl Pending {
+    /// Append this call's one line, with `exit_code`.
+    fn write(&self, exit_code: i32) {
+        let box_name = box_name();
+        let (at, command, words) = command_and_words(&self.args);
+        // From the subcommand on, as the `gh api` readers read a call.
+        let call = self.args.get(at..).unwrap_or_default();
+        let api = command.as_deref() == Some("api");
+        let record = Record {
+            time: self.started.to_string(),
+            session_id: session_id(),
+            box_name: &box_name,
+            command,
+            args: words,
+            method: if api { api_method(call) } else { None },
+            path: if api {
+                super::api_endpoint(call).and_then(kept)
+            } else {
+                None
+            },
+            profile: self.profile.as_deref(),
+            owner: self.owner.as_deref(),
+            token: self.token,
+            exit_code,
+        };
+        let Ok(mut line) = serde_json::to_vec(&record) else {
+            return;
+        };
+        line.push(b'\n');
+        let day = self.started.strftime("%Y-%m-%d").to_string();
+        if let Some(dir) = log_dir() {
+            let _ = append(&dir.join(day), &format!("{box_name}.jsonl"), &line);
+        }
+    }
+}
+
+/// Whether this call is an agent's: a marker of [`AGENT_MARKERS`] is set, or
+/// git's config carries the gh-app routing include ([`ROUTING_INCLUDE`]).
+fn agent_context() -> bool {
+    if AGENT_MARKERS
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+    {
+        return true;
+    }
+    let count = std::env::var("GIT_CONFIG_COUNT")
+        .ok()
+        .and_then(|count| count.parse::<usize>().ok())
+        .unwrap_or(0);
+    (0..count).any(|index| {
+        std::env::var_os(format!("GIT_CONFIG_VALUE_{index}"))
+            .is_some_and(|value| value.to_string_lossy().ends_with(ROUTING_INCLUDE))
+    })
+}
+
+/// The session the call belongs to: `OMP_SESSION_ID`, else `AGENTBOX_SESSION`,
+/// else the session an agent box's omp reported in its session file
+/// (`$XDG_RUNTIME_DIR/agentbox-session`, `session=<id>`), else the session of
+/// omp's transcript (`PI_SESSION_FILE`), which omp's eval kernel carries in
+/// place of the others: the id in its name (`<stamp>_<id>.jsonl`), or, for a
+/// subagent's transcript at any depth (`<stamp>_<id>/<name>/…/<name>.jsonl`),
+/// in the name of the nearest directory above it that carries one.
+fn session_id() -> Option<String> {
+    let set = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let id_after_stamp = |name: &str| {
+        name.rsplit_once('_')
+            .map(|(_, id)| id)
+            .filter(|id| id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
+            .map(str::to_owned)
+    };
+    set("OMP_SESSION_ID")
+        .or_else(|| set("AGENTBOX_SESSION"))
+        .or_else(|| {
+            let file = Path::new(&set("XDG_RUNTIME_DIR")?).join("agentbox-session");
+            std::fs::read_to_string(file)
+                .ok()?
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("session=")
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned)
+                })
+        })
+        .or_else(|| {
+            let file = PathBuf::from(set("PI_SESSION_FILE")?);
+            id_after_stamp(file.file_stem()?.to_str()?).or_else(|| {
+                file.ancestors()
+                    .skip(1)
+                    .find_map(|dir| id_after_stamp(dir.file_name()?.to_str()?))
+            })
+        })
+}
+
+/// This machine's host name, which names an agent box, made safe as a file
+/// name: every byte but an ASCII letter, digit, `.`, `_` and `-` becomes `_`.
+fn box_name() -> String {
+    let name: String = crate::liveness::host_name()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if name.is_empty() || name.starts_with('.') {
+        format!("_{name}")
+    } else {
+        name
+    }
+}
+
+/// The directory the records go to ([`LOG_DIR_ENV`], an agent box's durable
+/// disk, the host's durable disk, then the state home), or None where none of
+/// them is set. A relative value is ignored, as the XDG base directory
+/// specification says. The host's durable disk is `/mnt/durable/$USER`, the
+/// directory the agent box launcher binds into every box as
+/// `AGENTBOX_DURABLE`; a box with none has `AGENTBOX_DURABLE=none`, which
+/// skips it.
+fn log_dir() -> Option<PathBuf> {
+    let absolute = |name| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    if let Some(dir) = absolute(LOG_DIR_ENV) {
+        return Some(dir);
+    }
+    if let Some(durable) = absolute("AGENTBOX_DURABLE") {
+        return Some(durable.join("knives").join("gh-calls"));
+    }
+    let host_durable = std::env::var_os("AGENTBOX_DURABLE")
+        .is_none()
+        .then(|| std::env::var_os("USER"))
+        .flatten()
+        .filter(|user| !user.is_empty())
+        .map(|user| Path::new("/mnt/durable").join(user))
+        .filter(|dir| dir.is_dir());
+    if let Some(durable) = host_durable {
+        return Some(durable.join("knives").join("gh-calls"));
+    }
+    let state = absolute("XDG_STATE_HOME")
+        .or_else(|| absolute("HOME").map(|home| home.join(".local").join("state")))?;
+    Some(state.join("knives").join("gh-calls"))
+}
+
+/// `line` appended to `dir/name` in one write, making the directory. The file
+/// opens without waiting, and only a regular file takes the line: a FIFO with
+/// no reader at that path would otherwise hold knives after gh has ended.
+fn append(dir: &Path, name: &str, line: &[u8]) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
+        .open(dir.join(name))?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    file.write_all(line)
+}
+
+/// Where gh's subcommand stands in `args`, the subcommand, and the words after
+/// it that a record keeps. Ahead of the subcommand gh reads every flag but
+/// `--help` and `--version` as taking a value (`-h` too: `gh -h x pr list`), the next word unless the
+/// flag carries it (`--repo=x`, `-Rx`), so those words are passed over: `gh -R
+/// acme/widgets pr view 5` is `pr` with `view 5`, and `gh -f a=b api x` is
+/// `api`. After it come at most two words, up to the first flag, since a
+/// flag's value can be a body, and up to the first word [`kept`] refuses; one
+/// alone for `gh search`, whose second word is the query.
+fn command_and_words(args: &[String]) -> (usize, Option<Cow<'_, str>>, Vec<Cow<'_, str>>) {
+    let words = super::before_terminator(args);
+    let mut index = 0;
+    while let Some(word) = words.get(index) {
+        if !word.starts_with('-') {
+            break;
+        }
+        let carries_value = word.contains('=') || (!word.starts_with("--") && word.len() > 2);
+        let bare = matches!(word.as_str(), "--help" | "--version");
+        index += if carries_value || bare { 1 } else { 2 };
+    }
+    let Some(command) = words.get(index) else {
+        return (index, None, Vec::new());
+    };
+    let keep = if command == "search" { 1 } else { 2 };
+    let kept_words = words
+        .get(index + 1..)
+        .unwrap_or_default()
+        .iter()
+        .take_while(|word| !word.starts_with('-'))
+        .map_while(|word| kept(word))
+        .take(keep)
+        .collect();
+    (index, kept(command), kept_words)
+}
+
+/// The prefixes of GitHub's tokens: an App installation's, an OAuth app's, a
+/// user-to-server, a refresh and a personal one, classic and fine-grained.
+const TOKEN_PREFIXES: &[&str] = &["ghs_", "gho_", "ghu_", "ghr_", "ghp_", "github_pat_"];
+
+/// `word` as a record keeps it ([`clean`]), or None for a word a record never
+/// holds: free text (whitespace or a control character: a title, a body, a
+/// search's terms) and anything holding a GitHub token's prefix.
+fn kept(word: &str) -> Option<Cow<'_, str>> {
+    let free_text = word.chars().any(|c| c.is_whitespace() || c.is_control());
+    let token = TOKEN_PREFIXES.iter().any(|prefix| word.contains(prefix));
+    (!free_text && !token).then(|| clean(word))
+}
+
+/// `word` without its query string, which can hold search terms, and without
+/// the user and password ahead of a URL's host (`https://user:token@host/…`,
+/// or `user:token@host/…` with no scheme), cut to [`ARGUMENT_MAX`] bytes.
+fn clean(word: &str) -> Cow<'_, str> {
+    let word = word.split_once('?').map_or(word, |(path, _)| path);
+    let (scheme, rest) = word
+        .split_once("://")
+        .map_or((None, word), |(scheme, rest)| (Some(scheme), rest));
+    let authority = rest.split('/').next().unwrap_or_default();
+    let user = authority
+        .rfind('@')
+        .filter(|&at| scheme.is_some() || authority.get(..at).is_some_and(|u| u.contains(':')));
+    user.map_or_else(
+        || Cow::Borrowed(truncate(word)),
+        |at| {
+            let host_on = rest.get(at + 1..).unwrap_or_default();
+            let cleaned = scheme.map_or_else(|| host_on.to_owned(), |s| format!("{s}://{host_on}"));
+            Cow::Owned(truncate(&cleaned).to_owned())
+        },
+    )
+}
+
+/// `word`, cut to at most [`ARGUMENT_MAX`] bytes on a character boundary.
+fn truncate(word: &str) -> &str {
+    let mut end = word.len().min(ARGUMENT_MAX);
+    while !word.is_char_boundary(end) {
+        end -= 1;
+    }
+    word.get(..end).unwrap_or_default()
+}
+
+/// The HTTP method a `gh api` call asks for, `args` from `api` on: its last
+/// `-X`/`--method`, in upper case, else POST when it adds a parameter, else
+/// GET, as gh decides; None for a named method a record keeps no word of
+/// ([`kept`]).
+fn api_method(args: &[String]) -> Option<String> {
+    let words = super::before_terminator(args);
+    let mut method = None;
+    let mut parameters = false;
+    let mut index = 0;
+    while let Some(word) = words.get(index) {
+        index += 1;
+        if word == "-X" || word == "--method" {
+            method = words.get(index).cloned();
+            index += 1;
+        } else if let Some(value) = word.strip_prefix("--method=") {
+            method = Some(value.to_owned());
+        } else if let Some(value) = word.strip_prefix("-X").filter(|value| !value.is_empty()) {
+            method = Some(value.to_owned());
+        } else if API_PARAMETER_FLAGS.iter().any(|flag| {
+            word == flag
+                || word
+                    .strip_prefix(flag)
+                    .is_some_and(|rest| rest.starts_with('=') || !flag.starts_with("--"))
+        }) {
+            parameters = true;
+            if API_PARAMETER_FLAGS.contains(&word.as_str()) {
+                index += 1;
+            }
+        } else if super::leaves_value_to_next(super::API_VALUE_FLAGS, word) {
+            index += 1;
+        }
+    }
+    method.map_or_else(
+        || Some(if parameters { "POST" } else { "GET" }.to_owned()),
+        |method| kept(&method).map(|method| method.to_ascii_uppercase()),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(args: &[&str]) -> Vec<String> {
+        args.iter().map(|&word| word.to_owned()).collect()
+    }
+
+    #[test]
+    fn the_method_is_the_last_one_named_else_post_with_a_parameter_else_get() {
+        for (args, method) in [
+            (&["api", "repos/a/b"][..], "GET"),
+            (&["api", "repos/a/b", "-f", "x=1"], "POST"),
+            (&["api", "repos/a/b", "-Fx=1"], "POST"),
+            (&["api", "repos/a/b", "--field=x=1"], "POST"),
+            (&["api", "repos/a/b", "--input", "body.json"], "POST"),
+            (&["api", "-X", "patch", "repos/a/b"], "PATCH"),
+            (&["api", "-XDELETE", "repos/a/b"], "DELETE"),
+            (&["api", "--method=put", "repos/a/b", "-f", "x=1"], "PUT"),
+            (&["api", "-X", "GET", "search/issues", "-f", "q=x"], "GET"),
+            (&["api", "repos/a/b", "-H", "-f", "--jq", "-X"], "GET"),
+            (&["api", "repos/a/b", "--", "-XPOST"], "GET"),
+        ] {
+            assert_eq!(
+                api_method(&words(args)).as_deref(),
+                Some(method),
+                "{args:?}"
+            );
+        }
+        // A named method a record keeps no word of: free text or a token.
+        assert_eq!(api_method(&words(&["api", "-X", "a b", "x"])), None);
+        assert_eq!(api_method(&words(&["api", "-X", "ghp_x", "x"])), None);
+    }
+
+    #[test]
+    fn the_kept_words_pass_leading_flags_stop_at_a_flag_or_free_text_and_keep_two() {
+        for (args, command, expected) in [
+            (
+                &["pr", "view", "12", "--json", "title"][..],
+                Some("pr"),
+                &["view", "12"][..],
+            ),
+            (
+                &["-R", "a/b", "pr", "view", "5"],
+                Some("pr"),
+                &["view", "5"],
+            ),
+            (
+                &["pr", "comment", "--body", "secret", "12"],
+                Some("pr"),
+                &["comment"],
+            ),
+            (&["issue", "list", "-R", "a/b"], Some("issue"), &["list"]),
+            (
+                &["api", "graphql", "-f", "query=x"],
+                Some("api"),
+                &["graphql"],
+            ),
+            (&["search", "issues", "a", "b"], Some("search"), &["issues"]),
+            (
+                &["agent-task", "create", "Fix the private bug"],
+                Some("agent-task"),
+                &["create"],
+            ),
+            (
+                &["secret", "set", "ghp_personaltoken"],
+                Some("secret"),
+                &["set"],
+            ),
+            (&["status"], Some("status"), &[]),
+            (&["--version"], None, &[]),
+            // gh reads a flag ahead of the subcommand as taking a value.
+            (&["-f", "password=hunter2", "api", "x"], Some("api"), &["x"]),
+            (
+                &["-t", "Fixit", "issue", "create"],
+                Some("issue"),
+                &["create"],
+            ),
+            (&["--repo=a/b", "pr", "list"], Some("pr"), &["list"]),
+            (&["-Ra/b", "pr", "list"], Some("pr"), &["list"]),
+            (&["--help", "pr"], Some("pr"), &[]),
+            // gh reads -h ahead of the subcommand as taking a value too.
+            (
+                &["-h", "Fixit", "issue", "create"],
+                Some("issue"),
+                &["create"],
+            ),
+        ] {
+            let owned = words(args);
+            let (_, got_command, got) = command_and_words(&owned);
+            assert_eq!(got_command.as_deref(), command, "{args:?}");
+            assert_eq!(got, expected, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn an_argument_is_cut_on_a_character_boundary() {
+        // A three-byte character: byte 200 falls inside the 67th.
+        let long = "€".repeat(ARGUMENT_MAX);
+        let cut = truncate(&long);
+        assert_eq!(cut.len(), 198);
+        assert!(long.starts_with(cut));
+    }
+
+    #[test]
+    fn a_word_loses_its_query_and_a_urls_user_and_password() {
+        for (word, expected) in [
+            ("search/issues?q=secret", "search/issues"),
+            ("repos/a/b/pulls", "repos/a/b/pulls"),
+            (
+                // Split so that no added line reads as a URL with a password.
+                concat!(
+                    "https://x-access-token:",
+                    "placeholder",
+                    "@forge.example/a/b"
+                ),
+                "https://forge.example/a/b",
+            ),
+            (
+                "https://user@api.forge.example/repos/a/b",
+                "https://api.forge.example/repos/a/b",
+            ),
+            ("user:token@forge.example/a/b", "forge.example/a/b"),
+            ("git@forge.example:a/b", "git@forge.example:a/b"),
+        ] {
+            assert_eq!(clean(word), expected, "{word}");
+        }
+    }
+}
