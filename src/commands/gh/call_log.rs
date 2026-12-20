@@ -24,7 +24,8 @@ use std::borrow::Cow;
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use serde::Serialize;
 
@@ -109,14 +110,21 @@ struct Pending {
 pub(super) struct Call {
     /// None outside an agent context: nothing is written.
     pending: Option<Arc<Mutex<Option<Pending>>>>,
+    /// The signal delivered to knives, which the signal handler itself stores
+    /// at delivery; 0 for none.
+    signalled: Arc<AtomicUsize>,
 }
 
 impl Call {
     /// The record of a call with these arguments, started now; one that
     /// writes nothing outside an agent context ([`agent_context`]).
     pub(super) fn start(args: &[String]) -> Self {
+        let signalled = Arc::new(AtomicUsize::new(0));
         if !agent_context() {
-            return Self { pending: None };
+            return Self {
+                pending: None,
+                signalled,
+            };
         }
         let pending = Arc::new(Mutex::new(Some(Pending {
             started: jiff::Timestamp::now(),
@@ -129,9 +137,10 @@ impl Call {
                 TokenSource::None
             },
         })));
-        record_on_signal(Arc::clone(&pending));
+        record_on_signal(Arc::clone(&pending), Arc::clone(&signalled));
         Self {
             pending: Some(pending),
+            signalled,
         }
     }
 
@@ -157,20 +166,26 @@ impl Call {
     }
 
     /// Append the call's one line, with the exit code knives exits with,
-    /// unless a signal's record was written first.
+    /// unless a signal's record was written first. The write holds the
+    /// record's lock, so a signal thread that wakes meanwhile waits for the
+    /// line rather than end the process before it is out. When a caught signal
+    /// was delivered, as when it reached knives and gh together, the call then
+    /// ends by that signal ([`end_by_signal`]), as it did before knives kept a
+    /// record.
     pub(super) fn finish(&self, exit_code: i32) {
-        if let Some(pending) = self.pending.as_deref().and_then(take) {
-            pending.write(exit_code);
+        let Some(pending) = self.pending.as_deref() else {
+            return;
+        };
+        {
+            let mut held = pending.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(record) = held.take() {
+                record.write(exit_code);
+            }
+        }
+        if let Ok(signal @ 1..) = i32::try_from(self.signalled.load(Ordering::SeqCst)) {
+            end_by_signal(pending, signal);
         }
     }
-}
-
-/// The record not yet written, which whoever takes it writes.
-fn take(pending: &Mutex<Option<Pending>>) -> Option<Pending> {
-    pending
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take()
 }
 
 /// Writes the call's record when SIGTERM, SIGINT or SIGHUP ends knives before
@@ -180,17 +195,22 @@ fn take(pending: &Mutex<Option<Pending>>) -> Option<Pending> {
 /// longest and spend the most. SIGKILL cannot be caught, so a call it ends
 /// has no record.
 ///
-/// The thread holds the record's lock from the signal until the signal ends
-/// the process: a signal sent to the whole process group also ends gh, and
-/// the main thread's [`Call::finish`] then waits on that lock rather than
-/// exit with a code of its own before the line is written. A signal the
-/// process started with ignored (a `nohup` or a background job's) is left
-/// ignored, by knives and by the gh it execs, as before: a caught signal
-/// would reach gh at its default action. The thread registers its own
-/// handlers, so a thread that cannot start leaves every signal as it was.
-fn record_on_signal(pending: Arc<Mutex<Option<Pending>>>) {
+/// Each signal's handler stores it in `signalled` at delivery, and the thread
+/// holds the record's lock from its wakeup until the signal ends the process:
+/// a signal sent to the whole process group also ends gh, and the main
+/// thread's [`Call::finish`] then ends the process by the signal too, rather
+/// than exit with a code of its own. A signal the process started with
+/// ignored (a `nohup` or a background job's) is left ignored, by knives and by
+/// the gh it execs, as before: a caught signal would reach gh at its default
+/// action. When which signals are ignored cannot be read, none is caught. The
+/// thread registers the handlers and this returns once they are in place, so
+/// a signal after it is recorded, and a thread that cannot start leaves every
+/// signal as it was.
+fn record_on_signal(pending: Arc<Mutex<Option<Pending>>>, signalled: Arc<AtomicUsize>) {
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
-    let ignored = ignored_signals();
+    let Some(ignored) = ignored_signals() else {
+        return;
+    };
     let caught: Vec<i32> = [SIGTERM, SIGINT, SIGHUP]
         .into_iter()
         .filter(|signal| {
@@ -203,17 +223,28 @@ fn record_on_signal(pending: Arc<Mutex<Option<Pending>>>) {
     if caught.is_empty() {
         return;
     }
-    let _ = std::thread::Builder::new()
+    let (ready, registered) = mpsc::sync_channel(0);
+    let spawned = std::thread::Builder::new()
         .name("gh-call-signal".to_owned())
         .spawn(move || {
             let Ok(mut signals) = signal_hook::iterator::Signals::new(&caught) else {
                 return;
             };
+            for &signal in &caught {
+                if let Ok(value) = usize::try_from(signal) {
+                    let _ =
+                        signal_hook::flag::register_usize(signal, Arc::clone(&signalled), value);
+                }
+            }
+            let _ = ready.send(());
             let Some(signal) = signals.forever().next() else {
                 return;
             };
             end_by_signal(&pending, signal);
         });
+    if spawned.is_ok() {
+        let _ = registered.recv();
+    }
 }
 
 /// Writes the record unless the call wrote it, then ends the process by
@@ -233,18 +264,16 @@ fn end_by_signal(pending: &Mutex<Option<Pending>>, signal: i32) -> ! {
 }
 
 /// The signals this process ignores, as the `SigIgn` mask of
-/// `/proc/self/status` gives them (bit n-1 for signal n); none when it cannot
-/// be read, and then every signal is caught.
-fn ignored_signals() -> u64 {
+/// `/proc/self/status` gives them (bit n-1 for signal n); None when it cannot
+/// be read.
+fn ignored_signals() -> Option<u64> {
     std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|status| {
-            status.lines().find_map(|line| {
-                let mask = line.strip_prefix("SigIgn:")?.trim();
-                u64::from_str_radix(mask, 16).ok()
-            })
+        .ok()?
+        .lines()
+        .find_map(|line| {
+            let mask = line.strip_prefix("SigIgn:")?.trim();
+            u64::from_str_radix(mask, 16).ok()
         })
-        .unwrap_or(0)
 }
 
 impl Pending {
@@ -412,7 +441,7 @@ fn append(dir: &Path, name: &str, line: &[u8]) -> std::io::Result<()> {
 
 /// Where gh's subcommand stands in `args`, the subcommand, and the words after
 /// it that a record keeps. Ahead of the subcommand gh reads every flag but
-/// `-h`, `--help` and `--version` as taking a value, the next word unless the
+/// `--help` and `--version` as taking a value (`-h` too: `gh -h x pr list`), the next word unless the
 /// flag carries it (`--repo=x`, `-Rx`), so those words are passed over: `gh -R
 /// acme/widgets pr view 5` is `pr` with `view 5`, and `gh -f a=b api x` is
 /// `api`. After it come at most two words, up to the first flag, since a
@@ -426,7 +455,7 @@ fn command_and_words(args: &[String]) -> (usize, Option<Cow<'_, str>>, Vec<Cow<'
             break;
         }
         let carries_value = word.contains('=') || (!word.starts_with("--") && word.len() > 2);
-        let bare = matches!(word.as_str(), "-h" | "--help" | "--version");
+        let bare = matches!(word.as_str(), "--help" | "--version");
         index += if carries_value || bare { 1 } else { 2 };
     }
     let Some(command) = words.get(index) else {
@@ -607,6 +636,12 @@ mod tests {
             (&["--repo=a/b", "pr", "list"], Some("pr"), &["list"]),
             (&["-Ra/b", "pr", "list"], Some("pr"), &["list"]),
             (&["--help", "pr"], Some("pr"), &[]),
+            // gh reads -h ahead of the subcommand as taking a value too.
+            (
+                &["-h", "Fixit", "issue", "create"],
+                Some("issue"),
+                &["create"],
+            ),
         ] {
             let owned = words(args);
             let (_, got_command, got) = command_and_words(&owned);

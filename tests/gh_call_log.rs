@@ -328,23 +328,20 @@ enum Launch {
     Under(&'static str),
 }
 
-/// An agent's `gh run watch` started through knives as `launch` says, whose
-/// gh marks that it started, then sleeps `secs` and exits 7. Returns once gh
+/// The agent's gh `call` started through knives as `launch` says, whose gh
+/// marks that it started, then sleeps 3 seconds and exits 7. Returns once gh
 /// has started.
-fn start_watch(root: &Path, log: &Path, secs: u32, launch: Launch) -> std::process::Child {
+fn start_watch(root: &Path, log: &Path, call: &[&str], launch: Launch) -> std::process::Child {
     let knives = knives_gh_command(
         root,
-        &["run", "watch", "9", "-R", "acme/widgets"],
+        call,
         &[("KNIVES_GH_CALL_LOG_DIR", log)],
         &[("OMP_SESSION_ID", SESSION)],
     );
     let started = root.join("started");
     fs::write(
         root.join("gh"),
-        format!(
-            "#!/bin/sh\n: > '{}'\nsleep {secs}\nexit 7\n",
-            started.display()
-        ),
+        format!("#!/bin/sh\n: > '{}'\nsleep 3\nexit 7\n", started.display()),
     )
     .expect("write sleeping gh");
     let mut command = match launch {
@@ -387,12 +384,15 @@ fn kill(signal: &str, target: &str) {
     assert!(killed.success(), "kill {signal} {target}");
 }
 
+/// An agent's watch of a run, which knives polls while it runs.
+const WATCH: &[&str] = &["run", "watch", "9", "-R", "acme/widgets"];
+
 #[test]
 fn a_call_stopped_by_sigterm_records_itself_and_still_dies_by_the_signal() {
     // Given: an agent's watch whose gh runs for a while.
     let scratch = tempfile::tempdir().expect("scratch");
     let log = scratch.path().join("calls");
-    let mut child = start_watch(scratch.path(), &log, 5, Launch::Plain);
+    let mut child = start_watch(scratch.path(), &log, WATCH, Launch::Plain);
 
     // When: knives alone gets SIGTERM while gh runs, as from a tool's timeout.
     kill("-TERM", &child.id().to_string());
@@ -412,10 +412,16 @@ fn a_call_stopped_by_sigterm_records_itself_and_still_dies_by_the_signal() {
 
 #[test]
 fn a_call_whose_process_group_gets_sigterm_records_itself_and_dies_by_it() {
-    // Given: an agent's watch in a process group of its own, as a shell's job.
+    // Given: an agent's call in a process group of its own, as a shell's job;
+    // a call knives waits on with no poll, so it sees gh end at once.
     let scratch = tempfile::tempdir().expect("scratch");
     let log = scratch.path().join("calls");
-    let mut child = start_watch(scratch.path(), &log, 5, Launch::OwnGroup);
+    let mut child = start_watch(
+        scratch.path(),
+        &log,
+        &["api", "rate_limit"],
+        Launch::OwnGroup,
+    );
 
     // When: the whole group gets SIGTERM, so gh ends at the same moment.
     kill("-TERM", &format!("-{}", child.id()));
@@ -437,7 +443,7 @@ fn a_signal_the_call_started_with_ignored_stays_ignored() {
     // Given: an agent's watch under nohup, which starts it with SIGHUP ignored.
     let scratch = tempfile::tempdir().expect("scratch");
     let log = scratch.path().join("calls");
-    let mut child = start_watch(scratch.path(), &log, 2, Launch::Under("nohup"));
+    let mut child = start_watch(scratch.path(), &log, WATCH, Launch::Under("nohup"));
 
     // When: knives gets SIGHUP while gh runs.
     kill("-HUP", &child.id().to_string());
