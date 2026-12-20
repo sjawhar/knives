@@ -113,8 +113,8 @@ impl<'a> Fork<'a> {
 ///
 /// Its `origin` remote names the entry's `origin` while its `upstream` remote
 /// names another repository than the entry's `upstream`: the checkout of a
-/// fork whose upstream was renamed on one side only. It does not bind. Which
-/// spelling is right is a person's choice, so knives names both and the fix
+/// fork whose upstream was renamed on one side only. It does not bind. knives
+/// cannot tell which spelling is right, so it names both and the fix for each
 /// rather than reading the checkout as absent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Disagreement<'a> {
@@ -232,7 +232,7 @@ impl Unbound<'_> {
                 root.display()
             ),
             Self::Unregistered { root, upstream } => format!(
-                "{} forks {upstream}, which is not in the registry; `knives register` prints the entry",
+                "{} forks {upstream}, which is not in the registry; `knives register` adds it",
                 root.display()
             ),
             Self::Disagrees(disagreement) => return disagreement.to_string(),
@@ -1096,7 +1096,7 @@ mod tests {
                 upstream: "https://forge.example/o/t".to_owned()
             }
             .message(&registry),
-            "/r forks https://forge.example/o/t, which is not in the registry; `knives register` prints the entry; known: alpha, beta"
+            "/r forks https://forge.example/o/t, which is not in the registry; `knives register` adds it; known: alpha, beta"
         );
         assert_eq!(
             Unbound::GitOnly {

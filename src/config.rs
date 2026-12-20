@@ -875,7 +875,23 @@ fn read_registry(path: &Path) -> Result<(Registry, Vec<String>), ConfigError> {
         path: path.to_owned(),
         source,
     })?;
-    let raw = raw_table(&text, path)?;
+    parse_registry(&text, path)
+}
+
+/// What [`load`] would make of `text` as the file at `path`, its warnings
+/// dropped: `knives register` checks the file it is about to write, with its
+/// new entry, before it writes it.
+///
+/// # Errors
+///
+/// Every refusal [`load`] has, naming `path`.
+pub fn parse(text: &str, path: &Path) -> Result<Registry, ConfigError> {
+    parse_registry(text, path).map(|(registry, _)| registry)
+}
+
+/// [`read_registry`] of `text`, the contents of the file at `path`.
+fn parse_registry(text: &str, path: &Path) -> Result<(Registry, Vec<String>), ConfigError> {
+    let raw = raw_table(text, path)?;
     // A deleted field or table gets a message naming its replacement, not a
     // warning or serde's "unknown field"; both are named when both remain.
     let rejections: Vec<String> = deleted_trusted_table(&raw)
@@ -896,7 +912,7 @@ fn read_registry(path: &Path) -> Result<(Registry, Vec<String>), ConfigError> {
     // text, where serde's error names the line.
     let mut registry: Registry = toml::Value::Table(raw)
         .try_into()
-        .or_else(|_| toml::from_str(&text))
+        .or_else(|_| toml::from_str(text))
         .map_err(|source| ConfigError::Parse {
             path: path.to_owned(),
             source: Box::new(source),

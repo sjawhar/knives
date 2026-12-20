@@ -361,7 +361,7 @@ Or build from source with a Rust toolchain:
 cargo install --path .
 ```
 
-Then stand inside a checkout and print its registry entry:
+Then stand inside a checkout and add it to the registry:
 
 ```
 knives register
@@ -406,13 +406,19 @@ roots = ["~/projects/company"]        # every repository under these directories
 
 A fork entry does not grant guidance; `[trust]` does, and it follows the
 repository wherever it is cloned. From anywhere inside a checkout,
-`knives register` prints the entry for it; nothing writes the file for you.
-It says which file to paste the entry into. That is `repos.toml`, unless a
-tool renders `repos.toml` from another file and keeps a record beside it,
-`repos.toml.source-sha256`: an entry pasted into a rendered `repos.toml` does
-not survive the render. When the record has one line `source <absolute path>`
-and that file exists, it names that file; otherwise it says to paste into the
-file `repos.toml` is rendered from, and names the record.
+`knives register` adds the entry for it and prints what it added. It writes
+`repos.toml`, unless a tool renders `repos.toml` from another file and keeps a
+record beside it, `repos.toml.source-sha256`: an entry written into a rendered
+`repos.toml` does not survive the render. When the record has one line
+`source <absolute path>` and that file exists, `register` writes that file,
+and knives reads the entry after the next render; commit the file where it
+lives. Otherwise it writes nothing, prints the entry, names the record and
+exits `3`. The file keeps its text and gains the entry at its end. It is read
+and written under a lock on its directory, so two registers of one file never
+lose an entry, and written by a rename once the whole file loads as a
+registry. The file as it is then decides: a name another entry has is refused
+(`--name` gives another), and so is an entry with the checkout's `origin` under
+another `upstream`, with the fix for each side.
 Trust is decided for the repository of the nearest `.git` above a file: a repository nested in
 another never borrows the outer one's identity, and one with no remotes matches only by `roots`.
 
@@ -518,7 +524,7 @@ is refused with both paths named.
 | `knives release adopt [NAME] [--why TEXT] [--allow-loss REASON]` | record the commit a release name holds now, finished by hand or re-signed, as that name's newest knives write; it reports what the commit changed against the write it replaces and how many of each member's added lines it no longer holds, and asks for `--why` for a change outside that write's conflicts; it refuses lines lost from the superseded tips that write keeps unless `--allow-loss` states the reason (below); either reason being empty or only whitespace is a usage error (exit `2`); where the commit's parent block (below) has a false line or a parent with no line, the commit is unpublished and jj's default rule does not hold it immutable, it writes the message again with a true block on a copy with the same tree, parents and change, moves the name to it and records the copy |
 | `knives release decide RELEASE --at COMMIT --path PATH --evidence LINK` | record the release owner's decision, after a review rules the file correct, that PATH at the cut commit COMMIT carries the fixes by hand a cut of RELEASE leaves undecided there: one ledger event of RELEASE with the owner and email, the review as its evidence, and a `decided_files` entry that binds PATH whole, COMMIT's full id and the SHA-256 of the file's exact bytes at COMMIT, which knives reads from the commit; a COMMIT it cannot read, or a PATH that is not one regular file there, is refused (exit `3`) and nothing is written; a RELEASE that is no release of the fork is a usage error (exit `2`). It writes no commit, moves no bookmark, and decides nothing for an `adopt` or an edit (below) |
 | `knives release members [REF] [--verify] [--carries REV] [--census] [--no-github]` | list a release's direct member parents, their holders and advances; `--verify` reads each member's own lines in the release and names each line it lacks, and names each false line of the parent block (below) of the release commit, and of the merge below a one-parent release, with exit `1`; `--carries REV` asks whether REV's content is carried — by REF, or by every live release and upstream trunk; `--census` asks that of every maintained branch, conditionally checks superseded releases, and reports qualified orphans |
-| `knives register [DIR]` | print the registry entry for a checkout, or `already registered as <name>`; writes nothing |
+| `knives register [DIR] [--name NAME]` | add the checkout's registry entry to `repos.toml`, or to the file a render makes it from, and print it; or print `already registered as <name>` and write nothing |
 | `knives hook` | harness plumbing, not for humans |
 | `knives gh` | fork-aware `gh` passthrough |
 

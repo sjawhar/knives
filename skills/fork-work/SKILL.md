@@ -9,10 +9,10 @@ description: "Use when about to work in, read or investigate a repository that m
 
 Do this before you read code too.
 
-1. Run `knives repos`. Not listed: this skill does not apply. Listed: other agents share it, and a checkout exists.
+1. Run `knives repos`. Not listed: register it (step 4) if it should be a managed fork; otherwise this skill does not apply. Listed: other agents share it, and a checkout exists.
 2. `not on this machine` means the scan of `~` found none, not that none exists. Before you clone, `cd` into a likely checkout and run `knives status`.
 3. `ambiguous: N checkouts`: do not pick one. Ask.
-4. Should be managed but is not listed: run `knives register` in it and give the human the snippet and its `paste this into …` line, word for word. That line names `repos.toml` or, where a render writes `repos.toml` from another file, that file; when it names none, ask the human which file it is. Do not edit any of these files.
+4. Should be managed but is not listed: run `knives register` in it. It adds the entry to the registry's file and prints it; the line under the entry names the file it wrote. Where that file is another repository's (a render makes `repos.toml` from it), commit and publish the file by that repository's own rules. A refusal names its fix: make it, and run `knives register` again. Details: [using-knives, configuration](../using-knives/references/configuration.md#knives-register).
 
 ## 2. Read the status and the notches
 
