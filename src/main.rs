@@ -164,7 +164,7 @@ fn dispatch() -> anyhow::Result<Exit> {
         // maintained from inside a fork is a sighting of it — but nothing
         // about it can fail the listing.
         Command::Hook { harness } => Ok(hook::run(harness, loaded)),
-        Command::Register { repo } => register::run(repo, &loaded?),
+        Command::Register { repo, name } => register::run(repo, name, &loaded?),
         Command::Repos => {
             let _ = grounded(&loaded);
             let Some(home) = scan_home() else {

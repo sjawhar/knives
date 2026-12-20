@@ -206,16 +206,38 @@ pub enum Command {
         #[arg(value_enum)]
         harness: HookHarness,
     },
-    /// Print a registry snippet for this repo. Writes nothing: registration is a trust grant, so a human pastes it.
+    /// Add this checkout's entry to the registry, and print the entry it added.
     /// Output is TOML regardless of `--json`.
     ///
     /// The checkout must be a colocated jj repository (`.jj` beside `.git`) with
     /// remotes named `upstream` and `origin`: a plain git clone, a `.jj` with no
     /// `.git`, and a checkout missing either remote are refused. A checkout whose
-    /// `upstream` an entry already names prints `already registered as <name>`.
+    /// `upstream` an entry already names prints `already registered as <name>`
+    /// and writes nothing.
+    ///
+    /// The entry goes into `repos.toml`, and takes effect on the next tool call.
+    /// Where `repos.toml.source-sha256` beside it says a render makes
+    /// `repos.toml` from one other file, the entry goes into that file instead,
+    /// since a render replaces `repos.toml`: commit that file where it lives, by
+    /// that repository's rules, and knives reads the entry after the next
+    /// render. A record that names no one existing file gets no write: the
+    /// entry is printed for the file the render reads, and the exit is 3.
+    ///
+    /// The file keeps its text, and the entry is added at its end, under a lock
+    /// on the file's directory, so two registers of one file never lose an
+    /// entry. The file as it is then decides: an entry with this checkout's
+    /// `origin` under another `upstream` is refused with both spellings and the
+    /// fix for each, and a name another entry has is refused (exit 2 for both;
+    /// `--name` gives another name). The whole file must load as a registry
+    /// with the entry before it is written, by a rename.
     Register {
         /// Repo directory. Defaults to the current directory.
         repo: Option<PathBuf>,
+        /// The entry's name, its `[repos.<name>]` key. Defaults to the
+        /// checkout's directory name, or its parent's for a checkout named
+        /// `default`.
+        #[arg(long)]
+        name: Option<String>,
     },
     /// List the repos knives manages, with their release state.
     Repos,
