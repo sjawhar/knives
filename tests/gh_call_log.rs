@@ -374,7 +374,7 @@ fn a_log_path_that_is_no_regular_file_changes_nothing_and_holds_nothing() {
     // /proc/sys/kernel/hostname.
     let host = Command::new("uname").arg("-n").output().expect("run uname");
     let host = String::from_utf8(host.stdout).expect("UTF-8");
-    let day = log.join(&jiff_day());
+    let day = log.join(jiff_day());
     fs::create_dir_all(&day).expect("day directory");
     let fifo = day.join(format!("{}.jsonl", host.trim()));
     let made = Command::new("mkfifo")

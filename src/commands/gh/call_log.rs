@@ -396,14 +396,14 @@ fn clean(word: &str) -> Cow<'_, str> {
     let user = authority
         .rfind('@')
         .filter(|&at| scheme.is_some() || authority.get(..at).is_some_and(|u| u.contains(':')));
-    match user {
-        Some(at) => {
+    user.map_or_else(
+        || Cow::Borrowed(truncate(word)),
+        |at| {
             let host_on = rest.get(at + 1..).unwrap_or_default();
             let cleaned = scheme.map_or_else(|| host_on.to_owned(), |s| format!("{s}://{host_on}"));
             Cow::Owned(truncate(&cleaned).to_owned())
-        }
-        None => Cow::Borrowed(truncate(word)),
-    }
+        },
+    )
 }
 
 /// `word`, cut to at most [`ARGUMENT_MAX`] bytes on a character boundary.
