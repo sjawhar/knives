@@ -152,6 +152,24 @@ fn miswiring_warnings(remotes: &BTreeMap<String, String>) -> Vec<String> {
         .collect()
 }
 
+/// The `[repos.<name>]` header as the registry file spells it. TOML quotes a
+/// table key otherwise than a string value, which may take a triple-quoted
+/// form no header allows, so the header comes from serializing an entry under
+/// `name` whose fields are plain strings, which nothing else can fail. Should
+/// it fail anyway, the key is written as a TOML basic string: the registry
+/// refuses a key with a control character, so escaping `\` and `"` is enough.
+pub(crate) fn table_header(name: &str) -> String {
+    snippet(name, &RepoEntry::new("", ""))
+        .ok()
+        .and_then(|text| text.lines().next().map(str::to_owned))
+        .unwrap_or_else(|| {
+            format!(
+                "[repos.\"{}\"]",
+                name.replace('\\', "\\\\").replace('"', "\\\"")
+            )
+        })
+}
+
 /// Serializes one repository entry as registry TOML.
 ///
 /// # Errors

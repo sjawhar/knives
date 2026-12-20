@@ -566,7 +566,7 @@ mod tests {
         );
         let text = disagreement.to_string();
         assert!(
-            text.contains("remote set-url upstream https://forge.invalid/maintainer/tool"),
+            text.contains("remote set-url upstream 'https://forge.invalid/maintainer/tool'"),
             "{text}"
         );
         assert!(

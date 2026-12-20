@@ -135,15 +135,23 @@ impl std::fmt::Display for Disagreement<'_> {
             entry,
             remote,
         } = self;
-        let root = root.display();
+        let shown_root = root.display();
         let registry = &entry.upstream;
+        // The command is one a reader pastes: the path and the URL are each one shell
+        // word, and the table header names the key as TOML spells it.
+        let command = format!(
+            "git -C {} remote set-url upstream {}",
+            crate::ledger::shell_word(&shown_root.to_string()),
+            crate::ledger::shell_word(registry)
+        );
+        // The header names the key as the registry file spells it.
+        let header = crate::commands::register::table_header(fork.as_str());
         write!(
             f,
-            "{root} has {fork}'s origin, but its upstream remote is {remote} and repos.toml says \
-             {fork}'s upstream is {registry}; knives binds a checkout by its upstream, so it \
-             will not take this one for {fork} until they agree: run `git -C {root} remote \
-             set-url upstream {registry}`, or set upstream = \"{remote}\" under [repos.{fork}] \
-             in repos.toml"
+            "{shown_root} has {fork}'s origin, but its upstream remote is {remote} and repos.toml \
+             says {fork}'s upstream is {registry}; knives binds a checkout by its upstream, so it \
+             will not take this one for {fork} until they agree: run `{command}`, or set upstream \
+             = \"{remote}\" under {header} in repos.toml"
         )
     }
 }
@@ -1157,7 +1165,7 @@ mod tests {
                          https://forge.example/o/old and repos.toml says tool's upstream is \
                          https://forge.example/o/new; knives binds a checkout by its upstream, \
                          so it will not take this one for tool until they agree: run `git -C /r \
-                         remote set-url upstream https://forge.example/o/new`, or set upstream = \
+                         remote set-url upstream 'https://forge.example/o/new'`, or set upstream = \
                          \"https://forge.example/o/old\" under [repos.tool] in repos.toml";
         assert_eq!(
             Unbound::Disagrees(disagreement.clone()).message(&registry),
@@ -1170,6 +1178,43 @@ mod tests {
             }
             .message(&name, &registry),
             format!("{disagrees}; could not read: reading remotes of /home/x/broken: boom")
+        );
+    }
+
+    #[test]
+    fn the_printed_fix_quotes_the_path_the_url_and_the_key() {
+        let entry = RepoEntry::new(
+            "https://forge.example/o/new",
+            "https://forge.example/me/new",
+        );
+        let shown = |root: &str, fork: &str| {
+            Disagreement {
+                root: PathBuf::from(root),
+                fork: RepoName::new(fork),
+                entry: &entry,
+                remote: "https://forge.example/o/old".to_owned(),
+            }
+            .to_string()
+        };
+        // A path with a space and a key with a dot: the command pastes as one command
+        // with two arguments, and the header names the key TOML reads.
+        let spaced = shown("/my forks/r", "a.b");
+        assert!(
+            spaced.contains(
+                "run `git -C '/my forks/r' remote set-url upstream 'https://forge.example/o/new'`"
+            ),
+            "{spaced}"
+        );
+        assert!(
+            spaced.contains("under [repos.\"a.b\"] in repos.toml"),
+            "{spaced}"
+        );
+        // A key with both quote characters: as a string value TOML would write it
+        // triple-quoted, which no table header allows; the header is the table key's form.
+        let quoted = shown("/r", "a\"'b");
+        assert!(
+            quoted.contains("under [repos.\"a\\\"'b\"] in repos.toml"),
+            "{quoted}"
         );
     }
 
