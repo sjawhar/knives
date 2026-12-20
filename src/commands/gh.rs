@@ -93,20 +93,20 @@ pub fn run(args: &[String]) -> anyhow::Result<std::convert::Infallible> {
         );
         std::process::exit(126);
     }
-    let mut call = call_log::Call::start();
-    let outcome = run_gh(args, &mut call);
+    let call = call_log::Call::start(args);
+    let outcome = run_gh(args, &call);
     // An error goes back to main, which prints it and exits with Incomplete.
     let code = outcome.as_ref().map_or_else(
         |_| i32::from(crate::cli::Exit::Incomplete.code()),
         |code| *code,
     );
-    call.finish(args, code);
+    call.finish(code);
     std::process::exit(outcome?);
 }
 
 /// [`run`]'s call once it is knives' own: gh's exit code, or knives' own
 /// refusal's.
-fn run_gh(args: &[String], call: &mut call_log::Call) -> anyhow::Result<i32> {
+fn run_gh(args: &[String], call: &call_log::Call) -> anyhow::Result<i32> {
     let Ok(real_gh) = real_gh() else {
         eprintln!("knives gh: real gh not found");
         return Ok(127);
@@ -130,6 +130,7 @@ fn run_gh(args: &[String], call: &mut call_log::Call) -> anyhow::Result<i32> {
                 call.minted(
                     &routed.minted.profile,
                     credential_path(&routed.target).and_then(|path| path.split('/').next()),
+                    &routed.minted.token,
                 );
                 gh.env("GH_TOKEN", routed.minted.token);
                 if routed.checkout_guess {

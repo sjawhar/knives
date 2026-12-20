@@ -11,7 +11,7 @@
 mod lab;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -57,6 +57,18 @@ fn knives_gh(
     env: &[(&str, &Path)],
     markers: &[(&str, &str)],
 ) -> Output {
+    knives_gh_command(root, args, env, markers)
+        .output()
+        .expect("run knives gh")
+}
+
+/// [`knives_gh`]'s command, not yet run.
+fn knives_gh_command(
+    root: &Path,
+    args: &[&str],
+    env: &[(&str, &Path)],
+    markers: &[(&str, &str)],
+) -> Command {
     let gh = fakes(root);
     let path = format!(
         "{}:{}",
@@ -82,7 +94,7 @@ fn knives_gh(
     for (name, value) in markers {
         command.env(name, value);
     }
-    command.output().expect("run knives gh")
+    command
 }
 
 /// Every line of every file below `dir`, as (file, line).
@@ -158,10 +170,10 @@ fn an_agent_api_call_writes_one_record_without_its_token_or_body_and_keeps_gh_ou
     assert_eq!(record["path"], "repos/acme/widgets/issues");
     assert_eq!(record["profile"], "agent");
     assert_eq!(record["owner"], "acme");
-    assert_eq!(record["token"], "minted");
+    assert_eq!(record["token"], "installation");
     assert_eq!(record["exit_code"], 7);
     let host = record["box"].as_str().expect("box");
-    assert!(!host.is_empty());
+    assert_ne!(host, "");
     assert_eq!(
         file.file_name().and_then(|n| n.to_str()),
         Some(&*format!("{host}.jsonl"))
@@ -260,4 +272,186 @@ fn an_agent_box_call_is_recorded_on_the_durable_disk_under_its_box_session() {
     assert_eq!(record["method"], serde_json::Value::Null);
     assert_eq!(record["path"], serde_json::Value::Null);
     assert_eq!(record["owner"], "acme");
+}
+
+#[test]
+fn a_search_records_its_kind_and_never_its_query() {
+    // Given: an agent's code search whose query holds what looks like a secret.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let log = scratch.path().join("calls");
+
+    // When: knives runs it.
+    knives_gh(
+        scratch.path(),
+        &["search", "code", "password=hunter2 org:acme"],
+        &[("KNIVES_GH_CALL_LOG_DIR", &log)],
+        &[("OMP_SESSION_ID", SESSION)],
+    );
+
+    // Then: the record names the search's kind alone.
+    let found = records(&log);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].1["command"], "search");
+    assert_eq!(found[0].1["args"], serde_json::json!(["code"]));
+    assert!(!every_byte(&log).contains("hunter2"));
+}
+
+#[test]
+fn a_flag_ahead_of_the_command_does_not_take_the_commands_place() {
+    // Given: `gh -R acme/widgets pr view 5`, whose repository flag comes first.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let log = scratch.path().join("calls");
+
+    // When: knives runs it.
+    knives_gh(
+        scratch.path(),
+        &["-R", "acme/widgets", "pr", "view", "5"],
+        &[("KNIVES_GH_CALL_LOG_DIR", &log)],
+        &[("OMP_SESSION_ID", SESSION)],
+    );
+
+    // Then: the record's command is gh's subcommand, with the two words after it.
+    let found = records(&log);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].1["command"], "pr");
+    assert_eq!(found[0].1["args"], serde_json::json!(["view", "5"]));
+}
+
+#[test]
+fn a_call_stopped_by_sigterm_records_itself_and_still_dies_by_the_signal() {
+    // Given: an agent's watch whose gh runs for a while, and a caller that stops
+    // knives with SIGTERM, as a tool's timeout does.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let log = scratch.path().join("calls");
+    let mut command = knives_gh_command(
+        scratch.path(),
+        &["run", "watch", "9", "-R", "acme/widgets"],
+        &[("KNIVES_GH_CALL_LOG_DIR", &log)],
+        &[("OMP_SESSION_ID", SESSION)],
+    );
+    let started = scratch.path().join("started");
+    fs::write(
+        scratch.path().join("gh"),
+        format!("#!/bin/sh\n: > '{}'\nsleep 5\n", started.display()),
+    )
+    .expect("write sleeping gh");
+    let mut child = command
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("start knives gh");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !started.exists() {
+        assert!(std::time::Instant::now() < deadline, "gh never started");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // When: knives gets SIGTERM while gh runs.
+    let killed = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .expect("run kill");
+    assert!(killed.success());
+    let status = child.wait().expect("wait for knives");
+
+    // Then: knives died by SIGTERM, as before, and the call has its one record
+    // with the shell's code for that death.
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(15)
+    );
+    let found = records(&log);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].1["command"], "run");
+    assert_eq!(found[0].1["exit_code"], 143);
+}
+
+#[test]
+fn a_log_path_that_is_no_regular_file_changes_nothing_and_holds_nothing() {
+    // Given: a FIFO with no reader where the day's record file would be.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let log = scratch.path().join("calls");
+    // The node name knives reads (uname), which in an agent box differs from
+    // /proc/sys/kernel/hostname.
+    let host = Command::new("uname").arg("-n").output().expect("run uname");
+    let host = String::from_utf8(host.stdout).expect("UTF-8");
+    let day = log.join(&jiff_day());
+    fs::create_dir_all(&day).expect("day directory");
+    let fifo = day.join(format!("{}.jsonl", host.trim()));
+    let made = Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("run mkfifo");
+    assert!(made.success());
+
+    // When: knives runs a call, with a bound on how long it may take.
+    let mut child = knives_gh_command(
+        scratch.path(),
+        &["api", "rate_limit"],
+        &[("KNIVES_GH_CALL_LOG_DIR", &log)],
+        &[("OMP_SESSION_ID", SESSION)],
+    )
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .spawn()
+    .expect("start knives gh");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll knives") {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("knives did not exit with a FIFO at its log path");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+
+    // Then: gh's exit code, and the FIFO is left as it was.
+    assert_eq!(status.code(), Some(7));
+    assert!(fs::metadata(&fifo).expect("fifo").file_type().is_fifo());
+}
+
+/// Today's UTC day, as the records' directories name it.
+fn jiff_day() -> String {
+    let out = Command::new("date")
+        .args(["-u", "+%Y-%m-%d"])
+        .output()
+        .expect("run date");
+    String::from_utf8(out.stdout)
+        .expect("UTF-8")
+        .trim()
+        .to_owned()
+}
+
+#[test]
+fn a_url_argument_keeps_no_user_or_password() {
+    // Given: an agent's clone of a URL that carries a token as its password.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let log = scratch.path().join("calls");
+
+    // When: knives runs it.
+    knives_gh(
+        scratch.path(),
+        &[
+            "repo",
+            "clone",
+            // Split so that no added line reads as a URL with a password.
+            concat!(
+                "https://x-access-token:",
+                "secretvalue",
+                "@github.com/acme/widgets"
+            ),
+        ],
+        &[("KNIVES_GH_CALL_LOG_DIR", &log)],
+        &[("OMP_SESSION_ID", SESSION)],
+    );
+
+    // Then: the record keeps the URL without its user and password.
+    let found = records(&log);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(
+        found[0].1["args"],
+        serde_json::json!(["clone", "https://github.com/acme/widgets"])
+    );
+    assert!(!every_byte(&log).contains("secretvalue"));
 }
