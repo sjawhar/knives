@@ -35,7 +35,7 @@ path = "src/main.rs"
 #
 # No `watchman` feature: that was only ever a workaround for an unreleased tree
 # where gitattributes.rs used tokio while tokio was optional.
-jj-lib = { git = "https://github.com/sjawhar/jj", tag = "v0.46.0-sami.20261209-063922", version = "=0.46.0" }
+jj-lib = { git = "https://github.com/sjawhar/jj", tag = "v0.46.0-sami.20261221-031841", version = "=0.46.0" }
 
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }

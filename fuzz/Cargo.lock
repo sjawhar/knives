@@ -1590,7 +1590,7 @@ dependencies = [
 [[package]]
 name = "jj-core"
 version = "0.46.0"
-source = "git+https://github.com/sjawhar/jj?tag=v0.46.0-sami.20261209-063922#c3e850bd1a43e06b73f9117ab4041de5d3b81b46"
+source = "git+https://github.com/sjawhar/jj?tag=v0.46.0-sami.20261221-031841#f20a44a0026e22a090b88ff2924ae8a83eb248a1"
 dependencies = [
  "async-trait",
  "blake2",
@@ -1619,7 +1619,7 @@ dependencies = [
 [[package]]
 name = "jj-core-proc-macros"
 version = "0.46.0"
-source = "git+https://github.com/sjawhar/jj?tag=v0.46.0-sami.20261209-063922#c3e850bd1a43e06b73f9117ab4041de5d3b81b46"
+source = "git+https://github.com/sjawhar/jj?tag=v0.46.0-sami.20261221-031841#f20a44a0026e22a090b88ff2924ae8a83eb248a1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1629,7 +1629,7 @@ dependencies = [
 [[package]]
 name = "jj-dsl"
 version = "0.46.0"
-source = "git+https://github.com/sjawhar/jj?tag=v0.46.0-sami.20261209-063922#c3e850bd1a43e06b73f9117ab4041de5d3b81b46"
+source = "git+https://github.com/sjawhar/jj?tag=v0.46.0-sami.20261221-031841#f20a44a0026e22a090b88ff2924ae8a83eb248a1"
 dependencies = [
  "itertools 0.15.0",
  "jj-core",
@@ -1642,7 +1642,7 @@ dependencies = [
 [[package]]
 name = "jj-lib"
 version = "0.46.0"
-source = "git+https://github.com/sjawhar/jj?tag=v0.46.0-sami.20261209-063922#c3e850bd1a43e06b73f9117ab4041de5d3b81b46"
+source = "git+https://github.com/sjawhar/jj?tag=v0.46.0-sami.20261221-031841#f20a44a0026e22a090b88ff2924ae8a83eb248a1"
 dependencies = [
  "async-trait",
  "blake2",
