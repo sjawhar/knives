@@ -299,7 +299,7 @@ pub struct Moved {
 /// save and the kernel's own writeback cannot lose a statement from both
 /// places. The ledger's sweep lock is held while its directories move, so no
 /// sweep commits a half-moved fork; it is taken before every other lock, so
-/// a migration never waits up to fifteen minutes for it while it holds every
+/// a migration never waits for it, as long as its holder works, while it holds every
 /// fork's lock and the state file's, which other writers give up on after a
 /// minute. The workspace
 /// sightings in `seen.json` beside the state file move last, under its own
@@ -476,8 +476,9 @@ fn migrate_statements(
         ledger_sweep::unpullable(root, registry, &forks, &moved)
     } else {
         // Under every fork's lock and `state.lock`, which other writers wait
-        // one minute for: the pull waits no longer than they do, and a fork
-        // it could not pull keeps its statements for the next run.
+        // one minute for: the pull waits for each transport lock, and runs
+        // each fetch or push, no longer than that minute, and a fork it could
+        // not pull keeps its statements for the next run.
         let pulled = ledger_sweep::pull_at_within(
             root,
             registry,

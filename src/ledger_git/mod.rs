@@ -25,7 +25,6 @@ use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
 
 use crate::ids::{CommitId, UpstreamName};
 
@@ -40,6 +39,7 @@ pub use claims::{
     push_claim, read_claim, restore_machine_ref, write_claim,
 };
 
+pub use run::Cutoff;
 pub(crate) use run::run;
 use run::{invocation, output_error, publication_transcript, run_with_input, succeeded, transport};
 use tree::{
@@ -311,19 +311,25 @@ pub enum GitError {
          <owner>/<name>, neither of them .git"
     )]
     Fork { name: String },
+    /// A command that could not be started, or a local one run to
+    /// completion ([`run()`]) whose output could not be read.
     #[error("running {invocation}: {source}")]
     Run {
         invocation: String,
         source: std::io::Error,
     },
-    #[error(
-        "{invocation} was ended after {}s: the remote stopped answering",
-        deadline.as_secs()
-    )]
-    Deadline {
+    /// A fetch or push that started, whose output or exit could not then be
+    /// read: what it did is not known.
+    #[error("reading what {invocation} did: {source}")]
+    Unread {
         invocation: String,
-        deadline: Duration,
+        source: std::io::Error,
     },
+    /// A fetch or push its limits ended, or did not start ([`Cutoff`]): it
+    /// showed no sign of work for too long, ran as long as it may, or
+    /// outlasted the hold of the ledger's lock it ran under.
+    #[error("{invocation} {cutoff}")]
+    Ended { invocation: String, cutoff: Cutoff },
     #[error("{invocation} failed: {stderr}")]
     Failed { invocation: String, stderr: String },
     #[error(
@@ -561,7 +567,7 @@ pub fn pending(repository: &Repository, machine: &str) -> Result<Pending, GitErr
 /// Ref-lock failures are not retried here. Every production caller holds the
 /// git directory's `knives-transport.lock`, so another knives ledger fetch
 /// cannot race this one. A retry would also hold that lock for another
-/// 60-second transport deadline, which every command waiting on it waits out.
+/// transport within its limits, which every command waiting on it waits out.
 pub fn fetch(repository: &Repository, remote: &str) -> Result<Vec<MachineRef>, GitError> {
     let remote = ref_component("remote", remote)?;
     transport(repository.git().args([
@@ -707,8 +713,8 @@ pub(crate) fn push_ref(directory: &Path, remote: &str, reference: &str) -> Resul
         .arg(format!("{reference}:{reference}"));
     let transcript = publication_transcript(&mut command).map_err(|error| error.to_string())?;
     match transcript.status {
-        Some(status) if status.success() => Ok(()),
-        Some(status) => {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => {
             let said = transcript.said();
             Err(if said.is_empty() {
                 format!("git exited with {status} and said nothing")
@@ -716,7 +722,7 @@ pub(crate) fn push_ref(directory: &Path, remote: &str, reference: &str) -> Resul
                 said
             })
         }
-        None => Err(transcript.account(&command)),
+        Err(_) => Err(transcript.account(&command)),
     }
 }
 

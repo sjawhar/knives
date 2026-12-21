@@ -250,13 +250,19 @@ fn a_burst_of_concurrent_sweeps_makes_one_commit_and_no_error() {
             output.status.success()
                 && lines.len() <= 1
                 && lines.iter().all(|line| {
-                    // A holder names itself just after it takes the lock, so
-                    // a waiter that read the file first names nobody.
+                    // A holder names itself, and writes its first sign of
+                    // work, just after it takes the lock, so a waiter that
+                    // read the file first names nobody and waits as for a
+                    // holder that writes no signs.
                     line.starts_with("knives: another knives command (")
-                        && line.ends_with(&format!(
-                            " is holding {}; waiting up to 15m for it",
-                            lock.display()
-                        ))
+                        && [
+                            "waiting for it while it shows work, up to 45m",
+                            "waiting up to 15m for it",
+                        ]
+                        .iter()
+                        .any(|wait| {
+                            line.ends_with(&format!(" is holding {}; {wait}", lock.display()))
+                        })
                 }),
             "a sweep failed: {:?}\n{stderr}",
             output.status
@@ -1057,8 +1063,9 @@ fn a_burst_of_concurrent_writes_reaches_the_remote_without_a_failure() {
 
     // Then: every write succeeds and says nothing on stderr but, for one
     // whose send found the lock held, the one line naming whom it waited
-    // for (a holder names itself just after it takes the lock, so a waiter
-    // that read the file first names nobody).
+    // for (a holder names itself, and writes its first sign of work, just
+    // after it takes the lock, so a waiter that read the file first names
+    // nobody and waits as for a holder that writes no signs).
     let lock = home.path().join("ledger.lock");
     for child in children {
         let output = child.wait_with_output().expect("wait for a write");
@@ -1069,10 +1076,14 @@ fn a_burst_of_concurrent_writes_reaches_the_remote_without_a_failure() {
                 && lines.len() <= 1
                 && lines.iter().all(|line| {
                     line.starts_with("knives: another knives command (")
-                        && line.ends_with(&format!(
-                            " is holding {}; waiting up to 15m for it",
-                            lock.display()
-                        ))
+                        && [
+                            "waiting for it while it shows work, up to 45m",
+                            "waiting up to 15m for it",
+                        ]
+                        .iter()
+                        .any(|wait| {
+                            line.ends_with(&format!(" is holding {}; {wait}", lock.display()))
+                        })
                 }),
             "a write failed: {stderr}"
         );

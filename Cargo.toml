@@ -44,12 +44,17 @@ clap = { version = "4", features = ["derive"] }
 # through jj-lib.
 futures-core = "0.3"
 jiff = "0.2"
-# `process` for `kill_process_group`: a ledger fetch or push that outlives its
-# deadline is killed with every helper it started (`git-remote-https`, `ssh`),
-# which `Child::kill` would leave holding its pipes. `system` for `uname`: the
-# hostname jj's `--when.hostnames` scopes match, as jj-cli reads it. Already in
-# the tree through jj-lib and tempfile; this adds its safe modules.
-rustix = { version = "1", features = ["process", "system"] }
+# `process` for `kill_process_group` and `kill_process`: a ledger fetch or push
+# its limits end is killed with every process it started (`git-remote-https`,
+# `ssh`, hooks), which `Child::kill` would leave holding its pipes. `event` for
+# `poll`: once it is ended, its output is read for a few seconds more only, so
+# a process that left it and still holds those pipes cannot hold knives. `fs`
+# for `RawDir`: the watch on a ledger fetch or push lists `/proc` every few
+# seconds into a buffer of its own, where `std::fs::read_dir` allocates for
+# each process. `system` for `uname`: the hostname jj's `--when.hostnames`
+# scopes match, as jj-cli reads it. Already in the tree through jj-lib and
+# tempfile; this adds its safe modules.
+rustix = { version = "1", features = ["event", "fs", "process", "system"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # SHA-256, for the name a machine joining a ledger in a harness session takes

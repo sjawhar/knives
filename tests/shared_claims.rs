@@ -2996,12 +2996,14 @@ fn a_finish_that_finds_the_transport_lock_held_says_whom_it_waits_for_and_releas
     let stderr = lines.all();
 
     // Then: while the holder held the transport lock it said so, naming that
-    // lock and the longest it waits, and then it released the claim.
+    // lock and the longest it waits: the twelve minutes its hold of the
+    // ledger's lock gives fetches, pushes and transport-lock waits, none of
+    // them used yet. Then it released the claim.
     let said = said.unwrap_or_else(|| panic!("the finish never said it waited: {stderr}"));
     assert!(said_while_held, "the line came after the wait: {stderr}");
     assert!(
         said.ends_with(&format!(
-            "s) is holding {}; waiting up to 15m for it",
+            "s) is holding {}; waiting up to 12m for it",
             lock.display()
         )),
         "{said}"
