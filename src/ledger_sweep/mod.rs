@@ -7,7 +7,7 @@
 //! ([`send_now`]): other machines decide from what the remote holds, so an
 //! entry left here for some later command to carry is one they cannot see.
 //! A send and a sweep are single-flight: each waits for the ledger's lock,
-//! up to fifteen minutes and saying whom it waits for
+//! while its holder shows work and saying whom it waits for
 //! ([`FileLock::acquire_ledger`]), and then runs its own pass, so a burst of
 //! writes goes out one after another, each finding sent what an earlier one
 //! carried. A sweep is run by hand, to send what a write could not or to

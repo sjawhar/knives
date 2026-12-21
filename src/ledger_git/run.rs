@@ -35,8 +35,9 @@ use crate::lock::TransportBound;
 /// 42 s in Legion's pre-push leak guard, and `knives start` lost its claim
 /// push to a fixed one-minute deadline three times running (INFRA-9156,
 /// 2026-12-20). Seven minutes still end one that stays busy and never
-/// finishes, inside the fifteen a command waits for a ledger repository's
-/// transport lock ([`crate::lock`]): a pull holds that lock across one
+/// finishes, so the waiters of a ledger repository's transport lock, who
+/// wait while its holder shows work, are kept a bounded time
+/// ([`crate::lock::LockWait::LEDGER`]): a pull holds that lock across one
 /// fetch, and a sweep or a claim change, which hold it across a fetch and a
 /// push or a push and a read, hold the ledger's own lock around it, and the
 /// fetches and pushes of one hold of that take [`crate::lock::LEDGER_HOLD`]
@@ -215,7 +216,24 @@ fn transport_limits(bound: TransportBound) -> Limits {
 /// [`transport_limits`] pins theirs.
 fn ledger_transport(command: &mut Command) -> Result<Transcript, GitError> {
     limit_speed(command);
-    crate::lock::drawing(|bound| run_until(command, transport_limits(bound)))
+    crate::lock::drawing(doing(command), |bound| {
+        run_until(command, transport_limits(bound))
+    })
+}
+
+/// What a ledger transport is, as the signs of work of the locks this
+/// process holds name it ([`crate::lock::drawing`]): its git command's
+/// first word that names one.
+fn doing(command: &Command) -> &'static str {
+    command
+        .get_args()
+        .find_map(|arg| match arg.to_str()? {
+            "fetch" => Some("fetching the ledger"),
+            "push" => Some("pushing the ledger"),
+            "ls-remote" => Some("asking the ledger's remote for its refs"),
+            _ => None,
+        })
+        .unwrap_or("talking to the ledger's remote")
 }
 
 /// [`transport`], keeping everything git said however it ended: its exit
@@ -237,7 +255,9 @@ pub(super) fn transport_transcript(command: &mut Command) -> Result<Transcript, 
 pub(super) fn publication_transcript(command: &mut Command) -> Result<Transcript, GitError> {
     limit_speed(command);
     command.env("LC_ALL", "C");
-    crate::lock::drawing(|bound| run_until(command, PUBLICATION.within(bound)))
+    crate::lock::drawing("pushing a release write", |bound| {
+        run_until(command, PUBLICATION.within(bound))
+    })
 }
 
 fn limit_speed(command: &mut Command) {

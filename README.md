@@ -187,19 +187,24 @@ For one entry the line reads `1 ledger entry`. The entries stay on the machine. 
 runs at a time: each holds `ledger.lock`, beside the ledger root, and a `start` or `finish` holds
 it for its claim change. Each command that takes it, or the transport lock of a ledger's git
 directory (`knives-transport.lock`, held for each fetch or push, and for the pull before a
-decision), waits up to fifteen minutes while another holds it. When its first try finds the lock
-held, it prints one line on stderr, then waits:
+decision), waits while another holds it, as long as the holder shows work: it gives up once the
+holder has shown no work for a minute, or after 45 minutes however it works. When its first try
+finds the lock held, it prints one line on stderr, then waits:
 
 ```
-knives: another knives command (pid <pid>, `<command>`, holding for <n>s) is holding <lock file>; waiting up to 15m for it
+knives: another knives command (pid <pid>, `<command>`, holding for <n>s) is holding <lock file>; waiting for it while it shows work, up to 45m
 ```
 
-A thread of its own writes the line, so a stderr nobody reads cannot hold the wait; where no
-thread can be made, the line is lost and the wait goes on. A wait of zero
-(`KNIVES_LEDGER_LOCK_WAIT=0`) prints no line, and gives up at its first try. A sweep that
-cannot find its destinations (the registry, or a destination, cannot be read) waits for
-nothing: it tries `ledger.lock` once, only to write that failure to `ledger-sweep.log`, and
-leaves the log alone when another command holds it.
+A holder shows work by writing a sign into its lock file every ten seconds, from a thread of its
+own, saying what it does (`fetching the ledger for 12s`, `working locally`). A holder that a
+signal stopped, or that the machine no longer runs, writes none, and its waiters give up a minute
+later; one that exited has let the lock go. A holder that writes no signs, such as an older
+knives, is waited for fifteen minutes, and the line ends `waiting up to 15m for it`. A thread of
+its own writes the line, so a stderr nobody reads cannot hold the wait; where no thread can be
+made, the line is lost and the wait goes on. A wait of zero (`KNIVES_LEDGER_LOCK_WAIT=0`) prints
+no line, and gives up at its first try. A sweep that cannot find its destinations (the registry,
+or a destination, cannot be read) waits for nothing: it tries `ledger.lock` once, only to write
+that failure to `ledger-sweep.log`, and leaves the log alone when another command holds it.
 
 knives needs a stderr that someone reads. When stderr is a full pipe nobody drains, the wait
 still ends at its bound, but the command's next message (for a `finish`, `nothing was
@@ -211,25 +216,26 @@ pipe with room for that message but not for the waiting line before it.
 `knives ledger sweep` or `knives finish feat/x`, which each holder writes after its pid in the
 lock file. A holder whose lock file names no pid reads `holder unknown, lock written <n>s ago`,
 and one an older knives took names its pid alone. A waiter that has waited longer tries more
-often than a newer one, so it tends to take the lock first; nothing queues them. The fifteen
-minutes bound each wait for one lock, not a whole command: a claim change waits for
-`ledger.lock` and then for the transport lock, under its branch's lock, so a second `start` or
-`finish` of the same branch waits for that branch's lock as long, with the same line. The fetches
-and pushes a command makes while it holds `ledger.lock`, with its waits for transport locks, take
-twelve minutes at most together: each gets what the ones before it left, and none starts once
-nothing is left; the command's local work between them is not counted. So however its remotes
-and the other commands behave, one hold of the lock spends at most twelve of a waiter's fifteen
-minutes on them; a holder whose local work is long can still outlast a waiter. A transport-lock
-wait cut short that way fails as one that runs out does. When a wait runs out, the command stops
-as it does when the ledger cannot be written, naming the holder, the lock and the wait (`...;
-waited 15m for it; try again in a moment`): a `start`, a `finish` or a write's send exits `3`, and
-a pull before a decision is one of the problems that command reports. One command waits less:
-`ledger migrate` pulls while it holds every fork's lock and `state.lock`, which other writers wait
-one minute for, so its pull waits up to one minute for each transport lock and runs each fetch or
-push a minute at most, and a fork it cannot pull keeps its statements for its next run. Do not run
-`ledger migrate` of an older knives beside this one: the two take `ledger.lock` and the fork locks
-in opposite orders, and the one whose one-minute wait runs out first fails.
-`KNIVES_LEDGER_LOCK_WAIT`, in whole seconds, replaces the fifteen minutes. A sweep passes over
+often than a newer one, so it tends to take the lock first; nothing queues them. These bounds
+apply to each wait for one lock, not to a whole command: a claim change waits for `ledger.lock`
+and then for the transport lock, under its branch's lock, so a second `start` or `finish` of the
+same branch waits for that branch's lock as long, with the same line. The fetches and pushes a
+command makes while it holds `ledger.lock`, with its waits for transport locks, take twelve
+minutes at most together: each gets what the ones before it left, and none starts once nothing
+is left; the command's local work between them is not counted. A transport-lock wait cut short
+that way fails as one that runs out does. When a wait gives up, the command stops as it does
+when the ledger cannot be written, naming the holder, the lock, why it gave up and what the
+holder last did (`...; it wrote no sign of work for 1m (its last, 61s ago: pushing the ledger for
+75s); waited 185s for it; try again in a moment`, or `...; waited 15m for it; try again in a
+moment` for a holder that writes no signs): a `start`, a `finish` or a write's send exits `3`,
+and a pull before a decision is one of the problems that command reports. One command waits
+less: `ledger migrate` pulls while it holds every fork's lock and `state.lock`, which other
+writers wait one minute for, so its pull waits up to one minute for each transport lock however
+its holder works and runs each fetch or push a minute at most, and a fork it cannot pull keeps its
+statements for its next run. Do not run `ledger migrate` of an older knives beside this one: the
+two take `ledger.lock` and the fork locks in opposite orders, and the one whose one-minute wait
+runs out first fails. `KNIVES_LEDGER_LOCK_WAIT`, in whole seconds, sets a fixed wait of that
+long in place of all this, however the holder works. A sweep passes over
 every git directory until a pass finds nothing new. It holds `ledger.lock` for one pass at a
 time: after a pass that finds new entries, it writes its log, lets the lock go for a second, so a
 command already waiting for it (a `start` or `finish`, a write's send) can take it first, and the
@@ -517,8 +523,8 @@ is refused with both paths named.
 | `knives pr NUMBER [--repo REPO] [--timeline]` | one pull request's live state; `--timeline` adds its bounded forge event log |
 | `knives sync` | fetch, then classify what happened to each tracked pull request |
 | `knives preflight` | the facts to check before contributing upstream |
-| `knives start` | take a branch and get your own workspace: on its tip, or on the release's shared base for a new one; waits for the claim lock, and a refusal names the holder (the `using-knives` skill has the lock's mechanism, wait and messages); states the fork's `immutable_heads()` (trunk and tags, the trunk named on every knives remote, the release branch where it is published, and every tag fetched from upstream, so a hand command cannot rewrite a published release) in the repo's jj config where none is stated, and refreshes the one it wrote earlier. A release name's start is the release claim, the write lease for the release's refs: its workspace rests on a new empty commit off the root commit, not on a release commit, and its line says so. On a fork whose `ledger` is set, the claim is held on that ledger's repository, for every machine that shares it, and a refusal names the machine that holds it; the claim change waits up to fifteen minutes for each of the ledger's locks, saying whom it waits for ("What it remembers", above). Ordinary start rebuilds a missing workspace for the same named owner and kind, updating the claim's place and machine. A failed read or publication creates no workspace. An unreadable held record or a lease lost to another owner exits `2`; other read/publication failures, including unknown push outcomes, exit `3` |
-| `knives finish` | hand a branch back so another agent can pick it up; its bookmark and any open pull request survive. It snapshots the workspace into jj first and names the commit that keeps it, except an empty working copy with no description that jj abandons when `finish` forgets the workspace, and refuses while another process on this machine works in the workspace or when the claim was taken on another host or agent box. When jj cannot snapshot the working copy whole it hands the claim back all the same, keeps the workspace exactly as it is, and exits `3`, and the next `knives start` of that branch adopts that directory. The ledger records its `--why`, with or without `--force`. The finish of a release claim, once jj holds no workspace of the claim (it forgot it, or there was none), abandons the earlier commits of the release that nothing holds, in one jj operation, also when it runs from inside the claim's workspace, since it moves its current directory to the checkout before it removes that workspace, and names each one that something other than the release holds, with what holds it; while the release holds conflicts, it abandons none and says so. On a fork whose `ledger` is set, it releases the claim on that ledger's repository, waiting up to fifteen minutes for each of the ledger's locks and saying whom it waits for ("What it remembers", above); when it cannot read or write that claim, it leaves the state file and the workspace as they were and exits `3` |
+| `knives start` | take a branch and get your own workspace: on its tip, or on the release's shared base for a new one; waits for the claim lock, and a refusal names the holder (the `using-knives` skill has the lock's mechanism, wait and messages); states the fork's `immutable_heads()` (trunk and tags, the trunk named on every knives remote, the release branch where it is published, and every tag fetched from upstream, so a hand command cannot rewrite a published release) in the repo's jj config where none is stated, and refreshes the one it wrote earlier. A release name's start is the release claim, the write lease for the release's refs: its workspace rests on a new empty commit off the root commit, not on a release commit, and its line says so. On a fork whose `ledger` is set, the claim is held on that ledger's repository, for every machine that shares it, and a refusal names the machine that holds it; the claim change waits for each of the ledger's locks while its holder shows work, saying whom it waits for ("What it remembers", above). Ordinary start rebuilds a missing workspace for the same named owner and kind, updating the claim's place and machine. A failed read or publication creates no workspace. An unreadable held record or a lease lost to another owner exits `2`; other read/publication failures, including unknown push outcomes, exit `3` |
+| `knives finish` | hand a branch back so another agent can pick it up; its bookmark and any open pull request survive. It snapshots the workspace into jj first and names the commit that keeps it, except an empty working copy with no description that jj abandons when `finish` forgets the workspace, and refuses while another process on this machine works in the workspace or when the claim was taken on another host or agent box. When jj cannot snapshot the working copy whole it hands the claim back all the same, keeps the workspace exactly as it is, and exits `3`, and the next `knives start` of that branch adopts that directory. The ledger records its `--why`, with or without `--force`. The finish of a release claim, once jj holds no workspace of the claim (it forgot it, or there was none), abandons the earlier commits of the release that nothing holds, in one jj operation, also when it runs from inside the claim's workspace, since it moves its current directory to the checkout before it removes that workspace, and names each one that something other than the release holds, with what holds it; while the release holds conflicts, it abandons none and says so. On a fork whose `ledger` is set, it releases the claim on that ledger's repository, waiting for each of the ledger's locks while its holder shows work and saying whom it waits for ("What it remembers", above); when it cannot read or write that claim, it leaves the state file and the workspace as they were and exits `3` |
 | `knives track` | state which upstream pull request a branch belongs to, when inference cannot find it; when the upstream and the fork's own repository are two forge repositories, the upstream is asked, and a number it does not have is refused |
 | `knives depends BRANCH [--on REQ]... [--forget REQ]...` | record that a branch cannot land before a pull request on its fork's upstream or a member branch, and say which in the record; `REPO#N` is a pull request on that fork's upstream, with no forge call; a pull request on a fork's own repository is refused, since pull requests go upstream, and a record of one an older knives wrote is still read, reported by `status` and taken back by `--forget` as it is spelled; `--forget` takes a requirement back, with `--on` corrects one, takes nothing back (exit 3) when the forge cannot say whether more member records are meant, and every machine running this knives that shares the ledger reads the same list |
 | `knives notch [SUBJECT] [-m TEXT] [--disposition TOKEN]` | read the ledger or write a human note; `-m` must hold text, and an empty or whitespace-only one is a usage error (exit `2`) that writes nothing; dispositions require evidence, `--dispositions` reads terminal rulings, and `--verify` re-checks selected entries |
