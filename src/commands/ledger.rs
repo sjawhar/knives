@@ -476,8 +476,9 @@ fn migrate_statements(
         ledger_sweep::unpullable(root, registry, &forks, &moved)
     } else {
         // Under every fork's lock and `state.lock`, which other writers wait
-        // one minute for: the pull waits no longer than they do, and a fork
-        // it could not pull keeps its statements for the next run.
+        // one minute for: the pull waits for each transport lock, and runs
+        // each fetch or push, no longer than that minute, and a fork it could
+        // not pull keeps its statements for the next run.
         let pulled = ledger_sweep::pull_at_within(
             root,
             registry,

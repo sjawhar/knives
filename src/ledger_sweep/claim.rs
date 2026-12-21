@@ -8,8 +8,8 @@
 //! machine's ref together. It holds the ledger's lock and then the
 //! destination's transport lock, the order a sweep takes them in: either
 //! may wait for the other, as long as every carrier of the ledger waits
-//! ([`FileLock::acquire_ledger`]), and the one order means the two never
-//! deadlock. Where the push applied nothing,
+//! ([`FileLock::acquire_ledger`], [`FileLock::acquire_transport`]), and the
+//! one order means the two never deadlock. Where the push applied nothing,
 //! everything here goes back as it was; where its outcome is unknown,
 //! nothing does, since the remote may yet apply it and only the new commit
 //! keeps this machine's ref a fast-forward of what it applies.
@@ -170,8 +170,9 @@ pub enum NotApplied {
     /// Anything else: git refused the push for another reason, or could not
     /// reach the remote; the remote has this machine's ref and this checkout
     /// never committed as the machine; or something here failed before
-    /// anything was sent: a lock, the entry, its commit, or the claim
-    /// commit.
+    /// anything was sent: a lock, the entry, its commit, the claim commit,
+    /// or the push itself, which never started (the hold of the ledger's
+    /// lock had no time left for it, or git could not be started).
     Failed,
 }
 
@@ -180,7 +181,8 @@ pub enum NotApplied {
 ///
 /// Under the ledger's lock beside the root, then the destination's
 /// transport lock, each waited for as a sweep waits for it
-/// ([`FileLock::acquire_ledger`]), and never in the other order:
+/// ([`FileLock::acquire_ledger`], [`FileLock::acquire_transport`]), and never
+/// in the other order:
 ///
 /// 1. `record` appends the entry (with [`crate::ledger::Scribe::record_to`],
 ///    so it is listed in [`crate::ledger::appended`]) and returns its path;
@@ -216,7 +218,7 @@ pub fn change_claim<B: Becomes>(
         problems: Vec::new(),
     };
     let locks = FileLock::acquire_ledger(root).and_then(|(ledger, _)| {
-        FileLock::acquire_ledger(shared.destination.transport_lock())
+        FileLock::acquire_transport(shared.destination.transport_lock())
             .map(|(transport, _)| (ledger, transport))
     });
     let _locks = match locks {
@@ -879,6 +881,52 @@ mod tests {
         );
         assert!(path.is_file());
         assert!(listed(&path));
+    }
+
+    #[test]
+    fn a_claim_push_the_hold_had_no_time_left_for_applies_nothing_and_puts_everything_back() {
+        // A hold bounds every fetch and push of its process: run on its own.
+        let Some(_ran) = crate::config::test_support::own_process(
+            "ledger_sweep::claim::tests::a_claim_push_the_hold_had_no_time_left_for_applies_nothing_and_puts_everything_back",
+        ) else {
+            return;
+        };
+        // Given: a machine sharing the fork's ledger, no claim, and a hold of
+        // the ledger's lock with no time left for fetches and pushes.
+        let lab = Lab::new();
+        let claim = claim_of("feat/a");
+        let _spent = crate::lock::Bounding::hold_with(std::time::Duration::ZERO);
+
+        // When: it takes the branch.
+        let (changed, path) =
+            lab.change(&claim, None, &record("feat/a", "machine-one", "owner-one"));
+
+        // Then: the claim push was not started, and the change applied
+        // nothing, saying why.
+        let ClaimOutcome::NotApplied {
+            why: NotApplied::Failed,
+            failure,
+        } = changed.outcome
+        else {
+            panic!("{:?}", changed.outcome);
+        };
+        assert!(
+            failure.cause.contains(" push --atomic ")
+                && failure.cause.contains(
+                    " was not started: the knives command holding the ledger's lock had used \
+                     the 12 minutes one hold of it may spend fetching, pushing and waiting for \
+                     transport locks"
+                ),
+            "{}",
+            failure.cause
+        );
+        // And: the remote holds nothing, this machine's ref is gone again, as
+        // before the change, and the entry is gone from disk and from the
+        // list.
+        assert_eq!(git(&lab.remote, &["for-each-ref"]), "");
+        assert_eq!(at(lab.git_dir(), MACHINE), None);
+        assert!(!path.exists());
+        assert_eq!(listed_under(&lab.root), Vec::<PathBuf>::new());
     }
 
     #[test]

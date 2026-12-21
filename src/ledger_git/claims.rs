@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use super::run::{invocation, output_error, run, run_with_input, succeeded, transport_transcript};
 use super::tree::{Mode, ObjectId, TreeItem, tree_item};
 use super::{
-    GitError, MAX_REF, Repository, fork_directory, machine_component, own_ref, record_sent,
+    Cutoff, GitError, MAX_REF, Repository, fork_directory, machine_component, own_ref, record_sent,
     ref_component,
 };
 use crate::ids::{BranchName, CommitId, UpstreamName};
@@ -267,8 +267,8 @@ fn one_id(command: &std::process::Command, answer: &[u8]) -> Result<ObjectId, Gi
 /// remote-tracking ref either, so no local ref is ever written under
 /// `refs/knives-claims*`. The objects matter beyond the record: a push that
 /// leases on this commit hands pre-push hooks `<new> ^<old>` to walk, which
-/// fails when the old commit is not here. Both run with the transport's
-/// deadline and low-speed limits, and a read that fails is a [`GitError`]
+/// fails when the old commit is not here. Both run within the transport's
+/// limits and low-speed limit, and a read that fails is a [`GitError`]
 /// with git's stderr.
 pub fn read_claim(
     repository: &Repository,
@@ -407,7 +407,8 @@ pub struct ClaimPush<'a> {
 /// The remote's claim ref, as read just after a claim push git refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaimSeen {
-    /// The read failed: what the ref holds is not known.
+    /// The read failed, or a push that never started made none: what the
+    /// ref holds is not known.
     Unread,
     Absent,
     At(CommitId),
@@ -427,7 +428,8 @@ pub enum Refusal {
     MachineRef,
     /// Anything else that applied nothing: a claim ref that was not what the
     /// lease expected, a hook that declined, a remote that could not be
-    /// reached or refused access, a pre-push hook here that refused.
+    /// reached or refused access, a pre-push hook here that refused, or a
+    /// push that never started.
     Other,
 }
 
@@ -463,23 +465,31 @@ pub enum ClaimPushed {
 ///
 /// What came of it, in this order:
 ///
-/// 1. git exited zero and its porcelain lines accept both refs: landed.
-/// 2. Otherwise the remote is asked for both refs. When its machine ref is
+/// 1. A push that never started sent the remote nothing: the hold of the
+///    ledger's lock it would run under had no time left
+///    ([`Cutoff::Hold`]), or git could not be started ([`GitError::Run`]).
+///    The machine ref is moved back to P ([`restore_machine_ref`]), and the
+///    push is refused ([`Refusal::Other`]) with the claim ref unread. Else
+///    a `start` whose hold ran out would report a push knives never ran as
+///    one whose outcome is unknown, and keep its entry and N.
+/// 2. git exited zero and its porcelain lines accept both refs: landed.
+/// 3. Otherwise the remote is asked for both refs. When its machine ref is
 ///    N, the push landed: the two refs move together, and N is the commit
 ///    the caller just made, so no other writer put it there. That covers a
 ///    remote that applied the push and then hung up or reported a failure.
 ///    The test needs N to be new: when `before` is N, it is skipped.
-/// 3. A porcelain line marked `!` is a refusal, since under `--atomic` one
+/// 4. A porcelain line marked `!` is a refusal, since under `--atomic` one
 ///    refused ref means none was applied, unless it is `[remote failure]`:
 ///    the remote took the commands and did not say what it did with them,
-///    which step 4 covers. So is git stopping before the remote's
+///    which step 5 covers. So is git stopping before the remote's
 ///    receive-pack took any command, as its stderr says with nothing on
 ///    stdout. The machine ref is then moved back to P
-///    ([`restore_machine_ref`]), and the claim ref as step 2 read it goes
+///    ([`restore_machine_ref`]), and the claim ref as step 3 read it goes
 ///    with the answer.
-/// 4. Anything else, the deadline included, is an unknown outcome, and the
-///    machine ref stays at N: the remote may still apply the push, and only
-///    N keeps this machine's ref a fast-forward of whatever it applied.
+/// 5. Anything else, the transport's limits ending it once started
+///    included, is an unknown outcome, and the machine ref stays at N: the
+///    remote may still apply the push, and only N keeps this machine's ref
+///    a fast-forward of whatever it applied.
 ///
 /// Once landed, N is recorded as the remote's copy of this machine's ref,
 /// as [`super::push`] records it.
@@ -501,11 +511,22 @@ pub fn push_claim(repository: &Repository, push: &ClaimPush<'_>) -> Result<Claim
         &format!("{machine}:{machine}"),
         &format!("{}:{claim}", push.new.map_or("", CommitId::as_str)),
     ]);
-    let transcript = transport_transcript(&mut command)?;
+    let transcript = match transport_transcript(&mut command) {
+        Ok(transcript) => transcript,
+        Err(error) if unstarted(&error) => {
+            restore_machine_ref(repository, push.machine, push.before, push.after)?;
+            return Ok(ClaimPushed::Refused {
+                refusal: Refusal::Other,
+                claim: ClaimSeen::Unread,
+                account: error.to_string(),
+            });
+        }
+        Err(error) => return Err(error),
+    };
     let stdout = String::from_utf8_lossy(&transcript.stdout);
     let stderr = String::from_utf8_lossy(&transcript.stderr);
     let said = Said {
-        code: transcript.status.and_then(|status| status.code()),
+        code: transcript.status.ok().and_then(|status| status.code()),
         stdout: &stdout,
         stderr: &stderr,
     };
@@ -538,6 +559,22 @@ pub fn push_claim(repository: &Repository, push: &ClaimPush<'_>) -> Result<Claim
     })
 }
 
+/// Whether `error`, from [`transport_transcript`], is of a push that never
+/// started, so the remote received nothing: the hold of the ledger's lock
+/// had no time left for it ([`Cutoff::Hold`] with no run), or git could not
+/// be started ([`GitError::Run`]). One that started and was then ended, or
+/// could not be read ([`GitError::Unread`]), may have reached the remote.
+const fn unstarted(error: &GitError) -> bool {
+    matches!(
+        error,
+        GitError::Run { .. }
+            | GitError::Ended {
+                cutoff: Cutoff::Hold { ran: None },
+                ..
+            }
+    )
+}
+
 /// Move this machine's ref back from `after` (N) to `before` (P), or delete
 /// it when there was no P: what a claim push that applied nothing leaves.
 ///
@@ -567,7 +604,7 @@ pub fn restore_machine_ref(
 }
 
 /// What a claim push printed, and how it exited: `None` when it did not
-/// exit by itself (the deadline, or a signal, ended it).
+/// exit by itself (its limits, or a signal, ended it).
 #[derive(Debug, Clone, Copy)]
 struct Said<'a> {
     code: Option<i32>,
@@ -724,6 +761,7 @@ mod tests {
     use std::io::Write as _;
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
     use super::*;
     // `ClaimRef::new` runs `git check-ref-format`, so naming a claim ref spawns git.
@@ -1448,6 +1486,39 @@ mod tests {
     }
 
     #[test]
+    fn only_a_claim_push_that_never_started_reads_as_one_that_sent_the_remote_nothing() {
+        // Given: each way a claim push's run can fail before git's answer is
+        // read.
+        let invocation = || "git push --atomic origin".to_owned();
+        let io = || std::io::Error::other("no");
+        let ended = |cutoff| GitError::Ended {
+            invocation: invocation(),
+            cutoff,
+        };
+
+        // Then: a push the hold of the ledger's lock did not start, or git
+        // that could not be started, sent nothing.
+        assert!(unstarted(&ended(Cutoff::Hold { ran: None })));
+        assert!(unstarted(&GitError::Run {
+            invocation: invocation(),
+            source: io(),
+        }));
+        // And: one that started, then was ended or could not be read, may
+        // have reached the remote.
+        assert!(!unstarted(&ended(Cutoff::Hold {
+            ran: Some(Duration::from_secs(5))
+        })));
+        assert!(!unstarted(&ended(Cutoff::Idle {
+            idle: Duration::from_mins(1),
+            ran: Duration::from_secs(61),
+        })));
+        assert!(!unstarted(&GitError::Unread {
+            invocation: invocation(),
+            source: io(),
+        }));
+    }
+
+    #[test]
     fn a_refused_push_moves_the_machine_ref_back_to_what_it_held() {
         // Given: machine one's ref moved from P to N.
         let lab = Lab::new();
@@ -1892,7 +1963,7 @@ mod tests {
             verdict: Verdict::Unknown,
         },
         Case {
-            shape: "git ended at the deadline",
+            shape: "git ended by the transport's limits",
             code: None,
             stdout: "",
             stderr: "",
