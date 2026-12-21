@@ -8,7 +8,6 @@
 pub mod audit;
 pub mod claim;
 pub mod consumers;
-pub mod gh;
 pub mod hook;
 pub mod ledger;
 pub mod notch;

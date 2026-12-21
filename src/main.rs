@@ -172,7 +172,6 @@ fn dispatch() -> anyhow::Result<Exit> {
             };
             repos::run(&loaded?, &home, output)
         }
-        Command::Gh { args } => match knives::commands::gh::run(&args)? {},
         Command::Consumers { fork, consumer } => {
             let Some(fork) = grounded(&loaded)?.one_fork(fork.as_deref())? else {
                 return Ok(Exit::Usage);

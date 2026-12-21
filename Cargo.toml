@@ -56,11 +56,6 @@ serde_json = "1"
 # (`src/ledger_sweep/join.rs`). No default features: `oid` would add a crate;
 # the digest alone is already in the tree through jj-lib.
 sha2 = { version = "0.11", default-features = false }
-# `iterator`, for `knives gh`'s record of a call that SIGTERM, SIGINT or SIGHUP
-# ends (`src/commands/gh/call_log.rs`): a thread that writes the record, then
-# lets the signal end the process as before. No `channel` beyond what
-# `iterator` needs.
-signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }
 tempfile = "3"
 thiserror = "2"
 toml = "0.9"
@@ -98,9 +93,6 @@ elided_lifetimes_in_paths = "warn"
 non_ascii_idents = "deny"
 trivial_numeric_casts = "warn"
 unused_lifetimes = "warn"
-# `cargo fuzz` builds with `--cfg fuzzing`, which compiles the `gh_routing`
-# fuzz target's entry points (`commands::gh::fuzzing`).
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [lints.clippy]
 all = { level = "deny", priority = -1 }

@@ -839,8 +839,7 @@ pub fn load(path: &Path) -> Result<Registry, ConfigError> {
     Ok(registry)
 }
 
-/// Each warning [`load`] has written in this process. `knives gh` reads the
-/// registry again after the dispatch has read it, and says each warning once.
+/// Each warning [`load`] has written in this process.
 static WARNED: std::sync::Mutex<std::collections::BTreeSet<String>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 

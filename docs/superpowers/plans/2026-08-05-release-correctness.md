@@ -4,7 +4,7 @@
 
 **Goal:** A release cut can never silently lose content, superseded cuts are reaped instead of accumulating, the shared-base invariant is maintained and checked, `release rebase` replaces the base instead of accumulating parents, and the coverage gaps from #9 are closed. Closes #4, #7, #9, #10, #11.
 
-**Spec:** `docs/superpowers/specs/2026-08-05-release-correctness-and-knives-gh-design.md` — read it first.
+**Spec:** `docs/superpowers/specs/2026-08-05-release-correctness-design.md` — read it first.
 
 **Architecture:** Everything hangs off two facts the codebase already has: `Repo::is_ancestor` (src/jj.rs:254) answers reachability through jj-lib's index, and `bookmark_tips()` enumerates every ref. New porcelain helpers (`commits_matching`, `forget_bookmark_include_remotes`, `abandon_commits`) do the mutating and revset work. A strict dated-name parser separates OUR dated cuts (`release/2026-08-05.1`) from upstream's semver branches (`release/0.3.190`). On top of those: a pre-cut orphan gate, a post-cut content audit (net-diff replay via `probe_net_diff`; amendment 2026-08-06 (2)), a reap engine shared by cut-time and `knives release reap`, a head filter for the divergence detector, shared-base classification of release parents, and a rewritten `run_rebase`.
 

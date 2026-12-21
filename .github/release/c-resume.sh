@@ -46,19 +46,16 @@ snapshot_by_tag() {
 
 commit() { git -c commit.gpgsign=false commit --quiet -m "$1"; }
 set_versions() {
-  # Independent fixture construction: five known fixture layouts, not production
+  # Independent fixture construction: four known fixture layouts, not production
   # expected_version_tree. Wrong edits here cannot bless the helper's output.
   local v=$1
   printf '[package]\nname = "knives"\nversion = "%s"\ndescription = "unchanged"\n[dependencies]\nother = "1"\n' "$v" > Cargo.toml
   printf '{\n  "name": "fixture",\n  "version": "%s",\n  "description": "unchanged"\n}\n' "$v" > package.json
   printf '{\n  "name": "knives",\n  "version": "%s",\n  "description": "unchanged"\n}\n' "$v" > .claude-plugin/plugin.json
-  local path
-  for path in Cargo.lock fuzz/Cargo.lock; do
-    printf '# lockfile format is not the package version\nversion = 4\n\n[[package]]\nname = "knives"\nversion = "%s"\ndependencies = ["other"]\n\n[[package]]\nname = "knives-fuzz"\nversion = "0.0.0"\n\n[[package]]\nname = "other"\nversion = "1.0.0"\n' "$v" > "$path"
-  done
+  printf '# lockfile format is not the package version\nversion = 4\n\n[[package]]\nname = "knives"\nversion = "%s"\ndependencies = ["other"]\n\n[[package]]\nname = "other"\nversion = "1.0.0"\n' "$v" > Cargo.lock
 }
 fixture_commit() {
-  git add Cargo.toml Cargo.lock fuzz/Cargo.lock package.json .claude-plugin/plugin.json unrelated
+  git add Cargo.toml Cargo.lock package.json .claude-plugin/plugin.json unrelated
   commit "$1"
   git rev-parse HEAD
 }
@@ -114,7 +111,7 @@ setup_case() {
   git config user.name 'Release fixture'
   git config user.email 'release-fixture@example.invalid'
   git config commit.gpgsign false
-  mkdir -p .claude-plugin fuzz
+  mkdir -p .claude-plugin
   printf 'source content\n' > unrelated
   set_versions "$base_version"
   SOURCE_SHA=$(GIT_AUTHOR_DATE=2026-01-01T00:00:00Z GIT_COMMITTER_DATE=2026-01-01T00:00:00Z fixture_commit 'source')
@@ -123,7 +120,7 @@ setup_case() {
   local source_tree
   source_tree=$(git rev-parse HEAD:)
   set_versions "$VERSION"
-  git add Cargo.toml Cargo.lock fuzz/Cargo.lock package.json .claude-plugin/plugin.json
+  git add Cargo.toml Cargo.lock package.json .claude-plugin/plugin.json
   expected_tree=$(git write-tree)
   printf '%s\n' "$expected_tree" > "$CASE_DIR/expected.tree"
   # Setup refs are written before hooks are installed; the helper's pushes are
@@ -173,7 +170,7 @@ setup_case() {
       ;;
     latest-older-*|created-*)
       set_versions 7.2.4
-      git add Cargo.toml Cargo.lock fuzz/Cargo.lock package.json .claude-plugin/plugin.json
+      git add Cargo.toml Cargo.lock package.json .claude-plugin/plugin.json
       other=$(git write-tree)
       main=$(printf 'newer published release\n' | GIT_AUTHOR_DATE=2026-01-03T00:00:00Z GIT_COMMITTER_DATE=2026-01-03T00:00:00Z git commit-tree "$other" -p "$main")
       git restore --source="$SOURCE_SHA" --staged --worktree .

@@ -1,18 +1,13 @@
-# Release correctness and knives gh
+# Release correctness
 
-Two PRs, independent of each other, closing the whole backlog. PR 1 is release
-correctness: #4 (cut must never lose content), #7 (reap superseded cuts),
-#9 (test coverage gaps), #10 (shared-base invariant), #11 (rebase accumulates
-parents). PR 2 is #8 (knives owns the fork-shaped logic in the gh shim).
+The release correctness work addresses #4 (cut must never lose content), #7
+(reap superseded cuts), #9 (test coverage gaps), #10 (shared-base invariant),
+and #11 (rebase accumulates parents).
 Issue #9 item 3 (observe the status pr-column collapse on a live forge) is not
 a code change; it gets a closing comment and an eye kept on it.
 
 ## Decisions settled with Sami (2026-08-05)
 
-- **#8 shape:** knives absorbs the brain. `~/.dotfiles/shims/gh` becomes a
-  thin exec wrapper around `knives gh`; agents keep typing `gh` and never see
-  the difference. The Python credential helper (`gh-app-token`) and the
-  routing table (`gh-app-routes.gitconfig`) stay exactly where they are.
 - **#7 divergence noise:** fix the reader, not the graph. Repos must survive a
   bare `jj git fetch` by any agent, so correctness cannot depend on knives
   being the only fetcher. The divergence detector learns to ignore commits
@@ -198,70 +193,9 @@ bookmark tip is a refusal with an explanation, not silent carriage.
 #9 item 3 (same-number pr-column collapse against a live forge) is
 observation, not code; closed by comment when observed.
 
-## PR 2: knives gh (#8)
-
-Closes #8. New files under `src/commands/` plus `src/cli.rs` wiring; a
-dotfiles commit (no PR; separate repo) shrinks the shim.
-
-### 2.1 Command
-
-`knives gh -- <args...>` (the `--` is required so gh's own flags are never
-parsed as knives'; the shim invokes `knives gh -- "$@"`). It is plumbing
-agents never see: the shim calls it.
-Pipeline:
-
-1. **Target resolution.** `-R/--repo` wins; else `gh repo set-default`
-   resolution (`remote.<name>.gh-resolved`); else remote preference. In a
-   registered fork, preference comes from knives' `Role` concept
-   (`RepoEntry::remote(Role)`); otherwise the generic `upstream, github,
-   origin` order the shim uses today. SSH/HTTPS remote URL normalization via
-   the existing `hook::resolve` helpers.
-2. **Owner extraction for API calls.** REST paths (`repos/{owner}/...`,
-   `orgs/`, `users/`) and GraphQL bodies (`repository(owner:"X")`,
-   `organization(login:"X")`), ported from the shim with its behavior table
-   as Rust unit tests.
-3. **Token.** If `GH_TOKEN` is unset: query git's own config for the
-   credential helper matching the target
-   (`git config --get-all` on the credential-helper key for the forge host),
-   and when it names `!gh-app-token <profile>`, mint via `gh-app-token
-   <profile> get` and set `GH_TOKEN` for the child. No match leaves `GH_TOKEN`
-   unset, exactly like today. The routing table stays in
-   `gh-app-routes.gitconfig`; knives reads, never owns.
-4. **jj detached-HEAD compensation.** For the `gh pr` subcommands that need a
-   current branch, when git reports no symbolic HEAD (jj-colocated repos),
-   inject the current bookmark as `--head` or positional argument, porting the
-   shim's per-subcommand table.
-5. **Exec the real gh**: first executable `gh` on PATH whose canonical path is
-   not the shim itself.
-
-### 2.2 What does not move
-
-`gh-app-token` stays Python and stays pinned to system `python3` (venv breaks
-PyJWT); it is a git credential helper wired through gitconfig, and git itself
-invokes it — that contract is untouched. The org-prefix routing table stays in
-gitconfig as the single source of truth for both git and knives.
-
-### 2.3 Degradation outside registered forks
-
-The shim covers every repo under the routed org prefixes, so `knives gh` must
-too: target resolution, token minting, and head injection all work from git
-remotes plus gitconfig alone. The registry, when present, only sharpens remote
-preference. In a directory that is not a git repo at all, `knives gh` execs
-real gh with arguments untouched.
-
-### 2.4 Shim shrink and rollout
-
-After the knives release containing `knives gh` is installed, the shim body
-becomes: exec `knives gh "$@"` when knives is on PATH, else exec real gh
-(found the same way it does today). Parity is verified by running the shim's
-existing behavior matrix against both implementations before the dotfiles
-commit lands.
-
 ## Out of scope
 
 - Deleting superseded release branches on any remote (published contract).
-- Rewriting `gh-app-token` in Rust.
 - Making `knives sync` re-reap re-materialized refs (rejected: repos must
   stay correct under bare `jj git fetch`, so nothing may depend on knives
   being the fetcher; the detector filter makes re-reaping unnecessary).
-- `knives gh` as a documented agent-facing command; it exists for the shim.

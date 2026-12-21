@@ -59,7 +59,7 @@ expected_version_tree() {
   local path mode blob
   export GIT_INDEX_FILE="$scratch/index"
   git read-tree "$SOURCE_SHA"
-  for path in Cargo.toml Cargo.lock fuzz/Cargo.lock package.json .claude-plugin/plugin.json; do
+  for path in Cargo.toml Cargo.lock package.json .claude-plugin/plugin.json; do
     git show "$SOURCE_SHA:$path" > "$scratch/before"
     # This is an exact transformation of the SOURCE, not an allowed-path check.
     # Unrelated edits even within a version file change the resulting tree hash.
