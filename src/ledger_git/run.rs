@@ -1,7 +1,7 @@
 //! Running `git` for the ledger: a local command run to completion, and a
 //! fetch or push bounded in time so a remote that stops answering cannot hold
 //! a report, or the ledger's lock, with it.
-// allow: SIZE_OK: 1321 lines - a local run, a bounded fetch or push, its limits and the read of its output, with the timing scenarios beside the private functions they drive.
+// allow: SIZE_OK: 1329 lines - a local run, a bounded fetch or push, its limits and the read of its output, with the timing scenarios beside the private functions they drive.
 
 mod processes;
 
@@ -885,8 +885,10 @@ mod tests {
     #[test]
     fn a_command_whose_only_work_is_moving_bytes_runs_past_its_idle_limit() {
         let _lock = environment_lock();
-        // Given: one `cat` reading a FIFO that gets a byte every tenth of a
-        // second for 4 s: no process starts or exits while it works.
+        // Given: a shell reading a FIFO that gets a byte every tenth of a
+        // second for 4 s with its `read`, a read call for each byte, and
+        // printing them at the end: no process starts or exits while it
+        // works. A `cat` may splice, which the counters do not count.
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("fifo");
         let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
@@ -897,8 +899,14 @@ mod tests {
             .write(true)
             .open(&fifo)
             .unwrap();
-        let mut command = Command::new("cat");
-        command.arg(&fifo);
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                "IFS= read -r line < \"$1\"; printf %s \"$line\"",
+                "sh",
+            ])
+            .arg(&fifo);
 
         // When: it runs within the limits while the bytes come.
         let transcript = std::thread::scope(|scope| {

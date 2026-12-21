@@ -23,6 +23,10 @@ const LISTING_BYTES: usize = 8192;
 /// and a hook or credential helper starts processes and reads files. A
 /// socket read with `recv` or written with `send`, as an HTTP library may
 /// do, is not counted; what goes through it goes through that pipe too.
+/// Nor are bytes moved with `splice`: the CI runner's `cat` (Ubuntu 26.04)
+/// moved 4 KiB through a pipe with no change to the counters, which a
+/// splice explains. A hook that only moves bytes so for a minute is ended
+/// as idle, as the fixed minute before it ended every fetch and push.
 ///
 /// CPU time does not count: a process waiting on a socket still wakes for
 /// its timers. A push to an address that never answered gained a CPU tick
@@ -303,14 +307,19 @@ mod tests {
     #[test]
     fn a_look_at_a_group_sees_its_bytes_move_and_sees_them_stand_still() {
         let _lock = environment_lock();
-        // Given: `cat` in a process group of its own, reading a pipe.
-        let mut cat = Command::new("cat")
+        // Given: a shell in a process group of its own, reading a pipe with
+        // its `read`, which takes each byte with a read call, which the
+        // counters count. The `cat` of Ubuntu 26.04, the CI runner, moved
+        // 4 KiB through a pipe with no change to them (2026-12-21): it
+        // splices.
+        let mut shell = Command::new("sh")
+            .args(["-c", "IFS= read -r line"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .process_group(0)
             .spawn()
             .unwrap();
-        let group = Pid::from_child(&cat);
+        let group = Pid::from_child(&shell);
 
         // When: nothing is written to it. Then: two looks in a row agree,
         // once it is past its start, and see the one process and its bytes.
@@ -328,9 +337,10 @@ mod tests {
         assert_eq!(still.members, 1);
         assert!(still.seen(), "{still:?}");
 
-        // When: 4 KiB pass through it. Then: a look differs once `cat` has
+        // When: 4 KiB pass through it. Then: a look differs once the shell has
         // had the CPU to read them, which a loaded machine can delay.
-        cat.stdin
+        shell
+            .stdin
             .as_mut()
             .unwrap()
             .write_all(&[b'x'; 4096])
@@ -350,8 +360,8 @@ mod tests {
         );
 
         // When: it has exited. Then: a look sees no process.
-        drop(cat.stdin.take());
-        cat.wait().unwrap();
+        drop(shell.stdin.take());
+        shell.wait().unwrap();
         assert_eq!(look(group), Activity::default());
     }
 
