@@ -299,7 +299,7 @@ pub struct Moved {
 /// save and the kernel's own writeback cannot lose a statement from both
 /// places. The ledger's sweep lock is held while its directories move, so no
 /// sweep commits a half-moved fork; it is taken before every other lock, so
-/// a migration never waits up to fifteen minutes for it while it holds every
+/// a migration never waits for it, as long as its holder works, while it holds every
 /// fork's lock and the state file's, which other writers give up on after a
 /// minute. The workspace
 /// sightings in `seen.json` beside the state file move last, under its own

@@ -727,8 +727,8 @@ pub enum LedgerAction {
     /// 3 naming the ledger when it could not, so this is typed to send what a
     /// write could not, or to pull. One sweep or send runs at a time: a sweep
     /// that finds another running says so on stderr (best effort) and waits
-    /// for it, up to fifteen minutes (`KNIVES_LEDGER_LOCK_WAIT`, in whole
-    /// seconds, replaces that), then runs its own pass and reports that,
+    /// for it while it shows work, up to 45 minutes (`KNIVES_LEDGER_LOCK_WAIT`,
+    /// in whole seconds, sets a fixed wait), then runs its own pass and reports that,
     /// with the pid of the process it waited for where the lock file names
     /// one. Where a pass finds new entries written meanwhile, the sweep lets
     /// the lock go for a second, so a command already waiting for it can

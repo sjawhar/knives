@@ -120,7 +120,8 @@ owner is: [design.md, Harness adapters](design.md#harness-adapters). This file h
   same. The fetches and pushes a `start` or `finish` makes holding `ledger.lock`, with its wait for
   the transport lock, take twelve minutes at most together: each gets what the ones before it
   left, and none starts once nothing is left; a wait cut short so fails as a wait that runs out
-  does. knives' own message, which comes before anything git had printed, says which of these
+  does, saying `waited <n>s for it, all that this command's hold of the ledger's lock had left of
+  the 12 minutes …`. knives' own message, which comes before anything git had printed, says which of these
   ended it and how long it ran: `… was ended after <n>s: none of its processes had read or written
   a byte …`, `… /proc showed none of its processes …`, `… the longest it may run`, or `… the knives
   command holding the ledger's lock had used the 12 minutes one hold of it may spend fetching,
