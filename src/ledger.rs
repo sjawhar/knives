@@ -1538,6 +1538,7 @@ pub struct Anchoring {
     /// remote ([`crate::jj::Repo::tips_of`]). Empty when it is no bookmark
     /// here, the entry has no subject, or the checkout could not be read.
     pub tips: Vec<(BookmarkRef, CommitId)>,
+    pub(crate) ref_lock: Option<PathBuf>,
 }
 
 /// Where automatic events go, and who is writing them.
@@ -1748,12 +1749,22 @@ impl Scribe {
         let Some(subject) = draft.subject else {
             return (None, None, Anchoring::default());
         };
-        let Some(repo) = self
-            .checkout
-            .as_ref()
-            .and_then(|checkout| crate::jj::Repo::open(checkout).ok())
-        else {
+        let Some(checkout) = &self.checkout else {
             return (None, None, Anchoring::default());
+        };
+        let repo = match crate::jj::Repo::open(checkout) {
+            Ok(repo) => repo,
+            Err(crate::jj::JjError::OpenRefLocked { lock, .. }) if reading => {
+                return (
+                    None,
+                    None,
+                    Anchoring {
+                        ref_lock: Some(lock),
+                        ..Anchoring::default()
+                    },
+                );
+            }
+            Err(_) => return (None, None, Anchoring::default()),
         };
         let tips = if reading || !draft.evidence.is_empty() {
             repo.tips_of(subject)
@@ -1774,7 +1785,14 @@ impl Scribe {
             |(reference, tip)| (Some(tip.clone()), Some(reference.to_string())),
         );
         let anchor = anchor.map(|commit| commit.as_str().to_owned());
-        (anchor, anchor_ref, Anchoring { tips })
+        (
+            anchor,
+            anchor_ref,
+            Anchoring {
+                tips,
+                ..Anchoring::default()
+            },
+        )
     }
 }
 

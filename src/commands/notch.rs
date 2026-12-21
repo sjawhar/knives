@@ -231,6 +231,13 @@ fn anchor_warning(entry: &Entry, anchoring: &Anchoring) -> Option<String> {
     if entry.anchor_ref.is_some() {
         return None;
     }
+    if let Some(lock) = &anchoring.ref_lock {
+        return Some(format!(
+            "Knives could not resolve {}, so this note has no anchor. {}",
+            inline_human_text(subject),
+            crate::ref_lock::Advice(lock)
+        ));
+    }
     // A remote's name is read from the checkout's configuration.
     let elsewhere: Vec<String> = anchoring
         .tips

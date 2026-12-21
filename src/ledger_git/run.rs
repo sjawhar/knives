@@ -3,9 +3,10 @@
 //! a report, or the ledger's lock, with it.
 
 use std::ffi::OsStr;
-use std::io::Write as _;
-use std::process::{Command, ExitStatus, Output, Stdio};
-use std::time::Duration;
+use std::io::{self, Read, Write as _};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use super::GitError;
 
@@ -34,6 +35,8 @@ const PUBLICATION_DEADLINE: Duration = Duration::from_mins(30);
 /// mid-transfer fails well before [`TRANSPORT_DEADLINE`].
 const LOW_SPEED_BYTES: &str = "1000";
 const LOW_SPEED_SECONDS: &str = "15";
+
+const TERM_GRACE: Duration = Duration::from_secs(1);
 
 /// Run `command` to completion, returning its stdout when it exits zero.
 #[allow(
@@ -149,8 +152,8 @@ impl Transcript {
     }
 }
 
-/// Run `command` until it exits or has run for `deadline`, ending it and
-/// every process it started at the deadline; what it said either way.
+/// Run `command` until it exits or reaches `deadline`, keeping what it said.
+/// At the deadline, let Git remove its lock files before forcing it to stop.
 ///
 /// The command runs in a process group of its own, so ending it reaches the
 /// helpers git starts for a transport (`git-remote-https`, `ssh`): they hold
@@ -159,8 +162,10 @@ impl Transcript {
 /// reaching git; a fetch or push left running that way still ends at its own
 /// low-speed limit or writes only the remote's copy of a ref.
 fn run_until(command: &mut Command, deadline: Duration) -> Result<Transcript, GitError> {
+    use rustix::process::{Pid, Signal, kill_process_group};
     use std::os::unix::process::CommandExt as _;
-    let child = command
+
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -170,42 +175,89 @@ fn run_until(command: &mut Command, deadline: Duration) -> Result<Transcript, Gi
             invocation: invocation(command),
             source,
         })?;
-    let group = rustix::process::Pid::from_child(&child);
-    let (finished, waiting) = std::sync::mpsc::channel::<()>();
-    let (output, ended) = std::thread::scope(|scope| {
-        let watchdog = scope.spawn(move || {
-            let expired = matches!(
-                waiting.recv_timeout(deadline),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-            );
-            if expired {
-                // Already gone is as good as ended.
-                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
-            }
-            expired
+    let until = Instant::now() + deadline;
+    let group = Pid::from_child(&child);
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (finished, drained) = mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(move || {
+            let stderr = scope.spawn(move || read_pipe(stderr));
+            let stdout = read_pipe(stdout);
+            let stderr = stderr
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            drop(finished);
+            (stdout, stderr)
         });
-        let output = child.wait_with_output();
-        drop(finished);
-        let ended = watchdog
+        let status = wait_before(&mut child, &drained, until);
+        let ended = matches!(status, Ok(None));
+        let status = if ended {
+            let _ = kill_process_group(group, Signal::TERM);
+            std::thread::sleep(TERM_GRACE);
+            // Helpers can outlive the leader without holding either pipe.
+            // Keep the leader unreaped so this group ID cannot be recycled.
+            let _ = kill_process_group(group, Signal::KILL);
+            child.wait().map(|_| None)
+        } else {
+            status
+        };
+        let (stdout, stderr) = reader
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        (output, ended)
-    });
-    match output {
-        Ok(output) => Ok(Transcript {
-            status: (!ended).then_some(output.status),
-            stdout: output.stdout,
-            stderr: output.stderr,
-            deadline,
-        }),
-        Err(_) if ended => Err(GitError::Deadline {
-            invocation: invocation(command),
-            deadline,
-        }),
-        Err(source) => Err(GitError::Run {
-            invocation: invocation(command),
-            source,
-        }),
+        status
+            .and_then(|status| {
+                Ok(Transcript {
+                    status,
+                    stdout: stdout?,
+                    stderr: stderr?,
+                    deadline,
+                })
+            })
+            .map_err(|source| {
+                let invocation = invocation(command);
+                if ended {
+                    GitError::Deadline {
+                        invocation,
+                        deadline,
+                    }
+                } else {
+                    GitError::Run { invocation, source }
+                }
+            })
+    })
+}
+
+fn read_pipe(pipe: Option<impl Read>) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    if let Some(mut pipe) = pipe {
+        pipe.read_to_end(&mut bytes)?;
+    }
+    Ok(bytes)
+}
+
+fn wait_before(
+    child: &mut Child,
+    drained: &Receiver<()>,
+    until: Instant,
+) -> io::Result<Option<ExitStatus>> {
+    // The leader's exit is not enough: a helper can still hold either pipe.
+    // Do not reap the leader while a group signal may still be needed.
+    if matches!(
+        drained.recv_timeout(until.saturating_duration_since(Instant::now())),
+        Err(RecvTimeoutError::Timeout)
+    ) {
+        return Ok(None);
+    }
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
     }
 }
 
@@ -266,4 +318,172 @@ pub(super) fn invocation(command: &Command) -> String {
         .map(OsStr::to_string_lossy)
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, reason = "fixture failures should fail the test")]
+mod tests {
+    use std::time::Instant;
+
+    use super::{Command, Duration, GitError, run, run_until};
+
+    const TEST_DEADLINE: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn watchdog_releases_a_prepared_packed_refs_transaction() {
+        let repository = tempfile::tempdir().expect("temporary Git repository");
+        let git = |args: &[&str]| {
+            run(Command::new("git")
+                .current_dir(repository.path())
+                .env("GIT_DEFAULT_REF_FORMAT", "files")
+                .args(args))
+            .expect("Git command in the test repository");
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "seed",
+        ]);
+        git(&["branch", "victim"]);
+        git(&["branch", "probe"]);
+        git(&["pack-refs", "--all"]);
+        let packed_refs = || {
+            std::fs::read_to_string(repository.path().join(".git/packed-refs"))
+                .expect("packed refs")
+        };
+        assert!(
+            packed_refs()
+                .lines()
+                .any(|line| line.ends_with(" refs/heads/probe")),
+            "the follow-up deletion must need the packed-refs lock"
+        );
+        run(Command::new("mkfifo")
+            .current_dir(repository.path())
+            .arg("transaction-input"))
+        .expect("transaction's input pipe");
+
+        // Keep stdin open from outside Git's process group: otherwise the
+        // watchdog can close it before Git gets the signal and let Git exit.
+        let mut writer = Command::new("sh")
+            .current_dir(repository.path())
+            .args([
+                "-ec",
+                r"
+                exec >transaction-input
+                printf 'start\ndelete refs/heads/victim\nprepare\n'
+                remaining=100
+                while [ ! -f .git/packed-refs.lock ] && [ $remaining -gt 0 ]; do
+                    remaining=$((remaining - 1))
+                    sleep 0.01
+                done
+                if [ -f .git/packed-refs.lock ]; then
+                    : >lock-observed
+                fi
+                exec sleep 10
+                ",
+            ])
+            .spawn()
+            .expect("transaction's input writer");
+        let mut command = Command::new("sh");
+        command
+            .current_dir(repository.path())
+            .args(["-c", "exec git update-ref --stdin <transaction-input"]);
+        let transcript = run_until(&mut command, TEST_DEADLINE);
+        let _ = writer.kill();
+        writer.wait().expect("reap transaction's input writer");
+        let transcript = transcript.expect("watchdog transcript");
+
+        assert!(
+            repository.path().join("lock-observed").is_file()
+                && transcript.stdout.ends_with(b"prepare: ok\n"),
+            "Git must have prepared the transaction and held packed-refs.lock: {transcript:?}"
+        );
+        assert!(matches!(
+            transcript.answer(&command),
+            Err(GitError::Deadline { deadline, .. }) if deadline == TEST_DEADLINE
+        ));
+
+        git(&[
+            "-c",
+            "core.packedRefsTimeout=0",
+            "update-ref",
+            "-d",
+            "refs/heads/probe",
+        ]);
+        assert!(
+            !packed_refs()
+                .lines()
+                .any(|line| line.ends_with(" refs/heads/probe"))
+        );
+        assert!(!repository.path().join(".git/packed-refs.lock").exists());
+    }
+
+    #[test]
+    fn watchdog_gives_term_grace_then_kills_a_pipe_holding_helper() {
+        let start = Instant::now();
+        let transcript = run_until(
+            Command::new("sh").args([
+                "-c",
+                r#"
+                trap 'sleep 0.1; echo "TERM cleanup complete" >&2; exit 0' TERM
+                sh -c 'trap "" TERM; echo "helper ready"; exec sleep 10' &
+                wait
+                "#,
+            ]),
+            TEST_DEADLINE,
+        )
+        .expect("watchdog transcript");
+
+        assert!(transcript.status.is_none(), "{transcript:?}");
+        assert_eq!(transcript.stdout, b"helper ready\n");
+        assert_eq!(transcript.stderr, b"TERM cleanup complete\n");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "the watchdog waited {elapsed:?} for the TERM-ignoring helper"
+        );
+    }
+
+    #[test]
+    fn watchdog_kills_a_term_ignoring_helper_with_no_output_pipes() {
+        let directory = tempfile::tempdir().expect("temporary helper directory");
+        let start = Instant::now();
+        let transcript = run_until(
+            Command::new("sh").current_dir(directory.path()).args([
+                "-c",
+                r#"
+                trap 'echo "leader cleaned up" >&2; exit 0' TERM
+                (
+                    trap '' TERM
+                    : >helper-ready
+                    sleep 3
+                    : >deferred-work
+                ) >/dev/null 2>&1 &
+                wait
+                "#,
+            ]),
+            TEST_DEADLINE,
+        )
+        .expect("watchdog transcript");
+
+        assert!(directory.path().join("helper-ready").is_file());
+        assert!(transcript.status.is_none(), "{transcript:?}");
+        assert_eq!(transcript.stderr, b"leader cleaned up\n");
+
+        std::thread::sleep(Duration::from_secs(5).saturating_sub(start.elapsed()));
+        assert!(
+            !directory
+                .path()
+                .join("deferred-work")
+                .try_exists()
+                .expect("check for the helper's deferred write"),
+            "a same-group helper survived the watchdog after both output pipes closed"
+        );
+    }
 }

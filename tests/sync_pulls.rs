@@ -26,6 +26,116 @@ use pulls::pull_request_with_head;
 use std::collections::BTreeMap;
 
 #[test]
+fn sync_reports_the_local_lock_on_a_remote_tracking_ref_that_cannot_advance() {
+    let lab = lab::Lab::new();
+    let (home, _consumer) = lab::release_test_home(&lab);
+    let reference = "refs/remotes/upstream/main";
+    let before = lab::git_output(&lab.work, ["rev-parse", "--verify", reference]);
+    lab.advance_upstream_unfetched("new upstream commit\n");
+    let upstream = lab::git_output(&lab.upstream, ["rev-parse", "--verify", "refs/heads/main"]);
+    assert_ne!(before, upstream, "the upstream ref did not advance");
+    let lock = lab.work.join(".git").join(format!("{reference}.lock"));
+    std::fs::create_dir_all(lock.parent().expect("ref directory")).expect("create ref directory");
+    let held = b"held by the test\n".as_slice();
+    std::fs::write(&lock, held).expect("plant the remote-tracking ref lock");
+    let sync = || lab::knives(&lab, &home, &["--text", "sync", "--no-github", "demo"]);
+
+    let failed = sync();
+    let diagnostic = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&failed.stdout),
+        String::from_utf8_lossy(&failed.stderr)
+    );
+    assert_eq!(failed.status.code(), Some(3), "{diagnostic}");
+    assert!(
+        diagnostic.contains("Failed to update refs:"),
+        "{diagnostic}"
+    );
+    assert!(diagnostic.contains(reference), "{diagnostic}");
+    assert!(diagnostic.contains("fetch was retried"), "{diagnostic}");
+    assert_eq!(std::fs::read(&lock).expect("local lock untouched"), held);
+    assert_eq!(
+        lab::git_output(&lab.work, ["rev-parse", "--verify", reference]),
+        before
+    );
+
+    std::fs::remove_file(&lock).expect("remove the test's lock");
+    let recovered = sync();
+    assert!(
+        recovered.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&recovered.stdout),
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    assert_eq!(
+        lab::git_output(&lab.work, ["rev-parse", "--verify", reference]),
+        upstream
+    );
+    let lock = lock.to_str().expect("UTF-8 lock path");
+    assert!(
+        diagnostic.lines().any(|line| {
+            line.contains(lock) && line.contains("only if no Git or Jujutsu process uses")
+        }),
+        "{diagnostic}"
+    );
+}
+
+#[test]
+fn sync_reports_the_packed_lock_that_blocks_native_import_after_git_fetch_succeeds() {
+    let lab = lab::Lab::new();
+    let (home, _consumer) = lab::release_test_home(&lab);
+    let reference = "refs/remotes/upstream/main";
+    let before = lab::git_output(&lab.work, ["rev-parse", "--verify", reference]);
+    lab.advance_upstream_unfetched("new upstream commit to import\n");
+    let upstream = lab::git_output(&lab.upstream, ["rev-parse", "--verify", "refs/heads/main"]);
+    assert_ne!(before, upstream, "the upstream ref did not advance");
+    let keep = format!("refs/jj/keep/{upstream}");
+    let kept = || lab::git_output(&lab.work, ["for-each-ref", "--format=%(objectname)", &keep]);
+    assert_eq!(kept(), "", "the new commit was already imported");
+    lab::git_output(&lab.work, ["pack-refs", "--all"]);
+    let lock = lab.work.join(".git/packed-refs.lock");
+    let held = b"held by the test\n".as_slice();
+    std::fs::write(&lock, held).expect("plant the packed-refs lock");
+    let sync = || lab::knives(&lab, &home, &["--text", "sync", "--no-github", "demo"]);
+
+    let failed = sync();
+    let diagnostic = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&failed.stdout),
+        String::from_utf8_lossy(&failed.stderr)
+    );
+    assert_eq!(
+        lab::git_output(&lab.work, ["rev-parse", "--verify", reference]),
+        upstream,
+        "Git must have fetched and advanced the tracking ref: {diagnostic}"
+    );
+    assert_eq!(failed.status.code(), Some(3), "{diagnostic}");
+    assert!(
+        diagnostic.contains("Could not lock packed refs"),
+        "{diagnostic}"
+    );
+    assert_eq!(kept(), "", "Jujutsu did not write the keep ref");
+    assert_eq!(std::fs::read(&lock).expect("packed lock untouched"), held);
+
+    std::fs::remove_file(&lock).expect("remove the test's lock");
+    let recovered = sync();
+    assert!(
+        recovered.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&recovered.stdout),
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    assert_eq!(kept(), upstream);
+    let lock = lock.to_str().expect("UTF-8 lock path");
+    assert!(
+        diagnostic.lines().any(|line| {
+            line.contains(lock) && line.contains("only if no Git or Jujutsu process uses")
+        }),
+        "{diagnostic}"
+    );
+}
+
+#[test]
 fn sync_fails_closed_when_the_facts_batch_fails() {
     let lab = lab::Lab::new();
     lab.branch("feat/alpha", "alpha.txt", "alpha\n");

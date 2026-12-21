@@ -888,6 +888,89 @@ fn a_release_write_with_no_parents_is_refused_rather_than_done_in_place() {
 }
 
 #[test]
+fn describing_a_commit_names_the_packed_refs_lock_that_blocks_its_keep_ref() {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.jj_work(["new", "main@origin"]);
+    let old = lab::commit_at(&lab, "feat/alpha");
+    lab::git_output(&lab.work, ["pack-refs", "--all"]);
+    let lock = lab.work.join(".git/packed-refs.lock");
+    let held = b"held by the test\n".as_slice();
+    std::fs::write(&lock, held).expect("plant the packed ref lock");
+    let describe = || {
+        knives::jj::describe_commit(
+            knives::jj::Writing::Now(&lab.work),
+            &old,
+            ("revised description", "test description rewrite"),
+        )
+    };
+
+    let error = describe()
+        .expect_err("the keep ref cannot be written")
+        .to_string();
+    assert!(error.contains("Could not lock packed refs"), "{error}");
+    assert_eq!(lab::commit_at(&lab, "feat/alpha"), old);
+    assert_eq!(std::fs::read(&lock).expect("packed lock untouched"), held);
+    std::fs::remove_file(&lock).expect("remove the test's lock");
+    let rewritten = describe().expect("rewrite after releasing the lock");
+    assert_ne!(rewritten, old);
+    assert_eq!(lab::commit_at(&lab, "feat/alpha"), rewritten);
+
+    let lock = lock.to_str().expect("UTF-8 lock path");
+    assert!(
+        error.lines().any(|line| {
+            line.contains(lock) && line.contains("only if no Git or Jujutsu process uses")
+        }),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_staged_rebase_names_the_packed_refs_lock_that_blocks_its_commit_write() {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.advance_upstream("new upstream base\n");
+    let release = lab::commit_at(&lab, "feat/alpha");
+    let onto = lab::commit_at(&lab, "main@upstream");
+    lab::git_output(&lab.work, ["pack-refs", "--all"]);
+    let lock = lab.work.join(".git/packed-refs.lock");
+    let held = b"held by the test\n".as_slice();
+    std::fs::write(&lock, held).expect("plant the packed ref lock");
+    let rebase = |stage: &mut knives::jj::Stage| {
+        stage.rebase_branch_onto((&release, &onto), (None, "test staged rebase"))
+    };
+
+    let mut stage = knives::jj::Stage::new(&lab.work);
+    let error = rebase(&mut stage)
+        .expect_err("the staged rebase cannot write a keep ref")
+        .to_string();
+    assert!(error.contains("Could not lock packed refs"), "{error}");
+    assert!(stage.finish().is_none(), "the failed rebase staged nothing");
+    assert_eq!(lab::commit_at(&lab, "feat/alpha"), release);
+    assert_eq!(std::fs::read(&lock).expect("packed lock untouched"), held);
+
+    std::fs::remove_file(&lock).expect("remove the test's lock");
+    let mut stage = knives::jj::Stage::new(&lab.work);
+    rebase(&mut stage).expect("stage the rebase after releasing the lock");
+    let rebased = stage.opened().expect("open the staged rebase");
+    assert_eq!(
+        rebased
+            .parent_commits("feat/alpha")
+            .expect("rewritten parent"),
+        [onto]
+    );
+    assert_eq!(lab::commit_at(&lab, "feat/alpha"), release);
+
+    let lock = lock.to_str().expect("UTF-8 lock path");
+    assert!(
+        error.lines().any(|line| {
+            line.contains(lock) && line.contains("only if no Git or Jujutsu process uses")
+        }),
+        "{error}"
+    );
+}
+
+#[test]
 fn describing_a_commit_rewrites_its_message_and_nothing_else() {
     // Given: a merge of alpha and beta, each inserting a section above the
     // trunk's `CHANGELOG.md`, which jj leaves conflicted in the shape a

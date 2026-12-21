@@ -28,6 +28,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use crate::ids::{CommitId, UpstreamName};
+use crate::ref_lock;
 
 mod claims;
 mod run;
@@ -272,6 +273,37 @@ impl Repository {
             .env("GIT_TERMINAL_PROMPT", "0");
         command
     }
+
+    fn git_ref_writer(&self) -> Command {
+        let mut command = self.git();
+        ref_lock::git_messages_in_english(&mut command);
+        command
+    }
+
+    fn diagnose_ref_write(&self, mut error: GitError) -> GitError {
+        if let GitError::Failed { stderr, .. } = &mut error {
+            ref_lock::append_from_stderr(stderr, || ref_lock::common_dir(&mut self.git()));
+        }
+        error
+    }
+
+    fn fetch_refs(&self, args: &[&str], refspecs: &[&str]) -> Result<Vec<u8>, GitError> {
+        let mut command = self.git_ref_writer();
+        let trace = ref_lock::FetchTrace::new();
+        if let Some(trace) = &trace {
+            trace.capture(&mut command);
+        }
+        transport(command.args(args).args(refspecs)).map_err(|mut error| {
+            if let GitError::Failed { stderr, .. } = &mut error
+                && let Some(lock) = trace.as_ref().and_then(|trace| {
+                    trace.obstruction(|| ref_lock::common_dir(&mut self.git()), refspecs)
+                })
+            {
+                ref_lock::append_advice(stderr, &lock);
+            }
+            error
+        })
+    }
 }
 
 /// Restore only the numbered git configuration that the session supplied.
@@ -317,7 +349,7 @@ pub enum GitError {
         source: std::io::Error,
     },
     #[error(
-        "{invocation} was ended after {}s: the remote stopped answering",
+        "{invocation} was ended after {}s: the Git operation did not finish",
         deadline.as_secs()
     )]
     Deadline {
@@ -425,12 +457,13 @@ pub fn commit_pending(
     let blobs = hash_objects(repository, added.iter().map(PathBuf::as_path), true)?;
     let tree = write_tree(repository, base, added.into_iter().zip(blobs))?;
     let commit = commit_tree(repository, machine, &tree, previous.as_ref())?;
-    run(repository.git().args([
+    run(repository.git_ref_writer().args([
         "update-ref",
         &reference,
         commit.as_str(),
         previous.as_ref().map_or("", CommitId::as_str),
-    ]))?;
+    ]))
+    .map_err(|error| repository.diagnose_ref_write(error))?;
     Ok(Some(commit))
 }
 
@@ -564,14 +597,16 @@ pub fn pending(repository: &Repository, machine: &str) -> Result<Pending, GitErr
 /// 60-second transport deadline, which every command waiting on it waits out.
 pub fn fetch(repository: &Repository, remote: &str) -> Result<Vec<MachineRef>, GitError> {
     let remote = ref_component("remote", remote)?;
-    transport(repository.git().args([
-        "fetch",
-        "--no-tags",
-        "--no-write-fetch-head",
-        "--prune",
-        remote,
-        &format!("{OWN}*:{FETCHED}{remote}/*"),
-    ]))?;
+    repository.fetch_refs(
+        &[
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--prune",
+            remote,
+        ],
+        &[&format!("{OWN}*:{FETCHED}{remote}/*")],
+    )?;
     fetched(repository, remote)
 }
 
@@ -674,11 +709,12 @@ fn record_sent(
     machine: &str,
     commit: &CommitId,
 ) -> Result<(), GitError> {
-    run(repository.git().args([
+    run(repository.git_ref_writer().args([
         "update-ref",
         &format!("{FETCHED}{remote}/{machine}"),
         commit.as_str(),
-    ]))?;
+    ]))
+    .map_err(|error| repository.diagnose_ref_write(error))?;
     Ok(())
 }
 
@@ -790,15 +826,19 @@ pub fn take_up_own_ref(
     let Some((reference, remote)) = held_machine_ref(repository, remote, machine)? else {
         return Ok(());
     };
-    transport(repository.git().args([
-        "fetch",
-        "--quiet",
-        "--no-tags",
-        "--no-write-fetch-head",
-        remote,
-        &format!("{reference}:{reference}"),
-        &format!("{reference}:{FETCHED}{remote}/{machine}"),
-    ]))?;
+    repository.fetch_refs(
+        &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            remote,
+        ],
+        &[
+            &format!("{reference}:{reference}"),
+            &format!("{reference}:{FETCHED}{remote}/{machine}"),
+        ],
+    )?;
     Ok(())
 }
 

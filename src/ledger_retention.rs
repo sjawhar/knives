@@ -36,6 +36,7 @@ use serde::Serialize;
 use crate::bind;
 use crate::ids::CommitId;
 use crate::ledger::{Entry, Ledger};
+use crate::ref_lock;
 use crate::remote_url::{same_remote, without_userinfo};
 
 /// One fork's local backfill. An absent object is reported, not reconstructed.
@@ -678,7 +679,9 @@ fn create_root(checkout: &Path, reference: &str, commit: &str) -> Result<Root, S
     if symbolic.status.code() != Some(1) {
         return Err(format!("{reference} is symbolic or unreadable"));
     }
-    let created = bind::git(checkout)
+    let mut update = bind::git(checkout);
+    ref_lock::git_messages_in_english(&mut update);
+    let created = update
         .args(["update-ref", "--no-deref", reference, commit, ""])
         .output()
         .map_err(|error| error.to_string())?;
@@ -703,8 +706,12 @@ fn create_root(checkout: &Path, reference: &str, commit: &str) -> Result<Root, S
     if plain && at == Some(commit) {
         return Ok(Root::Holds);
     }
+    let mut answer = String::from_utf8_lossy(&created.stderr).trim().to_owned();
+    ref_lock::append_from_stderr(&mut answer, || {
+        ref_lock::common_dir(&mut bind::git(checkout))
+    });
     Ok(Root::Kept {
         at: at.filter(|_| plain).map(str::to_owned),
-        answer: String::from_utf8_lossy(&created.stderr).trim().to_owned(),
+        answer,
     })
 }

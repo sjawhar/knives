@@ -552,7 +552,7 @@ pub fn restore_machine_ref(
     after: &CommitId,
 ) -> Result<(), GitError> {
     let reference = own_ref(machine)?;
-    let mut command = repository.git();
+    let mut command = repository.git_ref_writer();
     // `update-ref [-d] <ref> [<P>] <N>`: set to P, or delete, only from N.
     command.arg("update-ref");
     if before.is_none() {
@@ -562,7 +562,7 @@ pub fn restore_machine_ref(
         .arg(&reference)
         .args(before.map(CommitId::as_str))
         .arg(after.as_str());
-    run(&mut command)?;
+    run(&mut command).map_err(|error| repository.diagnose_ref_write(error))?;
     Ok(())
 }
 

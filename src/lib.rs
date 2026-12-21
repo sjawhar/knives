@@ -48,6 +48,11 @@ pub mod lock;
 pub mod output;
 pub mod own_lines;
 pub mod pins;
+#[allow(
+    clippy::redundant_pub_crate,
+    reason = "private ref diagnostics are shared by sibling modules, not exported"
+)]
+mod ref_lock;
 pub mod release_model;
 pub mod release_pins;
 pub mod remote_url;

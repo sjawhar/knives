@@ -451,6 +451,300 @@ fn a_sweep_whose_push_is_refused_counts_the_entries_it_leaves_unsent() {
 }
 
 #[test]
+fn a_sweep_names_the_existing_ref_lock_that_keeps_the_ledger_from_sending() {
+    let home = a_repo_home();
+    let (_remote_dir, remote) = lab::bare_remote();
+    let root = share(home.path(), "alpha", &remote);
+    append(&root, "acme/a-repo", 1);
+    let lock = root.join(".git/refs/knives/alpha.lock");
+    std::fs::create_dir_all(lock.parent().expect("lock parent")).expect("create ref directory");
+    let held = b"held by the test\n";
+    std::fs::write(&lock, held).expect("plant the local ref lock");
+
+    let (code, report) = sweep_report(home.path());
+    assert_eq!(code, Some(3), "{report}");
+    assert!(problems_of(&report).contains("File exists"), "{report}");
+    assert_eq!(entries_on(&remote, "alpha"), 0);
+    assert_eq!(
+        std::fs::read(&lock).expect("Knives left the lock in place"),
+        held.as_slice()
+    );
+
+    std::fs::remove_file(&lock).expect("remove the test's lock");
+    let (code, recovered) = sweep_report(home.path());
+    assert_eq!(code, Some(0), "{recovered}");
+    assert_eq!(entries_on(&remote, "alpha"), 1);
+    let lock = lock.to_str().expect("UTF-8 lock path");
+    assert!(
+        report["problems"]
+            .as_array()
+            .expect("sweep reports its problems")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .flat_map(str::lines)
+            .any(|line| {
+                line.contains(lock) && line.contains("only if no Git or Jujutsu process uses")
+            }),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_sweep_reports_the_local_ref_lock_that_blocks_fetching_an_advanced_peer() {
+    let home = a_repo_home();
+    let (_remote_dir, remote) = lab::bare_remote();
+    let root = share(home.path(), "alpha", &remote);
+    let peer = tempfile::tempdir().expect("peer checkout");
+    lab::git_repository(
+        peer.path(),
+        &[("origin", remote.to_str().expect("UTF-8 remote path"))],
+    );
+    let publish = |message| {
+        lab::git_output(peer.path(), ["add", "--all"]);
+        lab::git_output(peer.path(), ["commit", "-m", message]);
+        lab::git_output(peer.path(), ["push", "origin", "HEAD:refs/knives/beta"]);
+    };
+    let peer_tip = || {
+        git_in(&remote, &["rev-parse", "--verify", "refs/knives/beta"])
+            .expect("the published peer ref exists")
+    };
+    let tracking = "refs/knives-remotes/origin/beta";
+    let fetched = || lab::git_output(&root, ["rev-parse", "--verify", tracking]);
+    append(peer.path(), "acme/a-repo", 1);
+    publish("first peer entry");
+    let before = peer_tip();
+    let (code, report) = sweep_report(home.path());
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(fetched(), before);
+
+    append(peer.path(), "acme/a-repo", 2);
+    publish("more peer entries");
+    let advanced = peer_tip();
+    assert_ne!(advanced, before);
+    let lock = root.join(".git").join(format!("{tracking}.lock"));
+    let held = b"held by the test\n".as_slice();
+    std::fs::write(&lock, held).expect("plant the peer tracking-ref lock");
+
+    let (code, blocked) = sweep_report(home.path());
+    assert_eq!(code, Some(3), "{blocked}");
+    let problems = problems_of(&blocked);
+    assert!(problems.contains(tracking), "{blocked}");
+    assert!(problems.contains("File exists"), "{blocked}");
+    assert_eq!(fetched(), before);
+    assert_eq!(
+        std::fs::read(&lock).expect("tracking-ref lock untouched"),
+        held
+    );
+
+    std::fs::remove_file(&lock).expect("remove the test's lock");
+    let (code, recovered) = sweep_report(home.path());
+    assert_eq!(code, Some(0), "{recovered}");
+    assert_eq!(fetched(), advanced);
+
+    let lock = lock.to_str().expect("UTF-8 lock path");
+    assert!(
+        blocked["problems"]
+            .as_array()
+            .expect("sweep reports its problems")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .flat_map(str::lines)
+            .any(|line| {
+                line.contains(lock) && line.contains("only if no Git or Jujutsu process uses")
+            }),
+        "{blocked}"
+    );
+}
+
+#[test]
+fn a_sweep_does_not_treat_a_remote_refusal_as_a_local_ref_lock() {
+    let home = a_repo_home();
+    let (_remote_dir, remote) = lab::bare_remote();
+    let root = share(home.path(), "alpha", &remote);
+    append(&root, "acme/a-repo", 1);
+    let lock = root.join(".git/refs/knives/unrelated.lock");
+    std::fs::create_dir_all(lock.parent().expect("lock parent")).expect("create ref directory");
+    std::fs::write(&lock, b"unrelated lock\n").expect("plant the unrelated local lock");
+    remote_hook(
+        &remote,
+        &format!(
+            "#!/bin/sh\ncat >&2 <<'DETAIL'\n\
+             fatal: update_ref failed for ref 'refs/knives/unrelated': cannot lock ref \
+             'refs/knives/unrelated': Unable to create '{}': File exists.\n\
+             DETAIL\nexit 1\n",
+            lock.display()
+        ),
+    );
+
+    let (code, report) = sweep_report(home.path());
+    assert_eq!(code, Some(3), "{report}");
+    let problems = problems_of(&report);
+    assert!(problems.contains("cannot lock ref"), "{report}");
+    assert!(problems.contains("File exists"), "{report}");
+    assert!(
+        !problems.contains("only if no Git or Jujutsu process uses"),
+        "{report}"
+    );
+    assert_eq!(
+        std::fs::read(lock).expect("unrelated lock stays"),
+        b"unrelated lock\n".as_slice()
+    );
+    assert_eq!(entries_on(&remote, "alpha"), 0);
+}
+
+#[test]
+fn a_sweep_does_not_treat_a_multiline_fetch_protocol_error_as_a_local_ref_lock() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind Git fixture");
+    let remote = format!(
+        "git://{}/ledger.git",
+        listener.local_addr().expect("listener address")
+    );
+    let home = a_repo_home();
+    let root = share_at(home.path(), "alpha", &remote);
+    let lock = root.join(".git/packed-refs.lock");
+    let held = b"unrelated local lock\n".as_slice();
+    std::fs::write(&lock, held).expect("plant the unrelated local lock");
+
+    let refusal = format!(
+        "ERR fixture refused the upload-pack request\n\
+         error: could not delete reference refs/knives-remotes/origin/unrelated: \
+         Unable to create '{}': File exists.\n",
+        lock.display()
+    );
+    let packet = format!("{:04x}{refusal}", refusal.len() + 4);
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("accept Git connection");
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("bound the Git request read");
+        let mut length = [0; 4];
+        socket
+            .read_exact(&mut length)
+            .expect("read Git packet length");
+        let length = usize::from_str_radix(std::str::from_utf8(&length).expect("hex length"), 16)
+            .expect("parse Git packet length");
+        let mut request = vec![0; length.checked_sub(4).expect("packet includes length")];
+        socket
+            .read_exact(&mut request)
+            .expect("read Git upload-pack request");
+        assert!(request.starts_with(b"git-upload-pack "), "{request:?}");
+        socket
+            .write_all(packet.as_bytes())
+            .expect("send Git error packet");
+    });
+
+    let (code, report) = sweep_report(home.path());
+    assert_eq!(code, Some(3), "{report}");
+    let problems = problems_of(&report);
+    assert!(
+        problems.contains("fatal: remote error: fixture refused the upload-pack request"),
+        "{report}"
+    );
+    server.join().expect("serve the Git protocol error");
+    assert!(problems.contains("could not delete reference"), "{report}");
+    assert!(
+        problems.contains(lock.to_str().expect("UTF-8 lock path")),
+        "{report}"
+    );
+    assert!(problems.contains("File exists"), "{report}");
+    assert_eq!(std::fs::read(lock).expect("unrelated lock stays"), held);
+    assert!(
+        !problems.contains("only if no Git or Jujutsu process uses"),
+        "{report}"
+    );
+}
+
+const SSH_REFUSAL_REMOTE: &str = "ssh://git@fixture.invalid/acme/ledger.git";
+
+fn refuse_via_raw_ssh_stderr(repository: &Path, reference: &str, lock: &Path) {
+    let ssh = repository.join(".git/fixture-ssh");
+    std::fs::write(
+        &ssh,
+        format!(
+            "#!/bin/sh\ncat >&2 <<'DETAIL'\n\
+             fixture SSH transport wrote this directly to stderr\n\
+             error: could not delete reference {reference}: \
+             Unable to create '{}': File exists.\n\
+             DETAIL\nexit 1\n",
+            lock.display()
+        ),
+    )
+    .expect("write the test SSH transport");
+    let script = ssh.to_str().expect("UTF-8 SSH fixture path");
+    let command = format!("sh '{}'", script.replace('\'', "'\\''"));
+    lab::git_output(repository, ["config", "core.sshCommand", &command]);
+    lab::git_output(repository, ["config", "ssh.variant", "simple"]);
+}
+
+fn assert_raw_ssh_did_not_solicit_lock_advice(diagnostic: &str, lock: &Path, held: &[u8]) {
+    assert!(
+        diagnostic.contains("fixture SSH transport wrote this directly to stderr"),
+        "{diagnostic}"
+    );
+    assert!(
+        diagnostic.contains("Could not read from remote repository"),
+        "{diagnostic}"
+    );
+    assert!(
+        diagnostic.contains("could not delete reference"),
+        "{diagnostic}"
+    );
+    assert!(
+        diagnostic.contains(lock.to_str().expect("UTF-8 lock path")),
+        "{diagnostic}"
+    );
+    assert_eq!(std::fs::read(lock).expect("unrelated lock stays"), held);
+    assert!(
+        !diagnostic.contains("only if no Git or Jujutsu process uses"),
+        "{diagnostic}"
+    );
+}
+
+#[test]
+fn a_sweep_does_not_treat_raw_transport_stderr_as_a_local_ref_lock() {
+    let home = a_repo_home();
+    let root = share_at(home.path(), "alpha", SSH_REFUSAL_REMOTE);
+    let lock = root.join(".git/packed-refs.lock");
+    let held = b"unrelated local lock\n";
+    std::fs::write(&lock, held).expect("plant the unrelated local lock");
+    refuse_via_raw_ssh_stderr(&root, "refs/knives-remotes/origin/unrelated", &lock);
+
+    let (code, report) = sweep_report(home.path());
+    assert_eq!(code, Some(3), "{report}");
+    assert_raw_ssh_did_not_solicit_lock_advice(&problems_of(&report), &lock, held);
+}
+
+#[test]
+fn a_jujutsu_fetch_does_not_treat_raw_transport_stderr_as_a_local_ref_lock() {
+    let lab = lab::Lab::new();
+    let (home, _consumer) = lab::release_test_home(&lab);
+    lab::git_output(
+        &lab.work,
+        ["remote", "set-url", "origin", SSH_REFUSAL_REMOTE],
+    );
+    let lock = lab.work.join(".git/packed-refs.lock");
+    let held = b"unrelated local lock\n";
+    std::fs::write(&lock, held).expect("plant the unrelated local lock");
+    refuse_via_raw_ssh_stderr(&lab.work, "refs/remotes/origin/unrelated", &lock);
+
+    let sync = lab::knives(&lab, &home, &["--text", "sync", "--no-github", "demo"]);
+    let diagnostic = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&sync.stdout),
+        String::from_utf8_lossy(&sync.stderr)
+    );
+    assert_eq!(sync.status.code(), Some(3), "{diagnostic}");
+    assert!(
+        diagnostic.contains("External git program failed"),
+        "{diagnostic}"
+    );
+    assert_raw_ssh_did_not_solicit_lock_advice(&diagnostic, &lock, held);
+}
+
+#[test]
 fn a_new_machine_whose_remote_cannot_be_reached_has_nothing_unsent() {
     // Given: a machine joined as the installer joins one, with no entries
     // and a ledger remote that cannot be reached.

@@ -20,6 +20,7 @@ use knives::ids::BranchName;
 use knives::jj::Repo;
 use knives::store::{OwnerKind, Store};
 use lab::{Lab, commit_at, knives_start, release_test_home, start_command};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[test]
@@ -115,6 +116,269 @@ fn start_without_a_release_uses_the_fetched_upstream_trunk() {
         String::from_utf8_lossy(&output.stdout).contains("(the fetched upstream trunk)"),
         "stdout: {}",
         String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn start_reports_packed_refs_lock_when_jujutsu_fetch_cannot_prune() {
+    let parent = tempfile::Builder::new()
+        .prefix("knives ref lock ")
+        .tempdir()
+        .expect("create lab parent with spaces");
+    let lab = Lab::new_in(parent.path());
+    let (home, _consumer) = release_test_home(&lab);
+    lab.upstream_branch("gone", "gone.txt", "gone\n");
+    lab::git_output(&lab.upstream, ["branch", "-D", "gone"]);
+    let lock = hold_packed_refs_lock(&lab);
+
+    start_reports_ref_lock_then_succeeds(&lab, &home, &lock, "fetch was retried");
+}
+
+#[test]
+fn start_reports_packed_refs_lock_when_jujutsu_reconciles_operations() {
+    let lab = Lab::new();
+    let (home, _consumer) = release_test_home(&lab);
+    lab.branch("feat/anchor", "anchor.txt", "anchor\n");
+    lab.jj_work(["new", "-m", "parent"]);
+    let operation = lab.jj_work_output(["op", "log", "--limit", "1", "--no-graph", "-T", "id"]);
+    lab.jj_work(["describe", "-m", "rewritten parent"]);
+    lab.jj_work(["--at-op", &operation, "new", "-m", "child"]);
+    let lock = hold_packed_refs_lock(&lab);
+
+    let note = "keep the note when its anchor cannot be resolved";
+    let wrote = lab::knives_command(
+        &lab.work,
+        home.path(),
+        lab.temp_path(),
+        &[
+            "--text",
+            "notch",
+            "feat/anchor",
+            "-m",
+            note,
+            "--repo",
+            "demo",
+        ],
+    )
+    .output()
+    .expect("run knives notch");
+    assert!(
+        wrote.status.success(),
+        "{}",
+        String::from_utf8_lossy(&wrote.stderr)
+    );
+    let entries = lab::ledger_entries(&home);
+    assert!(
+        entries.iter().any(|entry| {
+            entry.subject.as_deref() == Some("feat/anchor")
+                && entry.anchor.is_none()
+                && entry.text.trim() == note
+        }),
+        "{entries:?}"
+    );
+
+    start_reports_ref_lock_then_succeeds(&lab, &home, &lock, "could not open jj repository");
+}
+
+#[test]
+fn start_retries_when_a_packed_refs_lock_blocks_colocated_workspace_creation() {
+    start_retries_when_a_packed_refs_lock_blocks_workspace_creation(true);
+}
+
+#[test]
+fn start_retries_when_a_packed_refs_lock_blocks_non_colocated_workspace_creation() {
+    start_retries_when_a_packed_refs_lock_blocks_workspace_creation(false);
+}
+
+#[test]
+fn start_waits_for_a_live_packed_refs_lock_during_workspace_creation() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let lab = Lab::new();
+    let (home, _consumer) = release_test_home(&lab);
+    lab::git_output(&lab.work, ["config", "core.packedRefsTimeout", "4000"]);
+    lab::git_output(&lab.work, ["update-ref", "refs/knives-test/held", "HEAD"]);
+    lab::git_output(&lab.work, ["pack-refs", "--all"]);
+
+    let mut holder = Command::new("git")
+        .args(["update-ref", "--stdin"])
+        .current_dir(&lab.work)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start the Git ref transaction");
+    let mut input = holder.stdin.take().expect("Git transaction input");
+    write!(input, "start\ndelete refs/knives-test/held\nprepare\n")
+        .expect("prepare deletion of the packed ref");
+    let mut replies = BufReader::new(holder.stdout.take().expect("Git transaction replies"));
+    for expected in ["start: ok\n", "prepare: ok\n"] {
+        let mut reply = String::new();
+        replies
+            .read_line(&mut reply)
+            .expect("read Git transaction reply");
+        assert_eq!(reply, expected);
+    }
+    let lock = lab.work.join(".git/packed-refs.lock");
+    assert!(
+        lock.is_file(),
+        "the prepared transaction must hold the lock"
+    );
+
+    // Rendezvous just before the workspace preflight reads the lock's path.
+    // Neither starting the CLI nor an earlier successful fetch is that boundary.
+    let gate =
+        lab::Holding::git("' --git-dir '*' rev-parse --path-format=absolute --git-common-dir '");
+    let branch = "feat/live-workspace-lock";
+    let mut start = gate
+        .hold(&mut start_command(&lab, &home, branch))
+        .unwrap_or_else(|output| {
+            panic!(
+                "start exited before workspace preflight: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        });
+    assert!(lock.is_file(), "the lock must still be held at preflight");
+    gate.open();
+
+    // Hold the transaction past the default 1s but less than the configured
+    // 4s. An early refusal is read from the child while the lock is still held.
+    let release_at = Instant::now() + Duration::from_millis(1500);
+    let exited_while_held = loop {
+        if start
+            .try_wait()
+            .expect("observe the waiting start")
+            .is_some()
+        {
+            break true;
+        }
+        if Instant::now() >= release_at {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    writeln!(input, "abort").expect("release the Git transaction's lock");
+    drop(input);
+    assert!(holder.wait().expect("reap the Git transaction").success());
+    let output = gate.release(start);
+    assert!(
+        !exited_while_held && output.status.success(),
+        "start must wait for the live lock and then succeed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        lab.temp_path()
+            .join("feat-live-workspace-lock/.git")
+            .is_file(),
+        "the successful start must create a colocated workspace"
+    );
+}
+
+fn start_retries_when_a_packed_refs_lock_blocks_workspace_creation(colocated: bool) {
+    let lab = Lab::new();
+    let (home, _consumer) = release_test_home(&lab);
+    // Keep the source checkout colocated and its remotes up to date, so the
+    // lock is first needed during workspace creation, not an earlier fetch.
+    if !colocated {
+        lab.jj_work(["config", "set", "--repo", "git.colocate", "false"]);
+    }
+    let trunk = commit_at(&lab, "main@upstream");
+    let heads = std::fs::read_dir(lab.work.join(".jj/repo/op_heads/heads"))
+        .expect("read operation heads")
+        .map(|entry| entry.expect("read operation head entry").file_name())
+        .filter(|name| name != "lock")
+        .count();
+    assert_eq!(heads, 1, "the fixture must not reconcile operations");
+
+    let branch = "feat/workspace-lock";
+    let workspace = lab.temp_path().join("feat-workspace-lock");
+    assert!(!workspace.exists(), "the destination must be new");
+    let worktrees_before = git_worktrees(&lab.work);
+    let lock = hold_packed_refs_lock(&lab);
+    let failed = knives_start(&lab, &home, branch);
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("refusing to create a workspace while a packed-ref lock exists"),
+        "Knives must refuse before invoking workspace creation: {stderr}"
+    );
+    let shown_lock = lock.canonicalize().expect("the test lock is still present");
+    assert!(
+        stderr.contains(&format!("Git ref lock: {shown_lock:?}.")),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "Remove this file only if no Git or Jujutsu process uses this repository, \
+             including any linked Git worktree or Jujutsu workspace that shares it."
+        ),
+        "{stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&lock).expect("read the unchanged test lock"),
+        FIXTURE_PACKED_REFS_LOCK
+    );
+
+    assert!(
+        !workspace.exists(),
+        "the refusal left a workspace directory"
+    );
+    assert_eq!(
+        git_worktrees(&lab.work),
+        worktrees_before,
+        "the refusal changed Git worktree registrations"
+    );
+    std::fs::remove_file(&lock).expect("remove only the test lock");
+    let recovered = knives_start(&lab, &home, branch);
+    assert!(
+        recovered.status.success(),
+        "retry failed: {}",
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    assert_eq!(lab.revision(&workspace, "@-", "commit_id"), trunk.as_str());
+    assert_eq!(workspace.join(".git").is_file(), colocated);
+}
+
+const FIXTURE_PACKED_REFS_LOCK: &[u8] = b"held by the test\n";
+
+fn hold_packed_refs_lock(lab: &Lab) -> PathBuf {
+    lab::git_output(&lab.work, ["pack-refs", "--all"]);
+    let lock = lab.work.join(".git/packed-refs.lock");
+    std::fs::write(&lock, FIXTURE_PACKED_REFS_LOCK).expect("plant the packed ref lock");
+    lock
+}
+
+fn start_reports_ref_lock_then_succeeds(
+    lab: &Lab,
+    home: &tempfile::TempDir,
+    lock: &Path,
+    cause: &str,
+) {
+    let branch = "feat/ref-lock";
+    let failed = knives_start(lab, home, branch);
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success(), "{stderr}");
+    assert!(stderr.contains(cause), "{stderr}");
+    assert_eq!(
+        std::fs::read(lock).expect("Knives left the lock in place"),
+        FIXTURE_PACKED_REFS_LOCK
+    );
+
+    std::fs::remove_file(lock).expect("remove the test's lock");
+    let recovered = knives_start(lab, home, branch);
+    assert!(
+        recovered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    assert!(lab.temp_path().join("feat-ref-lock/.jj").is_dir());
+    let lock = lock.to_str().expect("UTF-8 lock path");
+    assert!(
+        stderr.lines().any(|line| {
+            line.contains(lock) && line.contains("only if no Git or Jujutsu process uses")
+        }),
+        "{stderr}"
     );
 }
 
@@ -801,6 +1065,43 @@ fn a_failed_workspace_add_leaves_no_empty_directory() {
         "an empty directory was left at {}",
         workspace.display()
     );
+}
+
+#[test]
+fn a_failed_workspace_add_preserves_a_preexisting_partial_workspace() {
+    let lab = Lab::new();
+    let workspace = lab.temp_path().join("feat-preexisting");
+    let state = workspace.join(".jj/working_copy");
+    std::fs::create_dir_all(&state).expect("create preexisting working-copy directory");
+    let pointer = workspace.join(".jj/repo");
+    let linked_repo = "../../work/.jj/repo";
+    std::fs::write(&pointer, linked_repo).expect("write preexisting repo pointer");
+
+    let result = knives::jj::add_workspace(&lab.work, "feat-preexisting", &workspace, "root()");
+
+    assert!(result.is_err(), "added a workspace over a preexisting .jj");
+    assert_eq!(
+        std::fs::read_to_string(pointer).expect("preserved repo pointer"),
+        linked_repo
+    );
+    assert!(
+        state.is_dir(),
+        "removed the preexisting working-copy directory"
+    );
+}
+
+#[test]
+fn a_failed_workspace_add_preserves_an_initialized_working_copy() {
+    let lab = Lab::new();
+    lab.jj_work(["config", "set", "--repo", "git.colocate", "false"]);
+    let workspace = lab.temp_path().join("feat-bad-base");
+
+    let result = knives::jj::add_workspace(&lab.work, "feat-bad-base", &workspace, "unknown-base");
+
+    assert!(result.is_err(), "added a workspace with an unknown base");
+    // Jujutsu initializes the working copy before resolving the requested base.
+    let root = lab.revision(&lab.work, "root()", "commit_id");
+    assert_eq!(lab.revision(&workspace, "@-", "commit_id"), root);
 }
 
 /// Git's registrations of the checkout's worktrees, `prunable` marked where the

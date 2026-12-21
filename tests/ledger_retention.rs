@@ -250,6 +250,61 @@ fn retain_backfills_available_adopts_reports_absent_ones_and_is_idempotent() {
 }
 
 #[test]
+fn retain_reports_a_ref_lock_unless_the_expected_anchor_is_already_held() {
+    let lab = Lab::new();
+    let anchor = commit_at(&lab, "main@origin");
+    let (home, _consumer) = release_test_home(&lab);
+    let ledger = Ledger::at(home.path().join("ledger/demo"));
+    ledger
+        .append(&older_adopt(anchor.as_str(), "2026-08-01T00:00:00Z"))
+        .expect("old adopt");
+    let reference = format!("refs/knives/adopts/{anchor}");
+    let lock = lab.work.join(".git").join(format!("{reference}.lock"));
+    std::fs::create_dir_all(lock.parent().expect("ref directory")).expect("create ref directory");
+    let held = b"held by the test\n".as_slice();
+    std::fs::write(&lock, held).expect("plant the ref lock");
+    let retain = || {
+        knives(
+            &lab,
+            &home,
+            &["--text", "ledger", "retain", "--repo", "demo"],
+        )
+    };
+
+    let blocked = retain();
+    let failure = text(&blocked);
+    assert_eq!(blocked.status.code(), Some(3), "{failure}");
+    assert!(failure.contains("File exists"), "{failure}");
+    assert_eq!(std::fs::read(&lock).expect("ref lock untouched"), held);
+
+    std::fs::remove_file(&lock).expect("remove the test's lock");
+    let recovered = retain();
+    assert!(recovered.status.success(), "{}", text(&recovered));
+    assert_eq!(
+        git_output(&lab.work, ["rev-parse", "--verify", &reference]),
+        anchor.as_str()
+    );
+
+    std::fs::write(&lock, held).expect("plant the ref lock again");
+    let already_held = retain();
+    let success = text(&already_held);
+    assert!(already_held.status.success(), "{success}");
+    assert!(
+        !success.contains("only if no Git or Jujutsu process uses"),
+        "{success}"
+    );
+    assert_eq!(std::fs::read(&lock).expect("ref lock untouched"), held);
+
+    let lock = lock.to_str().expect("UTF-8 lock path");
+    assert!(
+        failure.lines().any(|line| {
+            line.contains(lock) && line.contains("only if no Git or Jujutsu process uses")
+        }),
+        "{failure}"
+    );
+}
+
+#[test]
 fn retain_does_not_report_an_unreadable_repository_as_absent_objects() {
     let root = tempfile::tempdir().expect("scratch");
     let ledger = Ledger::at(root.path().join("ledger"));
