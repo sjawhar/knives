@@ -57,6 +57,49 @@ fn stdout(output: &Output) -> String {
 }
 
 #[test]
+fn a_note_is_saved_with_a_lock_warning_when_jujutsu_cannot_find_its_anchor() {
+    let lab = lab::Lab::new();
+    let (home, _consumer) = lab::release_test_home(&lab);
+    let branch = "feat/anchor";
+    lab.branch(branch, "anchor.txt", "anchor\n");
+    lab.jj_work(["new", "-m", "parent"]);
+    let operation = lab.jj_work_output(["op", "log", "--limit", "1", "--no-graph", "-T", "id"]);
+    lab.jj_work(["describe", "-m", "rewritten parent"]);
+    lab.jj_work(["--at-op", &operation, "new", "-m", "child"]);
+    lab::git_output(&lab.work, ["pack-refs", "--all"]);
+    let lock = lab.work.join(".git/packed-refs.lock");
+    let held = b"held by the test\n".as_slice();
+    std::fs::write(&lock, held).expect("plant the packed ref lock");
+
+    let note = "save this note even without its anchor";
+    let wrote = lab::knives(
+        &lab,
+        &home,
+        &["--text", "notch", branch, "-m", note, "--repo", "demo"],
+    );
+    let stderr = String::from_utf8_lossy(&wrote.stderr);
+    assert!(wrote.status.success(), "{stderr}");
+    let entries = lab::ledger_entries(&home);
+    assert!(
+        entries.iter().any(|entry| {
+            entry.subject.as_deref() == Some(branch)
+                && entry.text.trim() == note
+                && entry.anchor.is_none()
+        }),
+        "{entries:?}"
+    );
+    assert_eq!(std::fs::read(&lock).expect("packed lock untouched"), held);
+
+    let lock = lock.to_str().expect("UTF-8 lock path");
+    assert!(
+        stderr.lines().any(|line| {
+            line.contains(lock) && line.contains("only if no Git or Jujutsu process uses")
+        }),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn a_note_written_from_outside_the_repo_is_read_back_in_both_modes() {
     // Given: a config home naming one repo, and a cwd that is not it — the case
     // the --repo flag exists for: you learn something about the library fork

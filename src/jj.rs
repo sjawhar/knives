@@ -3,6 +3,7 @@ mod edit;
 mod placement;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::future::Future;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -22,6 +23,7 @@ use jj_lib::default_backend_factories::{
 };
 #[cfg(test)]
 use jj_lib::files::{MergeResult, merge_hunks};
+use jj_lib::git_backend::GitBackend;
 use jj_lib::local_working_copy::LocalWorkingCopy;
 use jj_lib::matchers::EverythingMatcher;
 use jj_lib::merge::{Diff, Merge};
@@ -56,6 +58,7 @@ use crate::ids::{
     is_our_release, pull_number_from_bookmark, short_id,
 };
 use crate::own_lines::{self, MemberLines, PathValues};
+use crate::ref_lock;
 
 pub use edit::{Brought, EditCandidate, EditLoss, EditMember, edit_candidate};
 
@@ -118,7 +121,8 @@ impl Stage {
                 detail: "a staged write did not start at the staged tip".to_owned(),
             });
         }
-        block_on(tx.repo_mut().rebase_descendants()).map_err(|error| store_error(&error))?;
+        block_on(tx.repo_mut().rebase_descendants())
+            .map_err(|error| native_store_error(&error, repo.repo.store()))?;
         let staged = block_on(tx.write(description))
             .map_err(|error| staging_error(&error))?
             .leave_unpublished();
@@ -222,7 +226,7 @@ impl Stage {
         .map_err(|error| store_error(&error))?;
         computed.record_to_abandon(duplicates.iter().map(|commit| commit.id().clone()));
         block_on(computed.apply(tx.repo_mut(), &RebaseOptions::default()))
-            .map_err(|error| store_error(&error))?;
+            .map_err(|error| native_store_error(&error, repo.repo.store()))?;
         self.commit(&repo, tx, operation)?;
         self.branch_move = Some(branch_move);
         Ok(())
@@ -513,7 +517,8 @@ impl Staged {
             block_on(tx.repo_mut().merge(&base.repo, &staged.repo))
                 .map_err(|error| staging_error(&error))?;
         }
-        block_on(tx.repo_mut().rebase_descendants()).map_err(|error| store_error(&error))?;
+        block_on(tx.repo_mut().rebase_descendants())
+            .map_err(|error| native_store_error(&error, head.repo.store()))?;
         let mut moved = landing_moves(&base, &head, tx.repo());
         Self::check_visibility(&base, &head, &staged, &mut moved)?;
         if let Some(branch_move) = &self.branch_move {
@@ -703,7 +708,7 @@ impl Staged {
             block_on(preview.merge_operation(base.repo.operation(), prefix.repo.operation()))
                 .map_err(|error| staging_error(&error))?;
             block_on(preview.repo_mut().rebase_descendants())
-                .map_err(|error| store_error(&error))?;
+                .map_err(|error| native_store_error(&error, head.repo.store()))?;
             block_on(preview.write("knives: check staged retention"))
                 .map_err(|error| staging_error(&error))?
                 .leave_unpublished()
@@ -817,6 +822,12 @@ fn staging_error(error: &dyn std::fmt::Display) -> JjError {
 pub enum JjError {
     #[error("could not open jj repository at {path}: {detail}")]
     Open { path: String, detail: String },
+    #[error("could not open jj repository at {path}: {detail}\n{}", ref_lock::Advice(.lock))]
+    OpenRefLocked {
+        path: String,
+        detail: String,
+        lock: PathBuf,
+    },
     #[error(
         "workspace {workspace} belongs to repository {actual}, not configured repository {expected}"
     )]
@@ -1657,7 +1668,7 @@ impl Repo {
         let operation = at
             .cloned()
             .map_or_else(|| Self::head_operation(path, &loader), Ok)
-            .map_err(|error| open_error(error.to_string()))?;
+            .map_err(|error| native_open_error(&path.display(), &error, loader.store()))?;
         let repo =
             block_on(loader.load_at(&operation)).map_err(|error| open_error(error.to_string()))?;
         Ok(Self {
@@ -4056,7 +4067,7 @@ impl Repo {
             write.clone()
         } else {
             block_on(tx.repo_mut().new_commit(composed_ids, write.tree()).write())
-                .map_err(|error| store_error(&error))?
+                .map_err(|error| native_store_error(&error, self.repo.store()))?
         };
         let stats = block_on(duplicate_commits(
             tx.repo_mut(),
@@ -4065,7 +4076,7 @@ impl Repo {
             &member_ids,
             &[],
         ))
-        .map_err(|error| store_error(&error))?;
+        .map_err(|error| native_store_error(&error, self.repo.store()))?;
         let rebased = stats
             .duplicated_commits
             .into_values()
@@ -5023,9 +5034,9 @@ fn replayed_commit(
     onto: &JjCommitId,
 ) -> Result<jj_lib::commit::Commit, JjError> {
     let synthetic = block_on(tx.repo_mut().new_commit(vec![base.clone()], tree).write())
-        .map_err(|error| store_error(&error))?;
+        .map_err(|error| native_store_error(&error, tx.repo().store()))?;
     block_on(rebase_commit(tx.repo_mut(), synthetic, vec![onto.clone()]))
-        .map_err(|error| store_error(&error))
+        .map_err(|error| native_store_error(&error, tx.repo().store()))
 }
 
 /// The paths of the change `resolution` holds against `base`, the tree of
@@ -5079,7 +5090,7 @@ fn uncarried_change(
             .new_commit(resolution.parent_ids().to_vec(), base)
             .write(),
     )
-    .map_err(|error| store_error(&error))?;
+    .map_err(|error| native_store_error(&error, tx.repo().store()))?;
     let replayed = replayed_commit(tx, (base.id(), tree), onto.id())?.tree();
     for entry in collect_stream(target.diff_stream(&replayed, &EverythingMatcher)) {
         entry.values.map_err(|error| store_error(&error))?;
@@ -5467,7 +5478,7 @@ fn replay_range(
                 .write()
                 .await
         })
-        .map_err(|error| store_error(&error))?;
+        .map_err(|error| native_store_error(&error, mut_repo.store()))?;
         if replayed.has_conflict() {
             return Ok(RebaseOutcome::Conflicted);
         }
@@ -5488,6 +5499,45 @@ fn store_error(error: &jj_lib::backend::BackendError) -> JjError {
         path: "commit store".to_owned(),
         detail: error.to_string(),
     }
+}
+
+fn native_store_error(error: &BackendError, store: &jj_lib::store::Store) -> JjError {
+    native_open_error(&"commit store", error, store)
+}
+
+fn native_open_error(
+    at: &dyn std::fmt::Display,
+    error: &(dyn std::error::Error + 'static),
+    store: &jj_lib::store::Store,
+) -> JjError {
+    let path = at.to_string();
+    let detail = error.to_string();
+    if let Some(lock) = native_ref_lock(error, store) {
+        JjError::OpenRefLocked { path, detail, lock }
+    } else {
+        JjError::Open { path, detail }
+    }
+}
+
+fn native_ref_lock(
+    error: &(dyn std::error::Error + 'static),
+    store: &jj_lib::store::Store,
+) -> Option<PathBuf> {
+    ref_lock::from_native(error, || {
+        let backend = store.backend_impl::<GitBackend>()?;
+        Some(backend.git_repo().common_dir().to_owned())
+    })
+}
+
+fn native_ref_error_detail(
+    mut detail: String,
+    error: &(dyn std::error::Error + 'static),
+    store: &jj_lib::store::Store,
+) -> String {
+    if let Some(lock) = native_ref_lock(error, store) {
+        ref_lock::append_advice(&mut detail, &lock);
+    }
+    detail
 }
 
 /// A failure to evaluate a revset that reads `revision`, named for it.
@@ -5595,14 +5645,15 @@ fn workspace_name_at(directory: &Path) -> Result<WorkspaceName, JjError> {
 /// The destination's parent is created first: a configured `workspaces`
 /// directory need not exist yet, and the released `jj` refuses a destination
 /// whose parent is missing (`Cannot access …: No such file or directory`).
-/// A failed `add` leaves the directory it had created; an empty one is removed
-/// again, so the failure does not also block the retry.
+/// Wait for a known packed-ref lock before jj can create a partial workspace.
+/// Other failures keep jj's original error and only clean up an empty destination.
 pub fn add_workspace(
     repo: &Path,
     name: &str,
     destination: &Path,
     revision: &str,
 ) -> Result<(), JjError> {
+    wait_for_workspace_packed_refs(repo)?;
     if let Some(parent) = destination.parent() {
         std::fs::create_dir_all(parent).map_err(|error| JjError::Process {
             program: format!("create {}", parent.display()),
@@ -5630,6 +5681,81 @@ pub fn add_workspace(
         let _ = std::fs::remove_dir(destination);
     }
     added.map(|_| ())
+}
+
+/// Observe, but never take or remove, the packed-ref lock. Match Gitoxide's
+/// quadratic, jittered wait, bounded by the configured time when it is finite.
+fn wait_for_workspace_packed_refs(repo: &Path) -> Result<(), JjError> {
+    let Ok(git_dir) = backing_git_dir(repo) else {
+        return Ok(());
+    };
+    let Some(common) =
+        ref_lock::common_dir(crate::bind::git_command().arg("--git-dir").arg(&git_dir))
+    else {
+        return Ok(());
+    };
+    if ref_lock::local_packed_refs_lock(&common).is_none() {
+        return Ok(());
+    }
+
+    let timeout_ms = workspace_packed_refs_timeout(&git_dir)?;
+    // Gitoxide treats any negative value as waiting forever.
+    let timeout = u64::try_from(timeout_ms).map_or(Duration::MAX, Duration::from_millis);
+    let started = std::time::Instant::now();
+    let mut attempt = 1_u64;
+    while let Some(lock) = ref_lock::local_packed_refs_lock(&common) {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(JjError::Process {
+                program: "jj workspace add".to_owned(),
+                detail: format!(
+                    "refusing to create a workspace while a packed-ref lock exists\n{}",
+                    ref_lock::Advice(&lock)
+                ),
+            });
+        }
+        let millis = (attempt * attempt).min(1000);
+        let jittered = millis * (750 + crate::lock::random_u64() % 501) / 1000;
+        std::thread::sleep(Duration::from_millis(jittered.max(1)).min(remaining));
+        attempt = (attempt + 1).min(32);
+    }
+    Ok(())
+}
+
+fn workspace_packed_refs_timeout(git_dir: &Path) -> Result<i64, JjError> {
+    const PROGRAM: &str = "git config --get core.packedRefsTimeout";
+    let output = crate::bind::without_repository_variables(&mut Command::new("git"))
+        .env_remove("GIT_CONFIG")
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args([
+            "config",
+            "--includes",
+            "--type=int",
+            "--get",
+            "core.packedRefsTimeout",
+        ])
+        .output()
+        .map_err(|error| JjError::Process {
+            program: PROGRAM.to_owned(),
+            detail: error.to_string(),
+        })?;
+    match output.status.code() {
+        Some(0) => String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .map_err(|error: std::num::ParseIntError| JjError::Parse {
+                detail: format!("{PROGRAM}: {error}"),
+            }),
+        // `git config --get` exits 1 without output when the key is absent.
+        // In that case Gitoxide waits 1000ms for the packed-ref lock.
+        Some(1) if output.stdout.is_empty() && output.stderr.is_empty() => Ok(1000),
+        _ => Err(JjError::Command {
+            program: PROGRAM.to_owned(),
+            status: output.status.to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        }),
+    }
 }
 
 fn is_empty_directory(directory: &Path) -> bool {
@@ -5967,6 +6093,7 @@ fn changed_files_for_diff_args(repo: &Path, diff_args: &[&str]) -> Result<Vec<St
 /// Array form, for the common fixed-shape invocation.
 fn command<const N: usize>(program: &str, args: [&str; N]) -> Result<String, JjError> {
     command_args(program, &args)
+        .map_err(|error| diagnose_local_command_failure(program, &args, error))
 }
 
 /// How many times one fetch may run while its ref updates keep failing.
@@ -5986,29 +6113,105 @@ const FETCH_RETRY_STEP_MILLIS: u64 = 100;
 /// directory it may not write) reads the same and costs the retries before
 /// its error returns. Every other error returns unchanged on its first attempt.
 fn fetch_command(program: &str, args: &[&str]) -> Result<String, JjError> {
-    for retry in 1..FETCH_ATTEMPTS {
-        match command_args(program, args) {
-            Err(JjError::Command { stderr, .. }) if is_ref_update_race(&stderr) => {
-                std::thread::sleep(fetch_retry_pause(retry));
+    let mut retries = 0;
+    loop {
+        let trace = ref_lock::FetchTrace::new();
+        match command_args_with_trace(program, args, trace.as_ref()) {
+            Err(JjError::Command { stderr, .. })
+                if retries + 1 < FETCH_ATTEMPTS && is_ref_update_race(&stderr) =>
+            {
+                retries += 1;
+                std::thread::sleep(fetch_retry_pause(retries));
             }
-            result => return result,
+            result => {
+                return result.map_err(|error| {
+                    diagnose_fetch_failure((program, args), error, retries, trace.as_ref())
+                });
+            }
         }
     }
-    command_args(program, args).map_err(|error| match error {
-        JjError::Command {
-            program,
-            status,
-            stderr,
-        } if is_ref_update_race(&stderr) => JjError::Command {
-            program,
-            status,
-            stderr: format!(
-                "{stderr}; fetch was retried {} times after ref-update failures",
-                FETCH_ATTEMPTS - 1
+}
+
+fn diagnose_local_command_failure(program: &str, args: &[&str], mut error: JjError) -> JjError {
+    if program == "jj"
+        && let ["--repository", repo, ..] = args
+        && let JjError::Command { stderr, .. } = &mut error
+    {
+        ref_lock::append_from_stderr(stderr, || backing_git_common_dir(Path::new(repo)));
+    }
+    error
+}
+
+fn diagnose_fetch_failure(
+    (program, args): (&str, &[&str]),
+    mut error: JjError,
+    retries: u8,
+    trace: Option<&ref_lock::FetchTrace>,
+) -> JjError {
+    if let JjError::Command { stderr, .. } = &mut error {
+        let jj_fetch_repo = match (program, args) {
+            (
+                "jj",
+                [
+                    "--repository",
+                    repo,
+                    "--ignore-working-copy",
+                    "git",
+                    "fetch",
+                    "--all-remotes",
+                ],
+            ) => Some(Path::new(repo)),
+            _ => None,
+        };
+        let lock = trace.and_then(|trace| match (program, args) {
+            ("jj", _) => jj_fetch_repo.and_then(|repo| {
+                trace.jj_fetch_obstruction(stderr, || backing_git_common_dir(repo))
+            }),
+            (
+                "git",
+                [
+                    "-C",
+                    repo,
+                    "fetch",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    "--prune",
+                    _,
+                    specs @ ..,
+                ],
+            ) => trace.obstruction(
+                || ref_lock::common_dir(&mut crate::bind::git(Path::new(repo))),
+                specs,
             ),
-        },
-        error => error,
-    })
+            ("git", ["--git-dir", git_dir, "fetch", _, specs @ ..]) => trace.obstruction(
+                || ref_lock::common_dir(crate::bind::git_command().args(["--git-dir", git_dir])),
+                specs,
+            ),
+            _ => None,
+        });
+        let rejected_locks = if retries > 0
+            && let Some(repo) = jj_fetch_repo
+        {
+            ref_lock::from_jj_fetch_rejection(stderr, || backing_git_common_dir(repo))
+        } else {
+            Vec::new()
+        };
+        if retries > 0 && is_ref_update_race(stderr) {
+            let _ = write!(
+                stderr,
+                "; fetch was retried {retries} times after ref-update failures"
+            );
+        }
+        for lock in lock.into_iter().chain(rejected_locks) {
+            ref_lock::append_advice(stderr, &lock);
+        }
+    }
+    error
+}
+
+fn backing_git_common_dir(repo: &Path) -> Option<PathBuf> {
+    let git_dir = backing_git_dir(repo).ok()?;
+    ref_lock::common_dir(crate::bind::git_command().arg("--git-dir").arg(git_dir))
 }
 
 fn is_ref_update_race(stderr: &str) -> bool {
@@ -6040,11 +6243,12 @@ fn command_output(program: &str, args: &[&str]) -> Result<(String, String), JjEr
             detail: error.to_string(),
         })?;
     if !output.status.success() {
-        return Err(JjError::Command {
+        let error = JjError::Command {
             program: format!("{program} {}", args.join(" ")),
             status: output.status.to_string(),
             stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        });
+        };
+        return Err(diagnose_local_command_failure(program, args, error));
     }
     Ok((
         String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -6055,10 +6259,23 @@ fn command_output(program: &str, args: &[&str]) -> Result<(String, String), JjEr
 /// Every jj spawn here is parsed, so jj's colour is off whatever `ui.color`
 /// says: `always` would otherwise thread escape codes into ids and TOML.
 fn command_args(program: &str, args: &[&str]) -> Result<String, JjError> {
+    command_args_with_trace(program, args, None)
+}
+
+fn command_args_with_trace(
+    program: &str,
+    args: &[&str],
+    trace: Option<&ref_lock::FetchTrace>,
+) -> Result<String, JjError> {
     let mut command = Command::new(program);
     crate::bind::without_repository_variables(&mut command);
     if program == "jj" {
         command.arg("--color=never");
+    } else if program == "git" && matches!(args, ["-C" | "--git-dir", _, "fetch", ..]) {
+        ref_lock::git_messages_in_english(&mut command);
+    }
+    if let Some(trace) = trace {
+        trace.capture(&mut command);
     }
     let output = command
         .args(args)
@@ -6539,7 +6756,8 @@ struct Exposure<'a> {
 /// with no bookmark, an older version of a member nothing rewrote) stays for
 /// a person to decide about.
 fn hide_exposed(tx: &mut Transaction, exposure: &Exposure<'_>) -> Result<Vec<HiddenHead>, JjError> {
-    block_on(tx.repo_mut().rebase_descendants()).map_err(|error| store_error(&error))?;
+    block_on(tx.repo_mut().rebase_descendants())
+        .map_err(|error| native_store_error(&error, tx.repo().store()))?;
     if exposure.conflicted {
         return Ok(Vec::new());
     }
@@ -6592,7 +6810,8 @@ fn hide_exposed(tx: &mut Transaction, exposure: &Exposure<'_>) -> Result<Vec<Hid
         for commit in &abandoned {
             tx.repo_mut().record_abandoned_commit(commit);
         }
-        block_on(tx.repo_mut().rebase_descendants()).map_err(|error| store_error(&error))?;
+        block_on(tx.repo_mut().rebase_descendants())
+            .map_err(|error| native_store_error(&error, tx.repo().store()))?;
     }
 }
 
@@ -6905,7 +7124,7 @@ fn merged_release(
             .set_description(message)
             .write(),
     )
-    .map_err(|error| store_error(&error))?;
+    .map_err(|error| native_store_error(&error, tx.repo().store()))?;
     Ok((commit, unions))
 }
 
@@ -6978,7 +7197,7 @@ fn duplicated_from(
             .set_author(source.author().clone())
             .write(),
     )
-    .map_err(|error| store_error(&error))?;
+    .map_err(|error| native_store_error(&error, tx.repo().store()))?;
     let written = duplicated_release(tx, (&in_between, message), parents)?;
     tx.repo_mut().record_abandoned_commit(&in_between);
     Ok(written)
@@ -7013,7 +7232,7 @@ fn duplicated_release(
         parent_ids,
         &[],
     ))
-    .map_err(|error| store_error(&error))?;
+    .map_err(|error| native_store_error(&error, tx.repo().store()))?;
     let duplicate = stats
         .duplicated_commits
         .into_values()
@@ -7046,7 +7265,7 @@ fn duplicated_release(
             .set_tree(tree)
             .write(),
     )
-    .map_err(|error| store_error(&error))?;
+    .map_err(|error| native_store_error(&error, tx.repo().store()))?;
     Ok((rewritten, unions, plain_merged))
 }
 
@@ -7764,17 +7983,27 @@ fn assert_mutable(
 /// stays at jj's defaults (#18).
 fn commit_mutation(repo: &Repo, tx: Transaction, description: &str) -> Result<(), JjError> {
     let mut tx = tx;
-    block_on(tx.repo_mut().rebase_descendants()).map_err(|error| store_error(&error))?;
+    block_on(tx.repo_mut().rebase_descendants())
+        .map_err(|error| native_store_error(&error, repo.repo.store()))?;
     let stats = jj_lib::git::export_refs(tx.repo_mut()).map_err(|error| JjError::Open {
         path: repo.path.display().to_string(),
-        detail: format!("could not export git refs: {error}"),
+        detail: native_ref_error_detail(
+            format!("could not export git refs: {error}"),
+            &error,
+            repo.repo.store(),
+        ),
     })?;
     for (symbol, reason) in stats
         .failed_bookmarks
         .iter()
         .chain(stats.failed_tags.iter())
     {
-        eprintln!("knives: could not export {symbol:?} to git: {reason:?}");
+        let detail = native_ref_error_detail(
+            format!("could not export {symbol:?} to git: {reason:?}"),
+            reason,
+            repo.repo.store(),
+        );
+        eprintln!("knives: {detail}");
     }
     block_on(tx.commit(description)).map_err(|error| JjError::Open {
         path: repo.path.display().to_string(),
@@ -8329,7 +8558,8 @@ fn rewrite_description(
     if let Some(tree) = tree {
         rewrite = rewrite.set_tree(tree);
     }
-    let rewritten = block_on(rewrite.write()).map_err(|error| store_error(&error))?;
+    let rewritten =
+        block_on(rewrite.write()).map_err(|error| native_store_error(&error, repo.repo.store()))?;
     let rewritten = commit_id(rewritten.id());
     writing.end(repo, tx, operation)?;
     Ok(rewritten)
@@ -8974,7 +9204,7 @@ fn descendants_that_stay(repo: &Repo, staying: &[&JjCommitId]) -> Result<String,
 
 /// The git repository jj keeps its objects in.
 fn backing_git_dir(repo: &Path) -> Result<PathBuf, JjError> {
-    let store = repo.join(".jj/repo/store");
+    let store = Repo::repository_store_path(repo)?.join("store");
     let target =
         std::fs::read_to_string(store.join("git_target")).map_err(|error| JjError::Process {
             program: "read git_target".to_owned(),

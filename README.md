@@ -61,9 +61,16 @@ then classifies each as new, unchanged, advanced, merged, closed, or reopened an
 since the last run. When another fetch of the same clone wins a ref update, the remote fetch, the
 fetch of the published release writes and each carried foreign pull-request fetch are retried up to
 four more times after short jittered waits
-(under 1.5 s in all). git reports every ref-lock failure the same way, so one that is no race (a lock
-file a crashed git left behind, a ref directory it may not write) also costs those retries before its
-error returns.
+(under 1.5 s in all). A fetch error does not always distinguish a concurrent writer from a lock
+left by a crashed process, so a persistent lock also costs those retries.
+
+When a failed ref update identifies a local Git ref lock, knives names the file. Before you remove
+it, check that no Git or Jujutsu process uses the repository, including its linked worktrees and
+Jujutsu workspaces. Then remove only the named file and retry. Knives does not remove it
+automatically: an active process can hold the lock with no open file descriptor.
+
+An interrupted packed-ref rewrite can also leave `packed-refs.new`. If a retry names that file,
+check that the repository is still idle before removing it. Do not remove `packed-refs` itself.
 
 ## What it remembers
 
@@ -182,6 +189,9 @@ exits `3` after one line per fork:
 ```
 <fork>: <n> ledger entries this command wrote did not reach the ledger <ledger> (<git dir>): <cause>; `knives ledger sweep` sends them
 ```
+
+When a Git fetch or push for the ledger exceeds its deadline, knives signals Git and its helpers
+to terminate. It gives them time to release locks before forcibly stopping them.
 
 For one entry the line reads `1 ledger entry`. The entries stay on the machine. One sweep or send
 runs at a time: each holds `ledger.lock`, beside the ledger root, and a `start` or `finish` holds
