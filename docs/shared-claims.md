@@ -113,11 +113,25 @@ owner is: [design.md, Harness adapters](design.md#harness-adapters). This file h
 - `start` prints `nothing was claimed: …` and `finish` prints `nothing was released: …`, each with
   the ledger, its git directory and git's account of why, and exits `3`. Where its push failed,
   `finish` also says to run `knives finish <branch>` again.
-- A claim push the remote refused or never received is undone: this machine's ref moves back, and
-  the entry is deleted. Where it may have landed and asking the remote does not settle it, knives
-  puts nothing back, says that whether it landed is unknown, and exits `3`; the next `start` or
-  `finish` of the branch reads the claim again, and a send pushes the entry. So an entry can record
-  a claim change that did not land: only the claim ref decides.
+- On Linux, knives ends a fetch or push of the ledger once none of its processes (git, its
+  transport helpers, the hooks it runs and what they start) has read or written a byte through
+  read and write calls (files, pipes, ssh), or started or exited, for a minute, and any fetch or
+  push after seven minutes. Where `/proc` does not show them, it ends one after a minute all the
+  same. The fetches and pushes a `start` or `finish` makes holding `ledger.lock`, with its wait for
+  the transport lock, take twelve minutes at most together: each gets what the ones before it
+  left, and none starts once nothing is left; a wait cut short so fails as a wait that runs out
+  does. knives' own message, which comes before anything git had printed, says which of these
+  ended it and how long it ran: `… was ended after <n>s: none of its processes had read or written
+  a byte …`, `… /proc showed none of its processes …`, `… the longest it may run`, or `… the knives
+  command holding the ledger's lock had used the 12 minutes one hold of it may spend fetching,
+  pushing and waiting for transport locks`. So a push that a loaded machine and a slow pre-push
+  hook make take minutes still lands.
+- A claim push the remote refused or never received, a push that was not started included, is
+  undone: this machine's ref moves back, and the entry is deleted. Where it may have landed and
+  asking the remote does not settle it, knives puts nothing back, says that whether it landed is
+  unknown, and exits `3`; the next `start` or `finish` of the branch reads the claim again, and a
+  send pushes the entry. So an entry can record a claim change that did not land: only the claim
+  ref decides.
 - Where the ledger holds no claim of the branch now, `finish` of this machine's copy prints
   ``the ledger holds no claim of <branch> now; it was released or taken on another machine; run `knives ledger sweep` then `knives notch <branch>` to read by whom``,
   removes the copy, disposes of the workspace, and exits `1` at least. Where the ledger holds

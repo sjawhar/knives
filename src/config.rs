@@ -40,6 +40,50 @@ pub(crate) mod test_support {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// The environment variable that names the marker file of a test that a
+    /// child process runs on its own ([`own_process`]). `KNIVES_TEST_*`: the
+    /// only names tests/common/isolation.rs keeps.
+    const OWN_PROCESS: &str = "KNIVES_TEST_OWN_PROCESS";
+
+    /// Run the test `name` (its whole path, as `--exact` takes it) of this
+    /// test binary again, in a child process of its own: for a test that
+    /// changes what every thread of its process shares, such as a hold of
+    /// the ledger's lock, which bounds every fetch and push of the process.
+    ///
+    /// In that child, `Some`: the test goes on, and the value, once dropped
+    /// with no panic under way, tells the parent the test ran to its end. In
+    /// the parent, `None`, once the child passed so: the test ends there.
+    pub(crate) fn own_process(name: &str) -> Option<RanToEnd> {
+        if let Some(marker) = std::env::var_os(OWN_PROCESS) {
+            return Some(RanToEnd(marker.into()));
+        }
+        let _lock = environment_lock();
+        let dir = tempfile::tempdir().expect("marker dir");
+        let marker = dir.path().join("ran");
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", name, "--nocapture"])
+            .env(OWN_PROCESS, &marker)
+            .status()
+            .expect("run the child");
+        assert!(status.success(), "{name}, run on its own: {status:?}");
+        // A child that matched no test also exits 0.
+        assert!(marker.is_file(), "{name} did not run on its own");
+        None
+    }
+
+    /// Says, once dropped with no panic under way, that a test run on its own
+    /// ran to its end ([`own_process`]).
+    #[derive(Debug)]
+    pub(crate) struct RanToEnd(std::path::PathBuf);
+
+    impl Drop for RanToEnd {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                std::fs::write(&self.0, "").expect("mark the run");
+            }
+        }
+    }
+
     /// `jj` in `path`, which must succeed. Identity comes from the
     /// environment, not `config set --repo`: a repo-level write mints a
     /// `config-id` and a directory under `$XDG_CONFIG_HOME/jj/repos/` that

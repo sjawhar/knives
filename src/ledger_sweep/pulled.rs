@@ -182,12 +182,17 @@ pub fn pull_at(root: &Path, registry: &Registry, forks: &[&UpstreamName]) -> Pul
     pull_waiting(root, registry, forks, LockWait::ledger())
 }
 
-/// [`pull_at`] that waits at most `deadline` for each transport lock.
+/// [`pull_at`] for a caller holding locks other writers wait no longer than
+/// `deadline` for.
 ///
-/// For a caller holding locks other writers wait no longer than that for,
-/// so its pull never keeps them waiting past their own bound. A lock still
-/// held at the deadline is a problem of the forks the destination carries,
-/// as any failed pull is.
+/// It waits at most `deadline` for each transport lock, and each fetch or
+/// push it makes, a join's included, runs `deadline` at most
+/// (`lock::Bounding::each`), where a fetch or push of the ledger may
+/// otherwise run for minutes. So no one step of the pull outlasts such a
+/// writer's wait; a pull of several ledgers takes several steps, and a
+/// writer that waits through all of them still gives up. A lock still held
+/// at the deadline, or a fetch ended at it, is a problem of the forks the
+/// destination carries, as any failed pull is.
 pub fn pull_at_within(
     root: &Path,
     registry: &Registry,
@@ -199,6 +204,7 @@ pub fn pull_at_within(
         deadline: deadline.min(ledger.deadline),
         ..ledger
     };
+    let _each = crate::lock::Bounding::each(deadline);
     pull_waiting(root, registry, forks, wait)
 }
 

@@ -214,15 +214,21 @@ and one an older knives took names its pid alone. A waiter that has waited longe
 often than a newer one, so it tends to take the lock first; nothing queues them. The fifteen
 minutes bound each wait for one lock, not a whole command: a claim change waits for
 `ledger.lock` and then for the transport lock, under its branch's lock, so a second `start` or
-`finish` of the same branch waits for that branch's lock as long, with the same line. When a
-wait runs out, the command stops as it does when the ledger cannot be written, naming the
-holder, the lock and the wait (`...; waited 15m for it; try again in a moment`): a `start`, a
-`finish` or a write's send exits `3`, and a pull before a decision is one of the problems that
-command reports. One command waits less: `ledger migrate` pulls while it holds every fork's lock
-and `state.lock`, which other writers wait one minute for, so its pull waits up to one minute
-for each transport lock, and a fork it cannot pull keeps its statements for its next run. Do not
-run `ledger migrate` of an older knives beside this one: the two take `ledger.lock` and the fork
-locks in opposite orders, and the one whose one-minute wait runs out first fails.
+`finish` of the same branch waits for that branch's lock as long, with the same line. The fetches
+and pushes a command makes while it holds `ledger.lock`, with its waits for transport locks, take
+twelve minutes at most together: each gets what the ones before it left, and none starts once
+nothing is left; the command's local work between them is not counted. So however its remotes
+and the other commands behave, one hold of the lock spends at most twelve of a waiter's fifteen
+minutes on them; a holder whose local work is long can still outlast a waiter. A transport-lock
+wait cut short that way fails as one that runs out does. When a wait runs out, the command stops
+as it does when the ledger cannot be written, naming the holder, the lock and the wait (`...;
+waited 15m for it; try again in a moment`): a `start`, a `finish` or a write's send exits `3`, and
+a pull before a decision is one of the problems that command reports. One command waits less:
+`ledger migrate` pulls while it holds every fork's lock and `state.lock`, which other writers wait
+one minute for, so its pull waits up to one minute for each transport lock and runs each fetch or
+push a minute at most, and a fork it cannot pull keeps its statements for its next run. Do not run
+`ledger migrate` of an older knives beside this one: the two take `ledger.lock` and the fork locks
+in opposite orders, and the one whose one-minute wait runs out first fails.
 `KNIVES_LEDGER_LOCK_WAIT`, in whole seconds, replaces the fifteen minutes. A sweep passes over
 every git directory until a pass finds nothing new. It holds `ledger.lock` for one pass at a
 time: after a pass that finds new entries, it writes its log, lets the lock go for a second, so a

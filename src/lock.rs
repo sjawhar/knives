@@ -6,14 +6,18 @@
 //! the two sidecars (sightings, the hook's session state) all take one. So do
 //! the ledger's own lock and each ledger repository's transport lock, which
 //! every command that carries the ledger to or from its remote takes
-//! ([`FileLock::acquire_ledger`]).
+//! ([`FileLock::acquire_ledger`], [`FileLock::acquire_transport`]). A hold
+//! of the ledger's own lock also bounds the time the fetches and pushes this
+//! process runs while it lasts, and its waits for transport locks, take
+//! together ([`LEDGER_HOLD`], [`drawing`]).
 
 use std::ffi::OsString;
 use std::fs::{File, TryLockError};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 /// The environment variable that replaces [`LockWait::LEDGER`]'s deadline,
 /// in whole seconds ([`LockWait::ledger`]).
@@ -65,8 +69,13 @@ impl LockWait {
     /// for 28 s to 56 s, with the lock held in 898 of 900 one-second samples
     /// (sami-devbox, 2026-12-18, INFRA-9271): a waiter must outlast a sweep
     /// and several claim changes ahead of it, where a one-minute wait failed
-    /// `finish` again and again. Many commands wait at once there, so a
-    /// waiter's pauses shrink as its wait grows ([`Self::seniority`]): one
+    /// `finish` again and again. However its remotes and the other commands
+    /// behave, the fetches, pushes and transport-lock waits of one hold of
+    /// `ledger.lock` take [`LEDGER_HOLD`] at most, three minutes less than
+    /// this wait, and a transport lock held without it is held across one
+    /// fetch, whose own limits end it sooner; the hold's local work comes on
+    /// top. Many commands wait at once on such a machine, so a waiter's
+    /// pauses shrink as its wait grows ([`Self::seniority`]): one
     /// that has waited five minutes tries every 20 ms, one that just began
     /// every half second at most, so the older one tends to take the lock
     /// first when its holder lets go. That biases the race; it queues no
@@ -88,6 +97,150 @@ impl LockWait {
         Self {
             deadline,
             ..Self::LEDGER
+        }
+    }
+}
+
+/// How long the fetches, pushes and transport-lock waits of one hold of the
+/// ledger's own lock (`ledger.lock`) may take together: twelve minutes. Each
+/// ledger fetch or push this process runs while it holds the lock, and each
+/// wait for a transport lock, may use only what the ones before it left
+/// ([`drawing`]): it is ended, or gives up, once it has, and none starts once
+/// nothing is left. The hold's local work between them draws nothing.
+///
+/// A sweep or a write's send passes over every destination with a fetch and
+/// a push for each, each under that destination's transport lock, and a
+/// claim change pushes and may then ask the remote; each may run as long as
+/// a ledger transport's own limits allow (seven minutes,
+/// `ledger_git::run::TRANSPORT`), and each wait for a transport lock may
+/// last as long as the fetch another command's pull holds it across. So
+/// where two of them stay busy without end, one hold would outlast the
+/// fifteen minutes a `start` or `finish` waits for the lock
+/// ([`LockWait::LEDGER`]). Only their time counts, not the hold's: on an
+/// agent pod at load 15 to 24 a sweep's local work under the lock, reading
+/// each peer's tree before its push, took 10m38s (2026-12-21), and counted
+/// against the twelve minutes it left a push still at work 77 s, which then
+/// ended it. So a hold whose local work is long can still outlast a waiter.
+pub(crate) const LEDGER_HOLD: Duration = Duration::from_mins(12);
+
+/// What the locks this process holds ask of each ledger fetch or push, or
+/// wait for a transport lock, it starts now ([`transport_bound`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TransportBound {
+    /// How much of its [`LEDGER_HOLD`] the hold of `ledger.lock` has left:
+    /// the longest the next fetch, push or transport-lock wait may take, and
+    /// none starts where it is zero; `None` where this process holds no such
+    /// lock.
+    pub(crate) left: Option<Duration>,
+    /// The longest each may run: as long as the waiters of a lock its caller
+    /// holds wait for it ([`Bounding::each`]); `None`, as long as its own
+    /// limits allow.
+    pub(crate) each: Option<Duration>,
+}
+
+/// What one live [`Bounding`] asks.
+#[derive(Debug, Clone, Copy)]
+struct Kept {
+    /// The [`Bounding`] that keeps it.
+    id: u64,
+    /// When it was kept: a fetch or push begun before draws nothing from it
+    /// for the time before.
+    since: Instant,
+    /// [`TransportBound::left`], where this is a hold of `ledger.lock`.
+    left: Option<Duration>,
+    /// [`TransportBound::each`].
+    each: Option<Duration>,
+}
+
+/// What each live [`Bounding`] of this process asks. A command holds one
+/// `ledger.lock` at a time; a test process may hold several, of several
+/// ledger roots, at once, so each one's stays until that one goes.
+static BOUNDS: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+
+/// The id of the next [`Bounding`].
+static NEXT_BOUNDING: AtomicU64 = AtomicU64::new(0);
+
+/// [`BOUNDS`], also where a thread panicked holding it: each change to it is
+/// one push, one removal or one subtraction, never half made.
+fn bounds() -> MutexGuard<'static, Vec<Kept>> {
+    BOUNDS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What every lock this process holds now asks of a ledger fetch or push:
+/// the least time left and the shortest run any of them asks.
+pub(crate) fn transport_bound() -> TransportBound {
+    bounds()
+        .iter()
+        .fold(TransportBound::default(), |bound, kept| TransportBound {
+            left: sooner(bound.left, kept.left),
+            each: sooner(bound.each, kept.each),
+        })
+}
+
+/// Run `work`, a ledger fetch or push or a wait for a transport lock, within
+/// what the locks this process holds ask of it now ([`transport_bound`]),
+/// and draw the time it took from each hold of `ledger.lock` this process
+/// still has ([`LEDGER_HOLD`]), so the next gets only what it left.
+pub(crate) fn drawing<T>(work: impl FnOnce(TransportBound) -> T) -> T {
+    let began = Instant::now();
+    let done = work(transport_bound());
+    let ended = Instant::now();
+    for kept in bounds().iter_mut() {
+        if let Some(left) = &mut kept.left {
+            *left = left.saturating_sub(ended.saturating_duration_since(began.max(kept.since)));
+        }
+    }
+    done
+}
+
+/// The smaller of two bounds, where `None` bounds nothing.
+fn sooner<T: Ord>(one: Option<T>, other: Option<T>) -> Option<T> {
+    match (one, other) {
+        (Some(one), Some(other)) => Some(one.min(other)),
+        (one, other) => one.or(other),
+    }
+}
+
+/// What this process asks of its fetches and pushes while the value lives
+/// ([`transport_bound`]).
+#[derive(Debug)]
+pub(crate) struct Bounding(u64);
+
+impl Bounding {
+    fn keep(left: Option<Duration>, each: Option<Duration>) -> Self {
+        let id = NEXT_BOUNDING.fetch_add(1, Ordering::Relaxed);
+        bounds().push(Kept {
+            id,
+            since: Instant::now(),
+            left,
+            each,
+        });
+        Self(id)
+    }
+
+    /// Each ledger fetch or push this process runs while the value lives runs
+    /// `each` at most: for a caller that holds locks whose waiters wait that
+    /// long ([`crate::ledger_sweep::pull_at_within`]).
+    pub(crate) fn each(each: Duration) -> Self {
+        Self::keep(None, Some(each))
+    }
+
+    /// What a hold of `ledger.lock` with `left` of its [`LEDGER_HOLD`] left
+    /// keeps ([`FileLock::acquire_ledger`]), for a test that cannot wait out
+    /// twelve minutes. It bounds every fetch, push and transport-lock wait
+    /// of the process, so only a test run on its own keeps one
+    /// ([`crate::config::test_support::own_process`]).
+    #[cfg(test)]
+    pub(crate) fn hold_with(left: Duration) -> Self {
+        Self::keep(Some(left), None)
+    }
+}
+
+impl Drop for Bounding {
+    fn drop(&mut self) {
+        let mut bounds = bounds();
+        if let Some(index) = bounds.iter().position(|kept| kept.id == self.0) {
+            bounds.swap_remove(index);
         }
     }
 }
@@ -189,7 +342,8 @@ fn span(wait: Duration) -> String {
 
 /// What a command prints when its first try of the ledger's lock, or of a
 /// ledger repository's transport lock, finds it held: who holds it, and the
-/// longest this command waits for it ([`FileLock::acquire_ledger`]).
+/// longest this command waits for it ([`FileLock::acquire_ledger`],
+/// [`FileLock::acquire_transport`]).
 fn waiting_line(path: &Path, holder: &LockHolder, deadline: Duration) -> String {
     format!(
         "knives: another knives command ({}) is holding {}; waiting up to {} for it",
@@ -324,6 +478,10 @@ fn one_line(text: &str) -> String {
 /// hooks included.
 #[derive(Debug)]
 pub(crate) struct FileLock {
+    /// Where this is a hold of `ledger.lock`, the bound it keeps on the time
+    /// this process's fetches, pushes and transport-lock waits take
+    /// ([`LEDGER_HOLD`]), let go before the lock is.
+    hold: Option<Bounding>,
     /// Dropping the handle releases the lock.
     file: File,
 }
@@ -345,15 +503,40 @@ impl FileLock {
         Self::acquire_seeing(target, wait, None::<fn(&Path, &LockHolder)>)
     }
 
-    /// [`Self::acquire`] of the ledger's own lock or a ledger repository's
-    /// transport lock, waited for as [`LockWait::ledger`] says
-    /// ([`Self::acquire_announced`]). Every command that carries the ledger
-    /// takes these two locks this way, so none gives up sooner than another,
-    /// but for `ledger migrate`'s pull, which holds every fork's lock and
-    /// `state.lock` and so waits no longer than their own waiters do
-    /// ([`crate::ledger_sweep::pull_at_within`]).
-    pub(crate) fn acquire_ledger(target: &Path) -> Result<(Self, Option<LockHolder>), LockError> {
-        Self::acquire_announced(target, LockWait::ledger())
+    /// [`Self::acquire`] of the ledger's own lock, `ledger.lock` beside the
+    /// ledger root `root`, waited for as [`LockWait::ledger`] says
+    /// ([`Self::acquire_announced`]). While it is held, the ledger fetches
+    /// and pushes this process runs, and its waits for transport locks, take
+    /// [`LEDGER_HOLD`] at most together ([`drawing`]).
+    pub(crate) fn acquire_ledger(root: &Path) -> Result<(Self, Option<LockHolder>), LockError> {
+        let (mut lock, holder) = Self::acquire_announced(root, LockWait::ledger())?;
+        lock.hold = Some(Bounding::keep(Some(LEDGER_HOLD), None));
+        Ok((lock, holder))
+    }
+
+    /// [`Self::acquire`] of a ledger repository's transport lock, waited for
+    /// as the ledger's own lock is ([`Self::acquire_ledger`]), but, while
+    /// this process holds `ledger.lock`, no longer than what that hold's
+    /// [`LEDGER_HOLD`] has left, from which the wait is drawn ([`drawing`]):
+    /// a wait cut short so fails as any wait that runs out does. Else a
+    /// sweep that reached a destination late in its hold, whose transport
+    /// lock another command's pull held across a fetch that kept working,
+    /// would wait out that fetch's seven minutes on top of its own fetches
+    /// and pushes. Every command that carries the ledger takes these two
+    /// locks this way, so none gives up sooner than another, but for `ledger
+    /// migrate`'s pull, which holds every fork's lock and `state.lock` and
+    /// so waits for each transport lock no longer than their own waiters
+    /// wait for those ([`crate::ledger_sweep::pull_at_within`]).
+    pub(crate) fn acquire_transport(
+        target: &Path,
+    ) -> Result<(Self, Option<LockHolder>), LockError> {
+        drawing(|bound| {
+            let wait = LockWait::ledger();
+            let deadline = bound
+                .left
+                .map_or(wait.deadline, |left| wait.deadline.min(left));
+            Self::acquire_announced(target, LockWait { deadline, ..wait })
+        })
     }
 
     /// [`Self::acquire`] that says so when it waits: with whom the lock file
@@ -464,7 +647,7 @@ impl FileLock {
             let line = format!("{} {}\n", std::process::id(), *THIS_COMMAND);
             let _ = file.write_all(line.as_bytes());
         }
-        Self { file }
+        Self { hold: None, file }
     }
 }
 
@@ -932,6 +1115,141 @@ mod tests {
                     path.with_extension("lock").display()
                 )),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn a_hold_of_the_ledgers_lock_gives_its_transports_twelve_minutes_until_it_is_let_go() {
+        // A hold bounds every fetch and push of its process: run on its own.
+        let Some(_ran) = crate::config::test_support::own_process(
+            "lock::tests::a_hold_of_the_ledgers_lock_gives_its_transports_twelve_minutes_until_it_is_let_go",
+        ) else {
+            return;
+        };
+        let dir = tempfile::tempdir().expect("state dir");
+        // Given: no hold of the ledger's lock.
+        assert_eq!(transport_bound(), TransportBound::default());
+
+        // When: the ledger's lock is taken.
+        let (held, _) = FileLock::acquire_ledger(&dir.path().join("ledger")).expect("free lock");
+
+        // Then: its fetches, pushes and transport-lock waits have twelve
+        // minutes, and none is cut shorter.
+        assert_eq!(
+            transport_bound(),
+            TransportBound {
+                left: Some(LEDGER_HOLD),
+                each: None
+            }
+        );
+
+        // When: it works locally a while. Then: that draws nothing.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(transport_bound().left, Some(LEDGER_HOLD));
+
+        // When: a fetch takes a while. Then: that is drawn from the hold.
+        drawing(|_| std::thread::sleep(Duration::from_millis(300)));
+        let left = transport_bound()
+            .left
+            .expect("the hold bounds its transports");
+        assert!(
+            left + Duration::from_millis(300) <= LEDGER_HOLD
+                && left + Duration::from_secs(5) > LEDGER_HOLD,
+            "{left:?}"
+        );
+
+        // When / Then: once it is let go, nothing is bounded.
+        drop(held);
+        assert_eq!(transport_bound(), TransportBound::default());
+
+        // When / Then: a transport lock bounds nothing.
+        let (_transport, _) =
+            FileLock::acquire_transport(&dir.path().join("knives-transport")).expect("free lock");
+        assert_eq!(transport_bound(), TransportBound::default());
+    }
+
+    #[test]
+    fn a_bound_on_each_transport_holds_while_its_keeper_lives_and_the_shortest_wins() {
+        // A hold bounds every fetch and push of its process: run on its own.
+        let Some(_ran) = crate::config::test_support::own_process(
+            "lock::tests::a_bound_on_each_transport_holds_while_its_keeper_lives_and_the_shortest_wins",
+        ) else {
+            return;
+        };
+        // Given: a hold of the ledger's lock, and a caller bounding each
+        // fetch or push to a minute, then another to half of one.
+        let dir = tempfile::tempdir().expect("state dir");
+        let (_held, _) = FileLock::acquire_ledger(&dir.path().join("ledger")).expect("free lock");
+        let minute = Bounding::each(Duration::from_mins(1));
+        let half = Bounding::each(Duration::from_secs(30));
+
+        // Then: each runs the shortest asked, and still within the hold.
+        assert_eq!(
+            transport_bound(),
+            TransportBound {
+                left: Some(LEDGER_HOLD),
+                each: Some(Duration::from_secs(30))
+            }
+        );
+
+        // When / Then: as each keeper goes, so does what it asked.
+        drop(half);
+        assert_eq!(transport_bound().each, Some(Duration::from_mins(1)));
+        drop(minute);
+        assert_eq!(
+            transport_bound(),
+            TransportBound {
+                left: Some(LEDGER_HOLD),
+                each: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_wait_for_a_transport_lock_under_a_hold_waits_only_what_its_transports_left_and_draws_it() {
+        use crate::config::test_support::{EnvironmentGuard, environment_lock, own_process};
+        // A hold bounds every fetch and push of its process: run on its own.
+        let Some(_ran) = own_process(
+            "lock::tests::a_wait_for_a_transport_lock_under_a_hold_waits_only_what_its_transports_left_and_draws_it",
+        ) else {
+            return;
+        };
+        let _lock = environment_lock();
+        let environment = EnvironmentGuard::capture(&[LEDGER_LOCK_WAIT]);
+        // Given: ledger waits of ten seconds, a transport lock another holder
+        // has, and a hold of the ledger's lock with three seconds left, two
+        // of which a fetch then takes.
+        environment.set(LEDGER_LOCK_WAIT, "10");
+        let dir = tempfile::tempdir().expect("state dir");
+        let target = dir.path().join("knives-transport");
+        let _other = FileLock::acquire(&target, QUICK).expect("free lock");
+        let _hold = Bounding::hold_with(Duration::from_secs(3));
+        drawing(|_| std::thread::sleep(Duration::from_secs(2)));
+        let left = transport_bound()
+            .left
+            .expect("the hold bounds its transports");
+
+        // When: this process waits for the transport lock.
+        let started = Instant::now();
+        let error = FileLock::acquire_transport(&target).expect_err("held past the hold");
+
+        // Then: it gave up as a wait that runs out does, once it had waited
+        // what the fetch left, long before its ten seconds, and drew it all.
+        let waited = started.elapsed();
+        assert!(matches!(error, LockError::Held { .. }), "{error:?}");
+        assert!(
+            waited >= left && waited < Duration::from_secs(3),
+            "{waited:?} of {left:?}"
+        );
+        assert_eq!(transport_bound().left, Some(Duration::ZERO));
+
+        // When / Then: the next wait gives up on its first try.
+        let again = Instant::now();
+        let _ = FileLock::acquire_transport(&target).expect_err("held, nothing left");
+        assert!(
+            again.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            again.elapsed()
         );
     }
 

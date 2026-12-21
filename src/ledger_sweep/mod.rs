@@ -444,7 +444,7 @@ pub fn sweep(root: &Path, destinations: &Destinations) -> Result<Swept, SweepErr
 /// sweep, so an entry this machine wrote meanwhile would wait for the next.
 fn pass(destination: &Destination, tally: &mut Tally) -> Vec<String> {
     let failed = |error: SweepError| format!("{}: {error}", destination.describe());
-    let _transport = match FileLock::acquire_ledger(destination.transport_lock()) {
+    let _transport = match FileLock::acquire_transport(destination.transport_lock()) {
         Ok((lock, _)) => lock,
         Err(error) => return vec![failed(error.into())],
     };
@@ -1086,5 +1086,61 @@ mod tests {
             "{problems:?}"
         );
         assert_eq!(pulled.problems_for(&b_repo), Vec::<String>::new());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pull_within_a_deadline_ends_a_fetch_still_busy_at_it_which_a_pull_without_one_lets_finish()
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _lock = environment_lock();
+        // Given: a fork sharing its ledger through the root's repository,
+        // whose remote answers a fetch only after 10 s of starting a process
+        // every tenth of a second, so the fetch is busy throughout.
+        let (home, root) = ledger_root();
+        registry(&root, &[("a-repo", Some("acme/ledger"))]);
+        let remote = home.path().join("remote.git");
+        let made = std::process::Command::new("git")
+            .args(["init", "--quiet", "--bare"])
+            .arg(&remote)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        origin_at(&root, remote.to_str().unwrap());
+        git(&root.join(".git"), &["config", "knives.machine", "alpha"]);
+        let slow = home.path().join("slow-upload-pack");
+        std::fs::write(
+            &slow,
+            "#!/bin/sh\ni=0\nwhile [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done\n\
+             exec git upload-pack \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git(
+            &root.join(".git"),
+            &["config", "remote.origin.uploadpack", slow.to_str().unwrap()],
+        );
+        let a_repo = UpstreamName::new("acme/a-repo");
+
+        // When: it is pulled within 3 s, as `ledger migrate` pulls under the
+        // locks other writers wait a minute for.
+        let began = std::time::Instant::now();
+        let within = pull_at_within(&root, &loaded(&root), &[&a_repo], Duration::from_secs(3));
+        let took = began.elapsed();
+
+        // Then: the fetch was ended at 3 s, busy as it was, and the pull
+        // says so.
+        let problems = within.problems_for(&a_repo);
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("was ended after 3s, the longest it may run")),
+            "{problems:?}"
+        );
+        assert!(took < Duration::from_secs(8), "{took:?}");
+
+        // When / Then: pulled with no deadline, the same fetch is let finish.
+        let pulled = pull_at(&root, &loaded(&root), &[&a_repo]);
+        assert_eq!(pulled.problems_for(&a_repo), Vec::<String>::new());
     }
 }
