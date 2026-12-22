@@ -844,6 +844,49 @@ fn a_dropped_cherry_pick_changes_a_sides_count_and_the_plain_merge_is_written() 
 }
 
 #[test]
+fn a_mixed_base_drop_reopens_the_conflict_when_two_equal_sides_remain() {
+    // A forks from x; P, Q and D fork from y. The fold joins the three
+    // equal a sides before D changes y back to x.
+    let lab = trunk_with(&[("f", "x\n")]);
+    member(&lab, A, &[("f", "a\n")]);
+    lab.upstream_trunk_file("f", "y\n");
+    lab.mirror_upstream_trunk_to_origin();
+    member(&lab, P, &[("f", "a\n")]);
+    member(&lab, Q, &[("f", "a\n")]);
+    member(&lab, D, &[("f", "x\n")]);
+    for attempt in 0..64 {
+        let d = commit_at(&lab, D);
+        if [A, P, Q].into_iter().all(|side| commit_at(&lab, side) < d) {
+            break;
+        }
+        for branch in [A, P, Q, D] {
+            let message = format!("{branch}, reworded {attempt}");
+            lab.jj_work(["describe", "-r", branch, "-m", message.as_str()]);
+        }
+    }
+    let d = commit_at(&lab, D);
+    assert!([A, P, Q].into_iter().all(|side| commit_at(&lab, side) < d));
+
+    let (home, _consumer) = release_test_home(&lab);
+    let cut = release_ran(&lab, &home, &["cut", RELEASE]);
+    assert_eq!(conflicts_of(&lab, RELEASE), ["f"], "{cut}");
+    let before = hunks(&show(&lab, "f"));
+    edit_by_hand(&lab, RELEASE, &[("f", "a\n")]);
+    adopt(&lab, &home, RELEASE, "resolve f to a");
+
+    let dropped = release_ok(&lab, &home, &["drop", Q, "--why", "remove duplicate a"]);
+
+    // The plain merge is still a - y + x; only the number of members
+    // contributing a changed. The drop must write and report that conflict.
+    let expected = hunks(&plain(&lab, &[A, P, D], "f"));
+    assert!(!expected.is_empty());
+    assert_eq!(before, expected);
+    assert_eq!(conflicts_of(&lab, RELEASE), ["f"], "{dropped}");
+    assert_eq!(hunks(&show(&lab, "f")), expected, "{dropped}");
+    assert!(dropped.contains(&written_line("f", true)), "{dropped}");
+}
+
+#[test]
 fn an_equal_repeat_of_a_side_keeps_the_resolution() {
     for d_last in [true, false] {
         // Given: `f` resolved by hand to a, which A and its cherry-pick P
