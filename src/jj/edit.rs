@@ -1209,7 +1209,7 @@ fn carries_sibling_edit(
     let edited = ContentDiff::by_line([authored_text.as_slice(), old_text.as_slice()])
         .hunk_ranges()
         .filter(|hunk| hunk.kind == DiffHunkKind::Different)
-        .map(|hunk| hunk.ranges[0].clone())
+        .filter_map(|hunk| hunk.ranges.first().cloned())
         .collect::<Vec<_>>();
     for side in sides {
         let Some(TreeValue::File { id, executable, .. }) = side else {
@@ -1227,14 +1227,15 @@ fn carries_sibling_edit(
             ContentDiff::by_line([authored_text.as_slice(), side_text.as_slice()])
                 .hunk_ranges()
                 .filter(|hunk| hunk.kind == DiffHunkKind::Different)
-                .any(|hunk| {
-                    let changed = &hunk.ranges[0];
+                .filter_map(|hunk| hunk.ranges.first().cloned())
+                .any(|changed| {
                     let first = edited.partition_point(|authored| authored.end < changed.start);
-                    edited[first..]
+                    edited
                         .iter()
+                        .skip(first)
                         .take_while(|authored| authored.start <= changed.end)
                         .any(|authored| {
-                            if authored.is_empty() || changed.is_empty() {
+                            if authored.is_empty() {
                                 authored.start <= changed.end && changed.start <= authored.end
                             } else {
                                 authored.start < changed.end && changed.start < authored.end

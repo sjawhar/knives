@@ -296,14 +296,14 @@ masks, so the question "what is this weird branch" is usually answered before yo
   Install the build of that tag:
 
   ```
-  t=v0.48.0-sami.20261222-110855
+  t=v0.48.0-sami.20261222-222557
   curl -fsSL "https://github.com/sjawhar/jj/releases/download/$t/jj-$t-x86_64-unknown-linux-musl.tar.gz" \
     | tar xzf - ./jj
   install -Dm755 jj ~/.local/bin/jj
   ```
 
   (On macOS or ARM Linux, take the matching asset from the
-  [same release](https://github.com/sjawhar/jj/releases/tag/v0.48.0-sami.20261222-110855).) Each
+  [same release](https://github.com/sjawhar/jj/releases/tag/v0.48.0-sami.20261222-222557).) Each
   knives release names its tag; a newer `jj`, or upstream's, is not supported.
 
 knives reads a checkout's identity through git, so a jj workspace must carry a `.git` file beside

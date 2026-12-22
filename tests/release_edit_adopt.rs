@@ -2106,6 +2106,11 @@ fn a_promoted_directory_carries_a_sibling_edit_next_to_another_change() {
     assert_promoted_directory_carries_sibling_edit("x\ny\n", "hand\ny\n", "hand\nz\n");
 }
 
+#[test]
+fn a_promoted_directory_can_carry_a_sibling_edit_and_append_a_line() {
+    assert_promoted_directory_carries_sibling_edit("x\n", "hand\n", "hand\nextra\n");
+}
+
 fn assert_promoted_directory_carries_sibling_edit(base: &str, authored: &str, carried: &str) {
     let lab = trunk_with(&[("dir/a", "x\n"), ("dir/c", base)]);
     member(&lab, A, &[("dir/a", "a\n")]);
