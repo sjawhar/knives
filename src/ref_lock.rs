@@ -220,17 +220,26 @@ fn successful_git_fetches(trace: &str) -> Option<()> {
     .then_some(())
 }
 
-fn jj_import_lock_path(stderr: &str) -> Option<&str> {
+fn jj_fetch_error_body(stderr: &str) -> Option<&str> {
+    // The CLI writes its own status line before starting any transport.
+    let mut remaining = if stderr.starts_with("Fetching from Git remotes: ") {
+        stderr.split_once('\n')?.1
+    } else {
+        stderr
+    };
     // Jujutsu prefixes each transport progress record and preserves its CR
     // or LF terminator. Stop at the first record we do not recognize.
-    let mut remaining = stderr;
     while remaining.starts_with("remote: ") || remaining.starts_with("git: ") {
         let end = remaining.get(remaining.find(['\r', '\n'])?..)?;
         remaining = end
             .strip_prefix("\r\n")
             .or_else(|| end.strip_prefix(['\r', '\n']))?;
     }
-    let mut lines = remaining.lines();
+    Some(remaining)
+}
+
+fn jj_import_lock_path(stderr: &str) -> Option<&str> {
+    let mut lines = jj_fetch_error_body(stderr)?.lines();
     if lines.next()? != "Error: Failed to import refs from underlying Git repo"
         || lines.next()? != "Caused by:"
     {
@@ -286,12 +295,14 @@ fn exact_ref_lock(common: &Path, reference: &str, reported: Option<&str>) -> Opt
 }
 
 /// Jujutsu reduces rejected Git fetch updates to their local ref names.
-/// Accept its whole error, never a line inside forwarded Git stderr.
+/// Accept the top-level error after known fetch status lines, never a nested error.
 pub(super) fn from_jj_fetch_rejection(
     stderr: &str,
     common: impl FnOnce() -> Option<PathBuf>,
 ) -> Vec<PathBuf> {
-    let Some(references) = stderr.strip_prefix("Error: Failed to update refs: ") else {
+    let Some(references) = jj_fetch_error_body(stderr)
+        .and_then(|body| body.strip_prefix("Error: Failed to update refs: "))
+    else {
         return Vec::new();
     };
     let references = references.split(", ");
@@ -726,6 +737,7 @@ mod tests {
                         git: From the upstream repository        \n";
         let after_progress = format!("{progress}{native}");
         let after_carriage_return = format!("remote: Resolving deltas: 100%\r{native}");
+        let after_status = format!("Fetching from Git remotes: origin, upstream\n{after_progress}");
         let unrecognized = format!("{progress}unrecognized transport continuation\n{native}");
         let remote_only = format!("remote: {}", native.replace('\n', "\nremote: "));
         let detect = |events: &str, stderr: &str| {
@@ -734,11 +746,13 @@ mod tests {
         };
         assert_eq!(detect(&success, &native).as_ref(), Some(&lock));
         assert_eq!(detect(&success, &after_progress).as_ref(), Some(&lock));
+        assert_eq!(detect(&success, &after_status).as_ref(), Some(&lock));
         assert_eq!(
             detect(&success, &after_carriage_return).as_ref(),
             Some(&lock)
         );
         assert_eq!(detect(&failed, &after_progress), None);
+        assert_eq!(detect(&failed, &after_status), None);
         assert_eq!(detect(&success, &unrecognized), None);
         assert_eq!(detect(&success, &remote_only), None);
         assert_eq!(detect("", &native), None);
@@ -775,11 +789,28 @@ mod tests {
                 "Error: Failed to update refs: refs/remotes/upstream/main, \
                  refs/remotes/upstream/missing, refs/remotes/alias/main, refs/remotes/upstream/topic"
             ),
-            [main, topic]
+            [main.clone(), topic]
+        );
+        assert_eq!(
+            detect(
+                "Fetching from Git remotes: origin, upstream\n\
+                 git: From the upstream repository\n\
+                 Error: Failed to update refs: refs/remotes/upstream/main"
+            ),
+            [main]
         );
         assert_eq!(
             detect(
                 "Error: Git process failed: External git program failed:\n\
+                 fatal: remote error: fixture refusal\n\
+                 Error: Failed to update refs: refs/remotes/upstream/main"
+            ),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(
+            detect(
+                "Fetching from Git remotes: origin, upstream\n\
+                 Error: Git process failed: External git program failed:\n\
                  fatal: remote error: fixture refusal\n\
                  Error: Failed to update refs: refs/remotes/upstream/main"
             ),
