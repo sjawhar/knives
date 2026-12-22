@@ -1860,7 +1860,7 @@ dependencies = [
 
 [[package]]
 name = "knives"
-version = "7.5.4"
+version = "7.5.5"
 dependencies = [
  "anyhow",
  "clap",
