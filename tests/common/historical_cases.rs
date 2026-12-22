@@ -417,7 +417,7 @@ pub(crate) fn durable_fields_and_current_stamping() {
         // The captured original CLI note is retained before this restamping.
         let mut past = note.clone();
         past.ts = format!("2001-01-01T00:00:{index:02}Z");
-        past.owner = "fixture-publication".to_owned();
+        "fixture-publication".clone_into(&mut past.owner);
         publication_times.push(past.ts.clone());
         replace_event(&history.home, &note, &past);
     }

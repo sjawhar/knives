@@ -16,7 +16,8 @@
 //! written, the edit checks what it would write: where it would lose a
 //! remaining member's line away from any conflict it leaves, it writes
 //! nothing and exits 3, unless `--allow-loss` gives a reason. These tests
-//! drive only the knives binary.
+//! drive only the knives binary, and read what it wrote through jj and
+//! jj-lib.
 
 #![allow(
     clippy::expect_used,
@@ -35,8 +36,8 @@ use std::process::{Command, Output};
 use lab::{
     Lab, ReleaseOutput, Resolution, a_f, adopt, adopted_release, commit_at, conflicts_of, d_f,
     edit_by_hand, extend_branch, f_with, fast_forward, fixed_home, included_release, jj_in,
-    knives_release, operation_ids, release_command, release_ok, release_parents, release_ran,
-    release_test_home, text, trunk_with,
+    knives_release, operation_ids, ready, release_command, release_ok, release_parents,
+    release_ran, release_test_home, text, trunk_with,
 };
 
 /// The dated release most tests cut and edit.
@@ -63,9 +64,11 @@ const P: &str = "feat/p";
 /// test of an advance, one that writes a file of its own and then grows by
 /// a commit that sets line 5 of `f`.
 const B: &str = "feat/b";
-/// A member that adds a section on top of `CHANGELOG.md`.
+/// A member that adds a section on top of `CHANGELOG.md`; or, in the tests
+/// of conflict identity, one forked from a newer trunk commit.
 const X: &str = "feat/x";
-/// Another member that adds a section on top of `CHANGELOG.md`.
+/// Another member that adds a section on top of `CHANGELOG.md`; or, in the
+/// test of two regions, one that changes the second region.
 const Y: &str = "feat/y";
 /// A member that inserts a block at the end of `CHANGELOG.md`; or, in the
 /// test of a merge branch, one that sets line 10 of `f`, which the branch
@@ -73,15 +76,23 @@ const Y: &str = "feat/y";
 const E: &str = "feat/e";
 /// A member that inserts another block at the end of `CHANGELOG.md`; or,
 /// in the test of a merge branch, one that changes a file of its own, which
-/// [`C`] merges too.
+/// [`C`] merges too; or, in the tests of conflict identity, one forked from
+/// the older trunk commit whose commit id sorts last.
 const F: &str = "feat/f";
 /// A member, included after an adopt, that changes another line of a file.
 const G: &str = "feat/g";
 /// A branch that merges E and F and rewrites a line of E.
 const C: &str = "feat/c";
 /// A member that forks inside A, at A's first commit, once A is a member of
-/// two commits (K14 35).
+/// two commits (K14 35); or, in the tests of stacked members, a member built
+/// on P.
 const N: &str = "feat/n";
+/// A member built on P that writes a file of its own.
+const N1: &str = "feat/n1";
+/// Another member built on P that writes a file of its own.
+const N2: &str = "feat/n2";
+/// A member, included after an adopt, that makes the directory `dir` a file.
+const K: &str = "feat/k";
 /// A's entry in `CHANGELOG.md`, which D's block holds too.
 const A_ENTRY: &str = "- a entry\n";
 /// The line a person adds to `f` by hand, after its line 20: unchanged lines
@@ -95,10 +106,23 @@ fn with_hand_line(f: &str) -> String {
 
 /// A member branch forked from the fork's trunk that writes `files`.
 fn member(lab: &Lab, name: &str, files: &[(&str, &str)]) {
-    lab.jj_work(["new", "-r", "main@origin", "-m", name]);
-    for (file, content) in files {
-        std::fs::write(lab.work.join(file), content).expect("write a member's file");
-    }
+    member_on(lab, name, "main@origin", files);
+}
+
+/// A member branch forked from `base` that writes `files`.
+fn member_on(lab: &Lab, name: &str, base: &str, files: &[(&str, &str)]) {
+    branch_on(lab, name, base, |work| {
+        for (file, content) in files {
+            std::fs::write(work.join(file), content).expect("write a member's file");
+        }
+    });
+}
+
+/// A member branch forked from `base` whose one commit holds what `change`
+/// does to the work checkout's files.
+fn branch_on(lab: &Lab, name: &str, base: &str, change: impl FnOnce(&Path)) {
+    lab.jj_work(["new", "-r", base, "-m", name]);
+    change(&lab.work);
     lab.jj_work(["bookmark", "create", name, "-r", "@"]);
     lab.jj_work(["new"]);
 }
@@ -779,93 +803,251 @@ fn a_conflicted_hunk_whose_sides_the_release_changed_counts_as_answered() {
     assert!(dropped.contains(&written_line("f", false)), "{dropped}");
 }
 
+/// Reword the commits that `slots` names until each one's commit id starts
+/// with a byte in its own slot: slot `i` of `n` holds the bytes from
+/// `256 * i / n` up to `256 * (i + 1) / n`, so the ids sort in the order of
+/// their slots, and `None` leaves a slot for a commit placed later. jj merges
+/// three or more parents in the order of their commit ids (sjawhar/jj#4), so
+/// the slots fix the order of the merge's steps. A commit id is a hash, so
+/// each rewording draws its first byte anew; rewording a commit rewrites the
+/// commits built on it too, so the loop runs until every slot holds at once.
+/// It rewrites descendants, so it never rewords a parent of a cut release.
+fn ids_in_slots(lab: &Lab, slots: &[Option<&str>]) {
+    let count = slots.len();
+    for attempt in 0..1024 {
+        let mut placed = true;
+        for (slot, name) in slots.iter().enumerate() {
+            let Some(name) = name else { continue };
+            let id = commit_at(lab, name);
+            let first = u8::from_str_radix(&id.as_str()[..2], 16).expect("a hex commit id");
+            if usize::from(first) * count / 256 != slot {
+                placed = false;
+                let message = format!("{name}, reworded {attempt}");
+                lab.jj_work(["describe", "-r", name, "-m", message.as_str()]);
+            }
+        }
+        if placed {
+            return;
+        }
+    }
+    panic!("fixture: no rewording put the commit ids in their slots {slots:?}");
+}
+
+/// [`ids_in_slots`] with a slot for each of `names`: their commit ids sort
+/// in the order named.
+fn order_ids(lab: &Lab, names: &[&str]) {
+    let slots: Vec<Option<&str>> = names.iter().copied().map(Some).collect();
+    ids_in_slots(lab, &slots);
+}
+
+/// Rebuild `branch`'s tip as a fresh commit with the same parent and tree,
+/// and move the branch there: a new commit id and a new change id, which
+/// leaves the release on the old tip, so `knives release advance` matches the
+/// two by the edit record alone and spec R11's rule judges the move. A
+/// reword that keeps the change id never reaches the rule: jj rebases the
+/// release onto the reworded commit itself, and the advance then finds the
+/// member already at its tip.
+fn rebuild(lab: &Lab, branch: &str) {
+    let old = commit_at(lab, branch);
+    let parent = format!("{}-", old.as_str());
+    let message = format!("{branch}, rebuilt");
+    lab.jj_work(["new", "-r", parent.as_str(), "-m", message.as_str()]);
+    lab.jj_work(["restore", "--from", old.as_str()]);
+    lab.jj_work(["bookmark", "set", branch, "-r", "@", "--allow-backwards"]);
+    lab.jj_work(["new", "main@origin"]);
+}
+
+/// A newer trunk commit, upstream and on the fork, that writes `f` as
+/// `content`: a member made after it forks from it.
+fn newer_trunk(lab: &Lab, content: &str) {
+    lab.upstream_trunk_file("f", content);
+    lab.mirror_upstream_trunk_to_origin();
+}
+
+/// Cut the release of the lab's members, whose plain merge must leave only
+/// `file` conflicted, then resolve `file` by hand to `resolution` and adopt
+/// it. Returns the home.
+fn cut_and_resolve(lab: &Lab, (file, resolution): (&str, &str)) -> tempfile::TempDir {
+    let (home, _consumer) = release_test_home(lab);
+    let cut = release_ran(lab, &home, &["cut", RELEASE]);
+    assert_eq!(conflicts_of(lab, RELEASE), [file], "{cut}");
+    edit_by_hand(lab, RELEASE, &[(file, resolution)]);
+    adopt(lab, &home, RELEASE, "resolve by hand");
+    home
+}
+
+/// That the edit whose output is `out` wrote `file` as the plain merge of
+/// `parents`, which leaves a conflict there, and reported it: the rule read
+/// another conflict there.
+fn assert_written(lab: &Lab, out: &str, parents: &[&str], file: &str) {
+    assert_eq!(conflicts_of(lab, RELEASE), [file], "{out}");
+    let expected = hunks(&plain(lab, parents, file));
+    assert!(!expected.is_empty(), "the plain merge leaves no conflict");
+    assert_eq!(hunks(&show(lab, file)), expected, "{out}");
+    assert!(out.contains(&left_for_a_person(&[file])), "{out}");
+    assert!(out.contains(&written_line(file, true)), "{out}");
+}
+
+/// That the edit whose output is `out` kept `file` resolved by hand to
+/// `resolution`, and named nothing there: the rule read the same conflict.
+fn assert_kept(lab: &Lab, out: &str, (file, resolution): (&str, &str)) {
+    assert!(conflicts_of(lab, RELEASE).is_empty(), "{out}");
+    assert_eq!(show(lab, file), resolution, "{out}");
+    assert!(!out.contains(&written_prefix(file)), "{out}");
+}
+
+/// The cherry-pick release's slots with D's commit id after M's, A's and
+/// P's: jj joins A's and P's equal sides before D's conflicts with them.
+const D_LAST: [Option<&str>; 4] = [Some(M), Some(A), Some(P), Some(D)];
+/// The cherry-pick release's slots with D's commit id first: D's side
+/// conflicts with A's before P's comes in.
+const D_FIRST: [Option<&str>; 4] = [Some(D), Some(M), Some(A), Some(P)];
+
 /// A release of M, A, P and D cut together, with `f` x on the trunk, a for
 /// A, a again for P (a cherry-pick of A) and d for D: `f` conflicts, and is
 /// resolved by hand to a and adopted. jj merges three or more parents in the
 /// order of their commit ids, so whether D's id sorts after both A's and P's
 /// decides whether jj joins A's and P's equal sides before D's conflicts
-/// with them: `d_last` picks which ([`order_d`]). Returns the lab and its
-/// home.
-fn cherry_pick_resolved(d_last: bool) -> (Lab, tempfile::TempDir) {
+/// with them: `slots` pins that order ([`ids_in_slots`], [`D_LAST`],
+/// [`D_FIRST`]). Returns the lab and its home.
+fn cherry_pick_resolved(slots: &[Option<&str>]) -> (Lab, tempfile::TempDir) {
     let lab = trunk_with(&[("f", "x\n")]);
     member(&lab, M, &[("m.txt", "m\n")]);
     member(&lab, A, &[("f", "a\n")]);
     member(&lab, P, &[("f", "a\n")]);
     member(&lab, D, &[("f", "d\n")]);
-    order_d(&lab, d_last);
-    let (home, _consumer) = release_test_home(&lab);
-    let cut = release_ran(&lab, &home, &["cut", RELEASE]);
-    assert_eq!(conflicts_of(&lab, RELEASE), ["f"], "{cut}");
-    edit_by_hand(&lab, RELEASE, &[("f", "a\n")]);
-    adopt(&lab, &home, RELEASE, "resolve f to a");
+    ids_in_slots(&lab, slots);
+    let home = cut_and_resolve(&lab, ("f", "a\n"));
     (lab, home)
 }
 
-/// Reword A, P and D until D's commit id sorts after both A's and P's
-/// exactly when `last`. A commit id is a hash, so each rewording draws the
-/// three places anew; rewording D alone could not pass an A or P whose id
-/// sorts near the top.
-fn order_d(lab: &Lab, last: bool) {
-    for attempt in 0..64 {
-        let (a, p, d) = (commit_at(lab, A), commit_at(lab, P), commit_at(lab, D));
-        if (d.as_str() > a.as_str() && d.as_str() > p.as_str()) == last {
-            return;
-        }
-        for member in [A, P, D] {
-            let message = format!("{member}, reworded {attempt}");
-            lab.jj_work(["describe", "-r", member, "-m", message.as_str()]);
-        }
-    }
-    panic!("fixture: no rewording put D's commit id where asked");
+/// The drop of the cherry-pick from [`cherry_pick_resolved`] with the
+/// commit ids in `slots`, which must write the plain merge.
+fn drop_of_the_cherry_pick_writes_the_plain_merge(slots: &[Option<&str>]) {
+    // Given (K14 21): `f` resolved by hand to a, which A and its cherry-pick
+    // P both write.
+    let (lab, home) = cherry_pick_resolved(slots);
+
+    // When: the cherry-pick is dropped.
+    let dropped = release_ok(&lab, &home, &["drop", P, "--why", "a duplicate"]);
+
+    // Then: a's side counts once now, so `f` holds the conflict of the plain
+    // merge of M, A and D, never x, and the output reports it.
+    assert_written(&lab, &dropped, &[M, A, D], "f");
 }
 
 #[test]
-fn a_dropped_cherry_pick_changes_a_sides_count_and_the_plain_merge_is_written() {
-    for d_last in [true, false] {
-        // Given (K14 21): `f` resolved by hand to a, which A and its
-        // cherry-pick P both write, with D's commit id after both of theirs
-        // and then before one.
-        let (lab, home) = cherry_pick_resolved(d_last);
+fn a_dropped_cherry_pick_changes_a_sides_count_and_the_plain_merge_is_written_with_d_last() {
+    // D's commit id after all of theirs: jj joins A's and P's sides first.
+    drop_of_the_cherry_pick_writes_the_plain_merge(&D_LAST);
+}
 
-        // When: the cherry-pick is dropped.
-        let dropped = release_ok(&lab, &home, &["drop", P, "--why", "a duplicate"]);
+#[test]
+fn a_dropped_cherry_pick_changes_a_sides_count_and_the_plain_merge_is_written_with_d_first() {
+    // D's commit id before all of theirs: D's side conflicts with A's before
+    // P's comes in.
+    drop_of_the_cherry_pick_writes_the_plain_merge(&D_FIRST);
+}
 
-        // Then, in either order: a's side counts once now, so `f` holds the
-        // conflict of the plain merge of M, A and D, never x, and the output
-        // reports it.
-        let out = format!("d_last={d_last}: {dropped}");
-        assert_eq!(conflicts_of(&lab, RELEASE), ["f"], "{out}");
-        let expected = hunks(&plain(&lab, &[M, A, D], "f"));
-        assert!(!expected.is_empty(), "the plain merge leaves no conflict");
-        assert_eq!(hunks(&show(&lab, "f")), expected, "{out}");
-        assert!(dropped.contains(&left_for_a_person(&["f"])), "{out}");
-        assert!(dropped.contains(&written_line("f", true)), "{out}");
-    }
+/// The include of Q, which changes another file, into
+/// [`cherry_pick_resolved`] with the commit ids in `slots`, which must keep
+/// the resolution.
+fn an_include_beside_a_repeated_side_keeps_the_resolution(slots: &[Option<&str>]) {
+    // Given: `f` resolved by hand to a, which A and its cherry-pick P both
+    // write, and Q, which changes another file.
+    let (lab, home) = cherry_pick_resolved(slots);
+    member(&lab, Q, &[("q.txt", "q\n")]);
+
+    // When: Q is included, which keeps A and P.
+    let included = release_ok(&lab, &home, &["include", Q]);
+
+    // Then: `f` keeps the resolution, and nothing names it.
+    assert_kept(&lab, &included, ("f", "a\n"));
+}
+
+#[test]
+fn an_equal_repeat_of_a_side_keeps_the_resolution_with_d_last() {
+    // D's commit id after all of A's and P's.
+    an_include_beside_a_repeated_side_keeps_the_resolution(&D_LAST);
+}
+
+#[test]
+fn an_equal_repeat_of_a_side_keeps_the_resolution_with_d_first() {
+    // D's commit id before all of A's and P's.
+    an_include_beside_a_repeated_side_keeps_the_resolution(&D_FIRST);
+}
+
+#[test]
+fn a_reword_that_moves_d_across_both_equal_sides_keeps_the_resolution() {
+    // Given: `f` resolved by hand to a, which A and its cherry-pick P both
+    // write, with D's commit id after M's, A's and P's, so jj joins A's and
+    // P's sides first; then D rebuilt with the same tree, a new commit and
+    // change id that the edit record matches, its new commit id before all of
+    // theirs, so D's side conflicts with A's before P's comes in.
+    let (lab, home) = cherry_pick_resolved(&[None, Some(M), Some(A), Some(P), Some(D)]);
+    rebuild(&lab, D);
+    ids_in_slots(&lab, &[Some(D), None, None, None, None]);
+
+    // When: D is advanced to its rebuilt commit, which the advance writes.
+    let advanced = release_ok(&lab, &home, &["advance", D]);
+    assert!(
+        advanced.contains(&format!("parent(s): advanced {D}")),
+        "the advance wrote nothing: {advanced}"
+    );
+
+    // Then: a's side counts twice in either order of jj's steps, so `f`
+    // keeps the resolution, and nothing names it.
+    assert_kept(&lab, &advanced, ("f", "a\n"));
+}
+
+/// A release of M, A, P, Q and D cut across two trunk commits: `f` is x on
+/// the first and y on the second. M and A fork from the first; M changes only
+/// a file of its own, and A writes a. P and Q fork from the second and write
+/// a, and D forks from it too and puts x back. Their commit ids sort in
+/// `order`, which puts D's after A's, P's and Q's, so jj joins the three a
+/// sides before D's x conflicts with them, and `f` holds `a - y + x`; it is
+/// resolved by hand to a and adopted. Of the recursive merge's terms of `f`,
+/// x cancels and a and y remain, three a sides and two y bases: jj's
+/// same-change resolution reads them, and any other count of them, as plain
+/// a. Returns the lab and its home.
+fn mixed_base_resolved(order: &[&str]) -> (Lab, tempfile::TempDir) {
+    let lab = trunk_with(&[("f", "x\n")]);
+    member(&lab, M, &[("m.txt", "m\n")]);
+    member(&lab, A, &[("f", "a\n")]);
+    newer_trunk(&lab, "y\n");
+    member(&lab, P, &[("f", "a\n")]);
+    member(&lab, Q, &[("f", "a\n")]);
+    member(&lab, D, &[("f", "x\n")]);
+    order_ids(&lab, order);
+    let home = cut_and_resolve(&lab, ("f", "a\n"));
+    (lab, home)
+}
+
+#[test]
+fn a_dropped_side_that_same_change_resolution_hides_writes_the_plain_merge() {
+    // Given: `f` resolved by hand to a, which A, P and Q all write, from two
+    // trunk commits, M's commit id first.
+    let (lab, home) = mixed_base_resolved(&[M, A, P, Q, D]);
+
+    // When: Q is dropped.
+    let dropped = release_ok(&lab, &home, &["drop", Q, "--why", "a duplicate"]);
+
+    // Then: a's side counts twice now, not three times, though both sets of
+    // parent terms resolve to a, and the plain merge of M, A, P and D leaves
+    // the same `a - y + x` as before: `f` holds that conflict, and the output
+    // reports it.
+    assert_written(&lab, &dropped, &[M, A, P, D], "f");
 }
 
 #[test]
 fn a_mixed_base_drop_reopens_the_conflict_when_two_equal_sides_remain() {
-    // A forks from x; P, Q and D fork from y. The fold joins the three
-    // equal a sides before D changes y back to x.
     let lab = trunk_with(&[("f", "x\n")]);
     member(&lab, A, &[("f", "a\n")]);
-    lab.upstream_trunk_file("f", "y\n");
-    lab.mirror_upstream_trunk_to_origin();
+    newer_trunk(&lab, "y\n");
     member(&lab, P, &[("f", "a\n")]);
     member(&lab, Q, &[("f", "a\n")]);
     member(&lab, D, &[("f", "x\n")]);
-    for attempt in 0..64 {
-        let d = commit_at(&lab, D);
-        if [A, P, Q].into_iter().all(|side| commit_at(&lab, side) < d) {
-            break;
-        }
-        for branch in [A, P, Q, D] {
-            let message = format!("{branch}, reworded {attempt}");
-            lab.jj_work(["describe", "-r", branch, "-m", message.as_str()]);
-        }
-    }
-    let d = commit_at(&lab, D);
-    assert!([A, P, Q].into_iter().all(|side| commit_at(&lab, side) < d));
+    order_ids(&lab, &[A, P, Q, D]);
 
     let (home, _consumer) = release_test_home(&lab);
     let cut = release_ran(&lab, &home, &["cut", RELEASE]);
@@ -879,31 +1061,991 @@ fn a_mixed_base_drop_reopens_the_conflict_when_two_equal_sides_remain() {
     // The plain merge is still a - y + x; only the number of members
     // contributing a changed. The drop must write and report that conflict.
     let expected = hunks(&plain(&lab, &[A, P, D], "f"));
-    assert!(!expected.is_empty());
+    assert_eq!(
+        expected,
+        [(
+            vec![String::from("y\n")],
+            vec![String::from("a\n"), String::from("x\n")]
+        )]
+    );
     assert_eq!(before, expected);
     assert_eq!(conflicts_of(&lab, RELEASE), ["f"], "{dropped}");
     assert_eq!(hunks(&show(&lab, "f")), expected, "{dropped}");
     assert!(dropped.contains(&written_line("f", true)), "{dropped}");
 }
 
+/// The drop of M from [`mixed_base_resolved`] in `order`, which must keep
+/// the resolution.
+fn drop_of_m_keeps_the_mixed_base_resolution(order: &[&str]) {
+    // Given (a control): `f` resolved by hand to a, which A, P and Q all
+    // write, from two trunk commits.
+    let (lab, home) = mixed_base_resolved(order);
+
+    let dropped = release_ok(&lab, &home, &["drop", M, "--why", "not ready"]);
+
+    // Then: every side of `f` counts as often as before, so `f` keeps the
+    // resolution, and nothing names it.
+    assert_kept(&lab, &dropped, ("f", "a\n"));
+}
+
 #[test]
-fn an_equal_repeat_of_a_side_keeps_the_resolution() {
-    for d_last in [true, false] {
-        // Given: `f` resolved by hand to a, which A and its cherry-pick P
-        // both write, in either order of D's commit id against theirs, and
-        // Q, which changes another file.
-        let (lab, home) = cherry_pick_resolved(d_last);
-        member(&lab, Q, &[("q.txt", "q\n")]);
+fn a_dropped_member_that_leaves_every_side_count_keeps_the_resolution() {
+    // M's commit id first, before D's.
+    drop_of_m_keeps_the_mixed_base_resolution(&[M, A, P, Q, D]);
+}
 
-        // When: Q is included, which keeps A and P.
-        let included = release_ok(&lab, &home, &["include", Q]);
+#[test]
+fn a_dropped_member_after_d_that_leaves_every_side_count_keeps_the_resolution() {
+    // M's commit id last, after D's.
+    drop_of_m_keeps_the_mixed_base_resolution(&[A, P, Q, D, M]);
+}
 
-        // Then: `f` keeps the resolution, and nothing names it.
-        let out = format!("d_last={d_last}: {included}");
-        assert!(conflicts_of(&lab, RELEASE).is_empty(), "{out}");
-        assert_eq!(show(&lab, "f"), "a\n", "{out}");
-        assert!(!included.contains(&written_prefix("f")), "{out}");
+// ---------------------------------------------------------------------------
+// R11's conflict identity (INFRA-9173): an edit keeps a resolution only where
+// the new parents' plain merge leaves the same conflict, region by region,
+// and where each text or deletion that two or more members contribute to a
+// side is contributed as often. Each history pins the order of the commit
+// ids its case names, since jj merges three or more parents in that order.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_dropped_duplicate_beside_a_trunk_change_writes_the_plain_merge() {
+    // Given: `f` is c, l1, mid, z on the older trunk commit and c, l2, mid,
+    // z on the newer. M and A fork from the older: M writes a file of its
+    // own, and A changes z to zA. P and Q fork from the newer and change c
+    // to a; D forks from it too and changes c to d, its id sorting last.
+    // The plain merge leaves `a - c + d` next to the trunk's change of l1;
+    // `f` is resolved by hand to A's and P's lines.
+    let lab = trunk_with(&[("f", "c\nl1\nmid\nz\n")]);
+    member(&lab, M, &[("m.txt", "m\n")]);
+    member(&lab, A, &[("f", "c\nl1\nmid\nzA\n")]);
+    newer_trunk(&lab, "c\nl2\nmid\nz\n");
+    member(&lab, P, &[("f", "a\nl2\nmid\nz\n")]);
+    member(&lab, Q, &[("f", "a\nl2\nmid\nz\n")]);
+    member(&lab, D, &[("f", "d\nl2\nmid\nz\n")]);
+    order_ids(&lab, &[M, A, P, Q, D]);
+    let home = cut_and_resolve(&lab, ("f", "a\nl2\nmid\nzA\n"));
+
+    // When: Q is dropped.
+    let dropped = release_ok(&lab, &home, &["drop", Q, "--why", "a duplicate"]);
+
+    // Then: a counts once now, not twice, though the plain merge of M, A, P
+    // and D leaves the same `a - c + d`: `f` holds that conflict, and the
+    // output reports it.
+    assert_written(&lab, &dropped, &[M, A, P, D], "f");
+}
+
+/// The drop of P beside an empty side, the commit ids in `order`, which
+/// must keep the resolution.
+fn drop_beside_an_empty_side_keeps_the_resolution(order: &[&str]) {
+    // Given: `f` is one, mid, two on the trunk. A deletes one and two, P
+    // deletes one, and D changes two to dside: the plain merge deletes one,
+    // as A and P both do, and leaves `"" - two + dside`. `f` is resolved by
+    // hand.
+    let lab = trunk_with(&[("f", "one\nmid\ntwo\n")]);
+    member(&lab, A, &[("f", "mid\n")]);
+    member(&lab, P, &[("f", "mid\ntwo\n")]);
+    member(&lab, D, &[("f", "one\nmid\ndside\n")]);
+    order_ids(&lab, order);
+    let home = cut_and_resolve(&lab, ("f", "mid\ndside\n"));
+
+    // When: P, whose side matches the conflict's base, is dropped.
+    let dropped = release_ok(&lab, &home, &["drop", P, "--why", "a duplicate"]);
+
+    // Then: the conflict and what each member contributes to it stay as
+    // they were, so `f` keeps the resolution, and nothing names it.
+    assert_kept(&lab, &dropped, ("f", "mid\ndside\n"));
+}
+
+/// At main (9c16d61) this drop is refused, exit 3: the rule there keeps the
+/// duplicate, and jj's duplicate of the resolution, which subtracts P's
+/// whole side and adds the trunk's, puts back the line ‹one› that A and P
+/// deleted, which R11's check counts as a removed line of A's put back.
+#[test]
+fn a_drop_beside_an_empty_side_keeps_the_resolution_with_p_last() {
+    // P's commit id last: its side two meets the conflict's base.
+    drop_beside_an_empty_side_keeps_the_resolution(&[A, D, P]);
+}
+
+#[test]
+fn a_drop_beside_an_empty_side_keeps_the_resolution_with_p_first() {
+    // P's commit id first: jj joins its side with A's before D's comes in.
+    drop_beside_an_empty_side_keeps_the_resolution(&[P, A, D]);
+}
+
+/// The resolution [`with_hand_edit_beside_an_empty_side`] adopts: D's side
+/// of the conflict, `s2` changed by hand, and P's `lastP`, as the plain merge
+/// holds it.
+const HAND_EDITED: &str = "mid\ndside\ns1\ns2 by hand\ns3\nlastP\n";
+
+/// A release of A, D and P, their commit ids in `order`: `f` is one, mid,
+/// two, s1, s2, s3, last on the trunk. A deletes one and two, P deletes one
+/// and changes last to lastP, and D changes two to dside: the plain merge
+/// deletes one, takes lastP and leaves `"" - two + dside`. `f` is resolved
+/// by hand to `resolution` and adopted. Returns the lab and its home.
+fn with_hand_edit_beside_an_empty_side(
+    order: &[&str],
+    resolution: &str,
+) -> (Lab, tempfile::TempDir) {
+    let lab = trunk_with(&[("f", "one\nmid\ntwo\ns1\ns2\ns3\nlast\n")]);
+    member(&lab, A, &[("f", "mid\ns1\ns2\ns3\nlast\n")]);
+    member(&lab, P, &[("f", "mid\ntwo\ns1\ns2\ns3\nlastP\n")]);
+    member(&lab, D, &[("f", "one\nmid\ndside\ns1\ns2\ns3\nlast\n")]);
+    order_ids(&lab, order);
+    let home = cut_and_resolve(&lab, ("f", resolution));
+    (lab, home)
+}
+
+#[test]
+fn a_kept_resolution_keeps_a_hand_edit_and_takes_the_plain_merges_change_elsewhere() {
+    // Given: `f` resolved by hand to D's side, with `s2` changed by hand
+    // outside the conflict, P's commit id last, so the plain merge holds P's
+    // whole side apart from A's.
+    let (lab, home) = with_hand_edit_beside_an_empty_side(&[A, D, P], HAND_EDITED);
+
+    // When: P is dropped.
+    let dropped = release_ok(&lab, &home, &["drop", P, "--why", "a duplicate"]);
+
+    // Then: the conflict is the same, so `f` keeps the resolution and the
+    // hand edit, takes the plain merge's `last`, which P no longer changes,
+    // and puts back none of the lines A deleted; nothing names it.
+    assert_kept(
+        &lab,
+        &dropped,
+        ("f", "mid\ndside\ns1\ns2 by hand\ns3\nlast\n"),
+    );
+}
+
+#[test]
+fn a_resolution_that_cannot_be_reapplied_cleanly_falls_back_to_the_duplicate() {
+    // Given (a control): as above, but `s3` changed by hand, next to the
+    // `lastP` the plain merge takes back, so the resolution does not
+    // re-apply to the new plain merge cleanly.
+    let (lab, home) =
+        with_hand_edit_beside_an_empty_side(&[A, D, P], "mid\ndside\ns1\ns2\ns3 by hand\nlastP\n");
+    let before = Untouched::read(&lab, &home);
+
+    // When: P is dropped.
+    let output = knives_release(&lab, &home, &["drop", P, "--why", "a duplicate"]);
+
+    // Then: the edit keeps jj's duplicate, as it did before resolutions were
+    // re-applied, and R11's check refuses it as it did then: the duplicate
+    // puts back the line ‹one› that A deleted. Nothing is written.
+    let out = text(&output);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(out.contains(&refusal_line("f", A)), "{out}");
+    assert!(out.contains("removed line put back ‹one›"), "{out}");
+    before.assert_kept(&lab, &home, &out);
+}
+
+#[test]
+fn a_resolution_whose_reapplication_is_the_duplicate_keeps_it() {
+    // Given (a control): `f` resolved by hand to D's side, with `s2` changed
+    // by hand, P's commit id first, so jj joins P's side with A's before D's
+    // comes in, and jj's duplicate of the resolution is clean.
+    let (lab, home) = with_hand_edit_beside_an_empty_side(&[P, A, D], HAND_EDITED);
+
+    // When: P is dropped.
+    let dropped = release_ok(&lab, &home, &["drop", P, "--why", "a duplicate"]);
+
+    // Then: re-applying the resolution gives what the duplicate holds: the
+    // resolution, the hand edit and the plain merge's `last`; nothing names
+    // `f`.
+    assert_kept(
+        &lab,
+        &dropped,
+        ("f", "mid\ndside\ns1\ns2 by hand\ns3\nlast\n"),
+    );
+}
+
+#[test]
+fn a_dropped_duplicate_deletion_at_a_regions_edge_writes_the_plain_merge() {
+    // Given: `f` is one, two on the trunk; A and P each delete two, and D,
+    // whose id sorts last, changes both lines: the plain merge leaves
+    // `one - one two + d1 d2`, inside which A and P both delete two. `f` is
+    // resolved by hand.
+    let lab = trunk_with(&[("f", "one\ntwo\n")]);
+    member(&lab, A, &[("f", "one\n")]);
+    member(&lab, P, &[("f", "one\n")]);
+    member(&lab, D, &[("f", "d1\nd2\n")]);
+    order_ids(&lab, &[A, P, D]);
+    let home = cut_and_resolve(&lab, ("f", "one\nd2\n"));
+
+    // When: P is dropped.
+    let dropped = release_ok(&lab, &home, &["drop", P, "--why", "a duplicate"]);
+
+    // Then: the deletion of two counts once now, not twice: `f` holds the
+    // plain merge of A and D, and the output reports it.
+    assert_written(&lab, &dropped, &[A, D], "f");
+}
+
+#[test]
+fn a_dropped_duplicate_deletion_in_a_clean_hunk_keeps_the_resolution() {
+    // Given (a control): `f` is one, sep, two on the trunk; A changes one
+    // to a and deletes two, P only deletes two, and D, whose id sorts last,
+    // changes one to d: the plain merge leaves `a - one + d`, and deletes
+    // two, as A and P both do, in a hunk of its own past sep. `f` is
+    // resolved by hand.
+    let lab = trunk_with(&[("f", "one\nsep\ntwo\n")]);
+    member(&lab, A, &[("f", "a\nsep\n")]);
+    member(&lab, P, &[("f", "one\nsep\n")]);
+    member(&lab, D, &[("f", "d\nsep\ntwo\n")]);
+    order_ids(&lab, &[A, P, D]);
+    let home = cut_and_resolve(&lab, ("f", "ad\nsep\n"));
+
+    // When: P is dropped.
+    let dropped = release_ok(&lab, &home, &["drop", P, "--why", "a duplicate"]);
+
+    // Then: the conflict is the same, so `f` keeps the resolution, and
+    // nothing names it.
+    assert_kept(&lab, &dropped, ("f", "ad\nsep\n"));
+}
+
+#[test]
+fn a_dropped_deletion_of_a_line_no_final_term_holds_keeps_the_resolution() {
+    // Given (a control): `f` is one, mid, last on the older trunk commit
+    // and c, last on the newer. A and P fork from the older and delete one.
+    // X and D fork from the newer: X writes mid, last and D, whose id sorts
+    // last, writes d, last. The plain merge leaves `mid - c + d`, and no
+    // term of it holds the line one that A and P deleted. `f` is resolved
+    // by hand.
+    let lab = trunk_with(&[("f", "one\nmid\nlast\n")]);
+    member(&lab, A, &[("f", "mid\nlast\n")]);
+    member(&lab, P, &[("f", "mid\nlast\n")]);
+    newer_trunk(&lab, "c\nlast\n");
+    member(&lab, X, &[("f", "mid\nlast\n")]);
+    member(&lab, D, &[("f", "d\nlast\n")]);
+    order_ids(&lab, &[A, P, X, D]);
+    let home = cut_and_resolve(&lab, ("f", "mid\nd\nlast\n"));
+
+    // When: P is dropped.
+    let dropped = release_ok(&lab, &home, &["drop", P, "--why", "a duplicate"]);
+
+    // Then: the conflict is the same, so `f` keeps the resolution, and
+    // nothing names it.
+    assert_kept(&lab, &dropped, ("f", "mid\nd\nlast\n"));
+}
+
+#[test]
+fn a_trunk_line_a_side_replaces_is_no_deletion_and_keeps_the_resolution() {
+    // Given (a control): `f` is one, mid, last on the oldest trunk commit;
+    // A and P fork from it and delete one. The trunk then deletes one too,
+    // and next turns mid into a new line one. X and D fork from that newest
+    // commit: X writes mid, last, replacing the new one, and D, whose id
+    // sorts last, writes d, last. The plain merge leaves `mid - one + d`:
+    // its base is the trunk's new one, which X's side replaces, so A's and
+    // P's deletion of the old one is no deletion there. `f` is resolved by
+    // hand.
+    let lab = trunk_with(&[("f", "one\nmid\nlast\n")]);
+    member(&lab, A, &[("f", "mid\nlast\n")]);
+    member(&lab, P, &[("f", "mid\nlast\n")]);
+    newer_trunk(&lab, "mid\nlast\n");
+    newer_trunk(&lab, "one\nlast\n");
+    member(&lab, X, &[("f", "mid\nlast\n")]);
+    member(&lab, D, &[("f", "d\nlast\n")]);
+    order_ids(&lab, &[A, P, X, D]);
+    let home = cut_and_resolve(&lab, ("f", "mid\nd\nlast\n"));
+
+    // When: P is dropped.
+    let dropped = release_ok(&lab, &home, &["drop", P, "--why", "a duplicate"]);
+
+    // Then: the conflict is the same, so `f` keeps the resolution, and
+    // nothing names it.
+    assert_kept(&lab, &dropped, ("f", "mid\nd\nlast\n"));
+}
+
+#[test]
+fn a_line_the_trunk_puts_back_and_a_member_deletes_again_counts_each_deletion() {
+    // Given: `f` is one, mid, last on the oldest trunk commit; A and P fork
+    // from it and delete one. The trunk then deletes one too, and next puts
+    // it back above mid. X and D fork from that newest commit: X deletes one
+    // again, and D, whose id sorts last, changes it to d. The plain merge
+    // leaves `"" - one + d`, and A, P and X each delete a line one at that
+    // place of its base: jj's merge, and so the rule, tells equal lines at
+    // one place apart by content alone. `f` is resolved by hand.
+    let lab = trunk_with(&[("f", "one\nmid\nlast\n")]);
+    member(&lab, A, &[("f", "mid\nlast\n")]);
+    member(&lab, P, &[("f", "mid\nlast\n")]);
+    newer_trunk(&lab, "mid\nlast\n");
+    newer_trunk(&lab, "one\nmid\nlast\n");
+    member(&lab, X, &[("f", "mid\nlast\n")]);
+    member(&lab, D, &[("f", "d\nmid\nlast\n")]);
+    order_ids(&lab, &[A, P, X, D]);
+    let home = cut_and_resolve(&lab, ("f", "d2\nmid\nlast\n"));
+
+    // When: P is dropped.
+    let dropped = release_ok(&lab, &home, &["drop", P, "--why", "a duplicate"]);
+
+    // Then: the deletion counts twice now, not three times: `f` holds the
+    // plain merge of A, X and D, and the output reports it.
+    assert_written(&lab, &dropped, &[A, X, D], "f");
+}
+
+#[test]
+fn a_dropped_duplicate_block_deletion_the_region_holds_in_part_writes_the_plain_merge() {
+    // Given: `f` is x, y, last on the older trunk commit and y, last on the
+    // newer. A and P fork from the older and delete x and y in one block.
+    // X and D fork from the newer: X deletes y, and D, whose id sorts last,
+    // changes y to z. The plain merge leaves `"" - y + z`, whose base holds
+    // y alone of the block A and P deleted. `f` is resolved by hand.
+    let lab = trunk_with(&[("f", "x\ny\nlast\n")]);
+    member(&lab, A, &[("f", "last\n")]);
+    member(&lab, P, &[("f", "last\n")]);
+    newer_trunk(&lab, "y\nlast\n");
+    member(&lab, X, &[("f", "last\n")]);
+    member(&lab, D, &[("f", "z\nlast\n")]);
+    order_ids(&lab, &[A, P, X, D]);
+    let home = cut_and_resolve(&lab, ("f", "z2\nlast\n"));
+
+    // When: P is dropped.
+    let dropped = release_ok(&lab, &home, &["drop", P, "--why", "a duplicate"]);
+
+    // Then: the deletion of y counts twice now, not three times: `f` holds
+    // the plain merge of A, X and D, and the output reports it.
+    assert_written(&lab, &dropped, &[A, X, D], "f");
+}
+
+/// The terms of a value at a path: its bases (the removes) and its sides
+/// (the adds), each sorted ([`terms_at`]).
+type Terms = (Vec<String>, Vec<String>);
+
+/// Each term of the value at `path` of `commit` in the work checkout, read
+/// in process through jj-lib with nothing materialized, after each side that
+/// equals a base cancels with it (`Merge::simplify`). A term reads as its
+/// kind and id, and a file as its executable bit too.
+fn terms_at(lab: &Lab, commit: &knives::ids::CommitId, path: &str) -> Terms {
+    use jj_lib::backend::TreeValue;
+    use jj_lib::default_backend_factories::{
+        default_backend_factories, default_working_copy_factories, default_workspace_loader_factory,
+    };
+    use jj_lib::object_id::ObjectId as _;
+    use jj_lib::repo::Repo as _;
+
+    let settings = jj_lib::settings::UserSettings::from_config_and_home_dir(
+        jj_lib::config::StackedConfig::with_defaults(),
+        None,
+    )
+    .expect("default jj settings");
+    let workspace = default_workspace_loader_factory()
+        .create(lab.work_path())
+        .expect("find the work checkout's repository")
+        .load(
+            &settings,
+            &default_backend_factories(),
+            &default_working_copy_factories(),
+        )
+        .expect("load the work checkout's workspace");
+    let repo = ready(
+        workspace
+            .repo_loader()
+            .load_at_head(Some(workspace.workspace_name())),
+    )
+    .expect("read the operation head");
+    let id = jj_lib::backend::CommitId::try_from_hex(commit.as_str()).expect("a hex commit id");
+    let tree = repo
+        .store()
+        .get_commit(&id)
+        .expect("read the commit")
+        .tree();
+    let path = jj_lib::repo_path::RepoPath::from_internal_string(path).expect("a repository path");
+    let value = ready(tree.path_value(path))
+        .expect("read the value")
+        .simplify();
+    let term = |term: &Option<TreeValue>| match term {
+        None => "absent".to_owned(),
+        Some(TreeValue::File { id, executable, .. }) => {
+            format!("file {} executable {executable}", id.hex())
+        }
+        Some(TreeValue::Symlink(id)) => format!("symlink {}", id.hex()),
+        Some(TreeValue::Tree(id)) => format!("tree {}", id.hex()),
+        Some(TreeValue::GitSubmodule(id)) => format!("submodule {}", id.hex()),
+    };
+    let sorted = |mut terms: Vec<String>| {
+        terms.sort();
+        terms
+    };
+    (
+        sorted(value.removes().map(term).collect()),
+        sorted(value.adds().map(term).collect()),
+    )
+}
+
+/// The release's terms at `path` ([`terms_at`]).
+fn release_terms(lab: &Lab, path: &str) -> Terms {
+    terms_at(lab, &commit_at(lab, RELEASE), path)
+}
+
+/// The terms at `path` of the plain merge of `parents`, as `jj new` of them
+/// holds it ([`terms_at`]), made in the work checkout as [`plain`] makes it.
+fn plain_terms(lab: &Lab, parents: &[&str], path: &str) -> Terms {
+    let mut args = vec!["new"];
+    for parent in parents {
+        args.extend(["-r", *parent]);
     }
+    jj_in(&lab.work, &args);
+    let merge = lab.jj_work_output([
+        "--ignore-working-copy",
+        "log",
+        "--no-graph",
+        "-r",
+        "@",
+        "-T",
+        "commit_id",
+    ]);
+    let terms = terms_at(lab, &knives::ids::CommitId::new(merge), path);
+    lab.jj_work(["new", "main@origin"]);
+    terms
+}
+
+/// A release of M, P, Q and D, their commit ids in that order: `x` is a
+/// file on the trunk, which P and Q each make the same symlink and D
+/// changes, so `x` conflicts between a symlink and a file; it is resolved by
+/// hand to D's file and adopted. Returns the lab and its home.
+fn symlink_resolved() -> (Lab, tempfile::TempDir) {
+    let lab = trunk_with(&[("x", "x\n")]);
+    member(&lab, M, &[("m.txt", "m\n")]);
+    for name in [P, Q] {
+        branch_on(&lab, name, "main@origin", |work| {
+            std::fs::remove_file(work.join("x")).expect("remove the file");
+            std::os::unix::fs::symlink("target", work.join("x")).expect("make a symlink");
+        });
+    }
+    member(&lab, D, &[("x", "d\n")]);
+    order_ids(&lab, &[M, P, Q, D]);
+    let (home, _consumer) = release_test_home(&lab);
+    let cut = release_ran(&lab, &home, &["cut", RELEASE]);
+    assert_eq!(conflicts_of(&lab, RELEASE), ["x"], "{cut}");
+    lab.jj_work(["restore", "--from", D, "--into", RELEASE, "x"]);
+    adopt(&lab, &home, RELEASE, "resolve x to D's file");
+    (lab, home)
+}
+
+#[test]
+fn a_dropped_duplicate_symlink_writes_the_plain_merge() {
+    // Given: `x` resolved by hand to D's file, where P and Q both make it
+    // the same symlink.
+    let (lab, home) = symlink_resolved();
+
+    // When: Q is dropped.
+    let dropped = release_ok(&lab, &home, &["drop", Q, "--why", "a duplicate"]);
+
+    // Then: the symlink counts once now, not twice: `x` holds the conflict
+    // of the plain merge of M, P and D, and the output reports it.
+    assert_eq!(conflicts_of(&lab, RELEASE), ["x"], "{dropped}");
+    let expected = plain_terms(&lab, &[M, P, D], "x");
+    assert!(!expected.0.is_empty(), "the plain merge leaves no conflict");
+    assert_eq!(release_terms(&lab, "x"), expected, "{dropped}");
+    assert!(dropped.contains(&written_line("x", true)), "{dropped}");
+}
+
+#[test]
+fn a_drop_beside_a_symlink_conflict_keeps_the_resolution() {
+    // Given (a control): `x` resolved by hand to D's file, where P and Q
+    // both make it the same symlink.
+    let (lab, home) = symlink_resolved();
+
+    // When: M, which leaves `x` as the trunk has it, is dropped.
+    let dropped = release_ok(&lab, &home, &["drop", M, "--why", "not ready"]);
+
+    // Then: the conflict is the same, so `x` keeps the resolution, and
+    // nothing names it.
+    assert_kept(&lab, &dropped, ("x", "d\n"));
+}
+
+/// A member branch forked from the fork's trunk that writes `run.sh` as
+/// `content` and makes it executable.
+fn executable_member(lab: &Lab, name: &str, content: &str) {
+    branch_on(lab, name, "main@origin", |work| {
+        std::fs::write(work.join("run.sh"), content).expect("write run.sh");
+        jj_in(work, &["file", "chmod", "x", "run.sh"]);
+    });
+}
+
+/// Whether `run.sh` is executable in the release, where it holds no
+/// conflict.
+fn run_sh_executable(lab: &Lab) -> bool {
+    let listed = lab.jj_work_output([
+        "--ignore-working-copy",
+        "file",
+        "list",
+        "-r",
+        RELEASE,
+        "-T",
+        "executable",
+        "root:run.sh",
+    ]);
+    listed == "true"
+}
+
+#[test]
+fn an_advance_that_only_makes_the_file_executable_writes_the_plain_merge() {
+    // Given: `run.sh` is x on the trunk, a for A and d for D, M's commit
+    // id first and D's last: `run.sh` conflicts, and is resolved by hand.
+    let lab = trunk_with(&[("run.sh", "x\n")]);
+    member(&lab, M, &[("m.txt", "m\n")]);
+    member(&lab, A, &[("run.sh", "a\n")]);
+    member(&lab, D, &[("run.sh", "d\n")]);
+    order_ids(&lab, &[M, A, D]);
+    let home = cut_and_resolve(&lab, ("run.sh", "ad\n"));
+    assert!(!run_sh_executable(&lab));
+
+    // When: A is advanced to a commit that only makes `run.sh` executable,
+    // its id in A's place.
+    lab.jj_work(["new", A, "-m", "follow-up"]);
+    lab.jj_work(["file", "chmod", "x", "run.sh"]);
+    lab.jj_work(["bookmark", "set", A, "-r", "@"]);
+    lab.jj_work(["new", "main@origin"]);
+    ids_in_slots(&lab, &[None, Some(A), None]);
+    let advanced = release_ok(&lab, &home, &["advance", A]);
+
+    // Then: the conflict's text is the same, but it now makes the file
+    // executable: `run.sh` holds the plain merge of M, A and D, each term
+    // with the executable bit the plain merge gives it, and the output
+    // reports it.
+    assert_written(&lab, &advanced, &[M, A, D], "run.sh");
+    let expected = plain_terms(&lab, &[M, A, D], "run.sh");
+    assert!(
+        expected
+            .1
+            .iter()
+            .any(|side| side.ends_with("executable true")),
+        "fixture: A's side is executable: {expected:?}"
+    );
+    assert_eq!(release_terms(&lab, "run.sh"), expected, "{advanced}");
+}
+
+#[test]
+fn a_reword_that_reorders_executable_sides_keeps_the_resolution() {
+    // Given: `run.sh` is x on the trunk; A and P each write a and make it
+    // executable, and D writes d, its id after A's and P's, so jj joins A's
+    // and P's sides first. `run.sh` conflicts, and is resolved by hand,
+    // executable as the merge makes it; then D rebuilt with the same tree,
+    // its new commit id before all of theirs.
+    let lab = trunk_with(&[("run.sh", "x\n")]);
+    member(&lab, M, &[("m.txt", "m\n")]);
+    executable_member(&lab, A, "a\n");
+    executable_member(&lab, P, "a\n");
+    member(&lab, D, &[("run.sh", "d\n")]);
+    ids_in_slots(&lab, &[None, Some(M), Some(A), Some(P), Some(D)]);
+    let home = cut_and_resolve(&lab, ("run.sh", "ad\n"));
+    assert!(run_sh_executable(&lab));
+    rebuild(&lab, D);
+    ids_in_slots(&lab, &[Some(D), None, None, None, None]);
+
+    // When: D is advanced to its rebuilt commit, which the advance writes.
+    let advanced = release_ok(&lab, &home, &["advance", D]);
+    assert!(
+        advanced.contains(&format!("parent(s): advanced {D}")),
+        "the advance wrote nothing: {advanced}"
+    );
+
+    // Then: the text, its sides' counts and the executable bit the merge
+    // resolves to are the same, so `run.sh` keeps the resolution, and
+    // nothing names it.
+    assert_kept(&lab, &advanced, ("run.sh", "ad\n"));
+    assert!(run_sh_executable(&lab), "{advanced}");
+}
+
+/// A release of M, A, P, Q, X, Y and D, their commit ids in that order,
+/// cut across two trunk commits: `f` is p1, p2 on the first and p1, sep, p2
+/// on the second. M, which writes a file of its own, and A, which adds end
+/// after p2, fork from the first. P and Q change p1 to a1, D changes it to
+/// d1, X changes p2 to x2 and Y changes it to y2, all from the second. A's
+/// `f` lacks sep, the line between the plain merge's two conflicts, at p1
+/// and at p2; both are resolved by hand and adopted. Returns the lab and its
+/// home.
+fn two_regions_resolved() -> (Lab, tempfile::TempDir) {
+    let lab = trunk_with(&[("f", "p1\np2\n")]);
+    member(&lab, M, &[("m.txt", "m\n")]);
+    member(&lab, A, &[("f", "p1\np2\nend\n")]);
+    newer_trunk(&lab, "p1\nsep\np2\n");
+    member(&lab, P, &[("f", "a1\nsep\np2\n")]);
+    member(&lab, Q, &[("f", "a1\nsep\np2\n")]);
+    member(&lab, D, &[("f", "d1\nsep\np2\n")]);
+    member(&lab, X, &[("f", "p1\nsep\nx2\n")]);
+    member(&lab, Y, &[("f", "p1\nsep\ny2\n")]);
+    let order = [M, A, P, Q, X, Y, D];
+    order_ids(&lab, &order);
+    let merged = plain(&lab, &order, "f");
+    assert_eq!(hunks(&merged).len(), 2, "{merged}");
+    assert!(merged.contains("\nsep\n"), "{merged}");
+    let home = cut_and_resolve(&lab, ("f", "a1d1\nsep\np2\nend\nx2y2\n"));
+    (lab, home)
+}
+
+#[test]
+fn a_dropped_duplicate_in_one_of_two_regions_writes_the_plain_merge() {
+    // Given: `f` with two conflicts, resolved by hand, where P and Q both
+    // write a1 in the first.
+    let (lab, home) = two_regions_resolved();
+
+    // When: Q is dropped.
+    let dropped = release_ok(&lab, &home, &["drop", Q, "--why", "a duplicate"]);
+
+    // Then: a1 counts once now, not twice: `f` holds the plain merge of the
+    // rest, and the output reports it.
+    assert_written(&lab, &dropped, &[M, A, P, X, Y, D], "f");
+}
+
+#[test]
+fn a_drop_beside_two_regions_keeps_the_resolution() {
+    // Given (a control): `f` with two conflicts, resolved by hand.
+    let (lab, home) = two_regions_resolved();
+
+    // When: M, which leaves `f` as its trunk commit has it, is dropped.
+    let dropped = release_ok(&lab, &home, &["drop", M, "--why", "not ready"]);
+
+    // Then: both conflicts are the same, so `f` keeps the resolution, and
+    // nothing names it.
+    assert_kept(&lab, &dropped, ("f", "a1d1\nsep\np2\nend\nx2y2\n"));
+}
+
+#[test]
+fn an_unrelated_drop_on_the_newer_trunk_keeps_the_resolution() {
+    // Given (a control): `f` is 4, 5 on the older trunk commit and 4', 5 on
+    // the newer. M, which writes a file of its own, and A, which changes 5
+    // to 5a, fork from the older; X, which writes a file of its own, and D,
+    // which changes 5 to 5d, fork from the newer; their ids sort M, X, A, D.
+    // The plain merge leaves `4' 5d - 4 5 + 4 5a`, its sides in another
+    // order without X; `f` is resolved by hand.
+    let lab = trunk_with(&[("f", "4\n5\n")]);
+    member(&lab, M, &[("m.txt", "m\n")]);
+    member(&lab, A, &[("f", "4\n5a\n")]);
+    newer_trunk(&lab, "4'\n5\n");
+    member(&lab, X, &[("x.txt", "x\n")]);
+    member(&lab, D, &[("f", "4'\n5d\n")]);
+    order_ids(&lab, &[M, X, A, D]);
+    let home = cut_and_resolve(&lab, ("f", "4'\n5ad\n"));
+
+    // When: X is dropped.
+    let dropped = release_ok(&lab, &home, &["drop", X, "--why", "not ready"]);
+
+    // Then: the conflict is the same, and the trunk's 4' is no member's, so
+    // `f` keeps the resolution, and nothing names it.
+    assert_kept(&lab, &dropped, ("f", "4'\n5ad\n"));
+}
+
+#[test]
+fn an_unrelated_drop_across_the_trunks_threshold_keeps_the_resolution() {
+    // Given (a control): `f` is x on the older trunk commit and a on the
+    // newer. A and F fork from the older: A writes a, as the newer trunk
+    // does, and F writes d. D and X fork from the newer and write files of
+    // their own. Their ids sort A, D, X, F: the plain merge leaves `a - x +
+    // d`. `f` is resolved by hand.
+    let lab = trunk_with(&[("f", "x\n")]);
+    member(&lab, A, &[("f", "a\n")]);
+    member(&lab, F, &[("f", "d\n")]);
+    newer_trunk(&lab, "a\n");
+    member(&lab, D, &[("d.txt", "d\n")]);
+    member(&lab, X, &[("x.txt", "x\n")]);
+    order_ids(&lab, &[A, D, X, F]);
+    let home = cut_and_resolve(&lab, ("f", "ad\n"));
+
+    // When: X is dropped.
+    let dropped = release_ok(&lab, &home, &["drop", X, "--why", "not ready"]);
+
+    // Then: the conflict is the same, and the trunk's a counts as A's
+    // alone in both merges, so `f` keeps the resolution, and nothing names
+    // it.
+    assert_kept(&lab, &dropped, ("f", "ad\n"));
+}
+
+#[test]
+fn a_drop_beside_a_trunk_change_one_member_carries_keeps_the_resolution() {
+    // Given (a control): `f` is x on the older trunk commit and a on the
+    // newer, which the release reads as its trunk. A and F fork from the
+    // older: A writes a, as the newer trunk does, and F writes d. D forks
+    // from the newer and writes a file of its own, so the trunk's a reaches
+    // the release through D alone, and no other member's history holds the
+    // newer trunk. Their ids sort A, D, F: the plain merge leaves `a - x +
+    // d`. `f` is resolved by hand.
+    let lab = trunk_with(&[("f", "x\n")]);
+    member(&lab, A, &[("f", "a\n")]);
+    member(&lab, F, &[("f", "d\n")]);
+    newer_trunk(&lab, "a\n");
+    member(&lab, D, &[("d.txt", "d\n")]);
+    order_ids(&lab, &[A, D, F]);
+    let home = cut_and_resolve(&lab, ("f", "ad\n"));
+
+    // When: A is dropped.
+    let dropped = release_ok(&lab, &home, &["drop", A, "--why", "landed"]);
+
+    // Then: the trunk's a, which D carries, is no member's, so a counts as
+    // A's alone before the drop and as nobody's after it. One member and
+    // none compare equal, so `f` keeps the resolution, and nothing names it.
+    // Read without the trunk, D would count too, two members then one, and
+    // the edit would write the plain merge.
+    assert_kept(&lab, &dropped, ("f", "ad\n"));
+}
+
+/// A release of P, N, Q and D, their commit ids in `order`: `f` is y, z on
+/// the trunk; P and Q each change y to a, N, built on P, changes z to z2,
+/// and D changes y to x: `f` conflicts at its first line, and is resolved by
+/// hand and adopted. Returns the lab and its home.
+fn stacked_resolved(order: &[&str]) -> (Lab, tempfile::TempDir) {
+    let lab = trunk_with(&[("f", "y\nz\n")]);
+    member(&lab, P, &[("f", "a\nz\n")]);
+    member_on(&lab, N, P, &[("f", "a\nz2\n")]);
+    member(&lab, Q, &[("f", "a\nz\n")]);
+    member(&lab, D, &[("f", "x\nz\n")]);
+    order_ids(&lab, order);
+    let home = cut_and_resolve(&lab, ("f", "ax\nz2\n"));
+    (lab, home)
+}
+
+/// The drop of Q from [`stacked_resolved`] in `order`, which must write the
+/// plain merge.
+fn drop_of_q_writes_the_stacked_plain_merge(order: &[&str]) {
+    // Given: `f` resolved by hand, where P, N on top of it, and Q all hold
+    // a.
+    let (lab, home) = stacked_resolved(order);
+
+    // When: Q is dropped.
+    let dropped = release_ok(&lab, &home, &["drop", Q, "--why", "a duplicate"]);
+
+    // Then: a, which P wrote and N keeps, counts once now, not twice: `f`
+    // holds the plain merge of P, N and D, and the output reports it.
+    assert_written(&lab, &dropped, &[P, N, D], "f");
+}
+
+#[test]
+fn a_dropped_duplicate_of_a_stacked_side_writes_the_plain_merge_with_n_first() {
+    // N's commit id first, then P's, Q's and D's.
+    drop_of_q_writes_the_stacked_plain_merge(&[N, P, Q, D]);
+}
+
+#[test]
+fn a_dropped_duplicate_of_a_stacked_side_writes_the_plain_merge_with_p_first() {
+    // P's commit id first, then N's, Q's and D's.
+    drop_of_q_writes_the_stacked_plain_merge(&[P, N, Q, D]);
+}
+
+#[test]
+fn a_dropped_duplicate_of_a_stacked_side_writes_the_plain_merge_with_n_after_q() {
+    // P's commit id first, then Q's, N's and D's.
+    drop_of_q_writes_the_stacked_plain_merge(&[P, Q, N, D]);
+}
+
+#[test]
+fn an_advance_of_a_member_under_a_stacked_one_keeps_the_resolution() {
+    // Given: `f` resolved by hand, where P, N on top of it, and Q all hold
+    // a; then a commit P2 on P's branch that adds a file, its id in P's
+    // place, and N left on P.
+    let (lab, home) = stacked_resolved(&[P, N, Q, D]);
+    extend_branch(&lab, P, "p2.txt", "p2\n");
+    ids_in_slots(&lab, &[Some(P), None, None, None]);
+
+    // When: P is advanced to P2.
+    let advanced = release_ok(&lab, &home, &["advance", P]);
+
+    // Then: a still counts as P's and Q's, so `f` keeps the resolution, and
+    // nothing names it.
+    assert_kept(&lab, &advanced, ("f", "ax\nz2\n"));
+}
+
+#[test]
+fn a_rebuild_of_a_member_under_a_stacked_one_keeps_the_resolution() {
+    // Given (a control): `f` is y on the trunk; P and Q each change it to a,
+    // N, built on P, changes only another file, and D changes `f` to x: `f`
+    // conflicts, and is resolved by hand. Then P rebuilt with the same tree,
+    // and N left on the old P: the rebuilt P is no descendant of the old
+    // one, so only the edit's own record says the two are one member.
+    let lab = trunk_with(&[("f", "y\n")]);
+    member(&lab, P, &[("f", "a\n")]);
+    member_on(&lab, N, P, &[("n.txt", "n\n")]);
+    member(&lab, Q, &[("f", "a\n")]);
+    member(&lab, D, &[("f", "x\n")]);
+    order_ids(&lab, &[P, N, Q, D]);
+    let home = cut_and_resolve(&lab, ("f", "ax\n"));
+    rebuild(&lab, P);
+
+    // When: P is advanced to its rebuilt commit, which the advance writes.
+    let advanced = release_ok(&lab, &home, &["advance", P]);
+    assert!(
+        advanced.contains(&format!("parent(s): advanced {P}")),
+        "the advance wrote nothing: {advanced}"
+    );
+
+    // Then: a counts as P's, through the rebuilt P and through N, and as
+    // Q's, as before: two members, so `f` keeps the resolution, and nothing
+    // names it.
+    assert_kept(&lab, &advanced, ("f", "ax\n"));
+}
+
+#[test]
+fn a_drop_of_a_member_a_stacked_member_carries_keeps_the_resolution() {
+    // Given: `f` resolved by hand, where P, N on top of it, and Q all hold
+    // a.
+    let (lab, home) = stacked_resolved(&[P, N, Q, D]);
+
+    // When: P is dropped, which N still carries.
+    let dropped = release_ok(&lab, &home, &["drop", P, "--why", "N carries it"]);
+
+    // Then: a still counts as P's, through N, and Q's, so `f` keeps the
+    // resolution, and nothing names it.
+    assert_kept(&lab, &dropped, ("f", "ax\nz2\n"));
+}
+
+#[test]
+fn a_drop_of_a_member_two_stacked_members_carry_keeps_the_resolution() {
+    // Given: `f` is y, z on the trunk; P and Q each change y to a, N1 and
+    // N2, each built on P, write files of their own, and D, whose id sorts
+    // last, changes y to x: `f` conflicts, and is resolved by hand.
+    let lab = trunk_with(&[("f", "y\nz\n")]);
+    member(&lab, P, &[("f", "a\nz\n")]);
+    member_on(&lab, N1, P, &[("n1.txt", "n1\n")]);
+    member_on(&lab, N2, P, &[("n2.txt", "n2\n")]);
+    member(&lab, Q, &[("f", "a\nz\n")]);
+    member(&lab, D, &[("f", "x\nz\n")]);
+    order_ids(&lab, &[P, N1, N2, Q, D]);
+    let home = cut_and_resolve(&lab, ("f", "ax\nz\n"));
+
+    // When: P is dropped, which N1 and N2 both still carry.
+    let dropped = release_ok(&lab, &home, &["drop", P, "--why", "N1 and N2 carry it"]);
+
+    // Then: a still counts as P's once, through N1 and N2, and as Q's, so
+    // `f` keeps the resolution, and nothing names it.
+    assert_kept(&lab, &dropped, ("f", "ax\nz\n"));
+}
+
+#[test]
+fn an_advance_whose_merge_resolves_the_path_writes_it() {
+    // Given: `f` is x on the trunk, a for A and d for D, M's commit id first
+    // and D's last: `f` conflicts, and is resolved by hand to ad; then a
+    // commit D2 on D's branch that writes a, as A does, its id in D's place.
+    let lab = trunk_with(&[("f", "x\n")]);
+    member(&lab, M, &[("m.txt", "m\n")]);
+    member(&lab, A, &[("f", "a\n")]);
+    member(&lab, D, &[("f", "d\n")]);
+    order_ids(&lab, &[M, A, D]);
+    let home = cut_and_resolve(&lab, ("f", "ad\n"));
+    extend_branch(&lab, D, "f", "a\n");
+    ids_in_slots(&lab, &[None, None, Some(D)]);
+
+    // When: D is advanced to D2, with the reason for the loss of D's line.
+    let advanced = release_ok(
+        &lab,
+        &home,
+        &["advance", D, "--allow-loss", "D2 takes A's line"],
+    );
+
+    // Then: the plain merge of M, A and D2 resolves `f` to a: `f` holds a,
+    // and the output names it.
+    assert!(conflicts_of(&lab, RELEASE).is_empty(), "{advanced}");
+    assert_eq!(show(&lab, "f"), plain(&lab, &[M, A, D], "f"), "{advanced}");
+    assert_eq!(show(&lab, "f"), "a\n", "{advanced}");
+    assert!(advanced.contains(&written_line("f", false)), "{advanced}");
+}
+
+#[test]
+fn an_include_that_adds_a_conflict_region_writes_the_plain_merge() {
+    // Given: `f` is one, sep, two on the trunk; A changes one to a, and D,
+    // whose id sorts last, changes one to d and two to dtwo: `f` conflicts
+    // at one, and is resolved by hand; then G, which changes two to g.
+    let lab = trunk_with(&[("f", "one\nsep\ntwo\n")]);
+    member(&lab, M, &[("m.txt", "m\n")]);
+    member(&lab, A, &[("f", "a\nsep\ntwo\n")]);
+    member(&lab, D, &[("f", "d\nsep\ndtwo\n")]);
+    order_ids(&lab, &[M, A, D]);
+    let home = cut_and_resolve(&lab, ("f", "ad\nsep\ndtwo\n"));
+    member(&lab, G, &[("f", "one\nsep\ng\n")]);
+
+    // When: G is included.
+    let included = release_ok(&lab, &home, &["include", G]);
+
+    // Then: the plain merge of M, A, D and G leaves a second conflict, at
+    // two: `f` holds that merge, and the output reports it.
+    assert_eq!(hunks(&plain(&lab, &[M, A, D, G], "f")).len(), 2);
+    assert_written(&lab, &included, &[M, A, D, G], "f");
+}
+
+#[test]
+fn a_member_that_makes_a_directory_a_file_writes_the_plain_merge_there_once() {
+    // Given: the trunk holds `dir/a` and `dir/b`, each x; A writes a in
+    // both, and D, whose id sorts last, writes d in both: both conflict,
+    // and both are resolved by hand to the same text; then K, which removes
+    // `dir` and writes a file `dir` in its place.
+    let lab = trunk_with(&[("dir/a", "x\n"), ("dir/b", "x\n")]);
+    member(&lab, M, &[("m.txt", "m\n")]);
+    member(&lab, A, &[("dir/a", "a\n"), ("dir/b", "a\n")]);
+    member(&lab, D, &[("dir/a", "d\n"), ("dir/b", "d\n")]);
+    order_ids(&lab, &[M, A, D]);
+    let (home, _consumer) = release_test_home(&lab);
+    let cut = release_ran(&lab, &home, &["cut", RELEASE]);
+    assert_eq!(conflicts_of(&lab, RELEASE), ["dir/a", "dir/b"], "{cut}");
+    edit_by_hand(&lab, RELEASE, &[("dir/a", "ad\n"), ("dir/b", "ad\n")]);
+    adopt(&lab, &home, RELEASE, "resolve dir by hand");
+    branch_on(&lab, K, "main@origin", |work| {
+        std::fs::remove_dir_all(work.join("dir")).expect("remove dir");
+        std::fs::write(work.join("dir"), "k\n").expect("write the file dir");
+    });
+
+    // When: K is included.
+    let included = release_ok(&lab, &home, &["include", K]);
+
+    // Then: the plain merge of M, A, D and K conflicts at `dir`, between
+    // the directory and K's file: the release holds that conflict, and the
+    // output names `dir` once and neither file under it.
+    assert_eq!(conflicts_of(&lab, RELEASE), ["dir"], "{included}");
+    let expected = plain_terms(&lab, &[M, A, D, K], "dir");
+    assert!(!expected.0.is_empty(), "the plain merge leaves no conflict");
+    assert_eq!(release_terms(&lab, "dir"), expected, "{included}");
+    assert_eq!(
+        included.matches(&written_line("dir", true)).count(),
+        1,
+        "{included}"
+    );
+    for child in ["dir/a", "dir/b"] {
+        assert!(!included.contains(&written_prefix(child)), "{included}");
+    }
+}
+
+#[test]
+fn an_include_beside_the_conflict_sorting_after_its_sides_keeps_the_resolution() {
+    // Given: K14 6's shape, `f` resolved to D's version after `include A`
+    // and adopted, with the commit ids pinned: M's and D's first, A's next,
+    // and last that of P, which changes line 30 of `f`, with unchanged
+    // lines between it and the conflict.
+    let lab = trunk_with(&[("f", &f_with(&[]))]);
+    member(&lab, M, &[("m.txt", "m\n")]);
+    member(&lab, D, &[("f", &d_f())]);
+    ids_in_slots(&lab, &[Some(M), Some(D), None, None]);
+    let (home, _consumer) = release_test_home(&lab);
+    release_ran(&lab, &home, &["cut", RELEASE]);
+    member(&lab, A, &[("f", &a_f())]);
+    member(&lab, P, &[("f", &f_with(&[(30, "extra ()")]))]);
+    ids_in_slots(&lab, &[None, None, Some(A), Some(P)]);
+    release_ok(&lab, &home, &["include", A]);
+    assert_eq!(conflicts_of(&lab, RELEASE), ["f"]);
+    lab.jj_work(["restore", "--from", D, "--into", RELEASE, "f"]);
+    adopt(&lab, &home, RELEASE, "resolve f");
+
+    // When: P is included.
+    let included = release_ok(&lab, &home, &["include", P]);
+
+    // Then: `f` keeps the resolution with P's line, and nothing names it.
+    let resolved = f_with(&[(5, "compare_fix ()"), (6, "d809_only ()"), (30, "extra ()")]);
+    assert_kept(&lab, &included, ("f", &resolved));
+
+    // When: A is advanced to a commit that also changes line 10, its id in
+    // A's place.
+    extend_branch(
+        &lab,
+        A,
+        "f",
+        &f_with(&[(5, "compare_fix ()"), (10, "compare_more ()")]),
+    );
+    ids_in_slots(&lab, &[None, None, Some(A), None]);
+    let advanced = release_ok(&lab, &home, &["advance", A]);
+
+    // Then: `f` keeps the resolution with that line too.
+    let resolved = f_with(&[
+        (5, "compare_fix ()"),
+        (6, "d809_only ()"),
+        (10, "compare_more ()"),
+        (30, "extra ()"),
+    ]);
+    assert_kept(&lab, &advanced, ("f", &resolved));
 }
 
 #[test]

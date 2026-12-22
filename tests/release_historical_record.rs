@@ -449,7 +449,7 @@ fn extra_event(
     let supplied: Vec<_> = members.iter().map(|member| (*member).clone()).collect();
     assert_eq!(actual, supplied, "fixture record must keep true parents");
     let mut event = original.clone();
-    event.ts = stamp.to_owned();
+    stamp.clone_into(&mut event.ts);
     event.evidence = std::iter::once(commit.to_string())
         .chain(members.iter().map(ToString::to_string))
         .collect();
@@ -663,7 +663,7 @@ fn historical_wrong_predecessor_members_parents_tree_and_publication_refuse() {
         .find(|entry| entry.kind == Kind::Note && entry.evidence.contains(&history.p1.to_string()))
         .expect("P1 publication");
     let mut unpublished = note.clone();
-    unpublished.text = "not publication evidence".to_owned();
+    "not publication evidence".clone_into(&mut unpublished.text);
     replace_event(&history.home, note, &unpublished);
     history.untouched(&history.args());
     replace_event(&history.home, &unpublished, note);
@@ -1582,7 +1582,7 @@ fn historical_a_short_newer_write_is_read_by_its_full_id() {
     publication(&history.lab, &history.home, &subject);
     let tree = git_tree(&history.lab, &subject);
     let mut short = recorded.clone();
-    short.evidence[0] = history.p2.short().to_owned();
+    history.p2.short().clone_into(&mut short.evidence[0]);
     replace_event(&history.home, &recorded, &short);
     let output = history.untouched(&[
         "cut",
@@ -1678,7 +1678,7 @@ fn historical_changed_evidence_between_passes_keeps_only_the_retention_ref() {
         .find(|entry| entry.kind == Kind::Note && entry.evidence.contains(&history.p2.to_string()))
         .expect("P2 publication note");
     let mut changed = note.clone();
-    changed.text = "publication evidence withdrawn in the fixture".to_owned();
+    "publication evidence withdrawn in the fixture".clone_into(&mut changed.text);
     replace_event(&history.home, note, &changed);
     let after_change = ledger_entries(&history.home);
     let output = holding.release(child);
@@ -1924,7 +1924,7 @@ fn historical_withdrawn_and_other_subject_records_cannot_pin() {
             let mut withdrawal = first;
             withdrawal.kind = Kind::Event;
             withdrawal.historical = None;
-            withdrawal.ts = "2099-01-02T00:00:00Z".to_owned();
+            "2099-01-02T00:00:00Z".clone_into(&mut withdrawal.ts);
             withdrawal.evidence = vec![target.to_string(), history.p2.to_string()];
             withdrawal.parents.clear();
             withdrawal.text = knives::release_model::withdrawal_text(
@@ -2908,7 +2908,7 @@ fn historical_a_withdrawn_predecessor_is_not_recorded_again_by_evidence() {
         .into_iter()
         .find(|entry| entry.kind == Kind::Event)
         .expect("ordinary recorded write");
-    withdrawal.ts = "2099-01-01T00:00:00Z".to_owned();
+    "2099-01-01T00:00:00Z".clone_into(&mut withdrawal.ts);
     withdrawal.evidence = vec![history.p1.to_string(), history.p2.to_string()];
     withdrawal.parents.clear();
     withdrawal.fix_files.clear();

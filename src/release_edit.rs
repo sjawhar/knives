@@ -149,6 +149,11 @@ struct ReleaseInHand {
     /// Where the trunk sits, upstream and locally. The trunk is not a feature
     /// branch, so neither position is ever a member.
     trunk_tips: Vec<knives::ids::CommitId>,
+    /// The upstream trunk commit ([`knives::config::RepoEntry::trunk_ref`])
+    /// the members are read against ([`release::members_base`]): history no
+    /// member wrote, which spec R11's rule reads too
+    /// ([`knives::jj::EditRecord::trunk`]).
+    trunk: knives::ids::CommitId,
 }
 
 impl ReleaseInHand {
@@ -189,6 +194,7 @@ impl ReleaseInHand {
             inherited_predecessor: reading.inherited_predecessor,
             writes,
             trunk_tips,
+            trunk,
         })
     }
 
@@ -1014,7 +1020,11 @@ fn apply_edit(
         earlier: release.writes.commits(),
         operation: &operation,
     };
-    let mut candidate = knives::jj::edit_candidate(&fork.checkout.path, &write)?;
+    let record = knives::jj::EditRecord {
+        brought: &done.brought,
+        trunk: Some(&release.trunk),
+    };
+    let mut candidate = knives::jj::edit_candidate(&fork.checkout.path, &write, record)?;
     let (mut losses, mut bases) = edit_losses(context, &candidate, (&provenance, &done.brought))?;
     // An advance loses the lines of each old tip that it replaces with a tip
     // built on it that the candidate lacks, beside R11's count of the new

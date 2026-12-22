@@ -994,9 +994,8 @@ pub fn jj<const N: usize>(directory: &Path, args: [&str; N]) {
     assert!(status.success(), "jj command failed");
 }
 
-/// `future`'s output: jj-lib's futures over a local repository are ready on
-/// their first polls, so a test drives them without an executor.
-fn ready<F: Future>(future: F) -> F::Output {
+/// Drives a jj-lib future for a local test repository without an executor.
+pub fn ready<F: Future>(future: F) -> F::Output {
     let mut future = std::pin::pin!(future);
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
     loop {

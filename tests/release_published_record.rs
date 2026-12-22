@@ -11259,8 +11259,12 @@ fn adopt_reference_read_does_not_use_the_cut_only_fix_proof() {
         earlier: &[],
         operation: "fixture edit",
     };
-    let edit =
-        jj::edit_candidate(history.lab.work_path(), &write).expect("construct edit candidate");
+    let record = jj::EditRecord {
+        brought: &[],
+        trunk: None,
+    };
+    let edit = jj::edit_candidate(history.lab.work_path(), &write, record)
+        .expect("construct edit candidate");
     assert!(
         edit.same_path_value(&repo, &history.cut, input.0)
             .expect("read edit file")
