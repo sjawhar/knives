@@ -1171,8 +1171,9 @@ fn sibling_change_left_out(
     Ok(false)
 }
 
-/// A directory side can carry the authored edit while also changing
-/// independent text. Reapplying the edit to that side must leave it unchanged.
+/// A side carries the authored edit if it keeps the changed lines and does
+/// not refill its deletion gaps. Compare both diffs in authored coordinates:
+/// a three-way hunk can join two adjacent edits even when one carries the other.
 fn carries_sibling_edit(
     store: &jj_lib::store::Store,
     path: &RepoPath,
@@ -1205,6 +1206,11 @@ fn carries_sibling_edit(
     let Some(authored_text) = regular_file_content(store, path, authored)? else {
         return Ok(false);
     };
+    let edited = ContentDiff::by_line([authored_text.as_slice(), old_text.as_slice()])
+        .hunk_ranges()
+        .filter(|hunk| hunk.kind == DiffHunkKind::Different)
+        .map(|hunk| hunk.ranges[0].clone())
+        .collect::<Vec<_>>();
     for side in sides {
         let Some(TreeValue::File { id, executable, .. }) = side else {
             continue;
@@ -1217,12 +1223,25 @@ fn carries_sibling_edit(
         else {
             continue;
         };
-        let terms = Merge::from_removes_adds(
-            [old_text.as_slice()],
-            [authored_text.as_slice(), side_text.as_slice()],
-        );
-        if matches!(merge_hunks(&terms, store.merge_options()), MergeResult::Resolved(text) if text == side_text)
-        {
+        let overwrites_edit =
+            ContentDiff::by_line([authored_text.as_slice(), side_text.as_slice()])
+                .hunk_ranges()
+                .filter(|hunk| hunk.kind == DiffHunkKind::Different)
+                .any(|hunk| {
+                    let changed = &hunk.ranges[0];
+                    let first = edited.partition_point(|authored| authored.end < changed.start);
+                    edited[first..]
+                        .iter()
+                        .take_while(|authored| authored.start <= changed.end)
+                        .any(|authored| {
+                            if authored.is_empty() || changed.is_empty() {
+                                authored.start <= changed.end && changed.start <= authored.end
+                            } else {
+                                authored.start < changed.end && changed.start < authored.end
+                            }
+                        })
+                });
+        if !overwrites_edit {
             return Ok(true);
         }
     }

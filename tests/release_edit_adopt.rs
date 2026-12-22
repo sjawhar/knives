@@ -2094,13 +2094,26 @@ fn a_promoted_directory_conflict_reports_the_hand_edit_to_a_clean_sibling() {
 
 #[test]
 fn a_promoted_directory_reports_no_loss_for_a_carried_sibling_edit() {
-    let lab = trunk_with(&[("dir/a", "x\n"), ("dir/c", "x\nanchor\ny\n")]);
+    assert_promoted_directory_carries_sibling_edit(
+        "x\nanchor\ny\n",
+        "hand\nanchor\ny\n",
+        "hand\nanchor\nz\n",
+    );
+}
+
+#[test]
+fn a_promoted_directory_carries_a_sibling_edit_next_to_another_change() {
+    assert_promoted_directory_carries_sibling_edit("x\ny\n", "hand\ny\n", "hand\nz\n");
+}
+
+fn assert_promoted_directory_carries_sibling_edit(base: &str, authored: &str, carried: &str) {
+    let lab = trunk_with(&[("dir/a", "x\n"), ("dir/c", base)]);
     member(&lab, A, &[("dir/a", "a\n")]);
     member(&lab, D, &[("dir/a", "d\n")]);
     let home = cut_and_resolve(&lab, ("dir/a", "ad\n"));
-    edit_by_hand(&lab, RELEASE, &[("dir/c", "hand\nanchor\ny\n")]);
+    edit_by_hand(&lab, RELEASE, &[("dir/c", authored)]);
     adopt(&lab, &home, RELEASE, "edit a clean sibling");
-    extend_branch(&lab, A, "dir/c", "hand\nanchor\nz\n");
+    extend_branch(&lab, A, "dir/c", carried);
     lab.jj_work(["new", D, "-m", "replace the directory with a file"]);
     std::fs::remove_dir_all(lab.work.join("dir")).expect("remove dir");
     std::fs::write(lab.work.join("dir"), "d\n").expect("write the file dir");
