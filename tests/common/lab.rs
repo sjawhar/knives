@@ -1156,7 +1156,7 @@ pub fn git_set_remote_url(root: &Path, name: &str, url: &str) {
     git(root, "main", ["remote", "set-url", name, url]);
 }
 
-/// `jj workspace add --name name path` from `checkout`.
+/// Adds a fixture workspace on the source working copy's parents.
 pub fn jj_workspace_add(checkout: &Path, name: &str, path: &Path) {
     jj(
         checkout,
@@ -1165,6 +1165,8 @@ pub fn jj_workspace_add(checkout: &Path, name: &str, path: &Path) {
             "add",
             "--name",
             name,
+            "-r",
+            "@-",
             path.to_str().expect("utf-8"),
         ],
     );
