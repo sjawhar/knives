@@ -66,9 +66,8 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
-use jj_lib::files::{MergeResult, merge_hunks};
+use jj_lib::files::{MergeOptions, MergeResult, merge_hunks};
 use jj_lib::merge::Merge;
-use jj_lib::tree_merge::MergeOptions;
 
 /// Whether a path is a release log whose conflicts this module may resolve.
 ///
@@ -959,9 +958,8 @@ fn is_line_run(target: &[u8], text: &[u8]) -> bool {
     reason = "crate-visible test helpers are consumed from sibling test modules"
 )]
 pub(crate) mod test_support {
-    use jj_lib::files::FileMergeHunkLevel;
+    use jj_lib::files::{FileMergeHunkLevel, MergeOptions};
     use jj_lib::merge::SameChange;
-    use jj_lib::tree_merge::MergeOptions;
 
     /// jj's own defaults for `merge.hunk-level` and `merge.same-change`,
     /// which is what a repository hands the caller unless it was configured

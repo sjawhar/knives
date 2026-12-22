@@ -71,9 +71,9 @@ pub fn branch_key(claim: &Claim) -> String {
     format!("{}\x1f{}", claim.repo, claim.branch)
 }
 
-/// The time-invariant digest of a fork's [`roster`]: the name its claims are
-/// kept under and each claim's branch and shown fields. Elapsed-time words
-/// are not in it, so a roster keeps its digest as it ages.
+/// A digest of the fork's [`roster`] that does not change as claims age.
+///
+/// Hash the repository name, branches and displayed claim fields, not elapsed time.
 pub fn roster_digest(repo: &UpstreamName, roster: &[&Claim]) -> String {
     let mut hash = fnv1a(FNV_OFFSET_BASIS, repo.as_str().as_bytes());
     for claim in roster {

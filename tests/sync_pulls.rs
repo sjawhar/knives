@@ -25,11 +25,15 @@ use lab::lab_entry;
 use pulls::pull_request_with_head;
 use std::collections::BTreeMap;
 
+// Git fetches into Jujutsu's bookmark namespace. The colocated Git
+// tracking ref is exported only after Jujutsu imports the fetched ref.
+const UPSTREAM_FETCH_REF: &str = "refs/jj/remote-bookmarks/upstream/main";
+
 #[test]
-fn sync_reports_the_local_lock_on_a_remote_tracking_ref_that_cannot_advance() {
+fn sync_reports_the_local_lock_on_a_fetch_ref_that_cannot_advance() {
     let lab = lab::Lab::new();
     let (home, _consumer) = lab::release_test_home(&lab);
-    let reference = "refs/remotes/upstream/main";
+    let reference = UPSTREAM_FETCH_REF;
     let before = lab::git_output(&lab.work, ["rev-parse", "--verify", reference]);
     lab.advance_upstream_unfetched("new upstream commit\n");
     let upstream = lab::git_output(&lab.upstream, ["rev-parse", "--verify", "refs/heads/main"]);
@@ -84,7 +88,7 @@ fn sync_reports_the_local_lock_on_a_remote_tracking_ref_that_cannot_advance() {
 fn sync_reports_the_packed_lock_that_blocks_native_import_after_git_fetch_succeeds() {
     let lab = lab::Lab::new();
     let (home, _consumer) = lab::release_test_home(&lab);
-    let reference = "refs/remotes/upstream/main";
+    let reference = UPSTREAM_FETCH_REF;
     let before = lab::git_output(&lab.work, ["rev-parse", "--verify", reference]);
     lab.advance_upstream_unfetched("new upstream commit to import\n");
     let upstream = lab::git_output(&lab.upstream, ["rev-parse", "--verify", "refs/heads/main"]);
@@ -107,7 +111,7 @@ fn sync_reports_the_packed_lock_that_blocks_native_import_after_git_fetch_succee
     assert_eq!(
         lab::git_output(&lab.work, ["rev-parse", "--verify", reference]),
         upstream,
-        "Git must have fetched and advanced the tracking ref: {diagnostic}"
+        "Git must have advanced its fetch destination before Jujutsu tried to import: {diagnostic}"
     );
     assert_eq!(failed.status.code(), Some(3), "{diagnostic}");
     assert!(

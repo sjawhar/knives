@@ -54,6 +54,29 @@ fn jj(cwd: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).expect("jj output is utf-8")
 }
 
+fn git_heads(view: &str) -> &str {
+    view.split_once("git_heads:")
+        .expect("view dump has a git_heads field")
+        .1
+        .split_once("wc_commit_ids:")
+        .expect("view dump has a wc_commit_ids field")
+        .0
+}
+
+fn operation_heads(workspace: &Path) -> Vec<String> {
+    std::fs::read_dir(workspace.join(".jj/repo/op_heads/heads"))
+        .expect("read operation heads")
+        .map(|entry| {
+            entry
+                .expect("read operation head entry")
+                .file_name()
+                .into_string()
+                .expect("operation head is UTF-8")
+        })
+        .filter(|name| name != "lock")
+        .collect()
+}
+
 #[test]
 fn merging_divergent_op_heads_preserves_per_workspace_git_heads() {
     let temp = tempfile::tempdir().expect("create temp dir");
@@ -61,8 +84,18 @@ fn merging_divergent_op_heads_preserves_per_workspace_git_heads() {
     let main = temp.path().join("main");
     std::fs::write(main.join("a"), "a\n").expect("write file");
     jj(&main, &["commit", "-m", "base"]);
-    jj(&main, &["workspace", "add", "../x"]);
-    jj(&main, &["workspace", "add", "../y"]);
+    // Give both workspaces a Git HEAD, even when workspace add defaults to the
+    // nearest immutable commit (the synthetic root in this fixture).
+    jj(&main, &["workspace", "add", "-r", "@-", "../x"]);
+    jj(&main, &["workspace", "add", "-r", "@-", "../y"]);
+    let before = jj(&main, &["debug", "object", "view", "--op", "@"]);
+    let expected = git_heads(&before);
+    for workspace in ["default", "x", "y"] {
+        assert!(
+            expected.contains(&format!("\"{workspace}\"")),
+            "the fixture must have git_heads[{workspace}] before the merge:\n{expected}"
+        );
+    }
 
     // Two operations forked from the same parent: divergent op heads, both
     // carrying the three per-workspace Git HEAD entries.
@@ -77,27 +110,52 @@ fn merging_divergent_op_heads_preserves_per_workspace_git_heads() {
         &temp.path().join("x"),
         &["--at-op", &op, "describe", "-m", "side two"],
     );
+    let mut divergent = operation_heads(&main);
+    divergent.sort_unstable();
+    assert_eq!(
+        divergent.len(),
+        2,
+        "fixture must still have divergent heads"
+    );
 
     // The call under test: opening the repo resolves the divergent heads and
     // WRITES the merged view.
     drop(knives::jj::Repo::open(&main).expect("knives opens the repo"));
 
-    // The merged view must still name a Git HEAD for every colocated
-    // workspace. `debug object view --op @` pretty-prints the view of the
-    // merged operation; scope the check to the `git_heads` block, since the
-    // workspace names also appear under `wc_commit_ids`.
-    let view = jj(&main, &["debug", "object", "view", "--op", "@"]);
-    let git_heads_at = view
-        .find("git_heads:")
-        .expect("view dump has a git_heads field");
-    let git_heads = &view[git_heads_at..];
-    let git_heads = &git_heads[..git_heads.find("wc_commit_ids").unwrap_or(git_heads.len())];
-    for workspace in ["default", "x", "y"] {
-        assert!(
-            git_heads.contains(&format!("\"{workspace}\"")),
-            "git_heads[{workspace}] missing after knives merged the op heads; \
-             its next command would import HEAD from disk and replace the \
-             working-copy commit.\ngit_heads block:\n{git_heads}\nfull view:\n{view}"
-        );
-    }
+    let merged = operation_heads(&main);
+    let [merged] = merged.as_slice() else {
+        panic!("Knives did not commit the operation merge: {merged:?}");
+    };
+    assert!(
+        !divergent.contains(merged),
+        "Knives dropped an operation head"
+    );
+    // Resolving `@` in the CLI could merge the operations itself. Inspect an
+    // explicit operation ID so the command cannot repair the state.
+    let parents = jj(
+        &main,
+        &[
+            "--at-op",
+            merged,
+            "op",
+            "log",
+            "--limit",
+            "1",
+            "--no-graph",
+            "-T",
+            "parents.map(|p| p.id()).join(\"\\n\")",
+        ],
+    );
+    let mut parents: Vec<_> = parents.lines().collect();
+    parents.sort_unstable();
+    assert_eq!(parents, divergent, "Knives did not merge both operations");
+    let after = jj(
+        &main,
+        &["--at-op", merged, "debug", "object", "view", "--op", merged],
+    );
+    assert_eq!(
+        git_heads(&after),
+        expected,
+        "merging the op heads must preserve all per-workspace Git HEADs"
+    );
 }

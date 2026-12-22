@@ -706,7 +706,7 @@ fn clean_order_exists(
     case: &Case,
     applied: u32,
     current: &[u8],
-    options: &jj_lib::tree_merge::MergeOptions,
+    options: &jj_lib::files::MergeOptions,
 ) -> bool {
     if applied == (1u32 << case.members.len()) - 1 {
         return true;
@@ -1206,7 +1206,7 @@ struct Counts {
     divergent_false_claims: usize,
 }
 
-fn check_fixed_controls(case: &Case, proof: &Oracle, options: &jj_lib::tree_merge::MergeOptions) {
+fn check_fixed_controls(case: &Case, proof: &Oracle, options: &jj_lib::files::MergeOptions) {
     if case.name == "adjacent insertion positive" {
         assert_eq!(proof.unique, Some(vec!["a\n", "fix\n", "c\n", "d\n"]));
         assert!(

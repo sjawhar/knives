@@ -3533,7 +3533,7 @@ fn older_listing_event(fixture: &AbsentCutLab) -> knives::ledger::Entry {
         })
         .expect("W's event");
     other.subject = Some("release/2026-08-03".to_owned());
-    other.text = "cut release/2026-08-03 as ffffffffffff".to_owned();
+    "cut release/2026-08-03 as ffffffffffff".clone_into(&mut other.text);
     other.evidence[0] = "f".repeat(40);
     other
 }
@@ -11008,7 +11008,10 @@ fn f9_variant_with_the_real_decision(cut_file: &str) -> (std::process::Output, S
         .append(&record)
         .expect("copy the real decision record");
     let mut rebound = record.clone();
-    rebound.decided_files[0].cut = history.cut.as_str().to_owned();
+    history
+        .cut
+        .as_str()
+        .clone_into(&mut rebound.decided_files[0].cut);
     ledger
         .append(&rebound)
         .expect("write the record bound to this cut");
@@ -12883,7 +12886,7 @@ fn nine_members_beside_a_fix() -> (Lab, tempfile::TempDir, CommitId) {
     let notes = |changes: &[(usize, &str)], half: bool| -> String {
         let mut lines: Vec<String> = (1..=40).map(|n: usize| n.to_string()).collect();
         for &(line, word) in changes {
-            lines[line - 1] = word.to_owned();
+            word.clone_into(&mut lines[line - 1]);
         }
         if half {
             lines.insert(5, "five and a half".to_owned());
@@ -18754,7 +18757,8 @@ fn s03_binary(path: &std::path::Path) -> std::path::PathBuf {
         .unwrap_or_else(|error| panic!("S3 binary {}: {error}", path.display()));
     assert!(
         canonical.is_file(),
-        "S3 binary is not a file: {canonical:?}"
+        "S3 binary is not a file: {}",
+        canonical.display()
     );
     canonical
 }
@@ -21475,7 +21479,7 @@ fn s13_duplicate_alias() {
     ledger
         .append(&event)
         .expect("duplicate genuine native event");
-    event.evidence[0] = write.short().to_owned();
+    write.short().clone_into(&mut event.evidence[0]);
     ledger
         .append(&event)
         .expect("legacy short alias of the same native event");
@@ -21934,7 +21938,7 @@ fn s14_make_invalid_identity(fixture: &SupersessionLab, invalid: &str) {
             .append(&other)
             .expect("conflicting full identity in test-owned legacy event");
         let mut alias = supersession_event(&fixture.home, write);
-        alias.evidence[0] = write.short().to_owned();
+        write.short().clone_into(&mut alias.evidence[0]);
         let path = ledger.append(&alias).expect("ambiguous short identity");
         // Keep the native timestamp; sort the ambiguous alias after both
         // full IDs at that instant so it is the actual selected listing.
@@ -21950,7 +21954,7 @@ fn s14_make_invalid_identity(fixture: &SupersessionLab, invalid: &str) {
         }
     } else {
         change_evidence_event(&fixture.home, write, |event| {
-            event.evidence[0] = invalid.to_owned();
+            invalid.clone_into(&mut event.evidence[0]);
         });
     }
 }
@@ -22864,13 +22868,10 @@ fn s08_native_repo(directory: &std::path::Path) -> std::sync::Arc<jj_lib::repo::
         None,
     )
     .expect("native jj settings");
-    let loader = jj_lib::repo::RepoLoader::init_from_file_system(
-        &settings,
-        &directory.join(".jj/repo"),
-        &jj_lib::default_backend_factories::default_backend_factories(),
-    )
-    .expect("load the pinned native jj repository");
-    s08_block_on(loader.load_at_head()).expect("read the native operation head")
+    let loader = jj_lib::default_backend_factories::default_backend_factories()
+        .load_repo(&settings, &directory.join(".jj/repo"))
+        .expect("load the pinned native jj repository");
+    s08_block_on(loader.load_at_head(None)).expect("read the native operation head")
 }
 
 fn s08_tag_target(directory: &std::path::Path, name: &str, target: &CommitId) {
@@ -29152,7 +29153,7 @@ fn s13_sub_same_identity_alias() {
     alias.ts = jiff::Timestamp::from_nanosecond(timestamp.as_nanosecond() + 1)
         .expect("one nanosecond after the original native write")
         .to_string();
-    alias.evidence[0] = write.short().to_owned();
+    write.short().clone_into(&mut alias.evidence[0]);
     knives::ledger::Ledger::at(lab::ledger_path(fixture.home.path()))
         .append(&alias)
         .expect("newer legacy alias of the same native W");
@@ -31075,7 +31076,10 @@ fn s02_sub_deep_duplicate_alias() {
     ledger
         .append(&duplicate)
         .expect("duplicate full W at the original timestamp");
-    duplicate.evidence[0] = fixture.listing.short().to_owned();
+    fixture
+        .listing
+        .short()
+        .clone_into(&mut duplicate.evidence[0]);
     let alias_path = ledger
         .append(&duplicate)
         .expect("short alias at the original timestamp");

@@ -6509,9 +6509,10 @@ pub struct UndecidedFile {
     pub at_cut: Option<FileAtCut>,
 }
 
-/// An undecided file as the commit a cut records holds it, with the decision
-/// records of the cut's release that name it at that commit, none of whose
-/// SHA-256 is the file's there ([`UndecidedFile::at_cut`]).
+/// An undecided file at the commit a cut records.
+///
+/// No decision record for that file and commit matches its recorded bytes
+/// ([`UndecidedFile::at_cut`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileAtCut {
     /// The SHA-256 of the file's bytes at the cut's commit; `None` where the

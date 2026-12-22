@@ -1091,26 +1091,29 @@ fn a_failed_workspace_add_preserves_a_preexisting_partial_workspace() {
 }
 
 #[test]
-fn a_failed_workspace_add_preserves_an_initialized_working_copy() {
+fn an_unknown_workspace_base_leaves_no_working_copy() {
     let lab = Lab::new();
-    lab.jj_work(["config", "set", "--repo", "git.colocate", "false"]);
     let workspace = lab.temp_path().join("feat-bad-base");
 
-    let result = knives::jj::add_workspace(&lab.work, "feat-bad-base", &workspace, "unknown-base");
-
-    assert!(result.is_err(), "added a workspace with an unknown base");
-    // Jujutsu initializes the working copy before resolving the requested base.
-    let root = lab.revision(&lab.work, "root()", "commit_id");
-    assert_eq!(lab.revision(&workspace, "@-", "commit_id"), root);
+    let before = git_worktrees(&lab.work);
+    assert!(before.contains("worktree "), "fixture has no Git worktree");
+    let error = knives::jj::add_workspace(&lab.work, "feat-bad-base", &workspace, "unknown-base")
+        .expect_err("reject an unknown base");
+    assert!(
+        error
+            .to_string()
+            .contains("Revision `unknown-base` doesn't exist"),
+        "{error}"
+    );
+    assert!(
+        !workspace.exists(),
+        "unknown base initialized a working copy"
+    );
+    assert_eq!(git_worktrees(&lab.work), before);
 }
 
 /// Git's registrations of the checkout's worktrees, `prunable` marked where the
 /// working tree is gone.
 fn git_worktrees(checkout: &std::path::Path) -> String {
-    let output = std::process::Command::new("git")
-        .args(["worktree", "list", "--porcelain"])
-        .current_dir(checkout)
-        .output()
-        .expect("git worktree list");
-    String::from_utf8_lossy(&output.stdout).into_owned()
+    lab::git_output(checkout, ["worktree", "list", "--porcelain"])
 }

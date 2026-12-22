@@ -496,14 +496,16 @@ impl Lab {
             None,
         )
         .expect("default jj settings");
-        let workspace = jj_lib::workspace::Workspace::load(
-            &settings,
-            &self.work,
-            &jj_lib::default_backend_factories::default_backend_factories(),
-            &jj_lib::default_backend_factories::default_working_copy_factories(),
-        )
-        .expect("load the work checkout");
-        let repo = ready(workspace.repo_loader().load_at_head()).expect("load the repository");
+        let workspace = jj_lib::default_backend_factories::default_workspace_loader_factory()
+            .create(&self.work)
+            .expect("find the work checkout")
+            .load(
+                &settings,
+                &jj_lib::default_backend_factories::default_backend_factories(),
+                &jj_lib::default_backend_factories::default_working_copy_factories(),
+            )
+            .expect("load the work checkout");
+        let repo = ready(workspace.repo_loader().load_at_head(None)).expect("load the repository");
         let octopus = repo
             .view()
             .get_local_bookmark(jj_lib::ref_name::RefName::new(name))
@@ -523,13 +525,8 @@ impl Lab {
             .expect("merge the octopus's parents");
         assert!(tree.has_conflict(), "the members conflict");
         let mut tx = repo.start_transaction();
-        ready(
-            tx.repo_mut()
-                .rewrite_commit(&octopus)
-                .set_tree(tree)
-                .write(),
-        )
-        .expect("write the octopus again");
+        let builder = ready(tx.repo_mut().rewrite_commit(&octopus));
+        ready(builder.set_tree(tree).write()).expect("write the octopus again");
         ready(tx.repo_mut().rebase_descendants()).expect("move the octopus's bookmark");
         ready(tx.commit("octopus with the second member's side first"))
             .expect("commit the octopus");
@@ -1159,7 +1156,7 @@ pub fn git_set_remote_url(root: &Path, name: &str, url: &str) {
     git(root, "main", ["remote", "set-url", name, url]);
 }
 
-/// `jj workspace add --name name path` from `checkout`.
+/// Adds a fixture workspace on the source working copy's parents.
 pub fn jj_workspace_add(checkout: &Path, name: &str, path: &Path) {
     jj(
         checkout,
@@ -1168,6 +1165,8 @@ pub fn jj_workspace_add(checkout: &Path, name: &str, path: &Path) {
             "add",
             "--name",
             name,
+            "-r",
+            "@-",
             path.to_str().expect("utf-8"),
         ],
     );

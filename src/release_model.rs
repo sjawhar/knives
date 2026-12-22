@@ -1011,9 +1011,10 @@ pub fn double_cut_findings(
     Ok((findings, notes))
 }
 
-/// The composition a recorded write's ledger event recorded: the previous
-/// cut's ([`last_recorded_cut`]), or the newest write of the series' newest
-/// recorded release ([`CompositionBaseline::newest_write`]).
+/// The composition stored in a recorded release write.
+///
+/// This can be the previous cut ([`last_recorded_cut`]) or the newest write of
+/// the series' newest recorded release ([`CompositionBaseline::newest_write`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedCut {
     /// Whether the event records a cut or an edit.
@@ -1568,9 +1569,9 @@ fn write_positions(entries: &[Entry], release: &str) -> Vec<(usize, RecordedWrit
         .collect()
 }
 
-/// Put the recorded writes of the fixed release branch that `scheme` names
-/// in `entries` in the order of their history, in place. A dated series
-/// names no such branch, and its writes keep the ledger's order.
+/// Sort the fixed branch's recorded writes by their history, in place.
+///
+/// A dated series names no such branch, so its writes keep the ledger's order.
 ///
 /// Every write of a fixed branch records a commit of its one name, so which
 /// of two writes is the newer is a fact of their history: a write whose
@@ -1788,9 +1789,10 @@ pub struct SeriesWrite<'a> {
     pub commit: CommitId,
 }
 
-/// Every write that `entries` record in the series `scheme`, `except`
-/// aside, newest first, each with its release: what a fix by hand is held
-/// against, file by file ([`crate::commands::release::adopted_fixes`]).
+/// The series' recorded writes and their releases, newest first.
+///
+/// Skip `except`. The result supplies the baseline for each manual fix
+/// ([`crate::commands::release::adopted_fixes`]).
 ///
 /// They are [`series_write_events`], so the first is the newest recorded
 /// write ([`CompositionBaseline::newest_write`]), and each later one is older.
