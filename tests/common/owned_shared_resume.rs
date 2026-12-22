@@ -854,7 +854,7 @@ pub(super) fn gr08(variant: RecordCase) {
             ("claim.toml", None)
         }
         RecordCase::RecordMalformed => {
-            contents = "owner = [".to_owned();
+            "owner = [".clone_into(&mut contents);
             ("claim.toml", None)
         }
         RecordCase::WrongType => {

@@ -304,6 +304,7 @@ fn start_retries_when_a_packed_refs_lock_blocks_workspace_creation(colocated: bo
         "Knives must refuse before invoking workspace creation: {stderr}"
     );
     let shown_lock = lock.canonicalize().expect("the test lock is still present");
+    let shown_lock = shown_lock.to_str().expect("the fixture lock path is UTF-8");
     assert!(
         stderr.contains(&format!("Git ref lock: {shown_lock:?}.")),
         "{stderr}"

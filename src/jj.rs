@@ -64,7 +64,7 @@ use crate::ids::{
 use crate::own_lines::{self, MemberLines, PathValues};
 use crate::ref_lock;
 
-pub use edit::{Brought, EditCandidate, EditLoss, EditMember, edit_candidate};
+pub use edit::{Brought, EditCandidate, EditLoss, EditMember, EditRecord, edit_candidate};
 
 /// A recording command's unpublished operations, each based on the previous
 /// one. Objects and index segments are stored, but neither op heads nor git
@@ -7286,7 +7286,7 @@ fn duplicated_from(
     tx: &mut Transaction,
     (source, message): (&jj_lib::commit::Commit, Option<&str>),
     measured: Vec<JjCommitId>,
-    parents: (&[JjCommitId], Option<&MergedTree>),
+    parents: (&[JjCommitId], Option<&edit::Ruling>),
 ) -> Result<Duplicated, JjError> {
     if measured.as_slice() == source.parent_ids() {
         return duplicated_release(tx, (source, message), parents);
@@ -7316,10 +7316,12 @@ fn duplicated_from(
 /// with every release log whose conflict is a union written resolved, and
 /// those logs.
 ///
-/// Where `ruled` holds the plain merge of the new parents (an edit), the
-/// duplicate is first written by spec R11's rule ([`edit::ruled_tree`]),
-/// and the files it wrote as that plain merge are returned too; `None` (a
-/// cut, a rebase's write) keeps the duplicate as it is. The union goes into
+/// Where `ruled` holds what spec R11's rule reads of an edit
+/// ([`edit::Ruling`]), the plain merge of the new parents among it, the
+/// duplicate is first written by that rule ([`edit::ruled_tree`]), and the
+/// files it wrote as that plain merge are returned too; `None` (a cut, a
+/// rebase's write) keeps the duplicate as it is. Where the rule, a keep that
+/// re-applied a resolution, or the union changed the tree, it goes into
 /// the duplicate by rewriting it in the same transaction, so the write
 /// leaves one visible commit with the duplicate's change id. The union writes
 /// the sides the new parents hold in their order; `source` is the earlier
@@ -7328,7 +7330,7 @@ fn duplicated_from(
 fn duplicated_release(
     tx: &mut Transaction,
     (source, message): (&jj_lib::commit::Commit, Option<&str>),
-    (parent_ids, ruled): (&[JjCommitId], Option<&MergedTree>),
+    (parent_ids, ruled): (&[JjCommitId], Option<&edit::Ruling>),
 ) -> Result<Duplicated, JjError> {
     let mut descriptions = HashMap::new();
     if let Some(message) = message {
@@ -7351,12 +7353,12 @@ fn duplicated_release(
             detail: "the duplicate produced no commit".to_owned(),
         })?;
     let (tree, plain) = match ruled {
-        Some(new) => edit::ruled_tree(tx.repo(), (source, &duplicate), new)?,
+        Some(ruling) => edit::ruled_tree(tx.repo(), (source, &duplicate), ruling)?,
         None => (duplicate.tree(), Vec::new()),
     };
     let parent_trees = trees_of(tx.repo().store(), parent_ids)?;
     let (tree, unions) = union_release_logs(tree, &parent_trees, Some(&source.tree()))?;
-    if plain.is_empty() && unions.is_empty() {
+    if plain.is_empty() && unions.is_empty() && tree.tree_ids() == duplicate.tree_ids() {
         return Ok((duplicate, unions, Vec::new()));
     }
     let mut plain_merged = Vec::with_capacity(plain.len());

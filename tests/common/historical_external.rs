@@ -2534,7 +2534,7 @@ fn assert_ineligible_outcome(
             let after = raw_entries(prepared.history.home.path());
             assert_eq!(after.len(), before.len() + 1);
             for (path, bytes) in before {
-                assert_eq!(after.get(path), Some(bytes), "{path:?}");
+                assert_eq!(after.get(path), Some(bytes), "{}", path.display());
             }
             let entries = ledger_entries(&prepared.history.home);
             let (_, parents) = git_facts(&prepared.history.lab, &commit);

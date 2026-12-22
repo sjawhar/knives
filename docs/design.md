@@ -667,17 +667,95 @@ A branch that does get rebased onto a newer trunk (a maintainer asks for it) is 
 
 Cuts, edits or repairs a release under the repository's configured scheme. Everything here is a check, never a prompt: a CLI in a non-interactive agent session has nobody to ask.
 
-A release's parent set is its membership: a flat merge of feature and fix branches, never the upstream base — members fork from it, so it is reachable through every one of them, and no base/member role exists to classify. `include`, `drop` and `advance` are the membership edits. Each duplicates the release onto the changed parent set and writes each file by a rule close to git rerere's (`jj::edit_candidate`). The edit reads the plain merge of the release in hand's own parents, its carriers left out, with no release-log union, as `jj new` makes it. Where that merge leaves conflict hunks in a file, the release's own content there is a resolution, whether or not an adopt recorded it, unless the release still leaves every one of those hunks open with the sides it had. The edit keeps a resolution, as the duplicate writes it, only where the plain merge of the new parents holds the same terms at the path as the old merge, or leaves the same list of hunks (`jj::edit::RuleTrees::ruled`). The terms are the complete path values (`Option<TreeValue>`: the file's id and its mode, or absent) among the merge's sides and among its bases, each counted as a multiset once each merge is simplified (`jj::edit::same_terms`). So a new member that leaves the file as its merge base has it, whose side cancels with that base, keeps the resolution, whatever hunks jj-lib renders for the two merges. Each hunk is read as its bases and its sides, each a multiset, after a side that equals a base cancels with it (`Merge::simplify`); a conflict that is not between regular files is compared whole. Everywhere else the edit writes the plain merge of the new parents in the file and names the file where that changed it, and says so when the release had also changed lines outside the conflict hunks, a hand change that merge does not carry. A `CHANGELOG.md` or `RELEASE_NOTES.md`, whose old-merge conflict the release-log union joins, as every write applies it, is left to the union; the union then runs over what the edit wrote. The edit builds that write as a scratch candidate (`jj::EditCandidate`) and checks it before it commits anything (`jj::EditCandidate::lost_lines`, `release_edit::edit_losses`). The check reads each path where the candidate differs from the release in hand, and each path that an included or advanced member changes. It places each line of each remaining member's own change (`own_lines::place`), from the member's fork point with the trunk, or, for a member that the trunk contains, from where the trunk took it in (`release_edit::HeldBase`, below), in three versions of the file: the candidate, the release in hand and the plain merge of the new parents, each with its conflicts written out in jj's snapshot style (`jj::edit::placing`). A line counts as lost where the candidate lacks it away from any conflict, the release in hand holds it, holds it at a conflict or the edit brings it in, and the plain merge holds it or holds it at a conflict. Then the edit writes nothing, names each path, member and line with the remedy, and exits `3`. With `--allow-loss <reason>` it writes the candidate and names the same lines as lost. Its event then records `; lost: <path> (<member>: <n> line(s))` for each path and member, then `; why lost: <reason>`, after the delta and before the parents (`release_edit::loss_event_text`), so `release_model::unchecked_mark` never reads the reason as the mark. Where no line counts, the flag changes nothing. The signed rebuild refuses if its tree differs from the checked one, then stages the write without publishing an operation (`jj::EditCandidate::stage`). A rebase moves the release with jj's rebase, and its landed drop keeps the duplicate. A cut names the composition in hand verbatim and keeps the duplicate too: its composition gate holds each fix by hand. Nothing recomputes membership from the branch list after the first cut.
+A release's parent set is its membership: a flat merge of feature and fix branches, never the upstream base — members fork from it, so it is reachable through every one of them, and no base/member role exists to classify. `include`, `drop` and `advance` are the membership edits. Each duplicates the release onto the changed parent set and writes each file by a rule close to git rerere's (`jj::edit_candidate`). The edit reads the plain merge of the release in hand's own parents, its carriers left out, with no release-log union, as `jj new` makes it. Where that merge leaves conflict hunks in a file, the release's own content there is a resolution, whether or not an adopt recorded it, unless the release still leaves every one of those hunks open with the sides it had. These gates, and the release-log one below, are read before the edit asks what any member contributes. The edit keeps a resolution only where the plain merge of the new parents leaves the same conflict at the path as the old merge, by conflict identity (below; `jj::edit::RuleTrees::ruled`), or holds what the duplicate holds there; a keep writes the resolution re-applied to the new merge, or the duplicate's value (below). So a new member that leaves the file as its merge base has it, whose side cancels with that base in each region, keeps the resolution. Everywhere else the edit writes the plain merge of the new parents in the file and names the file where that changed it, and says so when the release had also changed lines outside the conflict hunks jj showed for it (its own order of the terms, `jj::edit::Answered::hand_change_left_out`), a hand change that merge does not carry. A `CHANGELOG.md` or `RELEASE_NOTES.md`, whose old-merge conflict the release-log union joins, as every write applies it, is left to the union; the union then runs over what the edit wrote. The edit builds that write as a scratch candidate (`jj::EditCandidate`) and checks it before it commits anything (`jj::EditCandidate::lost_lines`, `release_edit::edit_losses`). The check reads each path where the candidate differs from the release in hand, and each path that an included or advanced member changes. It places each line of each remaining member's own change (`own_lines::place`), from the member's fork point with the trunk, or, for a member that the trunk contains, from where the trunk took it in (`release_edit::HeldBase`, below), in three versions of the file: the candidate, the release in hand and the plain merge of the new parents, each with its conflicts written out in jj's snapshot style (`jj::edit::placing`). A line counts as lost where the candidate lacks it away from any conflict, the release in hand holds it, holds it at a conflict or the edit brings it in, and the plain merge holds it or holds it at a conflict. Then the edit writes nothing, names each path, member and line with the remedy, and exits `3`. With `--allow-loss <reason>` it writes the candidate and names the same lines as lost. Its event then records `; lost: <path> (<member>: <n> line(s))` for each path and member, then `; why lost: <reason>`, after the delta and before the parents (`release_edit::loss_event_text`), so `release_model::unchecked_mark` never reads the reason as the mark. Where no line counts, the flag changes nothing. The signed rebuild refuses if its tree differs from the checked one, then stages the write without publishing an operation (`jj::EditCandidate::stage`). A rebase moves the release with jj's rebase, and its landed drop keeps the duplicate. A cut names the composition in hand verbatim and keeps the duplicate too: its composition gate holds each fix by hand. Nothing recomputes membership from the branch list after the first cut.
 
-The identity comparison also reads the recursive parent terms before intermediate
-resolutions (`jj::edit::parent_terms`, using `find_recursive_merge_commits`).
-jj resolves every step of an octopus merge, so equal sides can become one before a
-later parent introduces a conflict. Comparing only that result loses their counts.
-A matching new merge must also have the same unresolved parent terms or hunks
-(`RuleTrees::same_parent_terms`), after the usual side/base cancellation. This
-comparison never supplies the written tree: that remains jj's actual plain merge.
-A release that left every original conflict hunk open still keeps the duplicate,
-and release-log union eligibility is still read from the actual old merge.
+Conflict identity is the conflict of the plain merge at a path, read with what
+each member contributed to it (`jj::edit::signature`). For each path the old
+merge leaves conflicted, the edit asks the merge-contribution API of the
+sjawhar/jj fork (`jj_lib::rewrite::merge_commit_trees_with_contributions`,
+through `jj::edit::contributions`) twice: for the old parents with the new
+parents they lack as reference, and for the new parents with the old parents
+they lack as reference, each with the upstream trunk commit the edit reads as
+base (`release_edit::ReleaseInHand::trunk`). Each parent is a member; an
+`advance`'s new tip is the member of the tip it replaces, by the edit's own
+record (`jj::EditRecord`, `jj::edit::member_tokens`), never by a bookmark.
+Old and new occurrences are assigned independently: reusing a tip vacated
+by another branch in the same edit does not conflate its old and new members.
+The API reads jj's merge one step at a time, as the fork merges, and credits each
+member with what it changed against the history it shares with the trunk and
+the other members, so sides jj joins before a later parent conflicts with them
+keep both members, and a member stacked on another keeps the other's credit.
+It answers each path as resolved, inside a conflict at an ancestor (a conflict
+between a directory and something else), a text conflict (the executable bit
+jj resolves, and one reading of the conflict for each base it can be split
+by, each reading's unresolved regions in file order) or one region of whole
+values. jj splits a conflict into hunks by diffing every term against the base
+it reads first, so that base decides the split, and a hunk one base shows can
+merge under another; jj keeps the terms in the order its fold left them, which
+follows the commit ids. So the API reads the conflict once with each distinct
+base first, ordering the other terms canonically and ignoring serialized
+virtual-base annotations. Where a reading leaves no hunk unresolved, the whole file is its
+one region. Identity compares the readings as a set (`jj::edit::signature`),
+each by its regions alone, never by its first base's whole text, which holds
+lines outside every region: each region's distinct bases and sides,
+each as a set, after the region's own
+cancellation, and in each side its hidden duplicates: the byte
+ranges, the deletion points of the base's text and, for a whole value, the
+kind of value that two or more members contributed, each with its count.
+Counts of 0 and 1 compare equal, so only a duplicate is identity beyond the
+texts, and a path that newly resolves, or whose reading by any base gains or
+loses a region, differs.
+Where the new merge puts old conflicts under a conflict at an ancestor, the
+release-log gate and the gate for a release that answered nothing are judged
+on each old conflict, and the new merge is compared with the duplicate,
+written and reported once at the ancestor (`RuleTrees::ruled_at`). That
+write replaces the subtree, so the report also checks edits to clean
+siblings against the directory sides it writes. A side carries a regular
+file edit if it also holds the edit when it changes independent text.
+An error of
+the API fails the edit with its message. This comparison never supplies the
+written tree: that remains jj's actual plain merge. The gate for a release
+that answered nothing judges in jj's own order of the terms, the order jj
+showed the person (`jj::edit::conflict_at`, `keeps_duplicate`): a conflict jj
+left that another base's reading resolves, or a hunk another reading joins
+with another, is still one the release answered. A release
+that left every original conflict hunk open still keeps the duplicate, and
+release-log union eligibility is still read from the actual old merge.
+
+A keep writes the release's resolution re-applied to the new merge's resolved
+text (`jj::edit::reapplied`): a three-way merge of the release's file and the
+new merge's text over the old merge's, each merge's text its resolved hunks
+with each region that does not resolve written as one placeholder line, the
+same for that region in both merges. Each merge's hunks read the terms as a
+reading of the API does, with that reading's first base first
+(`jj::edit::with_first_base`): the old merge's first reading, and the new
+merge's reading of the same regions (`jj::edit::replay_splits`), since a base
+changed only outside the regions can sort another reading first. Each split
+must leave as many regions as its reading, so the region a placeholder
+stands for is the region identity compared. Before replay, Knives aligns the
+clean text without using placeholders as anchors. A region on the other side
+of a matching line is a different conflict, even if its terms and
+contribution counts are unchanged. A conflict with any virtual base, or
+without a base for replay, is not replayed. The
+placeholders hold a nonce, the
+SHA-256 of the texts merged, and a text that holds the nonce fails the edit.
+So each region's answer and each hand edit outside the regions are carried,
+and the new merge's changes elsewhere are taken. A release that left part of
+the conflict open holds a conflict of its own; each of its terms is re-applied
+alike, so a part it answered keeps its answer and a part it left open stays
+open. Where the release's value
+is not regular files of one executable bit, either merge is not a conflict
+between regular files with one executable bit (`jj::regular_files`), either
+split has another number of regions than the API's first reading, or that
+merge does not resolve for some term, the keep
+writes jj's duplicate
+of the release, as before. jj's duplicate does arithmetic on whole terms: it
+subtracts the old merge's sides and adds the new merge's, so where the old
+merge keeps a member's side apart (its file whole, never joined) and the new
+merge lacks it, the duplicate subtracts that side from text both merges
+resolve away, and puts back, for one, a line two members deleted. A
+re-applied keep that equals the duplicate changes nothing; one that differs
+replaces it and is named nowhere, as any keep.
 
 Each write a release command records is published before its event is appended (`ledger_retention::Publication::root`, `Publication::push`): its commit is kept under a create-only local root, `refs/knives/cuts/<full commit id>` for a cut of every kind (a knives cut, a `cut --at` record, a fixed branch's record of its publish remote's commit), `refs/knives/adopts/<id>` for an adopt and `refs/knives/edits/<id>` for every other edit (`include`, `drop`, `advance`, `rebase`, and the drop of landed members after a rebase), and that ref is pushed to the fork's publish remote (`RepoEntry::publish_remote`: `release` where the entry has its own release remote, else `origin`) under the same name, never forced, carrying the commit's ancestors. A remote that already holds the ref at that commit is a success. The publish remote is where every clone of the fork fetches from, as `git notes` keeps its notes under a namespace the tool pushes on purpose; the ledger's repository is not, since its fetch maps `refs/knives/*` to machine refs. A publish remote whose push URL names another repository than its fetch URL, each as git expands it (`ledger_git::remote_urls`, compared with `remote_url::same_remote`), is refused before anything is pushed, with no event appended and no bookmark moved, and the error names the remote, its fetch URL and each push URL (`ledger_retention::PublishError::PushesElsewhere`). The writer a recording command records with (`main::scribe_for`, `Scribe::publishing_to`) appends no event of a write this process did not publish (`ledger_retention::before_record`), and a withdrawal names no new commit and publishes nothing, so `cut --corrects` publishes the cut before any withdrawal. A write is published before the operation that makes or moves a bookmark to it is committed. Every recording command (a cut, `cut --at`, a fixed branch's record, `cut --corrects`, `adopt`, `include`, `drop`, `advance`, and `rebase` with its drop of landed members) stages its write and pushes it between two locked passes (below): the cut's rebuild and name (`jj::Candidate::stage`), the bookmark `cut --at` makes, adopt's rewrite of the parent lines (`jj::describe_commit`), an edit (`jj::EditCandidate::stage`), and the rebase's whole chain (the write that sheds stale bases, the move, the restore of the pushed release names, the re-describe, the cleanup of the copies the move made and the drop of landed members) land only after the push and the second pass's checks, adopt abandons earlier writes only then, and a fixed branch's record makes no operation at all. So a refused push appends no event and leaves every bookmark where it was, and the same command makes and records the write again once the remote takes the push, with no `adopt`. A rebase records two writes, its re-describe and the drop of landed members after it: it stages both on one chain, pushes both before either event, and appends them in order once both land; the drop reads the rebased release as its source, with no carrier and no plain commit left by the write before the move, so it needs no event of the rebase. A refused push of either leaves only the unpublished stage: no bookmark moved, nothing is put back, and another session's operations and every working-copy snapshot stand as they were. A step of the rebase that fails before the push leaves nothing either, and its held report, which describes writes that never land, is not printed. The error names the commit, the remote, the ref and git's answer (`ledger_retention::PublishError`).
 
