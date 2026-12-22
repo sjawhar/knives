@@ -1086,11 +1086,6 @@ impl RuleTrees {
                 return Ok(None);
             }
         }
-        // The old conflict's terms, which the re-applied keep splits as the
-        // merge-contribution API's first reading does ([`reapplied`]).
-        let old_terms = terms
-            .as_ref()
-            .map(|terms| terms.map(|term| term.as_ref().to_vec()));
         // The hunks jj showed the person who resolved the conflict: its own
         // order of the terms, never the canonical one. The gate judges
         // whether the release answered the conflict in this order, the one
@@ -1117,7 +1112,7 @@ impl RuleTrees {
             return Ok(None);
         }
         Ok(Some(Answered {
-            terms: old_terms,
+            terms,
             shown,
             release,
         }))
@@ -1255,14 +1250,13 @@ fn reapplied_with(
         regular_file_content(store, path, &release_value)?.map(Merge::resolved)
     } else {
         regular_terms(store, path, &release_value)?
-            .map(|terms| terms.map(|term| term.as_ref().to_vec()))
     };
     let Some(new_terms) = regular_terms(store, path, &new.simplify())? else {
         return Ok(None);
     };
-    let new_terms = new_terms.map(|term| term.as_ref().to_vec());
     let split = |terms: &Merge<Vec<u8>>, first: &[u8]| {
-        with_first_base(terms, first).map(|terms| merge_hunks(&terms, store.merge_options()))
+        with_first_base(&terms.map(Vec::as_slice), first)
+            .map(|terms| merge_hunks(&terms, store.merge_options()))
     };
     let (Some(release), Some(MergeResult::Conflict(old)), Some(MergeResult::Conflict(new))) = (
         release,
@@ -1530,12 +1524,12 @@ fn regular_terms(
     store: &jj_lib::store::Store,
     path: &RepoPath,
     value: &MergedTreeValue,
-) -> Result<Option<Merge<impl AsRef<[u8]> + Clone + PartialEq + use<>>>, JjError> {
+) -> Result<Option<Merge<Vec<u8>>>, JjError> {
     let Some(files) = regular_files(value) else {
         return Ok(None);
     };
     block_on(extract_as_single_hunk(&files.ids, store, path))
-        .map(Some)
+        .map(|terms| Some(terms.into_map(Vec::from)))
         .map_err(|error| store_error(&error))
 }
 
@@ -3010,7 +3004,7 @@ mod tests {
             let id = block_on(store.write_file(path, &mut resolution.as_bytes()))
                 .expect("write the resolution");
             Answered {
-                terms: Some(terms.map(|term| term.as_ref().to_vec())),
+                terms: Some(terms.clone()),
                 shown: Some(merge_hunks(&terms, store.merge_options())),
                 release: Merge::normal(TreeValue::File {
                     id,
