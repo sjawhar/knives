@@ -1873,6 +1873,33 @@ fn a_rebuild_of_a_member_under_a_stacked_one_keeps_the_resolution() {
 }
 
 #[test]
+fn a_batch_advance_to_a_vacated_tip_counts_the_old_members_separately() {
+    let lab = trunk_with(&[("f", "x\n")]);
+    member(&lab, A, &[("f", "a\n")]);
+    member(&lab, B, &[("f", "a\n")]);
+    member(&lab, D, &[("f", "d\n")]);
+    order_ids(&lab, &[A, B, D]);
+    let home = cut_and_resolve(&lab, ("f", "hand\n"));
+    let old_a = commit_at(&lab, A);
+    lab.jj_work(["new", "main@origin", "-m", "replacement A"]);
+    std::fs::write(lab.work.join("a.txt"), "replacement\n").expect("write A's other file");
+    lab.jj_work(["bookmark", "set", A, "-r", "@", "--allow-backwards"]);
+    lab.jj_work([
+        "bookmark",
+        "set",
+        B,
+        "-r",
+        old_a.as_str(),
+        "--allow-backwards",
+    ]);
+    lab.jj_work(["new", "main@origin"]);
+
+    let advanced = release_ok(&lab, &home, &["advance", A, B]);
+
+    assert_written(&lab, &advanced, &[A, B, D], "f");
+}
+
+#[test]
 fn a_drop_of_a_member_a_stacked_member_carries_keeps_the_resolution() {
     // Given: `f` resolved by hand, where P, N on top of it, and Q all hold
     // a.
@@ -1960,6 +1987,20 @@ fn an_include_that_adds_a_conflict_region_writes_the_plain_merge() {
 }
 
 #[test]
+fn a_conflict_moved_across_unchanged_context_is_not_the_same_resolution() {
+    let lab = trunk_with(&[("f", "x\nSEP\nx\n")]);
+    member(&lab, A, &[("f", "a\nSEP\na\n")]);
+    member(&lab, D, &[("f", "d\nSEP\nx\n")]);
+    let home = cut_and_resolve(&lab, ("f", "hand\nSEP\na\n"));
+    extend_branch(&lab, D, "f", "x\nSEP\nd\n");
+
+    let advanced = release_ok(&lab, &home, &["advance", D]);
+
+    assert_written(&lab, &advanced, &[A, D], "f");
+    assert!(show(&lab, "f").starts_with("a\nSEP\n"), "{advanced}");
+}
+
+#[test]
 fn a_member_that_makes_a_directory_a_file_writes_the_plain_merge_there_once() {
     // Given: the trunk holds `dir/a` and `dir/b`, each x; A writes a in
     // both, and D, whose id sorts last, writes d in both: both conflict,
@@ -1995,9 +2036,41 @@ fn a_member_that_makes_a_directory_a_file_writes_the_plain_merge_there_once() {
         1,
         "{included}"
     );
+    assert!(!included.contains(&not_carried_line("dir")), "{included}");
     for child in ["dir/a", "dir/b"] {
         assert!(!included.contains(&written_prefix(child)), "{included}");
     }
+}
+
+#[test]
+fn a_promoted_directory_conflict_reports_the_hand_edit_to_a_clean_sibling() {
+    let lab = trunk_with(&[("dir/a", "x\n"), ("dir/b", "x\n"), ("dir/c", "clean\n")]);
+    member(&lab, A, &[("dir/a", "a\n"), ("dir/b", "a\n")]);
+    member(&lab, D, &[("dir/a", "d\n"), ("dir/b", "d\n")]);
+    let (home, _consumer) = release_test_home(&lab);
+    let cut = release_ran(&lab, &home, &["cut", RELEASE]);
+    assert_eq!(conflicts_of(&lab, RELEASE), ["dir/a", "dir/b"], "{cut}");
+    edit_by_hand(&lab, RELEASE, &[("dir/a", "ad\n"), ("dir/b", "ad\n")]);
+    adopt(&lab, &home, RELEASE, "resolve the two conflicts");
+    edit_by_hand(&lab, RELEASE, &[("dir/c", "hand edit\n")]);
+    adopt(&lab, &home, RELEASE, "edit a clean sibling");
+    branch_on(&lab, K, "main@origin", |work| {
+        std::fs::remove_dir_all(work.join("dir")).expect("remove dir");
+        std::fs::write(work.join("dir"), "k\n").expect("write the file dir");
+    });
+
+    let included = release_ok(&lab, &home, &["include", K]);
+
+    assert_eq!(conflicts_of(&lab, RELEASE), ["dir"], "{included}");
+    assert_eq!(
+        release_terms(&lab, "dir"),
+        plain_terms(&lab, &[A, D, K], "dir")
+    );
+    assert_eq!(
+        included.matches(&not_carried_line("dir")).count(),
+        1,
+        "{included}"
+    );
 }
 
 #[test]

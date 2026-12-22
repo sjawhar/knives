@@ -678,8 +678,10 @@ parents they lack as reference, and for the new parents with the old parents
 they lack as reference, each with the upstream trunk commit the edit reads as
 base (`release_edit::ReleaseInHand::trunk`). Each parent is a member; an
 `advance`'s new tip is the member of the tip it replaces, by the edit's own
-record (`jj::EditRecord`, `jj::edit::member_tokens`), never by a bookmark. The
-API reads jj's merge one step at a time, as the fork merges, and credits each
+record (`jj::EditRecord`, `jj::edit::member_tokens`), never by a bookmark.
+Old and new occurrences are assigned independently: reusing a tip vacated
+by another branch in the same edit does not conflate its old and new members.
+The API reads jj's merge one step at a time, as the fork merges, and credits each
 member with what it changed against the history it shares with the trunk and
 the other members, so sides jj joins before a later parent conflicts with them
 keep both members, and a member stacked on another keeps the other's credit.
@@ -706,7 +708,9 @@ loses a region, differs.
 Where the new merge puts old conflicts under a conflict at an ancestor, the
 release-log gate and the gate for a release that answered nothing are judged
 on each old conflict, and the new merge is compared with the duplicate,
-written and reported once at the ancestor (`RuleTrees::ruled_at`). An error of
+written and reported once at the ancestor (`RuleTrees::ruled_at`). That
+write replaces the subtree, so the report also checks edits to clean
+siblings against the directory sides it writes. An error of
 the API fails the edit with its message. This comparison never supplies the
 written tree: that remains jj's actual plain merge. The gate for a release
 that answered nothing judges in jj's own order of the terms, the order jj
@@ -726,8 +730,11 @@ reading of the API does, with that reading's first base first
 merge's reading of the same regions (`jj::edit::replay_splits`), since a base
 changed only outside the regions can sort another reading first. Each split
 must leave as many regions as its reading, so the region a placeholder
-stands for is the region identity compared. A conflict with any virtual
-base, or without a base for replay, is not replayed. The
+stands for is the region identity compared. Before replay, Knives aligns the
+clean text without using placeholders as anchors. A region on the other side
+of a matching line is a different conflict, even if its terms and
+contribution counts are unchanged. A conflict with any virtual base, or
+without a base for replay, is not replayed. The
 placeholders hold a nonce, the
 SHA-256 of the texts merged, and a text that holds the nonce fails the edit.
 So each region's answer and each hand edit outside the regions are carried,

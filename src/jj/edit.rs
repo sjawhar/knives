@@ -19,9 +19,9 @@ use jj_lib::conflicts::{
     MaterializedTreeValue, choose_materialized_conflict_marker_len, extract_as_single_hunk,
     materialize_merge_result_to_bytes, materialize_tree_value,
 };
-use jj_lib::diff::{ContentDiff, DiffHunkKind};
+use jj_lib::diff::{CompareBytesExactly, ContentDiff, DiffHunkKind, find_line_ranges};
 use jj_lib::files::{MergeOptions, MergeResult, merge_hunks};
-use jj_lib::matchers::EverythingMatcher;
+use jj_lib::matchers::{EverythingMatcher, PrefixMatcher};
 use jj_lib::merge::Merge;
 use jj_lib::merge_contributions::{
     ConflictRegion, MemberToken, MergeContributions, PathContributions, RegionContent, RegionSide,
@@ -824,7 +824,9 @@ pub(super) fn ruled_tree(
         }
     }
     for (ancestor, roots) in inside {
-        if let Some((plain, hand_change_left_out)) = trees.ruled_at(ancestor, roots)? {
+        if let Some((plain, hand_change_left_out)) =
+            trees.ruled_at(&old_answers.tree, ancestor, roots)?
+        {
             overrides.push((ancestor.to_owned(), plain, Some(hand_change_left_out)));
         }
     }
@@ -875,15 +877,9 @@ fn contributions(
     ruling: &Ruling,
     paths: &[RepoPathBuf],
 ) -> Result<(MergeContributions, MergeContributions), JjError> {
-    let ids: Vec<&JjCommitId> = old
-        .iter()
-        .chain(new)
-        .map(jj_lib::commit::Commit::id)
-        .collect();
-    let tokens = member_tokens(&ids, &ruling.replaced);
-    let tokened: Vec<(jj_lib::commit::Commit, MemberToken)> =
-        old.iter().chain(new).cloned().zip(tokens).collect();
-    let (old, new) = tokened.split_at(old.len());
+    let (old_tokens, new_tokens) = member_tokens(old, new, &ruling.replaced);
+    let old: Vec<_> = old.iter().cloned().zip(old_tokens).collect();
+    let new: Vec<_> = new.iter().cloned().zip(new_tokens).collect();
     let lacking = |from: &[(jj_lib::commit::Commit, MemberToken)],
                    beside: &[(jj_lib::commit::Commit, MemberToken)]| {
         from.iter()
@@ -914,49 +910,43 @@ fn contributions(
         }
     };
     Ok((
-        read(old, &lacking(new, old))?,
-        read(new, &lacking(old, new))?,
+        read(&old, &lacking(&new, &old))?,
+        read(&new, &lacking(&old, &new))?,
     ))
 }
 
-/// A member token for each of `parents`, in their order. One commit is one
-/// member wherever it appears, and so are each tip of `replaced` and the
-/// parent it replaces; every other parent is a member of its own, a hand fix
-/// or a carrier too. A token is bookkeeping: spec R11 compares how many
-/// members contribute, never which.
+/// Give each old parent its own token. A new parent uses the token of the
+/// member it replaces, or the token of an unchanged parent. Keep the maps
+/// separate: the same commit can be the old tip of one member and the new tip
+/// of another. A single new tip shared by multiple advances has one token.
 fn member_tokens(
-    parents: &[&JjCommitId],
+    old: &[jj_lib::commit::Commit],
+    new: &[jj_lib::commit::Commit],
     replaced: &[(JjCommitId, JjCommitId)],
-) -> Vec<MemberToken> {
-    let first = |id: &JjCommitId| parents.iter().position(|parent| *parent == id);
-    // Each parent's member, as a link towards the first parent of it: every
-    // link points to an earlier parent or to itself, so following links ends.
-    let mut member: Vec<usize> = parents
+) -> (Vec<MemberToken>, Vec<MemberToken>) {
+    let old_ids: BTreeMap<_, _> = old
         .iter()
         .enumerate()
-        .map(|(at, parent)| first(parent).unwrap_or(at))
+        .map(|(index, commit)| (commit.id(), MemberToken(index)))
         .collect();
-    let root = |member: &[usize], mut at: usize| {
-        while let Some(&up) = member.get(at) {
-            if up == at {
-                break;
-            }
-            at = up;
-        }
-        at
-    };
-    for (tip, old) in replaced {
-        let (Some(tip), Some(old)) = (first(tip), first(old)) else {
-            continue;
-        };
-        let (tip, old) = (root(&member, tip), root(&member, old));
-        if let Some(link) = member.get_mut(tip.max(old)) {
-            *link = tip.min(old);
+    let mut successors = BTreeMap::new();
+    for (tip, parent) in replaced {
+        if let Some(&token) = old_ids.get(parent) {
+            successors.entry(tip).or_insert(token);
         }
     }
-    (0..parents.len())
-        .map(|at| MemberToken(root(&member, at)))
-        .collect()
+    let new_tokens = new
+        .iter()
+        .enumerate()
+        .map(|(index, commit)| {
+            successors
+                .get(commit.id())
+                .or_else(|| old_ids.get(commit.id()))
+                .copied()
+                .unwrap_or(MemberToken(old.len() + index))
+        })
+        .collect();
+    ((0..old.len()).map(MemberToken).collect(), new_tokens)
 }
 
 /// The trees spec R11's rule reads at a path ([`ruled_tree`]).
@@ -1011,14 +1001,17 @@ impl RuleTrees {
         let new = value_at(&self.new, path)?;
         let duplicate = value_at(&self.duplicate, path)?.simplify();
         if signature(old_answer) == signature(new_answer) {
-            let kept = match replay_splits(old_answer, new_answer) {
+            let replay = match replay_splits(old_answer, new_answer) {
                 Some(splits) => reapplied(store, path, (&answered, &new, splits))?,
-                None => None,
+                None => Replay::KeepDuplicate,
             };
-            return Ok(match kept {
-                Some(kept) if kept != duplicate => Ruled::Reapplied(kept),
-                _ => Ruled::Kept,
-            });
+            match replay {
+                Replay::Moved => {}
+                Replay::Reapplied(kept) if kept != duplicate => {
+                    return Ok(Ruled::Reapplied(kept));
+                }
+                _ => return Ok(Ruled::Kept),
+            }
         }
         if new.simplify() == duplicate {
             return Ok(Ruled::Kept);
@@ -1038,6 +1031,7 @@ impl RuleTrees {
     /// the roots.
     fn ruled_at(
         &self,
+        old: &MergedTree,
         ancestor: &RepoPath,
         roots: Vec<(RepoPathBuf, Answered)>,
     ) -> Result<Option<(MergedTreeValue, bool)>, JjError> {
@@ -1045,7 +1039,8 @@ impl RuleTrees {
         if new.simplify() == value_at(&self.duplicate, ancestor)?.simplify() {
             return Ok(None);
         }
-        let mut hand_change_left_out = false;
+        let mut hand_change_left_out =
+            sibling_change_left_out((old, &self.release), ancestor, &roots, &new)?;
         for (path, answered) in roots {
             hand_change_left_out = hand_change_left_out
                 || answered.hand_change_left_out(self.duplicate.store(), &path)?;
@@ -1117,6 +1112,64 @@ impl RuleTrees {
             release,
         }))
     }
+}
+
+/// A write at a file/directory conflict replaces all its directory terms,
+/// not just the old conflict roots. Check the other changes the release made
+/// under it against the surviving directory sides of the plain merge.
+fn sibling_change_left_out(
+    (old, release): (&MergedTree, &MergedTree),
+    ancestor: &RepoPath,
+    roots: &[(RepoPathBuf, Answered)],
+    plain: &MergedTreeValue,
+) -> Result<bool, JjError> {
+    let matcher = PrefixMatcher::new([ancestor]);
+    let mut changes = old.diff(release, &matcher);
+    let mut directories = None;
+    let mut leaves = Vec::new();
+    while let Some(entry) = super::next_stream_item(changes.as_mut()) {
+        if roots.iter().any(|(root, _)| entry.path.starts_with(root)) {
+            continue;
+        }
+        let values = entry.values.map_err(|error| store_error(&error))?;
+        let authored = values.after.simplify();
+        let Some((directory, name)) = entry.path.strip_prefix(ancestor).and_then(RepoPath::split)
+        else {
+            if authored != plain.simplify() {
+                return Ok(true);
+            }
+            continue;
+        };
+        let sides = read_once(&mut directories, || {
+            plain
+                .adds()
+                .filter_map(|value| match value {
+                    Some(TreeValue::Tree(id)) => Some(id),
+                    _ => None,
+                })
+                .map(|id| {
+                    block_on(release.store().get_tree(ancestor.to_owned(), id))
+                        .map_err(|error| store_error(&error))
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })?;
+        leaves.clear();
+        for tree in sides {
+            let subtree = block_on(tree.sub_tree_recursive(directory))
+                .map_err(|error| store_error(&error))?;
+            leaves.push(subtree.and_then(|tree| tree.value(name).cloned()));
+        }
+        if authored.adds().any(|value| {
+            if value.is_none() && authored.is_resolved() {
+                leaves.iter().any(Option::is_some)
+            } else {
+                !leaves.contains(value)
+            }
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A conflict of the plain merge of the release in hand's own parents that
@@ -1196,6 +1249,13 @@ fn replay_splits<'a>(
     Some([text_base(old_split)?, text_base(new_split)?])
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Replay {
+    Moved,
+    KeepDuplicate,
+    Reapplied(MergedTreeValue),
+}
+
 /// The release's resolution at `path` re-applied to `new`, the new parents'
 /// plain merge there, where it leaves the same conflict as the old merge
 /// ([`signature`]): what a keep writes in place of the duplicate's value.
@@ -1210,17 +1270,17 @@ fn replay_splits<'a>(
 /// merges for the region of that index. Each merge is split as the
 /// merge-contribution API's first reading of it is, `splits`: that reading's
 /// first base read first ([`with_first_base`]), and as many regions as it
-/// leaves. The two readings are equal where the signatures are, so a region
-/// of that index is the same region in both: the release's answer to each
-/// region
-/// and its hand edits elsewhere are carried, and the new merge's changes
-/// elsewhere are taken. A release that left part of the conflict open holds
+/// leaves. Equal signatures alone do not locate the regions; matching
+/// lines of clean text must also stay on the same side of each region.
+/// A replay carries each region's answer and hand edits elsewhere; the new
+/// merge supplies its clean changes.
+/// A release that left part of the conflict open holds
 /// a conflict of its own; each of its terms is re-applied alike, so a part
 /// it answered keeps its answer and a part it left open stays open. The
 /// placeholders come from a nonce, the SHA-256 of the texts merged
 /// ([`digest_nonce`]); a text that holds the nonce fails the edit.
 ///
-/// `None`, which keeps the duplicate's value, where the release's value is
+/// `KeepDuplicate` where the release's value is
 /// not regular files of one executable bit, either merge is not a conflict
 /// between regular files, either holds no base with its reading's first
 /// base's bytes, either split leaves another number of regions than its
@@ -1229,7 +1289,7 @@ fn reapplied(
     store: &jj_lib::store::Store,
     path: &RepoPath,
     conflict: (&Answered, &MergedTreeValue, [(&[u8], usize); 2]),
-) -> Result<Option<MergedTreeValue>, JjError> {
+) -> Result<Replay, JjError> {
     reapplied_with(store, path, conflict, digest_nonce)
 }
 
@@ -1241,10 +1301,10 @@ fn reapplied_with(
     path: &RepoPath,
     (answered, new, [old_split, new_split]): (&Answered, &MergedTreeValue, [(&[u8], usize); 2]),
     nonce: impl FnOnce(&[&[u8]]) -> String,
-) -> Result<Option<MergedTreeValue>, JjError> {
+) -> Result<Replay, JjError> {
     let release_value = answered.release.simplify();
     let Some(files) = regular_files(&release_value) else {
-        return Ok(None);
+        return Ok(Replay::KeepDuplicate);
     };
     let release: Option<Merge<Vec<u8>>> = if release_value.is_resolved() {
         regular_file_content(store, path, &release_value)?.map(Merge::resolved)
@@ -1252,7 +1312,7 @@ fn reapplied_with(
         regular_terms(store, path, &release_value)?
     };
     let Some(new_terms) = regular_terms(store, path, &new.simplify())? else {
-        return Ok(None);
+        return Ok(Replay::KeepDuplicate);
     };
     let split = |terms: &Merge<Vec<u8>>, first: &[u8]| {
         with_first_base(&terms.map(Vec::as_slice), first)
@@ -1266,7 +1326,7 @@ fn reapplied_with(
             .and_then(|terms| split(terms, old_split.0)),
         split(&new_terms, new_split.0),
     ) else {
-        return Ok(None);
+        return Ok(Replay::KeepDuplicate);
     };
     let texts: Vec<&[u8]> = release
         .iter()
@@ -1288,28 +1348,33 @@ fn reapplied_with(
         });
     }
     let placeholder = |region: usize| format!("knives R11 region {nonce} {region}\n");
-    let (old_text, old_regions) = with_placeholders(&old, placeholder);
-    let (new_text, new_regions) = with_placeholders(&new, placeholder);
-    // Each split reads the terms as the API's reading does; where either
-    // leaves another count, a placeholder could stand for another region.
-    if old_regions != old_split.1 || new_regions != new_split.1 || old_regions != new_regions {
-        return Ok(None);
+    let old_layout = with_placeholders(&old, placeholder);
+    let new_layout = with_placeholders(&new, placeholder);
+    // A reading with a different number of regions cannot be replayed.
+    if old_layout.regions.len() != old_split.1
+        || new_layout.regions.len() != new_split.1
+        || old_layout.regions.len() != new_layout.regions.len()
+    {
+        return Ok(Replay::KeepDuplicate);
+    }
+    if old_layout.crosses_unchanged_text(&new_layout) {
+        return Ok(Replay::Moved);
     }
     let mut kept = Vec::new();
     for term in &release {
         let merged = merge_hunks(
             &Merge::from_vec(vec![
                 term.as_ref(),
-                old_text.as_slice(),
-                new_text.as_slice(),
+                old_layout.text.as_slice(),
+                new_layout.text.as_slice(),
             ]),
             store.merge_options(),
         );
         let MergeResult::Resolved(text) = merged else {
-            return Ok(None);
+            return Ok(Replay::KeepDuplicate);
         };
         if holds(&text, nonce.as_bytes()) {
-            return Ok(None);
+            return Ok(Replay::KeepDuplicate);
         }
         let id = block_on(store.write_file(path, &mut text.as_slice()))
             .map_err(|error| store_error(&error))?;
@@ -1319,7 +1384,7 @@ fn reapplied_with(
             copy_id: files.copy_id.clone(),
         }));
     }
-    Ok(Some(Merge::from_vec(kept).simplify()))
+    Ok(Replay::Reapplied(Merge::from_vec(kept).simplify()))
 }
 
 /// The placeholders' nonce of `texts` ([`reapplied`]): the SHA-256 of each
@@ -1340,15 +1405,62 @@ fn digest_nonce(texts: &[&[u8]]) -> String {
     hex
 }
 
-/// The text of `hunks`, a merge's hunks in file order, with each hunk that
-/// does not resolve on its own ([`Merge::simplify`]) written as
-/// `placeholder` of its index among those hunks; and how many those are.
+/// A merge's clean text, with explicit positions of the unresolved regions.
+struct ReplayLayout {
+    text: Vec<u8>,
+    regions: Vec<Range<usize>>,
+}
+
+impl ReplayLayout {
+    /// Does a corresponding region now fall on the other side of an
+    /// unchanged line? Only clean text can anchor the alignment: otherwise
+    /// equal placeholders can appear to move that line instead.
+    fn crosses_unchanged_text(&self, new: &Self) -> bool {
+        if self.text == new.text && self.regions == new.regions {
+            return false;
+        }
+        let alignment = ContentDiff::for_tokenizer(
+            [self.text.as_slice(), new.text.as_slice()],
+            |bytes| {
+                let layout = if std::ptr::eq(bytes, self.text.as_slice()) {
+                    self
+                } else {
+                    new
+                };
+                let mut lines = find_line_ranges(bytes);
+                lines.retain(|line| {
+                    let index = layout
+                        .regions
+                        .partition_point(|region| region.end <= line.start);
+                    layout
+                        .regions
+                        .get(index)
+                        .is_none_or(|region| region.start >= line.end)
+                });
+                lines
+            },
+            CompareBytesExactly,
+        );
+        alignment.hunk_ranges().any(|hunk| {
+            if hunk.kind != DiffHunkKind::Matching {
+                return false;
+            }
+            let [old_line, new_line] = hunk.ranges.as_slice() else {
+                return false;
+            };
+            let preceding =
+                |layout: &Self, start| layout.regions.partition_point(|region| region.end <= start);
+            preceding(self, old_line.start) != preceding(new, new_line.start)
+        })
+    }
+}
+
 fn with_placeholders<T: AsRef<[u8]> + Clone + Eq + std::hash::Hash>(
     hunks: &[Merge<T>],
     placeholder: impl Fn(usize) -> String,
-) -> (Vec<u8>, usize) {
+) -> ReplayLayout {
     let mut text = Vec::new();
-    let mut regions = 0;
+    let mut regions = Vec::new();
     for hunk in hunks {
         if let Some(resolved) = hunk.as_resolved() {
             text.extend_from_slice(resolved.as_ref());
@@ -1357,11 +1469,12 @@ fn with_placeholders<T: AsRef<[u8]> + Clone + Eq + std::hash::Hash>(
         if let Some(resolved) = hunk.simplify().as_resolved() {
             text.extend_from_slice(resolved.as_ref());
         } else {
-            text.extend_from_slice(placeholder(regions).as_bytes());
-            regions += 1;
+            let start = text.len();
+            text.extend_from_slice(placeholder(regions.len()).as_bytes());
+            regions.push(start..text.len());
         }
     }
-    (text, regions)
+    ReplayLayout { text, regions }
 }
 
 /// Whether `text` holds `needle`, which is not empty.
@@ -2267,7 +2380,9 @@ mod tests {
             (old_first.as_slice(), regions),
             (new_first.as_slice(), regions),
         ];
-        let expected = expected.map(|text| Merge::resolved(file(text)));
+        let expected = expected.map_or(super::Replay::KeepDuplicate, |text| {
+            super::Replay::Reapplied(Merge::resolved(file(text)))
+        });
         let mut misplaced = Vec::new();
         for (old_at, old) in olds.iter().enumerate() {
             let answered = trees
@@ -3035,7 +3150,10 @@ mod tests {
         // Then: the first is re-applied, and the second fails the edit,
         // naming the nonce, rather than writing a text a placeholder could
         // have been read into.
-        assert!(matches!(clean, Ok(Some(_))), "{clean:?}");
+        assert!(
+            matches!(clean, Ok(super::Replay::Reapplied(_))),
+            "{clean:?}"
+        );
         assert!(
             matches!(&collided, Err(JjError::Read { detail, .. }) if detail.contains("PLANTED")),
             "{collided:?}"
