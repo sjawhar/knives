@@ -1142,6 +1142,11 @@ fn prepare_consumer(consumer: Consumer, gate: bool) -> Prepared {
         Consumer::Gate | Consumer::Replaced => {
             lab::extend_branch(&history.lab, M1, "inherited.txt", "kept one\n");
             if matches!(consumer, Consumer::Gate) {
+                // The advanced M1's own change, read from P1, the base the
+                // Historical record gives it, takes `kept two` out of
+                // `feat/inherited`'s lines: the gate carries that line by
+                // M1's change, and the record goes ahead. Read from its
+                // ordinary base, the trunk, M1's change holds no such line.
                 let advanced = commit_at(&history.lab, M1);
                 let subject = compose(
                     &history.lab,
@@ -1150,7 +1155,7 @@ fn prepare_consumer(consumer: Consumer, gate: bool) -> Prepared {
                 );
                 publish(&history.lab);
                 publication(&history.lab, &history.home, &subject);
-                (vec!["cut".into()], 3)
+                (vec!["cut".into()], 0)
             } else {
                 (vec!["advance".into(), M1.into()], 3)
             }
@@ -1519,19 +1524,25 @@ fn prepare_sensitive_drop() -> Prepared {
         p2_files: &[("CHANGELOG.md", m2)],
         ..super::FixtureShape::default()
     });
-    let mut args = history.args();
-    args.extend([
-        "--allow-loss",
-        "fixture accounts for the inherited removed line restored by both new members",
-    ]);
-    let recorded = run(&history.lab, &history.home, &args);
+    let recorded = run(&history.lab, &history.home, &history.args());
     exact(&recorded, 0);
+    // M1, built on P1, puts back the line K removed: the record carries it
+    // by M1's change (the gate's rewrite rule), with no waiver, and records
+    // no loss.
+    let carried = format!(
+        "{INHERITED}@{}: 1 line(s) carried as rewritten by {M1}@{}",
+        history.inherited.short(),
+        history.m1.short(),
+    );
+    assert!(text(&recorded).contains(&carried), "{}", text(&recorded));
     assert!(
-        text(&recorded).contains("removed line put back ‹- restored entry›"),
+        !text(&recorded).contains("removed line put back ‹- restored entry›"),
         "{}",
         text(&recorded)
     );
-    assert_eq!(history.event().kind, Kind::Historical);
+    let event = history.event();
+    assert_eq!(event.kind, Kind::Historical);
+    assert!(!event.text.contains("; lost:"), "{event:?}");
     assert_eq!(
         lab::file_at_revision(&history.lab, "main@origin", "CHANGELOG.md"),
         lab::file_at_revision(&history.lab, M1, "CHANGELOG.md"),
@@ -2272,7 +2283,19 @@ fn assert_head_outcome(prepared: &Prepared, consumer: Consumer) {
         let commit = commit_at(&prepared.history.lab, RELEASE);
         let (_, parents) = git_facts(&prepared.history.lab, &commit);
         let entries = ledger_entries(&prepared.history.home);
-        let recorded = assert_recorded_composition(&entries, &commit, &parents);
+        // C2's plain cut of the published subject lists its members, then P2,
+        // its carrier (`cut_event` in `src/release_cut.rs`).
+        let listed: Vec<String> = if matches!(consumer, Consumer::Gate) {
+            let carrier = prepared.history.p2.to_string();
+            let (carriers, members): (Vec<String>, Vec<String>) = parents
+                .iter()
+                .cloned()
+                .partition(|parent| *parent == carrier);
+            members.into_iter().chain(carriers).collect()
+        } else {
+            parents.clone()
+        };
+        let recorded = assert_recorded_composition(&entries, &commit, &listed);
         let historical = prepared
             .args
             .iter()
@@ -2348,7 +2371,29 @@ fn assert_head_outcome(prepared: &Prepared, consumer: Consumer) {
             );
         }
     }
-    if matches!(consumer, Consumer::Gate | Consumer::Replaced) {
+    if matches!(consumer, Consumer::Gate) {
+        // The credit names P1 as M1's base: the gate read the advanced M1
+        // from the base the Historical record gives it, and the commit of
+        // M1's that it credits.
+        let rendered = text(&output);
+        let carried = format!(
+            "{INHERITED}@{}: 1 line(s) carried as rewritten by {M1}@{}, whose own commit ",
+            prepared.history.inherited.short(),
+            commit_at(&prepared.history.lab, M1).short(),
+        );
+        let on = format!(
+            " on {} deleted or replaced them",
+            prepared.history.p1.short()
+        );
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.contains(&carried) && line.ends_with(&on)),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("added line lost"), "{rendered}");
+    }
+    if matches!(consumer, Consumer::Replaced) {
         let rendered = text(&output);
         assert!(
             rendered.contains("inherited.txt:2") && rendered.contains("kept two"),
