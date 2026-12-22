@@ -1508,19 +1508,19 @@ pub(super) fn gr19_forget_replacement() {
     )
     .expect("native fixture settings");
     let repo_dir = one.checkout.join(".jj/repo");
-    let loader = jj_lib::repo::RepoLoader::init_from_file_system(
-        &settings,
-        &repo_dir,
-        &jj_lib::default_backend_factories::default_backend_factories(),
-    )
-    .expect("load native fixture repository");
-    let mut workspace = jj_lib::workspace::Workspace::load(
-        &settings,
-        &replacement,
-        &jj_lib::default_backend_factories::default_backend_factories(),
-        &jj_lib::default_backend_factories::default_working_copy_factories(),
-    )
-    .expect("load live B");
+    let factories = jj_lib::default_backend_factories::default_backend_factories();
+    let loader = factories
+        .load_repo(&settings, &repo_dir)
+        .expect("load native fixture repository");
+    let mut workspace = jj_lib::default_backend_factories::default_workspace_loader_factory()
+        .create(&replacement)
+        .expect("find live B")
+        .load(
+            &settings,
+            &factories,
+            &jj_lib::default_backend_factories::default_working_copy_factories(),
+        )
+        .expect("load live B");
     let gate = Gate::new();
     let mut held = Boundary::hold(&gate, &case, one, &mut Scenario::command(one, false));
     let mut working_copy =

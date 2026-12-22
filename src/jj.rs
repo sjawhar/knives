@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 use std::future::Future;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Command;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
@@ -14,18 +15,20 @@ use std::time::Duration;
 
 use futures_core::Stream as _;
 use jj_lib::backend::{
-    BackendError, BackendResult, CommitId as JjCommitId, CopyId, FileId, MergedTreeValue, TreeValue,
+    BackendError, BackendResult, CommitId as JjCommitId, CopyId, FileId, MergedTreeValue,
+    MergedTreeValueExt as _, TreeValue,
 };
 use jj_lib::config::{ConfigLayer, ConfigResolutionContext, ConfigSource, StackedConfig};
+use jj_lib::conflict_labels::ConflictLabels;
 use jj_lib::conflicts::extract_as_single_hunk;
 use jj_lib::default_backend_factories::{
-    default_backend_factories, default_working_copy_factories,
+    default_backend_factories, default_working_copy_factories, default_workspace_loader_factory,
 };
 #[cfg(test)]
 use jj_lib::files::{MergeResult, merge_hunks};
 use jj_lib::git_backend::GitBackend;
 use jj_lib::local_working_copy::LocalWorkingCopy;
-use jj_lib::matchers::EverythingMatcher;
+use jj_lib::matchers::{EverythingMatcher, PrefixMatcher};
 use jj_lib::merge::{Diff, Merge};
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
@@ -43,10 +46,11 @@ use jj_lib::rewrite::{
 };
 use jj_lib::settings::UserSettings;
 use jj_lib::simple_workspace_store::SimpleWorkspaceStore;
+use jj_lib::store_factories::read_commit_backend_type;
 use jj_lib::transaction::Transaction;
 use jj_lib::tree_merge::resolve_file_values;
 use jj_lib::working_copy::WorkingCopy as _;
-use jj_lib::workspace::Workspace;
+use jj_lib::workspace::{Workspace, WorkspaceLoadError};
 use jj_lib::workspace_store::WorkspaceStore as _;
 use thiserror::Error;
 
@@ -530,13 +534,8 @@ impl Staged {
         if !moved.is_empty() {
             return Ok(Err(moved));
         }
-        let workspace = Workspace::load(
-            &repo_settings(&self.path, Signing::Off)?,
-            &self.path,
-            &default_backend_factories(),
-            &default_working_copy_factories(),
-        )
-        .map_err(|error| staging_error(&error))?;
+        let workspace = load_workspace(&self.path, &repo_settings(&self.path, Signing::Off)?)
+            .map_err(|error| staging_error(&error))?;
         let name = workspace.workspace_name();
         let own_working_copy_moved =
             head.repo.view().get_wc_commit_id(name) != tx.repo().view().get_wc_commit_id(name);
@@ -1712,15 +1711,12 @@ impl Repo {
 
     fn loader(path: &Path, signing: Signing) -> Result<RepoLoader, JjError> {
         let settings = repo_settings(path, signing)?;
-        RepoLoader::init_from_file_system(
-            &settings,
-            &path.join(".jj/repo"),
-            &default_backend_factories(),
-        )
-        .map_err(|error| JjError::Open {
-            path: path.display().to_string(),
-            detail: error.to_string(),
-        })
+        default_backend_factories()
+            .load_repo(&settings, &path.join(".jj/repo"))
+            .map_err(|error| JjError::Open {
+                path: path.display().to_string(),
+                detail: error.to_string(),
+            })
     }
 
     pub fn workspaces(&self) -> Result<Vec<(WorkspaceName, ChangeId)>, JjError> {
@@ -1770,16 +1766,11 @@ impl Repo {
         }
 
         let settings = repo_settings(destination, Signing::Off)?;
-        let mut workspace = Workspace::load(
-            &settings,
-            destination,
-            &default_backend_factories(),
-            &default_working_copy_factories(),
-        )
-        .map_err(|error| JjError::Open {
-            path: destination.display().to_string(),
-            detail: error.to_string(),
-        })?;
+        let mut workspace =
+            load_workspace(destination, &settings).map_err(|error| JjError::Open {
+                path: destination.display().to_string(),
+                detail: error.to_string(),
+            })?;
         let workspace_repo_path =
             workspace
                 .repo_path()
@@ -2443,10 +2434,7 @@ impl Repo {
         let revision = self.commit(revision.as_str())?;
         let target = self.commit(target.as_str())?;
         let mut changed = Vec::new();
-        for entry in collect_stream(
-            base.tree()
-                .diff_stream(&revision.tree(), &EverythingMatcher),
-        ) {
+        for entry in collect_stream(base.tree().diff(&revision.tree(), &EverythingMatcher)) {
             entry.values.map_err(|error| store_error(&error))?;
             changed.push(entry.path.as_internal_file_string().to_owned());
         }
@@ -2458,7 +2446,9 @@ impl Repo {
             .any(|path| changed.contains(path));
         let outcome = if conflicted {
             RebaseOutcome::Conflicted
-        } else if block_on(replayed.is_empty(tx.repo())).map_err(|error| store_error(&error))? {
+        } else if block_on(replayed.is_empty(tx.repo().index()))
+            .map_err(|error| store_error(&error))?
+        {
             RebaseOutcome::Empty
         } else {
             RebaseOutcome::CleanNonEmpty
@@ -2483,7 +2473,7 @@ impl Repo {
         let tip = self.commit(revision.as_str())?;
         let base = self.commit(base.as_str())?;
         let mut paths = Vec::new();
-        for entry in collect_stream(base.tree().diff_stream(&tip.tree(), &EverythingMatcher)) {
+        for entry in collect_stream(base.tree().diff(&tip.tree(), &EverythingMatcher)) {
             entry.values.map_err(|error| store_error(&error))?;
             paths.push(entry.path);
         }
@@ -2508,7 +2498,13 @@ impl Repo {
                 .collect::<Result<_, _>>()?;
             let merged = block_on(merge_commit_trees(self.repo.as_ref(), &parents))
                 .map_err(|error| store_error(&error))?;
-            if !collect_stream(merged.diff_stream(&commit.tree(), &matcher)).is_empty() {
+            let mut diff = merged.diff(&commit.tree(), &matcher);
+            let mut changed = false;
+            while let Some(entry) = next_stream_item(diff.as_mut()) {
+                entry.values.map_err(|error| store_error(&error))?;
+                changed = true;
+            }
+            if changed {
                 edited.push(CommitId::new(id.hex()));
             }
         }
@@ -2848,7 +2844,7 @@ impl Repo {
         let tip_tree = self.commit(tip.as_str())?.tree();
         let store = self.repo.store();
         let mut lines = MemberLines::new(label.to_owned(), tip.clone(), fork_point.clone());
-        for entry in collect_stream(fork_tree.diff_stream(&tip_tree, matcher)) {
+        for entry in collect_stream(fork_tree.diff(&tip_tree, matcher)) {
             let values = entry.values.map_err(|error| store_error(&error))?;
             let held =
                 block_on(release.path_value(&entry.path)).map_err(|error| store_error(&error))?;
@@ -3197,15 +3193,14 @@ impl Repo {
             }
             let tree = commit.tree();
             if let Some(first) = &first_tree {
-                let mut changes = std::pin::pin!(first.diff_stream(&tree, &EverythingMatcher));
-                while let Some(entry) = block_on(std::future::poll_fn(|context| {
-                    changes.as_mut().poll_next(context)
-                })) {
+                let mut changes = first.diff(&tree, &EverythingMatcher);
+                while let Some(entry) = next_stream_item(changes.as_mut()) {
                     let values = entry.values.map_err(|error| store_error(&error))?;
                     read_value(&entry.path, &values.after)?;
                 }
             } else {
-                for (path, value) in tree.entries() {
+                let mut entries = tree.entries();
+                while let Some((path, value)) = next_stream_item(entries.as_mut()) {
                     read_value(&path, &value.map_err(|error| store_error(&error))?)?;
                 }
                 first_tree = Some(tree);
@@ -3246,7 +3241,8 @@ impl Repo {
         let tree = self.commit(revision)?.tree();
         let store = self.repo.store();
         let mut repeated = Vec::new();
-        for (path, value) in tree.entries() {
+        let mut entries = tree.entries();
+        while let Some((path, value)) = next_stream_item(entries.as_mut()) {
             if !changelog_union::eligible(path.as_internal_file_string()) {
                 continue;
             }
@@ -4283,7 +4279,7 @@ impl Repo {
         Ok(
             matches!(commit.parent_ids(), [parent] if on.contains(parent))
                 && commit.description().is_empty()
-                && block_on(commit.is_empty(self.repo.as_ref()))
+                && block_on(commit.is_empty(self.repo.index()))
                     .map_err(|error| store_error(&error))?,
         )
     }
@@ -4717,11 +4713,13 @@ impl Repo {
             }
         }
         let extensions: [Box<dyn jj_lib::revset::SymbolResolverExtension>; 0] = [];
-        let id = SymbolResolver::new(self.repo.as_ref(), &extensions)
-            .resolve_symbol(self.repo.as_ref(), revision)
-            .map_err(|error| JjError::Revision {
-                revision: revision.to_owned(),
-                detail: error.to_string(),
+        let resolver = SymbolResolver::new(self.repo.as_ref(), &extensions);
+        let id =
+            block_on(resolver.resolve_symbol(self.repo.as_ref(), revision)).map_err(|error| {
+                JjError::Revision {
+                    revision: revision.to_owned(),
+                    detail: error.to_string(),
+                }
             })?;
         self.unconcealed(revision, &id)?;
         self.repo
@@ -4990,13 +4988,23 @@ fn replayed_tree(
     target: &MergedTree,
 ) -> Result<MergedTree, JjError> {
     let store = revision.store();
-    let mut masked: Vec<(RepoPathBuf, MergedTreeValue)> = Vec::new();
-    for entry in collect_stream(base.diff_stream(&revision, &EverythingMatcher)) {
+    let mut masked = Vec::new();
+    for entry in collect_stream(base.diff(&revision, &EverythingMatcher)) {
         if !changelog_union::eligible(entry.path.as_internal_file_string()) {
             continue;
         }
         let values = entry.values.map_err(|error| store_error(&error))?;
-        let Some(base_content) = regular_file_content(store, &entry.path, &values.before)? else {
+        let Ok(Some(TreeValue::File {
+            id,
+            executable,
+            copy_id,
+        })) = values.before.into_resolved()
+        else {
+            continue;
+        };
+        let Some(base_content) =
+            file_content(store, &entry.path, &id).map_err(|error| store_error(&error))?
+        else {
             continue;
         };
         let Some(member_content) = regular_file_content(store, &entry.path, &values.after)? else {
@@ -5013,7 +5021,14 @@ fn replayed_tree(
             &member_content,
             store.merge_options(),
         ) {
-            masked.push((entry.path, values.before));
+            masked.push((
+                entry.path,
+                TreeValue::File {
+                    id,
+                    executable,
+                    copy_id,
+                },
+            ));
         }
     }
     if masked.is_empty() {
@@ -5021,9 +5036,9 @@ fn replayed_tree(
     }
     let mut builder = MergedTreeBuilder::new(revision);
     for (path, value) in masked {
-        builder.set_or_remove(path, value);
+        builder.set_or_remove(path, Some(value));
     }
-    block_on(builder.write_tree()).map_err(|error| store_error(&error))
+    block_on(builder.write_tree_resolved()).map_err(|error| store_error(&error))
 }
 
 /// A scratch child of `base` with `tree`, rebased onto `onto` in `tx`, which
@@ -5037,6 +5052,38 @@ fn replayed_commit(
         .map_err(|error| native_store_error(&error, tx.repo().store()))?;
     block_on(rebase_commit(tx.repo_mut(), synthetic, vec![onto.clone()]))
         .map_err(|error| native_store_error(&error, tx.repo().store()))
+}
+
+fn check_directory_resolutions(
+    revision: &MergedTree,
+    target: &MergedTree,
+    directories: &[RepoPathBuf],
+    uncarried: &mut Vec<String>,
+) -> Result<(), JjError> {
+    if directories.is_empty() {
+        return Ok(());
+    }
+    // Equal directory terms can hide a change in the order of a child's
+    // uncanceled terms. Compare leaves even when directory terms cancel.
+    let matcher = PrefixMatcher::new(directories);
+    let mut diff = revision.diff(target, &matcher);
+    while let Some(entry) = next_stream_item(diff.as_mut()) {
+        let values = entry.values.map_err(|error| store_error(&error))?;
+        let authored = values.before.simplify();
+        if authored.is_absent() || authored == values.after.simplify() {
+            continue;
+        }
+        // Extra files in the target do not count. Report an uncarried leaf
+        // at its own path and at the directory that replaced the conflict.
+        let dir = directories.iter().find(|dir| entry.path.starts_with(dir));
+        for path in std::iter::once(&entry.path).chain(dir) {
+            let path = path.as_internal_file_string();
+            if !uncarried.iter().any(|existing| existing == path) {
+                uncarried.push(path.to_owned());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The paths of the change `resolution` holds against `base`, the tree of
@@ -5063,26 +5110,79 @@ fn uncarried_change(
 ) -> Result<Vec<String>, JjError> {
     let (revision, target) = (resolution.tree(), onto.tree());
     let mut uncarried = Vec::new();
-    let mut resolved: Vec<(RepoPathBuf, MergedTreeValue)> = Vec::new();
-    for entry in collect_stream(base.diff_stream(&revision, &EverythingMatcher)) {
-        let values = entry.values.map_err(|error| store_error(&error))?;
+    let mut resolved = Vec::new();
+    let mut directory_resolutions: Vec<RepoPathBuf> = Vec::new();
+    for entry in collect_stream(base.diff(&revision, &EverythingMatcher)) {
+        let mut values = entry.values.map_err(|error| store_error(&error))?;
+        if directory_resolutions
+            .iter()
+            .any(|path| entry.path.starts_with(path))
+        {
+            continue;
+        }
         if values.before.is_resolved() {
             continue;
         }
+        // The tree walk emits a deletion at a file-to-directory transition
+        // before visiting the contents of the directory.
+        if values.after.is_absent() {
+            values.after =
+                block_on(revision.path_value(&entry.path)).map_err(|error| store_error(&error))?;
+            if !values.after.is_absent() {
+                // Compare this entire resolution against the target. The
+                // tree walk's later child entries are not separate edits.
+                directory_resolutions.push(entry.path.clone());
+            }
+        }
         let held = block_on(target.path_value(&entry.path)).map_err(|error| store_error(&error))?;
-        if held != values.after {
+        // Check the replacement's type here and its authored leaves below.
+        let carried = if directory_resolutions.last() == Some(&entry.path) {
+            held.is_tree()
+        } else {
+            held == values.after
+        };
+        if !carried {
             uncarried.push(entry.path.as_internal_file_string().to_owned());
         }
-        resolved.push((entry.path, values.after));
+        resolved.push((entry.path, values));
     }
+    check_directory_resolutions(&revision, &target, &directory_resolutions, &mut uncarried)?;
     let base = if resolved.is_empty() {
         base
     } else {
+        // Pad the new conflicts to the widest override, growing the base only
+        // if needed. If the base was wider, leave its extra terms untouched.
+        let base_sides = base.tree_ids().num_sides();
+        let override_sides = resolved
+            .iter()
+            .map(|(_, values)| values.after.num_sides())
+            .fold(1, usize::max);
+        let base = if override_sides > base_sides {
+            let store = base.store().clone();
+            let mut ids = base.into_tree_ids();
+            ids.pad_to(override_sides, store.empty_tree_id());
+            MergedTree::new(store, ids, ConflictLabels::unlabeled())
+        } else {
+            base
+        };
         let mut builder = MergedTreeBuilder::new(base);
-        for (path, value) in resolved {
-            builder.set_or_remove(path, value);
+        for (path, values) in resolved {
+            let mut value = values.after;
+            if !value.is_resolved() {
+                value.pad_to(override_sides, &None);
+                if base_sides > override_sides {
+                    let mut before = values.before;
+                    for (term, replacement) in before.iter_mut().zip(value) {
+                        *term = replacement;
+                    }
+                    value = before;
+                }
+            }
+            builder
+                .set_or_remove_terms(path, value)
+                .map_err(|error| store_error(&BackendError::Other(error.into())))?;
         }
-        block_on(builder.write_tree()).map_err(|error| store_error(&error))?
+        block_on(builder.write_tree_resolved()).map_err(|error| store_error(&error))?
     };
     let tree = replayed_tree(&base, revision, &target)?;
     let base = block_on(
@@ -5092,8 +5192,14 @@ fn uncarried_change(
     )
     .map_err(|error| native_store_error(&error, tx.repo().store()))?;
     let replayed = replayed_commit(tx, (base.id(), tree), onto.id())?.tree();
-    for entry in collect_stream(target.diff_stream(&replayed, &EverythingMatcher)) {
+    for entry in collect_stream(target.diff(&replayed, &EverythingMatcher)) {
         entry.values.map_err(|error| store_error(&error))?;
+        if directory_resolutions
+            .iter()
+            .any(|path| entry.path.starts_with(path))
+        {
+            continue;
+        }
         let path = entry.path.as_internal_file_string().to_owned();
         if !uncarried.contains(&path) {
             uncarried.push(path);
@@ -5483,7 +5589,8 @@ fn replay_range(
             return Ok(RebaseOutcome::Conflicted);
         }
         all_empty = all_empty
-            && block_on(replayed.is_empty(mut_repo)).map_err(|error| store_error(&error))?;
+            && block_on(replayed.is_empty(mut_repo.index()))
+                .map_err(|error| store_error(&error))?;
         let _ = replays.insert(original, replayed.id().clone());
     }
     Ok(if all_empty {
@@ -5624,16 +5731,18 @@ pub fn is_workspace_named(directory: &Path, checkout: &Path, name: &WorkspaceNam
     workspace_identity(directory, checkout) == WorkspaceIdentity::Ours(name.clone())
 }
 
-/// The workspace name a directory's working-copy state records.
-fn workspace_name_at(directory: &Path) -> Result<WorkspaceName, JjError> {
-    let settings = repo_settings(directory, Signing::Off)?;
-    let workspace = Workspace::load(
-        &settings,
-        directory,
+fn load_workspace(path: &Path, settings: &UserSettings) -> Result<Workspace, WorkspaceLoadError> {
+    default_workspace_loader_factory().create(path)?.load(
+        settings,
         &default_backend_factories(),
         &default_working_copy_factories(),
     )
-    .map_err(|error| JjError::Open {
+}
+
+/// The workspace name a directory's working-copy state records.
+fn workspace_name_at(directory: &Path) -> Result<WorkspaceName, JjError> {
+    let settings = repo_settings(directory, Signing::Off)?;
+    let workspace = load_workspace(directory, &settings).map_err(|error| JjError::Open {
         path: directory.display().to_string(),
         detail: error.to_string(),
     })?;
@@ -7259,12 +7368,14 @@ fn duplicated_release(
             hand_change_left_out,
         });
     }
-    let rewritten = block_on(
+    let rewritten = block_on(async {
         tx.repo_mut()
             .rewrite_commit(&duplicate)
+            .await
             .set_tree(tree)
-            .write(),
-    )
+            .write()
+            .await
+    })
     .map_err(|error| native_store_error(&error, tx.repo().store()))?;
     Ok((rewritten, unions, plain_merged))
 }
@@ -7290,9 +7401,10 @@ fn union_release_logs(
         return Ok((tree, Vec::new()));
     }
     let store = tree.store().clone();
-    let mut resolutions: Vec<(RepoPathBuf, MergedTreeValue)> = Vec::new();
+    let mut resolutions = Vec::new();
     let mut unions = Vec::new();
-    for (path, value) in tree.conflicts() {
+    let mut conflicts = tree.conflicts();
+    while let Some((path, value)) = next_stream_item(conflicts.as_mut()) {
         let value = value.map_err(|error| store_error(&error))?;
         if !changelog_union::eligible(path.as_internal_file_string()) {
             continue;
@@ -7338,16 +7450,16 @@ fn union_release_logs(
             executable: files.executable,
             copy_id: files.copy_id,
         };
-        resolutions.push((path, Merge::normal(resolved)));
+        resolutions.push((path, resolved));
     }
     if resolutions.is_empty() {
         return Ok((tree, unions));
     }
     let mut builder = MergedTreeBuilder::new(tree);
     for (path, value) in resolutions {
-        builder.set_or_remove(path, value);
+        builder.set_or_remove(path, Some(value));
     }
-    let tree = block_on(builder.write_tree()).map_err(|error| store_error(&error))?;
+    let tree = block_on(builder.write_tree_resolved()).map_err(|error| store_error(&error))?;
     Ok((tree, unions))
 }
 
@@ -7555,7 +7667,7 @@ pub fn resolution_changes(
     let baseline = baseline_tree(repo, baseline)?;
     let store = repo.repo.store();
     let mut changes = ResolutionChanges::default();
-    for entry in collect_stream(baseline.diff_stream(&resolution, &EverythingMatcher)) {
+    for entry in collect_stream(baseline.diff(&resolution, &EverythingMatcher)) {
         let values = entry.values.map_err(|error| store_error(&error))?;
         let path = entry.path.as_internal_file_string().to_owned();
         let sides = if values.before.is_resolved() {
@@ -7855,8 +7967,7 @@ impl Candidate {
         let previous_tree = previous.tree();
         let candidate_tree = self.commit.tree();
         let mut files = Vec::new();
-        for entry in collect_stream(previous_tree.diff_stream(&candidate_tree, &EverythingMatcher))
-        {
+        for entry in collect_stream(previous_tree.diff(&candidate_tree, &EverythingMatcher)) {
             entry.values.map_err(|error| store_error(&error))?;
             files.push(entry.path.as_internal_file_string().to_owned());
         }
@@ -7870,6 +7981,12 @@ impl Candidate {
 pub struct StagedCut {
     pub facts: WriteFacts,
     pub hidden: Vec<HiddenHead>,
+}
+
+fn next_stream_item<S: futures_core::Stream + ?Sized>(mut stream: Pin<&mut S>) -> Option<S::Item> {
+    block_on(std::future::poll_fn(|context| {
+        stream.as_mut().poll_next(context)
+    }))
 }
 
 /// Drain a jj-lib stream with the same noop-waker loop [`block_on`] uses.
@@ -8041,7 +8158,7 @@ enum Signing {
 /// that requires signatures or shows Unverified, and re-signing it by hand
 /// changes its id. Each resolved layer keeps its source and precedence, so jj
 /// merges these tables key by key as it would. jj-lib signs as it writes:
-/// `RepoLoader::init_from_file_system` builds the store's signer from these
+/// `StoreFactories::load_repo` builds the store's signer from these
 /// settings, and every commit builder's write applies `signing.behavior` to the
 /// commit it writes. The one setting knives states for the *checkout* — the
 /// fork's `immutable_heads()`, written by `start` into the repository's own
@@ -8106,8 +8223,9 @@ fn jj_home_dir() -> Option<PathBuf> {
 ///   context `ConfigEnv::resolve_config` fills: the canonical home directory,
 ///   the repository path (`<workspace root>/.jj/repo`, or the canonical store
 ///   a secondary workspace's pointer names, as `DefaultWorkspaceLoader` reads
-///   it), the canonical workspace root, the hostname, every UTF-8 environment
-///   variable, and no command name — so `--when.commands` scopes never apply.
+///   it), the canonical workspace root, the repository's commit backend, the
+///   hostname, every UTF-8 environment variable, and no command name — so
+///   `--when.commands` scopes never apply.
 fn resolved_jj_config(workspace: &Path) -> Result<StackedConfig, JjError> {
     let config_error = |detail: String| JjError::Open {
         path: workspace.display().to_string(),
@@ -8187,10 +8305,12 @@ fn resolved_jj_config(workspace: &Path) -> Result<StackedConfig, JjError> {
     let environment: HashMap<String, String> = std::env::vars_os()
         .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
         .collect();
+    let commit_backend_name = read_commit_backend_type(&repo_path).ok();
     let context = ConfigResolutionContext {
         home_dir: home.as_deref(),
         repo_path: Some(&repo_path),
         workspace_path: Some(&workspace_root),
+        commit_backend_name: commit_backend_name.as_deref(),
         command: None,
         hostname: uname.nodename().to_str().unwrap_or(""),
         environment: &environment,
@@ -8551,10 +8671,7 @@ fn rewrite_description(
     operation: &str,
 ) -> Result<CommitId, JjError> {
     let mut tx = repo.repo.start_transaction();
-    let mut rewrite = tx
-        .repo_mut()
-        .rewrite_commit(target)
-        .set_description(message);
+    let mut rewrite = block_on(tx.repo_mut().rewrite_commit(target)).set_description(message);
     if let Some(tree) = tree {
         rewrite = rewrite.set_tree(tree);
     }
@@ -9655,7 +9772,8 @@ pub fn conflicted_files(repo: &Path, revision: &str) -> Result<Vec<String>, JjEr
 /// never a clean path.
 fn conflicted_paths(tree: &MergedTree) -> Result<Vec<String>, JjError> {
     let mut files = Vec::new();
-    for (file, value) in tree.conflicts() {
+    let mut conflicts = tree.conflicts();
+    while let Some((file, value)) = next_stream_item(conflicts.as_mut()) {
         value.map_err(|error| store_error(&error))?;
         files.push(file.as_internal_file_string().to_owned());
     }
@@ -11091,6 +11209,164 @@ esac
         );
     }
 
+    fn with_fixture_file(
+        tree: super::MergedTree,
+        path: &str,
+        mut bytes: &[u8],
+    ) -> super::MergedTree {
+        let path = super::RepoPath::from_internal_string(path).expect("valid fixture path");
+        let id = super::block_on(tree.store().write_file(path, &mut bytes))
+            .expect("write the fixture file");
+        let mut builder = super::MergedTreeBuilder::new(tree);
+        builder.set_or_remove(
+            path.to_owned(),
+            Some(super::TreeValue::File {
+                id,
+                executable: false,
+                copy_id: super::CopyId::placeholder(),
+            }),
+        );
+        super::block_on(builder.write_tree()).expect("write the fixture tree")
+    }
+
+    fn assemble_fixture_trees(trees: &[super::MergedTree]) -> super::MergedTree {
+        let terms: Vec<_> = trees
+            .iter()
+            .map(|tree| {
+                tree.tree_ids()
+                    .as_resolved()
+                    .expect("one fixture term")
+                    .clone()
+            })
+            .collect();
+        super::MergedTree::new(
+            trees[0].store().clone(),
+            super::Merge::from_vec(terms),
+            super::ConflictLabels::unlabeled(),
+        )
+    }
+
+    fn directory_fixture_repo() -> (
+        tempfile::TempDir,
+        std::sync::Arc<jj_lib::repo::ReadonlyRepo>,
+    ) {
+        let directory = tempfile::tempdir().expect("make an isolated repository directory");
+        let settings = jj_lib::settings::UserSettings::from_config_and_home_dir(
+            jj_lib::config::StackedConfig::with_defaults(),
+            None,
+        )
+        .expect("load fixture settings");
+        let (_, repo) = super::block_on(jj_lib::workspace::Workspace::init_simple(
+            &settings,
+            directory.path(),
+            jj_lib::ref_name::WorkspaceName::DEFAULT,
+        ))
+        .expect("initialize the fixture repository");
+        (directory, repo)
+    }
+
+    fn carried_directory_fixture(
+        repo: &jj_lib::repo::ReadonlyRepo,
+    ) -> (super::MergedTree, super::MergedTree) {
+        use jj_lib::repo::Repo as _;
+
+        let store = repo.store();
+        let empty = super::MergedTree::resolved(store.clone(), store.empty_tree_id().clone());
+        let one = with_fixture_file(empty.clone(), "d", b"first file\n");
+        let two = with_fixture_file(empty.clone(), "d", b"second file\n");
+        let base = assemble_fixture_trees(&[one, empty.clone(), two]);
+        (base, empty)
+    }
+
+    fn fixture_commit(
+        tx: &mut super::Transaction,
+        tree: super::MergedTree,
+    ) -> jj_lib::commit::Commit {
+        use jj_lib::repo::Repo as _;
+
+        let root = tx.repo().store().root_commit_id().clone();
+        super::block_on(tx.repo_mut().new_commit(vec![root], tree).write())
+            .expect("write the fixture commit")
+    }
+
+    #[test]
+    fn a_carried_directory_resolution_allows_target_only_files() {
+        let (_directory, repo) = directory_fixture_repo();
+        let (base, empty) = carried_directory_fixture(&repo);
+        let revision = with_fixture_file(empty.clone(), "d/child", b"the resolution\n");
+        assert!(
+            super::collect_stream(base.diff(&revision, &super::EverythingMatcher))
+                .iter()
+                .any(|entry| {
+                    entry.path.as_internal_file_string() == "d"
+                        && entry
+                            .values
+                            .as_ref()
+                            .expect("read the path diff")
+                            .after
+                            .is_absent()
+                })
+        );
+        let target = with_fixture_file(revision.clone(), "d/extra", b"unrelated\n");
+        let mut tx = repo.start_transaction();
+        let resolution = fixture_commit(&mut tx, revision);
+        let target = fixture_commit(&mut tx, target);
+        assert_eq!(
+            super::uncarried_change(&mut tx, (base.clone(), &resolution), &target)
+                .expect("read the carried resolution"),
+            Vec::<String>::new(),
+        );
+        let wrong_child = with_fixture_file(empty, "d/child", b"not the resolution\n");
+        let wrong_child = fixture_commit(&mut tx, wrong_child);
+        assert!(
+            super::uncarried_change(&mut tx, (base.clone(), &resolution), &wrong_child)
+                .expect("compare the changed child")
+                .contains(&"d/child".to_owned())
+        );
+        let absent = fixture_commit(&mut tx, base.clone());
+        assert!(
+            super::uncarried_change(&mut tx, (base, &resolution), &absent)
+                .expect("compare the missing directory")
+                .contains(&"d".to_owned())
+        );
+    }
+
+    #[test]
+    fn canceled_directory_terms_do_not_hide_an_uncarried_child() {
+        let (_directory, repo) = directory_fixture_repo();
+        let (base, empty) = carried_directory_fixture(&repo);
+        let terms = [
+            b"x\ny\nx\n".as_slice(),
+            b"x\ny\n",
+            b"y\ns\n",
+            b"y\nx\n",
+            b"p\ny\n",
+        ]
+        .map(|text| with_fixture_file(empty.clone(), "d/child", text));
+        let canceled = with_fixture_file(terms[1].clone(), "d/sibling", b"extra\n");
+        let extra = with_fixture_file(canceled.clone(), "outside", b"extra\n");
+        let revision = assemble_fixture_trees(&terms);
+        let mut target_terms = terms.to_vec();
+        target_terms.extend([canceled, extra]);
+        let target = assemble_fixture_trees(&target_terms);
+        let value = |tree: &super::MergedTree, path: &str| {
+            let path = super::RepoPath::from_internal_string(path).expect("valid fixture path");
+            super::block_on(tree.path_value(path))
+                .expect("read the fixture path")
+                .simplify()
+        };
+        assert_eq!(value(&revision, "d"), value(&target, "d"));
+        assert_ne!(value(&revision, "d/child"), value(&target, "d/child"));
+        let mut tx = repo.start_transaction();
+        let resolution = fixture_commit(&mut tx, revision);
+        let target = fixture_commit(&mut tx, target);
+        assert!(
+            super::uncarried_change(&mut tx, (base, &resolution), &target)
+                .expect("compare the nested resolution with the target")
+                .contains(&"d/child".to_owned())
+        );
+    }
+
     /// The trees and values the `sides_in_parent_order` tests read: a store of
     /// its own, in a directory the fixture keeps, and the path every tree
     /// holds its file at.
@@ -11114,6 +11390,7 @@ esac
             let (_, repo) = super::block_on(jj_lib::workspace::Workspace::init_simple(
                 &settings,
                 directory.path(),
+                jj_lib::ref_name::WorkspaceName::DEFAULT,
             ))
             .expect("initialize a repository");
             Self {
@@ -11145,10 +11422,7 @@ esac
             let empty =
                 super::MergedTree::resolved(self.store.clone(), self.store.empty_tree_id().clone());
             let mut builder = super::MergedTreeBuilder::new(empty);
-            builder.set_or_remove(
-                Self::path().to_owned(),
-                super::Merge::resolved(term.cloned()),
-            );
+            builder.set_or_remove(Self::path().to_owned(), term.cloned());
             super::block_on(builder.write_tree()).expect("write the tree")
         }
 

@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use jj_lib::backend::{BackendError, MergedTreeValue};
+use jj_lib::commit::find_recursive_merge_commits;
 use jj_lib::conflict_labels::ConflictLabels;
 use jj_lib::conflicts::{
     ConflictMarkerStyle, ConflictMaterializeOptions, MaterializedFileConflictValue,
@@ -19,16 +20,15 @@ use jj_lib::conflicts::{
     materialize_merge_result_to_bytes, materialize_tree_value,
 };
 use jj_lib::diff::{ContentDiff, DiffHunkKind};
-use jj_lib::files::{MergeResult, merge_hunks};
+use jj_lib::files::{MergeOptions, MergeResult, merge_hunks};
 use jj_lib::matchers::EverythingMatcher;
 use jj_lib::merge::Merge;
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::{RepoPath, RepoPathBuf};
-use jj_lib::rewrite::{find_recursive_merge_commits, merge_commit_trees};
+use jj_lib::rewrite::merge_commit_trees;
 use jj_lib::transaction::Transaction;
-use jj_lib::tree_merge::MergeOptions;
 
 use super::{
     BuiltRelease, JjError, PlainMergedFile, ReleaseWrite, ReleaseWritten, Repo, Stage, UnionedFile,
@@ -52,7 +52,7 @@ impl Repo {
         let base_tree = self.commit(base.as_str())?.tree();
         let tip_tree = self.commit(tip.as_str())?.tree();
         let mut change = BTreeMap::new();
-        for entry in collect_stream(base_tree.diff_stream(&tip_tree, &EverythingMatcher)) {
+        for entry in collect_stream(base_tree.diff(&tip_tree, &EverythingMatcher)) {
             let values = entry.values.map_err(|error| store_error(&error))?;
             change.insert(entry.path, (values.before, values.after));
         }
@@ -80,9 +80,10 @@ impl Repo {
     }
 }
 
-/// An edit of a release (`include`, `drop` or `advance`) built in a scratch
-/// transaction that is never committed, so that spec R11's check reads it
-/// before anything is written ([`EditCandidate::lost_lines`]).
+/// An uncommitted release edit checked before anything is written.
+///
+/// The scratch transaction lets spec R11 check `include`, `drop` and `advance`
+/// candidates with [`EditCandidate::lost_lines`].
 ///
 /// The candidate is [`super::write_release`]'s commit written by spec R11's
 /// rule ([`ruled_tree`]). A `CHANGELOG.md` or `RELEASE_NOTES.md` whose
@@ -224,7 +225,7 @@ impl EditCandidate<'_> {
     pub fn lost_lines(&self, members: &[EditMember<'_>]) -> Result<Vec<EditLoss>, JjError> {
         let (release, candidate) = (self.built.source.tree(), self.built.written.tree());
         let mut paths = BTreeSet::new();
-        for entry in collect_stream(release.diff_stream(&candidate, &EverythingMatcher)) {
+        for entry in collect_stream(release.diff(&candidate, &EverythingMatcher)) {
             entry.values.map_err(|error| store_error(&error))?;
             paths.insert(entry.path);
         }
@@ -712,20 +713,41 @@ pub(super) fn ruled_tree(
         new: new.clone(),
         duplicate: duplicate.tree(),
     };
-    let sides = trees.duplicate.tree_ids().num_sides();
-    let mut builder = MergedTreeBuilder::new(trees.duplicate.clone());
-    let mut written = Vec::new();
-    for (path, value) in old.conflicts() {
+    let mut sides = trees.duplicate.tree_ids().num_sides();
+    let mut overrides = Vec::new();
+    let mut conflicts = old.conflicts();
+    while let Some((path, value)) =
+        block_on(std::future::poll_fn(|cx| conflicts.as_mut().poll_next(cx)))
+    {
         let value = value.map_err(|error| store_error(&error))?.simplify();
         if let Some((plain, hand_change_left_out)) = trees.ruled(&path, &value)? {
-            builder.set_or_remove(path.clone(), padded(plain, sides));
-            written.push((path, hand_change_left_out));
+            sides = sides.max(plain.num_sides());
+            overrides.push((path, plain, hand_change_left_out));
         }
     }
-    if written.is_empty() {
-        return Ok((trees.duplicate, written));
+    if overrides.is_empty() {
+        return Ok((trees.duplicate, Vec::new()));
     }
-    let tree = block_on(builder.write_tree()).map_err(|error| store_error(&error))?;
+
+    // The builder requires matching arity. As before, widen the duplicate
+    // with empty tree pairs when a replacement has more sides. The old
+    // labels no longer describe the widened tree.
+    let mut duplicate = trees.duplicate;
+    if sides > duplicate.tree_ids().num_sides() {
+        let store = duplicate.store().clone();
+        let mut ids = duplicate.into_tree_ids();
+        ids.pad_to(sides, store.empty_tree_id());
+        duplicate = MergedTree::new(store, ids, ConflictLabels::unlabeled());
+    }
+    let mut builder = MergedTreeBuilder::new(duplicate);
+    let mut written = Vec::with_capacity(overrides.len());
+    for (path, plain, hand_change_left_out) in overrides {
+        builder
+            .set_or_remove_terms(path.clone(), padded(plain, sides))
+            .map_err(|error| store_error(&BackendError::Other(error.into())))?;
+        written.push((path, hand_change_left_out));
+    }
+    let tree = block_on(builder.write_tree_resolved()).map_err(|error| store_error(&error))?;
     Ok((tree, written))
 }
 
@@ -1063,10 +1085,8 @@ fn materialized_file(
     })
 }
 
-/// `value` padded with absent terms to `sides`, the number of sides of the
-/// tree it is set in, where it is a conflict with fewer.
-/// [`MergedTreeBuilder`] sets each term of a conflict in its own tree, and
-/// a tree that gets no term of its own keeps its old value at the path.
+/// `value` padded with absent term pairs to the builder's arity. Resolved
+/// values stay resolved and the builder applies them to every tree.
 fn padded(mut value: MergedTreeValue, sides: usize) -> MergedTreeValue {
     if !value.is_resolved() {
         value.pad_to(sides, &None);
@@ -1087,6 +1107,7 @@ mod tests {
     use jj_lib::merge::Merge;
     use jj_lib::merged_tree::MergedTree;
     use jj_lib::merged_tree_builder::MergedTreeBuilder;
+    use jj_lib::ref_name::WorkspaceName;
     use jj_lib::repo::Repo as _;
     use jj_lib::repo_path::RepoPath;
 
@@ -1176,6 +1197,7 @@ mod tests {
         let (_, repo) = block_on(jj_lib::workspace::Workspace::init_simple(
             &settings,
             directory.path(),
+            WorkspaceName::DEFAULT,
         ))
         .expect("initialize a repository");
         let store = repo.store();
@@ -1186,7 +1208,7 @@ mod tests {
             let mut builder = MergedTreeBuilder::new(empty);
             builder.set_or_remove(
                 path.to_owned(),
-                Merge::normal(TreeValue::File {
+                Some(TreeValue::File {
                     id,
                     executable: false,
                     copy_id: CopyId::placeholder(),
@@ -1286,7 +1308,7 @@ mod tests {
         terms.extend([None, None]);
         assert_eq!(padded(conflict.clone(), 3), Merge::from_vec(terms));
         // A conflict set over a resolved tree, which has fewer sides, stays
-        // as it is: the builder pads the tree.
+        // as it is: the caller widens the tree first.
         assert_eq!(padded(conflict.clone(), 1), conflict);
         // A resolved value is set in every tree as it is.
         let resolved = Merge::normal(TreeValue::Symlink(SymlinkId::new(vec![3])));

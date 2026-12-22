@@ -362,12 +362,48 @@ fn packed_temporary_path(path_and_cause: &str) -> Option<&str> {
 // This Gitoxide message is specific to AlreadyExists. The outer "Could not
 // lock packed refs" also covers permission and other I/O errors.
 fn native_lock_path(message: &str) -> Option<&str> {
-    let (resource, remainder) = message
-        .strip_prefix("The lock for resource '")?
-        .split_once("' could not be obtained ")?;
-    let (_, lock) = remainder.split_once(" attempt(s). The lockfile at '")?;
-    let lock = lock.strip_suffix("' might need manual deletion.")?;
+    let message = message.strip_prefix("The lock for resource ")?;
+    let (resource, remainder, lock_separator, suffix) =
+        if let Some(message) = message.strip_prefix('"') {
+            let (resource, remainder) = message.split_once("\" could not be obtained ")?;
+            (
+                resource,
+                remainder,
+                " attempt(s). The lockfile at \"",
+                "\" might need manual deletion.",
+            )
+        } else {
+            let (resource, remainder) = message
+                .strip_prefix('\'')?
+                .split_once("' could not be obtained ")?;
+            (
+                resource,
+                remainder,
+                " attempt(s). The lockfile at '",
+                "' might need manual deletion.",
+            )
+        };
+    let (_, lock) = remainder.split_once(lock_separator)?;
+    let lock = lock.strip_suffix(suffix)?;
     (lock.strip_suffix(".lock")? == resource).then_some(lock)
+}
+
+#[cfg(test)]
+#[test]
+fn handles_gitoxide_path_quoting_without_weakening_lock_validation() {
+    for quotes in ['\'', '"'] {
+        let message = format!(
+            "The lock for resource {quotes}/repo/packed-refs{quotes} could not be obtained \
+             after 1.00s after 15 attempt(s). The lockfile at {quotes}/repo/packed-refs.lock{quotes} \
+             might need manual deletion."
+        );
+        assert_eq!(native_lock_path(&message), Some("/repo/packed-refs.lock"));
+        assert_eq!(
+            native_lock_path(&message.replace("/repo/packed-refs.lock", "/other/packed-refs.lock")),
+            None
+        );
+    }
+    assert_eq!(native_lock_path("Could not lock packed refs"), None);
 }
 
 fn observed_lock(common: &Path, reported: &str) -> Option<PathBuf> {
