@@ -2001,6 +2001,25 @@ fn a_conflict_moved_across_unchanged_context_is_not_the_same_resolution() {
 }
 
 #[test]
+fn a_deleted_resolution_does_not_keep_a_conflict_that_moved() {
+    let lab = trunk_with(&[("f", "x\nSEP\nx\n")]);
+    member(&lab, A, &[("f", "a\nSEP\na\n")]);
+    member(&lab, D, &[("f", "d\nSEP\nx\n")]);
+    let (home, _consumer) = release_test_home(&lab);
+    release_ran(&lab, &home, &["cut", RELEASE]);
+    assert_eq!(conflicts_of(&lab, RELEASE), ["f"]);
+    lab.jj_work(["new", RELEASE]);
+    std::fs::remove_file(lab.work.join("f")).expect("resolve by deleting f");
+    lab.jj_work(["squash", "-u"]);
+    adopt(&lab, &home, RELEASE, "resolve by deleting f");
+    extend_branch(&lab, D, "f", "x\nSEP\nd\n");
+
+    let advanced = release_ok(&lab, &home, &["advance", D]);
+
+    assert_written(&lab, &advanced, &[A, D], "f");
+}
+
+#[test]
 fn a_member_that_makes_a_directory_a_file_writes_the_plain_merge_there_once() {
     // Given: the trunk holds `dir/a` and `dir/b`, each x; A writes a in
     // both, and D, whose id sorts last, writes d in both: both conflict,
@@ -2071,6 +2090,36 @@ fn a_promoted_directory_conflict_reports_the_hand_edit_to_a_clean_sibling() {
         1,
         "{included}"
     );
+}
+
+#[test]
+fn a_promoted_directory_reports_no_loss_for_a_carried_sibling_edit() {
+    let lab = trunk_with(&[("dir/a", "x\n"), ("dir/c", "x\nanchor\ny\n")]);
+    member(&lab, A, &[("dir/a", "a\n")]);
+    member(&lab, D, &[("dir/a", "d\n")]);
+    let home = cut_and_resolve(&lab, ("dir/a", "ad\n"));
+    edit_by_hand(&lab, RELEASE, &[("dir/c", "hand\nanchor\ny\n")]);
+    adopt(&lab, &home, RELEASE, "edit a clean sibling");
+    extend_branch(&lab, A, "dir/c", "hand\nanchor\nz\n");
+    lab.jj_work(["new", D, "-m", "replace the directory with a file"]);
+    std::fs::remove_dir_all(lab.work.join("dir")).expect("remove dir");
+    std::fs::write(lab.work.join("dir"), "d\n").expect("write the file dir");
+    lab.jj_work(["bookmark", "set", D, "-r", "@"]);
+
+    // The advance deliberately replaces dir/a on D. That membership loss
+    // is separate from the warning about the hand-authored dir/c edit.
+    let advanced = release_ok(
+        &lab,
+        &home,
+        &["advance", A, D, "--allow-loss", "D replaces the directory"],
+    );
+
+    assert_eq!(conflicts_of(&lab, RELEASE), ["dir"], "{advanced}");
+    assert_eq!(
+        release_terms(&lab, "dir"),
+        plain_terms(&lab, &[A, D], "dir")
+    );
+    assert!(!advanced.contains(&not_carried_line("dir")), "{advanced}");
 }
 
 #[test]

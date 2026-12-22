@@ -1159,13 +1159,70 @@ fn sibling_change_left_out(
                 .map_err(|error| store_error(&error))?;
             leaves.push(subtree.and_then(|tree| tree.value(name).cloned()));
         }
-        if authored.adds().any(|value| {
-            if value.is_none() && authored.is_resolved() {
-                leaves.iter().any(Option::is_some)
-            } else {
-                !leaves.contains(value)
-            }
-        }) {
+        if !carries_sibling_edit(
+            release.store(),
+            &entry.path,
+            (&values.before, &authored),
+            &leaves,
+        )? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A directory side can carry the authored edit while also changing
+/// independent text. Reapplying the edit to that side must leave it unchanged.
+fn carries_sibling_edit(
+    store: &jj_lib::store::Store,
+    path: &RepoPath,
+    (old, authored): (&MergedTreeValue, &MergedTreeValue),
+    sides: &[Option<TreeValue>],
+) -> Result<bool, JjError> {
+    if authored.is_resolved() && authored.first().is_none() {
+        return Ok(sides.iter().all(Option::is_none));
+    }
+    if authored.adds().all(|value| sides.contains(value)) {
+        return Ok(true);
+    }
+    let old = old.simplify();
+    let (
+        Some(Some(TreeValue::File {
+            executable: old_mode,
+            ..
+        })),
+        Some(Some(TreeValue::File {
+            executable: authored_mode,
+            ..
+        })),
+    ) = (old.as_resolved(), authored.as_resolved())
+    else {
+        return Ok(false);
+    };
+    let Some(old_text) = regular_file_content(store, path, &old)? else {
+        return Ok(false);
+    };
+    let Some(authored_text) = regular_file_content(store, path, authored)? else {
+        return Ok(false);
+    };
+    for side in sides {
+        let Some(TreeValue::File { id, executable, .. }) = side else {
+            continue;
+        };
+        if old_mode != authored_mode && executable != authored_mode {
+            continue;
+        }
+        let Some(side_text) =
+            super::file_content(store, path, id).map_err(|error| store_error(&error))?
+        else {
+            continue;
+        };
+        let terms = Merge::from_removes_adds(
+            [old_text.as_slice()],
+            [authored_text.as_slice(), side_text.as_slice()],
+        );
+        if matches!(merge_hunks(&terms, store.merge_options()), MergeResult::Resolved(text) if text == side_text)
+        {
             return Ok(true);
         }
     }
@@ -1303,10 +1360,10 @@ fn reapplied_with(
     nonce: impl FnOnce(&[&[u8]]) -> String,
 ) -> Result<Replay, JjError> {
     let release_value = answered.release.simplify();
-    let Some(files) = regular_files(&release_value) else {
-        return Ok(Replay::KeepDuplicate);
-    };
-    let release: Option<Merge<Vec<u8>>> = if release_value.is_resolved() {
+    let files = regular_files(&release_value);
+    let release = if files.is_none() {
+        None
+    } else if release_value.is_resolved() {
         regular_file_content(store, path, &release_value)?.map(Merge::resolved)
     } else {
         regular_terms(store, path, &release_value)?
@@ -1318,8 +1375,7 @@ fn reapplied_with(
         with_first_base(&terms.map(Vec::as_slice), first)
             .map(|terms| merge_hunks(&terms, store.merge_options()))
     };
-    let (Some(release), Some(MergeResult::Conflict(old)), Some(MergeResult::Conflict(new))) = (
-        release,
+    let (Some(MergeResult::Conflict(old)), Some(MergeResult::Conflict(new))) = (
         answered
             .terms
             .as_ref()
@@ -1330,6 +1386,7 @@ fn reapplied_with(
     };
     let texts: Vec<&[u8]> = release
         .iter()
+        .flat_map(|terms| terms.iter())
         .map(AsRef::as_ref)
         .chain(
             old.iter()
@@ -1360,6 +1417,9 @@ fn reapplied_with(
     if old_layout.crosses_unchanged_text(&new_layout) {
         return Ok(Replay::Moved);
     }
+    let (Some(release), Some(files)) = (release, files) else {
+        return Ok(Replay::KeepDuplicate);
+    };
     let mut kept = Vec::new();
     for term in &release {
         let merged = merge_hunks(

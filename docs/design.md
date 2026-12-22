@@ -710,7 +710,9 @@ release-log gate and the gate for a release that answered nothing are judged
 on each old conflict, and the new merge is compared with the duplicate,
 written and reported once at the ancestor (`RuleTrees::ruled_at`). That
 write replaces the subtree, so the report also checks edits to clean
-siblings against the directory sides it writes. An error of
+siblings against the directory sides it writes. A side carries a regular
+file edit if it also holds the edit when it changes independent text.
+An error of
 the API fails the edit with its message. This comparison never supplies the
 written tree: that remains jj's actual plain merge. The gate for a release
 that answered nothing judges in jj's own order of the terms, the order jj
