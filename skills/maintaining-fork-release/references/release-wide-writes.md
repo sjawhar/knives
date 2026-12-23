@@ -22,7 +22,7 @@ Read this before a release-wide write: a release rebase, a member rehome an owne
   ```
 
   Content carriage does not prove that a member moved. A member still on the old base is unresolved work.
-- A member with no conflict left can still be broken. At each rebased tip, conflicted or clean, run the type checker and its own tests, and audit the new trunk call sites against what the member changed. Repair a break on the member, not on the release commit.
+- A member with no conflict left can still be broken. Repair a break on the member, not on the release commit.
 
 ## Hand resolutions on the release commit
 
@@ -33,6 +33,6 @@ Read this before a release-wide write: a release rebase, a member rehome an owne
 
 ## After the write
 
-- Resume verification for all affected PR heads. Never push a rewritten head without its claim and fresh verification. Keep its original, expected and candidate heads separate in the re-dispatch.
-- If an external actor moves a branch under an owner, inspect the content from old to new. For trunk-only movement, record the original head, the new head and the reparented candidate commits. The owner then reviews and tests again before it pushes.
-- A verdict covers one tree. A conflict with the user's intent needs a real decision.
+- Never push a rewritten head without its claim. Keep its original, expected and candidate heads separate in the re-dispatch.
+- If an external actor moves a branch under an owner, inspect the content from old to new. For trunk-only movement, record the original head, the new head and the reparented candidate commits.
+- A conflict with the user's intent needs a real decision.

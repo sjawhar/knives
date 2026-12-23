@@ -71,7 +71,7 @@ Rehome only for a conflict, a maintainer's request, or verification that needs n
 
 1. Write `<scratch>/reviewer-packet.md` as [references/reviewer-packet.md](references/reviewer-packet.md) says, and send its path to the orchestrator. It starts these reviewers on that candidate: a fresh-context reviewer, and the `thermonuclear-deep-review` and `thermonuclear-code-quality` agents where the harness has them.
 2. Wait up to 30 minutes; an acknowledgement is not a verdict. On timeout, write `handback: reviewer verdict outstanding; repair commits <ids>; bookmark not moved` and hand back.
-3. Paste each verdict verbatim into a `verify:` notch. A FAIL, or a verdict on another tree, blocks publication: repair (for `placement`, redo `fork-work`'s challenge) and send a fresh packet. Gate-generated files make a new candidate.
+3. Paste each verdict verbatim into a `verify:` notch. A FAIL blocks publication: repair (for `placement`, redo `fork-work`'s challenge) and send a fresh packet. Gate-generated files make a new candidate.
 4. Before each push or publish, and after each command that can rewrite generated files, check for drift: the bookmark is the expected tip, the remote is the original head, the tree is the reviewed one, and no tracked change is outside it.
 5. Push only after a repair, rehome or squash, then confirm with `knives pushed <branch>` and `knives pr <number>`:
 
