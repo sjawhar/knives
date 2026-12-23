@@ -9,5 +9,8 @@ disable_changelog = true
 refactor = { bump_patch = true }
 perf = { bump_patch = true }
 
+# The release ships skills, README.md and docs/ in its archive, and help text in its binary, so docs changes need a release.
+docs = { bump_patch = true }
+
 # The history contains the plural form as a non-bumping test type.
 tests = { omit_from_changelog = true }
