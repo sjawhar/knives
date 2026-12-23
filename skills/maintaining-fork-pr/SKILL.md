@@ -51,7 +51,7 @@ jj diff --git --from 'fork_point(<trunk>@upstream | <branch>)' --to <branch>
 
 ## 3. Rehome only when needed
 
-Rehome only for a conflict. Being behind trunk is not a reason. Before a rehome, or a squash or rebase a maintainer asks for, read [references/rehome.md](references/rehome.md): a wrong rebase rewrites a release merge.
+Rehome only for a conflict, a maintainer's request, or verification that needs newer trunk. Being behind trunk is not a reason. Before a rehome, or a squash or rebase a maintainer asks for, read [references/rehome.md](references/rehome.md): a wrong rebase rewrites a release merge.
 
 ## 4. Repair and exercise the candidate
 
@@ -72,7 +72,7 @@ Rehome only for a conflict. Being behind trunk is not a reason. Before a rehome,
 1. Write `<scratch>/reviewer-packet.md` as [references/reviewer-packet.md](references/reviewer-packet.md) says, and send its path to the orchestrator. It starts these reviewers on that candidate: a fresh-context reviewer, and the `thermonuclear-deep-review` and `thermonuclear-code-quality` agents where the harness has them.
 2. Wait up to 30 minutes; an acknowledgement is not a verdict. On timeout, write `handback: reviewer verdict outstanding; repair commits <ids>; bookmark not moved` and hand back.
 3. Paste each verdict verbatim into a `verify:` notch. A FAIL blocks publication: repair (for `placement`, redo `fork-work`'s challenge) and send a fresh packet. Gate-generated files make a new candidate.
-4. Before each push or publish, and after each command that can rewrite generated files, check for drift: the bookmark is the expected tip, the remote is the original head.
+4. Before each push or publish, and after each command that can rewrite generated files, check for drift: the bookmark is the expected tip, the remote is the original head, the tree is the reviewed one, and no tracked change is outside it.
 5. Push only after a repair, rehome or squash, then confirm with `knives pushed <branch>` and `knives pr <number>`:
 
    ```sh
