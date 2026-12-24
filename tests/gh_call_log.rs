@@ -172,6 +172,8 @@ fn an_agent_api_call_writes_one_record_without_its_token_or_body_and_keeps_gh_ou
     assert_eq!(record["owner"], "acme");
     assert_eq!(record["token"], "installation");
     assert_eq!(record["exit_code"], 7);
+    assert_eq!(record.get("refusal"), Some(&serde_json::Value::Null));
+    assert_eq!(record.get("http_status"), Some(&serde_json::Value::Null));
     let host = record["box"].as_str().expect("box");
     assert_ne!(host, "");
     assert_eq!(
@@ -552,4 +554,236 @@ fn a_url_argument_keeps_no_user_or_password() {
         serde_json::json!(["clone", "https://github.com/acme/widgets"])
     );
     assert!(!every_byte(&log).contains("secretvalue"));
+}
+
+/// The lines gh 2.106.1 writes to stderr when GitHub refuses a call for rate
+/// reasons, each read from the real gh run against a server that answered
+/// with GitHub's refusal shapes: the call, the line, the class the record
+/// names and the HTTP status gh's line names.
+const REFUSALS: &[(&[&str], &str, &str, Option<u16>)] = &[
+    (
+        &["api", "repos/acme/widgets"],
+        "gh: API rate limit exceeded for installation ID 170684165. (HTTP 403)\n",
+        "primary",
+        Some(403),
+    ),
+    (
+        &["run", "view", "5", "-R", "acme/widgets"],
+        "failed to get run: HTTP 403: API rate limit exceeded for installation ID 170684165. (https://api.github.com/repos/acme/widgets/actions/runs/5?exclude_pull_requests=true)\n",
+        "primary",
+        Some(403),
+    ),
+    (
+        &["api", "repos/acme/widgets"],
+        "gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. If you reach out to GitHub Support for help, please include the request ID 0000:1111:2222:3333:4444. (HTTP 403)\n",
+        "secondary",
+        Some(403),
+    ),
+    (
+        &["pr", "view", "1", "-R", "acme/widgets"],
+        "HTTP 429: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. If you reach out to GitHub Support for help, please include the request ID 0000:1111:2222:3333:4444. (https://api.github.com/graphql)\n",
+        "secondary",
+        Some(429),
+    ),
+    (
+        &[
+            "api",
+            "graphql",
+            "-f",
+            "query=query{repository(owner:\"acme\",name:\"widgets\"){id}}",
+        ],
+        "gh: API rate limit already exceeded for installation ID 170684165.\n",
+        "graphql",
+        None,
+    ),
+    (
+        &["pr", "view", "1", "-R", "acme/widgets"],
+        "GraphQL: API rate limit already exceeded for installation ID 170684165.\n",
+        "graphql",
+        None,
+    ),
+    (
+        &["api", "repos/acme/widgets"],
+        "gh: You have triggered an abuse detection mechanism. Please wait a few minutes before you try again. (HTTP 403)\n",
+        "secondary",
+        Some(403),
+    ),
+    (
+        &["api", "repos/acme/widgets"],
+        "[{\n  \"message\": \"API rate limit exceeded for installation ID 170684165.\"\n}]\ngh: API rate limit exceeded for installation ID 170684165. (HTTP 403)\n",
+        "primary",
+        Some(403),
+    ),
+];
+
+/// `knives_gh_command` whose gh writes `stderr` to its stderr and exits 1.
+fn refused_call(root: &Path, args: &[&str], log: &Path, stderr: &str) -> Output {
+    let mut command = knives_gh_command(
+        root,
+        args,
+        &[("KNIVES_GH_CALL_LOG_DIR", log)],
+        &[("OMP_SESSION_ID", SESSION)],
+    );
+    fs::write(root.join("refusal"), stderr).expect("write refusal text");
+    fs::write(
+        root.join("gh"),
+        format!(
+            "#!/bin/sh\nprintf 'gh output\\n'\ncat '{}' >&2\nexit 1\n",
+            root.join("refusal").display()
+        ),
+    )
+    .expect("write refused gh");
+    command.output().expect("run knives gh")
+}
+
+#[test]
+fn a_call_github_refused_for_rate_records_the_class_and_status_and_relays_stderr_unchanged() {
+    for (args, line, class, status) in REFUSALS {
+        // Given: an agent's call that GitHub refused, as gh reports it.
+        let scratch = tempfile::tempdir().expect("scratch");
+        let log = scratch.path().join("calls");
+
+        // When: knives runs it.
+        let output = refused_call(scratch.path(), args, &log, line);
+
+        // Then: gh's output and exit code reach the caller unchanged.
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(output.stdout, b"gh output\n", "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), *line, "{args:?}");
+
+        // And: the record names the refusal's class and the status gh named.
+        let found = records(&log);
+        assert_eq!(found.len(), 1, "{args:?} {found:?}");
+        assert_eq!(found[0].1["refusal"], *class, "{args:?} {line}");
+        assert_eq!(
+            found[0].1["http_status"],
+            status.map_or(serde_json::Value::Null, |s| serde_json::json!(s)),
+            "{args:?} {line}"
+        );
+    }
+}
+
+#[test]
+fn a_failure_that_is_no_rate_refusal_records_its_status_and_no_refusal() {
+    // Given: a call GitHub answered 404, and one whose error echoes a label
+    // that holds a refusal's words, with no 403 or 429.
+    for (line, status) in [
+        ("gh: Not Found (HTTP 404)\n", serde_json::json!(404)),
+        (
+            "could not add label: 'secondary rate limit' not found\n",
+            serde_json::Value::Null,
+        ),
+    ] {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let log = scratch.path().join("calls");
+
+        // When: knives runs it.
+        refused_call(scratch.path(), &["api", "repos/acme/widgets"], &log, line);
+
+        // Then: the record holds the status and no refusal.
+        let found = records(&log);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].1["refusal"], serde_json::Value::Null, "{line}");
+        assert_eq!(found[0].1["http_status"], status, "{line}");
+    }
+}
+
+#[test]
+fn a_call_that_succeeded_records_no_refusal_whatever_its_stderr_echoes() {
+    // Given: a call that succeeded, whose stderr echoes an issue title that
+    // reads as a refusal.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let log = scratch.path().join("calls");
+    let line =
+        "✓ Closed issue acme/widgets#1 (Back off on secondary rate limit (HTTP 429: seen in CI))\n";
+
+    // When: knives runs it.
+    let mut command = knives_gh_command(
+        scratch.path(),
+        &["issue", "close", "1", "-R", "acme/widgets"],
+        &[("KNIVES_GH_CALL_LOG_DIR", &log)],
+        &[("OMP_SESSION_ID", SESSION)],
+    );
+    fs::write(scratch.path().join("said"), line).expect("write gh's line");
+    fs::write(
+        scratch.path().join("gh"),
+        format!(
+            "#!/bin/sh\ncat '{}' >&2\nexit 0\n",
+            scratch.path().join("said").display()
+        ),
+    )
+    .expect("write gh");
+    let output = command.output().expect("run knives gh");
+
+    // Then: gh's stderr reaches the caller, and the record names no refusal
+    // and no status.
+    assert_eq!(String::from_utf8_lossy(&output.stderr), line);
+    let found = records(&log);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].1["exit_code"], 0);
+    assert_eq!(found[0].1["refusal"], serde_json::Value::Null);
+    assert_eq!(found[0].1["http_status"], serde_json::Value::Null);
+}
+
+#[test]
+fn a_watch_github_refused_records_the_refusal() {
+    // Given: an agent's watch on a minted token, which knives runs on a clock.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let log = scratch.path().join("calls");
+    let line = REFUSALS[1].1;
+
+    // When: GitHub refuses the watch's read.
+    let output = refused_call(scratch.path(), WATCH, &log, line);
+
+    // Then: the caller sees gh's line, and the record names the refusal.
+    assert_eq!(String::from_utf8_lossy(&output.stderr), line);
+    let found = records(&log);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].1["refusal"], "primary");
+    assert_eq!(found[0].1["http_status"], 403);
+}
+
+#[test]
+fn a_refused_watch_stopped_by_sigterm_keeps_its_refusal_in_the_record() {
+    // Given: an agent's watch whose gh reports a refusal, then keeps running.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let log = scratch.path().join("calls");
+    let knives = knives_gh_command(
+        scratch.path(),
+        WATCH,
+        &[("KNIVES_GH_CALL_LOG_DIR", &log)],
+        &[("OMP_SESSION_ID", SESSION)],
+    );
+    let started = scratch.path().join("started");
+    fs::write(scratch.path().join("refusal"), REFUSALS[2].1).expect("write refusal text");
+    fs::write(
+        scratch.path().join("gh"),
+        format!(
+            "#!/bin/sh\ncat '{}' >&2\nsleep 0.5\n: > '{}'\nsleep 3\nexit 7\n",
+            scratch.path().join("refusal").display(),
+            started.display()
+        ),
+    )
+    .expect("write refused gh");
+    let mut child = { knives }
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("start knives gh");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !started.exists() {
+        assert!(std::time::Instant::now() < deadline, "gh never started");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // When: knives gets SIGTERM, as from a tool's timeout.
+    kill("-TERM", &child.id().to_string());
+    child.wait().expect("wait for knives");
+
+    // Then: the record the signal wrote names the refusal gh had reported.
+    let found = records(&log);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].1["exit_code"], 143);
+    assert_eq!(found[0].1["refusal"], "secondary");
+    assert_eq!(found[0].1["http_status"], 403);
 }

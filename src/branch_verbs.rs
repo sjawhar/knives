@@ -1389,7 +1389,7 @@ fn claim_gate(finishing: &Finishing<'_>, store: &Store) -> anyhow::Result<Finish
         .then(|| knives::seen::last_seen_in(claim, &fork.checkout.path, &knives::seen::load()));
     if options.force {
         let why = forced_why(options)?;
-        let sighting = last_seen.map_or_else(|| Sighting::Elsewhere(machine), Sighting::Seen);
+        let sighting = last_seen.map_or(Sighting::Elsewhere(machine), Sighting::Seen);
         return Ok(FinishClaimGate::Continue(Released {
             on_ledger: lease.cloned(),
             ..forced_release(claim, &identity, sighting, why)

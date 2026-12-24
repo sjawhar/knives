@@ -2501,17 +2501,14 @@ fn local_branch_notes(input: &LocalBranchNotes<'_>) -> anyhow::Result<Vec<String
         };
         let succession = MemberSuccession::of(repo, trunks, tip)?;
         let lookup = member_parents(&succession, &parents, recorded, branch)?;
-        let integrates = if merged {
-            match merge_branch_verdict(stacked, &parents, recorded, (&lookup, branch, tip))? {
+        let integrates = merged
+            && match merge_branch_verdict(stacked, &parents, recorded, (&lookup, branch, tip))? {
                 Ok(integrates) => integrates,
                 Err(note) => {
                     notes.push(note);
                     continue;
                 }
-            }
-        } else {
-            false
-        };
+            };
         if succession.tip_landed()? {
             notes.push(lookup.parents.first().map_or_else(
                 || {

@@ -1,5 +1,6 @@
 //! One JSON line for each `knives gh` call in an agent context, so the GitHub
-//! REST budget an App installation spends can be counted by session.
+//! REST budget an App installation spends can be counted by session, and each
+//! call GitHub refused for rate reasons is counted by the kind of its limit.
 //!
 //! On 2026-12-19 from about 22:59 to 23:29Z the agent App's installation had
 //! no REST calls left, and nothing said which session had spent them. Every
@@ -18,7 +19,9 @@
 //! Nothing ships the lines off the host: count them where they are.
 //!
 //! Writing the record changes no output and no exit code: a record that
-//! cannot be written is dropped without a word.
+//! cannot be written is dropped without a word. Reading gh's stderr for it
+//! changes how that stderr reaches the caller, not its bytes: see the
+//! README's "Call records".
 
 use std::borrow::Cow;
 use std::io::Write as _;
@@ -77,6 +80,22 @@ enum TokenSource {
     None,
 }
 
+/// The kind of rate limit GitHub refused a call for, as gh's stderr names it
+/// ([`read_stderr_line`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Refusal {
+    /// The budget of the token's installation, user or address is spent: a
+    /// 403 or 429 whose message says "API rate limit exceeded".
+    Primary,
+    /// A secondary limit or the abuse detection mechanism, which a budget
+    /// with calls left can answer too; also a 429 that names neither.
+    Secondary,
+    /// A GraphQL query refused with a `RATE_LIMITED` error, which GitHub
+    /// answers with HTTP 200, so gh names no status.
+    Graphql,
+}
+
 /// One call's record, as it is written.
 #[derive(Debug, Serialize)]
 struct Record<'a> {
@@ -92,6 +111,9 @@ struct Record<'a> {
     owner: Option<&'a str>,
     token: TokenSource,
     exit_code: i32,
+    refusal: Option<Refusal>,
+    /// The HTTP status of the error gh reported, None when it reported none.
+    http_status: Option<u16>,
 }
 
 /// What a call's record holds until it is written.
@@ -102,6 +124,8 @@ struct Pending {
     profile: Option<String>,
     owner: Option<String>,
     token: TokenSource,
+    refusal: Option<Refusal>,
+    http_status: Option<u16>,
 }
 
 /// The record of one call, written once: when knives ends the call, or when
@@ -136,6 +160,8 @@ impl Call {
             } else {
                 TokenSource::None
             },
+            refusal: None,
+            http_status: None,
         })));
         record_on_signal(Arc::clone(&pending), Arc::clone(&signalled));
         Self {
@@ -162,6 +188,37 @@ impl Call {
             } else {
                 TokenSource::Fallback
             };
+        }
+    }
+
+    /// Whether this call keeps a record, so its stderr is worth reading.
+    pub(super) const fn records(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// gh wrote `line` to its stderr: the record keeps the first HTTP status
+    /// a line names and the first refusal, where a refusal with a status
+    /// outranks a `graphql` one read before it: `GH_DEBUG=api` logs a REST
+    /// refusal's body, which names no status, above gh's own error line
+    /// ([`read_stderr_line`]). Kept at once, so a signal that ends the call
+    /// later still writes them.
+    pub(super) fn saw_stderr_line(&self, line: &[u8]) {
+        let Some(pending) = &self.pending else {
+            return;
+        };
+        let (refusal, status) = read_stderr_line(line);
+        if refusal.is_none() && status.is_none() {
+            return;
+        }
+        if let Some(pending) = pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            if matches!(pending.refusal, None | Some(Refusal::Graphql)) {
+                pending.refusal = refusal.or(pending.refusal);
+            }
+            pending.http_status = pending.http_status.or(status);
         }
     }
 
@@ -300,6 +357,10 @@ impl Pending {
             owner: self.owner.as_deref(),
             token: self.token,
             exit_code,
+            // gh echoes text a person wrote, such as an issue title, to
+            // stderr on success, so only a failed call is read as refused.
+            refusal: self.refusal.filter(|_| exit_code != 0),
+            http_status: self.http_status.filter(|_| exit_code != 0),
         };
         let Ok(mut line) = serde_json::to_vec(&record) else {
             return;
@@ -310,6 +371,64 @@ impl Pending {
             let _ = append(&dir.join(day), &format!("{box_name}.jsonl"), &line);
         }
     }
+}
+
+/// What one line gh wrote to its stderr says of GitHub's answer: the kind of
+/// rate limit it refused the call for, and the HTTP status the line names.
+/// gh 2.106 writes `gh: <message> (HTTP <status>)` for `gh api`, or
+/// `gh: HTTP <status>` when the body carries no message; `HTTP <status>:
+/// <message> (<url>)` for its other commands, or `HTTP <status> (<url>)`
+/// with no message; and `GraphQL: <message>` or `gh: <message>` with no
+/// status for a GraphQL error GitHub answered with HTTP 200. The message is
+/// GitHub's own: "You have exceeded a secondary rate limit", "You have
+/// triggered an abuse detection mechanism", or "API rate limit exceeded" /
+/// "API rate limit already exceeded for installation ID <n>" (for user ID, or
+/// for an address). GitHub answers a secondary limit with 403 or 429, so a
+/// line with its words and no such status, as a label gh echoes back, is no
+/// refusal.
+pub(super) fn read_stderr_line(line: &[u8]) -> (Option<Refusal>, Option<u16>) {
+    let text = String::from_utf8_lossy(line).to_ascii_lowercase();
+    let status = http_status(&text);
+    let refusal = if matches!(status, Some(403 | 429))
+        && [
+            "secondary rate limit",
+            "secondary rate-limit",
+            "abuse detection mechanism",
+        ]
+        .iter()
+        .any(|phrase| text.contains(phrase))
+    {
+        Some(Refusal::Secondary)
+    } else if text.contains("api rate limit exceeded")
+        || text.contains("api rate limit already exceeded")
+    {
+        Some(if status.is_some() {
+            Refusal::Primary
+        } else {
+            Refusal::Graphql
+        })
+    } else if status == Some(429) {
+        // GitHub documents a 429 as a rate limit's answer, whatever it says.
+        Some(Refusal::Secondary)
+    } else {
+        None
+    };
+    (refusal, status)
+}
+
+/// The first HTTP status `text` names as gh writes one: `HTTP <nnn>` followed
+/// by `)`, `:`, ` (` or the end of the line, so a status echoed in other words
+/// is no status.
+fn http_status(text: &str) -> Option<u16> {
+    text.match_indices("http ").find_map(|(at, _)| {
+        let rest = text.get(at + 5..)?;
+        let digits = rest.get(..3)?;
+        let after = rest.get(3..)?.trim_end_matches(['\n', '\r']);
+        (digits.bytes().all(|b| b.is_ascii_digit())
+            && (after.is_empty() || [")", ":", " ("].iter().any(|end| after.starts_with(end))))
+        .then(|| digits.parse().ok())
+        .flatten()
+    })
 }
 
 /// Whether this call is an agent's: a marker of [`AGENT_MARKERS`] is set, or
@@ -561,6 +680,64 @@ mod tests {
 
     fn words(args: &[&str]) -> Vec<String> {
         args.iter().map(|&word| word.to_owned()).collect()
+    }
+
+    #[test]
+    fn a_stderr_line_names_the_refusal_kind_and_the_status() {
+        for (line, refusal, status) in [
+            (
+                "gh: API rate limit exceeded for user ID 1. (HTTP 403)",
+                Some(Refusal::Primary),
+                Some(403),
+            ),
+            (
+                "HTTP 429: API rate limit exceeded for 10.0.0.1. (https://forge.example/x)",
+                Some(Refusal::Primary),
+                Some(429),
+            ),
+            (
+                "gh: You have exceeded a Secondary Rate Limit. (HTTP 403)",
+                Some(Refusal::Secondary),
+                Some(403),
+            ),
+            (
+                "HTTP 429: Too Many Requests (https://x)",
+                Some(Refusal::Secondary),
+                Some(429),
+            ),
+            (
+                "GraphQL: API rate limit already exceeded for installation ID 2.",
+                Some(Refusal::Graphql),
+                None,
+            ),
+            ("gh: Not Found (HTTP 404)", None, Some(404)),
+            ("gh: HTTP 429", Some(Refusal::Secondary), Some(429)),
+            ("gh: HTTP 502", None, Some(502)),
+            (
+                "could not add label: 'HTTP 429 retry' not found",
+                None,
+                None,
+            ),
+            (
+                "HTTP 429 (https://forge.example/repos/a/b)",
+                Some(Refusal::Secondary),
+                Some(429),
+            ),
+            (
+                "could not add label: 'secondary rate limit' not found",
+                None,
+                None,
+            ),
+            ("HTTP 2: not a status", None, None),
+            ("see the HTTP 4031) docs", None, None),
+            ("", None, None),
+        ] {
+            assert_eq!(
+                read_stderr_line(line.as_bytes()),
+                (refusal, status),
+                "{line}"
+            );
+        }
     }
 
     #[test]
