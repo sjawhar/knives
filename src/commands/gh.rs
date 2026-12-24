@@ -116,7 +116,7 @@ fn run_gh(args: &[String], call: &call_log::Call) -> anyhow::Result<i32> {
         // Verbatim, and before the PR scanner: `gh auth token --hostname pr --user view`
         // would otherwise read as `gh pr view` and die on a bookmark it never needed.
         gh.args(args);
-        return Ok(gh_exit_code(&mut gh, None));
+        return Ok(gh_exit_code(&mut gh, None, None));
     }
     let cwd = std::env::current_dir()?;
     // The target a watching call re-mints for when it outlives its token; only a
@@ -147,8 +147,8 @@ fn run_gh(args: &[String], call: &call_log::Call) -> anyhow::Result<i32> {
     let Some((subcommand, _)) = pr_subcommand(args) else {
         gh.args(args);
         return Ok(match checkout_guess {
-            Some(target) => gh_exit_code_naming_a_guessed_route(&mut gh, &target, &cwd),
-            None => gh_exit_code(&mut gh, renew),
+            Some(target) => gh_exit_code_naming_a_guessed_route(&mut gh, &target, &cwd, call),
+            None => gh_exit_code(&mut gh, renew, Some(call)),
         });
     };
     // Unlike the shim, non-PR calls bypass this read-only probe: only PR calls use
@@ -163,7 +163,7 @@ fn run_gh(args: &[String], call: &call_log::Call) -> anyhow::Result<i32> {
         .is_ok_and(|status| status.success());
     if !in_jj_repo {
         gh.args(args);
-        return Ok(gh_exit_code(&mut gh, renew));
+        return Ok(gh_exit_code(&mut gh, renew, Some(call)));
     }
 
     let bookmark = current_bookmark(&cwd);
@@ -210,7 +210,7 @@ fn run_gh(args: &[String], call: &call_log::Call) -> anyhow::Result<i32> {
         "_JJ_BOOKMARK",
         bookmark.as_deref().unwrap_or(DETACHED_BOOKMARK),
     );
-    Ok(gh_exit_code(&mut gh, renew))
+    Ok(gh_exit_code(&mut gh, renew, Some(call)))
 }
 
 /// A routed call's minted App token and the target it was minted for.
@@ -337,9 +337,46 @@ fn is_unresolved_node(text: &[u8]) -> bool {
     text.contains("Could not resolve to ") && text.contains("with the global id")
 }
 
-/// The most of one stderr line kept to find [`is_unresolved_node`]'s text in:
-/// gh's line is short, and a longer line is not that answer.
+/// The most of one stderr line kept to read it ([`is_unresolved_node`],
+/// [`call_log::Call::saw_stderr_line`]): gh's lines are short, and a longer
+/// line is neither answer.
 const STDERR_LINE_KEPT: usize = 4096;
+
+/// Copies gh's `stderr` through to ours, each piece as it arrives, so a prompt
+/// without a newline shows at once, and reads each line of it: `call`'s record
+/// keeps a rate refusal the line names. True when a line says GitHub found no
+/// node ([`is_unresolved_node`]). Reads to the end even when our own stderr is
+/// gone, so gh never blocks on a full pipe.
+fn relay_stderr(mut stderr: std::process::ChildStderr, call: &call_log::Call) -> bool {
+    use std::io::Write as _;
+    let mut buffer = [0_u8; 8192];
+    let mut line = Vec::new();
+    let mut unresolved = false;
+    let mut read_line = |text: &[u8]| {
+        unresolved = unresolved || is_unresolved_node(text);
+        call.saw_stderr_line(text);
+    };
+    loop {
+        let read = match stderr.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let chunk = buffer.get(..read).unwrap_or_default();
+        let _ = std::io::stderr().write_all(chunk);
+        line.extend_from_slice(chunk);
+        while let Some(end) = line.iter().position(|byte| *byte == b'\n') {
+            read_line(line.get(..end).unwrap_or_default());
+            line.drain(..=end);
+        }
+        line.drain(..line.len().saturating_sub(STDERR_LINE_KEPT));
+    }
+    if !line.is_empty() {
+        read_line(&line);
+    }
+    unresolved
+}
 
 /// Runs gh for a call whose target only the checkout chose
 /// ([`Routed::checkout_guess`]), copying each piece of its stderr through as
@@ -356,7 +393,12 @@ const STDERR_LINE_KEPT: usize = 4096;
 /// [`inline_human_text`]. gh's own stderr is copied through as gh wrote it:
 /// it is gh's terminal, relayed byte for byte like its stdout, and knives
 /// rewrites neither.
-fn gh_exit_code_naming_a_guessed_route(gh: &mut Command, target: &str, cwd: &Path) -> i32 {
+fn gh_exit_code_naming_a_guessed_route(
+    gh: &mut Command,
+    target: &str,
+    cwd: &Path,
+    call: &call_log::Call,
+) -> i32 {
     use std::io::Write as _;
     gh.stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -364,32 +406,10 @@ fn gh_exit_code_naming_a_guessed_route(gh: &mut Command, target: &str, cwd: &Pat
     let Ok(mut child) = gh.spawn() else {
         return gh_not_found();
     };
-    let mut unresolved = false;
-    if let Some(mut stderr) = child.stderr.take() {
-        let mut buffer = [0_u8; 8192];
-        let mut line = Vec::new();
-        // Read to the end even when our own stderr is gone, so gh never
-        // blocks on a full pipe.
-        loop {
-            let read = match stderr.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(read) => read,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            };
-            let chunk = buffer.get(..read).unwrap_or_default();
-            let _ = std::io::stderr().write_all(chunk);
-            if unresolved {
-                continue;
-            }
-            line.extend_from_slice(chunk);
-            unresolved = is_unresolved_node(&line);
-            if let Some(end) = line.iter().rposition(|byte| *byte == b'\n') {
-                line.drain(..=end);
-            }
-            line.drain(..line.len().saturating_sub(STDERR_LINE_KEPT));
-        }
-    }
+    let unresolved = child
+        .stderr
+        .take()
+        .is_some_and(|stderr| relay_stderr(stderr, call));
     let code = child.wait().map_or_else(|_| gh_not_found(), exit_code);
     if code != 0 && unresolved {
         let owner = credential_path(target)
@@ -469,16 +489,31 @@ fn no_target_remedy(args: &[String]) -> Option<&'static str> {
 /// it reaches the terminal escaped ([`inline_human_text`] — a target is one
 /// line). The restart line carries only this module's words and the seconds
 /// it waited.
-fn gh_exit_code(gh: &mut Command, renew: Option<&str>) -> i32 {
+///
+/// When `call` keeps a record, gh's stderr is relayed through
+/// [`relay_stderr`], so the record names a rate refusal gh reported; else gh
+/// writes to our stderr itself.
+fn gh_exit_code(gh: &mut Command, renew: Option<&str>, call: Option<&call_log::Call>) -> i32 {
+    let call = call.filter(|call| call.records());
     gh.stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
+        .stderr(if call.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::inherit()
+        });
     let Some(target) = renew else {
-        return gh.status().map_or_else(|_| gh_not_found(), exit_code);
+        let Ok(mut child) = gh.spawn() else {
+            return gh_not_found();
+        };
+        if let (Some(stderr), Some(call)) = (child.stderr.take(), call) {
+            relay_stderr(stderr, call);
+        }
+        return child.wait().map_or_else(|_| gh_not_found(), exit_code);
     };
     let after = watch_restart_after();
     loop {
-        if let Some(code) = exit_code_within(gh, after) {
+        if let Some(code) = exit_code_within(gh, after, call) {
             return code;
         }
         leave_alternate_screen();
@@ -510,18 +545,38 @@ const WATCH_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 /// ended it (SIGTERM: gh keeps no state a restart needs, and unlike SIGINT it
 /// cannot pass for gh's own exit 1). One owner checks, signals and reaps, so
 /// the signal can only reach this gh: until `try_wait` reaps it, its pid is
-/// held, and no other thread can reap it in between.
-fn exit_code_within(gh: &mut Command, after: std::time::Duration) -> Option<i32> {
+/// held, and no other thread can reap it in between. A piped stderr is
+/// relayed for `call` on a thread of its own meanwhile.
+fn exit_code_within(
+    gh: &mut Command,
+    after: std::time::Duration,
+    call: Option<&call_log::Call>,
+) -> Option<i32> {
     let Ok(mut child) = gh.spawn() else {
         return Some(gh_not_found());
     };
+    let stderr = child.stderr.take();
+    std::thread::scope(|scope| {
+        let relay = stderr
+            .zip(call)
+            .map(|(stderr, call)| scope.spawn(move || relay_stderr(stderr, call)));
+        let code = watched_exit_code(&mut child, after);
+        if let Some(relay) = relay {
+            let _ = relay.join();
+        }
+        code
+    })
+}
+
+/// [`exit_code_within`]'s wait on the `child` it started.
+fn watched_exit_code(child: &mut std::process::Child, after: std::time::Duration) -> Option<i32> {
     let deadline = std::time::Instant::now() + after;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(WATCH_POLL),
             Ok(None) => {
-                let pid = rustix::process::Pid::from_child(&child);
+                let pid = rustix::process::Pid::from_child(child);
                 // Unreaped, so the pid is still this gh's; if it ended just now,
                 // its own status decides below.
                 let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
