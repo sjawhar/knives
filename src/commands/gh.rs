@@ -64,8 +64,10 @@ PATH="${_tail%:}" exec git "$@"
 const DETACHED_BOOKMARK: &str = "__jj_detached__";
 
 /// Re-enters the gh shim when invoked directly, otherwise mints an app token when
-/// routed, compensates for jj's detached HEAD on `gh pr`, and relays gh's inherited
-/// terminal I/O and exit code unchanged.
+/// routed, compensates for jj's detached HEAD on `gh pr`, and relays gh's output
+/// bytes and exit code unchanged.
+///
+/// gh's stdin and stdout are the caller's own.
 ///
 /// In an agent context each call that is not handed back to the shim appends
 /// one record of itself ([`call_log`]).
@@ -474,7 +476,9 @@ fn no_target_remedy(args: &[String]) -> Option<&'static str> {
     Some(remedy)
 }
 
-/// Waits for gh while preserving its interactive terminal ownership and exit code.
+/// Waits for gh, which owns the caller's stdin and stdout, and returns its exit
+/// code. Its stderr is the caller's too, except through [`relay_stderr`] when
+/// `call` keeps a record.
 ///
 /// A watching call whose token knives minted for `renew` outlives no token:
 /// gh reads `GH_TOKEN` once, and an installation token lives an hour. So that

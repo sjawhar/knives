@@ -417,14 +417,15 @@ pub(super) fn read_stderr_line(line: &[u8]) -> (Option<Refusal>, Option<u16>) {
 }
 
 /// The first HTTP status `text` names as gh writes one: `HTTP <nnn>` followed
-/// by `)`, `:`, a space or the end of the line.
+/// by `)`, `:`, ` (` or the end of the line, so a status echoed in other words
+/// is no status.
 fn http_status(text: &str) -> Option<u16> {
     text.match_indices("http ").find_map(|(at, _)| {
         let rest = text.get(at + 5..)?;
         let digits = rest.get(..3)?;
-        let after = rest.get(3..)?.chars().next();
+        let after = rest.get(3..)?.trim_end_matches(['\n', '\r']);
         (digits.bytes().all(|b| b.is_ascii_digit())
-            && matches!(after, None | Some(')' | ':' | ' ' | '\n' | '\r')))
+            && (after.is_empty() || [")", ":", " ("].iter().any(|end| after.starts_with(end))))
         .then(|| digits.parse().ok())
         .flatten()
     })
@@ -712,6 +713,11 @@ mod tests {
             ("gh: Not Found (HTTP 404)", None, Some(404)),
             ("gh: HTTP 429", Some(Refusal::Secondary), Some(429)),
             ("gh: HTTP 502", None, Some(502)),
+            (
+                "could not add label: 'HTTP 429 retry' not found",
+                None,
+                None,
+            ),
             (
                 "HTTP 429 (https://forge.example/repos/a/b)",
                 Some(Refusal::Secondary),
