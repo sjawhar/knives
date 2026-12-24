@@ -608,6 +608,12 @@ const REFUSALS: &[(&[&str], &str, &str, Option<u16>)] = &[
         "secondary",
         Some(403),
     ),
+    (
+        &["api", "repos/acme/widgets"],
+        "[{\n  \"message\": \"API rate limit exceeded for installation ID 170684165.\"\n}]\ngh: API rate limit exceeded for installation ID 170684165. (HTTP 403)\n",
+        "primary",
+        Some(403),
+    ),
 ];
 
 /// `knives_gh_command` whose gh writes `stderr` to its stderr and exits 1.
@@ -659,11 +665,14 @@ fn a_call_github_refused_for_rate_records_the_class_and_status_and_relays_stderr
 
 #[test]
 fn a_failure_that_is_no_rate_refusal_records_its_status_and_no_refusal() {
-    // Given: a call GitHub answered 404, and one whose error only mentions a
-    // rate limit in a name gh echoes back, with no refusal's words.
+    // Given: a call GitHub answered 404, and one whose error echoes a label
+    // that holds a refusal's words, with no 403 or 429.
     for (line, status) in [
         ("gh: Not Found (HTTP 404)\n", serde_json::json!(404)),
-        ("no such label: rate-limit-docs\n", serde_json::Value::Null),
+        (
+            "could not add label: 'secondary rate limit' not found\n",
+            serde_json::Value::Null,
+        ),
     ] {
         let scratch = tempfile::tempdir().expect("scratch");
         let log = scratch.path().join("calls");
@@ -677,6 +686,43 @@ fn a_failure_that_is_no_rate_refusal_records_its_status_and_no_refusal() {
         assert_eq!(found[0].1["refusal"], serde_json::Value::Null, "{line}");
         assert_eq!(found[0].1["http_status"], status, "{line}");
     }
+}
+
+#[test]
+fn a_call_that_succeeded_records_no_refusal_whatever_its_stderr_echoes() {
+    // Given: a call that succeeded, whose stderr echoes an issue title that
+    // reads as a refusal.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let log = scratch.path().join("calls");
+    let line =
+        "✓ Closed issue acme/widgets#1 (Back off on secondary rate limit (HTTP 429: seen in CI))\n";
+
+    // When: knives runs it.
+    let mut command = knives_gh_command(
+        scratch.path(),
+        &["issue", "close", "1", "-R", "acme/widgets"],
+        &[("KNIVES_GH_CALL_LOG_DIR", &log)],
+        &[("OMP_SESSION_ID", SESSION)],
+    );
+    fs::write(scratch.path().join("said"), line).expect("write gh's line");
+    fs::write(
+        scratch.path().join("gh"),
+        format!(
+            "#!/bin/sh\ncat '{}' >&2\nexit 0\n",
+            scratch.path().join("said").display()
+        ),
+    )
+    .expect("write gh");
+    let output = command.output().expect("run knives gh");
+
+    // Then: gh's stderr reaches the caller, and the record names no refusal
+    // and no status.
+    assert_eq!(String::from_utf8_lossy(&output.stderr), line);
+    let found = records(&log);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].1["exit_code"], 0);
+    assert_eq!(found[0].1["refusal"], serde_json::Value::Null);
+    assert_eq!(found[0].1["http_status"], serde_json::Value::Null);
 }
 
 #[test]

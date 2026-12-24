@@ -690,9 +690,12 @@ pub enum Command {
     /// invocation targets (when git's credential config routes it to
     /// `gh-app-token`), compensate for jj's detached HEAD on `gh pr`
     /// subcommands that need a current branch, then exec the real gh. Output
-    /// and exit code are gh's own, untouched. In an agent context each call
-    /// also appends one JSON line naming the session, the box, the command,
-    /// the token's profile and the exit code, never a token or a body, to
+    /// bytes and exit code are gh's own. In an agent context each call also
+    /// appends one JSON line naming the session, the box, the command, the
+    /// token's profile, the exit code and a failed call's HTTP status and rate
+    /// refusal, never a token or a body; gh's stderr then reaches ours through
+    /// a pipe knives reads, so it is no terminal and can land after stdout
+    /// gh wrote later. The line goes to
     /// `KNIVES_GH_CALL_LOG_DIR`, else `$AGENTBOX_DURABLE/knives/gh-calls`,
     /// else on the host `/mnt/durable/$USER/knives/gh-calls` when it exists,
     /// else `$XDG_STATE_HOME/knives/gh-calls`. The `--` is required so gh's

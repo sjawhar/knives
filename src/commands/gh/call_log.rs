@@ -19,7 +19,9 @@
 //! Nothing ships the lines off the host: count them where they are.
 //!
 //! Writing the record changes no output and no exit code: a record that
-//! cannot be written is dropped without a word.
+//! cannot be written is dropped without a word. Reading gh's stderr for it
+//! changes how that stderr reaches the caller, not its bytes: see the
+//! README's "Call records".
 
 use std::borrow::Cow;
 use std::io::Write as _;
@@ -194,9 +196,12 @@ impl Call {
         self.pending.is_some()
     }
 
-    /// gh wrote `line` to its stderr: the record keeps the first refusal and
-    /// the first HTTP status a line names ([`read_stderr_line`]). Kept at
-    /// once, so a signal that ends the call later still writes them.
+    /// gh wrote `line` to its stderr: the record keeps the first HTTP status
+    /// a line names and the first refusal, where a refusal with a status
+    /// outranks a `graphql` one read before it: `GH_DEBUG=api` logs a REST
+    /// refusal's body, which names no status, above gh's own error line
+    /// ([`read_stderr_line`]). Kept at once, so a signal that ends the call
+    /// later still writes them.
     pub(super) fn saw_stderr_line(&self, line: &[u8]) {
         let Some(pending) = &self.pending else {
             return;
@@ -210,7 +215,9 @@ impl Call {
             .unwrap_or_else(PoisonError::into_inner)
             .as_mut()
         {
-            pending.refusal = pending.refusal.or(refusal);
+            if matches!(pending.refusal, None | Some(Refusal::Graphql)) {
+                pending.refusal = refusal.or(pending.refusal);
+            }
             pending.http_status = pending.http_status.or(status);
         }
     }
@@ -350,8 +357,10 @@ impl Pending {
             owner: self.owner.as_deref(),
             token: self.token,
             exit_code,
-            refusal: self.refusal,
-            http_status: self.http_status,
+            // gh echoes text a person wrote, such as an issue title, to
+            // stderr on success, so only a failed call is read as refused.
+            refusal: self.refusal.filter(|_| exit_code != 0),
+            http_status: self.http_status.filter(|_| exit_code != 0),
         };
         let Ok(mut line) = serde_json::to_vec(&record) else {
             return;
@@ -366,23 +375,28 @@ impl Pending {
 
 /// What one line gh wrote to its stderr says of GitHub's answer: the kind of
 /// rate limit it refused the call for, and the HTTP status the line names.
-/// gh 2.106 writes `gh: <message> (HTTP <status>)` for `gh api`,
-/// `HTTP <status>: <message> (<url>)` for its other commands, and
-/// `GraphQL: <message>` or `gh: <message>` with no status for a GraphQL error
-/// GitHub answered with HTTP 200. The message is GitHub's own: "You have
-/// exceeded a secondary rate limit", "You have triggered an abuse detection
-/// mechanism", or "API rate limit exceeded" / "API rate limit already
-/// exceeded for installation ID <n>" (for user ID, or for an address).
+/// gh 2.106 writes `gh: <message> (HTTP <status>)` for `gh api`, or
+/// `gh: HTTP <status>` when the body carries no message; `HTTP <status>:
+/// <message> (<url>)` for its other commands, or `HTTP <status> (<url>)`
+/// with no message; and `GraphQL: <message>` or `gh: <message>` with no
+/// status for a GraphQL error GitHub answered with HTTP 200. The message is
+/// GitHub's own: "You have exceeded a secondary rate limit", "You have
+/// triggered an abuse detection mechanism", or "API rate limit exceeded" /
+/// "API rate limit already exceeded for installation ID <n>" (for user ID, or
+/// for an address). GitHub answers a secondary limit with 403 or 429, so a
+/// line with its words and no such status, as a label gh echoes back, is no
+/// refusal.
 pub(super) fn read_stderr_line(line: &[u8]) -> (Option<Refusal>, Option<u16>) {
     let text = String::from_utf8_lossy(line).to_ascii_lowercase();
     let status = http_status(&text);
-    let refusal = if [
-        "secondary rate limit",
-        "secondary rate-limit",
-        "abuse detection mechanism",
-    ]
-    .iter()
-    .any(|phrase| text.contains(phrase))
+    let refusal = if matches!(status, Some(403 | 429))
+        && [
+            "secondary rate limit",
+            "secondary rate-limit",
+            "abuse detection mechanism",
+        ]
+        .iter()
+        .any(|phrase| text.contains(phrase))
     {
         Some(Refusal::Secondary)
     } else if text.contains("api rate limit exceeded")
@@ -403,15 +417,16 @@ pub(super) fn read_stderr_line(line: &[u8]) -> (Option<Refusal>, Option<u16>) {
 }
 
 /// The first HTTP status `text` names as gh writes one: `HTTP <nnn>` followed
-/// by `)` or `:`.
+/// by `)`, `:`, a space or the end of the line.
 fn http_status(text: &str) -> Option<u16> {
     text.match_indices("http ").find_map(|(at, _)| {
         let rest = text.get(at + 5..)?;
         let digits = rest.get(..3)?;
-        let after = rest.get(3..4)?;
-        (digits.bytes().all(|b| b.is_ascii_digit()) && matches!(after, ")" | ":"))
-            .then(|| digits.parse().ok())
-            .flatten()
+        let after = rest.get(3..)?.chars().next();
+        (digits.bytes().all(|b| b.is_ascii_digit())
+            && matches!(after, None | Some(')' | ':' | ' ' | '\n' | '\r')))
+        .then(|| digits.parse().ok())
+        .flatten()
     })
 }
 
@@ -695,6 +710,18 @@ mod tests {
                 None,
             ),
             ("gh: Not Found (HTTP 404)", None, Some(404)),
+            ("gh: HTTP 429", Some(Refusal::Secondary), Some(429)),
+            ("gh: HTTP 502", None, Some(502)),
+            (
+                "HTTP 429 (https://forge.example/repos/a/b)",
+                Some(Refusal::Secondary),
+                Some(429),
+            ),
+            (
+                "could not add label: 'secondary rate limit' not found",
+                None,
+                None,
+            ),
             ("HTTP 2: not a status", None, None),
             ("see the HTTP 4031) docs", None, None),
             ("", None, None),
