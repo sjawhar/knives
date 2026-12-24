@@ -392,9 +392,8 @@ fn relay_stderr(mut stderr: std::process::ChildStderr, call: &call_log::Call) ->
 /// the owner taken from it, were read off the checkout's git remote (a call
 /// that named either would not be a guessed route), and the directory comes
 /// off disk. Each is one line, so each reaches the terminal through
-/// [`inline_human_text`]. gh's own stderr is copied through as gh wrote it:
-/// it is gh's terminal, relayed byte for byte like its stdout, and knives
-/// rewrites neither.
+/// [`inline_human_text`]. gh's own stderr is copied through a pipe as gh
+/// wrote it, and knives rewrites none of it; its stdout is the caller's own.
 fn gh_exit_code_naming_a_guessed_route(
     gh: &mut Command,
     target: &str,
@@ -477,8 +476,9 @@ fn no_target_remedy(args: &[String]) -> Option<&'static str> {
 }
 
 /// Waits for gh, which owns the caller's stdin and stdout, and returns its exit
-/// code. Its stderr is the caller's too, except through [`relay_stderr`] when
-/// `call` keeps a record.
+/// code. When `call` keeps a record, gh's stderr is relayed through
+/// [`relay_stderr`], so the record names a rate refusal gh reported; else gh
+/// writes to our stderr itself.
 ///
 /// A watching call whose token knives minted for `renew` outlives no token:
 /// gh reads `GH_TOKEN` once, and an installation token lives an hour. So that
@@ -493,10 +493,6 @@ fn no_target_remedy(args: &[String]) -> Option<&'static str> {
 /// it reaches the terminal escaped ([`inline_human_text`] — a target is one
 /// line). The restart line carries only this module's words and the seconds
 /// it waited.
-///
-/// When `call` keeps a record, gh's stderr is relayed through
-/// [`relay_stderr`], so the record names a rate refusal gh reported; else gh
-/// writes to our stderr itself.
 fn gh_exit_code(gh: &mut Command, renew: Option<&str>, call: Option<&call_log::Call>) -> i32 {
     let call = call.filter(|call| call.records());
     gh.stdin(Stdio::inherit())
