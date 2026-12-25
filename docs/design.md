@@ -294,6 +294,8 @@ The contrast is the whole rule: a **local** rewrite auto-rebases the octopus and
 
 Every command takes the repo from the directory you are standing in. Naming it is for when you are somewhere else, or want a different one; the checkout is then found by scanning `$HOME` to depth three. Requiring the name everywhere was the loudest complaint from actually using this.
 
+However wide the machine and however many repositories a command reads, one knives process runs at most eight `jj` children at once (`jj::MAX_CONCURRENT_JJ_PROCESSES`), and the others wait for one to exit. A `gh pr` call holds one of the eight too, since through the gh shim it re-enters `knives gh`, which reads the checkout's bookmark with `jj`. A `jj` holds its repository's index for itself, up to 3 GiB resident on a large repository, and `status` compares branches on up to one thread per CPU: on a 288-CPU dev box sessions held 60 `jj` at once, past their 109 GiB memory cap, and the kernel killed them.
+
 ```
 knives register [DIR]          add a [repos.<name>] entry for the checkout DIR (default: cwd) is
                                inside to repos.toml, or to the one file a render makes it from,

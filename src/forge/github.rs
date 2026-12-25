@@ -250,7 +250,16 @@ impl CliForge {
         // so releasing it after spawning would allow running processes to exceed
         // the global limit. Callers acquire it before their scoped threads join.
         let permit = GH_PROCESS_SEMAPHORE.acquire();
-        let output = Command::new("gh").args(args).current_dir(repo).output()?;
+        let mut gh = Command::new("gh");
+        gh.args(args).current_dir(repo);
+        // Where the gh shim is on `PATH`, a `gh pr` call re-enters `knives gh`,
+        // which reads the checkout's bookmark with `jj`, one at a time. Holding
+        // a jj permit for the call counts that `jj` against this process's cap.
+        let output = if matches!(args, ["pr", ..]) {
+            crate::jj::with_jj_permit(|| gh.output())
+        } else {
+            gh.output()
+        }?;
         drop(permit);
         if crate::timing::enabled() {
             eprintln!(
@@ -1836,6 +1845,81 @@ printf '{}'
         assert!(
             observed <= MAX_CONCURRENT_GH_PROCESSES,
             "observed {observed} concurrent gh processes; cap is {MAX_CONCURRENT_GH_PROCESSES}"
+        );
+    }
+
+    /// Where the gh shim is on `PATH`, knives' own `gh pr` calls re-enter
+    /// `knives gh`, which reads the checkout's bookmark with `jj`. So each
+    /// such call holds one of the jj process permits too: twice the jj cap's
+    /// `gh pr` calls at once run no more than the jj cap's worth, though the
+    /// gh cap (twice as wide) would let every one of them run.
+    #[test]
+    fn cli_forge_pr_calls_count_against_the_jj_process_cap() {
+        use crate::jj::MAX_CONCURRENT_JJ_PROCESSES;
+        const CALLS: usize = MAX_CONCURRENT_JJ_PROCESSES * 2;
+
+        let _environment = environment_lock();
+        let environment = EnvironmentGuard::capture(&["PATH"]);
+        let directory = tempfile::tempdir().expect("temporary fake gh directory");
+        let path = |name: &str| directory.path().join(name);
+        fs::write(path("current"), "0\n").expect("initialize fake gh counter");
+        fs::write(path("max"), "0\n").expect("initialize fake gh maximum");
+        // Each call stays counted for two seconds, so calls that may overlap
+        // do, even while the counter's lock lets a busy machine's callers in
+        // one by one. The maximum is replaced whole by a rename.
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+lock_counter() {{
+    attempts=0
+    until (set -C; : > '{lock}') 2>/dev/null; do
+        attempts=$((attempts + 1))
+        if [ "$attempts" -eq 200 ]; then
+            echo 'fake gh: timed out acquiring the counter lock' >&2
+            exit 1
+        fi
+        sleep 0.05
+    done
+}}
+lock_counter
+active=$(( $(cat '{current}') + 1 ))
+printf '%s\n' "$active" > '{current}'
+if [ "$active" -gt "$(cat '{max}')" ]; then
+    printf '%s\n' "$active" > '{max}.new'
+    mv '{max}.new' '{max}'
+fi
+rm '{lock}'
+sleep 2
+lock_counter
+printf '%s\n' "$(( $(cat '{current}') - 1 ))" > '{current}'
+rm '{lock}'
+printf '[]'
+"#,
+            lock = path("lock").display(),
+            current = path("current").display(),
+            max = path("max").display(),
+        );
+        install_fake_gh(&environment, directory.path(), &script);
+        std::thread::scope(|scope| {
+            for _ in 0..CALLS {
+                scope.spawn(|| {
+                    CliForge::run(directory.path(), &["pr", "list"]).expect("fake gh succeeds");
+                });
+            }
+        });
+
+        let observed: usize = fs::read_to_string(path("max"))
+            .expect("read the most fake gh seen at once")
+            .trim()
+            .parse()
+            .expect("parse the most fake gh seen at once");
+        assert!(
+            observed > 1,
+            "the calls ran side by side, so the counter must see more than one at once: {observed}"
+        );
+        assert!(
+            observed <= MAX_CONCURRENT_JJ_PROCESSES,
+            "observed {observed} concurrent `gh pr` calls; the jj process cap is {MAX_CONCURRENT_JJ_PROCESSES}"
         );
     }
     #[test]
