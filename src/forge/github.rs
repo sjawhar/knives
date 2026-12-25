@@ -250,7 +250,16 @@ impl CliForge {
         // so releasing it after spawning would allow running processes to exceed
         // the global limit. Callers acquire it before their scoped threads join.
         let permit = GH_PROCESS_SEMAPHORE.acquire();
-        let output = Command::new("gh").args(args).current_dir(repo).output()?;
+        let mut gh = Command::new("gh");
+        gh.args(args).current_dir(repo);
+        // Where the gh shim is on `PATH`, a `gh pr` call re-enters `knives gh`,
+        // which reads the checkout's bookmark with `jj`, one at a time. Holding
+        // a jj permit for the call counts that `jj` against this process's cap.
+        let output = if matches!(args, ["pr", ..]) {
+            crate::jj::output_under_jj_permit(&mut gh)
+        } else {
+            gh.output()
+        }?;
         drop(permit);
         if crate::timing::enabled() {
             eprintln!(
@@ -1836,6 +1845,49 @@ printf '{}'
         assert!(
             observed <= MAX_CONCURRENT_GH_PROCESSES,
             "observed {observed} concurrent gh processes; cap is {MAX_CONCURRENT_GH_PROCESSES}"
+        );
+    }
+
+    /// Where the gh shim is on `PATH`, knives' own `gh pr` calls re-enter
+    /// `knives gh`, which reads the checkout's bookmark with `jj`. So each
+    /// such call holds one of the jj process permits too: twice the jj cap's
+    /// `gh pr` calls at once run exactly the jj cap's worth, though the gh cap
+    /// (twice as wide) would let every one of them run.
+    #[test]
+    fn cli_forge_pr_calls_count_against_the_jj_process_cap() {
+        use crate::jj::MAX_CONCURRENT_JJ_PROCESSES;
+        use crate::jj::process_limit_test_support::{GatedFake, Watchdog};
+        const CALLS: usize = MAX_CONCURRENT_JJ_PROCESSES * 2;
+
+        let _environment = environment_lock();
+        let environment = EnvironmentGuard::capture(&["PATH"]);
+        let fake = GatedFake::install(&environment, "gh");
+        let _watchdog = Watchdog::arm("cli_forge_pr_calls_count_against_the_jj_process_cap");
+        let first_wave = std::thread::scope(|scope| {
+            let release = fake.release_on_drop(CALLS);
+            let callers = (0..CALLS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        CliForge::run(fake.directory(), &["pr", "list"]).expect("fake gh succeeds");
+                    })
+                })
+                .collect::<Vec<_>>();
+            let first_wave = fake.most_at_once_after_a_wave(MAX_CONCURRENT_JJ_PROCESSES);
+            drop(release);
+            for caller in callers {
+                caller.join().expect("gh caller does not panic");
+            }
+            first_wave
+        });
+
+        assert_eq!(
+            first_wave, MAX_CONCURRENT_JJ_PROCESSES,
+            "{CALLS} `gh pr` calls started at once: the jj cap's worth may run, and only that"
+        );
+        let observed = fake.maximum();
+        assert!(
+            observed <= MAX_CONCURRENT_JJ_PROCESSES,
+            "observed {observed} concurrent `gh pr` calls; the jj process cap is {MAX_CONCURRENT_JJ_PROCESSES}"
         );
     }
     #[test]

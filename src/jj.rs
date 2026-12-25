@@ -1,6 +1,7 @@
 mod edit;
 #[path = "jj_placement.rs"]
 mod placement;
+mod process_limit;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -65,6 +66,18 @@ use crate::own_lines::{self, MemberLines, PathValues};
 use crate::ref_lock;
 
 pub use edit::{Brought, EditCandidate, EditLoss, EditMember, EditRecord, edit_candidate};
+pub use process_limit::MAX_CONCURRENT_JJ_PROCESSES;
+#[cfg(test)]
+pub(crate) use process_limit::test_support as process_limit_test_support;
+
+/// Runs `command`, whose child starts `jj` of its own one at a time, to its
+/// exit while holding one of the [`MAX_CONCURRENT_JJ_PROCESSES`] permits, so
+/// that child's `jj` counts against this process's cap.
+pub(crate) fn output_under_jj_permit(
+    command: &mut Command,
+) -> std::io::Result<std::process::Output> {
+    process_limit::output_under_permit(command)
+}
 
 /// A recording command's unpublished operations, each based on the previous
 /// one. Objects and index segments are stored, but neither op heads nor git
@@ -6173,14 +6186,15 @@ fn changed_files_for_diff_args(repo: &Path, diff_args: &[&str]) -> Result<Vec<St
         "--name-only",
     ];
     args.extend_from_slice(diff_args);
-    let output = crate::bind::without_repository_variables(&mut Command::new("jj"))
-        .current_dir(repo)
-        .args(args)
-        .output()
-        .map_err(|error| JjError::Process {
-            program: "jj".to_owned(),
-            detail: error.to_string(),
-        })?;
+    let output = process_limit::output(
+        crate::bind::without_repository_variables(&mut Command::new("jj"))
+            .current_dir(repo)
+            .args(args),
+    )
+    .map_err(|error| JjError::Process {
+        program: "jj".to_owned(),
+        detail: error.to_string(),
+    })?;
     if !output.status.success() {
         return Err(JjError::Command {
             program: "jj".to_owned(),
@@ -6344,13 +6358,10 @@ fn command_output(program: &str, args: &[&str]) -> Result<(String, String), JjEr
     if program == "jj" {
         command.arg("--color=never");
     }
-    let output = command
-        .args(args)
-        .output()
-        .map_err(|error| JjError::Process {
-            program: program.to_owned(),
-            detail: error.to_string(),
-        })?;
+    let output = process_limit::output(command.args(args)).map_err(|error| JjError::Process {
+        program: program.to_owned(),
+        detail: error.to_string(),
+    })?;
     if !output.status.success() {
         let error = JjError::Command {
             program: format!("{program} {}", args.join(" ")),
@@ -6386,13 +6397,10 @@ fn command_args_with_trace(
     if let Some(trace) = trace {
         trace.capture(&mut command);
     }
-    let output = command
-        .args(args)
-        .output()
-        .map_err(|error| JjError::Process {
-            program: program.to_owned(),
-            detail: error.to_string(),
-        })?;
+    let output = process_limit::output(command.args(args)).map_err(|error| JjError::Process {
+        program: program.to_owned(),
+        detail: error.to_string(),
+    })?;
     if output.status.success() {
         String::from_utf8(output.stdout).map_err(|error| JjError::Parse {
             detail: error.to_string(),
