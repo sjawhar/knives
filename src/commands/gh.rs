@@ -156,8 +156,7 @@ fn run_gh(args: &[String], call: &call_log::Call) -> anyhow::Result<i32> {
     // Unlike the shim, non-PR calls bypass this read-only probe: only PR calls use
     // its result, so delaying it preserves gh arguments while avoiding needless work.
     // `--ignore-working-copy`: a snapshot would take the repository-wide jj lock.
-    let in_jj_repo = Command::new("jj")
-        .current_dir(&cwd)
+    let in_jj_repo = jj_command(&cwd)
         .args(["root", "--ignore-working-copy"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -661,8 +660,7 @@ fn no_bookmark() -> i32 {
 /// grammar needs (`"feat/wip-"`), which the check would read as no bookmark either.
 /// Local bookmarks only: a remote-only `feat/x@origin` on `@` is not a head gh can name.
 pub(crate) fn current_bookmark(cwd: &Path) -> Option<String> {
-    let output = Command::new("jj")
-        .current_dir(cwd)
+    let output = jj_command(cwd)
         .args([
             "--ignore-working-copy",
             "log",
@@ -683,6 +681,42 @@ pub(crate) fn current_bookmark(cwd: &Path) -> Option<String> {
         character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '/' | '-')
     });
     safe.then_some(bookmark)
+}
+
+/// `jj` run in `cwd`, for this command's two reads of the checkout.
+///
+/// On Linux it dies with this process. The knives whose `gh pr` call this
+/// process serves holds a jj permit for the call and kills this process when
+/// reading its output fails; a `jj` left running would outlive that permit.
+/// A parent-death signal rather than a process group of its own: a group
+/// would also keep a Ctrl-C meant for knives from reaching this `jj`.
+fn jj_command(cwd: &Path) -> Command {
+    let mut command = Command::new("jj");
+    command.current_dir(cwd);
+    #[cfg(target_os = "linux")]
+    die_with_parent(&mut command);
+    command
+}
+
+/// Gives `command`'s child SIGKILL when the thread that starts it exits.
+#[cfg(target_os = "linux")]
+fn die_with_parent(command: &mut Command) {
+    use rustix::process::{Signal, getpid, getppid, set_parent_process_death_signal};
+
+    let parent = getpid();
+    // SAFETY: between fork and exec the closure makes two system calls and
+    // allocates nothing (a raw errno converts without allocating), which is
+    // all a forked child of a threaded process may do.
+    unsafe {
+        command.pre_exec(move || {
+            set_parent_process_death_signal(Some(Signal::KILL))?;
+            // A parent that exited before the call above sent no signal.
+            if getppid() != Some(parent) {
+                return Err(rustix::io::Errno::SRCH.into());
+            }
+            Ok(())
+        });
+    }
 }
 
 /// The `gh pr <subcommand>` this invocation is, skipping flags (shim lines 308-329).
@@ -2044,6 +2078,60 @@ mod tests {
 
     use super::*;
     use std::collections::BTreeMap;
+
+    /// The jj `knives gh` starts dies with the thread that started it. The
+    /// knives that ran this `gh` call kills it on a failed read under a jj
+    /// permit, and a jj left running would outlive that permit.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_jj_knives_gh_starts_dies_with_its_parent() {
+        use crate::config::test_support::{EnvironmentGuard, environment_lock};
+        use std::time::{Duration, Instant};
+
+        let _environment = environment_lock();
+        let environment = EnvironmentGuard::capture(&["PATH"]);
+        let directory = tempfile::tempdir().expect("create the fake jj's directory");
+        let fake = directory.path().join("jj");
+        std::fs::write(&fake, "#!/bin/sh\nexec sleep 30\n").expect("write the fake jj");
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))
+            .expect("make the fake jj executable");
+        environment.set(
+            "PATH",
+            &format!(
+                "{}:{}",
+                directory.path().display(),
+                std::env::var("PATH").expect("read PATH")
+            ),
+        );
+        let cwd = directory.path().to_path_buf();
+        let mut child = std::thread::spawn(move || {
+            jj_command(&cwd)
+                .args(["root"])
+                .stdout(Stdio::null())
+                .spawn()
+                .expect("start the fake jj")
+        })
+        .join()
+        .expect("the starting thread does not panic");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("poll the fake jj") {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(
+            status.and_then(|status| status.signal()),
+            Some(9),
+            "the jj outlived the thread that started it by 10 s: {status:?}"
+        );
+    }
 
     /// The routing functions' answer for a target they route by.
     #[allow(

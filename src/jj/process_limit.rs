@@ -114,6 +114,10 @@ fn read_to_end(pipe: &mut dyn Read) -> io::Result<Vec<u8>> {
 /// `Command::output` (stdin closed, stdout and stderr captured, each pipe
 /// drained by `read`), with the child gone by the time it returns, however
 /// it returns.
+///
+/// A failure on either pipe, an error or a panic, kills the child, so the
+/// other pipe closes and its reader ends: a child that holds one pipe open
+/// cannot hold the run, and its caller's permit, after the other failed.
 fn output_reaped(
     command: &mut Command,
     read: impl Fn(&mut dyn Read) -> io::Result<Vec<u8>> + Sync,
@@ -122,14 +126,28 @@ fn output_reaped(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Outside the scope, so the stderr reader can kill it too. It is reaped
+    // when this function returns, however it returns ([`Reaped`]).
+    let child = Mutex::new(Reaped(command.spawn()?));
+    let (mut stdout, mut stderr) = {
+        let mut child = lock(&child);
+        (child.0.stdout.take(), child.0.stderr.take())
+    };
     std::thread::scope(|scope| {
-        let mut child = Reaped(command.spawn()?);
-        let (mut stdout, mut stderr) = (child.0.stdout.take(), child.0.stderr.take());
-        let read = &read;
+        // An error or a panic on the stdout side kills the child before the
+        // scope joins the stderr reader, whose pipe the child's death closes.
+        let _kill = KillOnExit(&child);
+        let (read, child) = (&read, &child);
         let stderr = scope.spawn(move || {
-            stderr
-                .as_mut()
-                .map_or_else(|| Ok(Vec::new()), |pipe| read(pipe))
+            let drained = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                stderr
+                    .as_mut()
+                    .map_or_else(|| Ok(Vec::new()), |pipe| read(pipe))
+            }));
+            if !matches!(drained, Ok(Ok(_))) {
+                kill_unreaped(child);
+            }
+            drained.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         });
         let stdout = stdout
             .as_mut()
@@ -137,7 +155,7 @@ fn output_reaped(
         let stderr = stderr
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
-        let status = child.0.wait()?;
+        let status = lock(child).0.wait()?;
         Ok(Output {
             status,
             stdout,
@@ -146,10 +164,31 @@ fn output_reaped(
     })
 }
 
-/// A child that is killed and reaped when it is dropped unreaped. It is
-/// owned inside the scope that drains its pipes, so on an early return or a
-/// panic it is gone before that scope joins the stderr reader, whose pipe
-/// its death closes, and before the caller's permit is given back.
+fn lock(child: &Mutex<Reaped>) -> std::sync::MutexGuard<'_, Reaped> {
+    child
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Kills the child unless it has been reaped; [`Reaped`] reaps it later.
+fn kill_unreaped(child: &Mutex<Reaped>) {
+    let mut child = lock(child);
+    if !matches!(child.0.try_wait(), Ok(Some(_))) {
+        let _ = child.0.kill();
+    }
+}
+
+/// Kills the child when dropped, unless it has been reaped.
+struct KillOnExit<'a>(&'a Mutex<Reaped>);
+
+impl Drop for KillOnExit<'_> {
+    fn drop(&mut self) {
+        kill_unreaped(self.0);
+    }
+}
+
+/// A child that is killed and reaped when it is dropped unreaped, before the
+/// caller's permit is given back.
 #[derive(Debug)]
 struct Reaped(Child);
 
@@ -267,7 +306,7 @@ lock_counter() {{
     local_attempts=0
     until (set -C; : > '{lock}') 2>/dev/null; do
         local_attempts=$((local_attempts + 1))
-        if [ "$local_attempts" -eq 200 ]; then
+        if [ "$local_attempts" -eq 1200 ]; then
             echo 'fake: timed out acquiring the counter lock' >&2
             exit 1
         fi
@@ -485,6 +524,70 @@ mod tests {
                     .map(|result| result.as_ref().map(|output| output.status))
             );
             let pid = started();
+            assert!(
+                !Path::new(&format!("/proc/{pid}")).exists(),
+                "the child {pid} is still a process after its run returned (panic: {panics})"
+            );
+        }
+    }
+
+    /// A failure while draining stderr alone, by an error or a panic, kills
+    /// the child too: one that keeps stdout open must not hold its caller,
+    /// and the permit, until it exits on its own.
+    #[test]
+    fn a_child_whose_stderr_fails_while_stdout_stays_open_is_gone_promptly() {
+        let _environment = environment_lock();
+        let directory = tempfile::tempdir().expect("create the child's directory");
+        let pid_file = directory.path().join("pid");
+        let child = directory.path().join("child");
+        // One byte on stderr marks that pipe for the reader; stdout stays
+        // open, and silent, for thirty seconds.
+        std::fs::write(
+            &child,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nprintf E >&2\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        )
+        .expect("write the child");
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o755))
+            .expect("make the child executable");
+        let pid = || {
+            std::fs::read_to_string(&pid_file)
+                .expect("the child wrote its pid")
+                .trim()
+                .parse::<u32>()
+                .expect("parse the child's pid")
+        };
+
+        for panics in [false, true] {
+            let _ = std::fs::remove_file(&pid_file);
+            let started = Instant::now();
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::output_reaped(&mut Command::new(&child), |pipe| {
+                    let mut first = [0; 1];
+                    let read = pipe.read(&mut first)?;
+                    if first.get(..read) == Some(b"E".as_slice()) {
+                        assert!(!panics, "an injected panic while draining stderr");
+                        return Err(io::Error::other("an injected stderr read error"));
+                    }
+                    let mut rest = first.get(..read).unwrap_or_default().to_vec();
+                    pipe.read_to_end(&mut rest)?;
+                    Ok(rest)
+                })
+            }));
+            let took = started.elapsed();
+            assert!(
+                matches!(&ran, Ok(Err(_))) != panics,
+                "the run ended as injected (panic: {panics}): {:?}",
+                ran.as_ref()
+                    .map(|result| result.as_ref().map(|output| output.status))
+            );
+            assert!(
+                took < Duration::from_secs(10),
+                "the run took {took:?} with stdout held open (panic: {panics}); the child sleeps 30 s"
+            );
+            let pid = pid();
             assert!(
                 !Path::new(&format!("/proc/{pid}")).exists(),
                 "the child {pid} is still a process after its run returned (panic: {panics})"

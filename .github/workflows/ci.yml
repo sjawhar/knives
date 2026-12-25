@@ -133,6 +133,8 @@ jobs:
         with:
           command: check all
 
-# No miri job: the only `unsafe` in this tree is `std::env::set_var`/`remove_var`
-# in tests, which Rust 2024 made unsafe. There is no pointer or aliasing work for
-# miri to check, and its isolation cannot run the filesystem tests that matter.
+# No miri job: the `unsafe` in this tree is `std::env::set_var`/`remove_var` in
+# tests, which Rust 2024 made unsafe, and the `pre_exec` with which `knives gh`
+# gives its `jj` a parent-death signal. There is no pointer or aliasing work for
+# miri to check, and its isolation cannot fork or run the filesystem tests that
+# matter.

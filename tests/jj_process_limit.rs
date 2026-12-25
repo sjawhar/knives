@@ -57,7 +57,7 @@ lock_counter() {{
     attempts=0
     until (set -C; : > '{lock}') 2>/dev/null; do
         attempts=$((attempts + 1))
-        if [ "$attempts" -eq 200 ]; then
+        if [ "$attempts" -eq 1200 ]; then
             echo 'counting jj: timed out acquiring the counter lock' >&2
             exit 1
         fi
