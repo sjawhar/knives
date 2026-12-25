@@ -55,8 +55,8 @@ Across branches: divergent bookmarks, release parents that are no longer their b
 workspaces holding the same change, two branches changing the same file, commits carried into
 somebody else's branch, and cross-fork dependencies that have not merged yet.
 
-`knives sync` fetches every remote, and the release writes the publish remote keeps (see "What it
-remembers"), discovers tracked pull requests from the forge snapshot,
+`knives sync` fetches every remote, brings back release writes from each series' publish remote
+(see "What it remembers"), discovers tracked pull requests from the forge snapshot,
 then classifies each as new, unchanged, advanced, merged, closed, or reopened and reports comment activity
 since the last run. When another fetch of the same clone wins a ref update, the remote fetch, the
 fetch of the published release writes and each carried foreign pull-request fetch are retried up to
@@ -120,9 +120,9 @@ another commit now.
 Before recording a cut, an edit or an adopt, knives keeps its commit under the
 immutable Git ref `refs/knives/cuts/<full-commit-id>`,
 `refs/knives/edits/<full-commit-id>` or `refs/knives/adopts/<full-commit-id>`
-in that checkout, and pushes that ref to the fork's publish remote (`release`
-where the entry names its own release remote, else `origin`) under the same
-name, never forced, so no write the ledger records lives in one clone only.
+in that checkout and pushes that ref to the series' publish remote under the
+same name, never forced. The shared ledger can then record a write that
+another clone can fetch.
 Every write a command records is published this way: a cut, a `cut --at`
 record, a fixed branch's record of its publish remote's commit, `include`,
 `drop`, `advance`, `rebase` and the drop of landed members after it, and
@@ -152,9 +152,9 @@ another commit or a symbolic ref, including a dangling one, is not replaced.
 Release edits and reaping keep these refs, so Git garbage collection cannot
 prune those recorded commits.
 
-knives' own fetch of a fork — `knives sync`, `knives start`, and
-`knives release adopt` where it fetches — brings these refs back from the publish remote, so
-another clone reads each write the ledger records. It fetches them into a
+`knives sync` and `knives start` bring back these refs from every publish remote
+used by the fork's series. `knives release adopt`, when it fetches, brings
+them back from the selected series' publish remote. Each fetch uses a
 staging namespace, `refs/knives-fetched/<remote>/`, never into `refs/knives/`,
 and makes each local root from its copy, create-only: a local root at another
 commit than the remote's is reported in one line naming the ref, both commits
@@ -164,8 +164,7 @@ root as a hidden commit,
 as jj keeps an abandoned one, in one operation, so knives resolves, reads the
 ancestry of and reads the lines of a write another clone recorded, with no new
 visible commit, no new bookmark and the working copy untouched. A remote that
-keeps no such ref is no error, and a checkout with no remote of the publish
-remote's name fetches none.
+keeps no such refs is no error. A publish remote absent from the checkout is skipped.
 
 After upgrading, run `knives ledger retain --repo <name>` in each checkout to
 backfill its older recorded cuts, edits and adopts, including shared-ledger
@@ -402,11 +401,13 @@ workspaces = "~/.worktrees/tool"      # optional: where `knives start` opens bra
 [repos.prover]
 upstream = "https://forge.example/org/prover"
 origin = "https://forge.example/ours/prover"
+release = "https://forge.example/company/prover"   # publishes the default series
 base = "v9.3"                         # the default series: cuts release/YYYY-MM-DD[.N|-<label>]
 
 [repos.prover.series."9.2"]             # optional: a second release series, cuts release/9.2/YYYY-MM-DD[.N|-<label>]
 base = "v9.2+ours"    #   its own base; `knives release --series 9.2 ...` acts on it
 base_remote = "origin"                #   optional: the remote holding the base (defaults to upstream)
+publish_remote = "origin"             #   optional: where this series publishes
 
 [trust]
 repos = ["company/workbench"]         # repositories whose AGENTS.md is injected, by identity
@@ -500,6 +501,20 @@ like a dated cut. Each series' `base` is a branch outside `release/`, and no oth
 the default trunk use it. Series do not combine with `release_branch`. A series base that does not
 resolve stops every release verb (exit `3`) until it is fetched, or its `base_remote` names the
 remote that holds it.
+
+Set `publish_remote = "origin"` in a named series to publish to the fork's
+`origin` even when the repository has a separate `release` remote. Set
+`publish_remote = "release"` only when the repository's `release` differs
+from `origin`. With the field omitted, the series uses the same remote as the
+default series. That is `release` when it differs from `origin`, otherwise
+`origin`. knives sends the retained cut, edit and adopt refs there. Use the
+same remote when pushing the release bookmark and tags.
+
+Before adding `publish_remote` to a shared registry, install a Knives release
+that supports it and check `knives --version` in the environments that will
+write releases. Check any pinned executable paths as well. Older binaries
+warn about the field and still push retained writes to the repository's
+default publish remote.
 
 Every command takes its repo from the directory you are standing in, wherever that checkout
 lives. Name one only when you are somewhere else; knives then scans `~` three directories deep

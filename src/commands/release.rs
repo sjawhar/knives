@@ -24,8 +24,8 @@ use crate::detect::{
     BookmarkTips, Finding, FindingKind, ReleaseParent, Subject, release_parents, stale_parents,
 };
 use crate::ids::{
-    BookmarkRef, BranchName, CommitId, ReleaseScheme, RemoteName, RepoName, is_our_dated_cut,
-    is_our_release, is_release_name,
+    BookmarkRef, BranchName, CommitId, ReleaseScheme, RemoteName, RepoName, is_our_release,
+    is_release_name,
 };
 use crate::jj::{self, Repo};
 use crate::ledger::{Entry, Kind, Ledger, RecordedParent, inline_human_text};
@@ -775,11 +775,9 @@ pub fn members_base(
 
 /// What a recut keeps reachable: the commits the orphan gate treats as work.
 ///
-/// Every tip of a non-release bookmark that is local or of the fork's own
-/// remotes, `origin` and the publish remote, tracked or not: the fork's
-/// branches are on `origin` and its releases on the publish remote, so work
-/// a branch there holds is not lost when the cut drops it. A bookmark of
-/// `upstream` or of any other remote keeps nothing: its owner can delete it.
+/// Every tip of a non-release bookmark that is local or on one of the fork's
+/// remotes, `origin` or a configured `release`, tracked or not. A bookmark
+/// on `upstream` or on another remote keeps nothing.
 /// Every commit a divergent such bookmark names (it has no single tip, but
 /// each target is still bookmarked work — a member whose bookmark also
 /// pointed at its merged pull request head read as dropped by the cut that
@@ -793,13 +791,13 @@ pub fn cut_keepers(
     previous: &CommitId,
 ) -> Result<Vec<CommitId>, crate::jj::JjError> {
     let scheme = &entry.release_scheme();
-    let publish_remote = entry.publish_remote();
+    let split_release = entry.has_split_release();
     let keeps = |reference: &BookmarkRef| {
         !is_release_name(reference.branch(), scheme)
             && match reference {
                 BookmarkRef::Local(_) => true,
                 BookmarkRef::Remote { remote, .. } => {
-                    remote.as_str() == "origin" || remote.as_str() == publish_remote
+                    remote.as_str() == "origin" || (split_release && remote.as_str() == "release")
                 }
             }
     };
@@ -838,7 +836,7 @@ pub struct OrphanedCommitInput<'a> {
     pub previous: &'a CommitId,
     pub keep: &'a [CommitId],
     pub tips: &'a BookmarkTips,
-    pub publish_remote: &'a str,
+    pub entry: &'a RepoEntry,
 }
 
 pub fn orphaned_commits(
@@ -849,14 +847,14 @@ pub fn orphaned_commits(
         previous,
         keep,
         tips,
-        publish_remote,
+        entry,
     } = input;
     let keepers = keep
         .iter()
         .map(|commit| commit.as_str().to_owned())
         .collect::<Vec<_>>()
         .join("|");
-    let release_commits = our_dated_release_commits(tips, publish_remote);
+    let release_commits = our_dated_release_commits(tips, entry);
     let release_commits = if release_commits.is_empty() {
         "none()".to_owned()
     } else {
@@ -878,12 +876,12 @@ pub fn orphaned_commits(
 /// Commit identities currently named by our strict dated release references,
 /// of every series: another series' cut is never an orphan of this one.
 ///
-/// This shares the release-name trust boundary used by reap: local, `origin`,
-/// and `release` refs count; names merely resembling a release on other
-/// remotes do not. Callers subtract these ids rather than trusting descriptions.
-pub fn our_dated_release_commits(tips: &BookmarkTips, publish_remote: &str) -> BTreeSet<CommitId> {
+/// This shares the release-name trust boundary used by reap: local refs and
+/// each series' publish remote count. Callers subtract these ids rather than
+/// trusting descriptions.
+pub fn our_dated_release_commits(tips: &BookmarkTips, entry: &RepoEntry) -> BTreeSet<CommitId> {
     tips.iter()
-        .filter(|(reference, _)| is_our_dated_cut(reference, publish_remote))
+        .filter(|(reference, _)| entry.is_our_dated_cut(reference))
         .map(|(_, commit)| commit.clone())
         .collect()
 }
@@ -909,7 +907,7 @@ pub fn superseded_cuts_of_every_series(
         .all_series()
         .iter()
         .flat_map(|series| {
-            superseded_dated_releases(tips, &series.dated_scheme(), entry.publish_remote())
+            superseded_dated_releases(tips, &series.dated_scheme(), series.publish_remote())
         })
         .map(|(reference, _)| reference)
         .collect()
@@ -1807,7 +1805,7 @@ pub fn published_remedy_text(
                 previous: target,
                 keep: &keep,
                 tips: &tips,
-                publish_remote,
+                entry,
             })?
         }
         None => Vec::new(),
@@ -3394,7 +3392,10 @@ mod reap_enumeration_tests {
             vec!["release/9.2/2026-10-21"]
         );
         // And: every series' cut is a release commit, never an orphan.
-        assert_eq!(our_dated_release_commits(&tips, "origin").len(), 4);
+        assert_eq!(
+            our_dated_release_commits(&tips, &RepoEntry::new("u", "o")).len(),
+            4
+        );
     }
 }
 

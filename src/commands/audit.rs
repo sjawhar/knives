@@ -8,7 +8,7 @@ use std::path::Path;
 use crate::bind::Fork;
 use crate::cli::Exit;
 use crate::commands::pushed::{self, ReconcileInput, Row};
-use crate::config::{RepoEntry, Role};
+use crate::config::{PublishRemote, RepoEntry, Role};
 use crate::detect::{BookmarkTips, Finding, FindingKind, Subject};
 use crate::forge::{Forge, PullRequest};
 use crate::ids::{
@@ -132,9 +132,8 @@ pub fn gather(input: &AuditInput<'_>) -> Report {
     let tracked = tracked(input.store, &fork.upstream, &requested);
     let rows = pushed::reconcile(&ReconcileInput {
         tips_local: &local,
-        origin_refs: live.origin(),
-        release_refs: live.release(),
-        scheme: &scheme,
+        live: &live,
+        entry,
         tracked: &tracked,
         requested: &requested,
     });
@@ -148,7 +147,7 @@ pub fn gather(input: &AuditInput<'_>) -> Report {
         scheme: &scheme,
     }));
     add_fork_release_drifts(&mut report, (input, &opened), (&local, &live));
-    add_misplaced_origin_release_refs(&mut report, &live, &scheme, entry.publish_remote());
+    add_misplaced_release_refs(&mut report, &live, entry);
     add_unfit_branches(&mut report, &opened, entry, &carried);
     add_orphan_commits(&mut report, &opened, path);
     let template = template_for_pulls(&mut report, input);
@@ -346,9 +345,8 @@ fn release_zombies(
 
 struct ReleaseDriftScan<'a> {
     local: &'a BTreeMap<BranchName, CommitId>,
-    published: &'a BTreeMap<String, CommitId>,
-    schemes: &'a [crate::ids::ReleaseScheme],
-    publish_remote: &'a str,
+    live: &'a pushed::LiveRefs,
+    entry: &'a RepoEntry,
     entries: &'a [Entry],
     is_metadata_rewrite: &'a MetadataRewrite<'a>,
 }
@@ -398,9 +396,8 @@ fn add_fork_release_drifts(
         report,
         &ReleaseDriftScan {
             local,
-            published: live.release(),
-            schemes: &schemes,
-            publish_remote: entry.publish_remote(),
+            live,
+            entry,
             entries: &entries,
             is_metadata_rewrite: &|recorded, current| opened.is_metadata_rewrite(recorded, current),
         },
@@ -462,16 +459,16 @@ type MetadataRewrite<'a> = dyn Fn(&str, &str) -> Result<bool, jj::JjError> + 'a;
 fn add_release_drifts(report: &mut Report, scan: &ReleaseDriftScan<'_>) {
     let ReleaseDriftScan {
         local,
-        published,
-        schemes,
-        publish_remote,
+        live,
+        entry,
         entries,
         is_metadata_rewrite,
     } = *scan;
+    let scheme = entry.release_scheme();
     let mut names: BTreeSet<String> = BTreeSet::new();
     for (branch, current) in local
         .iter()
-        .filter(|(branch, _)| schemes.iter().any(|scheme| is_release_name(branch, scheme)))
+        .filter(|(branch, _)| is_release_name(branch, &scheme))
     {
         names.insert(branch.as_str().to_owned());
         add_release_drift(
@@ -485,31 +482,31 @@ fn add_release_drifts(report: &mut Report, scan: &ReleaseDriftScan<'_>) {
             },
         );
     }
-    for (reference, current) in published {
-        let Some(name) = reference.strip_prefix("refs/heads/") else {
-            continue;
-        };
-        let branch = BranchName::new(name);
-        if !schemes
-            .iter()
-            .any(|scheme| is_release_name(&branch, scheme))
-        {
-            continue;
-        }
-        names.insert(branch.as_str().to_owned());
-        add_release_drift(
-            report,
-            ReleaseDrift {
-                entries,
-                reference: BookmarkRef::Remote {
-                    branch,
-                    remote: crate::ids::RemoteName::new(publish_remote),
+    for remote in entry.publish_remotes() {
+        for (reference, current) in live.at(remote) {
+            let Some(name) = reference.strip_prefix("refs/heads/") else {
+                continue;
+            };
+            let branch = BranchName::new(name);
+            let expected = entry.publish_remote_for_release(name);
+            if !is_release_name(&branch, &scheme) || expected != remote {
+                continue;
+            }
+            names.insert(name.to_owned());
+            add_release_drift(
+                report,
+                ReleaseDrift {
+                    entries,
+                    reference: BookmarkRef::Remote {
+                        branch,
+                        remote: crate::ids::RemoteName::new(remote.as_str()),
+                    },
+                    current,
+                    source: DriftSource::PublishRemote,
+                    is_metadata_rewrite,
                 },
-                current,
-                source: DriftSource::PublishRemote,
-                is_metadata_rewrite,
-            },
-        );
+            );
+        }
     }
     for name in &names {
         add_unchecked_note(report, entries, name);
@@ -640,32 +637,42 @@ fn add_release_drift(report: &mut Report, drift: ReleaseDrift<'_>) {
     ));
 }
 
-/// Hold each release-shaped ref on origin against the publish remote's ref of
-/// that name, when releases publish to another remote.
-///
-/// Both live maps come from `git ls-remote`, with full commit ids. Origin at
-/// the same commit as the publish remote is a copy: a note. A name the publish
-/// remote lacks, or holds at another commit, is a misplaced ref: a re-signed
-/// copy has another id, so it is misplaced too.
-fn add_misplaced_origin_release_refs(
+/// Compare release-shaped refs on both remotes in a split-release fork.
+fn add_misplaced_release_refs(report: &mut Report, live: &pushed::LiveRefs, entry: &RepoEntry) {
+    use PublishRemote::{Origin, Release};
+
+    if entry.has_split_release() {
+        add_misplaced_refs_on(report, live, entry, (Origin, Release));
+        add_misplaced_refs_on(report, live, entry, (Release, Origin));
+    }
+}
+
+/// A misplaced ref at the same commit as the publish remote is a copy.
+/// If the publish remote lacks the ref or holds it at a different commit,
+/// report the drift.
+fn add_misplaced_refs_on(
     report: &mut Report,
     live: &pushed::LiveRefs,
-    scheme: &crate::ids::ReleaseScheme,
-    publish_remote: &str,
+    entry: &RepoEntry,
+    (actual, expected): (PublishRemote, PublishRemote),
 ) {
-    if publish_remote == "origin" {
-        return;
-    }
-    let published = live.release();
-    for (reference, commit) in live.origin() {
+    let scheme = entry.release_scheme();
+    let publish_remote = expected.as_str();
+    let published = live.at(expected);
+    let actual_remote = actual.as_str();
+    for (reference, commit) in live.at(actual) {
         let Some(name) = reference.strip_prefix("refs/heads/") else {
             continue;
         };
         let branch = BranchName::new(name);
-        if !is_release_name(&branch, scheme) {
+        if !is_release_name(&branch, &scheme) || entry.publish_remote_for_release(name) != expected
+        {
             continue;
         }
-        let held = format!("origin has release ref {name} at {}", commit.short());
+        let held = format!(
+            "{actual_remote} has release ref {name} at {}",
+            commit.short()
+        );
         let detail = match published.get(reference) {
             Some(copy) if copy == commit => {
                 report.notes.push(format!(
@@ -686,7 +693,7 @@ fn add_misplaced_origin_release_refs(
             FindingKind::RemoteDrift,
             Subject::Bookmark(BookmarkRef::Remote {
                 branch,
-                remote: crate::ids::RemoteName::new("origin"),
+                remote: crate::ids::RemoteName::new(actual_remote),
             }),
             detail,
         ));
@@ -914,7 +921,7 @@ pub fn render(report: &Report) -> String {
 mod tests {
     use super::{
         AuditInput, LocalFacts, MetadataRewrite, ReleaseDriftScan, Report,
-        add_misplaced_origin_release_refs, add_open_pull_head_checks, add_release_drifts, exit_for,
+        add_misplaced_release_refs, add_open_pull_head_checks, add_release_drifts, exit_for,
         pull_head_findings, pull_position_findings, render, same_commit,
     };
     use crate::bind::Fork;
@@ -1075,6 +1082,13 @@ mod tests {
         )
     }
 
+    fn split_test_entry() -> RepoEntry {
+        RepoEntry {
+            release: Some("git@github.com:owner/releases.git".to_owned()),
+            ..test_entry()
+        }
+    }
+
     fn test_pull(state: &str) -> PullRequest {
         PullRequest {
             number: 7,
@@ -1213,7 +1227,7 @@ mod tests {
                 "bbbbbbbbbbbb",
             ),
         ];
-        let schemes = [crate::ids::ReleaseScheme::Dated];
+        let entry = split_test_entry();
         // The local name and the publish remote, both at `commit`.
         let drift_at = |commit: &str, rewrite: &MetadataRewrite<'_>| {
             let local =
@@ -1222,14 +1236,14 @@ mod tests {
                 "refs/heads/release/2026-08-15".to_owned(),
                 CommitId::new(commit),
             )]);
+            let live = LiveRefs::new(BTreeMap::new(), Some(published));
             let mut report = Report::new("demo");
             add_release_drifts(
                 &mut report,
                 &ReleaseDriftScan {
                     local: &local,
-                    published: &published,
-                    schemes: &schemes,
-                    publish_remote: "release",
+                    live: &live,
+                    entry: &entry,
                     entries: &entries,
                     is_metadata_rewrite: rewrite,
                 },
@@ -1304,20 +1318,20 @@ mod tests {
             ),
         ];
         let local = BTreeMap::new();
-        let schemes = [crate::ids::ReleaseScheme::Dated];
+        let entry = split_test_entry();
         let published = BTreeMap::from([(
             "refs/heads/release/2026-08-15".to_owned(),
             CommitId::new("dddddddddddd000000000000000000000000000000"),
         )]);
+        let live = LiveRefs::new(BTreeMap::new(), Some(published));
         let audit = |unreadable: &'static str| {
             let mut report = Report::new("demo");
             add_release_drifts(
                 &mut report,
                 &ReleaseDriftScan {
                     local: &local,
-                    published: &published,
-                    schemes: &schemes,
-                    publish_remote: "release",
+                    live: &live,
+                    entry: &entry,
                     entries: &entries,
                     is_metadata_rewrite: &|recorded, _| {
                         if recorded == unreadable {
@@ -1378,17 +1392,16 @@ mod tests {
             BranchName::new("release/2026-08-15"),
             CommitId::new("cccccccccccc000000000000000000000000000000"),
         )]);
-        let published = BTreeMap::new();
-        let schemes = [crate::ids::ReleaseScheme::Dated];
+        let entry = split_test_entry();
+        let live = LiveRefs::new(BTreeMap::new(), Some(BTreeMap::new()));
         let audit = |rewrite: &MetadataRewrite<'_>| {
             let mut report = Report::new("demo");
             add_release_drifts(
                 &mut report,
                 &ReleaseDriftScan {
                     local: &local,
-                    published: &published,
-                    schemes: &schemes,
-                    publish_remote: "release",
+                    live: &live,
+                    entry: &entry,
                     entries: &entries,
                     is_metadata_rewrite: rewrite,
                 },
@@ -1465,9 +1478,8 @@ mod tests {
             &mut report,
             &ReleaseDriftScan {
                 local: &BTreeMap::new(),
-                published: &published,
-                schemes: &[crate::ids::ReleaseScheme::Dated],
-                publish_remote: "release",
+                live: &LiveRefs::new(BTreeMap::new(), Some(published)),
+                entry: &split_test_entry(),
                 entries: &entries,
                 is_metadata_rewrite: &|_, _| Ok(false),
             },
@@ -1492,7 +1504,7 @@ mod tests {
     #[test]
     fn an_origin_release_ref_is_misplaced_when_another_remote_publishes_releases() {
         let mut report = Report::new("demo");
-        add_misplaced_origin_release_refs(
+        add_misplaced_release_refs(
             &mut report,
             &LiveRefs::new(
                 BTreeMap::from([(
@@ -1501,8 +1513,7 @@ mod tests {
                 )]),
                 Some(BTreeMap::new()),
             ),
-            &crate::ids::ReleaseScheme::Dated,
-            "release",
+            &split_test_entry(),
         );
 
         assert_eq!(report.findings.len(), 1, "{report:?}");
@@ -1539,12 +1550,7 @@ mod tests {
         );
         let mut report = Report::new("demo");
 
-        add_misplaced_origin_release_refs(
-            &mut report,
-            &live,
-            &crate::ids::ReleaseScheme::Dated,
-            entry.publish_remote(),
-        );
+        add_misplaced_release_refs(&mut report, &live, &entry);
 
         assert!(report.findings.is_empty(), "findings: {report:?}");
         assert!(report.notes.is_empty(), "notes: {report:?}");
@@ -1565,12 +1571,7 @@ mod tests {
             ),
         );
         let mut report = Report::new("demo");
-        add_misplaced_origin_release_refs(
-            &mut report,
-            &live,
-            &crate::ids::ReleaseScheme::Dated,
-            "release",
-        );
+        add_misplaced_release_refs(&mut report, &live, &split_test_entry());
         report
     }
 

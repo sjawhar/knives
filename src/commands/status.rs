@@ -618,15 +618,11 @@ fn settle_rows_after_phases(
             trunk_tip: input.trunk_commit,
         },
     )?;
-    let scheme = entry.release_scheme();
     findings.extend(carried_findings(CarriedFindingInput {
         report,
         repo: input.repo,
         tips: input.tips,
-        trunk: entry.trunk(),
-        scheme: &scheme,
-        publish_remote: entry.publish_remote(),
-        has_series: !entry.series.is_empty(),
+        entry,
     })?);
     let trunks = crate::release_model::trunk_positions(input.repo, entry)?;
     if !trunks.is_empty() {

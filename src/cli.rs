@@ -269,17 +269,16 @@ pub enum Command {
         #[arg(long)]
         no_github: bool,
     },
-    /// Fetch every remote, the release writes the publish remote keeps, and
-    /// tracked pull refs, and classify each pull request.
+    /// Fetch every remote, retained release writes, and tracked pull refs.
+    /// Classify each pull request.
     ///
-    /// The release writes are `refs/knives/{cuts,edits,adopts}/*` on the
-    /// publish remote (`release`, else `origin`), which each recording command
-    /// pushes. They are fetched into `refs/knives-fetched/<remote>/`, each
-    /// local root is made create-only, and each root's commit is indexed as a
-    /// hidden commit, so a later release command reads a write another clone
-    /// recorded, with no new visible commit and no new bookmark. A local root
-    /// at another commit than the remote's is kept, and a note names the ref,
-    /// both commits and the remote.
+    /// Each recording command pushes `refs/knives/{cuts,edits,adopts}/*` to
+    /// its series' publish remote. Sync fetches these refs from all series'
+    /// publish remotes into `refs/knives-fetched/<remote>/`. It creates
+    /// missing local roots and indexes each root's commit as a hidden commit.
+    /// A later release command can read a write another clone recorded with
+    /// no new visible commit or bookmark. Sync keeps a conflicting local root
+    /// and reports the ref, both commits and the remote.
     ///
     /// Each tracked pull request gets one transition since the last sync: `new`
     /// (nothing recorded about it yet, in any forge state, so a `new` pull request
@@ -777,13 +776,13 @@ pub enum ReleaseAction {
     ///
     /// Before the cut's ledger event is appended, and before its name is
     /// made, the cut's commit is kept as `refs/knives/cuts/<full commit id>`
-    /// and that ref is pushed to the publish remote (`release`, else
-    /// `origin`), never forced, so every clone of the fork can fetch it. A
-    /// remote that already holds the ref at that commit is a success. Where
-    /// the push is refused, no event is appended and no bookmark is made or
-    /// moved: the error names the commit, the remote, the ref and git's
-    /// answer, and the same command runs again once the remote takes the
-    /// push. A `cut --at` record and a fixed branch's record of its publish
+    /// and pushed to the selected series' publish remote without force, so
+    /// every clone of the fork can fetch it. A remote that already holds the
+    /// ref at that commit is a success. If the push is refused, no event is
+    /// appended and no bookmark is made or moved. The error names the commit,
+    /// the remote, the ref and git's answer. Run the same command once the
+    /// remote accepts the push.
+    /// A `cut --at` record and a fixed branch's record of its publish
     /// remote's commit publish that commit the same way; `--corrects`
     /// publishes it before it records any withdrawal. The push runs with the
     /// fork's lock let go; the cut then takes the lock again and runs every

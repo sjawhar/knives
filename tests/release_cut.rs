@@ -1273,13 +1273,14 @@ fn assert_large_orphan_sets(
     lab.jj_work(["new", "-r", "main@origin"]);
     let orphan = commit_at(lab, "orphan-descendant");
     let no_dates = std::collections::BTreeMap::new();
+    let entry = knives::config::RepoEntry::new("u", "o");
     let query_keepers = |keepers: &[_]| {
         orphaned_commits(OrphanedCommitInput {
             repo_path: lab.work_path(),
             previous: &alpha,
             keep: keepers,
             tips: &no_dates,
-            publish_remote: "origin",
+            entry: &entry,
         })
     };
     let small_keepers = query_keepers(std::slice::from_ref(published)).expect("small keepers");
@@ -1312,7 +1313,7 @@ fn assert_large_orphan_sets(
             previous: &alpha,
             keep: &one_keeper,
             tips,
-            publish_remote: "origin",
+            entry: &entry,
         })
     };
     let without_dates = query(&dated).expect("query without dated releases");

@@ -612,7 +612,7 @@ pub fn sync_repo(input: SyncInput<'_>) -> anyhow::Result<Report> {
     // failure of the sync: the gate that reads that write refuses on its own.
     report
         .notes
-        .extend(fetch_all(path, fork.declared_publish_remote())?);
+        .extend(fetch_all(path, fork.declared_publish_remotes())?);
 
     let seen = store.pull_heads(name);
     let foreign: BTreeSet<u64> = store.foreign_parent_numbers(name).into_iter().collect();

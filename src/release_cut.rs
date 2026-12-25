@@ -5540,7 +5540,7 @@ impl<'a> Remotes<'a> {
     fn of(entry: &'a knives::config::RepoEntry, lock: &'a ForkHold) -> Self {
         let mut urls = vec![("origin", entry.remote(Role::Origin))];
         if entry.has_split_release() {
-            urls.push((entry.publish_remote(), entry.remote(Role::Release)));
+            urls.push(("release", entry.remote(Role::Release)));
         }
         Self {
             urls,
@@ -7328,7 +7328,7 @@ fn check_orphan_commits_before_cut(
         previous: &previous.1,
         keep: &keep,
         tips: &tips,
-        publish_remote: entry.publish_remote(),
+        entry,
     })?;
     if orphans.is_empty() {
         return Ok(None);

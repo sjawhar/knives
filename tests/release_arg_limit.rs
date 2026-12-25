@@ -17,13 +17,14 @@ fn orphaned_commits_past_the_argument_limit() {
     let kept = commit_at(&lab, "feat/kept");
     let orphan = commit_at(&lab, "feat/orphan");
     let tips = BTreeMap::new();
+    let entry = knives::config::RepoEntry::new("u", "o");
     let query = |keep: &[_]| {
         orphaned_commits(OrphanedCommitInput {
             repo_path: &lab.work,
             previous: &previous,
             keep,
             tips: &tips,
-            publish_remote: "origin",
+            entry: &entry,
         })
     };
     let small = query(std::slice::from_ref(&kept)).expect("small query");

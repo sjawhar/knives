@@ -4,7 +4,7 @@ use crate::detect::{BookmarkTips, Finding, Subject};
 use crate::ids::{BookmarkRef, CommitId, ReleaseScheme, is_our_release};
 use crate::jj::Repo;
 use crate::release_model::{
-    BranchSuccessions, carried_from_tips, double_cut_findings, trunk_positions,
+    BranchSuccessions, carried_from_tips, double_cut_findings, trunk_positions_in,
 };
 
 /// Which releases are worth checking for stale parents.
@@ -110,6 +110,17 @@ fn scan_releases(
     let (releases, skipped) = releases_to_scan(input.tips, input.scheme, input.publish_remote);
     let mut names = Vec::new();
     let mut findings = Vec::new();
+    for (release, commit) in &releases {
+        names.push(release.to_string());
+        // The tip map carries the commit even when `name@remote` cannot resolve as a revset.
+        findings.extend(crate::detect::stale_parents(
+            &repo.parents_of(commit.as_str())?,
+            input.tips,
+        ));
+    }
+    if findings.is_empty() {
+        return Ok((names, findings, skipped));
+    }
     // Say where the branch went, not just that nothing points at the parent.
     // `parents_of` only reports bookmarks pointing AT a parent, so the pure
     // detector can never produce the "feat/x is now <id>" payload. Matched by
@@ -117,39 +128,29 @@ fn scan_releases(
     // trunk is named as itself, with the verb that moves the member.
     let branches = carried_from_tips(input.tips, input.trunk, input.scheme);
     let successions = BranchSuccessions::of(repo, input.trunks, &branches)?;
-    for (release, commit) in &releases {
-        names.push(release.to_string());
-        // Resolve by commit id, never by the bookmark's display form. A remote
-        // bookmark rendered `name@remote` is not reliably resolvable as a
-        // revset, and the tip map already carries the commit.
-        let mut stale =
-            crate::detect::stale_parents(&repo.parents_of(commit.as_str())?, input.tips);
-        for finding in &mut stale {
-            let Subject::Commit(parent) = finding.subject.clone() else {
-                continue;
-            };
-            let moved = successions.successors_of(&parent)?;
-            if moved.is_empty() {
-                continue;
-            }
-            let where_now = moved
-                .iter()
-                .map(|(branch, tip)| {
-                    // The branch is one shell word inside the command.
-                    format!(
-                        "{branch} is now {}; `knives release advance {}` moves the member",
-                        tip.short(),
-                        crate::ledger::shell_word(branch)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            finding.detail = format!(
-                "parent {} is no longer the tip of its branch ({where_now})",
-                parent.short()
-            );
+    for finding in &mut findings {
+        let Subject::Commit(parent) = finding.subject.clone() else {
+            continue;
+        };
+        let moved = successions.successors_of(&parent)?;
+        if moved.is_empty() {
+            continue;
         }
-        findings.extend(stale);
+        let where_now = moved
+            .iter()
+            .map(|(branch, tip)| {
+                format!(
+                    "{branch} is now {}; `knives release advance {}` moves the member",
+                    tip.short(),
+                    crate::ledger::shell_word(branch)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        finding.detail = format!(
+            "parent {} is no longer the tip of its branch ({where_now})",
+            parent.short()
+        );
     }
     Ok((names, findings, skipped))
 }
@@ -162,11 +163,8 @@ pub(super) struct ReleaseInput<'a> {
     pub(super) path: &'a std::path::Path,
 }
 
-/// Fold the release scan into a report.
-///
-/// Extracted from `gather` for the same reason `scan_releases` was: that function
-/// sits within a few lines of the file's hundred-line limit, and the breadcrumb
-/// adds to it.
+/// Scan each series' releases on its publish remote. The single newest
+/// release field refers to the default series.
 pub(super) fn add_releases(
     report: &mut Report,
     findings: &mut Vec<Finding>,
@@ -182,23 +180,30 @@ pub(super) fn add_releases(
     report.newest_release =
         crate::release_model::newest_release(tips, &scheme, entry.publish_remote())
             .map(|(reference, _)| reference.to_string());
-    let trunks = trunk_positions(repo, entry)?;
-    let (names, release_findings, skipped) = scan_releases(
-        repo,
-        &ReleaseScan {
-            tips,
-            scheme: &scheme,
-            publish_remote: entry.publish_remote(),
-            trunk: entry.trunk(),
-            trunks: &trunks,
-        },
-    )?;
-    report.releases = names;
-    findings.extend(release_findings);
-    let (double_cut_findings, double_cut_notes) =
-        double_cut_findings(path, tips, &scheme, entry.publish_remote())?;
-    findings.extend(double_cut_findings);
-    report.notes.extend(double_cut_notes);
+    let mut skipped = 0;
+    for series in entry.all_series() {
+        let scheme = series.release_scheme();
+        let publish_remote = series.publish_remote();
+        let trunks = trunk_positions_in(tips, &series);
+        let (names, release_findings, series_skipped) = scan_releases(
+            repo,
+            &ReleaseScan {
+                tips,
+                scheme: &scheme,
+                publish_remote,
+                trunk: series.trunk(),
+                trunks: &trunks,
+            },
+        )?;
+        report.releases.extend(names);
+        findings.extend(release_findings);
+        skipped += series_skipped;
+
+        let (double_cut_findings, double_cut_notes) =
+            double_cut_findings(path, tips, &scheme, publish_remote)?;
+        findings.extend(double_cut_findings);
+        report.notes.extend(double_cut_notes);
+    }
     if skipped > 0 {
         report
             .notes

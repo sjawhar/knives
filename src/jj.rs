@@ -4759,21 +4759,27 @@ impl Repo {
     }
 }
 
-/// knives' own fetch of the fork: every remote, then the release writes its
-/// publish remote keeps.
+/// Fetch every remote, then the release writes the requested publish remotes keep.
 ///
 /// Every configured remote is fetched through jj porcelain, because fetch
 /// updates git-backed remote state ([`fetch_remotes`]); then the release
-/// writes `publish_remote` keeps ([`fetch_published`]), where the checkout
-/// declares that remote ([`crate::bind::Fork::declared_publish_remote`]).
+/// writes are fetched from the publish remotes declared in the checkout
+/// ([`crate::bind::Fork::declared_publish_remotes`]).
 /// Returns one line for each published write it did not take, such as a
 /// local root at another commit than the remote's, which is kept.
 ///
 /// Concurrent fetches of one shared clone can lose a ref-update race. Those
 /// failures are retried by [`fetch_command`]; every other failure returns at once.
-pub fn fetch_all(repo: &Path, publish_remote: Option<&str>) -> Result<Vec<String>, JjError> {
+pub fn fetch_all<'a>(
+    repo: &Path,
+    publish_remotes: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<String>, JjError> {
     fetch_remotes(repo)?;
-    publish_remote.map_or_else(|| Ok(Vec::new()), |remote| fetch_published(repo, remote))
+    let mut notes = Vec::new();
+    for remote in publish_remotes {
+        notes.extend(fetch_published(repo, remote)?);
+    }
+    Ok(notes)
 }
 
 /// Fetch every configured remote with `jj git fetch --all-remotes`.
