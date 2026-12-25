@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::bind::Fork;
 use crate::cli::Exit;
-use crate::config::{RepoEntry, Role};
+use crate::config::RepoEntry;
 use crate::consumer_pins::{
     ConsumerHeadMemo, ConsumerPinSource, scan_consumer_for, scan_consumer_slug_with_heads,
 };
@@ -150,7 +150,7 @@ fn positions(entry: &RepoEntry, path: &Path, scheme: &ReleaseScheme) -> Position
     let mut problems = Vec::new();
     let local = local_positions(entry, path, scheme, &mut problems);
     let pattern = release_pattern(scheme);
-    let remote = entry.remote(Role::Release);
+    let remote = entry.publish_url();
     match jj::remote_refs(remote, &[&pattern]) {
         Ok(refs) => {
             let newest = newest_live(&refs, scheme).map(|(reference, commit)| Release {

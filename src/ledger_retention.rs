@@ -175,10 +175,8 @@ pub struct Publication<'a> {
 
 impl<'a> Publication<'a> {
     /// Where a command acting on `fork` publishes its writes of `namespace`:
-    /// the fork's checkout and its publish remote, `release` where the entry
-    /// has its own release remote, else `origin`. The checkout must be a git
-    /// repository with a remote of that name: a publish then fails, naming
-    /// what git said, and the command records nothing.
+    /// the fork's checkout and the selected series' publish remote. The checkout
+    /// must declare that Git remote. A failed push records nothing.
     pub fn of(fork: &'a crate::bind::Fork<'_>, namespace: Namespace) -> Self {
         Self {
             checkout: &fork.checkout.path,

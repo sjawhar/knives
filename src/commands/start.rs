@@ -1000,7 +1000,7 @@ fn made_line(context: &StartContext<'_>, change: &str, revision: &str, label: &s
 fn workspace_base(context: &StartContext<'_>) -> anyhow::Result<WorkspaceBase> {
     let entry = context.fork.entry;
     let checkout = &context.fork.checkout.path;
-    for line in fetch_all(checkout, context.fork.declared_publish_remote())? {
+    for line in fetch_all(checkout, context.fork.declared_publish_remotes())? {
         println!("{}: {}", context.fork.name, inline_human_text(&line));
     }
     if is_release_name(context.branch, &entry.release_scheme()) {

@@ -69,6 +69,14 @@ impl Fork<'_> {
         self.checkout.remotes.contains_key(remote).then_some(remote)
     }
 
+    /// The publish remotes used across the fork's series and present in the checkout.
+    pub(crate) fn declared_publish_remotes(&self) -> impl Iterator<Item = &'static str> {
+        self.entry
+            .publish_remotes()
+            .map(crate::config::PublishRemote::as_str)
+            .filter(move |remote| self.checkout.remotes.contains_key(*remote))
+    }
+
     /// How the checkout's `origin` and `release` differ from the registry's, in
     /// that order; empty when both match. `release` is compared only when the
     /// entry has one.

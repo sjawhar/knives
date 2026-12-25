@@ -4,11 +4,9 @@ use std::collections::BTreeMap;
 
 use crate::bind::Fork;
 use crate::cli::Exit;
-use crate::config::{RepoEntry, Role};
+use crate::config::{PublishRemote, RepoEntry, Role};
 use crate::detect::BookmarkTips;
-use crate::ids::{
-    BookmarkRef, BranchName, BranchTarget, CommitId, ReleaseScheme, RepoName, is_release_name,
-};
+use crate::ids::{BookmarkRef, BranchName, BranchTarget, CommitId, RepoName, is_release_name};
 use crate::jj::{self, Repo};
 use crate::store::Store;
 
@@ -58,9 +56,8 @@ pub enum Verdict {
 /// The data `reconcile` classifies without opening a checkout or contacting a remote.
 pub(crate) struct ReconcileInput<'a> {
     pub tips_local: &'a BTreeMap<BranchName, CommitId>,
-    pub origin_refs: &'a BTreeMap<String, CommitId>,
-    pub release_refs: &'a BTreeMap<String, CommitId>,
-    pub scheme: &'a ReleaseScheme,
+    pub live: &'a LiveRefs,
+    pub entry: &'a RepoEntry,
     pub tracked: &'a BTreeMap<BranchName, u64>,
     pub requested: &'a [BranchName],
 }
@@ -89,6 +86,13 @@ impl LiveRefs {
     pub(crate) fn release(&self) -> &BTreeMap<String, CommitId> {
         self.release.as_ref().map_or(&self.origin, |refs| refs)
     }
+
+    pub(crate) fn at(&self, remote: PublishRemote) -> &BTreeMap<String, CommitId> {
+        match remote {
+            PublishRemote::Origin => self.origin(),
+            PublishRemote::Release => self.release(),
+        }
+    }
 }
 
 /// Read heads and pull refs once from origin and, when separate, once from release.
@@ -110,12 +114,16 @@ pub(crate) fn reconcile(input: &ReconcileInput<'_>) -> Vec<Row> {
 }
 
 fn reconcile_branch(input: &ReconcileInput<'_>, branch: &BranchName) -> Row {
-    let (remote, refs) = if is_release_name(branch, input.scheme) {
-        (Role::Release, input.release_refs)
+    let remote = if is_release_name(branch, &input.entry.release_scheme()) {
+        input
+            .entry
+            .series_publish_override(branch.as_str())
+            .unwrap_or(PublishRemote::Release)
     } else {
-        (Role::Origin, input.origin_refs)
+        PublishRemote::Origin
     };
-    let remote = remote.to_string();
+    let refs = input.live.at(remote);
+    let remote = remote.as_str().to_owned();
     let local = input.tips_local.get(branch);
     let remote_head = refs.get(&format!("refs/heads/{branch}"));
     let mut verdicts = match (local, remote_head) {
@@ -132,7 +140,7 @@ fn reconcile_branch(input: &ReconcileInput<'_>, branch: &BranchName) -> Row {
         (None, None) => vec![Verdict::GoneEverywhere],
     };
     if let (Some(local), Some(number)) = (local, input.tracked.get(branch))
-        && let Some(pull_head) = input.origin_refs.get(&format!("refs/pull/{number}/head"))
+        && let Some(pull_head) = input.live.origin().get(&format!("refs/pull/{number}/head"))
         && pull_head != local
     {
         verdicts.push(Verdict::PullHeadDiffers {
@@ -170,7 +178,6 @@ pub fn gather(fork: &Fork<'_>, store: &Store, named: &[String]) -> Report {
             return problem_report(repo, format!("could not read live push refs: {error}"));
         }
     };
-    let scheme = entry.release_scheme();
     let requested = requested(&tips, named);
     let tracked = requested
         .iter()
@@ -184,9 +191,8 @@ pub fn gather(fork: &Fork<'_>, store: &Store, named: &[String]) -> Report {
         repo: repo.to_string(),
         rows: reconcile(&ReconcileInput {
             tips_local: &tips,
-            origin_refs: live.origin(),
-            release_refs: live.release(),
-            scheme: &scheme,
+            live: &live,
+            entry,
             tracked: &tracked,
             requested: &requested,
         }),

@@ -116,6 +116,139 @@ fn a_default_series_cut_is_unaffected_by_a_series_cut() {
     );
 }
 
+fn sync_second(lab: &Lab, home: &tempfile::TempDir, release_url: &str) -> std::process::Output {
+    let upstream_url = lab.upstream.to_str().expect("utf-8 path");
+    lab.jj_at(
+        &lab.second,
+        ["git", "remote", "add", "upstream", upstream_url],
+    );
+    lab.jj_at(
+        &lab.second,
+        ["git", "remote", "add", "release", release_url],
+    );
+    lab::knives_command(
+        &lab.second,
+        home.path(),
+        lab.temp_path(),
+        &["sync", "demo", "--no-github"],
+    )
+    .output()
+    .expect("sync a second checkout")
+}
+
+fn cut_refs(remote: &std::path::Path) -> String {
+    git_output(
+        remote,
+        [
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/knives/cuts/",
+        ],
+    )
+}
+
+#[test]
+fn a_series_publishes_to_origin_in_a_split_release_fork() {
+    let lab = Lab::new();
+    lab.upstream_branch("old", "old.txt", "old base\n");
+    lab.upstream_branch("stable", "stable.txt", "stable base\n");
+    lab.advance_upstream("new base\n");
+    branch_on(&lab, "main@upstream", "feat/new", "new.txt");
+    branch_on(&lab, "old@upstream", "fix/old", "old-fix.txt");
+    branch_on(&lab, "stable@upstream", "fix/stable", "stable-fix.txt");
+    let origin = lab.temp_origin();
+    let release = lab.temp_path().join("release.git");
+    lab::git_bare_repository(&release);
+    let release_url = release.to_str().expect("utf-8 path");
+    lab.jj_work(["git", "remote", "add", "release", release_url]);
+    let (home, _consumer) = release_test_home(&lab);
+    let registry = home.path().join("repos.toml");
+    let entry = std::fs::read_to_string(&registry).expect("read registry");
+    std::fs::write(
+        &registry,
+        format!(
+            "{entry}release = \"{release_url}\"\n\n\
+             [repos.demo.series.old]\nbase = \"old\"\npublish_remote = 'origin'\n\n\
+             [repos.demo.series.stable]\nbase = \"stable\"\n"
+        ),
+    )
+    .expect("write split-release registry");
+
+    let default_name = "release/2026-08-04";
+    let default_cut = knives_release(&lab, &home, &["cut", default_name]);
+    assert!(default_cut.status.success(), "{}", text(&default_cut));
+    let default_commit = commit_at(&lab, default_name);
+    let default_ref = format!("refs/knives/cuts/{default_commit} {default_commit}");
+    assert_eq!(cut_refs(&release), default_ref, "default cut on release");
+    assert!(cut_refs(&origin).is_empty(), "default cut leaked to origin");
+
+    let series_name = "release/old/2026-08-04";
+    let series_cut = knives_release(&lab, &home, &["--series", "old", "cut", series_name]);
+    assert!(series_cut.status.success(), "{}", text(&series_cut));
+    let series_commit = commit_at(&lab, series_name);
+    let series_ref = format!("refs/knives/cuts/{series_commit} {series_commit}");
+    assert_eq!(
+        cut_refs(&origin),
+        series_ref,
+        "series cut on origin. Release remote has:\n{}",
+        cut_refs(&release)
+    );
+    assert_eq!(
+        cut_refs(&release),
+        default_ref,
+        "series cut leaked to release"
+    );
+
+    let stable_name = "release/stable/2026-08-04";
+    let stable_cut = knives_release(&lab, &home, &["--series", "stable", "cut", stable_name]);
+    assert!(stable_cut.status.success(), "{}", text(&stable_cut));
+    let stable_commit = commit_at(&lab, stable_name);
+    let stable_ref = format!("refs/knives/cuts/{stable_commit} {stable_commit}");
+    let release_refs = cut_refs(&release);
+    assert_eq!(release_refs.lines().count(), 2, "{release_refs}");
+    assert!(
+        release_refs
+            .lines()
+            .any(|line| line == default_ref.as_str())
+    );
+    assert!(release_refs.lines().any(|line| line == stable_ref.as_str()));
+    assert_eq!(
+        cut_refs(&origin),
+        series_ref,
+        "inherited series leaked to origin"
+    );
+
+    assert_eq!(cut_refs(&lab.second), "");
+    let sync = sync_second(&lab, &home, release_url);
+    assert!(sync.status.success(), "{}", text(&sync));
+    let fetched = cut_refs(&lab.second);
+    assert_eq!(fetched.lines().count(), 3, "{fetched}");
+    for reference in [&default_ref, &series_ref, &stable_ref] {
+        assert!(
+            fetched.lines().any(|line| line == reference.as_str()),
+            "{fetched}"
+        );
+    }
+
+    // The cut keeps its commit remotely. Push its source bookmark separately,
+    // then ask status to list the published ref using the same registry.
+    lab.push_branch(series_name);
+    let status = lab::knives(
+        &lab,
+        &home,
+        &["--json", "status", "demo", "--no-github", "--no-landed"],
+    );
+    let report: serde_json::Value = serde_json::from_slice(&status.stdout).expect("status report");
+    let releases = report["releases"].as_array().expect("listed releases");
+    assert!(
+        releases
+            .iter()
+            .any(|name| name == "release/old/2026-08-04@origin"),
+        "{}",
+        text(&status)
+    );
+}
+
 #[test]
 fn a_branch_that_fits_no_series_is_refused_with_the_reason() {
     // Given: a branch forked from the seed, where the two bases split: it

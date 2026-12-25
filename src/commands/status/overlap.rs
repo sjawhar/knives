@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 
 use crate::bind::Fork;
 use crate::commands::status::Report;
+use crate::config::RepoEntry;
 use crate::detect::{BookmarkTips, Finding, LandedVerdict};
-use crate::ids::{BookmarkRef, ReleaseScheme};
+use crate::ids::BookmarkRef;
 use crate::jj::Repo;
 
 #[derive(Clone, Copy)]
@@ -11,14 +12,7 @@ pub(super) struct CarriedFindingInput<'a> {
     pub(super) report: &'a Report,
     pub(super) repo: &'a Repo,
     pub(super) tips: &'a BookmarkTips,
-    pub(super) trunk: &'a str,
-    pub(super) scheme: &'a ReleaseScheme,
-    pub(super) publish_remote: &'a str,
-    /// The entry declares named series: every series' dated cut carries its
-    /// own members by construction, so none is reported as a carrier. An entry
-    /// without series skips only its own scheme's releases, as it always has,
-    /// so a fixed entry's leftover dated cuts are still named.
-    pub(super) has_series: bool,
+    pub(super) entry: &'a RepoEntry,
 }
 
 /// Reports branches carried by another branch, excluding the configured trunk.
@@ -27,11 +21,9 @@ pub(super) fn carried_findings(input: CarriedFindingInput<'_>) -> anyhow::Result
         report,
         repo,
         tips,
-        trunk,
-        scheme,
-        publish_remote,
-        has_series,
+        entry,
     } = input;
+    let scheme = entry.release_scheme();
     let mut findings = Vec::new();
     for row in &report.branches {
         let Some(tip) = tips.get(&BookmarkRef::Local(row.name.clone())) else {
@@ -41,12 +33,14 @@ pub(super) fn carried_findings(input: CarriedFindingInput<'_>) -> anyhow::Result
             continue;
         }
         let carriers = repo
-            .branches_containing(tip, scheme, publish_remote)?
+            .branches_containing(tip, &scheme, entry.publish_remote())?
             .into_iter()
             .filter(|reference| {
                 reference.branch() != &row.name
-                    && reference.branch().as_str() != trunk
-                    && !(has_series && crate::ids::is_our_dated_cut(reference, publish_remote))
+                    && reference.branch().as_str() != entry.trunk()
+                    // A named series' cut carries its own members by construction.
+                    // A fixed entry still reports its leftover dated cuts.
+                    && (entry.series.is_empty() || !entry.is_our_dated_cut(reference))
             })
             .collect::<Vec<_>>();
         if let Some(finding) = crate::detect::superseded::carried_elsewhere(&row.name, &carriers) {

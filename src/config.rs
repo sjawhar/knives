@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{ReleaseScheme, RepoName, SeriesName, UpstreamName};
+use crate::ids::{BookmarkRef, ReleaseScheme, RepoName, SeriesName, UpstreamName};
 
 #[cfg(test)]
 #[allow(
@@ -251,8 +251,25 @@ impl BaseRemote {
     }
 }
 
-/// One named release series: its base, and where that base lives. A key this
-/// type does not read is named in a warning and ignored, as in [`RepoEntry`].
+/// The remote that publishes a series' release bookmarks and retained writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PublishRemote {
+    Origin,
+    Release,
+}
+
+impl PublishRemote {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Origin => "origin",
+            Self::Release => "release",
+        }
+    }
+}
+
+/// One named release series and its base and publish roles. Unknown keys are
+/// named in a warning and ignored, as in [`RepoEntry`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeriesEntry {
     /// The branch this series' members fork from and its cuts are measured
@@ -261,6 +278,9 @@ pub struct SeriesEntry {
     /// The remote holding `base`. Defaults to upstream.
     #[serde(default, skip_serializing_if = "BaseRemote::is_upstream")]
     pub base_remote: BaseRemote,
+    /// Overrides the repository's publish remote for this series.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish_remote: Option<PublishRemote>,
 }
 
 impl RepoEntry {
@@ -562,13 +582,60 @@ impl RepoEntry {
             .is_some_and(|release| release != self.origin.as_str())
     }
 
-    /// The remote role that publishes releases for this repository.
-    pub fn publish_remote(&self) -> &str {
+    fn default_publish_remote(&self) -> PublishRemote {
         if self.has_split_release() {
-            "release"
+            PublishRemote::Release
         } else {
-            "origin"
+            PublishRemote::Origin
         }
+    }
+
+    fn selected_publish_remote(&self) -> PublishRemote {
+        self.selected()
+            .and_then(|(_, series)| series.publish_remote)
+            .unwrap_or_else(|| self.default_publish_remote())
+    }
+
+    /// Where release verbs for the selected series publish their writes.
+    pub fn publish_remote(&self) -> &'static str {
+        self.selected_publish_remote().as_str()
+    }
+
+    pub(crate) fn publish_url(&self) -> &str {
+        match self.selected_publish_remote() {
+            PublishRemote::Release => self.remote(Role::Release),
+            PublishRemote::Origin => self.remote(Role::Origin),
+        }
+    }
+
+    /// The override named by `release/<series>/…`, independent of which
+    /// series is selected for a command.
+    pub(crate) fn series_publish_override(&self, release: &str) -> Option<PublishRemote> {
+        let (series, _) = release
+            .strip_prefix(crate::ids::RELEASE_PREFIX)?
+            .split_once('/')?;
+        self.series.get(series)?.publish_remote
+    }
+
+    pub(crate) fn publish_remote_for_release(&self, release: &str) -> PublishRemote {
+        self.series_publish_override(release)
+            .unwrap_or_else(|| self.default_publish_remote())
+    }
+
+    /// Each remote used by at least one series, starting with the default's.
+    pub(crate) fn publish_remotes(&self) -> impl Iterator<Item = PublishRemote> {
+        let default = self.default_publish_remote();
+        let also_origin = default == PublishRemote::Release
+            && self
+                .series
+                .values()
+                .any(|series| series.publish_remote == Some(PublishRemote::Origin));
+        std::iter::once(default).chain(also_origin.then_some(PublishRemote::Origin))
+    }
+
+    pub(crate) fn is_our_dated_cut(&self, reference: &BookmarkRef) -> bool {
+        let remote = self.publish_remote_for_release(reference.branch().as_str());
+        crate::ids::is_our_dated_cut(reference, remote.as_str())
     }
 
     /// Whether [`RepoEntry::ledger`] names the repository `slug`, an
@@ -1201,6 +1268,12 @@ fn checked_series(entry: &RepoEntry, path: &Path) -> Result<(), ConfigError> {
                 "series {name:?} base {:?} is also the base of {other}; each series needs its \
                  own base, because a member belongs to the series whose base it descends from",
                 series.base
+            )));
+        }
+        if series.publish_remote == Some(PublishRemote::Release) && !entry.has_split_release() {
+            return Err(invalid(format!(
+                "series {name:?} sets publish_remote = \"release\", which requires a \
+                 repository release remote distinct from origin"
             )));
         }
     }
@@ -2260,12 +2333,37 @@ release = "https://example.invalid/releases.git"
              base = \"dev\"\nrelease = \"r\"\ntest_count_command = \"true\"\n\
              consumers = [\"org/consumer\"]\nworkspaces = \"/w\"\nforbidden = [\"term\"]\n\
              ledger = \"org/ledger\"\n\n\
-             [repos.x.series.old]\nbase = \"old\"\nbase_remote = \"origin\"\n\n\
+             [repos.x.series.old]\nbase = \"old\"\nbase_remote = \"origin\"\n\
+             publish_remote = \"origin\"\n\n\
+             [repos.x.series.stable]\nbase = \"stable\"\npublish_remote = \"release\"\n\n\
              [repos.y]\nupstream = \"https://forge.example/org/y\"\norigin = \"o\"\n\
              release_branch = \"integration\"\n",
         );
-        let (_, warnings) = read_registry(&path).unwrap();
+        let (registry, warnings) = read_registry(&path).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
+        let entry = &registry.repos["x"];
+        assert_eq!(entry.publish_remote(), "release");
+        assert_eq!(entry.for_series("old").unwrap().publish_remote(), "origin");
+        assert_eq!(
+            entry.for_series("stable").unwrap().publish_remote(),
+            "release"
+        );
+    }
+
+    #[test]
+    fn a_series_requires_a_distinct_release_remote_to_select_it_explicitly() {
+        let path = Path::new("repos.toml");
+        for release in ["", "release = \"o\"\n"] {
+            let text = format!(
+                "[repos.x]\nupstream = \"u\"\norigin = \"o\"\n{release}\
+                 [repos.x.series.old]\nbase = \"old\"\npublish_remote = \"release\"\n"
+            );
+            let error = parse(&text, path).unwrap_err().to_string();
+            assert!(
+                error.contains("repository release remote distinct from origin"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
