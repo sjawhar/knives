@@ -256,7 +256,7 @@ impl CliForge {
         // which reads the checkout's bookmark with `jj`, one at a time. Holding
         // a jj permit for the call counts that `jj` against this process's cap.
         let output = if matches!(args, ["pr", ..]) {
-            crate::jj::with_jj_permit(|| gh.output())
+            crate::jj::output_under_jj_permit(&mut gh)
         } else {
             gh.output()
         }?;
@@ -1851,72 +1851,40 @@ printf '{}'
     /// Where the gh shim is on `PATH`, knives' own `gh pr` calls re-enter
     /// `knives gh`, which reads the checkout's bookmark with `jj`. So each
     /// such call holds one of the jj process permits too: twice the jj cap's
-    /// `gh pr` calls at once run no more than the jj cap's worth, though the
-    /// gh cap (twice as wide) would let every one of them run.
+    /// `gh pr` calls at once run exactly the jj cap's worth, though the gh cap
+    /// (twice as wide) would let every one of them run.
     #[test]
     fn cli_forge_pr_calls_count_against_the_jj_process_cap() {
         use crate::jj::MAX_CONCURRENT_JJ_PROCESSES;
+        use crate::jj::process_limit_test_support::{GatedFake, Watchdog};
         const CALLS: usize = MAX_CONCURRENT_JJ_PROCESSES * 2;
 
         let _environment = environment_lock();
         let environment = EnvironmentGuard::capture(&["PATH"]);
-        let directory = tempfile::tempdir().expect("temporary fake gh directory");
-        let path = |name: &str| directory.path().join(name);
-        fs::write(path("current"), "0\n").expect("initialize fake gh counter");
-        fs::write(path("max"), "0\n").expect("initialize fake gh maximum");
-        // Each call stays counted for two seconds, so calls that may overlap
-        // do, even while the counter's lock lets a busy machine's callers in
-        // one by one. The maximum is replaced whole by a rename.
-        let script = format!(
-            r#"#!/bin/sh
-set -eu
-lock_counter() {{
-    attempts=0
-    until (set -C; : > '{lock}') 2>/dev/null; do
-        attempts=$((attempts + 1))
-        if [ "$attempts" -eq 200 ]; then
-            echo 'fake gh: timed out acquiring the counter lock' >&2
-            exit 1
-        fi
-        sleep 0.05
-    done
-}}
-lock_counter
-active=$(( $(cat '{current}') + 1 ))
-printf '%s\n' "$active" > '{current}'
-if [ "$active" -gt "$(cat '{max}')" ]; then
-    printf '%s\n' "$active" > '{max}.new'
-    mv '{max}.new' '{max}'
-fi
-rm '{lock}'
-sleep 2
-lock_counter
-printf '%s\n' "$(( $(cat '{current}') - 1 ))" > '{current}'
-rm '{lock}'
-printf '[]'
-"#,
-            lock = path("lock").display(),
-            current = path("current").display(),
-            max = path("max").display(),
-        );
-        install_fake_gh(&environment, directory.path(), &script);
-        std::thread::scope(|scope| {
-            for _ in 0..CALLS {
-                scope.spawn(|| {
-                    CliForge::run(directory.path(), &["pr", "list"]).expect("fake gh succeeds");
-                });
+        let fake = GatedFake::install(&environment, "gh");
+        let _watchdog = Watchdog::arm("cli_forge_pr_calls_count_against_the_jj_process_cap");
+        let first_wave = std::thread::scope(|scope| {
+            let release = fake.release_on_drop(CALLS);
+            let callers = (0..CALLS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        CliForge::run(fake.directory(), &["pr", "list"]).expect("fake gh succeeds");
+                    })
+                })
+                .collect::<Vec<_>>();
+            let first_wave = fake.most_at_once_after_a_wave(MAX_CONCURRENT_JJ_PROCESSES);
+            drop(release);
+            for caller in callers {
+                caller.join().expect("gh caller does not panic");
             }
+            first_wave
         });
 
-        let observed: usize = fs::read_to_string(path("max"))
-            .expect("read the most fake gh seen at once")
-            .trim()
-            .parse()
-            .expect("parse the most fake gh seen at once");
-        assert!(
-            observed > 1,
-            "the calls ran side by side, so the counter must see more than one at once: {observed}"
+        assert_eq!(
+            first_wave, MAX_CONCURRENT_JJ_PROCESSES,
+            "{CALLS} `gh pr` calls started at once: the jj cap's worth may run, and only that"
         );
+        let observed = fake.maximum();
         assert!(
             observed <= MAX_CONCURRENT_JJ_PROCESSES,
             "observed {observed} concurrent `gh pr` calls; the jj process cap is {MAX_CONCURRENT_JJ_PROCESSES}"

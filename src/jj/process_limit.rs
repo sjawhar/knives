@@ -1,6 +1,7 @@
 //! The process-wide cap on the `jj` children one knives process runs at once.
 
-use std::process::{Command, Output};
+use std::io::{self, Read};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Condvar, Mutex};
 
 /// The most `jj` child processes one knives process runs at once.
@@ -76,79 +77,184 @@ impl Drop for JjProcessPermit {
 static JJ_PROCESS_SEMAPHORE: JjProcessSemaphore =
     JjProcessSemaphore::new(MAX_CONCURRENT_JJ_PROCESSES);
 
-/// `command.output()`; when the command runs `jj`, run while holding one of
-/// the [`MAX_CONCURRENT_JJ_PROCESSES`] permits ([`with_permit`]).
+/// `command.output()`; a command that runs `jj` runs under a permit
+/// ([`output_under_permit`]).
 ///
 /// The command's own program decides whether it needs a permit, not a name
 /// passed beside it that could disagree with what runs.
-pub(super) fn output(command: &mut Command) -> std::io::Result<Output> {
+pub(super) fn output(command: &mut Command) -> io::Result<Output> {
     if command.get_program() == "jj" {
-        with_permit(|| command.output())
+        output_under_permit(command)
     } else {
         command.output()
     }
 }
 
-/// Runs `run`, which runs one child to its exit, while holding one of the
-/// [`MAX_CONCURRENT_JJ_PROCESSES`] permits: a `jj` child, or a child that
-/// starts `jj` of its own one at a time.
+/// Runs `command` to its exit, as `Command::output` does, while holding one
+/// of the [`MAX_CONCURRENT_JJ_PROCESSES`] permits: a `jj` command, or one
+/// whose child starts `jj` of its own one at a time.
 ///
 /// The permit spans the child's whole life, spawn to exit: the cap counts
-/// live children, so a permit given back after the spawn would let them
+/// live children, so a permit given back while one still runs would let them
 /// outnumber it. Nothing but the child runs under it, so a holder never waits
 /// for another permit. No caller waits for a permit while it holds a lock a
 /// `jj` child takes: the wide callers are read-only `--ignore-working-copy`
 /// reads, and knives' own locks guard its state files, which `jj` never reads.
-pub(super) fn with_permit<T>(run: impl FnOnce() -> T) -> T {
+pub(super) fn output_under_permit(command: &mut Command) -> io::Result<Output> {
     let _permit = JJ_PROCESS_SEMAPHORE.acquire();
-    run()
+    output_reaped(command, read_to_end)
+}
+
+fn read_to_end(pipe: &mut dyn Read) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    pipe.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// `Command::output` (stdin closed, stdout and stderr captured, each pipe
+/// drained by `read`), with the child gone by the time it returns, however
+/// it returns.
+fn output_reaped(
+    command: &mut Command,
+    read: impl Fn(&mut dyn Read) -> io::Result<Vec<u8>> + Sync,
+) -> io::Result<Output> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    std::thread::scope(|scope| {
+        let mut child = Reaped(command.spawn()?);
+        let (mut stdout, mut stderr) = (child.0.stdout.take(), child.0.stderr.take());
+        let read = &read;
+        let stderr = scope.spawn(move || {
+            stderr
+                .as_mut()
+                .map_or_else(|| Ok(Vec::new()), |pipe| read(pipe))
+        });
+        let stdout = stdout
+            .as_mut()
+            .map_or_else(|| Ok(Vec::new()), |pipe| read(pipe))?;
+        let stderr = stderr
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+        let status = child.0.wait()?;
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    })
+}
+
+/// A child that is killed and reaped when it is dropped unreaped. It is
+/// owned inside the scope that drains its pipes, so on an early return or a
+/// panic it is gone before that scope joins the stderr reader, whose pipe
+/// its death closes, and before the caller's permit is given back.
+#[derive(Debug)]
+struct Reaped(Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        // `wait` keeps the status it read, so a reaped child is never
+        // signalled again: its pid may be another process's by now.
+        if matches!(self.0.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 #[cfg(test)]
-mod tests {
+#[allow(
+    clippy::redundant_pub_crate,
+    reason = "crate-visible test helpers are consumed from sibling test modules"
+)]
+pub(crate) mod test_support {
     use std::fs;
     use std::io::Write as _;
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
     use std::process::Command;
-    use std::sync::mpsc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    use super::MAX_CONCURRENT_JJ_PROCESSES;
-    use crate::config::test_support::{EnvironmentGuard, environment_lock};
+    use crate::config::test_support::EnvironmentGuard;
 
-    /// A `jj` first on `PATH` that counts how many of it run at once, then
-    /// stays until the test writes it a line on the `gate` FIFO. It prints
-    /// nothing and exits 0.
+    /// How long a test of the cap may run before its [`Watchdog`] ends it.
+    pub(crate) const WATCHDOG_LIMIT: Duration = Duration::from_secs(120);
+
+    /// Ends this test process when the test it guards has not finished within
+    /// `limit`. A permit that stops waking its waiters leaves the test's
+    /// joins waiting forever, and a test that hangs reports nothing.
+    #[derive(Debug)]
+    pub(crate) struct Watchdog {
+        finished: Arc<AtomicBool>,
+    }
+
+    impl Watchdog {
+        pub(crate) fn arm(test: &'static str) -> Self {
+            let finished = Arc::new(AtomicBool::new(false));
+            let seen = Arc::clone(&finished);
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + WATCHDOG_LIMIT;
+                while Instant::now() < deadline {
+                    if seen.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if !seen.load(Ordering::SeqCst) {
+                    eprintln!(
+                        "{test}: not finished after {WATCHDOG_LIMIT:?}; ending the test process rather than hang"
+                    );
+                    std::process::exit(101);
+                }
+            });
+            Self { finished }
+        }
+    }
+
+    impl Drop for Watchdog {
+        fn drop(&mut self) {
+            self.finished.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// A `program` first on `PATH` that counts how many of it run at once,
+    /// then stays until the test writes it a line on the `gate` FIFO. It
+    /// prints nothing and exits 0.
     ///
     /// The test holds the gate open from the start, so a fake's open of it
     /// never waits, and a line written there stays until a fake reads it.
-    struct FakeJj {
+    #[derive(Debug)]
+    pub(crate) struct GatedFake {
         directory: tempfile::TempDir,
         gate: fs::File,
         max: PathBuf,
     }
 
-    impl FakeJj {
-        fn install(environment: &EnvironmentGuard) -> Self {
-            let directory = tempfile::tempdir().expect("create fake jj directory");
+    impl GatedFake {
+        pub(crate) fn install(environment: &EnvironmentGuard, program: &str) -> Self {
+            let directory = tempfile::tempdir().expect("create fake directory");
             let path = |name: &str| directory.path().join(name);
             let (lock, current, max, gate) =
                 (path("lock"), path("current"), path("max"), path("gate"));
-            fs::write(&current, "0\n").expect("initialize fake jj counter");
-            fs::write(&max, "0\n").expect("initialize fake jj maximum");
+            fs::write(&current, "0\n").expect("initialize fake counter");
+            fs::write(&max, "0\n").expect("initialize fake maximum");
             let status = Command::new("mkfifo")
                 .arg(&gate)
                 .status()
-                .expect("create the fake jj gate");
-            assert!(status.success(), "create the fake jj gate");
+                .expect("create the fake's gate");
+            assert!(status.success(), "create the fake's gate");
             // Read-write, so the open does not wait for a reader, and the
             // FIFO keeps the lines no fake has read yet.
             let gate_end = fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .open(&gate)
-                .expect("open the fake jj gate");
+                .expect("open the fake's gate");
             // The counter's lock is a file the shell creates with O_EXCL
             // (noclobber), as the fake gh's is in `forge::github`: a mkdir lock
             // let two processes hold it at once on uutils coreutils. The
@@ -162,7 +268,7 @@ lock_counter() {{
     until (set -C; : > '{lock}') 2>/dev/null; do
         local_attempts=$((local_attempts + 1))
         if [ "$local_attempts" -eq 200 ]; then
-            echo 'fake jj: timed out acquiring the counter lock' >&2
+            echo 'fake: timed out acquiring the counter lock' >&2
             exit 1
         fi
         sleep 0.05
@@ -186,10 +292,10 @@ rm '{lock}'
                 max = max.display(),
                 gate = gate.display(),
             );
-            let jj = path("jj");
-            fs::write(&jj, script).expect("write fake jj");
-            fs::set_permissions(&jj, fs::Permissions::from_mode(0o755))
-                .expect("make fake jj executable");
+            let fake = path(program);
+            fs::write(&fake, script).expect("write fake");
+            fs::set_permissions(&fake, fs::Permissions::from_mode(0o755))
+                .expect("make fake executable");
             let search = std::env::var_os("PATH").unwrap_or_default();
             let search = std::env::join_paths(
                 std::iter::once(directory.path().to_path_buf())
@@ -204,43 +310,51 @@ rm '{lock}'
             }
         }
 
-        fn repository(&self) -> &Path {
+        pub(crate) fn directory(&self) -> &Path {
             self.directory.path()
         }
 
-        fn maximum(&self) -> usize {
+        pub(crate) fn maximum(&self) -> usize {
             fs::read_to_string(&self.max)
-                .expect("read the most fake jj seen at once")
+                .expect("read the most fakes seen at once")
                 .trim()
                 .parse()
-                .expect("parse the most fake jj seen at once")
+                .expect("parse the most fakes seen at once")
         }
 
-        /// Wait for one wave, then give any unbounded caller time to enter
-        /// before releasing the fake children.
-        fn most_at_once_after_a_cohort(&self) -> usize {
+        /// The most fakes at once, read once `cap` of them have entered (or a
+        /// minute has passed) and then up to five seconds more: the time any
+        /// call the cap does not hold back has to enter too. It returns as
+        /// soon as one past `cap` enters.
+        pub(crate) fn most_at_once_after_a_wave(&self, cap: usize) -> usize {
             let mut deadline = Instant::now() + Duration::from_secs(60);
             let mut reached_cap = false;
             loop {
                 let observed = self.maximum();
                 let now = Instant::now();
-                if observed > MAX_CONCURRENT_JJ_PROCESSES || now >= deadline {
+                if observed > cap || now >= deadline {
                     return observed;
                 }
-                if observed == MAX_CONCURRENT_JJ_PROCESSES && !reached_cap {
+                if observed == cap && !reached_cap {
                     reached_cap = true;
                     deadline = now + Duration::from_secs(5);
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
+
+        /// A guard that lets `calls` fakes through the gate when dropped: on
+        /// the way out of a failed assertion too, so a failure does not leave
+        /// callers waiting on their fakes and a scope waiting on the callers.
+        pub(crate) const fn release_on_drop(&self, calls: usize) -> Release<'_> {
+            Release { fake: self, calls }
+        }
     }
 
-    /// Lets `calls` fakes through the gate when dropped: on the way out of a
-    /// failed assertion too, so a failure does not leave the workers waiting
-    /// on their fakes and the scope waiting on the workers.
-    struct Release<'a> {
-        fake: &'a FakeJj,
+    /// See [`GatedFake::release_on_drop`].
+    #[derive(Debug)]
+    pub(crate) struct Release<'a> {
+        fake: &'a GatedFake,
         calls: usize,
     }
 
@@ -252,6 +366,20 @@ rm '{lock}'
             }
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use super::MAX_CONCURRENT_JJ_PROCESSES;
+    use super::test_support::{GatedFake, Watchdog};
+    use crate::config::test_support::{EnvironmentGuard, environment_lock};
 
     /// Twice the cap's calls, spread over the three ways this module starts
     /// `jj`, all at once: one cap's worth runs, and the rest wait for one to
@@ -262,19 +390,17 @@ rm '{lock}'
 
         let _environment = environment_lock();
         let environment = EnvironmentGuard::capture(&["PATH"]);
-        let fake = FakeJj::install(&environment);
+        let fake = GatedFake::install(&environment, "jj");
+        let _watchdog = Watchdog::arm("every_way_knives_starts_jj_waits_for_a_process_wide_permit");
         std::thread::scope(|scope| {
-            let release = Release {
-                fake: &fake,
-                calls: CALLS,
-            };
+            let release = fake.release_on_drop(CALLS);
             // The gate holds the first children open while we start the rest.
             // A start barrier would strand the workers if a later spawn failed.
             let (attempted, attempts) = mpsc::channel();
             let workers = (0..CALLS)
                 .map(|call| {
                     let attempted = attempted.clone();
-                    let repository = fake.repository();
+                    let repository = fake.directory();
                     scope.spawn(move || {
                         attempted.send(()).expect("report the call attempt");
                         let ran = match call % 3 {
@@ -294,7 +420,7 @@ rm '{lock}'
                     .expect("each jj worker attempts a call");
             }
             assert_eq!(
-                fake.most_at_once_after_a_cohort(),
+                fake.most_at_once_after_a_wave(MAX_CONCURRENT_JJ_PROCESSES),
                 MAX_CONCURRENT_JJ_PROCESSES,
                 "{CALLS} calls started at once: a cap's worth of jj may run, and only that"
             );
@@ -308,5 +434,61 @@ rm '{lock}'
             observed <= MAX_CONCURRENT_JJ_PROCESSES,
             "observed {observed} concurrent jj processes; the cap is {MAX_CONCURRENT_JJ_PROCESSES}"
         );
+    }
+
+    /// When draining a child's pipes fails, by an error or a panic, the child
+    /// is killed and reaped before the run returns, so it cannot outlive the
+    /// permit its caller holds.
+    #[test]
+    fn a_child_whose_pipes_fail_is_gone_when_its_run_returns() {
+        let _environment = environment_lock();
+        let directory = tempfile::tempdir().expect("create the child's directory");
+        let pid_file = directory.path().join("pid");
+        let child = directory.path().join("child");
+        std::fs::write(
+            &child,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec sleep 10\n",
+                pid_file.display()
+            ),
+        )
+        .expect("write the child");
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o755))
+            .expect("make the child executable");
+        let started = || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                if let Some(pid) = std::fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|text| text.trim().parse::<u32>().ok())
+                {
+                    return pid;
+                }
+                assert!(Instant::now() < deadline, "the child wrote no pid");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        for panics in [false, true] {
+            let _ = std::fs::remove_file(&pid_file);
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::output_reaped(&mut Command::new(&child), |_pipe| {
+                    started();
+                    assert!(!panics, "an injected panic while draining a pipe");
+                    Err(io::Error::other("an injected pipe read error"))
+                })
+            }));
+            assert!(
+                matches!(&ran, Ok(Err(_))) != panics,
+                "the run ended as injected (panic: {panics}): {:?}",
+                ran.as_ref()
+                    .map(|result| result.as_ref().map(|output| output.status))
+            );
+            let pid = started();
+            assert!(
+                !Path::new(&format!("/proc/{pid}")).exists(),
+                "the child {pid} is still a process after its run returned (panic: {panics})"
+            );
+        }
     }
 }

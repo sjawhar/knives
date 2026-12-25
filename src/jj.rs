@@ -67,12 +67,16 @@ use crate::ref_lock;
 
 pub use edit::{Brought, EditCandidate, EditLoss, EditMember, EditRecord, edit_candidate};
 pub use process_limit::MAX_CONCURRENT_JJ_PROCESSES;
+#[cfg(test)]
+pub(crate) use process_limit::test_support as process_limit_test_support;
 
-/// Runs `run`, which runs one child that starts `jj` of its own, one at a
-/// time, while holding one of the [`MAX_CONCURRENT_JJ_PROCESSES`] permits, so
+/// Runs `command`, whose child starts `jj` of its own one at a time, to its
+/// exit while holding one of the [`MAX_CONCURRENT_JJ_PROCESSES`] permits, so
 /// that child's `jj` counts against this process's cap.
-pub(crate) fn with_jj_permit<T>(run: impl FnOnce() -> T) -> T {
-    process_limit::with_permit(run)
+pub(crate) fn output_under_jj_permit(
+    command: &mut Command,
+) -> std::io::Result<std::process::Output> {
+    process_limit::output_under_permit(command)
 }
 
 /// A recording command's unpublished operations, each based on the previous

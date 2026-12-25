@@ -156,6 +156,45 @@ impl Drop for CountingJj {
     }
 }
 
+/// Ends this test process when the gathers have not finished within two
+/// minutes. A permit that stops waking its waiters leaves the joins below
+/// waiting forever, and a test that hangs reports nothing.
+struct Watchdog {
+    finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Watchdog {
+    fn arm() -> Self {
+        use std::sync::atomic::Ordering;
+        let limit = Duration::from_secs(120);
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = std::sync::Arc::clone(&finished);
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + limit;
+            while Instant::now() < deadline {
+                if seen.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if !seen.load(Ordering::SeqCst) {
+                eprintln!(
+                    "the gathers had not finished after {limit:?}; ending the test process rather than hang"
+                );
+                std::process::exit(101);
+            }
+        });
+        Self { finished }
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        self.finished
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[test]
 fn repositories_gathered_side_by_side_run_no_more_jj_at_once_than_the_cap() {
     const BRANCHES: usize = MAX_CONCURRENT_JJ_PROCESSES;
@@ -191,6 +230,7 @@ fn repositories_gathered_side_by_side_run_no_more_jj_at_once_than_the_cap() {
         workers: BRANCHES,
     };
     let counting = CountingJj::install();
+    let watchdog = Watchdog::arm();
     let (reports, first_wave) = std::thread::scope(|scope| {
         let watcher = scope.spawn(|| counting.release_first_wave());
         let gather = |fork: &knives::bind::Fork<'_>| status::gather(fork, &store, &options);
@@ -201,6 +241,7 @@ fn repositories_gathered_side_by_side_run_no_more_jj_at_once_than_the_cap() {
         let reports = runs.map(|run| run.join().expect("join gather").expect("gather"));
         (reports, first_wave)
     });
+    drop(watchdog);
     let (observed, calls) = (counting.maximum(), counting.calls());
     drop(counting);
 
