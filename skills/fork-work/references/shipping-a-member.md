@@ -3,7 +3,7 @@
 Read this before you do any of these to a fork member: push it to the fork remote, record its review, give it to the release-claim holder, pin or deploy its release in the consumer, or open or work on its upstream pull request.
 
 1. Push one commit on the release's shared base to the fork remote. Record it with `knives notch`.
-2. Give the tip and the red→green evidence to the release-claim holder, who includes it in the release in hand and publishes. Nobody holds the release claim: do this yourself (`maintaining-fork-release`).
+2. Ship it in the next release at once, alone if need be. A release never waits for an unfinished change, and whoever finishes a change cuts its release: give the tip and the red→green evidence to the release-claim holder only if that release publishes now, and otherwise cut and publish it yourself (`maintaining-fork-release`).
 3. The consumer pins the published name and deploys.
 
 - A release member is a branch on the fork remote. Record its review by branch and exact SHA, not as a PR: pull requests target `upstream` only, never the fork. Only `knives release` puts a member in a release.
