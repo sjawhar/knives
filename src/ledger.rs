@@ -356,8 +356,8 @@ pub struct Entry {
     /// knives wrote: a reader then reads the files from the text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fix_files: Vec<FixFile>,
-    /// The files a release owner decided at one cut commit each, each path
-    /// whole, with the SHA-256 of its exact bytes there and the cut's full
+    /// The files a release-claim holder decided at one cut commit each, each
+    /// path whole, with the SHA-256 of its exact bytes there and the cut's full
     /// commit id: written by `knives release decide`, one file per event,
     /// whose subject is the release. A cut of that release at that commit
     /// reads a file of a fix by hand that it leaves undecided as carried

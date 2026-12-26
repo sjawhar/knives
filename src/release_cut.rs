@@ -4438,8 +4438,8 @@ fn uncarried_cut_lines(
 /// refuses a cut after a loss reason was given, the loss is named without
 /// asking for that reason again. After them, what each member lacks follows
 /// ([`lacking_lines`]). An undecided fix is never stated: no flag lets the
-/// subject go ahead over it. Only a decision record of the release, which
-/// its owner records with evidence (`knives release decide`), bound to that
+/// subject go ahead over it. Only a decision record of the release, which the
+/// release-claim holder records with evidence (`knives release decide`), bound to that
 /// file's exact bytes at the commit a cut records, decides it, and the file
 /// is then no longer undecided ([`release::apply_decision_records`]).
 fn refusal_lines(
@@ -4923,8 +4923,8 @@ fn undecided_lines(
 /// SHA-256, that they decide nothing (`; a decision record of <release>
 /// names <path> at <commit> with sha256 <hex>, but the file there has sha256
 /// <hex>, so it decides nothing`); then the command that records one, the
-/// cut's full commit and the path filled in for the owner to copy (`; once a
-/// review rules this file correct, the release owner records that with
+/// cut's full commit and the path filled in to copy (`; once a review rules
+/// this file correct, the release-claim holder records that with
 /// `knives release decide <release> --at <commit> --path <path> --evidence
 /// <link>`, …`). A candidate, which is no commit yet (`None`), has no commit
 /// to fill in. The release, a ledger entry's subject, the path and each
@@ -4967,9 +4967,9 @@ fn decision_remedy(
         Some(_) | None => String::new(),
     };
     format!(
-        "{unmatched}; once a review rules this file correct, the release owner records that with \
-         `knives release decide {} --at {} --path {} --evidence <link>`, which decides this file \
-         at this commit while it holds these bytes",
+        "{unmatched}; once a review rules this file correct, the release-claim holder records \
+         that with `knives release decide {} --at {} --path {} --evidence <link>`, which decides \
+         this file at this commit while it holds these bytes",
         shell_word(&cut.release),
         cut.commit.as_str(),
         shell_word(&file.path)
@@ -8632,8 +8632,8 @@ mod tests {
                      knives cannot read whether this release carries the fix by hand of \
                      integration's adopt bbbb: feat/a; --allow-drop does not settle this, since \
                      the release may hold that fix";
-        let remedy = "; once a review rules this file correct, the release owner records that \
-                      with `knives release decide integration --at \
+        let remedy = "; once a review rules this file correct, the release-claim holder records \
+                      that with `knives release decide integration --at \
                       abcdef0123456789abcdef0123456789abcdef01 --path 'notes and/file.txt' \
                       --evidence <link>`, which decides this file at this commit while it holds \
                       these bytes";

@@ -1369,14 +1369,14 @@ pub enum ReleaseAction {
         #[arg(long, value_name = "REASON", value_parser = reason_text)]
         allow_loss: Option<String>,
     },
-    /// Record the release owner's decision that one file of one cut commit
-    /// carries the fixes by hand that the cut leaves undecided there.
+    /// Record the release-claim holder's decision that one file of one cut
+    /// commit carries the fixes by hand that the cut leaves undecided there.
     ///
     /// A cut that cannot read whether it carries a fix by hand at a file
     /// leaves the file undecided and refuses, and no flag lets it go ahead
     /// (`--allow-drop` and `--allow-loss` do not). Once a review rules the
-    /// file correct, its owner records that here: one ledger event of
-    /// RELEASE, with the owner and email as every event records them, the
+    /// file correct, the release-claim holder records that here: one ledger event
+    /// of RELEASE, with the owner and email as every event records them, the
     /// review as its evidence, and the file bound by its path, whole, the
     /// full commit id of COMMIT and the SHA-256 of the file's exact bytes at
     /// COMMIT, which knives reads from the commit itself (the event's

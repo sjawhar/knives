@@ -1,4 +1,4 @@
-//! `knives release decide`: record the release owner's decision that one
+//! `knives release decide`: record the release-claim holder's decision that one
 //! file of one cut commit carries the fixes by hand that the cut leaves
 //! undecided there.
 //!

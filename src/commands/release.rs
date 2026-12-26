@@ -263,8 +263,8 @@ pub struct ReleaseAt<'a> {
 ///
 /// A tag names one of its commits, or a `record: published …` note on the
 /// release names one in its evidence. A forge release leaves a tag, and the
-/// release owner's `record: published …` note says where it was published,
-/// whichever reached this machine first. Other `record:` rows (a drop sweep's
+/// release-claim holder's `record: published …` note says where it was
+/// published, whichever reached this machine first. Other `record:` rows (a drop sweep's
 /// verdicts on a candidate, say) do not count. An edit moves the release's
 /// name, and a push of the moved name would move what consumers were told was
 /// published: every edit verb refuses such a release, and a cut under a new

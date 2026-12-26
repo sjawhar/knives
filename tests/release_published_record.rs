@@ -10820,7 +10820,7 @@ fn rewrite_decision(home: &tempfile::TempDir, change: impl FnOnce(&mut knives::l
 #[test]
 fn the_real_f9f5_cut_records_with_a_decision_record_for_its_changelog() {
     // Given: the real f9 case, whose cut leaves its changelog's fix by hand
-    // undecided, and the release owner's decision record for that file at
+    // undecided, and the release-claim holder's decision record for that file at
     // that cut, written through `knives release decide`.
     let (history, record) = decided_f9_case();
     let cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
