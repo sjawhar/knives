@@ -45,7 +45,7 @@ Read-only investigation is exempt. Placement is your judgment, not a question fo
    3. Bug: a minimal reproduction on unmodified upstream at a cited revision, without our patches. Feature: the general extension case, keeping upstream's defaults.
    4. Why upstream review, CI, rebase and maintenance are worth it.
 
-**A member that changes runtime behavior** (anything a production operator notices): its `placement:` notch and commit body state why it does not live in the consumer (the ownership test's answer, or the owner's ruling that put it in the fork), and the ruling it implements (its id or link), or that it implements none and is a defect fix with red→green evidence. Build the ruling's exact words. With neither statement, the release owner calls it `neither` and does not compose it (`maintaining-fork-release` step 5).
+**A member that changes runtime behavior** (anything a production operator notices): its `placement:` notch and commit body state why it does not live in the consumer (the ownership test's answer, or the owner's ruling that put it in the fork), and the ruling it implements (its id or link), or that it implements none and is a defect fix with red→green evidence. Build the ruling's exact words. With neither statement, the release-claim holder calls it `neither` and does not compose it (`maintaining-fork-release` step 5).
 
 ## 4. Ship the fork member, and open the upstream PR alongside
 

@@ -853,7 +853,7 @@ conflicts before any placement differs keeps `Undecided::NoCleanOrder`.
 
 No flag lets a cut go ahead over an undecided fix: `--allow-drop` and
 `--allow-loss` do not name one (`AllowDrop::names_every`). Only a decision
-record decides it. The release owner, once a review rules the file correct,
+record decides it. The release-claim holder, once a review rules the file correct,
 runs `knives release decide RELEASE --at COMMIT --path PATH --evidence LINK`
 (`release_decide::run_release_decide`). Like every release write it pulls
 the ledger first and refuses on what the pull or the read could not bring

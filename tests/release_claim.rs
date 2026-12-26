@@ -38,8 +38,8 @@ const RELEASE: &str = "release/2026-08-04";
 const NEXT: &str = "release/2026-08-05";
 /// The jj workspace of [`RELEASE`]'s claim, named as `knives start` names it.
 const CLAIM: &str = "release-2026-08-04";
-/// The owner of the release claim.
-const OWNER: &str = "release-owner";
+/// The holder of the release claim.
+const OWNER: &str = "release-claim-holder";
 /// How the line of a release claim's `start` ends.
 const ROOT_BASE: &str =
     "based on the root commit (a release claim's working copy rests on no release commit)";
