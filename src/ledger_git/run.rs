@@ -3,7 +3,7 @@
 //! a report, or the ledger's lock, with it.
 
 use std::ffi::OsStr;
-use std::io::{self, Read, Write as _};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -291,6 +291,60 @@ pub(super) fn run_with_input(command: &mut Command, input: &[u8]) -> Result<Vec<
     let answer = succeeded(command, output.map_err(failed_to_run(command))?)?;
     written.map_err(failed_to_run(command))?;
     Ok(answer)
+}
+
+/// Run `command`, a git that answers each request written to its stdin
+/// before it reads the next (`cat-file --batch`), with `talk` holding the
+/// conversation: it writes each request, reads the answer, and gives
+/// `None` for an answer it cannot read. `expected` says what it reads, for
+/// that error.
+///
+/// stderr is read from its own thread, so a git that says much there never
+/// waits on a reader that is waiting on it. Once `talk` returns, both pipes
+/// are closed before git is waited on: git ends at the end of its input,
+/// and an answer left unread ends it rather than leaving it waiting to
+/// write. Where git failed and said why, its own error is the one returned.
+pub(super) fn converse<T>(
+    command: &mut Command,
+    expected: &'static str,
+    talk: impl FnOnce(&mut dyn Write, &mut dyn BufRead) -> Option<T>,
+) -> Result<T, GitError> {
+    let failed_to_run = |command: &Command| {
+        let invocation = invocation(command);
+        move |source| GitError::Run { invocation, source }
+    };
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(failed_to_run(command))?;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (answer, status, said) = std::thread::scope(|scope| {
+        let drained = scope.spawn(move || read_pipe(stderr));
+        let answer = match (stdin, stdout) {
+            (Some(mut stdin), Some(stdout)) => talk(&mut stdin, &mut BufReader::new(stdout)),
+            _ => None,
+        };
+        let status = child.wait();
+        let said = drained
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (answer, status, said)
+    });
+    let status = status.map_err(failed_to_run(command))?;
+    let said = said.map_err(failed_to_run(command))?;
+    let said = String::from_utf8_lossy(&said).trim().to_owned();
+    match answer {
+        Some(answer) if status.success() => Ok(answer),
+        _ if !status.success() && !said.is_empty() => Err(GitError::Failed {
+            invocation: invocation(command),
+            stderr: said,
+        }),
+        _ => Err(output_error(command, expected)),
+    }
 }
 
 pub(super) fn succeeded(command: &Command, output: Output) -> Result<Vec<u8>, GitError> {

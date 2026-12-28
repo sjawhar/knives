@@ -4,11 +4,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::os::unix::ffi::OsStrExt as _;
+use std::io::{BufRead, Write};
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use super::run::{output_error, run, run_with_input};
+use super::run::{converse, output_error, run, run_with_input};
 use super::{GitError, Repository};
 use crate::ids::CommitId;
 
@@ -66,6 +67,28 @@ impl Mode {
     pub(super) const fn is_blob(self) -> bool {
         matches!(self, Self::File | Self::Executable | Self::Symlink)
     }
+
+    /// The mode a tree object stores in octal digits, as git reads it from
+    /// one: any regular file is [`Self::File`], or [`Self::Executable`]
+    /// when its owner may execute it, and any mode of no other kind is a
+    /// [`Self::Submodule`]; `None` for anything but octal digits. So a
+    /// mode git did not write reads as the one `ls-tree` prints for it.
+    fn read(digits: &[u8]) -> Option<Self> {
+        let mut mode = 0_u32;
+        for &digit in digits {
+            if !(b'0'..=b'7').contains(&digit) {
+                return None;
+            }
+            mode = mode.wrapping_shl(3).wrapping_add(u32::from(digit - b'0'));
+        }
+        Some(match mode & 0o170_000 {
+            0o100_000 if mode & 0o100 != 0 => Self::Executable,
+            0o100_000 => Self::File,
+            0o120_000 => Self::Symlink,
+            0o040_000 => Self::Tree,
+            _ => Self::Submodule,
+        })
+    }
 }
 
 /// A git object id in full, SHA-1 or SHA-256.
@@ -84,8 +107,9 @@ impl ObjectId {
     }
 }
 
-/// One record of a recursive `ls-tree`, parsed where it is read
-/// ([`tree_item`]): a path from the root, its mode and its object.
+/// One item of a tree listed recursively ([`trees_items`]), or one record
+/// of `ls-tree` parsed ([`tree_item`]): a path from the root, its mode and
+/// its object.
 #[derive(Debug)]
 pub(super) struct TreeItem {
     pub(super) path: PathBuf,
@@ -316,22 +340,146 @@ pub(super) fn references(
         .ok_or_else(|| output_error(&command, "an object id and a ref name per line"))
 }
 
-/// Every blob and subtree under `commit`, by path from its root.
-pub(super) fn tree_items(
+/// Every blob and subtree under each of `commits`, by path from its root,
+/// one list per commit in the order given, read through one
+/// `git cat-file --batch`.
+///
+/// One git command whatever the number of commits: a sweep reads every
+/// machine's tree while it holds the ledger's transport lock, and a command
+/// for each machine made that hold grow with every machine that ever wrote
+/// to the ledger. Each tree is listed as `ls-tree -r -t` lists it: its
+/// entries in the order the tree stores them, a subtree before what it
+/// holds, each path its directories' names and its own joined by `/`, and
+/// each mode as git reads one ([`Mode::read`]).
+pub(super) fn trees_items<'c>(
     repository: &Repository,
-    commit: &CommitId,
-) -> Result<Vec<TreeItem>, GitError> {
+    commits: impl IntoIterator<Item = &'c CommitId>,
+) -> Result<Vec<Vec<TreeItem>>, GitError> {
+    let commits: Vec<&CommitId> = commits.into_iter().collect();
+    if commits.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut command = repository.git();
-    command.args(["ls-tree", "-r", "-t", "-z", commit.as_str()]);
-    let answer = run(&mut command)?;
-    answer
-        .split(|&byte| byte == 0)
-        .filter(|record| !record.is_empty())
-        .map(|record| {
-            tree_item(record)
-                .ok_or_else(|| output_error(&command, "`<mode> <type> <id>\\t<path>` records"))
+    command.args(["cat-file", "--batch"]);
+    converse(
+        &mut command,
+        "a tree under each commit, each entry `<mode> <name>\\0<id>`",
+        |requests, answers| {
+            commits
+                .iter()
+                .map(|commit| listed(requests, answers, commit))
+                .collect()
+        },
+    )
+}
+
+/// Every item under `commit`'s tree, each tree asked of a running
+/// `cat-file --batch` ([`trees_items`]); `None` where an answer is not a
+/// tree git could have written.
+fn listed(
+    requests: &mut dyn Write,
+    answers: &mut dyn BufRead,
+    commit: &CommitId,
+) -> Option<Vec<TreeItem>> {
+    let mut items = Vec::new();
+    let root = asked_tree(requests, answers, &format!("{}^{{tree}}", commit.as_str()))?;
+    // Each tree being listed, the innermost last: its path, and its entries
+    // not listed yet.
+    let mut open = vec![(Vec::new(), root.into_iter())];
+    while let Some((directory, entries)) = open.last_mut() {
+        let Some(entry) = entries.next() else {
+            open.pop();
+            continue;
+        };
+        let mut path = directory.clone();
+        if !path.is_empty() {
+            path.push(b'/');
+        }
+        path.extend_from_slice(&entry.name);
+        if entry.mode == Mode::Tree {
+            let held = asked_tree(requests, answers, entry.oid.as_str())?;
+            open.push((path.clone(), held.into_iter()));
+        }
+        items.push(TreeItem {
+            path: PathBuf::from(OsString::from_vec(path)),
+            mode: entry.mode,
+            oid: entry.oid,
+        });
+    }
+    Some(items)
+}
+
+/// One entry of a tree object, as git stores it.
+struct Entry {
+    name: Vec<u8>,
+    mode: Mode,
+    oid: ObjectId,
+}
+
+/// The entries of the tree `name` (an object name `cat-file` reads) names,
+/// asked of a running `cat-file --batch`: `None` where its answer is not a
+/// tree, or not one git could have written.
+fn asked_tree(
+    requests: &mut dyn Write,
+    answers: &mut dyn BufRead,
+    name: &str,
+) -> Option<Vec<Entry>> {
+    requests.write_all(format!("{name}\n").as_bytes()).ok()?;
+    let mut header = Vec::new();
+    answers.read_until(b'\n', &mut header).ok()?;
+    let header = std::str::from_utf8(header.strip_suffix(b"\n")?).ok()?;
+    let mut fields = header.split(' ');
+    let (id, kind, size) = (fields.next()?, fields.next()?, fields.next()?);
+    let id = ObjectId::parse(id)?;
+    if kind != "tree" || fields.next().is_some() {
+        return None;
+    }
+    let mut body = vec![0; size.parse().ok()?];
+    answers.read_exact(&mut body).ok()?;
+    let mut newline = [0];
+    answers.read_exact(&mut newline).ok()?;
+    if newline != *b"\n" {
+        return None;
+    }
+    tree_entries(&body, id.as_str().len() / 2)
+}
+
+/// The entries of a tree object's `body`, each `<mode> <name>\0<id>` with
+/// an id of `id_bytes` raw bytes: `None` for a mode that is not octal
+/// digits, an empty name, or an entry cut short, the entries git refuses
+/// to read.
+fn tree_entries(mut body: &[u8], id_bytes: usize) -> Option<Vec<Entry>> {
+    let mut entries = Vec::new();
+    while !body.is_empty() {
+        let space = body.iter().position(|&byte| byte == b' ')?;
+        let (mode, rest) = body.split_at_checked(space)?;
+        let rest = rest.get(1..)?;
+        let nul = rest.iter().position(|&byte| byte == 0)?;
+        let (name, rest) = rest.split_at_checked(nul)?;
+        let (id, rest) = rest.get(1..)?.split_at_checked(id_bytes)?;
+        if name.is_empty() {
+            return None;
+        }
+        entries.push(Entry {
+            name: name.to_vec(),
+            mode: Mode::read(mode)?,
+            oid: ObjectId(hex(id)),
+        });
+        body = rest;
+    }
+    Some(entries)
+}
+
+/// `bytes` in lowercase hexadecimal, two digits a byte, as git spells an
+/// object id.
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut text, byte| {
+            let _ = write!(text, "{byte:02x}");
+            text
         })
-        .collect()
 }
 
 /// One `ls-tree -z` record, `<mode> <type> <id>\t<path>`, parsed: `None`

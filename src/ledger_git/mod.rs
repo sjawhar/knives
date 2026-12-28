@@ -45,7 +45,7 @@ pub(crate) use run::run;
 use run::{invocation, output_error, publication_transcript, run_with_input, succeeded, transport};
 use tree::{
     Mode, ObjectId, TreeItem, batch_blobs, check_entry, commit_tree, hash_objects, references,
-    tree_items, write_tree,
+    trees_items, write_tree,
 };
 
 /// Each machine's own ref: `refs/knives/<machine>`.
@@ -528,39 +528,11 @@ pub fn pending(repository: &Repository, machine: &str) -> Result<Pending, GitErr
         .iter()
         .find(|(name, _)| *name == reference)
         .map(|(_, commit)| commit.clone());
-    let base = previous
-        .as_ref()
-        .map(|commit| tree_items(repository, commit))
-        .transpose()?
-        .unwrap_or_default();
-    let mut carried: BTreeSet<PathBuf> = base
-        .iter()
-        .filter(|item| item.mode.is_blob())
-        .map(|item| item.path.clone())
-        .collect();
-    let mut fetched_copy = None;
-    for (name, commit) in refs {
-        if let Some((remote, fetched)) = name
-            .strip_prefix(FETCHED)
-            .and_then(|rest| rest.split_once('/'))
-            && fetched == machine
-        {
-            fetched_copy.get_or_insert_with(|| remote.to_owned());
-        }
-        // This machine's own tree is listed once, above, whichever ref names
-        // its commit: in steady state the fetched copy of its ref does too.
-        if name == reference || previous.as_ref() == Some(&commit) {
-            continue;
-        }
-        carried.extend(
-            tree_items(repository, &commit)?
-                .into_iter()
-                .filter(|item| item.mode.is_blob())
-                .map(|item| item.path),
-        );
-    }
     if previous.is_none()
-        && let Some(remote) = fetched_copy
+        && let Some(remote) = refs.iter().find_map(|(name, _)| {
+            let (remote, fetched) = name.strip_prefix(FETCHED)?.split_once('/')?;
+            (fetched == machine).then(|| remote.to_owned())
+        })
     {
         return Err(GitError::NotOwn {
             machine: machine.to_owned(),
@@ -568,6 +540,29 @@ pub fn pending(repository: &Repository, machine: &str) -> Result<Pending, GitErr
             git_dir: repository.git_dir().to_owned(),
         });
     }
+    // This machine's own tree is listed once, first, whichever ref names
+    // its commit: in steady state the fetched copy of its ref does too.
+    let others = refs
+        .iter()
+        .filter(|(name, commit)| *name != reference && previous.as_ref() != Some(commit))
+        .map(|(_, commit)| commit);
+    let mut listed = trees_items(repository, previous.iter().chain(others))?.into_iter();
+    let base = if previous.is_some() {
+        listed.next().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut carried: BTreeSet<PathBuf> = base
+        .iter()
+        .filter(|item| item.mode.is_blob())
+        .map(|item| item.path.clone())
+        .collect();
+    carried.extend(
+        listed
+            .flatten()
+            .filter(|item| item.mode.is_blob())
+            .map(|item| item.path),
+    );
     let mut added = local_entries(repository)?;
     added.retain(|path| !carried.contains(path));
     Ok(Pending {
@@ -893,15 +888,13 @@ fn push_was_rejected_as_non_fast_forward(stderr: &str) -> bool {
 pub fn unsent(repository: &Repository, remote: &str) -> Result<BTreeSet<PathBuf>, GitError> {
     let remote = ref_component("remote", remote)?;
     let namespace = format!("{FETCHED}{remote}/");
-    let mut sent = BTreeSet::new();
-    for (_, commit) in references(repository, &[&namespace])? {
-        sent.extend(
-            tree_items(repository, &commit)?
-                .into_iter()
-                .filter(|item| item.mode.is_blob())
-                .map(|item| item.path),
-        );
-    }
+    let refs = references(repository, &[&namespace])?;
+    let sent: BTreeSet<PathBuf> = trees_items(repository, refs.iter().map(|(_, commit)| commit))?
+        .into_iter()
+        .flatten()
+        .filter(|item| item.mode.is_blob())
+        .map(|item| item.path)
+        .collect();
     let mut local = local_entries(repository)?;
     local.retain(|path| !sent.contains(path));
     Ok(local)
@@ -1005,8 +998,12 @@ pub fn local_config(git_dir: &Path, pattern: &str) -> Result<Vec<(String, String
 pub fn materialise(repository: &Repository, refs: &[MachineRef]) -> Result<Materialised, GitError> {
     let mut carried: BTreeMap<PathBuf, Vec<(ObjectId, &str)>> = BTreeMap::new();
     let mut uncarried = BTreeSet::new();
-    for machine_ref in refs {
-        for item in tree_items(repository, &machine_ref.commit)? {
+    let listed = trees_items(
+        repository,
+        refs.iter().map(|machine_ref| &machine_ref.commit),
+    )?;
+    for (machine_ref, items) in refs.iter().zip(listed) {
+        for item in items {
             if item.mode == Mode::Tree {
                 continue;
             }
@@ -1665,5 +1662,180 @@ mod tests {
             started[0], started[1],
             "git commands started by pending, materialise and unsent, with one peer and with eight"
         );
+    }
+
+    /// What `git --git-dir <git_dir> <args>` prints, with `input` on its
+    /// stdin.
+    fn git_bytes(git_dir: &Path, args: &[&str], input: &[u8]) -> Vec<u8> {
+        let mut command = crate::bind::git_command();
+        command.arg("--git-dir").arg(git_dir).args(args);
+        run_with_input(&mut command, input).unwrap()
+    }
+
+    /// A tree stored byte for byte as `entries` spell it, each `(mode, name,
+    /// id)`, as a peer that does not write trees as git does could store
+    /// one; its id.
+    fn stored_tree(git_dir: &Path, entries: &[(&str, &[u8], &str)]) -> String {
+        let mut body = Vec::new();
+        for (mode, name, id) in entries {
+            body.extend_from_slice(format!("{mode} ").as_bytes());
+            body.extend_from_slice(name);
+            body.push(0);
+            let digits: Vec<u8> = id
+                .bytes()
+                .map(|digit| char::from(digit).to_digit(16).unwrap().try_into().unwrap())
+                .collect();
+            body.extend(
+                digits
+                    .chunks(2)
+                    .map(|pair| pair.iter().fold(0, |byte, digit| byte * 16 + digit)),
+            );
+        }
+        let args = ["hash-object", "-t", "tree", "-w", "--literally", "--stdin"];
+        String::from_utf8(git_bytes(git_dir, &args, &body))
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
+    /// A bare git directory in `dir` in the object format `format`, over a
+    /// ledger root beside it, and the id of a blob written into it.
+    fn object_store(dir: &Path, format: &str) -> (PathBuf, Repository, String) {
+        let git_dir = dir.join("ledger.git");
+        let status = crate::bind::git_command()
+            .args(["init", "--quiet", "--bare"])
+            .arg(format!("--object-format={format}"))
+            .arg(&git_dir)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git init --object-format={format}");
+        let repository = Repository::new(
+            &git_dir,
+            &dir.join("ledger"),
+            [UpstreamName::new("example/fork")],
+        )
+        .unwrap();
+        let blob = git_bytes(&git_dir, &["hash-object", "-w", "--stdin"], b"x\n");
+        let blob = String::from_utf8(blob).unwrap().trim().to_owned();
+        (git_dir, repository, blob)
+    }
+
+    /// A commit of the tree `tree`, as `machine-one`.
+    fn commit_of(repository: &Repository, tree: &str) -> CommitId {
+        commit_tree(
+            repository,
+            "machine-one",
+            &ObjectId::parse(tree).unwrap(),
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn every_tree_is_listed_as_ls_tree_lists_it_in_either_object_format() {
+        let _lock = crate::config::test_support::environment_lock();
+        for format in ["sha1", "sha256"] {
+            // Given: commits whose trees hold every mode git writes, one it
+            // does not, a nested and a zero-padded directory, a submodule,
+            // and names holding a space, a newline and bytes that are not
+            // UTF-8.
+            let dir = tempfile::tempdir().unwrap();
+            let (git_dir, repository, blob) = object_store(dir.path(), format);
+            let gitlink = "1".repeat(blob.len());
+            let deeper = stored_tree(
+                &git_dir,
+                &[
+                    ("100644", b"line\nbreak", &blob),
+                    ("100644", b"\xff\xfe", &blob),
+                ],
+            );
+            let inner = stored_tree(
+                &git_dir,
+                &[
+                    ("100644", b"a.md", &blob),
+                    ("100755", b"run", &blob),
+                    ("120000", b"link", &blob),
+                    ("160000", b"sub", &gitlink),
+                    ("100664", b"odd", &blob),
+                    ("40000", b"deeper", &deeper),
+                    ("040000", b"padded", &deeper),
+                ],
+            );
+            let root = stored_tree(
+                &git_dir,
+                &[
+                    ("40000", b"dir with space", &inner),
+                    ("100644", b"top.md", &blob),
+                ],
+            );
+            let empty = stored_tree(&git_dir, &[]);
+            let commits = [&root, &inner, &empty].map(|tree| commit_of(&repository, tree));
+
+            // When: their trees are read in one batch.
+            let listed = trees_items(&repository, &commits).unwrap();
+
+            // Then: each lists what `ls-tree -r -t` lists for it, item for
+            // item.
+            let seen = |items: &[TreeItem]| -> Vec<(PathBuf, Mode, String)> {
+                items
+                    .iter()
+                    .map(|item| (item.path.clone(), item.mode, item.oid.as_str().to_owned()))
+                    .collect()
+            };
+            let expected: Vec<Vec<_>> = commits
+                .iter()
+                .map(|commit| {
+                    let args = ["ls-tree", "-r", "-t", "-z", commit.as_str()];
+                    let items: Vec<TreeItem> = git_bytes(&git_dir, &args, b"")
+                        .split(|&byte| byte == 0)
+                        .filter(|record| !record.is_empty())
+                        .map(|record| tree_item(record).unwrap())
+                        .collect();
+                    seen(&items)
+                })
+                .collect();
+            assert_eq!(
+                expected.iter().map(Vec::len).collect::<Vec<_>>(),
+                [13, 11, 0],
+                "{format}: {expected:?}"
+            );
+            assert_eq!(
+                listed.iter().map(|items| seen(items)).collect::<Vec<_>>(),
+                expected,
+                "{format}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_commit_that_is_not_there_or_a_tree_git_cannot_read_fails_the_whole_read() {
+        let _lock = crate::config::test_support::environment_lock();
+        for format in ["sha1", "sha256"] {
+            // Given: a commit of a good tree, a commit id nothing names, and
+            // a commit of a tree whose mode is not octal digits.
+            let dir = tempfile::tempdir().unwrap();
+            let (git_dir, repository, blob) = object_store(dir.path(), format);
+            let good = commit_of(
+                &repository,
+                &stored_tree(&git_dir, &[("100644", b"x.md", &blob)]),
+            );
+            let absent = CommitId::new("0".repeat(blob.len()));
+            let malformed = commit_of(
+                &repository,
+                &stored_tree(&git_dir, &[("10o644", b"x.md", &blob)]),
+            );
+
+            // When / Then: the good one alone reads, and a batch with either
+            // of the others fails.
+            assert_eq!(trees_items(&repository, [&good]).unwrap().len(), 1);
+            assert!(
+                trees_items(&repository, [&good, &absent]).is_err(),
+                "{format}"
+            );
+            assert!(
+                trees_items(&repository, [&malformed, &good]).is_err(),
+                "{format}"
+            );
+        }
     }
 }
