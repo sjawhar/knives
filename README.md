@@ -92,7 +92,12 @@ fences and a prose body, carrying the writer's `git config user.email` when one 
 is one atomic no-clobber rename, and an entry is never rewritten. Outside `knives ledger
 migrate`, a machine removes an entry in two cases only: its own uncommitted repeat of a transition
 another machine already shared, and the entry of a claim change that the ledger's repository did
-not take. Every command
+not take. A read of a fork's ledger keeps what it parsed in
+`~/.config/knives/ledger-checkpoints/2/<owner>/<name>/checkpoint.json`, so the next read parses
+only the entries that are new or changed since, and those it first read within 5 s of their write.
+It still opens every entry file, so it fails where a full read cannot open one, but it does not
+read a kept entry's bytes again: a disk read error on an unchanged entry file fails a full read and
+not this one. Deleting a checkpoint is always safe. Every command
 that witnesses something writes to the ledger as part of doing it: claims taken and handed back,
 pull requests stated, dependencies recorded, the full parent set of every release cut, and each
 tracked pull request that merged, closed, reopened or advanced. Agents add their own judgments by
