@@ -354,6 +354,7 @@ fn read_regular(path: &Path, most: u64) -> std::io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::PermissionsExt as _;
     use std::rc::Rc;
 
@@ -947,6 +948,36 @@ mod tests {
         );
         assert_eq!(held(&fits).entries.len(), 1);
         assert!(!over.exists());
+    }
+
+    #[test]
+    fn a_checkpoint_write_stops_at_the_byte_past_its_bound() {
+        // Given: what a checkpoint holds, with a ledger path no JSON text can
+        // hold, which follows a few tens of bytes of other fields.
+        let dir = tempfile::tempdir().unwrap();
+        let checkpoint = dir.path().join("checkpoint.json");
+        let holding = Held {
+            format: FORMAT,
+            knives: "a knives".to_owned(),
+            ledger: PathBuf::from(std::ffi::OsStr::from_bytes(b"/not \xff UTF-8")),
+            entries: BTreeMap::new(),
+        };
+
+        // When: it is written with the bound a read writes with. Then: the
+        // write fails at the path, which no JSON can hold.
+        assert_eq!(
+            holding.write(&checkpoint, MOST).unwrap_err().kind(),
+            std::io::ErrorKind::Other
+        );
+
+        // When: it is written with a bound of eight bytes. Then: the write
+        // stops at the bound, before it serializes the path, and leaves no
+        // file.
+        assert_eq!(
+            holding.write(&checkpoint, 8).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]
