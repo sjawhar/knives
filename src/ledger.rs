@@ -1007,9 +1007,7 @@ impl Ledger {
     /// cannot read as none; [`Ledger::read`] says so. A `*.md` file not
     /// named as an entry is not one, and is not returned.
     pub fn entry_reads(&self) -> Result<Vec<EntryRead>, LedgerError> {
-        Ok(parse_files(self.listed()?.entries)
-            .map(|(path, parsed)| (path, parsed.map(|(entry, _)| entry)))
-            .collect())
+        Ok(entry_reads_of(self.listed()?.entries))
     }
 
     /// The regular `*.md` files directly in this ledger's directory, split
@@ -1074,6 +1072,15 @@ fn parse_files(files: Vec<PathBuf>) -> impl Iterator<Item = ParsedFile> {
             .and_then(|bytes| parse_bytes(&path, &bytes));
         (path, parsed)
     })
+}
+
+/// Each of `files`, in order, beside what reading it gave, as
+/// [`Ledger::entry_reads`] gives each entry of a whole ledger: for a caller
+/// that names the few entries it needs rather than reading every one.
+pub fn entry_reads_of(files: Vec<PathBuf>) -> Vec<EntryRead> {
+    parse_files(files)
+        .map(|(path, parsed)| (path, parsed.map(|(entry, _)| entry)))
+        .collect()
 }
 
 /// What [`Ledger::read`] found.
