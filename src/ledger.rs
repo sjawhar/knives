@@ -978,6 +978,8 @@ impl Ledger {
     /// if `KNIVES_TIMING` shows it is needed.
     pub fn read(&self) -> Result<Entries, LedgerError> {
         let listed = self.listed()?;
+        #[cfg(test)]
+        watch::seen(&watch::Seen::Listed);
         let mut read = Entries {
             problems: listed
                 .misnamed
@@ -1063,9 +1065,90 @@ struct Listed {
     misnamed: Vec<PathBuf>,
 }
 
+/// What a read of a ledger does, for a test to watch, and to act on between
+/// its steps.
+#[cfg(test)]
+pub mod watch {
+    use std::cell::{Cell, RefCell};
+    use std::path::Path;
+    use std::time::{Duration, SystemTime};
+
+    /// One step of a read.
+    #[derive(Debug)]
+    pub enum Seen<'a> {
+        /// It listed the directory, and has read no entry file yet.
+        Listed,
+        /// It is about to read and parse the entry file at the path.
+        Parsing(&'a Path),
+    }
+
+    type Watcher = Box<dyn FnMut(&Seen<'_>)>;
+
+    thread_local! {
+        static WATCHER: RefCell<Option<Watcher>> = const { RefCell::new(None) };
+        static CLOCK: Cell<(Duration, Duration)> = const { Cell::new((Duration::ZERO, Duration::ZERO)) };
+    }
+
+    /// Until the guard it gives drops, `watcher` is called with each step
+    /// of each read on this thread.
+    pub fn watch(watcher: impl FnMut(&Seen<'_>) + 'static) -> Watching {
+        WATCHER.with_borrow_mut(|slot| *slot = Some(Box::new(watcher)));
+        Watching
+    }
+
+    /// Stops [`watch`]'s watcher when dropped.
+    #[derive(Debug)]
+    pub struct Watching;
+
+    impl Drop for Watching {
+        fn drop(&mut self) {
+            WATCHER.with_borrow_mut(|slot| *slot = None);
+        }
+    }
+
+    /// Tell this thread's watcher, if any, of `step`.
+    pub(super) fn seen(step: &Seen<'_>) {
+        WATCHER.with_borrow_mut(|slot| {
+            if let Some(watcher) = slot {
+                watcher(step);
+            }
+        });
+    }
+
+    /// Until the guard it gives drops, reads on this thread keep only files
+    /// that last changed `settle` before the read began.
+    ///
+    /// They take the time as `ahead` of the clock, as if every file had been
+    /// written that much earlier. Otherwise a read keeps any file that
+    /// changed before it began: a test writes a file and reads it at once.
+    pub fn settling(settle: Duration, ahead: Duration) -> Settling {
+        CLOCK.set((settle, ahead));
+        Settling
+    }
+
+    /// Ends [`settling`]'s rule when dropped.
+    #[derive(Debug)]
+    pub struct Settling;
+
+    impl Drop for Settling {
+        fn drop(&mut self) {
+            CLOCK.set((Duration::ZERO, Duration::ZERO));
+        }
+    }
+
+    /// When a read on this thread begins, and how long before that a file it
+    /// keeps must have last changed ([`settling`]).
+    pub fn clock() -> (SystemTime, Duration) {
+        let (settle, ahead) = CLOCK.get();
+        (SystemTime::now() + ahead, settle)
+    }
+}
+
 /// Each of `files`, in order, beside what [`parse_bytes`] made of it.
 fn parse_files(files: Vec<PathBuf>) -> impl Iterator<Item = ParsedFile> {
     files.into_iter().map(|path| {
+        #[cfg(test)]
+        watch::seen(&watch::Seen::Parsing(&path));
         let parsed = std::fs::read(&path)
             .map_err(|reason| LedgerError::Read {
                 path: path.clone(),

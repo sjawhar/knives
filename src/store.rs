@@ -1602,6 +1602,69 @@ mod tests {
     }
 
     #[test]
+    fn a_writer_under_the_forks_lock_parses_only_the_entries_written_since_the_last_read() {
+        // Every claim change adds entries to the fork's ledger, and every
+        // other writer of the fork waits while one holds the fork's lock. A
+        // parse of the whole ledger under it was twenty thousand files' worth
+        // of reads, about 40 s, and kept a third writer waiting past its
+        // minute.
+        // Reads keep a file by their own rule, the clock a minute on, as if
+        // every file was written a minute before it.
+        let _rule = crate::ledger::watch::settling(
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(60),
+        );
+        // Given: a statement on the ledger, which a writer read under the
+        // fork's lock, and a newer statement about another branch.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        state(
+            dir.path(),
+            "2026-08-15T22:14:01Z",
+            "feat/alpha",
+            StatementKind::Pull,
+            Some("4545"),
+        );
+        drop(Store::open_for_update(path.clone(), &FormerNames::new(), &[&repo()]).unwrap());
+        state(
+            dir.path(),
+            "2026-08-15T22:14:02Z",
+            "feat/beta",
+            StatementKind::Pull,
+            Some("4646"),
+        );
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir.path().join("ledger").join("a-repo"))
+            .unwrap()
+            .map(|dirent| dirent.unwrap().path())
+            .collect();
+        files.sort();
+        let [_, written_since] = files.as_slice() else {
+            panic!("{files:?}");
+        };
+
+        // When: the next writer opens the store, each entry file it parses
+        // noted beside whether the fork's lock was held then.
+        let fork = dir.path().join("fork-locks/a-repo.fork");
+        let parsed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let noted = std::rc::Rc::clone(&parsed);
+        let watching = crate::ledger::watch::watch(move |seen| {
+            if let crate::ledger::watch::Seen::Parsing(file) = seen {
+                let held = FileLock::try_acquire(&fork).unwrap().is_none();
+                noted.borrow_mut().push((file.to_path_buf(), held));
+            }
+        });
+        let subject = Store::open_for_update(path, &FormerNames::new(), &[&repo()]).unwrap();
+        drop(watching);
+
+        // Then: it parsed only the newer statement's file, under the fork's
+        // lock, and answers from both statements.
+        assert_eq!(*parsed.borrow(), vec![(written_since.clone(), true)]);
+        assert_eq!(subject.tracked_pull(&target()), Some(4545));
+        let beta = BranchTarget::new(repo(), BranchName::new("feat/beta"));
+        assert_eq!(subject.tracked_pull(&beta), Some(4646));
+    }
+
+    #[test]
     fn a_ledger_the_store_cannot_read_fails_the_open() {
         // A statement the store could not read must not answer as no statement:
         // a fork-only branch would then read as one missing its pull request.
