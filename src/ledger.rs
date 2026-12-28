@@ -16,8 +16,8 @@
 //! past-tense judgment stays true, while a cached disposition goes wrong the
 //! moment upstream moves.
 
-use std::collections::BTreeSet;
 use std::collections::hash_map::RandomState;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::io::Write as _;
@@ -31,7 +31,11 @@ use crate::config::default_config_path;
 use crate::ids::{BookmarkRef, CommitId, UpstreamName};
 use crate::statement::Statement;
 
+mod checkpoint;
 pub mod transitions;
+
+use checkpoint::Checkpoint;
+pub use checkpoint::beside as checkpoint_beside;
 
 /// The directory holding every repository's ledger, beside `state.json`.
 pub fn default_ledger_root() -> PathBuf {
@@ -842,6 +846,10 @@ pub struct Ledger {
     /// Where an older knives filed this fork's entries, under its registry
     /// key, when that is not where they are now.
     former: Option<PathBuf>,
+    /// Where a read keeps what it parsed for the next read, which then
+    /// parses only the entry files that are new or changed since
+    /// ([`checkpoint`]); none for a read that parses every file.
+    checkpoint: Option<PathBuf>,
 }
 
 impl Ledger {
@@ -860,12 +868,28 @@ impl Ledger {
         Self {
             path: default_ledger_path(&fork.upstream),
             former,
+            checkpoint: Some(checkpoint_beside(&default_ledger_root(), &fork.upstream)),
         }
     }
 
     /// At an exact path, for a test or for a caller with its own config home.
+    /// Every read parses every entry file, until [`Ledger::checkpointed`].
     pub const fn at(path: PathBuf) -> Self {
-        Self { path, former: None }
+        Self {
+            path,
+            former: None,
+            checkpoint: None,
+        }
+    }
+
+    /// This ledger, its reads keeping what they parse in a checkpoint at
+    /// `checkpoint` for the next read ([`checkpoint_beside`]).
+    #[must_use]
+    pub fn checkpointed(self, checkpoint: PathBuf) -> Self {
+        Self {
+            checkpoint: Some(checkpoint),
+            ..self
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -972,12 +996,22 @@ impl Ledger {
     /// other `*.md` file is a problem naming it, never read: no knives wrote
     /// it, and no sweep sends it, so no other machine would read it either.
     /// Anything else (an editor's or a sync tool's droppings, a symlink,
-    /// which a sweep never commits) is passed over. Each read parses the
-    /// whole directory — O(all history) — which is acceptable at observed
-    /// scales; chronological filenames leave a tail-read optimization open
-    /// if `KNIVES_TIMING` shows it is needed.
+    /// which a sweep never commits) is passed over.
+    ///
+    /// A ledger with a checkpoint ([`Ledger::checkpointed`]) opens each entry
+    /// file it lists, takes from the checkpoint each that is still the file
+    /// an earlier read parsed, unchanged, and reads and parses the others: an
+    /// entry file is never rewritten, so what an earlier read parsed from one
+    /// is what this read would parse. The one exception is a kept file that
+    /// opens but whose bytes can no longer be read (a disk's `EIO`): a read
+    /// without a checkpoint fails there, and one with it, which does not read
+    /// those bytes, takes what the earlier read parsed. The read then keeps
+    /// what it parsed for the next read. A ledger without one parses every
+    /// entry file, O(all history).
     pub fn read(&self) -> Result<Entries, LedgerError> {
         let listed = self.listed()?;
+        #[cfg(test)]
+        watch::seen(&watch::Seen::Listed);
         let mut read = Entries {
             problems: listed
                 .misnamed
@@ -986,16 +1020,35 @@ impl Ledger {
                 .collect(),
             ..Entries::default()
         };
-        for (path, parsed) in parse_files(listed.entries) {
-            let (entry, problem) = parsed?;
+        let mut checkpoint = self
+            .checkpoint
+            .as_deref()
+            .and_then(|checkpoint| Checkpoint::load(checkpoint, &self.path));
+        for file in &listed.entries {
+            let (entry, problem) = match checkpoint.as_mut() {
+                Some(checkpoint) => checkpoint.parsed(&file.name, &file.path)?,
+                None => parse_file(&file.path)?,
+            };
             if entry.kind == Kind::Unknown {
-                read.problems
-                    .push(LedgerError::UnknownKind { path }.to_string());
+                read.problems.push(
+                    LedgerError::UnknownKind {
+                        path: file.path.clone(),
+                    }
+                    .to_string(),
+                );
                 continue;
             }
             read.problems
                 .extend(problem.map(|problem| problem.to_string()));
             read.entries.push(entry);
+        }
+        if let (Some(path), Some(checkpoint)) = (&self.checkpoint, checkpoint) {
+            let names: HashSet<&str> = listed
+                .entries
+                .iter()
+                .map(|file| file.name.as_str())
+                .collect();
+            checkpoint.save(path, &names);
         }
         Ok(read)
     }
@@ -1009,7 +1062,13 @@ impl Ledger {
     /// read as none; [`Ledger::read`] says so. A `*.md` file not named as an
     /// entry is not one, and is not returned.
     pub fn entry_reads(&self) -> Result<Vec<EntryRead>, LedgerError> {
-        Ok(entry_reads_of(self.listed()?.entries))
+        Ok(entry_reads_of(
+            self.listed()?
+                .entries
+                .into_iter()
+                .map(|file| file.path)
+                .collect(),
+        ))
     }
 
     /// The regular `*.md` files directly in this ledger's directory, split
@@ -1042,13 +1101,17 @@ impl Ledger {
             {
                 continue;
             }
-            if dirent.file_name().to_str().is_some_and(is_entry_file_name) {
-                listed.entries.push(path);
-            } else {
-                listed.misnamed.push(path);
+            match dirent.file_name().to_str() {
+                Some(name) if is_entry_file_name(name) => listed.entries.push(EntryFile {
+                    name: name.to_owned(),
+                    path,
+                }),
+                _ => listed.misnamed.push(path),
             }
         }
-        listed.entries.sort();
+        listed
+            .entries
+            .sort_by(|one, other| one.path.cmp(&other.path));
         listed.misnamed.sort();
         Ok(listed)
     }
@@ -1058,20 +1121,114 @@ impl Ledger {
 #[derive(Debug, Default)]
 struct Listed {
     /// Each file named as [`is_entry_file_name`] says.
-    entries: Vec<PathBuf>,
+    entries: Vec<EntryFile>,
     /// Each other regular `*.md` file.
     misnamed: Vec<PathBuf>,
+}
+
+/// One entry file a listing found.
+#[derive(Debug)]
+struct EntryFile {
+    path: PathBuf,
+    /// Its name, an entry's ([`is_entry_file_name`]).
+    name: String,
+}
+
+/// What [`parse_bytes`] made of the file at `path`.
+fn parse_file(path: &Path) -> Result<Parsed, LedgerError> {
+    #[cfg(test)]
+    watch::seen(&watch::Seen::Parsing(path));
+    std::fs::read(path)
+        .map_err(|reason| LedgerError::Read {
+            path: path.to_owned(),
+            reason,
+        })
+        .and_then(|bytes| parse_bytes(path, &bytes))
+}
+
+/// What a read of a ledger does, for a test to watch, and to act on between
+/// its steps.
+#[cfg(test)]
+pub mod watch {
+    use std::cell::{Cell, RefCell};
+    use std::path::Path;
+    use std::time::{Duration, SystemTime};
+
+    /// One step of a read.
+    #[derive(Debug)]
+    pub enum Seen<'a> {
+        /// It listed the directory, and has read no entry file yet.
+        Listed,
+        /// It is about to read and parse the entry file at the path.
+        Parsing(&'a Path),
+    }
+
+    type Watcher = Box<dyn FnMut(&Seen<'_>)>;
+
+    thread_local! {
+        static WATCHER: RefCell<Option<Watcher>> = const { RefCell::new(None) };
+        static CLOCK: Cell<(Duration, Duration)> = const { Cell::new((Duration::ZERO, Duration::ZERO)) };
+    }
+
+    /// Until the guard it gives drops, `watcher` is called with each step
+    /// of each read on this thread.
+    pub fn watch(watcher: impl FnMut(&Seen<'_>) + 'static) -> Watching {
+        WATCHER.with_borrow_mut(|slot| *slot = Some(Box::new(watcher)));
+        Watching
+    }
+
+    /// Stops [`watch`]'s watcher when dropped.
+    #[derive(Debug)]
+    pub struct Watching;
+
+    impl Drop for Watching {
+        fn drop(&mut self) {
+            WATCHER.with_borrow_mut(|slot| *slot = None);
+        }
+    }
+
+    /// Tell this thread's watcher, if any, of `step`.
+    pub(super) fn seen(step: &Seen<'_>) {
+        WATCHER.with_borrow_mut(|slot| {
+            if let Some(watcher) = slot {
+                watcher(step);
+            }
+        });
+    }
+
+    /// Until the guard it gives drops, reads on this thread keep only files
+    /// that last changed `settle` before the read began.
+    ///
+    /// They take the time as `ahead` of the clock, as if every file had been
+    /// written that much earlier. Otherwise a read keeps any file that
+    /// changed before it began: a test writes a file and reads it at once.
+    pub fn settling(settle: Duration, ahead: Duration) -> Settling {
+        CLOCK.set((settle, ahead));
+        Settling
+    }
+
+    /// Ends [`settling`]'s rule when dropped.
+    #[derive(Debug)]
+    pub struct Settling;
+
+    impl Drop for Settling {
+        fn drop(&mut self) {
+            CLOCK.set((Duration::ZERO, Duration::ZERO));
+        }
+    }
+
+    /// When a read on this thread begins, and how long before that a file it
+    /// keeps must have last changed ([`settling`]).
+    pub fn clock() -> (SystemTime, Duration) {
+        let (settle, ahead) = CLOCK.get();
+        (SystemTime::now() + ahead, settle)
+    }
 }
 
 /// Each of `files`, in order, beside what [`parse_bytes`] made of it.
 fn parse_files(files: Vec<PathBuf>) -> impl Iterator<Item = ParsedFile> {
     files.into_iter().map(|path| {
-        let parsed = std::fs::read(&path)
-            .map_err(|reason| LedgerError::Read {
-                path: path.clone(),
-                reason,
-            })
-            .and_then(|bytes| parse_bytes(&path, &bytes));
+        let parsed = parse_file(&path);
         (path, parsed)
     })
 }

@@ -48,8 +48,10 @@ jiff = "0.2"
 # Git and its helpers (`git-remote-https`, `ssh`) get time to clean up before
 # a forced stop. `Child::kill` would leave helpers holding the output pipes.
 # `system` for `uname`: the hostname used by jj's `--when.hostnames` scopes.
+# `fs` to open a ledger checkpoint without following a symlink or waiting on a
+# FIFO (`src/ledger/checkpoint.rs`), as tempfile already does.
 # rustix is already in the tree through jj-lib and tempfile.
-rustix = { version = "1", features = ["process", "system"] }
+rustix = { version = "1", features = ["fs", "process", "system"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # SHA-256, for the name a machine joining a ledger in a harness session takes
