@@ -1587,4 +1587,83 @@ mod tests {
         assert_eq!(renamed.added(), &BTreeSet::from([refused]));
         assert_eq!(renamed.previous(), None);
     }
+
+    /// `peers` machines' refs, as a fetch from `origin` leaves them: each
+    /// carries one entry of its own, in the object store and not in the
+    /// ledger root.
+    fn fetched_peers(repository: &Repository, peers: usize) {
+        for peer in 0..peers {
+            let entry = written(
+                repository,
+                &format!("20261116T090000.{peer:09}Z-{peer:04x}.md"),
+            );
+            let blobs = hash_objects(repository, [entry.as_path()], true).unwrap();
+            std::fs::remove_file(repository.work_tree().join(&entry)).unwrap();
+            let tree =
+                write_tree(repository, Vec::new(), std::iter::once(entry).zip(blobs)).unwrap();
+            let machine = format!("machine-{peer}");
+            let commit = commit_tree(repository, &machine, &tree, None).unwrap();
+            record_sent(repository, "origin", &machine, &commit).unwrap();
+        }
+    }
+
+    /// How many git commands `read` starts, as `GIT_TRACE` logs each one
+    /// in `log`.
+    fn git_commands_started(
+        environment: &crate::config::test_support::EnvironmentGuard,
+        log: &Path,
+        read: impl FnOnce(),
+    ) -> usize {
+        environment.set("GIT_TRACE", log.to_str().unwrap());
+        read();
+        environment.remove("GIT_TRACE");
+        let traced = std::fs::read_to_string(log).unwrap_or_default();
+        std::fs::remove_file(log).ok();
+        traced
+            .lines()
+            .filter(|line| line.contains("trace: built-in: git "))
+            .count()
+    }
+
+    #[test]
+    fn a_sweep_reads_the_trees_of_every_machine_in_as_many_git_commands_whatever_their_number() {
+        let _lock = crate::config::test_support::environment_lock();
+        let environment = crate::config::test_support::EnvironmentGuard::capture(&["GIT_TRACE"]);
+        environment.remove("GIT_TRACE");
+        // Given: a ledger with one peer machine, and one with eight, each
+        // ledger also holding an entry this machine sent.
+        let started = [1, 8].map(|peers| {
+            let dir = tempfile::tempdir().unwrap();
+            let repository = ledger_repository(dir.path());
+            written(&repository, "20261116T080000.000000000Z-0000.md");
+            let own = committed(&repository, "machine-own");
+            record_sent(&repository, "origin", "machine-own", &own).unwrap();
+            fetched_peers(&repository, peers);
+            let log = dir.path().join("git.log");
+
+            // When: a sweep reads what it would commit, writes in what the
+            // peers carry, and a report reads what the remote lacks.
+            let pending = git_commands_started(&environment, &log, || {
+                let pending = pending(&repository, "machine-own").unwrap();
+                assert!(pending.added().is_empty(), "{:?}", pending.added());
+            });
+            let materialised = git_commands_started(&environment, &log, || {
+                let refs = fetched(&repository, "origin").unwrap();
+                let done = materialise(&repository, &refs).unwrap();
+                assert_eq!(done.written + done.unreadable.len(), peers, "{done:?}");
+                assert!(done.conflicts.is_empty(), "{done:?}");
+            });
+            let unsent = git_commands_started(&environment, &log, || {
+                assert_eq!(unsent(&repository, "origin").unwrap(), BTreeSet::new());
+            });
+            [pending, materialised, unsent]
+        });
+
+        // Then: each starts as many git commands for eight peers as for
+        // one: the trees are read through one command, not one per machine.
+        assert_eq!(
+            started[0], started[1],
+            "git commands started by pending, materialise and unsent, with one peer and with eight"
+        );
+    }
 }
