@@ -452,6 +452,7 @@ mod tests {
             why: "port the parser".to_owned(),
             started: "2026-11-16T08:00:00Z".to_owned(),
             place: Some("box-one 4026531836".to_owned()),
+            boot: None,
             machine: machine.to_owned(),
         }
     }

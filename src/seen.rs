@@ -399,6 +399,7 @@ mod tests {
             started: started.to_owned(),
             files: Vec::new(),
             place: None,
+            boot: None,
             machine: None,
             ledger_commit: None,
         }

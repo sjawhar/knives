@@ -64,6 +64,14 @@ pub struct Claim {
     /// workspace is still in use. Absent on claims taken before it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<String>,
+    /// The kernel boot the claim was taken in or its workspace rebuilt in
+    /// ([`crate::liveness::this_boot`]), beside its place. A PID namespace
+    /// ends with its boot, so a claim taken on this host in a boot that has
+    /// ended has no process left to see ([`crate::liveness::taken`]). Absent
+    /// on claims taken before it was recorded, and where the boot could not
+    /// be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<String>,
     /// The `knives.machine` of the ledger git directory that took the claim
     /// or rebuilt its missing workspace, on a fork that shares its ledger;
     /// absent on a claim this machine keeps to itself.
@@ -493,6 +501,7 @@ impl Store {
             started: jiff::Timestamp::now().to_string(),
             files: Vec::new(),
             place: Some(crate::liveness::this_place()),
+            boot: crate::liveness::this_boot(),
             machine: None,
             ledger_commit: None,
         };
@@ -1318,6 +1327,7 @@ mod tests {
         assert_eq!(restated.why, "finish the port");
         assert_eq!(restated.started, taken.started);
         assert_eq!(restated.place, taken.place);
+        assert_eq!(restated.boot, taken.boot);
         assert_eq!(subject.claims(None), vec![&restated]);
     }
 
@@ -1362,6 +1372,7 @@ mod tests {
             kind: OwnerKind::HarnessSession,
             started: "2026-11-16T08:00:00Z".to_owned(),
             place: Some("box-two 4026531836".to_owned()),
+            boot: Some("6c1d2a5e-3f0b-4f7e-9a51-2d8e4b7c9f10".to_owned()),
             machine: Some("machine-two".to_owned()),
             ledger_commit: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
             ..local

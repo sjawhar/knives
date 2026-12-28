@@ -74,6 +74,7 @@ fn notice_claim(repo: &str, branch: &str, owner: &str, why: &str) -> Claim {
         started: "2026-08-02T00:00:00Z".to_owned(),
         files: vec![],
         place: None,
+        boot: None,
         machine: None,
         ledger_commit: None,
     }

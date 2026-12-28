@@ -43,6 +43,7 @@ use crate::ledger::{
 };
 use crate::ledger_git::{ClaimError, ClaimRecord, ClaimRef, HeldClaim};
 use crate::ledger_sweep::{self, ClaimOutcome, LedgerFailure, NotApplied, SharedFork};
+use crate::liveness::Taken;
 use crate::release_model::newest_release;
 use crate::seen;
 use crate::store::{BranchLock, Claim, ForkLock, Store, default_state_path};
@@ -401,8 +402,10 @@ fn refuse_claim(
 /// live, and the only evidence of that on this machine is a process inside
 /// the workspace. [`crate::liveness::live_users`] sees what this process can
 /// see, so its silence proves nothing about a claim taken in another PID
-/// namespace, and the lines say which case this is rather than leaving the
-/// reader to compare two places by eye.
+/// namespace, unless that namespace was on this host in a boot that has
+/// ended, and ended with it ([`crate::liveness::taken`]). The lines say
+/// which case this is rather than leaving the reader to compare two places
+/// by eye.
 ///
 /// A process line is another party's text: the command comes from the
 /// `/proc/<pid>/cmdline` of a process this caller did not start, or its
@@ -444,26 +447,37 @@ fn claim_evidence(claim: &crate::store::Claim, workspace: &Path) -> String {
                 .map(|user| format!("  {}", crate::ledger::inline_human_text(&user.to_string()))),
         );
     }
-    let here = crate::liveness::this_place();
-    let taken_here = claim.place.as_deref() == Some(here.as_str());
-    lines.push(match claim.place.as_deref() {
-        Some(_) if taken_here => "the claim was taken in this place".to_owned(),
-        Some(place) => format!(
+    let taken = claim
+        .place
+        .as_deref()
+        .map(|place| (place, crate::liveness::taken(place, claim.boot.as_deref())));
+    lines.push(match taken {
+        Some((_, Taken::Here)) => "the claim was taken in this place".to_owned(),
+        Some((place, Taken::EndedBoot)) => format!(
+            "the claim was taken in {} during boot {}, which has ended",
+            crate::ledger::inline_human_text(place),
+            crate::ledger::inline_human_text(claim.boot.as_deref().unwrap_or_default()),
+        ),
+        Some((place, Taken::Elsewhere)) => format!(
             "the claim was taken in another place, {}",
             crate::ledger::inline_human_text(place)
         ),
         None => "the claim records no place".to_owned(),
     });
     lines.push(
-        match (users.is_empty(), taken_here) {
+        match (users.is_empty(), taken.map(|(_, taken)| taken)) {
             (false, _) => {
                 "a process named above is evidence that the work in the workspace is live"
             }
-            (true, true) => {
+            (true, Some(Taken::Here)) => {
                 "the list was read in the place the claim was taken, so nothing this machine can \
                  see is working in the workspace"
             }
-            (true, false) => {
+            (true, Some(Taken::EndedBoot)) => {
+                "every process of the boot the claim was taken in ended with it, and nothing this \
+                 machine can see is working in the workspace"
+            }
+            (true, Some(Taken::Elsewhere) | None) => {
                 "an empty list is evidence of nothing here, because this machine cannot see the \
                  processes of another host or agent box"
             }
@@ -1181,12 +1195,13 @@ fn record_of(claim: &Claim, here: &str) -> ClaimRecord {
         why: claim.why.clone(),
         started: claim.started.clone(),
         place: claim.place.clone(),
+        boot: claim.boot.clone(),
         machine: claimed_on(claim, here).to_owned(),
     }
 }
 
-/// A claim of the branch for the caller, taken now, in this place and on
-/// this machine, for `reason`.
+/// A claim of the branch for the caller, taken now, in this place during
+/// this boot and on this machine, for `reason`.
 fn new_record(context: &StartContext<'_>, on: &OnLedger<'_>, reason: &str) -> ClaimRecord {
     ClaimRecord {
         repo: context.fork.upstream.to_string(),
@@ -1196,6 +1211,7 @@ fn new_record(context: &StartContext<'_>, on: &OnLedger<'_>, reason: &str) -> Cl
         why: reason.to_owned(),
         started: jiff::Timestamp::now().to_string(),
         place: Some(crate::liveness::this_place()),
+        boot: crate::liveness::this_boot(),
         machine: on.machine().to_owned(),
     }
 }
@@ -1839,6 +1855,7 @@ fn rebuild_shared(
         .prepare_workspace_forget(&context.workspace, &context.destination)?;
     let mut record = record_of(held, on.machine());
     record.place = Some(crate::liveness::this_place());
+    record.boot = crate::liveness::this_boot();
     on.machine().clone_into(&mut record.machine);
     if let Some(why) = context.why {
         why.clone_into(&mut record.why);
@@ -2282,6 +2299,7 @@ mod tests {
             started: "2026-11-16T08:00:00Z".into(),
             files: Vec::new(),
             place: Some("box-one 4026531836".into()),
+            boot: None,
             machine: Some("machine-one".into()),
             ledger_commit: Some("0123456789abcdef0123456789abcdef01234567".into()),
         }

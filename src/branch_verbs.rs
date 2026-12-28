@@ -37,6 +37,7 @@ use knives::ledger::{
 };
 use knives::ledger_git::{ClaimError, ClaimRef, HeldClaim};
 use knives::ledger_sweep::{self, ClaimOutcome, NotApplied, SharedFork};
+use knives::liveness::Taken;
 use knives::seen::LastSeen;
 use knives::statement::{Statement, StatementKind};
 use knives::store::{BranchLock, Claim, ForkLock, Store, default_state_path};
@@ -119,7 +120,9 @@ enum FinishClaimGate {
 /// than being read a second time.
 #[derive(Default)]
 struct Released {
-    /// The prose a forced release carries; absent when nothing forced it.
+    /// The prose a release carries in place of the plain `claim released`:
+    /// what forced it, or why a claim taken in another place needed no force
+    /// ([`place_gate`]); absent when neither applies.
     text: Option<String>,
     /// The holder this release displaced, where another owner name held the
     /// claim.
@@ -852,10 +855,12 @@ fn joined(first: Option<String>, second: Option<String>) -> Option<String> {
 }
 
 /// The prose the one entry a `finish` writes carries, or nothing when it has
-/// nothing to record: what forced the finish, what the branch was superseded
-/// by, whether a claim was released at all, and the reason `why` where no
-/// claim was released ([`release_event`]). Forced prose already ends with
-/// the reason that forced it.
+/// nothing to record: what forced the finish, or why its release needed no
+/// force ([`Released::text`]), what the branch was superseded by, whether a
+/// claim was released at all, and the reason `why` where no claim was
+/// released ([`release_event`]). Forced prose already ends with the reason
+/// that forced it; the release of a claim taken in a boot that has ended
+/// carries `why` as the released claim's own field.
 fn finish_provenance(
     forced: Option<&str>,
     had: bool,
@@ -1650,6 +1655,12 @@ fn claim_ended<'a>(
 /// another box is the case: the identity matches and the claim cannot tell
 /// them apart. Refused without `--force`; a forced finish records the reason.
 ///
+/// A place on this host in a boot that has ended is not such a place: its
+/// PID namespace, and every process in it, ended with that boot
+/// ([`knives::liveness::taken`]). A session whose pod was made again after
+/// a restart finishes the claims it took before the restart without
+/// `--force`, and the release says why it needed none.
+///
 /// The owner and the place are the text of whatever session took the claim,
 /// held in a state file every session of this machine reads, so the refusal
 /// prints both escaped ([`inline_human_text`]): raw, that session would
@@ -1661,31 +1672,43 @@ fn place_gate(
     lease: Option<CommitId>,
 ) -> FinishClaimGate {
     let here = knives::liveness::this_place();
-    let Some(taken) = claim.place.as_deref().filter(|taken| *taken != here) else {
+    let Some(taken) = claim.place.as_deref() else {
         return FinishClaimGate::Continue(Released {
             on_ledger: lease,
             ..Released::default()
         });
     };
-    if let Some(why) = options.why.filter(|_| options.force) {
-        return FinishClaimGate::Continue(Released {
-            text: Some(format!(
+    let text = match knives::liveness::taken(taken, claim.boot.as_deref()) {
+        Taken::Here => None,
+        Taken::EndedBoot => Some(format!(
+            "claim released; it was taken in {taken} during boot {}, which has ended: this host \
+             now runs boot {}",
+            claim.boot.as_deref().unwrap_or_default(),
+            knives::liveness::this_boot().unwrap_or_default(),
+        )),
+        Taken::Elsewhere => {
+            let Some(why) = options.why.filter(|_| options.force) else {
+                eprintln!(
+                    "{} was claimed by {} in {}; this finish runs in {here}, which cannot see \
+                     whether a process there still works in the workspace\nuse `knives finish {} \
+                     --force --why \"…\"` once nothing there uses it",
+                    claim.key(),
+                    inline_human_text(&claim.owner),
+                    inline_human_text(taken),
+                    knives::ledger::shell_word(target.branch.as_str()),
+                );
+                return FinishClaimGate::Refuse(Exit::Usage);
+            };
+            Some(format!(
                 "finished by force from {here}, not {taken} where the claim was taken: {why}"
-            )),
-            on_ledger: lease,
-            ..Released::default()
-        });
-    }
-    eprintln!(
-        "{} was claimed by {} in {}; this finish runs in {here}, which cannot see whether a \
-         process there still works in the workspace\nuse `knives finish {} --force --why \"…\"` \
-         once nothing there uses it",
-        claim.key(),
-        inline_human_text(&claim.owner),
-        inline_human_text(taken),
-        knives::ledger::shell_word(target.branch.as_str()),
-    );
-    FinishClaimGate::Refuse(Exit::Usage)
+            ))
+        }
+    };
+    FinishClaimGate::Continue(Released {
+        text,
+        on_ledger: lease,
+        ..Released::default()
+    })
 }
 
 /// Pull `fork`'s ledger before a write built from what it states, and say
@@ -2004,6 +2027,7 @@ mod tests {
             started: "2026-11-16T08:00:00Z".into(),
             files: Vec::new(),
             place: Some("box-one 4026531836".into()),
+            boot: None,
             machine: Some("machine-one".into()),
             ledger_commit: Some("0123456789abcdef0123456789abcdef01234567".into()),
         }

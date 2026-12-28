@@ -408,7 +408,7 @@ pub enum Command {
     /// An ordinary start whose non-anonymous owner name and kind match the
     /// shared claim rebuilds a genuinely missing workspace on the member's
     /// intended source. It records a resume, not a takeover, and updates the
-    /// claim's place and machine.
+    /// claim's place, boot and machine.
     /// Existing-workspace and local-only resumes keep their original location.
     /// An occupied or unreadable destination is not a missing workspace.
     ///
@@ -486,10 +486,14 @@ pub enum Command {
     /// `finish` also refuses while another process on this machine has its working
     /// directory or an open file in the workspace, when the claim was taken on
     /// another host or agent box, whose processes it cannot see, and when another
-    /// identity holds the claim. A caller whose own claim another owner took or
-    /// released is told who did it and sent to `start`, never to `finish --force`,
-    /// which would release the live claim of whoever holds the branch now. A forced
-    /// release over another owner's claim leaves that workspace as it is.
+    /// identity holds the claim. A claim taken on this host in a boot that has
+    /// ended, which it records, is not refused for its place: every process of
+    /// that boot ended with it, so a pod made again after a restart finishes the
+    /// claims it took before the restart. A caller whose own claim another owner
+    /// took or released is told who did it and sent to `start`, never to
+    /// `finish --force`, which would release the live claim of whoever holds the
+    /// branch now. A forced release over another owner's claim leaves that
+    /// workspace as it is.
     ///
     /// On a fork whose `repos.toml` entry names a `ledger`, the claim `finish` hands
     /// back is the one on that ledger's remote, read before `finish` decides. When
@@ -515,7 +519,8 @@ pub enum Command {
         no_cleanup: bool,
         /// Release a claim held by another identity, finish a workspace another
         /// process still uses, or finish a claim taken on another host or agent
-        /// box. Requires a durable reason.
+        /// box (one taken on this host in a boot that has ended needs none).
+        /// Requires a durable reason.
         #[arg(long, requires = "why")]
         force: bool,
         /// Why you are finishing. The ledger records it every time: as the

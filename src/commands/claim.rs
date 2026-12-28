@@ -526,6 +526,7 @@ pub fn copy_of(target: &BranchTarget, commit: &CommitId, record: ClaimRecord) ->
         started: record.started,
         files: Vec::new(),
         place: record.place,
+        boot: record.boot,
         machine: Some(record.machine),
         ledger_commit: Some(commit.as_str().to_owned()),
     }
@@ -680,6 +681,7 @@ mod tests {
             started: "2026-01-01T00:00:00Z".into(),
             files: Vec::new(),
             place: None,
+            boot: None,
             machine: None,
             ledger_commit: None,
         }

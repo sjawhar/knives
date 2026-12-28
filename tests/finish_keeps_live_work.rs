@@ -2,6 +2,7 @@
 //! forgetting or removing it, and refuses while something may still be working
 //! there — another process on this machine inside the workspace, or a claim
 //! taken in a place (another host or agent box) whose processes it cannot see.
+//! A place on this host in a boot that has ended is not one: nothing of it runs.
 
 #![allow(
     clippy::expect_used,
