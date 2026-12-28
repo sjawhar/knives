@@ -375,6 +375,14 @@ pub enum GitError {
         invocation: String,
         expected: &'static str,
     },
+    /// A git conversation ([`run::converse`]) answered a request with what
+    /// it could not read: the request and the answer, in `detail`.
+    #[error("{invocation} did not answer with {expected}: {detail}")]
+    Answer {
+        invocation: String,
+        expected: &'static str,
+        detail: String,
+    },
     #[error("reading {path}: {source}")]
     Read {
         path: PathBuf,
@@ -1694,6 +1702,17 @@ mod tests {
             kinds(&started[1]),
             "git commands started by materialise, pending and unsent, with one peer and with eight"
         );
+        // And each reads the trees in one batch beside its other commands:
+        // one command more, of any kind, fails this.
+        assert_eq!(
+            kinds(&started[1]),
+            [
+                vec!["for-each-ref", "cat-file", "hash-object", "cat-file"],
+                vec!["for-each-ref", "cat-file"],
+                vec!["for-each-ref", "cat-file"],
+            ],
+            "{started:?}"
+        );
         assert!(
             started
                 .iter()
@@ -1885,6 +1904,43 @@ mod tests {
             assert!(trees_items(&repository, [&modeless]).is_err(), "{format}");
             let named = CommitId::new(format!("{}\n{}", good.as_str(), good.as_str()));
             assert!(trees_items(&repository, [&named]).is_err(), "{format}");
+            // An abbreviation git would resolve, and in a SHA-256 store a
+            // 40-digit one, is not a full object id of the store.
+            let abbreviated = CommitId::new(good.as_str()[..12].to_owned());
+            assert!(
+                trees_items(&repository, [&abbreviated]).is_err(),
+                "{format}"
+            );
+            if format == "sha256" {
+                let short = CommitId::new(good.as_str()[..40].to_owned());
+                let error = trees_items(&repository, [&short]).unwrap_err().to_string();
+                assert!(error.contains("not a full object id"), "{error}");
+            }
+            // A missing commit's error names it and what git answered.
+            let error = trees_items(&repository, [&absent]).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("{}^{{tree}}: git answered `", absent.as_str())),
+                "{error}"
+            );
         }
+    }
+
+    #[test]
+    fn a_tree_whose_header_claims_more_than_git_sends_fails_the_read_without_taking_it_all() {
+        let _lock = crate::config::test_support::environment_lock();
+        // Given: an answer whose header claims a tree of 1 GiB, and none of
+        // its bytes.
+        let id = "1".repeat(40);
+        let answer = format!("{id} tree 1073741824\n");
+        // When: it is read as a tree.
+        let read = tree::asked_tree_for_test(answer.as_bytes(), &id);
+        // Then: the read fails, naming the object, and took no gigabyte.
+        let error = read.unwrap_err();
+        assert!(
+            error.contains(&id) && error.contains("ended short"),
+            "{error}"
+        );
+        let huge = format!("{id} tree {}\n", u64::MAX);
+        assert!(tree::asked_tree_for_test(huge.as_bytes(), &id).is_err());
     }
 }

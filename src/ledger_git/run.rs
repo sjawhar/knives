@@ -295,40 +295,44 @@ pub(super) fn run_with_input(command: &mut Command, input: &[u8]) -> Result<Vec<
 
 /// Run `command`, a git that answers each request written to its stdin
 /// before it reads the next (`cat-file --batch`), with `talk` holding the
-/// conversation: it writes each request, reads the answer, and gives
-/// `None` for an answer it cannot read. `expected` says what it reads, for
-/// that error.
+/// conversation: it writes each request, reads the answer, and gives what
+/// it asked and git answered where it cannot read an answer. `expected`
+/// says what it reads, for that error.
 ///
 /// stderr is read from its own thread, so a git that says much there never
 /// waits on a reader that is waiting on it. Once `talk` returns, both pipes
 /// are closed before git is waited on: git ends at the end of its input,
 /// and an answer left unread ends it rather than leaving it waiting to
-/// write. Where git failed and said why, its own error is the one returned.
+/// write. Where git failed, its own error is the one returned, or its exit
+/// status where it said nothing. git is waited on whatever `talk` does, a
+/// panic too.
 pub(super) fn converse<T>(
     command: &mut Command,
     expected: &'static str,
-    talk: impl FnOnce(&mut dyn Write, &mut dyn BufRead) -> Option<T>,
+    talk: impl FnOnce(&mut dyn Write, &mut dyn BufRead) -> Result<T, String>,
 ) -> Result<T, GitError> {
     let failed_to_run = |command: &Command| {
         let invocation = invocation(command);
         move |source| GitError::Run { invocation, source }
     };
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(failed_to_run(command))?;
-    let stdin = child.stdin.take();
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+    let mut child = Reaped(
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(failed_to_run(command))?,
+    );
+    let stdin = child.0.stdin.take();
+    let stdout = child.0.stdout.take();
+    let stderr = child.0.stderr.take();
     let (answer, status, said) = std::thread::scope(|scope| {
         let drained = scope.spawn(move || read_pipe(stderr));
         let answer = match (stdin, stdout) {
-            (Some(mut stdin), Some(stdout)) => talk(&mut stdin, &mut BufReader::new(stdout)),
+            (Some(mut stdin), Some(stdout)) => Some(talk(&mut stdin, &mut BufReader::new(stdout))),
             _ => None,
         };
-        let status = child.wait();
+        let status = child.0.wait();
         let said = drained
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
@@ -337,13 +341,38 @@ pub(super) fn converse<T>(
     let status = status.map_err(failed_to_run(command))?;
     let said = said.map_err(failed_to_run(command))?;
     let said = String::from_utf8_lossy(&said).trim().to_owned();
-    match answer {
-        Some(answer) if status.success() => Ok(answer),
-        _ if !status.success() && !said.is_empty() => Err(GitError::Failed {
+    if !status.success() {
+        return Err(GitError::Failed {
             invocation: invocation(command),
-            stderr: said,
+            stderr: if said.is_empty() {
+                format!("it ended with {status} and said nothing")
+            } else {
+                said
+            },
+        });
+    }
+    match answer {
+        Some(Ok(answer)) => Ok(answer),
+        Some(Err(detail)) => Err(GitError::Answer {
+            invocation: invocation(command),
+            expected,
+            detail,
         }),
-        _ => Err(output_error(command, expected)),
+        None => Err(output_error(command, expected)),
+    }
+}
+
+/// A child process that is waited on when this goes, so that one left by an
+/// unwinding conversation ([`converse`]) does not stay a zombie. One waited
+/// on already is not signalled.
+struct Reaped(std::process::Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+        }
+        let _ = self.0.wait();
     }
 }
 
@@ -538,6 +567,27 @@ mod tests {
                 .try_exists()
                 .expect("check for the helper's deferred write"),
             "a same-group helper survived the watchdog after both output pipes closed"
+        );
+    }
+
+    #[test]
+    fn a_child_left_by_an_unwinding_conversation_is_reaped() {
+        // Given: a running child, held as a conversation holds its git.
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        // When: what holds it unwinds.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = super::Reaped(child);
+            panic!("the conversation broke");
+        }));
+        // Then: the child is gone, not left a zombie.
+        assert!(unwound.is_err());
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "process {pid} is still there"
         );
     }
 }

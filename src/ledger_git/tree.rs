@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read as _, Write};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -357,8 +357,11 @@ pub(super) fn references(
 /// names and its own joined by `/`, and each mode as git reads one
 /// ([`Mode::read`]). A commit that is not a full object id, a missing
 /// commit or subtree, a tree git cannot read, and a tree nested deeper than
-/// [`DEEPEST`] fail the whole read. git replaces no object here and fetches
-/// none it lacks: what the store holds is what is listed.
+/// [`DEEPEST`] fail the whole read, the error naming the object asked and
+/// what git answered. git replaces no object here, and from git 2.44, which
+/// reads `GIT_NO_LAZY_FETCH`, fetches none it lacks: what the store holds is
+/// what is listed. Unlike `ls-tree`, the walk does not read
+/// `core.maxTreeDepth`: [`DEEPEST`] is its bound.
 pub(super) fn trees_items<'c>(
     repository: &Repository,
     commits: impl IntoIterator<Item = &'c CommitId>,
@@ -399,9 +402,17 @@ fn listed(
     requests: &mut dyn Write,
     answers: &mut dyn BufRead,
     commit: &CommitId,
-) -> Option<Vec<TreeItem>> {
+) -> Result<Vec<TreeItem>, String> {
     let mut items = Vec::new();
-    let root = asked_tree(requests, answers, &format!("{}^{{tree}}", commit.as_str()))?;
+    let (tree, root) = asked_tree(requests, answers, &format!("{}^{{tree}}", commit.as_str()))?;
+    // A shorter id names an object all the same, an abbreviation git
+    // resolves: only one as long as its tree's is a full id of this store.
+    if tree.as_str().len() != commit.as_str().len() {
+        return Err(format!(
+            "{}: not a full object id in this repository's object format",
+            commit.as_str()
+        ));
+    }
     // Each tree being listed, the innermost last: its path, and its entries
     // not listed yet.
     let mut open = vec![(Vec::new(), root.into_iter())];
@@ -417,9 +428,12 @@ fn listed(
         path.extend_from_slice(&entry.name);
         if entry.mode == Mode::Tree {
             if open.len() >= DEEPEST {
-                return None;
+                return Err(format!(
+                    "{}: a tree nested deeper than {DEEPEST} trees",
+                    commit.as_str()
+                ));
             }
-            let held = asked_tree(requests, answers, entry.oid.as_str())?;
+            let (_, held) = asked_tree(requests, answers, entry.oid.as_str())?;
             open.push((path.clone(), held.into_iter()));
         }
         items.push(TreeItem {
@@ -428,7 +442,15 @@ fn listed(
             oid: entry.oid,
         });
     }
-    Some(items)
+    Ok(items)
+}
+
+/// [`asked_tree`] of `answer`, a `cat-file --batch` reply, for `name`.
+#[cfg(test)]
+pub(super) fn asked_tree_for_test(answer: &[u8], name: &str) -> Result<usize, String> {
+    let mut requests = Vec::new();
+    asked_tree(&mut requests, &mut std::io::Cursor::new(answer), name)
+        .map(|(_, entries)| entries.len())
 }
 
 /// The most trees one listing nests, its root included. A ledger's tree is
@@ -444,31 +466,57 @@ struct Entry {
 }
 
 /// The entries of the tree `name` (an object name `cat-file` reads) names,
-/// asked of a running `cat-file --batch`: `None` where its answer is not a
-/// tree, or not one git could have written.
+/// asked of a running `cat-file --batch`, with the tree's id. The error
+/// names `name` and what git answered where its answer is not a tree, or
+/// not one git could have written.
 fn asked_tree(
     requests: &mut dyn Write,
     answers: &mut dyn BufRead,
     name: &str,
-) -> Option<Vec<Entry>> {
-    requests.write_all(format!("{name}\n").as_bytes()).ok()?;
+) -> Result<(ObjectId, Vec<Entry>), String> {
+    let unread = |what: &str| format!("{name}: {what}");
+    requests
+        .write_all(format!("{name}\n").as_bytes())
+        .map_err(|error| unread(&format!("could not ask: {error}")))?;
     let mut header = Vec::new();
-    answers.read_until(b'\n', &mut header).ok()?;
-    let header = std::str::from_utf8(header.strip_suffix(b"\n")?).ok()?;
+    answers
+        .read_until(b'\n', &mut header)
+        .map_err(|error| unread(&format!("could not read the answer: {error}")))?;
+    let said = String::from_utf8_lossy(&header).trim_end().to_owned();
+    let not_a_tree = || unread(&format!("git answered `{said}`, not a tree"));
+    let header = std::str::from_utf8(header.strip_suffix(b"\n").ok_or_else(not_a_tree)?)
+        .map_err(|_| not_a_tree())?;
     let mut fields = header.split(' ');
-    let (id, kind, size) = (fields.next()?, fields.next()?, fields.next()?);
-    let id = ObjectId::parse(id)?;
-    if kind != "tree" || fields.next().is_some() {
-        return None;
-    }
-    let mut body = vec![0; size.parse().ok()?];
-    answers.read_exact(&mut body).ok()?;
+    let (Some(id), Some("tree"), Some(size), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return Err(not_a_tree());
+    };
+    let id = ObjectId::parse(id).ok_or_else(not_a_tree)?;
+    let size: u64 = size.parse().map_err(|_| not_a_tree())?;
+    // Read as it arrives, never allocated from the header first: a header
+    // that claims more than git sends ends this read, not this process.
+    let mut body = Vec::new();
+    (&mut *answers)
+        .take(size)
+        .read_to_end(&mut body)
+        .map_err(|error| unread(&format!("could not read the tree: {error}")))?;
     let mut newline = [0];
-    answers.read_exact(&mut newline).ok()?;
-    if newline != *b"\n" {
-        return None;
+    if u64::try_from(body.len()).ok() != Some(size)
+        || answers.read_exact(&mut newline).is_err()
+        || newline != *b"\n"
+    {
+        return Err(unread(&format!(
+            "the tree git began, `{said}`, ended short"
+        )));
     }
-    tree_entries(&body, id.as_str().len() / 2)
+    let entries = tree_entries(&body, id.as_str().len() / 2).ok_or_else(|| {
+        unread(&format!(
+            "tree {} is not one git could have written",
+            id.as_str()
+        ))
+    })?;
+    Ok((id, entries))
 }
 
 /// The entries of a tree object's `body`, each `<mode> <name>\0<id>` with
