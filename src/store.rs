@@ -94,6 +94,30 @@ impl Claim {
     pub fn key(&self) -> String {
         format!("{}/{}", self.repo, self.branch)
     }
+
+    /// Where this claim was taken, seen from this process
+    /// ([`crate::liveness::taken`]), judged through the ledger git
+    /// directory `machine` where the fork shares its ledger: a claim another
+    /// machine took is on this host only where its host name is this one's.
+    /// `None` for a claim that records no place.
+    pub fn taken(&self, machine: Option<&str>) -> Option<crate::liveness::Taken> {
+        let place = self.place.as_deref()?;
+        let same_machine = match (self.machine.as_deref(), machine) {
+            (Some(theirs), Some(ours)) => theirs == ours,
+            _ => true,
+        };
+        Some(crate::liveness::taken(
+            place,
+            self.boot.as_deref(),
+            same_machine,
+        ))
+    }
+
+    /// Whether this claim was taken on this host in a boot that has ended
+    /// ([`Self::taken`]).
+    pub fn in_ended_boot(&self, machine: Option<&str>) -> bool {
+        self.taken(machine) == Some(crate::liveness::Taken::EndedBoot)
+    }
 }
 
 /// On-disk shape.
@@ -532,6 +556,19 @@ impl Store {
         let key = target.key();
         let mut record = self.state.claims.get(&key)?.clone();
         why.clone_into(&mut record.why);
+        self.set_claim(key, Some(record.clone()));
+        Some(record)
+    }
+
+    /// Move the claim of `target` to this place and boot: its holder took
+    /// its workspace up again here after the boot the claim was taken in
+    /// ended. Left in the ended boot, it would let a finish of the same
+    /// holder from another place release it while work goes on here.
+    pub fn relocate_claim(&mut self, target: &BranchTarget) -> Option<Claim> {
+        let key = target.key();
+        let mut record = self.state.claims.get(&key)?.clone();
+        record.place = Some(crate::liveness::this_place());
+        record.boot = crate::liveness::this_boot();
         self.set_claim(key, Some(record.clone()));
         Some(record)
     }

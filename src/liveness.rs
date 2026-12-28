@@ -187,21 +187,41 @@ pub enum Taken {
     Elsewhere,
 }
 
-/// Where a claim taken in `place` ([`this_place`]), during `boot`
-/// ([`this_boot`]) where it records one, was taken, seen from this process.
-pub fn taken(place: &str, boot: Option<&str>) -> Taken {
-    taken_from(place, boot, &this_place(), this_boot().as_deref())
+/// Where a claim taken in `place` during `boot` was taken, seen from this
+/// process.
+///
+/// `place` is a [`this_place`], and `boot` a [`this_boot`] where the claim
+/// records one. `same_machine` says whether the claim was taken by the
+/// ledger git directory this process reads it through, or kept in this
+/// config home's own state file.
+pub fn taken(place: &str, boot: Option<&str>, same_machine: bool) -> Taken {
+    taken_from(
+        (place, boot),
+        (&this_place(), this_boot().as_deref()),
+        same_machine,
+    )
 }
 
-/// [`taken`], seen from the place `here` during the boot `now`.
+/// [`taken`] for a claim taken in `(place, boot)`, seen from the place and
+/// boot `(here, now)`.
 ///
 /// A boot other than `now` on this host is one that has ended: a host runs
-/// one boot at a time. The host is the one its host name names
-/// ([`same_host`]). Another host's boot, and a boot either side does not
-/// record, say nothing: the claim is taken where it is taken.
-fn taken_from(place: &str, boot: Option<&str>, here: &str, now: Option<&str>) -> Taken {
+/// one boot at a time. The host is the one its host name names, letter case
+/// aside. A host that gives its name in full in one boot and by its first
+/// label in the next (INFRA-5936) is the same host only where the same
+/// machine took the claim: two hosts can be named that way at once.
+/// Another host's boot, and a boot either side does not record, say
+/// nothing: the claim is taken where it is taken.
+fn taken_from(
+    (place, boot): (&str, Option<&str>),
+    (here, now): (&str, Option<&str>),
+    same_machine: bool,
+) -> Taken {
     let ended = matches!((boot, now), (Some(boot), Some(now)) if !boot.is_empty() && boot != now);
-    if ended && same_host(place, here) {
+    let host = host_match(place, here);
+    if ended
+        && (host == Some(HostMatch::Named) || (same_machine && host == Some(HostMatch::Shortened)))
+    {
         Taken::EndedBoot
     } else if place == here {
         Taken::Here
@@ -210,13 +230,19 @@ fn taken_from(place: &str, boot: Option<&str>, here: &str, now: Option<&str>) ->
     }
 }
 
-/// Whether the places `one` and `other` are on one host: their host names,
-/// the text before the last space, are one name, letter case aside, or one
-/// is a single label and the first label of the other. A box may give its
-/// name as a full domain name in one boot and by its first label in the
-/// next (INFRA-5936); two full names that differ past their first label
-/// name two hosts.
-fn same_host(one: &str, other: &str) -> bool {
+/// How the host names of two places match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostMatch {
+    /// One name, letter case aside.
+    Named,
+    /// One name is a single label and the first label of the other.
+    Shortened,
+}
+
+/// How the host names of the places `one` and `other`, the text before the
+/// last space, match; `None` where they name two hosts, or one is empty.
+/// Two full names that differ past their first label name two hosts.
+fn host_match(one: &str, other: &str) -> Option<HostMatch> {
     let (one, other) = (host_of(one), host_of(other));
     let shortened = |full: &str, short: &str| {
         !short.contains('.')
@@ -225,9 +251,15 @@ fn same_host(one: &str, other: &str) -> bool {
                 .next()
                 .is_some_and(|first| first.eq_ignore_ascii_case(short))
     };
-    !one.is_empty()
-        && !other.is_empty()
-        && (one.eq_ignore_ascii_case(other) || shortened(one, other) || shortened(other, one))
+    if one.is_empty() || other.is_empty() {
+        None
+    } else if one.eq_ignore_ascii_case(other) {
+        Some(HostMatch::Named)
+    } else if shortened(one, other) || shortened(other, one) {
+        Some(HostMatch::Shortened)
+    } else {
+        None
+    }
 }
 
 /// The host name of `place` ([`this_place`]): the text before its last
@@ -403,7 +435,7 @@ mod tests {
         ];
         for (place, boot, expected) in rows {
             assert_eq!(
-                taken_from(place, boot, HERE, Some(NOW)),
+                taken_from((place, boot), (HERE, Some(NOW)), true),
                 expected,
                 "{place:?} during {boot:?}"
             );
@@ -413,7 +445,11 @@ mod tests {
     #[test]
     fn no_boot_ended_where_this_one_cannot_be_read() {
         assert_eq!(
-            taken_from("box-one pid:[4026532292]", Some(ENDED), HERE, None),
+            taken_from(
+                ("box-one pid:[4026532292]", Some(ENDED)),
+                (HERE, None),
+                true
+            ),
             Taken::Elsewhere
         );
     }
@@ -423,16 +459,46 @@ mod tests {
         let here = "ip-10-0-0-1.us-west-2.compute.internal pid:[4026531836]";
         assert_eq!(
             taken_from(
-                "ip-10-0-0-1.ec2.internal pid:[4026531836]",
-                Some(ENDED),
-                here,
-                Some(NOW)
+                ("ip-10-0-0-1.ec2.internal pid:[4026531836]", Some(ENDED)),
+                (here, Some(NOW)),
+                true
             ),
             Taken::Elsewhere
         );
         assert_eq!(
-            taken_from("ip-10-0-0-1 pid:[4026531836]", Some(ENDED), here, Some(NOW)),
+            taken_from(
+                ("ip-10-0-0-1 pid:[4026531836]", Some(ENDED)),
+                (here, Some(NOW)),
+                true
+            ),
             Taken::EndedBoot
         );
+    }
+
+    #[test]
+    fn a_host_named_by_its_first_label_is_the_same_host_only_for_the_same_machine() {
+        // Two live hosts can be named `box-one` and `box-one.zone.internal`
+        // at once: the shortened name speaks for the claim's host only where
+        // the machine that took the claim is this one.
+        for (place, same_machine, expected) in [
+            (
+                "box-one.zone.internal pid:[4026531836]",
+                true,
+                Taken::EndedBoot,
+            ),
+            (
+                "box-one.zone.internal pid:[4026531836]",
+                false,
+                Taken::Elsewhere,
+            ),
+            ("BOX-ONE pid:[4026531836]", false, Taken::EndedBoot),
+            ("box-one pid:[4026532292]", false, Taken::EndedBoot),
+        ] {
+            assert_eq!(
+                taken_from((place, Some(ENDED)), (HERE, Some(NOW)), same_machine),
+                expected,
+                "{place:?}, same machine: {same_machine}"
+            );
+        }
     }
 }

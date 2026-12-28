@@ -1865,30 +1865,38 @@ fn resumed_claim_taken_in(place: &str, boot: &str) -> (Shared, Machine) {
 }
 
 #[test]
-fn a_claim_taken_on_this_host_in_a_boot_that_has_ended_is_finished_without_force() {
+fn a_claim_taken_on_this_host_in_a_boot_that_has_ended_moves_here_on_resume_and_is_finished_without_force()
+ {
     // Given: owner one's claim on the ledger, as taken on this host in
     // another PID namespace during a boot of this host that has ended (a pod
     // made again after a restart), resumed by a new config home.
     let place = lab::another_place_on_this_host();
-    let ended = lab::ended_boot();
-    let (shared, fresh) = resumed_claim_taken_in(&place, &ended);
+    let (shared, fresh) = resumed_claim_taken_in(&place, &lab::ended_boot());
+
+    // Then: the resume moved the claim here: it records this boot, so a
+    // finish of the same holder from another place of this boot is refused.
+    let moved = shared
+        .claim(BRANCH)
+        .expect("the resumed claim stands")
+        .record;
+    assert_eq!(
+        moved.get("boot").and_then(toml::Value::as_str),
+        Some(lab::this_boot().as_str()),
+        "{moved:?}"
+    );
+    assert_ne!(
+        moved.get("place").and_then(toml::Value::as_str),
+        Some(place.as_str()),
+        "{moved:?}"
+    );
 
     // When: owner one finishes it from here, with no `--force`.
     let released = fresh.wrote("owner-one", &["--text", "finish", BRANCH, "--repo", "demo"]);
 
-    // Then: the claim is released on the ledger, the copy is gone, and the
-    // entry says why no force was needed.
+    // Then: the claim is released on the ledger, and the copy is gone.
     assert!(shared.claim(BRANCH).is_none());
     assert_eq!(fresh.claim(BRANCH), Value::Null);
     assert_eq!(released.get("claim_change"), Some("released"));
-    assert_eq!(
-        released.text,
-        format!(
-            "claim released; it was taken in {place} during boot {ended}, which has ended: \
-             this host now runs boot {}",
-            lab::this_boot()
-        )
-    );
 }
 
 #[test]

@@ -1221,7 +1221,7 @@ fn finish_claim_gate(finishing: &Finishing<'_>, store: &Store) -> anyhow::Result
         machine: None,
     });
     let Some(refused) = refused else {
-        return Ok(holder_place_gate(finishing, store, claim, None));
+        return Ok(holder_place_gate(finishing, store, claim, Lease::default()));
     };
     let last_seen = knives::seen::last_seen_in(refused, &fork.checkout.path, &knives::seen::load());
     if !options.force {
@@ -1243,16 +1243,25 @@ fn finish_claim_gate(finishing: &Finishing<'_>, store: &Store) -> anyhow::Result
     )))
 }
 
+/// What the release of a claim goes through, where the fork shares its
+/// ledger: the ledger's claim commit as the gate read it, which the release
+/// is leased on where it holds one, and the machine name of the ledger git
+/// directory the claim is read through. Neither, on a fork that keeps its
+/// claims to itself.
+#[derive(Default)]
+struct Lease<'m> {
+    commit: Option<CommitId>,
+    machine: Option<&'m str>,
+}
+
 /// The gate of the claim's own holder handing it back: refused where it
 /// was taken in a place whose processes this one cannot see ([`place_gate`]).
-/// Where it goes on, the release is leased on `lease`, the ledger's claim
-/// commit as the gate read it, where the fork shares its ledger and it
-/// holds one.
+/// Where it goes on, the release is leased on the claim commit of `lease`.
 fn holder_place_gate(
     finishing: &Finishing<'_>,
     store: &Store,
     claim: &Claim,
-    lease: Option<CommitId>,
+    lease: Lease<'_>,
 ) -> FinishClaimGate {
     // The holder's finish is a release, which writes the ledger: with the
     // fork's ledger unreadable here it goes on only to fail on that in
@@ -1260,7 +1269,7 @@ fn holder_place_gate(
     // for the place first.
     if store.unreadable(&finishing.target.repo).is_some() {
         return FinishClaimGate::Continue(Released {
-            on_ledger: lease,
+            on_ledger: lease.commit,
             ..Released::default()
         });
     }
@@ -1449,12 +1458,31 @@ fn holder_gate(
             ..Released::default()
         }));
     };
-    Ok(holder_place_gate(
-        finishing,
-        store,
-        claim,
-        claims.commit().cloned(),
-    ))
+    let machine = ledger.shared.destination.machine.as_str();
+    let lease = Lease {
+        commit: claims.commit().cloned(),
+        machine: Some(machine),
+    };
+    let gate = holder_place_gate(finishing, store, claim, lease);
+    // A local claim beside the ledger's, which an older knives left, goes
+    // with the release ([`record_finish`]), so its own place must let it go
+    // too: the ledger's claim taken in a boot that has ended says nothing of
+    // a local one taken in another place of this boot.
+    if matches!(gate, FinishClaimGate::Continue(_))
+        && claims.on_ledger().is_some()
+        && let Some(local) = claims.local()
+    {
+        let lease = Lease {
+            commit: None,
+            machine: Some(machine),
+        };
+        if let refused @ FinishClaimGate::Refuse(_) =
+            holder_place_gate(finishing, store, local, lease)
+        {
+            return Ok(refused);
+        }
+    }
+    Ok(gate)
 }
 
 /// A branch nobody holds: an ordinary finish of nothing, unless this fork's
@@ -1669,16 +1697,16 @@ fn place_gate(
     claim: &knives::store::Claim,
     target: &BranchTarget,
     options: &FinishOptions<'_>,
-    lease: Option<CommitId>,
+    lease: Lease<'_>,
 ) -> FinishClaimGate {
     let here = knives::liveness::this_place();
     let Some(taken) = claim.place.as_deref() else {
         return FinishClaimGate::Continue(Released {
-            on_ledger: lease,
+            on_ledger: lease.commit,
             ..Released::default()
         });
     };
-    let text = match knives::liveness::taken(taken, claim.boot.as_deref()) {
+    let text = match claim.taken(lease.machine).unwrap_or(Taken::Elsewhere) {
         Taken::Here => None,
         Taken::EndedBoot => Some(format!(
             "claim released; it was taken in {taken} during boot {}, which has ended: this host \
@@ -1706,7 +1734,7 @@ fn place_gate(
     };
     FinishClaimGate::Continue(Released {
         text,
-        on_ledger: lease,
+        on_ledger: lease.commit,
         ..Released::default()
     })
 }

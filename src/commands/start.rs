@@ -388,7 +388,7 @@ fn refuse_claim(
         "{}{}\n{}\nuse `knives start {} --force --why \"…\"` to seize the claim",
         anonymous_note(anonymous),
         render_claim_context(claim, None, Some(last_seen), jiff::Timestamp::now()),
-        claim_evidence(claim, workspace),
+        claim_evidence(claim, workspace, None),
         crate::ledger::shell_word(&claim.branch),
     );
     Exit::Usage
@@ -419,7 +419,7 @@ fn refuse_claim(
 /// whichever session registered that workspace, so it goes out escaped as
 /// well. The pid is a number this process read as one, and the branch is
 /// this caller's own argument.
-fn claim_evidence(claim: &crate::store::Claim, workspace: &Path) -> String {
+fn claim_evidence(claim: &crate::store::Claim, workspace: &Path, machine: Option<&str>) -> String {
     let users = crate::liveness::others_using(workspace);
     // A directory that vanished leaves the same empty list as a workspace
     // nobody is in, so the path is judged on its own. A dangling symbolic
@@ -447,10 +447,7 @@ fn claim_evidence(claim: &crate::store::Claim, workspace: &Path) -> String {
                 .map(|user| format!("  {}", crate::ledger::inline_human_text(&user.to_string()))),
         );
     }
-    let taken = claim
-        .place
-        .as_deref()
-        .map(|place| (place, crate::liveness::taken(place, claim.boot.as_deref())));
+    let taken = claim.place.as_deref().zip(claim.taken(machine));
     lines.push(match taken {
         Some((_, Taken::Here)) => "the claim was taken in this place".to_owned(),
         Some((place, Taken::EndedBoot)) => format!(
@@ -551,6 +548,13 @@ fn resume_claim(
         _ => None,
     };
     let claim = restated.as_ref().unwrap_or(claim);
+    // Taken up again here after the boot it was taken in ended, the claim is
+    // held here now: left in that boot, a finish of the same holder from
+    // another place would release it while work goes on here.
+    let moved = (claim.owner == context.identity.owner && claim.in_ended_boot(None))
+        .then(|| context.store.relocate_claim(&target))
+        .flatten();
+    let claim = moved.as_ref().unwrap_or(claim);
     // The immutable explanation before the mutable claim state, as a release
     // records it: a failed append leaves the reason the claim already held.
     scribe_for(context).record(&event_draft(context, event.to_owned()).about_claim(
@@ -1343,7 +1347,7 @@ fn shared_start(
             let activity = claims.readable(claim, on.machine()).then(|| {
                 (
                     seen::last_seen_in(claim, &fork.checkout.path, &seen::load()),
-                    claim_evidence(claim, &destination),
+                    claim_evidence(claim, &destination, Some(on.machine())),
                 )
             });
             let refused = Refused {
@@ -1732,17 +1736,28 @@ fn resume_shared(
         "resumed"
     };
     // As on a fork that shares no ledger, only the holder's own name speaks
-    // for the reason its claim carries.
-    let copy = if let Some(why) = context.why.filter(|_| held.owner == context.identity.owner) {
+    // for the reason its claim carries. Its holder taking it up again here
+    // after the boot it was taken in ended moves it here, as a local resume
+    // does.
+    let own = held.owner == context.identity.owner;
+    let why = context.why.filter(|_| own);
+    let moved = own && held.in_ended_boot(Some(on.machine()));
+    let copy = if why.is_some() || moved {
+        let why = why.unwrap_or(held.why.as_str());
         let draft = event_draft(context, event.to_owned()).about_claim(
             Some(ClaimChange::Resumed),
             Some(why),
             None,
         );
-        let record = ClaimRecord {
+        let mut record = ClaimRecord {
             why: why.to_owned(),
             ..record_of(held, on.machine())
         };
+        if moved {
+            record.place = Some(crate::liveness::this_place());
+            record.boot = crate::liveness::this_boot();
+            on.machine().clone_into(&mut record.machine);
+        }
         match land(context, on, record, &draft) {
             Ok((_, copy)) => copy,
             Err(exit) => return Ok(exit),

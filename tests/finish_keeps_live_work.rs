@@ -998,6 +998,28 @@ fn finish_releases_its_own_claim_taken_on_this_host_in_a_boot_that_has_ended() {
 }
 
 #[test]
+fn a_resume_after_the_boot_its_claim_was_taken_in_ended_moves_the_claim_here() {
+    // Given: the claim was taken on this host in a boot that has ended, and
+    // its workspace is still there
+    let lab = Lab::new();
+    let (home, _consumer) = release_test_home(&lab);
+    start(&lab, &home);
+    let place = another_place_on_this_host();
+    claim_taken_in(&home, &place, Some(&ended_boot()));
+
+    // When: the same session starts the branch again, resuming the workspace
+    start(&lab, &home);
+
+    // Then: the claim records this boot and a place other than the one that
+    // ended, so a finish of the same holder from another place of this boot
+    // is refused rather than released for the boot that ended
+    let claim = claim_state(&home);
+    assert_eq!(claim["boot"], Value::String(this_boot()), "{claim:?}");
+    assert_ne!(claim["place"], Value::String(place), "{claim:?}");
+    assert!(claim_held(&home));
+}
+
+#[test]
 fn finish_refuses_its_own_claim_taken_in_another_namespace_of_this_boot() {
     // Given: the claim was taken on this host, during this boot, in a PID
     // namespace this finish does not run in: an agent box, whose processes

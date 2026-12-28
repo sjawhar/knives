@@ -289,9 +289,17 @@ fn taken_when(claim: &Claim, now: jiff::Timestamp) -> String {
 /// out escaped, as the machine names do.
 pub fn unreadable_activity(claim: &Claim, machine: &str, here: &str) -> String {
     if machine == here {
+        let ended = if claim.in_ended_boot(Some(here)) {
+            format!(
+                " during boot {}, which has ended",
+                crate::ledger::inline_human_text(claim.boot.as_deref().unwrap_or_default())
+            )
+        } else {
+            String::new()
+        };
         format!(
             "its activity cannot be read here: this config home did not record that claim, \
-             which was taken in {}",
+             which was taken in {}{ended}",
             claim.place.as_deref().map_or_else(
                 || "a place it does not record".to_owned(),
                 crate::ledger::inline_human_text
