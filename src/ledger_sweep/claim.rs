@@ -920,6 +920,43 @@ mod tests {
     }
 
     #[test]
+    fn a_change_that_records_no_transition_reads_no_entry_already_committed() {
+        // Given: an entry this machine already sent, which no longer parses
+        // on disk. Only a read of the fork's committed entries finds that.
+        let lab = Lab::new();
+        let (_, committed) = lab.taken("feat/a");
+        assert!(lab.sent(&committed));
+        std::fs::write(&committed, "not an entry\n").unwrap();
+
+        // When: this machine takes another branch. Its one new entry records
+        // a claim, no pull request's transition, so there is nothing a
+        // committed entry could repeat.
+        let (changed, path) = lab.change(
+            &claim_of("feat/b"),
+            None,
+            &record("feat/b", "machine-one", "owner-one"),
+        );
+
+        // Then: the change landed and read none of the fork's committed
+        // entries: it names no problem with one.
+        assert!(
+            matches!(changed.outcome, ClaimOutcome::Landed(_)),
+            "{:?}",
+            changed.outcome
+        );
+        assert!(lab.sent(&path));
+        let name = committed.file_name().unwrap().to_str().unwrap();
+        assert!(
+            !changed
+                .problems
+                .iter()
+                .any(|problem| problem.contains(name)),
+            "{:?}",
+            changed.problems
+        );
+    }
+
+    #[test]
     fn a_read_finds_no_claim_a_claim_or_a_claim_whose_record_does_not_read() {
         let lab = Lab::new();
         let claim = claim_of("feat/a");
