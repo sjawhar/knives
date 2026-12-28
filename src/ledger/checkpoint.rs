@@ -244,7 +244,7 @@ impl Checkpoint {
             self.held
                 .entries
                 .get(name)
-                .filter(|kept| kept.stamp == stamp)
+                .filter(|kept| kept.stamp == stamp && name.is_empty())
         }) {
             let problem = kept
                 .unread_statement
