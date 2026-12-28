@@ -1178,7 +1178,7 @@ fn parse_entry(directory: &std::fs::File, file: &EntryFile) -> Result<Parsed, Le
     #[cfg(test)]
     watch::seen(&watch::Seen::Parsing(&file.path));
     let mut bytes = Vec::new();
-    open_in(directory, &file.name)
+    std::fs::File::open(&file.path)
         .and_then(|mut opened| std::io::Read::read_to_end(&mut opened, &mut bytes))
         .map_err(|reason| LedgerError::Read {
             path: file.path.clone(),
