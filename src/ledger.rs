@@ -996,7 +996,9 @@ impl Ledger {
     /// other `*.md` file is a problem naming it, never read: no knives wrote
     /// it, and no sweep sends it, so no other machine would read it either.
     /// Anything else (an editor's or a sync tool's droppings, a symlink,
-    /// which a sweep never commits) is passed over.
+    /// which a sweep never commits) is passed over. Each entry file is opened
+    /// by name in the directory the read listed ([`open_in`]), never by its
+    /// path, so the read walks the directory's path once.
     ///
     /// A ledger with a checkpoint ([`Ledger::checkpointed`]) opens each entry
     /// file it lists, takes from the checkpoint each that is still the file
@@ -1009,12 +1011,11 @@ impl Ledger {
     /// what it parsed for the next read. A ledger without one parses every
     /// entry file, O(all history).
     pub fn read(&self) -> Result<Entries, LedgerError> {
-        let listed = self.listed()?;
+        let mut listed = self.listed()?;
         #[cfg(test)]
         watch::seen(&watch::Seen::Listed);
         let mut read = Entries {
-            problems: listed
-                .misnamed
+            problems: std::mem::take(&mut listed.misnamed)
                 .into_iter()
                 .map(|path| LedgerError::Misnamed { path }.to_string())
                 .collect(),
@@ -1024,10 +1025,10 @@ impl Ledger {
             .checkpoint
             .as_deref()
             .and_then(|checkpoint| Checkpoint::load(checkpoint, &self.path));
-        for file in &listed.entries {
+        for (directory, file) in listed.entry_files() {
             let (entry, problem) = match checkpoint.as_mut() {
-                Some(checkpoint) => checkpoint.parsed(&file.name, &file.path)?,
-                None => parse_file(&file.path)?,
+                Some(checkpoint) => checkpoint.parsed(directory, &file.name, &file.path)?,
+                None => parse_entry(directory, file)?,
             };
             if entry.kind == Kind::Unknown {
                 read.problems.push(
@@ -1062,13 +1063,16 @@ impl Ledger {
     /// read as none; [`Ledger::read`] says so. A `*.md` file not named as an
     /// entry is not one, and is not returned.
     pub fn entry_reads(&self) -> Result<Vec<EntryRead>, LedgerError> {
-        Ok(entry_reads_of(
-            self.listed()?
-                .entries
-                .into_iter()
-                .map(|file| file.path)
-                .collect(),
-        ))
+        let listed = self.listed()?;
+        #[cfg(test)]
+        watch::seen(&watch::Seen::Listed);
+        Ok(listed
+            .entry_files()
+            .map(|(directory, file)| {
+                let read = parse_entry(directory, file).map(|(entry, _)| entry);
+                (file.path.clone(), read)
+            })
+            .collect())
     }
 
     /// The regular `*.md` files directly in this ledger's directory, split
@@ -1076,18 +1080,24 @@ impl Ledger {
     fn listed(&self) -> Result<Listed, LedgerError> {
         self.migrated()?;
         let mut listed = Listed::default();
+        let unlisted = |reason: std::io::Error| match reason.kind() {
+            std::io::ErrorKind::NotFound => Ok(Listed::default()),
+            _ => Err(LedgerError::Read {
+                path: self.path.clone(),
+                reason,
+            }),
+        };
+        // Opened before it is listed, so each entry the listing names is
+        // opened in the directory listed, or in none.
+        let directory = match std::fs::File::open(&self.path) {
+            Ok(directory) => directory,
+            Err(reason) => return unlisted(reason),
+        };
         let listing = match std::fs::read_dir(&self.path) {
             Ok(listing) => listing,
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(listed);
-            }
-            Err(reason) => {
-                return Err(LedgerError::Read {
-                    path: self.path.clone(),
-                    reason,
-                });
-            }
+            Err(reason) => return unlisted(reason),
         };
+        listed.directory = Some(directory);
         for dirent in listing {
             let unreadable = |reason| LedgerError::Read {
                 path: self.path.clone(),
@@ -1120,10 +1130,21 @@ impl Ledger {
 /// What [`Ledger::listed`] found.
 #[derive(Debug, Default)]
 struct Listed {
+    /// The directory listed, open; none where there is none.
+    directory: Option<std::fs::File>,
     /// Each file named as [`is_entry_file_name`] says.
     entries: Vec<EntryFile>,
     /// Each other regular `*.md` file.
     misnamed: Vec<PathBuf>,
+}
+
+impl Listed {
+    /// Each entry file listed, in name order, beside the directory listed.
+    fn entry_files(&self) -> impl Iterator<Item = (&std::fs::File, &EntryFile)> {
+        self.directory
+            .iter()
+            .flat_map(|directory| self.entries.iter().map(move |file| (directory, file)))
+    }
 }
 
 /// One entry file a listing found.
@@ -1132,6 +1153,38 @@ struct EntryFile {
     path: PathBuf,
     /// Its name, an entry's ([`is_entry_file_name`]).
     name: String,
+}
+
+/// The file `name` in `directory`, opened to read as [`std::fs::File::open`]
+/// opens one: looked up by name in the directory, with no walk of the
+/// directory's path. A walk for each entry file of a fork of twenty thousand
+/// costs one path walk each, and where the path goes through a symlink on a
+/// FUSE file system, as a config home linked to another disk in a container
+/// does, each walk asks the FUSE server for the link: 0.8 ms each, 19 s for
+/// the fork, where this took 0.2 s.
+pub(crate) fn open_in(directory: &std::fs::File, name: &str) -> std::io::Result<std::fs::File> {
+    rustix::fs::openat(
+        directory,
+        name,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map(std::fs::File::from)
+    .map_err(std::io::Error::from)
+}
+
+/// What [`parse_bytes`] made of the entry file `file`, in `directory`.
+fn parse_entry(directory: &std::fs::File, file: &EntryFile) -> Result<Parsed, LedgerError> {
+    #[cfg(test)]
+    watch::seen(&watch::Seen::Parsing(&file.path));
+    let mut bytes = Vec::new();
+    open_in(directory, &file.name)
+        .and_then(|mut opened| std::io::Read::read_to_end(&mut opened, &mut bytes))
+        .map_err(|reason| LedgerError::Read {
+            path: file.path.clone(),
+            reason,
+        })?;
+    parse_bytes(&file.path, &bytes)
 }
 
 /// What [`parse_bytes`] made of the file at `path`.

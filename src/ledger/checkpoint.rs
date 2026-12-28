@@ -6,12 +6,12 @@
 //! never rewritten ([`super::Ledger::append`], and a pull's write of a peer's
 //! entry, [`crate::ledger_git::materialise`]). So a read lists the directory,
 //! opens each entry file it finds as a read without a checkpoint opens it,
-//! takes from the checkpoint each that is still the file an earlier read
-//! parsed, unchanged ([`Stamp`]), and reads and parses only the others. An
-//! open and an `fstat` of every file of a fork of twenty thousand entries took
-//! 0.2 s; a read and a parse of every file of that fork took about 40 s on a
-//! slow disk, under the fork's lock that every other writer of the fork waits
-//! for. What this costs: a kept entry's bytes are not read again, so a read
+//! by name in the directory it listed ([`super::open_in`]), takes from the
+//! checkpoint each that is still the file an earlier read parsed, unchanged
+//! ([`Stamp`]), and reads and parses only the others. An open by name and an
+//! `fstat` of every file of a fork of twenty thousand entries took 0.2 s,
+//! under the fork's lock that every other writer of the fork waits for. What
+//! this costs: a kept entry's bytes are not read again, so a read
 //! error on its unchanged file (a disk's `EIO`) fails a read without the
 //! checkpoint and not one with it.
 //!
@@ -234,17 +234,23 @@ impl Checkpoint {
     /// saved this parsed from it, where the file there is still that one,
     /// unchanged; else what a parse of it gives, kept for the next read.
     ///
-    /// The file is opened as a read without a checkpoint opens it, so this
-    /// fails where that read fails to open it: it is gone, or this process
-    /// may not read it. Its bytes are read only for a parse: a kept entry
-    /// whose unchanged file can be opened but not read, a disk's read error,
-    /// is taken where a read without a checkpoint fails.
-    pub(super) fn parsed(&mut self, name: &str, path: &Path) -> Result<Parsed, LedgerError> {
+    /// The file is opened as a read without a checkpoint opens it, by `name`
+    /// in `directory`, the directory the read listed, so this fails where
+    /// that read fails to open it: it is gone, or this process may not read
+    /// it. Its bytes are read only for a parse: a kept entry whose unchanged
+    /// file can be opened but not read, a disk's read error, is taken where a
+    /// read without a checkpoint fails.
+    pub(super) fn parsed(
+        &mut self,
+        directory: &std::fs::File,
+        name: &str,
+        path: &Path,
+    ) -> Result<Parsed, LedgerError> {
         let unreadable = |reason| LedgerError::Read {
             path: path.to_owned(),
             reason,
         };
-        let mut file = std::fs::File::open(path).map_err(unreadable)?;
+        let mut file = super::open_in(directory, name).map_err(unreadable)?;
         let before = file.metadata().ok().map(|metadata| Stamp::of(&metadata));
         if let Some(kept) = before.and_then(|stamp| {
             self.held
@@ -818,6 +824,60 @@ mod tests {
 
         // Then: the file there is parsed.
         assert_eq!(read.entries, vec![note(1, "in the second")]);
+    }
+
+    #[test]
+    fn a_read_opens_each_entry_file_in_the_directory_it_listed() {
+        /// Point the symlink `link` at `at`.
+        fn point(link: &Path, at: &Path) {
+            let _ = std::fs::remove_file(link);
+            std::os::unix::fs::symlink(at, link).unwrap();
+        }
+
+        // Given: a ledger reached through a symlink to its directory, and
+        // another directory holding a file of the same name.
+        let dir = tempfile::tempdir().unwrap();
+        let checkpoint = dir.path().join("checkpoint.json");
+        let first = dir.path().join("first");
+        let path = Ledger::at(first.clone())
+            .append(&note(1, "in the first"))
+            .unwrap();
+        let second = dir.path().join("second");
+        std::fs::create_dir_all(&second).unwrap();
+        let other = Ledger::at(dir.path().join("elsewhere"))
+            .append(&note(1, "in the second"))
+            .unwrap();
+        std::fs::rename(&other, second.join(path.file_name().unwrap())).unwrap();
+        let link = dir.path().join("linked");
+        let through = Ledger::at(link.clone());
+
+        // A whole read, a read that writes the checkpoint, one that takes
+        // the entry from it, and a read of each entry.
+        for case in ["whole", "parsed", "kept", "each"] {
+            // When: the link is pointed at the other directory once the read
+            // lists the first.
+            point(&link, &first);
+            let (moving, to) = (link.clone(), second.clone());
+            let watching = watch::watch(move |seen| {
+                if matches!(seen, Seen::Listed) {
+                    point(&moving, &to);
+                }
+            });
+            let entries: Vec<Entry> = match case {
+                "whole" => through.read().unwrap().entries,
+                "each" => through
+                    .entry_reads()
+                    .unwrap()
+                    .into_iter()
+                    .map(|(_, read)| read.unwrap())
+                    .collect(),
+                _ => checkpointed(&through, &checkpoint).read().unwrap().entries,
+            };
+            drop(watching);
+
+            // Then: the read takes the entry from the directory it listed.
+            assert_eq!(entries, vec![note(1, "in the first")], "{case}");
+        }
     }
 
     #[test]
