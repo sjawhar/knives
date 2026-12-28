@@ -553,7 +553,7 @@ fn resume_claim(
     // boot, a finish of its holder from another place would release it while
     // work goes on here. A resume that finds no workspace resumes no work
     // here, so the claim stays where it was.
-    let moved = (context.destination.exists() && claim.in_ended_boot(None))
+    let moved = (claim.owner == context.identity.owner && context.destination.exists() && claim.in_ended_boot(None))
         .then(|| context.store.relocate_claim(&target))
         .flatten();
     let claim = moved.as_ref().unwrap_or(claim);
@@ -1745,7 +1745,7 @@ fn resume_shared(
     // here ([`resume_claim`]).
     let own = held.owner == context.identity.owner;
     let why = context.why.filter(|_| own);
-    let moved = context.destination.exists() && held.in_ended_boot(Some(on.machine()));
+    let moved = own && context.destination.exists() && held.in_ended_boot(Some(on.machine()));
     let copy = if why.is_some() || moved {
         let why = why.unwrap_or(held.why.as_str());
         let draft = event_draft(context, event.to_owned()).about_claim(
