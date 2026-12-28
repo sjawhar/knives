@@ -220,7 +220,7 @@ fn taken_from(
     same_machine: bool,
 ) -> Taken {
     let ended = matches!((boot, now), (Some(boot), Some(now)) if !boot.is_empty() && boot != now);
-    if ended && same_machine && same_host(place, here) {
+    if ended && same_host(place, here) {
         Taken::EndedBoot
     } else if place == here {
         Taken::Here
