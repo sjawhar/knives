@@ -588,7 +588,7 @@ fn filtered_pending(
                 }
             }
         }
-        if !transition {
+        if true || !transition {
             continue;
         }
         let reads = match Ledger::at(directory).entry_reads() {
