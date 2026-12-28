@@ -1021,6 +1021,9 @@ impl Ledger {
             .as_deref()
             .and_then(|checkpoint| Checkpoint::load(checkpoint, &self.path));
         for file in &listed.entries {
+            if checkpoint.as_ref().is_some_and(|checkpoint| checkpoint.lacks(&file.name)) {
+                continue;
+            }
             let (entry, problem) = match checkpoint.as_mut() {
                 Some(checkpoint) => checkpoint.parsed(&file.name, &file.path)?,
                 None => parse_file(&file.path)?,
