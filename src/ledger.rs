@@ -1002,10 +1002,12 @@ impl Ledger {
 
     /// Each entry file in name order, beside what reading it gave: for a
     /// caller that has a use for the entries that do parse when one does
-    /// not. Only listing the directory fails the call. An entry of a kind
-    /// this knives does not know is returned as one, and a statement it
-    /// cannot read as none; [`Ledger::read`] says so. A `*.md` file not
-    /// named as an entry is not one, and is not returned.
+    /// not. Only listing the directory fails the call, or, for a ledger
+    /// resolved with [`Ledger::for_fork`], entries still under the fork's
+    /// former name ([`LedgerError::FormerName`]). An entry of a kind this
+    /// knives does not know is returned as one, and a statement it cannot
+    /// read as none; [`Ledger::read`] says so. A `*.md` file not named as an
+    /// entry is not one, and is not returned.
     pub fn entry_reads(&self) -> Result<Vec<EntryRead>, LedgerError> {
         Ok(entry_reads_of(self.listed()?.entries))
     }
