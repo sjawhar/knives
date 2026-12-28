@@ -45,7 +45,7 @@ pub(crate) use run::run;
 use run::{invocation, output_error, publication_transcript, run_with_input, succeeded, transport};
 use tree::{
     Mode, ObjectId, TreeItem, batch_blobs, check_entry, commit_tree, hash_objects, references,
-    tree_items, write_tree,
+    trees_each, write_tree,
 };
 
 /// Each machine's own ref: `refs/knives/<machine>`.
@@ -375,6 +375,14 @@ pub enum GitError {
         invocation: String,
         expected: &'static str,
     },
+    /// A git conversation ([`run::converse`]) answered a request with what
+    /// it could not read: the request and the answer, in `detail`.
+    #[error("{invocation} did not answer with {expected}: {detail}")]
+    Answer {
+        invocation: String,
+        expected: &'static str,
+        detail: String,
+    },
     #[error("reading {path}: {source}")]
     Read {
         path: PathBuf,
@@ -528,39 +536,11 @@ pub fn pending(repository: &Repository, machine: &str) -> Result<Pending, GitErr
         .iter()
         .find(|(name, _)| *name == reference)
         .map(|(_, commit)| commit.clone());
-    let base = previous
-        .as_ref()
-        .map(|commit| tree_items(repository, commit))
-        .transpose()?
-        .unwrap_or_default();
-    let mut carried: BTreeSet<PathBuf> = base
-        .iter()
-        .filter(|item| item.mode.is_blob())
-        .map(|item| item.path.clone())
-        .collect();
-    let mut fetched_copy = None;
-    for (name, commit) in refs {
-        if let Some((remote, fetched)) = name
-            .strip_prefix(FETCHED)
-            .and_then(|rest| rest.split_once('/'))
-            && fetched == machine
-        {
-            fetched_copy.get_or_insert_with(|| remote.to_owned());
-        }
-        // This machine's own tree is listed once, above, whichever ref names
-        // its commit: in steady state the fetched copy of its ref does too.
-        if name == reference || previous.as_ref() == Some(&commit) {
-            continue;
-        }
-        carried.extend(
-            tree_items(repository, &commit)?
-                .into_iter()
-                .filter(|item| item.mode.is_blob())
-                .map(|item| item.path),
-        );
-    }
     if previous.is_none()
-        && let Some(remote) = fetched_copy
+        && let Some(remote) = refs.iter().find_map(|(name, _)| {
+            let (remote, fetched) = name.strip_prefix(FETCHED)?.split_once('/')?;
+            (fetched == machine).then(|| remote.to_owned())
+        })
     {
         return Err(GitError::NotOwn {
             machine: machine.to_owned(),
@@ -568,6 +548,26 @@ pub fn pending(repository: &Repository, machine: &str) -> Result<Pending, GitErr
             git_dir: repository.git_dir().to_owned(),
         });
     }
+    // This machine's own tree is listed once, first, whichever ref names
+    // its commit: in steady state the fetched copy of its ref does too.
+    let others = refs
+        .iter()
+        .filter(|(name, commit)| *name != reference && previous.as_ref() != Some(commit))
+        .map(|(_, commit)| commit);
+    let mut base = Vec::new();
+    let mut own = previous.is_some();
+    let mut carried: BTreeSet<PathBuf> = BTreeSet::new();
+    trees_each(repository, previous.iter().chain(others), |items| {
+        carried.extend(
+            items
+                .iter()
+                .filter(|item| item.mode.is_blob())
+                .map(|item| item.path.clone()),
+        );
+        if std::mem::take(&mut own) {
+            base = items;
+        }
+    })?;
     let mut added = local_entries(repository)?;
     added.retain(|path| !carried.contains(path));
     Ok(Pending {
@@ -893,15 +893,16 @@ fn push_was_rejected_as_non_fast_forward(stderr: &str) -> bool {
 pub fn unsent(repository: &Repository, remote: &str) -> Result<BTreeSet<PathBuf>, GitError> {
     let remote = ref_component("remote", remote)?;
     let namespace = format!("{FETCHED}{remote}/");
-    let mut sent = BTreeSet::new();
-    for (_, commit) in references(repository, &[&namespace])? {
+    let refs = references(repository, &[&namespace])?;
+    let mut sent: BTreeSet<PathBuf> = BTreeSet::new();
+    trees_each(repository, refs.iter().map(|(_, commit)| commit), |items| {
         sent.extend(
-            tree_items(repository, &commit)?
+            items
                 .into_iter()
                 .filter(|item| item.mode.is_blob())
                 .map(|item| item.path),
         );
-    }
+    })?;
     let mut local = local_entries(repository)?;
     local.retain(|path| !sent.contains(path));
     Ok(local)
@@ -970,6 +971,57 @@ pub fn local_config(git_dir: &Path, pattern: &str) -> Result<Vec<(String, String
         .collect()
 }
 
+/// Each blob the machines' trees carry, by path: where a fork directory of
+/// this ledger root carries the path, each machine's blob at it; where none
+/// does, the path alone. Each machine's list is folded in as it arrives
+/// ([`trees_each`]); the first entry that fails its check fails the whole
+/// read once git has answered.
+fn carried_by<'r>(
+    repository: &Repository,
+    refs: &'r [MachineRef],
+) -> Result<(Carriers<'r>, BTreeSet<PathBuf>), GitError> {
+    let mut carried: BTreeMap<PathBuf, Vec<(ObjectId, &str)>> = BTreeMap::new();
+    let mut uncarried = BTreeSet::new();
+    let mut failed = None;
+    let mut listing_of = refs.iter();
+    trees_each(
+        repository,
+        refs.iter().map(|machine_ref| &machine_ref.commit),
+        |items| {
+            let Some(machine_ref) = listing_of.next() else {
+                return;
+            };
+            if failed.is_some() {
+                return;
+            }
+            for item in items {
+                if item.mode == Mode::Tree {
+                    continue;
+                }
+                if let Err(error) = check_entry(&machine_ref.commit, &item) {
+                    failed = Some(error);
+                    return;
+                }
+                if repository.carries_entry(&item.path) {
+                    carried
+                        .entry(item.path)
+                        .or_default()
+                        .push((item.oid, machine_ref.machine.as_str()));
+                } else {
+                    uncarried.insert(item.path);
+                }
+            }
+        },
+    )?;
+    if let Some(error) = failed {
+        return Err(error);
+    }
+    Ok((carried, uncarried))
+}
+
+/// The machines whose trees carry a path, each with its blob there.
+type Carriers<'r> = BTreeMap<PathBuf, Vec<(ObjectId, &'r str)>>;
+
 /// Write every entry `refs` carry, in a fork `repository` carries, that the
 /// ledger root lacks, that every ref carrying it agrees on, and that parses.
 ///
@@ -1003,24 +1055,7 @@ pub fn local_config(git_dir: &Path, pattern: &str) -> Result<Vec<(String, String
 /// its exact bytes; anything else there differs from every blob. Two refs
 /// carrying one blob at a path carry one entry.
 pub fn materialise(repository: &Repository, refs: &[MachineRef]) -> Result<Materialised, GitError> {
-    let mut carried: BTreeMap<PathBuf, Vec<(ObjectId, &str)>> = BTreeMap::new();
-    let mut uncarried = BTreeSet::new();
-    for machine_ref in refs {
-        for item in tree_items(repository, &machine_ref.commit)? {
-            if item.mode == Mode::Tree {
-                continue;
-            }
-            check_entry(&machine_ref.commit, &item)?;
-            if repository.carries_entry(&item.path) {
-                carried
-                    .entry(item.path)
-                    .or_default()
-                    .push((item.oid, machine_ref.machine.as_str()));
-            } else {
-                uncarried.insert(item.path);
-            }
-        }
-    }
+    let (carried, uncarried) = carried_by(repository, refs)?;
     let mut done = Materialised::default();
     for path in uncarried {
         if occupant(repository, &path)? != Occupant::Nothing {
@@ -1257,7 +1292,7 @@ fn write_entry(path: &Path, content: &[u8]) -> Result<bool, GitError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tree::{push_quoted, tree_item};
+    use tree::{push_quoted, tree_item, trees_items};
 
     #[test]
     fn a_ref_component_is_one_plain_name() {
@@ -1586,5 +1621,361 @@ mod tests {
         // the remote's copy of the former name carries nor the peer's.
         assert_eq!(renamed.added(), &BTreeSet::from([refused]));
         assert_eq!(renamed.previous(), None);
+    }
+
+    /// `peers` machines' refs, as a fetch from `origin` leaves them: each
+    /// carries one entry of its own, in the object store and not in the
+    /// ledger root.
+    fn fetched_peers(repository: &Repository, peers: usize) {
+        for peer in 0..peers {
+            let entry =
+                Path::new("example/fork").join(format!("20261116T090000.{peer:09}Z-{peer:04x}.md"));
+            let path = repository.work_tree().join(&entry);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                &path,
+                format!("+++\nts = \"2026-11-16T09:00:00Z\"\nowner = \"ses_peer_{peer}\"\nkind = \"note\"\n+++\npeer entry\n"),
+            )
+            .unwrap();
+            let blobs = hash_objects(repository, [entry.as_path()], true).unwrap();
+            std::fs::remove_file(repository.work_tree().join(&entry)).unwrap();
+            let tree =
+                write_tree(repository, Vec::new(), std::iter::once(entry).zip(blobs)).unwrap();
+            let machine = format!("machine-{peer}");
+            let commit = commit_tree(repository, &machine, &tree, None).unwrap();
+            record_sent(repository, "origin", &machine, &commit).unwrap();
+        }
+    }
+
+    /// The git commands `read` starts, as `GIT_TRACE` logs each one in
+    /// `log`: the command line after `git`. A read that starts none fails,
+    /// since it would also be what a trace that logged nothing shows.
+    fn git_commands_started(
+        environment: &crate::config::test_support::EnvironmentGuard,
+        log: &Path,
+        read: impl FnOnce(),
+    ) -> Vec<String> {
+        environment.set("GIT_TRACE", log.to_str().unwrap());
+        read();
+        environment.remove("GIT_TRACE");
+        let traced = std::fs::read_to_string(log).unwrap();
+        std::fs::remove_file(log).unwrap();
+        let started: Vec<String> = traced
+            .lines()
+            .filter_map(|line| line.split_once("trace: built-in: git "))
+            .map(|(_, command)| command.to_owned())
+            .collect();
+        assert!(
+            !started.is_empty(),
+            "GIT_TRACE logged no command: {traced:?}"
+        );
+        started
+    }
+
+    #[test]
+    fn a_sweep_reads_the_trees_of_every_machine_in_as_many_git_commands_whatever_their_number() {
+        let _lock = crate::config::test_support::environment_lock();
+        let environment = crate::config::test_support::EnvironmentGuard::capture(&["GIT_TRACE"]);
+        environment.remove("GIT_TRACE");
+        // Given: a ledger with one peer machine, and one with eight, each
+        // ledger also holding an entry this machine sent.
+        let started = [1, 8].map(|peers| {
+            let dir = tempfile::tempdir().unwrap();
+            let repository = ledger_repository(dir.path());
+            written(&repository, "20261116T080000.000000000Z-0000.md");
+            let own = committed(&repository, "machine-own");
+            record_sent(&repository, "origin", "machine-own", &own).unwrap();
+            fetched_peers(&repository, peers);
+            let log = dir.path().join("git.log");
+
+            // When: a sweep writes in what the peers carry and reads what it
+            // would commit, and a report reads what the remote lacks.
+            let materialised = git_commands_started(&environment, &log, || {
+                let refs = fetched(&repository, "origin").unwrap();
+                let done = materialise(&repository, &refs).unwrap();
+                assert_eq!(done.written, peers, "{done:?}");
+                assert!(done.conflicts.is_empty(), "{done:?}");
+            });
+            // The peers' entries are on disk now, and their refs carry them.
+            let pending = git_commands_started(&environment, &log, || {
+                let pending = pending(&repository, "machine-own").unwrap();
+                assert!(pending.added().is_empty(), "{:?}", pending.added());
+            });
+            let unsent = git_commands_started(&environment, &log, || {
+                assert_eq!(unsent(&repository, "origin").unwrap(), BTreeSet::new());
+            });
+            [materialised, pending, unsent]
+        });
+
+        // Then: each starts the same git commands for eight peers as for
+        // one, and none lists a tree on its own: the trees are read through
+        // one command, not one per machine.
+        let kinds = |started: &[Vec<String>; 3]| -> Vec<Vec<String>> {
+            started
+                .iter()
+                .map(|commands| {
+                    commands
+                        .iter()
+                        .map(|command| {
+                            command
+                                .split(' ')
+                                .find(|word| !word.starts_with('-') && !word.contains('/'))
+                                .unwrap_or_default()
+                                .to_owned()
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        assert_eq!(
+            kinds(&started[0]),
+            kinds(&started[1]),
+            "git commands started by materialise, pending and unsent, with one peer and with eight"
+        );
+        // And each reads the trees in one batch beside its other commands:
+        // one command more, of any kind, fails this.
+        assert_eq!(
+            kinds(&started[1]),
+            [
+                vec!["for-each-ref", "cat-file", "hash-object", "cat-file"],
+                vec!["for-each-ref", "cat-file"],
+                vec!["for-each-ref", "cat-file"],
+            ],
+            "{started:?}"
+        );
+        assert!(
+            started
+                .iter()
+                .flatten()
+                .flatten()
+                .all(|command| !command.contains("ls-tree")),
+            "{started:?}"
+        );
+    }
+
+    /// What `git --git-dir <git_dir> <args>` prints, with `input` on its
+    /// stdin.
+    fn git_bytes(git_dir: &Path, args: &[&str], input: &[u8]) -> Vec<u8> {
+        let mut command = crate::bind::git_command();
+        command.arg("--git-dir").arg(git_dir).args(args);
+        run_with_input(&mut command, input).unwrap()
+    }
+
+    /// A tree stored byte for byte as `entries` spell it, each `(mode, name,
+    /// id)`, as a peer that does not write trees as git does could store
+    /// one; its id.
+    fn stored_tree(git_dir: &Path, entries: &[(&str, &[u8], &str)]) -> String {
+        let mut body = Vec::new();
+        for (mode, name, id) in entries {
+            body.extend_from_slice(format!("{mode} ").as_bytes());
+            body.extend_from_slice(name);
+            body.push(0);
+            let digits: Vec<u8> = id
+                .bytes()
+                .map(|digit| char::from(digit).to_digit(16).unwrap().try_into().unwrap())
+                .collect();
+            body.extend(
+                digits
+                    .chunks(2)
+                    .map(|pair| pair.iter().fold(0, |byte, digit| byte * 16 + digit)),
+            );
+        }
+        let args = ["hash-object", "-t", "tree", "-w", "--literally", "--stdin"];
+        String::from_utf8(git_bytes(git_dir, &args, &body))
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
+    /// A bare git directory in `dir` in the object format `format`, over a
+    /// ledger root beside it, and the id of a blob written into it.
+    fn object_store(dir: &Path, format: &str) -> (PathBuf, Repository, String) {
+        let git_dir = dir.join("ledger.git");
+        let status = crate::bind::git_command()
+            .args(["init", "--quiet", "--bare"])
+            .arg(format!("--object-format={format}"))
+            .arg(&git_dir)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git init --object-format={format}");
+        let repository = Repository::new(
+            &git_dir,
+            &dir.join("ledger"),
+            [UpstreamName::new("example/fork")],
+        )
+        .unwrap();
+        let blob = git_bytes(&git_dir, &["hash-object", "-w", "--stdin"], b"x\n");
+        let blob = String::from_utf8(blob).unwrap().trim().to_owned();
+        (git_dir, repository, blob)
+    }
+
+    /// A commit of the tree `tree`, as `machine-one`.
+    fn commit_of(repository: &Repository, tree: &str) -> CommitId {
+        commit_tree(
+            repository,
+            "machine-one",
+            &ObjectId::parse(tree).unwrap(),
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn every_tree_is_listed_as_ls_tree_lists_it_in_either_object_format() {
+        let _lock = crate::config::test_support::environment_lock();
+        for format in ["sha1", "sha256"] {
+            // Given: commits whose trees hold every mode git writes, one it
+            // does not, a nested and a zero-padded directory, a submodule,
+            // and names holding a space, a newline and bytes that are not
+            // UTF-8.
+            let dir = tempfile::tempdir().unwrap();
+            let (git_dir, repository, blob) = object_store(dir.path(), format);
+            let gitlink = "1".repeat(blob.len());
+            let hollow = stored_tree(&git_dir, &[]);
+            let deeper = stored_tree(
+                &git_dir,
+                &[
+                    ("100644", b"line\nbreak", &blob),
+                    ("100644", b"\xff\xfe", &blob),
+                ],
+            );
+            let inner = stored_tree(
+                &git_dir,
+                &[
+                    ("100644", b"a.md", &blob),
+                    ("100755", b"run", &blob),
+                    ("120000", b"link", &blob),
+                    ("160000", b"sub", &gitlink),
+                    ("100664", b"odd", &blob),
+                    ("40000", b"deeper", &deeper),
+                    ("040000", b"padded", &deeper),
+                    ("100644", b"slash/name", &blob),
+                    ("150000", b"odd-kind", &blob),
+                    ("1100644", b"wide", &blob),
+                    ("40000", b"hollow", &hollow),
+                ],
+            );
+            let root = stored_tree(
+                &git_dir,
+                &[
+                    ("40000", b"dir with space", &inner),
+                    ("100644", b"top.md", &blob),
+                ],
+            );
+            let empty = stored_tree(&git_dir, &[]);
+            let commits = [&root, &inner, &empty].map(|tree| commit_of(&repository, tree));
+
+            // When: their trees are read in one batch.
+            let listed = trees_items(&repository, &commits).unwrap();
+
+            // Then: each lists what `ls-tree -r -t` lists for it, item for
+            // item.
+            let seen = |items: &[TreeItem]| -> Vec<(PathBuf, Mode, String)> {
+                items
+                    .iter()
+                    .map(|item| (item.path.clone(), item.mode, item.oid.as_str().to_owned()))
+                    .collect()
+            };
+            let expected: Vec<Vec<_>> = commits
+                .iter()
+                .map(|commit| {
+                    let args = ["ls-tree", "-r", "-t", "-z", commit.as_str()];
+                    let items: Vec<TreeItem> = git_bytes(&git_dir, &args, b"")
+                        .split(|&byte| byte == 0)
+                        .filter(|record| !record.is_empty())
+                        .map(|record| tree_item(record).unwrap())
+                        .collect();
+                    seen(&items)
+                })
+                .collect();
+            assert_eq!(
+                expected.iter().map(Vec::len).collect::<Vec<_>>(),
+                [17, 15, 0],
+                "{format}: {expected:?}"
+            );
+            assert_eq!(
+                listed.iter().map(|items| seen(items)).collect::<Vec<_>>(),
+                expected,
+                "{format}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_commit_that_is_not_there_or_a_tree_git_cannot_read_fails_the_whole_read() {
+        let _lock = crate::config::test_support::environment_lock();
+        for format in ["sha1", "sha256"] {
+            // Given: a commit of a good tree, a commit id nothing names, and
+            // a commit of a tree whose mode is not octal digits.
+            let dir = tempfile::tempdir().unwrap();
+            let (git_dir, repository, blob) = object_store(dir.path(), format);
+            let good = commit_of(
+                &repository,
+                &stored_tree(&git_dir, &[("100644", b"x.md", &blob)]),
+            );
+            let absent = CommitId::new("0".repeat(blob.len()));
+            let malformed = commit_of(
+                &repository,
+                &stored_tree(&git_dir, &[("10o644", b"x.md", &blob)]),
+            );
+            let modeless = commit_of(&repository, &stored_tree(&git_dir, &[("", b"x.md", &blob)]));
+
+            // When / Then: the good one alone reads, and a batch with either
+            // of the others fails.
+            assert_eq!(trees_items(&repository, [&good]).unwrap().len(), 1);
+            // Each list reaches the caller before the next commit is read:
+            // a good commit's list is given before a missing one fails.
+            let mut given = 0;
+            assert!(trees_each(&repository, [&good, &absent], |_| given += 1).is_err());
+            assert_eq!(given, 1, "{format}");
+            assert!(
+                trees_items(&repository, [&good, &absent]).is_err(),
+                "{format}"
+            );
+            assert!(
+                trees_items(&repository, [&malformed, &good]).is_err(),
+                "{format}"
+            );
+            assert!(trees_items(&repository, [&modeless]).is_err(), "{format}");
+            let named = CommitId::new(format!("{}\n{}", good.as_str(), good.as_str()));
+            assert!(trees_items(&repository, [&named]).is_err(), "{format}");
+            // An abbreviation git would resolve, and in a SHA-256 store a
+            // 40-digit one, is not a full object id of the store.
+            let abbreviated = CommitId::new(good.as_str()[..12].to_owned());
+            assert!(
+                trees_items(&repository, [&abbreviated]).is_err(),
+                "{format}"
+            );
+            if format == "sha256" {
+                let short = CommitId::new(good.as_str()[..40].to_owned());
+                let error = trees_items(&repository, [&short]).unwrap_err().to_string();
+                assert!(error.contains("not a full object id"), "{error}");
+            }
+            // A missing commit's error names it and what git answered.
+            let error = trees_items(&repository, [&absent]).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("{}^{{tree}}: git answered `", absent.as_str())),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tree_whose_header_claims_more_than_git_sends_fails_the_read_without_taking_it_all() {
+        let _lock = crate::config::test_support::environment_lock();
+        // Given: an answer whose header claims a tree of 1 GiB, and none of
+        // its bytes.
+        let id = "1".repeat(40);
+        let answer = format!("{id} tree 1073741824\n");
+        // When: it is read as a tree.
+        let read = tree::asked_tree_for_test(answer.as_bytes(), &id);
+        // Then: the read fails, naming the object, and took no gigabyte.
+        let error = read.unwrap_err();
+        assert!(
+            error.contains(&id) && error.contains("ended short"),
+            "{error}"
+        );
+        let huge = format!("{id} tree {}\n", u64::MAX);
+        assert!(tree::asked_tree_for_test(huge.as_bytes(), &id).is_err());
     }
 }

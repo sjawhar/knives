@@ -3,7 +3,7 @@
 //! a report, or the ledger's lock, with it.
 
 use std::ffi::OsStr;
-use std::io::{self, Read, Write as _};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -293,6 +293,110 @@ pub(super) fn run_with_input(command: &mut Command, input: &[u8]) -> Result<Vec<
     Ok(answer)
 }
 
+/// Run `command`, a git that answers each request written to its stdin
+/// before it reads the next (`cat-file --batch`), with `talk` holding the
+/// conversation: it writes each request, reads the answer, and gives what
+/// it asked and git answered where it cannot read an answer. `expected`
+/// says what it reads, for that error.
+///
+/// stderr is read from its own thread, so a git that says much there never
+/// waits on a reader that is waiting on it. Once `talk` returns, git's
+/// input is closed: git ends at the end of its input. Where `talk` read
+/// every answer, git must then say nothing more on stdout: an answer past
+/// the last one asked fails the read. Where it did not, the unread answers
+/// end git rather than leaving it waiting to write. Where git failed, its
+/// own error is the one returned, with its exit status. git is killed and
+/// waited on whatever `talk` does, a panic too, before the stderr reader is
+/// joined, so a git that holds stderr open cannot hold up the unwinding.
+pub(super) fn converse<T>(
+    command: &mut Command,
+    expected: &'static str,
+    talk: impl FnOnce(&mut dyn Write, &mut dyn BufRead) -> Result<T, String>,
+) -> Result<T, GitError> {
+    let failed_to_run = |command: &Command| {
+        let invocation = invocation(command);
+        move |source| GitError::Run { invocation, source }
+    };
+    let mut child = Reaped(
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(failed_to_run(command))?,
+    );
+    let stdin = child.0.stdin.take();
+    let stdout = child.0.stdout.take();
+    let stderr = child.0.stderr.take();
+    let (answer, status, said) = std::thread::scope(move |scope| {
+        let drained = scope.spawn(move || read_pipe(stderr));
+        // Held in here, the guard goes before the scope joins the reader.
+        let mut child = child;
+        let answer = match (stdin, stdout) {
+            (Some(mut stdin), Some(stdout)) => {
+                let mut answers = BufReader::new(stdout);
+                let answer = talk(&mut stdin, &mut answers);
+                drop(stdin);
+                Some(answer.and_then(|answer| {
+                    let mut more = Vec::new();
+                    match (&mut answers).take(64).read_to_end(&mut more) {
+                        Ok(0) => Ok(answer),
+                        Ok(_) => Err(format!(
+                            "git answered more than was asked: `{}`",
+                            String::from_utf8_lossy(&more).trim_end()
+                        )),
+                        Err(error) => {
+                            Err(format!("could not read the end of git's answers: {error}"))
+                        }
+                    }
+                }))
+            }
+            _ => None,
+        };
+        let status = child.0.wait();
+        let said = drained
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (answer, status, said)
+    });
+    let status = status.map_err(failed_to_run(command))?;
+    let said = said.map_err(failed_to_run(command))?;
+    let said = String::from_utf8_lossy(&said).trim().to_owned();
+    if !status.success() {
+        return Err(GitError::Failed {
+            invocation: invocation(command),
+            stderr: if said.is_empty() {
+                format!("it ended with {status} and said nothing")
+            } else {
+                format!("{said} (it ended with {status})")
+            },
+        });
+    }
+    match answer {
+        Some(Ok(answer)) => Ok(answer),
+        Some(Err(detail)) => Err(GitError::Answer {
+            invocation: invocation(command),
+            expected,
+            detail,
+        }),
+        None => Err(output_error(command, expected)),
+    }
+}
+
+/// A child process that is waited on when this goes, so that one left by an
+/// unwinding conversation ([`converse`]) does not stay a zombie. One waited
+/// on already is not signalled.
+struct Reaped(std::process::Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+        }
+        let _ = self.0.wait();
+    }
+}
+
 pub(super) fn succeeded(command: &Command, output: Output) -> Result<Vec<u8>, GitError> {
     if output.status.success() {
         Ok(output.stdout)
@@ -484,6 +588,96 @@ mod tests {
                 .try_exists()
                 .expect("check for the helper's deferred write"),
             "a same-group helper survived the watchdog after both output pipes closed"
+        );
+    }
+
+    #[test]
+    fn a_child_left_by_an_unwinding_conversation_is_reaped() {
+        // Given: a running child, held as a conversation holds its git.
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        // When: what holds it unwinds.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = super::Reaped(child);
+            panic!("the conversation broke");
+        }));
+        // Then: the child is gone, not left a zombie.
+        assert!(unwound.is_err());
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "process {pid} is still there"
+        );
+    }
+
+    #[test]
+    fn a_conversation_that_unwinds_kills_a_git_that_holds_stderr_open() {
+        // Given: a git that keeps stderr open and never ends on its own.
+        let start = Instant::now();
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo $$; exec sleep 30"]);
+        // When: the conversation breaks after reading the git's pid.
+        let pid = std::sync::Mutex::new(None);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::converse(&mut command, "a pid", |_, answers| -> Result<(), String> {
+                let mut line = String::new();
+                answers.read_line(&mut line).expect("read the pid");
+                *pid.lock().expect("pid") = Some(line.trim().to_owned());
+                std::panic::panic_any("the conversation broke")
+            })
+        }));
+        // Then: the unwinding ends at once, and the git is gone.
+        assert!(unwound.is_err());
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "the unwinding waited {elapsed:?} for a git that held stderr open"
+        );
+        let pid = pid.lock().expect("pid").clone().expect("the git's pid");
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "process {pid} is still there"
+        );
+    }
+
+    #[test]
+    fn an_answer_past_the_last_one_asked_fails_the_conversation() {
+        // Given: a git that answers the one request, then says more.
+        let mut command = Command::new("sh");
+        command.args(["-c", "read line; echo \"$line\"; echo unexpected bytes"]);
+        // When: the conversation asks one thing and reads one answer.
+        let answer = super::converse(&mut command, "one line", |requests, answers| {
+            requests
+                .write_all(b"asked\n")
+                .map_err(|error| error.to_string())?;
+            let mut line = String::new();
+            answers
+                .read_line(&mut line)
+                .map_err(|error| error.to_string())?;
+            Ok(line)
+        });
+        // Then: the read fails, and says what came past the answer.
+        let error = answer
+            .expect_err("an answer past the last asked")
+            .to_string();
+        assert!(error.contains("unexpected bytes"), "{error}");
+    }
+
+    #[test]
+    fn a_git_that_fails_names_its_exit_status_with_what_it_said() {
+        // Given: a git that says why it fails, then exits 47, a number its
+        // command line does not spell.
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo it broke >&2; exit $((40 + 7))"]);
+        // When: a conversation runs it.
+        let answer = super::converse(&mut command, "nothing", |_, _| Ok(()));
+        // Then: the error names both.
+        let error = answer.expect_err("a failed git").to_string();
+        assert!(
+            error.contains("it broke") && error.contains("47"),
+            "{error}"
         );
     }
 }
