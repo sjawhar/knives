@@ -356,9 +356,6 @@ impl<W: std::io::Write> std::io::Write for Budget<W> {
             return Err(std::io::ErrorKind::InvalidData.into());
         }
         let written = self.sink.write(bytes)?;
-        self.left = self
-            .left
-            .saturating_sub(u64::try_from(written).unwrap_or(u64::MAX));
         Ok(written)
     }
 
