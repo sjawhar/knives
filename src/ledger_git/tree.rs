@@ -346,7 +346,22 @@ pub(super) fn references(
 
 /// Every blob and subtree under each of `commits`, by path from its root,
 /// one list per commit in the order given, read through one
-/// `git cat-file --batch`.
+/// `git cat-file --batch` ([`trees_each`]).
+#[cfg(test)]
+pub(super) fn trees_items<'c>(
+    repository: &Repository,
+    commits: impl IntoIterator<Item = &'c CommitId>,
+) -> Result<Vec<Vec<TreeItem>>, GitError> {
+    let mut listed = Vec::new();
+    trees_each(repository, commits, |items| listed.push(items))?;
+    Ok(listed)
+}
+
+/// Every blob and subtree under each of `commits`, by path from its root,
+/// given to `each` one list per commit in the order given, read through one
+/// `git cat-file --batch`. Each list reaches `each` before the next commit
+/// is read, so a caller that folds them holds one list at a time, not every
+/// machine's at once.
 ///
 /// One git command whatever the number of commits: a sweep reads every
 /// machine's tree while it holds the ledger's transport lock, and a command
@@ -358,17 +373,18 @@ pub(super) fn references(
 /// ([`Mode::read`]). A commit that is not a full object id, a missing
 /// commit or subtree, a tree git cannot read, and a tree nested deeper than
 /// [`DEEPEST`] fail the whole read, the error naming the object asked and
-/// what git answered. git replaces no object here, and from git 2.44, which
+/// what git answered. git replaces no object here, and from git 2.45, which
 /// reads `GIT_NO_LAZY_FETCH`, fetches none it lacks: what the store holds is
 /// what is listed. Unlike `ls-tree`, the walk does not read
 /// `core.maxTreeDepth`: [`DEEPEST`] is its bound.
-pub(super) fn trees_items<'c>(
+pub(super) fn trees_each<'c>(
     repository: &Repository,
     commits: impl IntoIterator<Item = &'c CommitId>,
-) -> Result<Vec<Vec<TreeItem>>, GitError> {
+    mut each: impl FnMut(Vec<TreeItem>),
+) -> Result<(), GitError> {
     let commits: Vec<&CommitId> = commits.into_iter().collect();
     if commits.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let mut command = repository.git();
     command
@@ -387,10 +403,10 @@ pub(super) fn trees_items<'c>(
         &mut command,
         "a tree under each commit, each entry `<mode> <name>\\0<id>`",
         |requests, answers| {
-            commits
-                .iter()
-                .map(|commit| listed(requests, answers, commit))
-                .collect()
+            for commit in &commits {
+                each(listed(requests, answers, commit)?);
+            }
+            Ok(())
         },
     )
 }

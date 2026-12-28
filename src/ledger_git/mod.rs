@@ -45,7 +45,7 @@ pub(crate) use run::run;
 use run::{invocation, output_error, publication_transcript, run_with_input, succeeded, transport};
 use tree::{
     Mode, ObjectId, TreeItem, batch_blobs, check_entry, commit_tree, hash_objects, references,
-    trees_items, write_tree,
+    trees_each, write_tree,
 };
 
 /// Each machine's own ref: `refs/knives/<machine>`.
@@ -554,23 +554,20 @@ pub fn pending(repository: &Repository, machine: &str) -> Result<Pending, GitErr
         .iter()
         .filter(|(name, commit)| *name != reference && previous.as_ref() != Some(commit))
         .map(|(_, commit)| commit);
-    let mut listed = trees_items(repository, previous.iter().chain(others))?.into_iter();
-    let base = if previous.is_some() {
-        listed.next().unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let mut carried: BTreeSet<PathBuf> = base
-        .iter()
-        .filter(|item| item.mode.is_blob())
-        .map(|item| item.path.clone())
-        .collect();
-    carried.extend(
-        listed
-            .flatten()
-            .filter(|item| item.mode.is_blob())
-            .map(|item| item.path),
-    );
+    let mut base = Vec::new();
+    let mut own = previous.is_some();
+    let mut carried: BTreeSet<PathBuf> = BTreeSet::new();
+    trees_each(repository, previous.iter().chain(others), |items| {
+        carried.extend(
+            items
+                .iter()
+                .filter(|item| item.mode.is_blob())
+                .map(|item| item.path.clone()),
+        );
+        if std::mem::take(&mut own) {
+            base = items;
+        }
+    })?;
     let mut added = local_entries(repository)?;
     added.retain(|path| !carried.contains(path));
     Ok(Pending {
@@ -897,12 +894,15 @@ pub fn unsent(repository: &Repository, remote: &str) -> Result<BTreeSet<PathBuf>
     let remote = ref_component("remote", remote)?;
     let namespace = format!("{FETCHED}{remote}/");
     let refs = references(repository, &[&namespace])?;
-    let sent: BTreeSet<PathBuf> = trees_items(repository, refs.iter().map(|(_, commit)| commit))?
-        .into_iter()
-        .flatten()
-        .filter(|item| item.mode.is_blob())
-        .map(|item| item.path)
-        .collect();
+    let mut sent: BTreeSet<PathBuf> = BTreeSet::new();
+    trees_each(repository, refs.iter().map(|(_, commit)| commit), |items| {
+        sent.extend(
+            items
+                .into_iter()
+                .filter(|item| item.mode.is_blob())
+                .map(|item| item.path),
+        );
+    })?;
     let mut local = local_entries(repository)?;
     local.retain(|path| !sent.contains(path));
     Ok(local)
@@ -971,6 +971,57 @@ pub fn local_config(git_dir: &Path, pattern: &str) -> Result<Vec<(String, String
         .collect()
 }
 
+/// Each blob the machines' trees carry, by path: where a fork directory of
+/// this ledger root carries the path, each machine's blob at it; where none
+/// does, the path alone. Each machine's list is folded in as it arrives
+/// ([`trees_each`]); the first entry that fails its check fails the whole
+/// read once git has answered.
+fn carried_by<'r>(
+    repository: &Repository,
+    refs: &'r [MachineRef],
+) -> Result<(Carriers<'r>, BTreeSet<PathBuf>), GitError> {
+    let mut carried: BTreeMap<PathBuf, Vec<(ObjectId, &str)>> = BTreeMap::new();
+    let mut uncarried = BTreeSet::new();
+    let mut failed = None;
+    let mut listing_of = refs.iter();
+    trees_each(
+        repository,
+        refs.iter().map(|machine_ref| &machine_ref.commit),
+        |items| {
+            let Some(machine_ref) = listing_of.next() else {
+                return;
+            };
+            if failed.is_some() {
+                return;
+            }
+            for item in items {
+                if item.mode == Mode::Tree {
+                    continue;
+                }
+                if let Err(error) = check_entry(&machine_ref.commit, &item) {
+                    failed = Some(error);
+                    return;
+                }
+                if repository.carries_entry(&item.path) {
+                    carried
+                        .entry(item.path)
+                        .or_default()
+                        .push((item.oid, machine_ref.machine.as_str()));
+                } else {
+                    uncarried.insert(item.path);
+                }
+            }
+        },
+    )?;
+    if let Some(error) = failed {
+        return Err(error);
+    }
+    Ok((carried, uncarried))
+}
+
+/// The machines whose trees carry a path, each with its blob there.
+type Carriers<'r> = BTreeMap<PathBuf, Vec<(ObjectId, &'r str)>>;
+
 /// Write every entry `refs` carry, in a fork `repository` carries, that the
 /// ledger root lacks, that every ref carrying it agrees on, and that parses.
 ///
@@ -1004,28 +1055,7 @@ pub fn local_config(git_dir: &Path, pattern: &str) -> Result<Vec<(String, String
 /// its exact bytes; anything else there differs from every blob. Two refs
 /// carrying one blob at a path carry one entry.
 pub fn materialise(repository: &Repository, refs: &[MachineRef]) -> Result<Materialised, GitError> {
-    let mut carried: BTreeMap<PathBuf, Vec<(ObjectId, &str)>> = BTreeMap::new();
-    let mut uncarried = BTreeSet::new();
-    let listed = trees_items(
-        repository,
-        refs.iter().map(|machine_ref| &machine_ref.commit),
-    )?;
-    for (machine_ref, items) in refs.iter().zip(listed) {
-        for item in items {
-            if item.mode == Mode::Tree {
-                continue;
-            }
-            check_entry(&machine_ref.commit, &item)?;
-            if repository.carries_entry(&item.path) {
-                carried
-                    .entry(item.path)
-                    .or_default()
-                    .push((item.oid, machine_ref.machine.as_str()));
-            } else {
-                uncarried.insert(item.path);
-            }
-        }
-    }
+    let (carried, uncarried) = carried_by(repository, refs)?;
     let mut done = Materialised::default();
     for path in uncarried {
         if occupant(repository, &path)? != Occupant::Nothing {
@@ -1262,7 +1292,7 @@ fn write_entry(path: &Path, content: &[u8]) -> Result<bool, GitError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tree::{push_quoted, tree_item};
+    use tree::{push_quoted, tree_item, trees_items};
 
     #[test]
     fn a_ref_component_is_one_plain_name() {
@@ -1893,6 +1923,11 @@ mod tests {
             // When / Then: the good one alone reads, and a batch with either
             // of the others fails.
             assert_eq!(trees_items(&repository, [&good]).unwrap().len(), 1);
+            // Each list reaches the caller before the next commit is read:
+            // a good commit's list is given before a missing one fails.
+            let mut given = 0;
+            assert!(trees_each(&repository, [&good, &absent], |_| given += 1).is_err());
+            assert_eq!(given, 1, "{format}");
             assert!(
                 trees_items(&repository, [&good, &absent]).is_err(),
                 "{format}"
