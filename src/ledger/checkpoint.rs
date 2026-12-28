@@ -821,6 +821,60 @@ mod tests {
     }
 
     #[test]
+    fn a_read_opens_each_entry_file_in_the_directory_it_listed() {
+        /// Point the symlink `link` at `at`.
+        fn point(link: &Path, at: &Path) {
+            let _ = std::fs::remove_file(link);
+            std::os::unix::fs::symlink(at, link).unwrap();
+        }
+
+        // Given: a ledger reached through a symlink to its directory, and
+        // another directory holding a file of the same name.
+        let dir = tempfile::tempdir().unwrap();
+        let checkpoint = dir.path().join("checkpoint.json");
+        let first = dir.path().join("first");
+        let path = Ledger::at(first.clone())
+            .append(&note(1, "in the first"))
+            .unwrap();
+        let second = dir.path().join("second");
+        std::fs::create_dir_all(&second).unwrap();
+        let other = Ledger::at(dir.path().join("elsewhere"))
+            .append(&note(1, "in the second"))
+            .unwrap();
+        std::fs::rename(&other, second.join(path.file_name().unwrap())).unwrap();
+        let link = dir.path().join("linked");
+        let through = Ledger::at(link.clone());
+
+        // A whole read, a read that writes the checkpoint, one that takes
+        // the entry from it, and a read of each entry.
+        for case in ["whole", "parsed", "kept", "each"] {
+            // When: the link is pointed at the other directory once the read
+            // lists the first.
+            point(&link, &first);
+            let (moving, to) = (link.clone(), second.clone());
+            let watching = watch::watch(move |seen| {
+                if matches!(seen, Seen::Listed) {
+                    point(&moving, &to);
+                }
+            });
+            let entries: Vec<Entry> = match case {
+                "whole" => through.read().unwrap().entries,
+                "each" => through
+                    .entry_reads()
+                    .unwrap()
+                    .into_iter()
+                    .map(|(_, read)| read.unwrap())
+                    .collect(),
+                _ => checkpointed(&through, &checkpoint).read().unwrap().entries,
+            };
+            drop(watching);
+
+            // Then: the read takes the entry from the directory it listed.
+            assert_eq!(entries, vec![note(1, "in the first")], "{case}");
+        }
+    }
+
+    #[test]
     fn a_checkpoint_another_knives_or_another_directory_wrote_is_not_taken() {
         let knives = knives().unwrap();
         for case in ["format", "version", "build", "directory"] {
