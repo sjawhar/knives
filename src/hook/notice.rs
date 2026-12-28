@@ -762,6 +762,7 @@ mod tests {
             started: "2026-01-01T00:00:00Z".to_owned(),
             files: Vec::new(),
             place: None,
+            boot: None,
             machine: None,
             ledger_commit: None,
         }

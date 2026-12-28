@@ -286,7 +286,7 @@ impl Scenario {
         let held = landed_resume(&self.shared, machine, before, reason);
         let copy = machine.claim(BRANCH);
         for key in [
-            "repo", "branch", "owner", "kind", "started", "place", "machine", "why",
+            "repo", "branch", "owner", "kind", "started", "place", "boot", "machine", "why",
         ] {
             assert_eq!(copy[key], held.get(key), "saved {key}: {copy}");
         }
@@ -372,6 +372,7 @@ fn landed_resume(shared: &Shared, machine: &Machine, before: &Held, reason: &str
     }
     assert_eq!(held.get("why"), reason);
     assert_eq!(held.get("place"), knives::liveness::this_place());
+    assert_eq!(held.get("boot"), lab::this_boot());
     assert_eq!(held.get("machine"), machine.name);
     let path = format!("{FORK}/{}", held.get("entry"));
     assert!(
@@ -648,6 +649,7 @@ pub(super) fn gr01(variant: SourceCase) {
     } else if variant == SourceCase::LegacyPlaceAbsent {
         let mut record = case.shared.claim(BRANCH).expect("held").record;
         record.remove("place");
+        record.remove("boot");
         case.publish(&record);
     } else if variant == SourceCase::FetchFailure {
         lab::jj(
@@ -1128,7 +1130,7 @@ pub(super) fn gr14(reason: bool) {
     let output = case.run(one, &mut command);
     status(&output, 0);
     let after = case.shared.claim(BRANCH).expect("claim remains");
-    for key in ["owner", "kind", "started", "place", "machine"] {
+    for key in ["owner", "kind", "started", "place", "boot", "machine"] {
         assert_eq!(after.get(key), before.get(key));
     }
     if reason {

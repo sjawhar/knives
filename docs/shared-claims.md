@@ -36,9 +36,11 @@ owner is: [design.md, Harness adapters](design.md#harness-adapters). This file h
 - `knives.machine` is one ref name component of at most 243 bytes: it spells
   `refs/knives/<machine>`, and GitHub refuses a ref over 255 bytes. A git directory naming a longer
   one is refused, with the command that names the machine again.
-- A ledger claim records its place, so its own holder's `finish` on another host refuses as the
-  README's [`finish` row](../README.md#commands) says. An owned rebuild updates that place to the
-  current one. Without a rebuild, `finish --force --why "<reason>"` releases an old-place claim.
+- A ledger claim records its place and the boot it was taken in, so its own holder's `finish` on
+  another host refuses as the README's [`finish` row](../README.md#commands) says, and one on this
+  host after that boot ended does not. An owned rebuild updates that place and boot to the current
+  ones. Without a rebuild, `finish --force --why "<reason>"` releases an old-place claim of this
+  boot, of another host, or one that records no boot.
 
 ## Resuming a missing workspace
 
@@ -58,7 +60,9 @@ owner is: [design.md, Harness adapters](design.md#harness-adapters). This file h
   claim deletion. A successfully created workspace remains after a save failure. The error
   reports the failed boundary, not a successful rebuild or a claim of continued ownership.
   Another writer can have changed the remote claim since publication.
-- Existing-workspace resume and local-only resume retain their original location semantics.
+- Existing-workspace resume and local-only resume retain their original location semantics,
+  except for a claim this machine took in a boot of this host that has ended: any resume of it
+  that finds its workspace, by its holder or by possession, moves it to this place and boot.
 
 ## Refusals
 

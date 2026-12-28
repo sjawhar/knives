@@ -289,9 +289,17 @@ fn taken_when(claim: &Claim, now: jiff::Timestamp) -> String {
 /// out escaped, as the machine names do.
 pub fn unreadable_activity(claim: &Claim, machine: &str, here: &str) -> String {
     if machine == here {
+        let ended = if claim.in_ended_boot(Some(here)) {
+            format!(
+                " during boot {}, which has ended",
+                crate::ledger::inline_human_text(claim.boot.as_deref().unwrap_or_default())
+            )
+        } else {
+            String::new()
+        };
         format!(
             "its activity cannot be read here: this config home did not record that claim, \
-             which was taken in {}",
+             which was taken in {}{ended}",
             claim.place.as_deref().map_or_else(
                 || "a place it does not record".to_owned(),
                 crate::ledger::inline_human_text
@@ -526,6 +534,7 @@ pub fn copy_of(target: &BranchTarget, commit: &CommitId, record: ClaimRecord) ->
         started: record.started,
         files: Vec::new(),
         place: record.place,
+        boot: record.boot,
         machine: Some(record.machine),
         ledger_commit: Some(commit.as_str().to_owned()),
     }
@@ -680,6 +689,7 @@ mod tests {
             started: "2026-01-01T00:00:00Z".into(),
             files: Vec::new(),
             place: None,
+            boot: None,
             machine: None,
             ledger_commit: None,
         }

@@ -937,6 +937,57 @@ fn start_refusing_a_claim_taken_in_another_place_says_the_scan_proves_nothing() 
 }
 
 #[test]
+fn start_refusing_a_claim_taken_on_this_host_in_a_boot_that_has_ended_says_so() {
+    // Every process of a boot ended with it, so a claim taken in another PID
+    // namespace of this host during a boot that has ended has nothing of its
+    // own left working in the workspace: the refusal says so rather than
+    // calling the list evidence of nothing.
+    let lab = Lab::new();
+    let (home, _consumer) = release_test_home(&lab);
+    claimed_by_agent_one(&lab, home.path());
+    let place = lab::another_place_on_this_host();
+    let ended = lab::ended_boot();
+    let state_path = home.path().join("state.json");
+    let mut state: Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).expect("state"))
+            .expect("parse state");
+    state["claims"]["demo/feat/gamma"]["place"] = Value::String(place.clone());
+    state["claims"]["demo/feat/gamma"]["boot"] = Value::String(ended.clone());
+    std::fs::write(
+        &state_path,
+        serde_json::to_string(&state).expect("serialise state"),
+    )
+    .expect("rewrite state");
+
+    let refused = tried(
+        &lab,
+        home.path(),
+        "agent-two",
+        &["--text", "start", "feat/gamma", "--repo", "demo"],
+    );
+
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(2), "stderr: {stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "the claim was taken in {place} during boot {ended}, which has ended\n"
+        )),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "every process of the boot the claim was taken in ended with it, and nothing this \
+             machine can see is working in the workspace"
+        ),
+        "stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("is evidence of nothing"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
 fn the_start_refusal_escapes_the_control_characters_of_the_claims_reason() {
     // The reason is the text of whatever session took the claim, and every
     // session of this machine reads the state file it sits in: unescaped,

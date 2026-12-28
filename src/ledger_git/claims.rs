@@ -157,6 +157,10 @@ pub struct ClaimRecord {
     /// Where it was taken ([`crate::liveness::this_place`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<String>,
+    /// The kernel boot it was taken in ([`crate::liveness::this_boot`]).
+    /// A knives before it was recorded writes none and ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<String>,
     /// The `knives.machine` of the ledger git directory that took it.
     pub machine: String,
 }
@@ -890,6 +894,7 @@ mod tests {
             why: "port the parser".to_owned(),
             started: "2026-11-16T08:00:00Z".to_owned(),
             place: Some("box-one/4026531836".to_owned()),
+            boot: Some("6c1d2a5e-3f0b-4f7e-9a51-2d8e4b7c9f10".to_owned()),
             machine: machine.to_owned(),
         }
     }
@@ -1039,6 +1044,7 @@ mod tests {
             record("machine-one", "owner-one"),
             ClaimRecord {
                 place: None,
+                boot: None,
                 kind: OwnerKind::OsUser,
                 ..record("machine-one", "owner-one")
             },
@@ -1070,6 +1076,7 @@ mod tests {
             Ok(ClaimRecord {
                 kind: OwnerKind::WorkspaceDerived,
                 place: None,
+                boot: None,
                 ..record("machine-one", "owner-one")
             })
         );

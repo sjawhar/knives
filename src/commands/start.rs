@@ -43,6 +43,7 @@ use crate::ledger::{
 };
 use crate::ledger_git::{ClaimError, ClaimRecord, ClaimRef, HeldClaim};
 use crate::ledger_sweep::{self, ClaimOutcome, LedgerFailure, NotApplied, SharedFork};
+use crate::liveness::Taken;
 use crate::release_model::newest_release;
 use crate::seen;
 use crate::store::{BranchLock, Claim, ForkLock, Store, default_state_path};
@@ -387,7 +388,7 @@ fn refuse_claim(
         "{}{}\n{}\nuse `knives start {} --force --why \"…\"` to seize the claim",
         anonymous_note(anonymous),
         render_claim_context(claim, None, Some(last_seen), jiff::Timestamp::now()),
-        claim_evidence(claim, workspace),
+        claim_evidence(claim, workspace, None),
         crate::ledger::shell_word(&claim.branch),
     );
     Exit::Usage
@@ -401,8 +402,10 @@ fn refuse_claim(
 /// live, and the only evidence of that on this machine is a process inside
 /// the workspace. [`crate::liveness::live_users`] sees what this process can
 /// see, so its silence proves nothing about a claim taken in another PID
-/// namespace, and the lines say which case this is rather than leaving the
-/// reader to compare two places by eye.
+/// namespace, unless that namespace was on this host in a boot that has
+/// ended, and ended with it ([`crate::liveness::taken`]). The lines say
+/// which case this is rather than leaving the reader to compare two places
+/// by eye.
 ///
 /// A process line is another party's text: the command comes from the
 /// `/proc/<pid>/cmdline` of a process this caller did not start, or its
@@ -416,7 +419,7 @@ fn refuse_claim(
 /// whichever session registered that workspace, so it goes out escaped as
 /// well. The pid is a number this process read as one, and the branch is
 /// this caller's own argument.
-fn claim_evidence(claim: &crate::store::Claim, workspace: &Path) -> String {
+fn claim_evidence(claim: &crate::store::Claim, workspace: &Path, machine: Option<&str>) -> String {
     let users = crate::liveness::others_using(workspace);
     // A directory that vanished leaves the same empty list as a workspace
     // nobody is in, so the path is judged on its own. A dangling symbolic
@@ -444,26 +447,34 @@ fn claim_evidence(claim: &crate::store::Claim, workspace: &Path) -> String {
                 .map(|user| format!("  {}", crate::ledger::inline_human_text(&user.to_string()))),
         );
     }
-    let here = crate::liveness::this_place();
-    let taken_here = claim.place.as_deref() == Some(here.as_str());
-    lines.push(match claim.place.as_deref() {
-        Some(_) if taken_here => "the claim was taken in this place".to_owned(),
-        Some(place) => format!(
+    let taken = claim.place.as_deref().zip(claim.taken(machine));
+    lines.push(match taken {
+        Some((_, Taken::Here)) => "the claim was taken in this place".to_owned(),
+        Some((place, Taken::EndedBoot)) => format!(
+            "the claim was taken in {} during boot {}, which has ended",
+            crate::ledger::inline_human_text(place),
+            crate::ledger::inline_human_text(claim.boot.as_deref().unwrap_or_default()),
+        ),
+        Some((place, Taken::Elsewhere)) => format!(
             "the claim was taken in another place, {}",
             crate::ledger::inline_human_text(place)
         ),
         None => "the claim records no place".to_owned(),
     });
     lines.push(
-        match (users.is_empty(), taken_here) {
+        match (users.is_empty(), taken.map(|(_, taken)| taken)) {
             (false, _) => {
                 "a process named above is evidence that the work in the workspace is live"
             }
-            (true, true) => {
+            (true, Some(Taken::Here)) => {
                 "the list was read in the place the claim was taken, so nothing this machine can \
                  see is working in the workspace"
             }
-            (true, false) => {
+            (true, Some(Taken::EndedBoot)) => {
+                "every process of the boot the claim was taken in ended with it, and nothing this \
+                 machine can see is working in the workspace"
+            }
+            (true, Some(Taken::Elsewhere) | None) => {
                 "an empty list is evidence of nothing here, because this machine cannot see the \
                  processes of another host or agent box"
             }
@@ -537,6 +548,15 @@ fn resume_claim(
         _ => None,
     };
     let claim = restated.as_ref().unwrap_or(claim);
+    // Taken up again here, its workspace there, after the boot it was taken
+    // in ended, the claim is held here now, whoever took it up: left in that
+    // boot, a finish of its holder from another place would release it while
+    // work goes on here. A resume that finds no workspace directory resumes
+    // no work here, so the claim stays where it was.
+    let moved = (context.destination.is_dir() && claim.in_ended_boot(None))
+        .then(|| context.store.relocate_claim(&target))
+        .flatten();
+    let claim = moved.as_ref().unwrap_or(claim);
     // The immutable explanation before the mutable claim state, as a release
     // records it: a failed append leaves the reason the claim already held.
     scribe_for(context).record(&event_draft(context, event.to_owned()).about_claim(
@@ -1181,12 +1201,13 @@ fn record_of(claim: &Claim, here: &str) -> ClaimRecord {
         why: claim.why.clone(),
         started: claim.started.clone(),
         place: claim.place.clone(),
+        boot: claim.boot.clone(),
         machine: claimed_on(claim, here).to_owned(),
     }
 }
 
-/// A claim of the branch for the caller, taken now, in this place and on
-/// this machine, for `reason`.
+/// A claim of the branch for the caller, taken now, in this place during
+/// this boot and on this machine, for `reason`.
 fn new_record(context: &StartContext<'_>, on: &OnLedger<'_>, reason: &str) -> ClaimRecord {
     ClaimRecord {
         repo: context.fork.upstream.to_string(),
@@ -1196,6 +1217,7 @@ fn new_record(context: &StartContext<'_>, on: &OnLedger<'_>, reason: &str) -> Cl
         why: reason.to_owned(),
         started: jiff::Timestamp::now().to_string(),
         place: Some(crate::liveness::this_place()),
+        boot: crate::liveness::this_boot(),
         machine: on.machine().to_owned(),
     }
 }
@@ -1327,7 +1349,7 @@ fn shared_start(
             let activity = claims.readable(claim, on.machine()).then(|| {
                 (
                     seen::last_seen_in(claim, &fork.checkout.path, &seen::load()),
-                    claim_evidence(claim, &destination),
+                    claim_evidence(claim, &destination, Some(on.machine())),
                 )
             });
             let refused = Refused {
@@ -1680,7 +1702,9 @@ fn seized_event(
 /// [`resume_claim`] on a fork that shares its ledger.
 ///
 /// A genuine local claim keeps local resume semantics. Existing shared
-/// workspaces keep their recorded location; only a missing workspace whose
+/// workspaces keep their recorded location, but for a claim this machine took
+/// in a boot of this host that has ended, which any resume moves here, as
+/// [`resume_claim`] does; only a missing workspace whose
 /// shared claim names this identity can be rebuilt. That rebuild must publish
 /// a leased resume before clearing registrations or creating the workspace.
 fn resume_shared(
@@ -1716,17 +1740,28 @@ fn resume_shared(
         "resumed"
     };
     // As on a fork that shares no ledger, only the holder's own name speaks
-    // for the reason its claim carries.
-    let copy = if let Some(why) = context.why.filter(|_| held.owner == context.identity.owner) {
+    // for the reason its claim carries, and any resume with the workspace
+    // there of a claim this machine took in a boot that has ended moves it
+    // here ([`resume_claim`]).
+    let own = held.owner == context.identity.owner;
+    let why = context.why.filter(|_| own);
+    let moved = context.destination.is_dir() && held.in_ended_boot(Some(on.machine()));
+    let copy = if why.is_some() || moved {
+        let why = why.unwrap_or(held.why.as_str());
         let draft = event_draft(context, event.to_owned()).about_claim(
             Some(ClaimChange::Resumed),
             Some(why),
             None,
         );
-        let record = ClaimRecord {
+        let mut record = ClaimRecord {
             why: why.to_owned(),
             ..record_of(held, on.machine())
         };
+        if moved {
+            record.place = Some(crate::liveness::this_place());
+            record.boot = crate::liveness::this_boot();
+            on.machine().clone_into(&mut record.machine);
+        }
         match land(context, on, record, &draft) {
             Ok((_, copy)) => copy,
             Err(exit) => return Ok(exit),
@@ -1839,6 +1874,7 @@ fn rebuild_shared(
         .prepare_workspace_forget(&context.workspace, &context.destination)?;
     let mut record = record_of(held, on.machine());
     record.place = Some(crate::liveness::this_place());
+    record.boot = crate::liveness::this_boot();
     on.machine().clone_into(&mut record.machine);
     if let Some(why) = context.why {
         why.clone_into(&mut record.why);
@@ -2282,6 +2318,7 @@ mod tests {
             started: "2026-11-16T08:00:00Z".into(),
             files: Vec::new(),
             place: Some("box-one 4026531836".into()),
+            boot: None,
             machine: Some("machine-one".into()),
             ledger_commit: Some("0123456789abcdef0123456789abcdef01234567".into()),
         }

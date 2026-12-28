@@ -2423,3 +2423,38 @@ pub fn visible_commits_and_bookmarks(directory: &Path) -> (String, String) {
         ),
     )
 }
+
+/// This kernel's boot, as Linux names it. Read here, not from knives, so a
+/// test does not take the code under test at its word.
+pub fn this_boot() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .expect("read this kernel's boot id")
+        .trim()
+        .to_owned()
+}
+
+/// A boot this kernel does not run: an earlier boot of this host.
+pub fn ended_boot() -> String {
+    let ended = "00000000-0000-4000-8000-000000000000";
+    assert_ne!(
+        this_boot(),
+        ended,
+        "fixture: this kernel runs the ended boot"
+    );
+    ended.to_owned()
+}
+
+/// A place on this host that is not this process's own: this host's name
+/// and a PID namespace no process of this test runs in.
+pub fn another_place_on_this_host() -> String {
+    let here = knives::liveness::this_place();
+    let (host, namespace) = here
+        .rsplit_once(' ')
+        .expect("a place names a host and a PID namespace");
+    let other = "pid:[4026532999]";
+    assert_ne!(
+        namespace, other,
+        "fixture: this test runs in the other namespace"
+    );
+    format!("{host} {other}")
+}

@@ -64,6 +64,14 @@ pub struct Claim {
     /// workspace is still in use. Absent on claims taken before it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<String>,
+    /// The kernel boot the claim was taken in or its workspace rebuilt in
+    /// ([`crate::liveness::this_boot`]), beside its place. A PID namespace
+    /// ends with its boot, so a claim taken on this host in a boot that has
+    /// ended has no process left to see ([`crate::liveness::taken`]). Absent
+    /// on claims taken before it was recorded, and where the boot could not
+    /// be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<String>,
     /// The `knives.machine` of the ledger git directory that took the claim
     /// or rebuilt its missing workspace, on a fork that shares its ledger;
     /// absent on a claim this machine keeps to itself.
@@ -85,6 +93,36 @@ pub struct Claim {
 impl Claim {
     pub fn key(&self) -> String {
         format!("{}/{}", self.repo, self.branch)
+    }
+
+    /// Where this claim was taken, seen from this process
+    /// ([`crate::liveness::taken`]), judged through the ledger git
+    /// directory `machine` where the fork shares its ledger: a claim another
+    /// machine took is on this host only where its host name is this one's.
+    /// `None` for a claim that records no place.
+    ///
+    /// A claim that records no machine is this config home's own. One that
+    /// records a machine is this machine's only where `machine` names it: a
+    /// copy of a ledger claim read where the registry names no ledger
+    /// (`machine` is `None`) may be any machine's.
+    pub fn taken(&self, machine: Option<&str>) -> Option<crate::liveness::Taken> {
+        let place = self.place.as_deref()?;
+        let same_machine = match (self.machine.as_deref(), machine) {
+            (Some(theirs), Some(ours)) => theirs == ours,
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        Some(crate::liveness::taken(
+            place,
+            self.boot.as_deref(),
+            same_machine,
+        ))
+    }
+
+    /// Whether this claim was taken on this host in a boot that has ended
+    /// ([`Self::taken`]).
+    pub fn in_ended_boot(&self, machine: Option<&str>) -> bool {
+        self.taken(machine) == Some(crate::liveness::Taken::EndedBoot)
     }
 }
 
@@ -493,6 +531,7 @@ impl Store {
             started: jiff::Timestamp::now().to_string(),
             files: Vec::new(),
             place: Some(crate::liveness::this_place()),
+            boot: crate::liveness::this_boot(),
             machine: None,
             ledger_commit: None,
         };
@@ -523,6 +562,19 @@ impl Store {
         let key = target.key();
         let mut record = self.state.claims.get(&key)?.clone();
         why.clone_into(&mut record.why);
+        self.set_claim(key, Some(record.clone()));
+        Some(record)
+    }
+
+    /// Move the claim of `target` to this place and boot: its holder took
+    /// its workspace up again here after the boot the claim was taken in
+    /// ended. Left in the ended boot, it would let a finish of the same
+    /// holder from another place release it while work goes on here.
+    pub fn relocate_claim(&mut self, target: &BranchTarget) -> Option<Claim> {
+        let key = target.key();
+        let mut record = self.state.claims.get(&key)?.clone();
+        record.place = Some(crate::liveness::this_place());
+        record.boot = crate::liveness::this_boot();
         self.set_claim(key, Some(record.clone()));
         Some(record)
     }
@@ -1318,6 +1370,7 @@ mod tests {
         assert_eq!(restated.why, "finish the port");
         assert_eq!(restated.started, taken.started);
         assert_eq!(restated.place, taken.place);
+        assert_eq!(restated.boot, taken.boot);
         assert_eq!(subject.claims(None), vec![&restated]);
     }
 
@@ -1362,6 +1415,7 @@ mod tests {
             kind: OwnerKind::HarnessSession,
             started: "2026-11-16T08:00:00Z".to_owned(),
             place: Some("box-two 4026531836".to_owned()),
+            boot: Some("6c1d2a5e-3f0b-4f7e-9a51-2d8e4b7c9f10".to_owned()),
             machine: Some("machine-two".to_owned()),
             ledger_commit: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
             ..local
@@ -1373,6 +1427,42 @@ mod tests {
         // claim commit with it.
         let reloaded = store(dir.path());
         assert_eq!(reloaded.claims(None), vec![&copy]);
+    }
+
+    #[test]
+    fn a_ledger_claim_read_where_no_ledger_names_this_machine_is_no_claim_of_a_boot_that_ended() {
+        // Given: a claim taken on this host, in another PID namespace,
+        // during a boot that is not this one.
+        let host = crate::liveness::this_place()
+            .rsplit_once(' ')
+            .map(|(host, _)| host.to_owned())
+            .expect("this place names a host");
+        let claim = |machine: Option<&str>| Claim {
+            owner: "owner-one".to_owned(),
+            kind: OwnerKind::HarnessSession,
+            started: "2026-11-16T08:00:00Z".to_owned(),
+            why: "port it".to_owned(),
+            repo: "demo".to_owned(),
+            branch: "feat/gamma".to_owned(),
+            files: Vec::new(),
+            place: Some(format!("{host} pid:[4026532999]")),
+            boot: Some("00000000-0000-4000-8000-000000000000".to_owned()),
+            machine: machine.map(str::to_owned),
+            ledger_commit: machine.map(|_| "0123456789abcdef0123456789abcdef01234567".to_owned()),
+        };
+        assert!(
+            crate::liveness::this_boot().is_some(),
+            "this kernel's boot id is unreadable"
+        );
+
+        // Then: this config home's own claim, and a ledger claim this
+        // machine took, are of a boot that has ended ...
+        assert!(claim(None).in_ended_boot(None));
+        assert!(claim(Some("machine-one")).in_ended_boot(Some("machine-one")));
+        // ... while a ledger claim another machine took is not, nor a copy
+        // of one read where the registry names no ledger.
+        assert!(!claim(Some("machine-two")).in_ended_boot(Some("machine-one")));
+        assert!(!claim(Some("machine-two")).in_ended_boot(None));
     }
 
     #[test]
