@@ -533,7 +533,17 @@ fn send(destination: &Destination, tally: &mut Tally) -> Result<Vec<String>, Swe
 /// wrote `#N merged`, and the one that commits second commits none. Only an
 /// entry no ref carries is removed, so what any machine committed stays.
 ///
-/// That check reads every entry of each fork it carries, and what it cannot
+/// An entry repeats only another transition of the same pull request, so a
+/// fork where none of this machine's new entries is a transition event has
+/// nothing to discard. This machine's new entries are read first, alone, and
+/// a fork's other entries are read only where one of them is a transition. A
+/// claim's change writes no transition, so unless an earlier transition of
+/// this machine's is still unsent, it reads no committed entry while it holds
+/// the ledger's lock and the transport lock: on a ledger of 30,034 entries,
+/// 21,341 of them in one fork, that read took 27 s to 43 s of each `start`
+/// and `finish` (INFRA-10215).
+///
+/// Where the check runs, it reads every entry of the fork, and what it cannot
 /// read holds back nothing else. A fork whose directory cannot be listed is
 /// left unchecked, and an entry that does not parse is left out of the
 /// check; either is a problem, and the rest is committed. An entry of this
@@ -556,7 +566,32 @@ fn filtered_pending(
         .map(|path| repository.work_tree().join(path))
         .collect();
     for fork in repository.forks() {
-        let reads = match Ledger::at(repository.work_tree().join(fork.as_str())).entry_reads() {
+        let directory = repository.work_tree().join(fork.as_str());
+        let own: Vec<PathBuf> = uncommitted
+            .iter()
+            .filter(|path| path.parent() == Some(directory.as_path()))
+            .cloned()
+            .collect();
+        let mut transition = false;
+        let mut unreadable = BTreeSet::new();
+        for (path, read) in crate::ledger::entry_reads_of(own) {
+            match read {
+                Ok(entry) => {
+                    transition |= crate::ledger::transitions::transition_of(&entry).is_some();
+                }
+                Err(error) => {
+                    if let Ok(relative) = path.strip_prefix(repository.work_tree()) {
+                        pending.forget(relative);
+                    }
+                    problems.push(unsendable(&error, fork));
+                    unreadable.insert(path);
+                }
+            }
+        }
+        if !transition {
+            continue;
+        }
+        let reads = match Ledger::at(directory).entry_reads() {
             Ok(reads) => reads,
             Err(error) => {
                 problems.push(format!("{fork}: repeated transitions not checked: {error}"));
@@ -567,14 +602,14 @@ fn filtered_pending(
         for (path, read) in reads {
             match read {
                 Ok(entry) => entries.push((path, entry)),
+                // This machine's own: read, left out and reported above.
+                Err(_) if unreadable.contains(&path) => {}
+                // This machine's own, changed since it was read above.
                 Err(error) if uncommitted.contains(&path) => {
                     if let Ok(relative) = path.strip_prefix(repository.work_tree()) {
                         pending.forget(relative);
                     }
-                    problems.push(format!(
-                        "{error}; not sent until it is fixed or removed, since every \
-                         machine that took it would fail to read {fork}'s ledger"
-                    ));
+                    problems.push(unsendable(&error, fork));
                 }
                 Err(error) => problems.push(format!(
                     "{error}; left out of the check for repeated transitions"
@@ -597,6 +632,16 @@ fn filtered_pending(
         }
     }
     Ok((pending, problems))
+}
+
+/// The problem for an entry of this machine's own that does not parse: it is
+/// left out of the commit, since a peer that took it would fail every read of
+/// `fork`'s ledger, and a committed entry is never rewritten.
+fn unsendable(error: &crate::ledger::LedgerError, fork: &UpstreamName) -> String {
+    format!(
+        "{error}; not sent until it is fixed or removed, since every machine that \
+         took it would fail to read {fork}'s ledger"
+    )
 }
 
 /// Whether any destination still being swept has an entry no ref carries.
