@@ -1590,10 +1590,15 @@ mod tests {
     /// ledger root.
     fn fetched_peers(repository: &Repository, peers: usize) {
         for peer in 0..peers {
-            let entry = written(
-                repository,
-                &format!("20261116T090000.{peer:09}Z-{peer:04x}.md"),
-            );
+            let entry =
+                Path::new("example/fork").join(format!("20261116T090000.{peer:09}Z-{peer:04x}.md"));
+            let path = repository.work_tree().join(&entry);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                &path,
+                format!("+++\nts = \"2026-11-16T09:00:00Z\"\nowner = \"ses_peer_{peer}\"\nkind = \"note\"\n+++\npeer entry\n"),
+            )
+            .unwrap();
             let blobs = hash_objects(repository, [entry.as_path()], true).unwrap();
             std::fs::remove_file(repository.work_tree().join(&entry)).unwrap();
             let tree =
@@ -1604,22 +1609,29 @@ mod tests {
         }
     }
 
-    /// How many git commands `read` starts, as `GIT_TRACE` logs each one
-    /// in `log`.
+    /// The git commands `read` starts, as `GIT_TRACE` logs each one in
+    /// `log`: the command line after `git`. A read that starts none fails,
+    /// since it would also be what a trace that logged nothing shows.
     fn git_commands_started(
         environment: &crate::config::test_support::EnvironmentGuard,
         log: &Path,
         read: impl FnOnce(),
-    ) -> usize {
+    ) -> Vec<String> {
         environment.set("GIT_TRACE", log.to_str().unwrap());
         read();
         environment.remove("GIT_TRACE");
-        let traced = std::fs::read_to_string(log).unwrap_or_default();
-        std::fs::remove_file(log).ok();
-        traced
+        let traced = std::fs::read_to_string(log).unwrap();
+        std::fs::remove_file(log).unwrap();
+        let started: Vec<String> = traced
             .lines()
-            .filter(|line| line.contains("trace: built-in: git "))
-            .count()
+            .filter_map(|line| line.split_once("trace: built-in: git "))
+            .map(|(_, command)| command.to_owned())
+            .collect();
+        assert!(
+            !started.is_empty(),
+            "GIT_TRACE logged no command: {traced:?}"
+        );
+        started
     }
 
     #[test]
@@ -1638,29 +1650,57 @@ mod tests {
             fetched_peers(&repository, peers);
             let log = dir.path().join("git.log");
 
-            // When: a sweep reads what it would commit, writes in what the
-            // peers carry, and a report reads what the remote lacks.
+            // When: a sweep writes in what the peers carry and reads what it
+            // would commit, and a report reads what the remote lacks.
+            let materialised = git_commands_started(&environment, &log, || {
+                let refs = fetched(&repository, "origin").unwrap();
+                let done = materialise(&repository, &refs).unwrap();
+                assert_eq!(done.written, peers, "{done:?}");
+                assert!(done.conflicts.is_empty(), "{done:?}");
+            });
+            // The peers' entries are on disk now, and their refs carry them.
             let pending = git_commands_started(&environment, &log, || {
                 let pending = pending(&repository, "machine-own").unwrap();
                 assert!(pending.added().is_empty(), "{:?}", pending.added());
             });
-            let materialised = git_commands_started(&environment, &log, || {
-                let refs = fetched(&repository, "origin").unwrap();
-                let done = materialise(&repository, &refs).unwrap();
-                assert_eq!(done.written + done.unreadable.len(), peers, "{done:?}");
-                assert!(done.conflicts.is_empty(), "{done:?}");
-            });
             let unsent = git_commands_started(&environment, &log, || {
                 assert_eq!(unsent(&repository, "origin").unwrap(), BTreeSet::new());
             });
-            [pending, materialised, unsent]
+            [materialised, pending, unsent]
         });
 
-        // Then: each starts as many git commands for eight peers as for
-        // one: the trees are read through one command, not one per machine.
+        // Then: each starts the same git commands for eight peers as for
+        // one, and none lists a tree on its own: the trees are read through
+        // one command, not one per machine.
+        let kinds = |started: &[Vec<String>; 3]| -> Vec<Vec<String>> {
+            started
+                .iter()
+                .map(|commands| {
+                    commands
+                        .iter()
+                        .map(|command| {
+                            command
+                                .split(' ')
+                                .find(|word| !word.starts_with('-') && !word.contains('/'))
+                                .unwrap_or_default()
+                                .to_owned()
+                        })
+                        .collect()
+                })
+                .collect()
+        };
         assert_eq!(
-            started[0], started[1],
-            "git commands started by pending, materialise and unsent, with one peer and with eight"
+            kinds(&started[0]),
+            kinds(&started[1]),
+            "git commands started by materialise, pending and unsent, with one peer and with eight"
+        );
+        assert!(
+            started
+                .iter()
+                .flatten()
+                .flatten()
+                .all(|command| !command.contains("ls-tree")),
+            "{started:?}"
         );
     }
 
@@ -1742,6 +1782,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let (git_dir, repository, blob) = object_store(dir.path(), format);
             let gitlink = "1".repeat(blob.len());
+            let hollow = stored_tree(&git_dir, &[]);
             let deeper = stored_tree(
                 &git_dir,
                 &[
@@ -1759,6 +1800,10 @@ mod tests {
                     ("100664", b"odd", &blob),
                     ("40000", b"deeper", &deeper),
                     ("040000", b"padded", &deeper),
+                    ("100644", b"slash/name", &blob),
+                    ("150000", b"odd-kind", &blob),
+                    ("1100644", b"wide", &blob),
+                    ("40000", b"hollow", &hollow),
                 ],
             );
             let root = stored_tree(
@@ -1796,7 +1841,7 @@ mod tests {
                 .collect();
             assert_eq!(
                 expected.iter().map(Vec::len).collect::<Vec<_>>(),
-                [13, 11, 0],
+                [17, 15, 0],
                 "{format}: {expected:?}"
             );
             assert_eq!(
@@ -1824,6 +1869,7 @@ mod tests {
                 &repository,
                 &stored_tree(&git_dir, &[("10o644", b"x.md", &blob)]),
             );
+            let modeless = commit_of(&repository, &stored_tree(&git_dir, &[("", b"x.md", &blob)]));
 
             // When / Then: the good one alone reads, and a batch with either
             // of the others fails.
@@ -1836,6 +1882,9 @@ mod tests {
                 trees_items(&repository, [&malformed, &good]).is_err(),
                 "{format}"
             );
+            assert!(trees_items(&repository, [&modeless]).is_err(), "{format}");
+            let named = CommitId::new(format!("{}\n{}", good.as_str(), good.as_str()));
+            assert!(trees_items(&repository, [&named]).is_err(), "{format}");
         }
     }
 }

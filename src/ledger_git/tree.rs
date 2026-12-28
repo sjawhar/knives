@@ -69,11 +69,15 @@ impl Mode {
     }
 
     /// The mode a tree object stores in octal digits, as git reads it from
-    /// one: any regular file is [`Self::File`], or [`Self::Executable`]
-    /// when its owner may execute it, and any mode of no other kind is a
-    /// [`Self::Submodule`]; `None` for anything but octal digits. So a
-    /// mode git did not write reads as the one `ls-tree` prints for it.
+    /// one: its low 16 bits, of which any regular file is [`Self::File`],
+    /// or [`Self::Executable`] when its owner may execute it, and any mode
+    /// of no other kind is a [`Self::Submodule`]; `None` for no digits or
+    /// anything but octal digits. So a mode git did not write reads as the
+    /// one `ls-tree` prints for it.
     fn read(digits: &[u8]) -> Option<Self> {
+        if digits.is_empty() {
+            return None;
+        }
         let mut mode = 0_u32;
         for &digit in digits {
             if !(b'0'..=b'7').contains(&digit) {
@@ -81,7 +85,7 @@ impl Mode {
             }
             mode = mode.wrapping_shl(3).wrapping_add(u32::from(digit - b'0'));
         }
-        Some(match mode & 0o170_000 {
+        Some(match mode & 0o170_000 & 0xffff {
             0o100_000 if mode & 0o100 != 0 => Self::Executable,
             0o100_000 => Self::File,
             0o120_000 => Self::Symlink,
@@ -347,10 +351,14 @@ pub(super) fn references(
 /// One git command whatever the number of commits: a sweep reads every
 /// machine's tree while it holds the ledger's transport lock, and a command
 /// for each machine made that hold grow with every machine that ever wrote
-/// to the ledger. Each tree is listed as `ls-tree -r -t` lists it: its
-/// entries in the order the tree stores them, a subtree before what it
-/// holds, each path its directories' names and its own joined by `/`, and
-/// each mode as git reads one ([`Mode::read`]).
+/// to the ledger. Each tree is listed as `ls-tree -r -t` run at the root
+/// lists it, wherever this process runs: its entries in the order the tree
+/// stores them, a subtree before what it holds, each path its directories'
+/// names and its own joined by `/`, and each mode as git reads one
+/// ([`Mode::read`]). A commit that is not a full object id, a missing
+/// commit or subtree, a tree git cannot read, and a tree nested deeper than
+/// [`DEEPEST`] fail the whole read. git replaces no object here and fetches
+/// none it lacks: what the store holds is what is listed.
 pub(super) fn trees_items<'c>(
     repository: &Repository,
     commits: impl IntoIterator<Item = &'c CommitId>,
@@ -360,7 +368,18 @@ pub(super) fn trees_items<'c>(
         return Ok(Vec::new());
     }
     let mut command = repository.git();
-    command.args(["cat-file", "--batch"]);
+    command
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .args(["cat-file", "--batch"]);
+    // Each name is one line of the request: an id that is not one could
+    // spell two requests, or none.
+    if commits
+        .iter()
+        .any(|commit| ObjectId::parse(commit.as_str()).is_none())
+    {
+        return Err(output_error(&command, "a full object id for each commit"));
+    }
     converse(
         &mut command,
         "a tree under each commit, each entry `<mode> <name>\\0<id>`",
@@ -397,6 +416,9 @@ fn listed(
         }
         path.extend_from_slice(&entry.name);
         if entry.mode == Mode::Tree {
+            if open.len() >= DEEPEST {
+                return None;
+            }
             let held = asked_tree(requests, answers, entry.oid.as_str())?;
             open.push((path.clone(), held.into_iter()));
         }
@@ -408,6 +430,11 @@ fn listed(
     }
     Some(items)
 }
+
+/// The most trees one listing nests, its root included. A ledger's tree is
+/// three deep (`<owner>/<repository>/<entry>`); the bound ends a listing
+/// that would otherwise never end.
+const DEEPEST: usize = 4096;
 
 /// One entry of a tree object, as git stores it.
 struct Entry {
