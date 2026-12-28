@@ -1097,6 +1097,41 @@ fn a_resume_that_finds_no_workspace_leaves_the_claim_in_the_boot_that_ended() {
 }
 
 #[test]
+fn a_resume_that_finds_a_file_where_the_workspace_was_leaves_the_claim_in_the_boot_that_ended() {
+    // Given: the claim was taken on this host in a boot that has ended, and
+    // a regular file stands where its workspace was
+    let lab = Lab::new();
+    let (home, _consumer) = release_test_home(&lab);
+    let workspace = start(&lab, &home);
+    let place = another_place_on_this_host();
+    claim_taken_in(&home, &place, Some(&ended_boot()));
+    std::fs::remove_dir_all(&workspace).expect("remove the workspace");
+    std::fs::write(&workspace, "not a workspace\n").expect("write a file in its place");
+
+    // When: its holder starts the branch again, without `--force`
+    let resumed = lab::knives_command(
+        &lab.work,
+        home.path(),
+        lab.temp_path(),
+        &["--text", "start", "feat/gamma", "--repo", "demo"],
+    )
+    .env("KNIVES_OWNER", OWNER)
+    .output()
+    .expect("start");
+
+    // Then: no workspace directory was resumed here, so the claim stays in
+    // the place and boot it was taken in
+    let claim = claim_state(&home);
+    assert_eq!(
+        claim["boot"],
+        Value::String(ended_boot()),
+        "{claim:?} {}",
+        shown(&resumed)
+    );
+    assert_eq!(claim["place"], Value::String(place), "{claim:?}");
+}
+
+#[test]
 fn finish_refuses_its_own_claim_taken_in_another_namespace_of_this_boot() {
     // Given: the claim was taken on this host, during this boot, in a PID
     // namespace this finish does not run in: an agent box, whose processes

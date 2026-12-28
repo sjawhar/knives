@@ -100,11 +100,17 @@ impl Claim {
     /// directory `machine` where the fork shares its ledger: a claim another
     /// machine took is on this host only where its host name is this one's.
     /// `None` for a claim that records no place.
+    ///
+    /// A claim that records no machine is this config home's own. One that
+    /// records a machine is this machine's only where `machine` names it: a
+    /// copy of a ledger claim read where the registry names no ledger
+    /// (`machine` is `None`) may be any machine's.
     pub fn taken(&self, machine: Option<&str>) -> Option<crate::liveness::Taken> {
         let place = self.place.as_deref()?;
         let same_machine = match (self.machine.as_deref(), machine) {
             (Some(theirs), Some(ours)) => theirs == ours,
-            _ => true,
+            (Some(_), None) => false,
+            (None, _) => true,
         };
         Some(crate::liveness::taken(
             place,
@@ -1421,6 +1427,42 @@ mod tests {
         // claim commit with it.
         let reloaded = store(dir.path());
         assert_eq!(reloaded.claims(None), vec![&copy]);
+    }
+
+    #[test]
+    fn a_ledger_claim_read_where_no_ledger_names_this_machine_is_no_claim_of_a_boot_that_ended() {
+        // Given: a claim taken on this host, in another PID namespace,
+        // during a boot that is not this one.
+        let host = crate::liveness::this_place()
+            .rsplit_once(' ')
+            .map(|(host, _)| host.to_owned())
+            .expect("this place names a host");
+        let claim = |machine: Option<&str>| Claim {
+            owner: "owner-one".to_owned(),
+            kind: OwnerKind::HarnessSession,
+            started: "2026-11-16T08:00:00Z".to_owned(),
+            why: "port it".to_owned(),
+            repo: "demo".to_owned(),
+            branch: "feat/gamma".to_owned(),
+            files: Vec::new(),
+            place: Some(format!("{host} pid:[4026532999]")),
+            boot: Some("00000000-0000-4000-8000-000000000000".to_owned()),
+            machine: machine.map(str::to_owned),
+            ledger_commit: machine.map(|_| "0123456789abcdef0123456789abcdef01234567".to_owned()),
+        };
+        assert!(
+            crate::liveness::this_boot().is_some(),
+            "this kernel's boot id is unreadable"
+        );
+
+        // Then: this config home's own claim, and a ledger claim this
+        // machine took, are of a boot that has ended ...
+        assert!(claim(None).in_ended_boot(None));
+        assert!(claim(Some("machine-one")).in_ended_boot(Some("machine-one")));
+        // ... while a ledger claim another machine took is not, nor a copy
+        // of one read where the registry names no ledger.
+        assert!(!claim(Some("machine-two")).in_ended_boot(Some("machine-one")));
+        assert!(!claim(Some("machine-two")).in_ended_boot(None));
     }
 
     #[test]
