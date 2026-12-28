@@ -13,7 +13,7 @@
 #[path = "common/lab.rs"]
 mod lab;
 
-use lab::{Lab, release_test_home};
+use lab::{Lab, another_place_on_this_host, ended_boot, release_test_home, this_boot};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
@@ -121,6 +121,28 @@ impl Drop for Sleeper {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+/// Record in `state.json` that the branch's claim was taken in `place`,
+/// during `boot`, or during no boot it records.
+fn claim_taken_in(home: &tempfile::TempDir, place: &str, boot: Option<&str>) {
+    let path = home.path().join("state.json");
+    let mut state: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("read state"))
+            .expect("parse state");
+    let claim = state["claims"]["demo/feat/gamma"]
+        .as_object_mut()
+        .expect("start recorded a claim");
+    assert!(
+        claim.get("place").is_some_and(Value::is_string),
+        "start recorded no place: {claim:?}"
+    );
+    claim.insert("place".to_owned(), Value::String(place.to_owned()));
+    claim.remove("boot");
+    if let Some(boot) = boot {
+        claim.insert("boot".to_owned(), Value::String(boot.to_owned()));
+    }
+    std::fs::write(&path, state.to_string()).expect("write state");
 }
 
 #[test]
@@ -934,4 +956,107 @@ fn finish_refuses_a_claim_taken_in_another_place() {
     let forced = finish(&lab, &home, &["--force", "--why", "the box is gone"]);
     assert!(forced.status.success(), "{}", shown(&forced));
     assert!(!workspace.exists());
+}
+
+#[test]
+fn finish_releases_its_own_claim_taken_on_this_host_in_a_boot_that_has_ended() {
+    // Given: the claim was taken on this host, in a PID namespace this finish
+    // does not run in, during a boot of this host that has ended: a pod made
+    // again after a restart, or a box after its host booted again. Every
+    // process of that boot, and every namespace it held, ended with it.
+    let lab = Lab::new();
+    let (home, _consumer) = release_test_home(&lab);
+    let workspace = start(&lab, &home);
+    let place = another_place_on_this_host();
+    let ended = ended_boot();
+    claim_taken_in(&home, &place, Some(&ended));
+
+    // When: the same session finishes from here, with no `--force`
+    let finished = finish(&lab, &home, &[]);
+
+    // Then: it releases the claim and removes the workspace, and the entry it
+    // writes says why no force was needed
+    assert!(finished.status.success(), "{}", shown(&finished));
+    assert!(!claim_recorded(&home), "{}", shown(&finished));
+    assert!(!workspace.exists(), "{}", shown(&finished));
+    let entries = ledger_entries(&home);
+    let released = entries.last().expect("the finish wrote an entry");
+    assert_eq!(
+        released.claim_change(),
+        Some(knives::ledger::ClaimChange::Released),
+        "{released:?}"
+    );
+    assert_eq!(
+        released.text,
+        format!(
+            "claim released; it was taken in {place} during boot {ended}, which has ended: \
+             this host now runs boot {}",
+            this_boot()
+        )
+    );
+}
+
+#[test]
+fn finish_refuses_its_own_claim_taken_in_another_namespace_of_this_boot() {
+    // Given: the claim was taken on this host, during this boot, in a PID
+    // namespace this finish does not run in: an agent box, whose processes
+    // this one cannot see, and which may still work in the workspace.
+    let lab = Lab::new();
+    let (home, _consumer) = release_test_home(&lab);
+    let workspace = start(&lab, &home);
+    let place = another_place_on_this_host();
+    claim_taken_in(&home, &place, Some(&this_boot()));
+
+    // When: the same session finishes from here
+    let refused = finish(&lab, &home, &[]);
+
+    // Then: it refuses, names the place, and keeps the claim and the workspace
+    assert_eq!(refused.status.code(), Some(2), "{}", shown(&refused));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains(&format!("in {place}; this finish runs in ")),
+        "{}",
+        shown(&refused)
+    );
+    assert!(claim_held(&home));
+    assert!(workspace.is_dir());
+}
+
+#[test]
+fn finish_refuses_its_own_claim_taken_elsewhere_on_this_host_that_records_no_boot() {
+    // Given: the claim was taken on this host in another PID namespace by a
+    // knives that recorded no boot, so nothing says that its boot has ended
+    let lab = Lab::new();
+    let (home, _consumer) = release_test_home(&lab);
+    let workspace = start(&lab, &home);
+    let place = another_place_on_this_host();
+    claim_taken_in(&home, &place, None);
+
+    // When: the same session finishes from here
+    let refused = finish(&lab, &home, &[]);
+
+    // Then: it refuses as for any other place, and keeps the claim and the
+    // workspace
+    assert_eq!(refused.status.code(), Some(2), "{}", shown(&refused));
+    assert!(claim_held(&home));
+    assert!(workspace.is_dir());
+}
+
+#[test]
+fn finish_refuses_its_own_claim_taken_on_another_host_whatever_its_boot() {
+    // Given: the claim was taken on another host, during a boot this kernel
+    // does not run. Another host runs boots of its own, so a boot other than
+    // this one's says nothing about whether its processes still run.
+    let lab = Lab::new();
+    let (home, _consumer) = release_test_home(&lab);
+    let workspace = start(&lab, &home);
+    claim_taken_in(&home, "other-host pid:[4026532999]", Some(&ended_boot()));
+
+    // When: the same session finishes from here
+    let refused = finish(&lab, &home, &[]);
+
+    // Then: it refuses, and keeps the claim and the workspace
+    assert_eq!(refused.status.code(), Some(2), "{}", shown(&refused));
+    assert!(claim_held(&home));
+    assert!(workspace.is_dir());
 }

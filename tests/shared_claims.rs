@@ -1843,6 +1843,78 @@ fn a_new_config_home_finishes_a_claim_taken_in_another_place_only_with_force_and
     assert_eq!(fresh.claim(BRANCH), Value::Null);
 }
 
+/// [`Shared`], with owner one's claim of [`BRANCH`] on the ledger as taken
+/// in `place` during `boot`, and a new config home under machine one's name
+/// that resumed it, its ref restored from the remote, its workspace the one
+/// machine one made.
+fn resumed_claim_taken_in(place: &str, boot: &str) -> (Shared, Machine) {
+    let shared = Shared::new();
+    shared.one.start("owner-one");
+    let mut record = shared.claim(BRANCH).expect("the claim landed").record;
+    record.insert("place".to_owned(), toml::Value::String(place.to_owned()));
+    record.insert("boot".to_owned(), toml::Value::String(boot.to_owned()));
+    push_file(
+        &shared.remote,
+        &claim_ref(BRANCH),
+        "claim.toml",
+        &toml::to_string(&record).expect("write a claim record"),
+    );
+    let fresh = shared.fresh("machine-one");
+    fresh.ran("owner-one", &["--text", "start", BRANCH, "--repo", "demo"]);
+    (shared, fresh)
+}
+
+#[test]
+fn a_claim_taken_on_this_host_in_a_boot_that_has_ended_is_finished_without_force() {
+    // Given: owner one's claim on the ledger, as taken on this host in
+    // another PID namespace during a boot of this host that has ended (a pod
+    // made again after a restart), resumed by a new config home.
+    let place = lab::another_place_on_this_host();
+    let ended = lab::ended_boot();
+    let (shared, fresh) = resumed_claim_taken_in(&place, &ended);
+
+    // When: owner one finishes it from here, with no `--force`.
+    let released = fresh.wrote("owner-one", &["--text", "finish", BRANCH, "--repo", "demo"]);
+
+    // Then: the claim is released on the ledger, the copy is gone, and the
+    // entry says why no force was needed.
+    assert!(shared.claim(BRANCH).is_none());
+    assert_eq!(fresh.claim(BRANCH), Value::Null);
+    assert_eq!(released.get("claim_change"), Some("released"));
+    assert_eq!(
+        released.text,
+        format!(
+            "claim released; it was taken in {place} during boot {ended}, which has ended: \
+             this host now runs boot {}",
+            lab::this_boot()
+        )
+    );
+}
+
+#[test]
+fn a_claim_taken_in_another_namespace_of_this_boot_is_finished_only_with_force() {
+    // Given: owner one's claim on the ledger, as taken on this host in
+    // another PID namespace during this boot (an agent box, whose processes
+    // this place cannot see), resumed by a new config home.
+    let place = lab::another_place_on_this_host();
+    let (shared, fresh) = resumed_claim_taken_in(&place, &lab::this_boot());
+    let held = shared.claim(BRANCH).map(|held| held.commit);
+
+    // When: owner one finishes it from here.
+    let refused = fresh.tried("owner-one", &["--text", "finish", BRANCH, "--repo", "demo"]);
+
+    // Then: it is refused, naming the place, and the claim stands.
+    let stderr = stderr_of(&refused);
+    assert_eq!(refused.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "{FORK}/{BRANCH} was claimed by owner-one in {place}; this finish runs in "
+        )),
+        "{stderr}"
+    );
+    assert_eq!(shared.claim(BRANCH).map(|held| held.commit), held);
+}
+
 #[test]
 fn a_ledger_with_no_git_directory_is_joined_and_the_claim_reaches_it() {
     // Given: a machine whose registry shares the lab fork's ledger, with no
