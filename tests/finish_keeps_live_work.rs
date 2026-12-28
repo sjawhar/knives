@@ -1015,8 +1015,85 @@ fn a_resume_after_the_boot_its_claim_was_taken_in_ended_moves_the_claim_here() {
     // is refused rather than released for the boot that ended
     let claim = claim_state(&home);
     assert_eq!(claim["boot"], Value::String(this_boot()), "{claim:?}");
-    assert_ne!(claim["place"], Value::String(place), "{claim:?}");
+    assert_eq!(
+        claim["place"],
+        Value::String(knives::liveness::this_place()),
+        "{claim:?}"
+    );
     assert!(claim_held(&home));
+}
+
+#[test]
+fn a_resume_from_inside_the_workspace_after_the_boot_its_claim_was_taken_in_ended_moves_the_claim_here()
+ {
+    // Given: the claim was taken on this host in a boot that has ended, and
+    // another session stands in its workspace
+    let lab = Lab::new();
+    let (home, _consumer) = release_test_home(&lab);
+    let workspace = start(&lab, &home);
+    claim_taken_in(&home, &another_place_on_this_host(), Some(&ended_boot()));
+
+    // When: that session starts the branch, resuming it by possession
+    let resumed = lab::knives_command(
+        &workspace,
+        home.path(),
+        lab.temp_path(),
+        &["--text", "start", "feat/gamma", "--repo", "demo"],
+    )
+    .env("KNIVES_OWNER", "ses_other")
+    .output()
+    .expect("start");
+    assert!(
+        String::from_utf8_lossy(&resumed.stdout).contains("resumed via workspace possession"),
+        "{}",
+        shown(&resumed)
+    );
+
+    // Then: the claim, still its holder's, records this place and boot, so
+    // its holder's finish from another place of this boot is refused while
+    // this session works in the workspace
+    let claim = claim_state(&home);
+    assert_eq!(claim["boot"], Value::String(this_boot()), "{claim:?}");
+    assert_eq!(
+        claim["place"],
+        Value::String(knives::liveness::this_place()),
+        "{claim:?}"
+    );
+    assert!(claim_held(&home));
+}
+
+#[test]
+fn a_resume_that_finds_no_workspace_leaves_the_claim_in_the_boot_that_ended() {
+    // Given: the claim was taken on this host in a boot that has ended, and
+    // its workspace is gone
+    let lab = Lab::new();
+    let (home, _consumer) = release_test_home(&lab);
+    let workspace = start(&lab, &home);
+    let place = another_place_on_this_host();
+    claim_taken_in(&home, &place, Some(&ended_boot()));
+    std::fs::remove_dir_all(&workspace).expect("remove the workspace");
+
+    // When: its holder starts the branch again, without `--force`
+    let resumed = lab::knives_command(
+        &lab.work,
+        home.path(),
+        lab.temp_path(),
+        &["--text", "start", "feat/gamma", "--repo", "demo"],
+    )
+    .env("KNIVES_OWNER", OWNER)
+    .output()
+    .expect("start");
+    assert!(
+        String::from_utf8_lossy(&resumed.stdout).contains("workspace missing at"),
+        "{}",
+        shown(&resumed)
+    );
+
+    // Then: no work was resumed here, so the claim stays in the place and
+    // boot it was taken in
+    let claim = claim_state(&home);
+    assert_eq!(claim["boot"], Value::String(ended_boot()), "{claim:?}");
+    assert_eq!(claim["place"], Value::String(place), "{claim:?}");
 }
 
 #[test]

@@ -1463,12 +1463,13 @@ fn holder_gate(
         commit: claims.commit().cloned(),
         machine: Some(machine),
     };
-    let gate = holder_place_gate(finishing, store, claim, lease);
+    let mut gate = holder_place_gate(finishing, store, claim, lease);
     // A local claim beside the ledger's, which an older knives left, goes
     // with the release ([`record_finish`]), so its own place must let it go
     // too: the ledger's claim taken in a boot that has ended says nothing of
-    // a local one taken in another place of this boot.
-    if matches!(gate, FinishClaimGate::Continue(_))
+    // a local one taken in another place of this boot. What its release
+    // needed, `--force` too, is said beside the ledger claim's.
+    if let FinishClaimGate::Continue(released) = &mut gate
         && claims.on_ledger().is_some()
         && let Some(local) = claims.local()
     {
@@ -1476,10 +1477,21 @@ fn holder_gate(
             commit: None,
             machine: Some(machine),
         };
-        if let refused @ FinishClaimGate::Refuse(_) =
-            holder_place_gate(finishing, store, local, lease)
-        {
-            return Ok(refused);
+        match holder_place_gate(finishing, store, local, lease) {
+            refused @ FinishClaimGate::Refuse(_) => return Ok(refused),
+            FinishClaimGate::Continue(Released {
+                text: Some(beside), ..
+            }) => {
+                released.text = Some(released.text.take().map_or_else(
+                    || format!("of the claim an older knives kept here beside it: {beside}"),
+                    |text| {
+                        format!(
+                            "{text}; of the claim an older knives kept here beside it: {beside}"
+                        )
+                    },
+                ));
+            }
+            _ => {}
         }
     }
     Ok(gate)

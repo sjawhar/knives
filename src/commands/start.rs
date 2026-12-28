@@ -548,10 +548,12 @@ fn resume_claim(
         _ => None,
     };
     let claim = restated.as_ref().unwrap_or(claim);
-    // Taken up again here after the boot it was taken in ended, the claim is
-    // held here now: left in that boot, a finish of the same holder from
-    // another place would release it while work goes on here.
-    let moved = (claim.owner == context.identity.owner && claim.in_ended_boot(None))
+    // Taken up again here, its workspace there, after the boot it was taken
+    // in ended, the claim is held here now, whoever took it up: left in that
+    // boot, a finish of its holder from another place would release it while
+    // work goes on here. A resume that finds no workspace resumes no work
+    // here, so the claim stays where it was.
+    let moved = (context.destination.exists() && claim.in_ended_boot(None))
         .then(|| context.store.relocate_claim(&target))
         .flatten();
     let claim = moved.as_ref().unwrap_or(claim);
@@ -1700,7 +1702,9 @@ fn seized_event(
 /// [`resume_claim`] on a fork that shares its ledger.
 ///
 /// A genuine local claim keeps local resume semantics. Existing shared
-/// workspaces keep their recorded location; only a missing workspace whose
+/// workspaces keep their recorded location, but for a claim this machine took
+/// in a boot of this host that has ended, which any resume moves here, as
+/// [`resume_claim`] does; only a missing workspace whose
 /// shared claim names this identity can be rebuilt. That rebuild must publish
 /// a leased resume before clearing registrations or creating the workspace.
 fn resume_shared(
@@ -1736,12 +1740,12 @@ fn resume_shared(
         "resumed"
     };
     // As on a fork that shares no ledger, only the holder's own name speaks
-    // for the reason its claim carries. Its holder taking it up again here
-    // after the boot it was taken in ended moves it here, as a local resume
-    // does.
+    // for the reason its claim carries, and any resume with the workspace
+    // there of a claim this machine took in a boot that has ended moves it
+    // here ([`resume_claim`]).
     let own = held.owner == context.identity.owner;
     let why = context.why.filter(|_| own);
-    let moved = own && held.in_ended_boot(Some(on.machine()));
+    let moved = context.destination.exists() && held.in_ended_boot(Some(on.machine()));
     let copy = if why.is_some() || moved {
         let why = why.unwrap_or(held.why.as_str());
         let draft = event_draft(context, event.to_owned()).about_claim(

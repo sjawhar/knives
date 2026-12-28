@@ -60,7 +60,9 @@ owner is: [design.md, Harness adapters](design.md#harness-adapters). This file h
   claim deletion. A successfully created workspace remains after a save failure. The error
   reports the failed boundary, not a successful rebuild or a claim of continued ownership.
   Another writer can have changed the remote claim since publication.
-- Existing-workspace resume and local-only resume retain their original location semantics.
+- Existing-workspace resume and local-only resume retain their original location semantics,
+  except for a claim this machine took in a boot of this host that has ended: any resume of it
+  that finds its workspace, by its holder or by possession, moves it to this place and boot.
 
 ## Refusals
 

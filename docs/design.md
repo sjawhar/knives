@@ -625,7 +625,10 @@ It prepares the native source and checks registrations without clearing them, th
 a Resumed claim/event with the exact internally read lease, even without a new reason.
 Only a confirmed publication permits stale-registration cleanup and workspace creation.
 The record keeps owner, kind and start time, retains an unsupplied reason, and updates place
-and machine. Existing-workspace and local-only resumes keep their original location metadata.
+and machine. Existing-workspace and local-only resumes keep their original location metadata,
+except a claim this machine took in a boot of this host that has ended: any resume of it that
+finds its workspace moves it to this place and boot, so its holder's finish from another place of
+this boot is refused.
 The rebuild uses a successful native location lookup and requires symlink-aware absence.
 Metadata failure or an occupied destination does not count as absence.
 Creation or save failure after publication never calls Take/seize's `release_unopened`.

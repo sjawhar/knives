@@ -205,23 +205,22 @@ pub fn taken(place: &str, boot: Option<&str>, same_machine: bool) -> Taken {
 /// [`taken`] for a claim taken in `(place, boot)`, seen from the place and
 /// boot `(here, now)`.
 ///
-/// A boot other than `now` on this host is one that has ended: a host runs
-/// one boot at a time. The host is the one its host name names, letter case
-/// aside. A host that gives its name in full in one boot and by its first
-/// label in the next (INFRA-5936) is the same host only where the same
-/// machine took the claim: two hosts can be named that way at once.
-/// Another host's boot, and a boot either side does not record, say
-/// nothing: the claim is taken where it is taken.
+/// A boot other than `now` has ended only where the claim's host is this
+/// one: a host runs one boot at a time. A host name alone does not show
+/// that, since two live hosts can carry one name, or one name in full and
+/// the other its first label: the claim must also be `same_machine`'s, a
+/// machine being one ledger git directory on one host. Then the host is
+/// the one its name names, letter case aside, or by its first label where
+/// the name was given in full in one boot and shortened in the next
+/// (INFRA-5936). Another host's boot, and a boot either side does not
+/// record, say nothing: the claim is taken where it is taken.
 fn taken_from(
     (place, boot): (&str, Option<&str>),
     (here, now): (&str, Option<&str>),
     same_machine: bool,
 ) -> Taken {
     let ended = matches!((boot, now), (Some(boot), Some(now)) if !boot.is_empty() && boot != now);
-    let host = host_match(place, here);
-    if ended
-        && (host == Some(HostMatch::Named) || (same_machine && host == Some(HostMatch::Shortened)))
-    {
+    if ended && same_machine && same_host(place, here) {
         Taken::EndedBoot
     } else if place == here {
         Taken::Here
@@ -230,19 +229,11 @@ fn taken_from(
     }
 }
 
-/// How the host names of two places match.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HostMatch {
-    /// One name, letter case aside.
-    Named,
-    /// One name is a single label and the first label of the other.
-    Shortened,
-}
-
-/// How the host names of the places `one` and `other`, the text before the
-/// last space, match; `None` where they name two hosts, or one is empty.
-/// Two full names that differ past their first label name two hosts.
-fn host_match(one: &str, other: &str) -> Option<HostMatch> {
+/// Whether the places `one` and `other` carry one host name, the text before
+/// the last space: the same name letter case aside, or one a single label
+/// and the first label of the other. Two full names that differ past their
+/// first label name two hosts, and an empty name none.
+fn same_host(one: &str, other: &str) -> bool {
     let (one, other) = (host_of(one), host_of(other));
     let shortened = |full: &str, short: &str| {
         !short.contains('.')
@@ -251,15 +242,9 @@ fn host_match(one: &str, other: &str) -> Option<HostMatch> {
                 .next()
                 .is_some_and(|first| first.eq_ignore_ascii_case(short))
     };
-    if one.is_empty() || other.is_empty() {
-        None
-    } else if one.eq_ignore_ascii_case(other) {
-        Some(HostMatch::Named)
-    } else if shortened(one, other) || shortened(other, one) {
-        Some(HostMatch::Shortened)
-    } else {
-        None
-    }
+    !one.is_empty()
+        && !other.is_empty()
+        && (one.eq_ignore_ascii_case(other) || shortened(one, other) || shortened(other, one))
 }
 
 /// The host name of `place` ([`this_place`]): the text before its last
@@ -476,11 +461,16 @@ mod tests {
     }
 
     #[test]
-    fn a_host_named_by_its_first_label_is_the_same_host_only_for_the_same_machine() {
-        // Two live hosts can be named `box-one` and `box-one.zone.internal`
-        // at once: the shortened name speaks for the claim's host only where
-        // the machine that took the claim is this one.
+    fn a_boot_has_ended_only_where_this_machine_took_the_claim() {
+        // Two live hosts can carry one name, or `box-one` and
+        // `box-one.zone.internal`, at once: their two boots are both
+        // running, so a host name alone shows no boot has ended.
         for (place, same_machine, expected) in [
+            ("box-one pid:[4026532292]", true, Taken::EndedBoot),
+            ("box-one pid:[4026532292]", false, Taken::Elsewhere),
+            // The same place is this one, whoever took the claim in it.
+            ("box-one pid:[4026532285]", false, Taken::Here),
+            ("BOX-ONE pid:[4026531836]", false, Taken::Elsewhere),
             (
                 "box-one.zone.internal pid:[4026531836]",
                 true,
@@ -491,8 +481,6 @@ mod tests {
                 false,
                 Taken::Elsewhere,
             ),
-            ("BOX-ONE pid:[4026531836]", false, Taken::EndedBoot),
-            ("box-one pid:[4026532292]", false, Taken::EndedBoot),
         ] {
             assert_eq!(
                 taken_from((place, Some(ENDED)), (HERE, Some(NOW)), same_machine),
