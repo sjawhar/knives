@@ -2514,3 +2514,70 @@ pub fn another_place_on_this_host() -> String {
     );
     format!("{host} {other}")
 }
+
+/// What a read must leave as it found it in a colocated checkout: every ref,
+/// every Git object, every file of jj's commit metadata
+/// (`.jj/repo/store/extra`), and every lock file under `.git` and `.jj`
+/// ([`repository`]).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Repository {
+    refs: Vec<String>,
+    objects: Vec<String>,
+    commit_metadata: Vec<String>,
+    locks: Vec<String>,
+}
+
+/// [`Repository`] of the colocated checkout at `checkout`.
+pub fn repository(checkout: &Path) -> Repository {
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(checkout)
+            .output()
+            .expect("run git");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        let mut lines: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        lines.sort();
+        lines
+    };
+    let mut locks = files_under(&checkout.join(".git"));
+    locks.extend(files_under(&checkout.join(".jj")));
+    locks.retain(|path| {
+        let path = Path::new(path);
+        path.file_name().is_some_and(|name| name == "lock")
+            || path
+                .extension()
+                .is_some_and(|extension| extension == "lock")
+    });
+    Repository {
+        refs: git(&["for-each-ref", "--format=%(refname) %(objectname)"]),
+        objects: git(&[
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check=%(objectname) %(objecttype)",
+        ]),
+        commit_metadata: files_under(&checkout.join(".jj/repo/store/extra")),
+        locks,
+    }
+}
+
+/// Every file under `directory`, recursively, by its full path, sorted.
+fn files_under(directory: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(&next).expect("list a repository directory") {
+            let path = entry.expect("read a directory entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(path.display().to_string());
+            }
+        }
+    }
+    files.sort();
+    files
+}

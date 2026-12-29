@@ -477,6 +477,75 @@ fn release_carries_answers_conflicted_for_outside_work_whose_replay_conflicts() 
     );
 }
 
+/// [`release_with_stacked_members`] with refs packed, as a repository that
+/// has run `git gc` holds them, and `feat/stranger`, a branch the release
+/// does not reach that adds a file of its own: carries replays it onto the
+/// release.
+fn release_and_outside_work() -> (Lab, tempfile::TempDir) {
+    let (lab, home) = release_with_stacked_members();
+    lab.branch("feat/stranger", "stranger.txt", "stranger\n");
+    lab::git_output(&lab.work, ["pack-refs", "--all"]);
+    (lab, home)
+}
+
+/// `knives release members release/2026-08-04 --carries feat/stranger`.
+fn carries_stranger(lab: &Lab, home: &tempfile::TempDir) -> (Option<i32>, String) {
+    let output = knives_release(
+        lab,
+        home,
+        &[
+            "members",
+            "release/2026-08-04",
+            "--carries",
+            "feat/stranger",
+        ],
+    );
+    (output.status.code(), text(&output))
+}
+
+#[test]
+fn release_carries_replays_outside_work_and_leaves_the_repository_as_it_found_it() {
+    // A replay that a read drops records no operation, but a store that
+    // writes through to the repository keeps each replayed commit as a Git
+    // object, a `refs/jj/keep/*` ref and a commit-metadata file, and takes
+    // `.git/packed-refs.lock` for the ref (INFRA-10245, as `knives status`
+    // did). Given: a release, and outside work it does not reach.
+    let (lab, home) = release_and_outside_work();
+    let before = lab::repository(&lab.work);
+
+    // When: carries asks the release about the outside work.
+    let (code, said) = carries_stranger(&lab, &home);
+
+    // Then: the replay ran and answered NOT carried, a finding, and the
+    // repository holds every ref, object, metadata file and lock it held
+    // before, and no other.
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("NOT carried"), "{said}");
+    assert_eq!(
+        lab::repository(&lab.work),
+        before,
+        "carries changed the repository it read: {said}"
+    );
+}
+
+#[test]
+fn release_carries_answers_while_a_stale_packed_refs_lock_stands() {
+    // A writer killed while it holds `.git/packed-refs.lock` leaves it
+    // behind. A read takes no ref lock, so it answers while one stands.
+    // Given: a release, outside work it does not reach, and that lock.
+    let (lab, home) = release_and_outside_work();
+    let lock = lab.work.join(".git/packed-refs.lock");
+    std::fs::write(&lock, "").expect("leave a stale packed-refs lock");
+
+    // When: carries asks the release about the outside work.
+    let (code, said) = carries_stranger(&lab, &home);
+
+    // Then: it answered NOT carried, and the lock is the one it found.
+    assert_eq!(code, Some(1), "carries needed the packed-refs lock: {said}");
+    assert!(said.contains("NOT carried"), "{said}");
+    assert!(lock.exists(), "carries removed a lock it did not take");
+}
+
 #[test]
 fn release_carries_answers_merged_then_edited_for_an_ancestor_a_hand_resolution_dropped() {
     // Given: the same release, edited by hand to drop the file `feat/pr`
