@@ -1921,8 +1921,11 @@ mod tests {
         subject.save().unwrap();
 
         // Then: neither waited on a-repo's holder, and the lock file is named
-        // for the whole upstream name.
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        // for the whole upstream name. A writer that waited would wait the
+        // whole lock wait (`LockWait::CLAIM`, a minute) and then fail; the
+        // bound leaves room for a loaded machine, where this took over a
+        // second (INFRA-10245).
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
         assert!(dir.path().join("fork-locks/acme/other.repo.lock").is_file());
     }
 
