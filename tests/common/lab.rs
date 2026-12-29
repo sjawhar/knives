@@ -382,6 +382,27 @@ impl Lab {
         jj(&self.work, ["git", "fetch", "--remote", "upstream"]);
     }
 
+    /// A commit on upstream's own branch `name`, pushed there, without the
+    /// work checkout fetching upstream afterwards: its `<name>@upstream`
+    /// view stays behind.
+    pub(crate) fn advance_upstream_branch_unfetched(&self, name: &str, content: &str) {
+        git(&self.maintainer, &self.trunk, ["checkout", name]);
+        std::fs::write(self.maintainer.join("UPSTREAM.md"), content)
+            .expect("write upstream branch advance");
+        git(&self.maintainer, &self.trunk, ["add", "UPSTREAM.md"]);
+        git(
+            &self.maintainer,
+            &self.trunk,
+            ["commit", "-m", "advance the upstream branch"],
+        );
+        git(&self.maintainer, &self.trunk, ["push", "origin", name]);
+        git(
+            &self.maintainer,
+            &self.trunk,
+            ["checkout", self.trunk.as_str()],
+        );
+    }
+
     /// [`Self::advance_upstream`] without the work checkout fetching upstream
     /// afterwards: its `main@upstream` view stays behind.
     pub(crate) fn advance_upstream_unfetched(&self, content: &str) {

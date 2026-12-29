@@ -905,6 +905,93 @@ fn a_member_advanced_after_the_confirming_pass_read_refuses_the_include() {
 }
 
 #[test]
+fn a_target_on_a_remote_advanced_after_the_confirming_pass_read_refuses_the_rebase() {
+    // The target a rebase reads is one branch on one remote, which need not
+    // be the trunk. The landing compared the branch name through the fork's
+    // own rule, which reads the trunk and no other upstream branch, so a
+    // fast-forward of an explicit target went unseen and the rebase recorded
+    // a release built on the commit it had read (INFRA-10245 review).
+    // Given: a recorded cut of alpha and beta; upstream's own branch `next`;
+    // and a `jj` that, just before the fourth `jj git import`, fetches
+    // upstream, where `next` has moved on.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = home_after_first_cut(&lab);
+    lab.upstream_branch("next", "next.txt", "next\n");
+    let before = commit_at(&lab, "next@upstream");
+    let events = entries(&home);
+    let (_shim, path, fetched) =
+        lab::jj_that_acts_before_import(&lab, 4, "jj git fetch --remote upstream");
+    lab.advance_upstream_branch_unfetched("next", "a later branch advance\n");
+
+    // When: the release is rebased onto that branch.
+    let output = lab::release_command(
+        &lab,
+        &home,
+        lab::ReleaseOutput::Text,
+        &["rebase", "next@upstream", "--no-drop"],
+    )
+    .env("PATH", path)
+    .output()
+    .expect("run knives release rebase");
+
+    // Then: the fetch ran and the branch moved; the rebase refused, naming
+    // the target, and appended no event.
+    let out = text(&output);
+    assert!(fetched.exists(), "the fetch did not run: {out}");
+    assert_ne!(commit_at(&lab, "next@upstream"), before, "{out}");
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(out.contains("next@upstream"), "{out}");
+    assert!(out.contains("the fork changed while"), "{out}");
+    assert_eq!(entries(&home), events, "{out}");
+}
+
+#[test]
+fn a_branch_of_the_targets_name_made_on_another_remote_refuses_no_rebase() {
+    // The target is one branch on one remote. A branch of that name made on
+    // another remote is another branch, which the rebase never read, so it
+    // must refuse nothing (INFRA-10245 review).
+    // Given: a recorded cut of alpha and beta; upstream's own branch `next`;
+    // and a `jj` that, just before the fourth `jj git import`, makes a
+    // branch of that name on origin.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = home_after_first_cut(&lab);
+    lab.upstream_branch("next", "next.txt", "next\n");
+    // The target's own commit: one the rebase reads and never rewrites, so
+    // a branch naming it makes nothing the rebase moves immutable.
+    let unrelated = commit_at(&lab, "next@upstream");
+    let events = entries(&home).len();
+    let (_shim, path, pushed) = lab::jj_that_acts_before_import(
+        &lab,
+        4,
+        &format!(
+            "git push -q origin {}:refs/heads/next && jj git fetch --remote origin",
+            unrelated.as_str()
+        ),
+    );
+
+    // When: the release is rebased onto upstream's branch.
+    let output = lab::release_command(
+        &lab,
+        &home,
+        lab::ReleaseOutput::Text,
+        &["rebase", "next@upstream", "--no-drop"],
+    )
+    .env("PATH", path)
+    .output()
+    .expect("run knives release rebase");
+
+    // Then: the push ran, and the rebase went ahead with one event.
+    let out = text(&output);
+    assert!(pushed.exists(), "the push did not run: {out}");
+    assert_eq!(output.status.code(), Some(0), "{out}");
+    assert_eq!(entries(&home).len(), events + 1, "{out}");
+}
+
+#[test]
 fn a_target_advanced_after_the_confirming_pass_read_refuses_the_rebase() {
     // A rebase moves the release onto the commit its target names. A plain
     // `git push` of that target made after the confirming pass's import went
