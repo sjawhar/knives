@@ -232,12 +232,13 @@ impl<'f, T> Recording<'f, T> {
 /// lock was let go for the push among them: a confirming pass that reads
 /// another commit than the first pass read names a changed fork. An import
 /// that fails after the push is told as a confirming pass's error is. The
-/// lock does not fence Git, so the landing imports once more, just before it
-/// commits, and refuses when a remote ref of a branch it moves or a release
-/// it writes moved since the confirming pass read it
-/// ([`knives::jj::Staged::land`]). A plain push made between that import and
-/// the commit, or one of a branch the write neither moves nor writes, is
-/// judged by the next verb.
+/// lock does not fence Git, so the landing imports once more, just before the
+/// write is recorded, and refuses when a remote ref of a branch the write
+/// moves, makes, writes or watches moved since the confirming pass read it
+/// ([`knives::jj::Staged::land`]); a write that moves no bookmark watches its
+/// branch ([`knives::jj::Stage::watch`]). A plain push made between that
+/// import and the record, or one of a branch the write neither moves nor
+/// writes, is judged by the next verb.
 ///
 /// Either note calls a pushed ref unrecorded only if the ledger read under
 /// the second lock holds no event whose first evidence is that commit.
@@ -362,8 +363,8 @@ fn changed_fork(
 ) {
     let remote = inline_human_text(fork.entry.publish_remote());
     knives::say!(
-        "{}: {verb} wrote nothing: the fork changed while {}: {}; this command moved no bookmark \
-         and appended no event, and {remote} keeps {}; the same command can run again",
+        "{}: {verb} wrote nothing: the fork changed while {}: {}; its write moved no bookmark and \
+         appended no event, and {remote} keeps {}; the same command can run again",
         fork.name,
         pushed_as(fork, writes),
         changes.join("; "),
@@ -383,7 +384,7 @@ fn stopped_on_error(
 ) {
     let remote = inline_human_text(fork.entry.publish_remote());
     knives::say!(
-        "{}: {verb} wrote nothing: it stopped on an error after {}; this command moved no \
+        "{}: {verb} wrote nothing: it stopped on an error after {}; its write moved no \
          bookmark and appended no event, and {remote} keeps {}",
         fork.name,
         pushed_as(fork, writes),

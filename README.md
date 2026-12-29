@@ -172,9 +172,9 @@ record, a fixed branch's record of its publish remote's commit, `include`,
 `adopt`; a withdrawal names no new commit and publishes nothing.
 A remote that already holds the ref at that commit is a success. A failed ref
 write or a refused push records nothing: the error names the commit, the
-remote, the ref and git's answer, and every bookmark is where it was before the
-command, as the commit is published before its bookmark moves, so the same
-command runs again once the remote takes the push. A publish remote whose push
+remote, the ref and git's answer, and the write moved no bookmark, as the commit
+is published before its bookmark moves, so the same command runs again once the
+remote takes the push. A publish remote whose push
 URL, as git expands it, names another repository than its fetch URL is refused
 the same way before anything is pushed, naming the remote, its fetch URL and
 each push URL, since no clone that fetches from it would find the write there.
@@ -188,7 +188,11 @@ during the push, it exits `3`, names what changed, moves no bookmark and
 appends no event, and the same command can run again. An error in taking the
 lock again or in that second check, which no change of the fork explains,
 fails the command with that error, after a line that names the write it pushed
-and says that it moved no bookmark and appended no event. A `cut --at` whose same
+and says that its write moved no bookmark and appended no event. Each of these
+speaks of the write: the import of Git's refs before each pass, and the
+landing's last one, move a local bookmark that tracks a remote ref a plain `git
+push` or a fetch moved, as jj's own import does, and Git's own branch follows
+at your next jj command, which exports. A `cut --at` whose same
 name and commit another writer already recorded returns its normal
 already-recorded result, without a duplicate event. An existing local ref at
 another commit or a symbolic ref, including a dangling one, is not replaced.
@@ -892,14 +896,15 @@ its two passes reads the repository. knives reads jj's view without the import t
 command makes first in a colocated checkout, so after a plain `git push` of the release branch the
 view still named the old commit, and a cut judged that commit; and a plain `git push` made while a
 cut pushed its write was not in the view its confirming pass judged. The fork's lock does not fence
-Git, so a write's landing imports once more, just before it commits, and refuses (exit `3`, nothing
-moved or appended) when a remote ref of a branch it moves, or of the release it writes, moved since
-the confirming pass read it: a plain `git push origin integration` made then could publish the
-commit the write replaces. A push made between that last import and the commit, or one that moves
-only a branch the write neither moves nor writes, is judged by the next verb. The import runs with
-jj's automatic abandonment off (`git.abandon-unreachable-commits=false`):
-it moves bookmarks to Git's refs and adds the commits those refs name, and it abandons and rewrites
-nothing. A commit whose only branch a plain `git push` deleted or force-moved stays visible, so the
+Git, so a write's landing imports once more, just before it is recorded, and refuses (exit `3`, its
+write moved and appended nothing) when a remote ref of a branch the write moves, makes or writes
+moved since the confirming pass read it: a plain `git push origin integration` made then could
+publish the commit the write replaces. A write that moves no bookmark, as a fixed branch's record of
+its publish remote's commit or a `cut --at` whose bookmark names the commit already, checks its
+branch so too. A push made between that last import and the record, or one of a branch the write
+neither moves nor writes, is judged by the next verb. The import runs with jj's automatic abandonment
+off (`git.abandon-unreachable-commits=false`): it moves bookmarks to Git's refs and adds the commits
+those refs name, and it abandons and rewrites nothing. A commit whose only branch a plain `git push` deleted or force-moved stays visible, so the
 orphan gate still refuses a cut that would strand it. It also runs with `--ignore-immutable`, so a
 tag set with Git on a working copy does not make jj start a new empty commit on top of it (jj's
 default `immutable_heads()` holds every tag): no workspace's working copy is moved. Your next jj
@@ -908,9 +913,10 @@ records a jj operation where Git's refs and jj's view differ; jj may also record
 merges divergent operations, as any jj command does. The import of a ref jj has not seen keeps its
 commit under a `refs/jj/keep/` ref, so a stale `packed-refs.lock` fails it. A plan and `knives
 release members` (every mode) then still answer, from jj's view as jj last imported it, and name the
-failed import as a problem: they exit `3`, and with `--json` the problem is in `problems`. Every
-other verb fails there. `knives status`, `knives repos` and `knives consumers` do not import: they
-are reports, and read jj's view as it is. `knives start` and `knives sync` fetch first.
+failed import as a problem: they exit `3`; `members` with `--json` puts it in `problems`, and the
+plan, which prints text only, prints it as a `!!` line. Every other verb fails there. `knives
+status`, `knives repos` and `knives consumers` do not import: they are reports, and read jj's view
+as it is. `knives start` and `knives sync` fetch first.
 
 On a fork with a fixed release branch, a cut refuses (exit `3`, nothing written) before its orphan
 gate when the branch's local bookmark is behind the publish remote's ref of the same name, as after

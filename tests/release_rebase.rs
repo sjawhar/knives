@@ -1165,7 +1165,7 @@ fn a_rebase_whose_check_after_its_push_fails_fails_with_that_error_and_names_the
     assert!(
         stdout.contains(&format!(
             "demo: rebase wrote nothing: it stopped on an error after {} was pushed to origin as \
-             refs/knives/edits/{written}; this command moved no bookmark and appended no event, \
+             refs/knives/edits/{written}; its write moved no bookmark and appended no event, \
              and origin keeps refs/knives/edits/{written} as a write that no event records",
             written.short()
         )),
@@ -1246,7 +1246,7 @@ fn a_rebase_whose_release_another_writer_rebases_onto_its_target_during_its_push
             out.contains(&format!(
                 "demo: rebase wrote nothing: the fork changed while {} was pushed to origin as \
                  refs/knives/edits/{written}: the first pass rebased {release} onto \
-                 main@upstream, and now {release} already contains it; this command moved no \
+                 main@upstream, and now {release} already contains it; its write moved no \
                  bookmark and appended no event",
                 written.short()
             )),
@@ -1886,7 +1886,7 @@ fn a_drop_alone_whose_landed_branch_another_writer_deletes_during_its_push_names
         out.contains(&format!(
             "demo: rebase wrote nothing: the fork changed while {} was pushed to origin as \
              refs/knives/edits/{written}: the first pass dropped landed members from {release}, \
-             and now it finds none to drop; this command moved no bookmark and appended no event",
+             and now it finds none to drop; its write moved no bookmark and appended no event",
             written.short()
         )),
         "{out}"
@@ -1986,7 +1986,7 @@ fn a_drop_alone_whose_release_another_writer_restores_to_its_cut_during_its_push
         out.contains(&format!(
             "demo: rebase wrote nothing: the fork changed while {} was pushed to origin as \
              refs/knives/edits/{written}: the first pass dropped landed members from {release}, \
-             which already contained {}, and now {release} does not contain it; this command \
+             which already contained {}, and now {release} does not contain it; its write \
              moved no bookmark and appended no event",
             written.short(),
             merged_at.short()

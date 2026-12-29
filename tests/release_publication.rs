@@ -227,7 +227,7 @@ fn a_cut_whose_push_is_refused_records_nothing_and_records_the_cut_once_the_push
         format!("the write {commit} was not published to origin"),
         format!("`git push origin refs/knives/cuts/{commit}:refs/knives/cuts/{commit}`"),
         REFUSED_BY_HOOK.to_owned(),
-        "no event was appended, and every bookmark is where it was before this command".to_owned(),
+        "no event was appended, and the write moved no bookmark".to_owned(),
     ] {
         assert!(out.contains(&expected), "{expected}\n{out}");
     }
@@ -276,7 +276,7 @@ fn knives_refs(repository: &Path) -> String {
 
 /// What a refusal of a publish remote that pushes to another repository
 /// says it left.
-const LEFT: &str = "no event was appended, and every bookmark is where it was before this command";
+const LEFT: &str = "no event was appended, and the write moved no bookmark";
 
 #[test]
 fn a_cut_whose_push_url_names_another_repository_is_refused_and_pushes_nothing() {
@@ -599,7 +599,7 @@ fn a_rebase_whose_push_is_refused_moves_no_bookmark_and_keeps_another_operation(
         "was not published to origin",
         "refs/knives/edits/",
         REFUSED_BY_HOOK,
-        "no event was appended, and every bookmark is where it was before this command",
+        "no event was appended, and the write moved no bookmark",
     ] {
         assert!(out.contains(expected), "{expected}\n{out}");
     }
@@ -707,7 +707,7 @@ fn a_rebase_whose_push_is_refused_past_a_merge_operation_moves_no_bookmark() {
     );
     assert_eq!(entries(&home).len(), recorded, "{out}");
     assert!(
-        out.contains("no event was appended, and every bookmark is where it was"),
+        out.contains("no event was appended, and the write moved no bookmark"),
         "{out}"
     );
     assert!(!out.contains("put back"), "{out}");
