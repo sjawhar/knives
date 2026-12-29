@@ -807,9 +807,31 @@ impl Staged {
             moved.extend(read_ref_moves(base, head, staged, reads.as_ref()));
         }
         let scope = self.recorded(base, staged);
-        moved.extend(checked_out_moves(base, head, staged, &scope)?);
+        moved.extend(checked_out_moves(
+            base,
+            head,
+            staged,
+            (&scope, &self.judged()),
+        )?);
         moved.extend(tag_moves(base, head, staged, &scope)?);
         Ok(())
+    }
+
+    /// The history the write's own gate judges: the release each staged
+    /// write replaces and the earlier ones it reaps, whose descendants the
+    /// orphan check reads. Work outside it is none of the write's business.
+    fn judged(&self) -> Vec<JjCommitId> {
+        self.releases
+            .iter()
+            .flat_map(|release| {
+                release
+                    .source
+                    .iter()
+                    .chain(&release.earlier)
+                    .chain(&release.parents)
+            })
+            .filter_map(|commit| JjCommitId::try_from_hex(commit.as_str()))
+            .collect()
     }
 
     /// The commits the write records or replaces: what each watched name and
@@ -1318,14 +1340,15 @@ fn read_ref_moves(base: &Repo, head: &Repo, staged: &Repo, reads: &dyn ReadRefs)
 /// commit it held to no other workspace: a record refuses a commit a
 /// workspace has checked out, as an edit there would change it once it is
 /// recorded, and a working copy keeps its commit from being an orphan, so
-/// one that moves away can strand it. An empty commit without a description
-/// is no orphan and strands nothing, so an idle working copy leaving one is
-/// no move. `staged` holds every commit of `recorded`.
+/// one that moves away can strand it: the work it kept and no longer keeps
+/// ([`kept_work`]), which is empty where the gate's history does not reach
+/// it or something else holds it. `staged` holds every commit of
+/// `recorded`.
 fn checked_out_moves(
     base: &Repo,
     head: &Repo,
     staged: &Repo,
-    recorded: &[JjCommitId],
+    (recorded, judged): (&[JjCommitId], &[JjCommitId]),
 ) -> Result<Vec<Moved>, JjError> {
     let mut changes = HashSet::new();
     for id in recorded {
@@ -1343,18 +1366,7 @@ fn checked_out_moves(
         if now == Some(before) || kept.contains(before) {
             continue;
         }
-        let commit = base
-            .repo
-            .store()
-            .get_commit(before)
-            .map_err(|error| native_store_error(&error, base.repo.store()))?;
-        // A working copy that held nothing kept nothing: the orphan gate
-        // leaves out a commit that is empty and has no description, as an
-        // idle working copy is.
-        if commit.description().is_empty()
-            && block_on(commit.is_empty(base.repo.index()))
-                .map_err(|error| staging_error(&error))?
-        {
+        if kept_work(base, head, judged, before)?.is_empty() {
             continue;
         }
         moved.push(Moved::WorkingCopy {
@@ -1381,6 +1393,73 @@ fn checked_out_moves(
         }
     }
     Ok(moved)
+}
+
+/// The work a working copy on `before` kept from being an orphan and no
+/// longer keeps: the commits at or below `before` that descend from one of
+/// `judged`, the history a write's own gate reads, that nothing
+/// at `head` holds — no bookmark here or on a remote, and no workspace's
+/// working copy — and that are not empty without a description, as the
+/// gate leaves those out. Work outside the gate's history is none of the
+/// write's business, and an idle working copy keeps nothing, so each
+/// answers with no commit and refuses nothing.
+fn kept_work(
+    base: &Repo,
+    head: &Repo,
+    judged: &[JjCommitId],
+    before: &JjCommitId,
+) -> Result<Vec<JjCommitId>, JjError> {
+    let indexed = |id: &JjCommitId| -> Result<bool, JjError> {
+        block_on(base.repo.index().has_id(id)).map_err(|error| staging_error(&error))
+    };
+    if !indexed(before)? {
+        return Ok(Vec::new());
+    }
+    let mut scope = Vec::new();
+    for id in judged {
+        if indexed(id)? {
+            scope.push(id.clone());
+        }
+    }
+    if scope.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut holders: Vec<JjCommitId> = Vec::new();
+    let view = head.repo.view();
+    let targets = view
+        .local_bookmarks()
+        .map(|(_, target)| target)
+        .chain(
+            view.all_remote_bookmarks()
+                .map(|(_, remote_ref)| &remote_ref.target),
+        )
+        .flat_map(|target: &RefTarget| target.adds().flatten())
+        .chain(view.wc_commit_ids().values());
+    for id in targets {
+        if !holders.contains(id) && indexed(id)? {
+            holders.push(id.clone());
+        }
+    }
+    let unheld = ResolvedRevsetExpression::commits(scope)
+        .descendants()
+        .intersection(&ResolvedRevsetExpression::commit(before.clone()).ancestors())
+        .minus(&ResolvedRevsetExpression::commits(holders).ancestors());
+    let mut kept = Vec::new();
+    for id in base.revset_ids(unheld, "the work a working copy keeps")? {
+        let commit = base
+            .repo
+            .store()
+            .get_commit(&id)
+            .map_err(|error| native_store_error(&error, base.repo.store()))?;
+        if commit.description().is_empty()
+            && block_on(commit.is_empty(base.repo.index()))
+                .map_err(|error| staging_error(&error))?
+        {
+            continue;
+        }
+        kept.push(id);
+    }
+    Ok(kept)
 }
 
 /// Each tag, local or on any remote but jj's own `git`, whose target differs
