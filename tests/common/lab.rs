@@ -2632,3 +2632,43 @@ pub fn keep_refs_of_dropped_commits(checkout: &Path) -> Vec<(String, String)> {
         })
         .collect()
 }
+
+/// A directory holding a `jj` that runs the real one and, right after the
+/// `after`th `jj git import` that succeeds, runs `script` in the work
+/// checkout, as another writer of the clone would; and the `PATH` that puts
+/// it first. The marker this returns exists once the script ran.
+pub fn jj_that_acts_after_imports(
+    lab: &Lab,
+    after: u32,
+    script: &str,
+) -> (tempfile::TempDir, std::ffi::OsString, PathBuf) {
+    let path = std::env::var_os("PATH").expect("PATH is set");
+    let real = std::env::split_paths(&path)
+        .map(|directory| directory.join("jj"))
+        .find(|candidate| candidate.is_file())
+        .expect("jj on PATH");
+    let shim = tempfile::tempdir().expect("create the jj shim directory");
+    let count = shim.path().join("imports");
+    let marker = shim.path().join("acted");
+    let body = format!(
+        "#!/bin/sh\n\"{real}\" \"$@\"\nstatus=$?\nif [ $status -eq 0 ]; then\n  case \" $* \" \
+         in\n    *\" git import \"*)\n      n=$(cat '{count}' 2>/dev/null || echo 0)\n      \
+         n=$((n + 1))\n      echo \"$n\" > '{count}'\n      if [ \"$n\" -eq {after} ]; then\n        \
+         ( cd '{work}' && {script} ) || exit 1\n        touch '{marker}'\n      fi\n      ;;\n  \
+         esac\nfi\nexit $status\n",
+        real = real.display(),
+        count = count.display(),
+        marker = marker.display(),
+        work = lab.work_path().display(),
+    );
+    let jj = shim.path().join("jj");
+    std::fs::write(&jj, body).expect("write the jj shim");
+    let mut permissions = std::fs::metadata(&jj).expect("read the shim").permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(&jj, permissions).expect("make the shim executable");
+    let path = std::env::join_paths(
+        std::iter::once(shim.path().to_path_buf()).chain(std::env::split_paths(&path)),
+    )
+    .expect("join PATH");
+    (shim, path, marker)
+}

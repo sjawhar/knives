@@ -1606,6 +1606,125 @@ fn a_landing_refuses_a_remote_ref_of_a_name_it_writes_that_moved_since_the_stage
     }
 }
 
+#[test]
+fn a_landing_refuses_a_remote_ref_of_a_bookmark_the_stage_made_that_another_writer_made_too() {
+    // A `cut --at` stages the release's new local bookmark alone
+    // (`set_bookmark`), with no release write. Another writer made the same
+    // local bookmark on the same commit and pushed another commit to the
+    // publish remote under that name: the landing moved no bookmark, since
+    // the head named the stage's commit already, and no staged release named
+    // it, so its remote ref was never compared. The cut recorded B while the
+    // publish remote held C (INFRA-10245 review). Every bookmark the stage
+    // itself moves counts.
+    for pushed in [false, true] {
+        // Given: `outside`, a stage that makes `release/new` on it, and then
+        // another writer's `release/new` on the same commit, and in the
+        // second run its push of the trunk to origin as `release/new`.
+        let lab = Lab::new();
+        lab.branch("outside", "outside.txt", "outside\n");
+        let repo = Repo::open(&lab.work).expect("open the lab");
+        let held = repo.resolve_commit("outside").expect("outside");
+        let trunk = repo.resolve_commit("main@origin").expect("the trunk");
+        drop(repo);
+        let mut stage = knives::jj::Stage::new(&lab.work);
+        knives::jj::set_bookmark(
+            knives::jj::Writing::Staged(&mut stage),
+            "release/new",
+            held.as_str(),
+        )
+        .expect("stage the bookmark");
+        let staged = stage.finish().expect("a staged operation");
+        lab.jj_work(["bookmark", "create", "release/new", "-r", held.as_str()]);
+        if pushed {
+            lab::git_output(
+                &lab.work,
+                [
+                    "push",
+                    "-q",
+                    "origin",
+                    &format!("{}:refs/heads/release/new", trunk.as_str()),
+                ],
+            );
+        }
+
+        // When: the stage lands.
+        let landed = staged.land("test: land");
+
+        // Then: the control landed; the push refused the landing, naming
+        // the remote ref.
+        if pushed {
+            assert!(
+                matches!(&landed, Ok(Err(changed)) if changed
+                    .iter()
+                    .any(|change| change.line().starts_with("release/new@origin "))),
+                "{landed:?}"
+            );
+        } else {
+            assert!(matches!(landed, Ok(Ok(_))), "control: {landed:?}");
+        }
+    }
+}
+
+#[test]
+fn a_landing_whose_merge_fails_on_a_missing_object_says_so_though_a_bookmark_moved() {
+    // Where the landing's merge fails while another writer moved a bookmark
+    // the stage moves, the landing refuses as a changed fork, for the one
+    // failure that move explains: jj-lib's refusal to write as new a commit
+    // it holds. Any other failure, as a missing object, was hidden behind
+    // that refusal (INFRA-10245 review). It is returned as it is.
+    // Given: the stage; an anonymous child of the original `outside`, which
+    // the merge rebases; `outside` moved by another writer; then the
+    // child's tree removed from the object store.
+    let (lab, staged, _trunk) = staged_rebase_then_release();
+    let original = Repo::open(&lab.work)
+        .expect("open the lab")
+        .resolve_commit("outside")
+        .expect("outside");
+    lab.jj_work(["new", original.as_str(), "-m", "concurrent child"]);
+    std::fs::write(lab.work.join("concurrent.txt"), "independent work\n")
+        .expect("write the child's file");
+    lab.jj_work(["new", "main@origin"]);
+    lab.jj_work([
+        "bookmark",
+        "set",
+        "outside",
+        "-r",
+        "main@origin",
+        "--allow-backwards",
+    ]);
+    let child = lab::git_output(
+        &lab.work,
+        [
+            "log",
+            "--all",
+            "--format=%H",
+            "--grep=^concurrent child$",
+            "-n",
+            "1",
+        ],
+    );
+    let tree = lab::git_output(&lab.work, ["rev-parse", &format!("{child}^{{tree}}")]);
+    let object = lab
+        .work
+        .join(".git/objects")
+        .join(&tree[..2])
+        .join(&tree[2..]);
+    assert!(
+        object.is_file(),
+        "fixture: the child's tree {tree} is loose"
+    );
+    std::fs::remove_file(&object).expect("remove the child's tree");
+
+    // When: the stage lands.
+    let landed = staged.land("test: land");
+
+    // Then: it fails with the missing object, not a changed fork.
+    assert!(
+        matches!(&landed, Err(error) if error.to_string().contains("not found")),
+        "{landed:?}"
+    );
+}
+
 /// Sleep until just after the next whole second, so that what follows starts
 /// a second of its own.
 fn wait_for_a_new_second() {

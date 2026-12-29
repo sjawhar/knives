@@ -420,6 +420,62 @@ fn published_over_the_first_cut(
 }
 
 #[test]
+fn a_push_of_the_branch_after_the_confirming_pass_read_refuses_the_record_of_its_published_composition()
+ {
+    // A fixed cut that records the composition its publish remote holds
+    // stages no write, so it had no landing, and no last read of Git's refs
+    // before it recorded. A fast-forward of the branch pushed with Git after
+    // the confirming pass's import went unseen: the cut recorded B as the
+    // published composition while the publish remote held C (INFRA-10245
+    // review). Such a write reads Git's refs once more just before it
+    // records, and refuses where the remote ref of its branch moved.
+    // Given: a published merge B over the first cut; C, a commit on B that
+    // no ref names; and a `jj` that, right after the third `jj git import`,
+    // pushes C as `integration` to origin with Git: knives imports once
+    // before the verb and once under the lock before each pass.
+    let (lab, home, published, _gamma) = published_over_the_first_cut(|_| {});
+    let later = lab::git_output(
+        lab.work_path(),
+        [
+            "commit-tree",
+            &format!("{}^{{tree}}", published.as_str()),
+            "-p",
+            published.as_str(),
+            "-m",
+            "integration, pushed by hand later",
+        ],
+    );
+    let events = entries(&home);
+    let (_shim, path, pushed) = lab::jj_that_acts_after_imports(
+        &lab,
+        3,
+        &format!("git push -q origin {later}:refs/heads/integration"),
+    );
+
+    // When: a plain cut runs.
+    let output = lab::release_command(&lab, &home, lab::ReleaseOutput::Text, &["cut"])
+        .env("PATH", path)
+        .output()
+        .expect("run knives release cut");
+
+    // Then: the push ran and the publish remote holds C; the cut refused,
+    // naming the remote ref that moved, and appended no event.
+    let out = both(&output);
+    assert!(pushed.exists(), "the push did not run: {out}");
+    assert_eq!(
+        lab::git_output(
+            &lab.temp_origin(),
+            ["rev-parse", "--verify", "refs/heads/integration"]
+        ),
+        later
+    );
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(out.contains("integration@origin"), "{out}");
+    assert!(out.contains("the fork changed while"), "{out}");
+    assert_eq!(entries(&home), events, "{out}");
+}
+
+#[test]
 fn a_published_merge_that_drops_a_new_members_line_is_refused_until_allow_loss_records_it() {
     // Given: [`published_over_the_first_cut`], whose merge keeps `gamma
     // one` and drops `gamma two`.
