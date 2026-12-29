@@ -314,7 +314,17 @@ fn commit_selector(subject: Option<&str>) -> Option<&str> {
 /// person may type either.
 fn names_commit(entry: &Entry, commit: &str) -> bool {
     let named = |candidate: &str| {
-        if candidate.is_empty() || commit.is_empty() || candidate.len() < commit.len().min(12) {
+        // Both sides must read as a commit id. Without this, the two-way
+        // prefix compare below answers yes for any recorded value that
+        // merely BEGINS with the id: a note whose subject is
+        // `<id>-release` is about a release, not about that commit, and
+        // reporting it as a match tells the reader the ledger holds an
+        // entry for a commit nobody wrote about.
+        if candidate.is_empty()
+            || commit.is_empty()
+            || !candidate.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || candidate.len() < commit.len().min(12)
+        {
             return false;
         }
         // No slicing. A recorded value is whatever the writer put there,
@@ -331,6 +341,20 @@ fn names_commit(entry: &Entry, commit: &str) -> bool {
         || entry.evidence.iter().any(|item| named(item))
 }
 
+/// Which entry class a request asks for, shared by the read and by
+/// `--verify` so that both answer about the same entries. A verify that
+/// checks entries the read does not show reports a count the reader cannot
+/// account for.
+const fn requested_class(request: &Request<'_>) -> Option<EntryClass> {
+    if request.events {
+        Some(EntryClass::Event)
+    } else if request.dispositions {
+        Some(EntryClass::Disposition)
+    } else {
+        None
+    }
+}
+
 /// The entries that name `commit`, in `class` when one is asked for and
 /// under `pr` when one is given. Shared by the read and by `--verify`, so a
 /// verify of a commit checks the entries a read of that commit shows.
@@ -344,7 +368,12 @@ fn entries_naming_commit<'a>(
         .iter()
         .copied()
         .filter(|entry| names_commit(entry, commit))
-        .filter(|entry| pr.is_none_or(|number| entry.pr == Some(number)))
+        // The same test the ordinary read uses, through the one predicate
+        // in `ledger`: a note written as `#14` carries the number in its
+        // SUBJECT and has no stamp, so `entry.pr == Some(14)` alone hid it
+        // from the commit read while `notch --pr 14` showed it. One
+        // ledger, two answers to the same question about the same entry.
+        .filter(|entry| pr.is_none_or(|number| crate::ledger::names_pr(entry, number)))
         .filter(|entry| {
             class.is_none_or(|class| match class {
                 EntryClass::Event => entry.kind.is_event(),
@@ -401,13 +430,7 @@ fn read_filtered(
         });
     }
 
-    let entry_class = if request.events {
-        Some(EntryClass::Event)
-    } else if request.dispositions {
-        Some(EntryClass::Disposition)
-    } else {
-        None
-    };
+    let entry_class = requested_class(request);
     let (selected, matched) = select(
         &entries,
         &Filter {
@@ -458,12 +481,17 @@ fn verify(
 ) -> anyhow::Result<Report> {
     let read = ledger.read()?;
     let entries = read.entries;
+    // The read's own class, not a narrower one. `--events --verify` took
+    // only `--dispositions` into account here, so a verify of a commit
+    // under `--events` checked the notes as well and printed a count the
+    // reader could not account for: 1 entry shown, 2 checked.
+    let entry_class = requested_class(request);
     let (selected, _) = select(
         &entries,
         &Filter {
             subject: request.subject,
             pr: request.pr,
-            only: request.dispositions.then_some(EntryClass::Disposition),
+            only: entry_class,
             limit: None,
         },
     );
@@ -475,12 +503,7 @@ fn verify(
         .filter(|_| selected.is_empty())
         .map_or(selected, |commit| {
             let borrowed: Vec<&Entry> = entries.iter().collect();
-            entries_naming_commit(
-                &borrowed,
-                commit,
-                request.dispositions.then_some(EntryClass::Disposition),
-                request.pr,
-            )
+            entries_naming_commit(&borrowed, commit, entry_class, request.pr)
         });
     let selected: Vec<Entry> = selected.into_iter().cloned().collect();
     let visible = crate::jj::commits_matching(path, "all()")?
