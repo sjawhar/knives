@@ -1130,6 +1130,97 @@ fn a_published_name_the_publish_remote_lacks_is_refused_with_the_push_that_recor
     );
 }
 
+#[test]
+fn a_tag_set_after_the_confirming_pass_read_refuses_the_record_of_a_name_the_publish_remote_lacks()
+{
+    tag_after_the_confirming_pass_read(true);
+}
+
+#[test]
+fn a_tag_set_after_the_confirming_pass_read_refuses_the_record_that_makes_the_name() {
+    tag_after_the_confirming_pass_read(false);
+}
+
+/// A tag on the commit a `cut NAME --at` records makes the record wait for
+/// the push of the name. A Git tag set after the confirming pass's import
+/// went unseen until the landing's import, and the record went ahead while
+/// the publish remote held no ref of the name (INFRA-10245 review): where
+/// the bookmark names the commit already, the landing only watched the name
+/// and its remote refs; where the record makes the bookmark, the landing
+/// checked what it keeps and hides, which the tag does not change. The
+/// landing refuses where a tag on a commit the write read was set, moved or
+/// deleted since. `named`: whether the name's bookmark is made before the
+/// record, so that the record moves nothing.
+fn tag_after_the_confirming_pass_read(named: bool) {
+    // Given: a release merged by hand, its bookmark made and never pushed
+    // where `named`; and a `jj` that, right after the third `jj git import`,
+    // tags the release with Git: knives imports once before the verb and
+    // once under the lock before each pass.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    lab.jj_work([
+        "new",
+        "-r",
+        "feat/alpha",
+        "-r",
+        "feat/beta",
+        "-m",
+        "merged by hand",
+    ]);
+    lab.jj_work(["new"]);
+    let commit = commit_of(&lab, "@-");
+    if named {
+        lab.jj_work(["bookmark", "create", RELEASE, "-r", commit.as_str()]);
+    }
+    let (home, _consumer) = release_test_home(&lab);
+    let (entries, refs) = (ledger_entries(&home), bookmarks(&lab));
+    let (_shim, path, tagged) =
+        lab::jj_that_acts_after_imports(&lab, 3, &format!("git tag v1.0.0 {}", commit.as_str()));
+
+    // When: it is recorded.
+    let output = lab::release_command(
+        &lab,
+        &home,
+        lab::ReleaseOutput::Text,
+        &["cut", RELEASE, "--at", commit.as_str()],
+    )
+    .env("PATH", path)
+    .output()
+    .expect("run knives release cut --at");
+
+    // Then: the tag was set; the record refused, naming the tag, and wrote
+    // nothing.
+    let out = text(&output);
+    let at = commit.short();
+    assert!(tagged.exists(), "the tag was not set: {out}");
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains(&format!(
+            "tag v1.0.0 names {at} now, where it named no commit when this write was checked"
+        )),
+        "{out}"
+    );
+    assert!(out.contains("the fork changed while"), "{out}");
+    assert_eq!(ledger_entries(&home), entries, "{out}");
+    assert_eq!(bookmarks(&lab), refs, "{out}");
+
+    // When: the record runs again.
+    let again = record(&lab, &home, RELEASE, &commit);
+
+    // Then: it reads the tag, so it waits for the push of the name.
+    let out = text(&again);
+    assert_eq!(again.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains(&format!(
+            "demo: refusing to record {RELEASE} at {at}: it is published (tag v1.0.0 names \
+             {at}), and origin does not hold {RELEASE}"
+        )),
+        "{out}"
+    );
+    assert_eq!(ledger_entries(&home), entries, "{out}");
+}
+
 /// The events the ledger records about `name`.
 fn events_about(home: &tempfile::TempDir, name: &str) -> Vec<Entry> {
     ledger_entries(home)
