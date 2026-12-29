@@ -75,15 +75,20 @@ check that the repository is still idle before removing it. Do not remove `packe
 A release verb that records a write writes one fixed commit to the repository's commit store under
 the fork's lock before each of its two passes reads anything. A store that takes no commit write,
 such as one where a killed Git or Jujutsu process left `packed-refs.lock`, fails the command there,
-with the error its first real write would give, not after minutes of reading. Reads write nothing
-to the repository: the landed probe of `knives status`, and `knives release members --carries` and
-`--census`, replay commits in a scratch Git store under the system's temporary directory, which
-borrows the repository's objects and is removed when the command ends (a killed command leaves it
-there, named `knives-replay-*`). They add no ref, object, commit-metadata file or lock file, and
-they answer while a stale lock stands. A cut or an edit builds the candidate it audits in such a
+with the error its first real write would give, not after minutes of reading. The replays of a
+read write nothing to the repository: the landed probe of `knives status`, and `knives release
+members --carries` and `--census`, replay commits in a scratch Git store under the system's
+temporary directory, which borrows the repository's objects and is removed when the command ends
+(a killed command leaves it there, named `knives-replay-*`). They add no ref, object,
+commit-metadata file or lock file, and they answer while a stale lock stands. (Before it reads,
+every `knives release` verb imports the Git refs jj has not seen; see
+[Release workflow](#release-workflow).) A cut or an edit builds the candidate it audits in such a
 store too, and so does each check of a fix by hand (the fresh merge it is measured against, and its
-replay onto what is checked): of the verb's commits, the repository gains only the store probe and
-the commits the verb records.
+replay onto what is checked), and so does a landing of staged writes, for the merge it checks
+first and each preview of a release's retention. Of the verb's commits, the repository gains only
+the store probe and the commits the verb writes to record. A write that a later check refuses
+keeps what it wrote: the write it published, under its `refs/knives/` ref, so the same command can
+run again, and its drafts, under jj's `refs/jj/keep/` refs.
 
 ## What it remembers
 
@@ -890,11 +895,16 @@ cut pushed its write was not in the view its confirming pass judged. The import 
 automatic abandonment off (`git.abandon-unreachable-commits=false`): it moves bookmarks to Git's
 refs and adds the commits those refs name, and it abandons and rewrites nothing. A commit whose
 only branch a plain `git push` deleted or force-moved stays visible, so the orphan gate still
-refuses a cut that would strand it, and no workspace's working copy is moved. The import records a
+refuses a cut that would strand it. It also runs with `--ignore-immutable`, so a tag set with Git
+on a working copy does not make jj start a new empty commit on top of it (jj's default
+`immutable_heads()` holds every tag): no workspace's working copy is moved. Your next jj command
+that snapshots still does that, as jj does for every immutable working copy. The import records a
 jj operation where Git's refs and jj's view differ; jj may also record an operation that merges
-divergent operations, as any jj command does. `knives status`, `knives repos` and `knives
-consumers` do not import: they are reports, and read jj's view as it is. `knives start` and `knives
-sync` fetch first.
+divergent operations, as any jj command does. The import of a ref jj has not seen keeps its
+commit under a `refs/jj/keep/` ref, so a stale `packed-refs.lock` fails it: a plan and `knives
+release members` then say so on stderr and read jj's view as jj last imported it, and every other
+verb fails there. `knives status`, `knives repos` and `knives consumers` do not import: they are
+reports, and read jj's view as it is. `knives start` and `knives sync` fetch first.
 
 On a fork with a fixed release branch, a cut refuses (exit `3`, nothing written) before its orphan
 gate when the branch's local bookmark is behind the publish remote's ref of the same name, as after
