@@ -883,27 +883,35 @@ mod tests {
         let _lock = environment_lock();
         let environment = EnvironmentGuard::capture(&[LEDGER_LOCK_WAIT]);
         environment.remove(LEDGER_LOCK_WAIT);
-        let dir = tempfile::tempdir().expect("state dir");
-        let path = dir.path().join("ledger");
-        let (held, holder) = FileLock::acquire_ledger(&path).expect("free lock");
-        assert!(holder.is_none(), "{holder:?}");
-        let (started, waiting) = std::sync::mpsc::channel();
-        let waiter = std::thread::spawn(move || {
-            started.send(()).expect("say the wait started");
-            FileLock::acquire_ledger(&path).map(|(_, holder)| holder)
-        });
-        // The waiter tries the lock as soon as it starts; it is let go well
-        // after, so the try finds it held however the threads are scheduled.
-        waiting.recv().expect("the waiter started");
-        std::thread::sleep(Duration::from_millis(500));
-        drop(held);
-        let holder = waiter
-            .join()
-            .expect("waiter thread")
-            .expect("acquired after release")
-            .expect("the first try found it held");
-        assert_eq!(holder.pid, Some(std::process::id()));
-        assert_eq!(holder.command.as_deref(), Some(THIS_COMMAND.as_str()));
+        // The waiter tries the lock as soon as it starts, and it is let go
+        // well after. On a loaded machine the waiter can still first try
+        // only after that, finding the lock free; such a run tests nothing,
+        // so the run is made again with a longer hold, up to five times.
+        for attempt in 0..5u32 {
+            let dir = tempfile::tempdir().expect("state dir");
+            let path = dir.path().join("ledger");
+            let (held, holder) = FileLock::acquire_ledger(&path).expect("free lock");
+            assert!(holder.is_none(), "{holder:?}");
+            let (started, waiting) = std::sync::mpsc::channel();
+            let waiter = std::thread::spawn(move || {
+                started.send(()).expect("say the wait started");
+                FileLock::acquire_ledger(&path).map(|(_, holder)| holder)
+            });
+            waiting.recv().expect("the waiter started");
+            std::thread::sleep(Duration::from_millis(500) * 2u32.pow(attempt));
+            drop(held);
+            let Some(holder) = waiter
+                .join()
+                .expect("waiter thread")
+                .expect("acquired after release")
+            else {
+                continue;
+            };
+            assert_eq!(holder.pid, Some(std::process::id()));
+            assert_eq!(holder.command.as_deref(), Some(THIS_COMMAND.as_str()));
+            return;
+        }
+        panic!("in five runs the waiter never found the lock held");
     }
 
     #[test]
