@@ -422,6 +422,162 @@ fn work_nothing_holds_is_refused_beside_a_held_working_copy_and_copy() {
     assert_refused_for(&lab, &output, &on_top);
 }
 
+/// Two versions of one change on top of P, neither a rewrite of the other,
+/// as two concurrent rewrites of one commit D leave them: D1 is D described
+/// again at the operation before D2 was made, and D2 is D rebased onto W.
+/// Each has D, and not the other, in its rewrite history.
+struct DivergentVersions {
+    /// D1, pushed to `origin` as `bet/d`, forgotten and abandoned here:
+    /// hidden in this clone, still named by `bet/d@origin`.
+    pushed: CommitId,
+    /// D2: visible, with D1's change id, on W.
+    other: CommitId,
+    /// W: D2's parent, work on P that nothing holds.
+    parent: CommitId,
+}
+
+/// Add [`DivergentVersions`] to [`work_on_a_published_release`]'s fork. The
+/// checkout states knives' own `immutable_heads()`, which leaves the
+/// untracked `bet/d@origin` mutable, so D1 can be abandoned.
+fn divergent_versions_of_one_change(lab: &Lab) -> DivergentVersions {
+    let rule = lab::lab_entry(lab).immutable_heads();
+    lab.jj_work([
+        "config",
+        "set",
+        "--repo",
+        "revset-aliases.\"immutable_heads()\"",
+        rule.as_str(),
+    ]);
+
+    // W, work on P, and D, one change on P.
+    lab.jj_work(["new", PREVIOUS, "-m", "work under the other version"]);
+    let parent_change = lab.revision(&lab.work, "@", "change_id");
+    std::fs::write(lab.work.join("w2.txt"), "w2\n").expect("write W");
+    lab.jj_work(["new", PREVIOUS, "-m", "one change"]);
+    let change = lab.revision(&lab.work, "@", "change_id");
+    std::fs::write(lab.work.join("d.txt"), "d\n").expect("write D");
+    lab.jj_work(["new", "main@origin"]);
+    let parent = CommitId::new(lab.revision(&lab.work, &parent_change, "commit_id"));
+    let original = lab.revision(&lab.work, &change, "commit_id");
+    let before = lab::operation_ids(&lab.work)
+        .into_iter()
+        .next()
+        .expect("the operation that made D");
+
+    // D2: D rebased onto W. D1: D described again at the operation before
+    // the rebase, so the two operations are concurrent and neither version
+    // rewrote the other.
+    lab.jj_work(["rebase", "-r", original.as_str(), "-d", parent.as_str()]);
+    lab.jj_work([
+        "--ignore-working-copy",
+        "--at-op",
+        before.as_str(),
+        "describe",
+        "-r",
+        original.as_str(),
+        "-m",
+        "one change, the pushed version",
+    ]);
+    let other = CommitId::new(lab.revision(
+        &lab.work,
+        &format!("children({})", parent.as_str()),
+        "commit_id",
+    ));
+    let pushed = CommitId::new(lab.revision(
+        &lab.work,
+        &format!("change_id({change}) ~ {}", other.as_str()),
+        "commit_id",
+    ));
+
+    // D1 is pushed as `bet/d`, forgotten, and abandoned here.
+    lab.jj_work(["bookmark", "create", "bet/d", "-r", pushed.as_str()]);
+    lab.jj_work(["git", "push", "--remote", "origin", "--bookmark", "bet/d"]);
+    lab.jj_work(["bookmark", "forget", "bet/d"]);
+    lab.jj_work(["abandon", pushed.as_str()]);
+
+    let repo = Repo::open(&lab.work).expect("open after the abandon");
+    assert!(
+        !repo.is_visible(&pushed).expect("D1's visibility")
+            && commit_at(lab, "bet/d@origin") == pushed
+            && repo.is_visible(&other).expect("D2's visibility")
+            && repo.change_id_of(pushed.as_str()).expect("D1's change")
+                == repo.change_id_of(other.as_str()).expect("D2's change")
+            && repo.parent_commits(other.as_str()).expect("D2's parents") == [parent.clone()]
+            && repo.parent_commits(parent.as_str()).expect("W's parents")
+                == [commit_at(lab, PREVIOUS)],
+        "D1 must be hidden and named by bet/d@origin, and D2 a visible commit of its change on W, \
+         on P"
+    );
+    let history = lab.jj_work_output([
+        "--ignore-working-copy",
+        "evolog",
+        "--no-graph",
+        "-r",
+        other.as_str(),
+        "-T",
+        "commit.commit_id() ++ \"\\n\"",
+    ]);
+    assert!(
+        history.lines().any(|line| line == original)
+            && !history.lines().any(|line| line == pushed.as_str()),
+        "D2's rewrite history must hold D and not D1, or this test proves nothing: {history}"
+    );
+    DivergentVersions {
+        pushed,
+        other,
+        parent,
+    }
+}
+
+#[test]
+fn a_divergent_version_of_a_hidden_commit_a_branch_names_is_refused() {
+    // Given (INFRA-10245): C1 on P, held by an untracked branch of `origin`;
+    // D1 and D2, two versions of one change on P that neither rewrote from
+    // the other; `bet/d@origin` naming D1, which this clone has hidden; and
+    // D2 on W, which nothing holds.
+    let (lab, home, _previous, _on_top) = work_on_a_published_release(Some(("origin", "bet/n1")));
+    let divergent = divergent_versions_of_one_change(&lab);
+
+    // When: the next release is cut.
+    let output = knives_release(&lab, &home, &["cut", NEXT]);
+
+    // Then: D2 has D1's change id but no rewrite of D1 made it, so the
+    // branch that names D1 keeps neither D2 nor W: the orphan gate refuses
+    // the cut and lists both.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "the orphan gate kept D2 ({}) and W ({}), which bet/d@origin's D1 ({}) does not hold: \
+         {stdout}",
+        divergent.other.short(),
+        divergent.parent.short(),
+        divergent.pushed.short()
+    );
+    assert!(
+        stdout.contains(&format!(
+            "demo: refusing to cut: 2 commit(s) are reachable only from {PREVIOUS} or its \
+             descendants and would be dropped:\n"
+        )),
+        "{stdout}"
+    );
+    for commit in [&divergent.other, &divergent.parent] {
+        let listed = format!("    {}", commit.short());
+        assert!(
+            stdout.lines().any(|line| line == listed),
+            "the orphan gate did not list {}: {stdout}",
+            commit.short()
+        );
+    }
+    assert!(
+        Repo::open(&lab.work)
+            .expect("reopen after the refusal")
+            .resolve_commit(NEXT)
+            .is_err(),
+        "the refused cut was made anyway"
+    );
+}
+
 #[test]
 fn a_branch_pushed_on_the_release_while_the_cut_runs_is_judged_from_one_state() {
     // Given (INFRA-10245): C1 on P, held by an untracked branch of `origin`;
