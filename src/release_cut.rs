@@ -377,6 +377,12 @@ pub(crate) fn run_release(
         let allow_drop = allow_drop.afresh();
         let lock = recording.lock();
         let opened = knives::jj::Repo::open(path)?;
+        // Each pass writes its first commit, the candidate, only after it has
+        // read the plan, the orphan gate and every member, which takes minutes
+        // on a large fork. Where the commit store takes no write, as where a
+        // Git process left `packed-refs.lock` behind, the pass fails here
+        // instead, with the error that write would give.
+        opened.probe_commit_write()?;
         // The ledger the plan read, a fixed branch's writes in the order of
         // their history, so a release recorded after a newer write that
         // descends from it is never read as the newest write or the previous

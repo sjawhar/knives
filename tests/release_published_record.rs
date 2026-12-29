@@ -21657,7 +21657,10 @@ impl S14FilesystemFault {
 impl Drop for S14FilesystemFault {
     fn drop(&mut self) {
         if self.directory {
-            std::fs::remove_dir(&self.path).expect("remove empty replacement object store");
+            // A cut writes its commit-store probe before it reads anything,
+            // so the replacement store may hold it; the variant checks that
+            // it holds nothing else ([`s14_written_objects`]).
+            std::fs::remove_dir_all(&self.path).expect("remove replacement object store");
         } else {
             std::fs::remove_file(&self.path).expect("remove invalid fixture input");
         }
@@ -21682,6 +21685,37 @@ fn s14_objects_at(repo: &std::path::Path) -> std::path::PathBuf {
 
 fn s14_objects(fixture: &SupersessionLab) -> std::path::PathBuf {
     s14_objects_at(&fixture.reader)
+}
+
+/// Every object the object store at [`s14_objects`] holds, by its type and,
+/// for a commit, its message, else its id: with the fault's empty store in
+/// place, what the cut wrote there before its first read failed.
+fn s14_written_objects(fixture: &SupersessionLab) -> Vec<(String, String)> {
+    let listed = supersession_tool(
+        &fixture.reader,
+        "git",
+        &[
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check=%(objectname) %(objecttype)",
+        ],
+    );
+    assert!(listed.status.success(), "{}", both(&listed));
+    String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .map(|line| {
+            let (id, kind) = line.split_once(' ').expect("object id and type");
+            let message = if kind == "commit" {
+                let shown =
+                    supersession_tool(&fixture.reader, "git", &["log", "-1", "--format=%B", id]);
+                assert!(shown.status.success(), "{}", both(&shown));
+                String::from_utf8_lossy(&shown.stdout).trim().to_owned()
+            } else {
+                id.to_owned()
+            };
+            (kind.to_owned(), message)
+        })
+        .collect()
 }
 
 fn s14_cut(fixture: &SupersessionLab) -> std::process::Output {
@@ -21773,6 +21807,26 @@ fn s14_known_object_failure() {
         both(&output)
     );
     assert_eq!(s14_raw_ledger(&fixture), raw);
+    // A cut probes its commit store with one fixed commit of the empty tree
+    // before it reads anything; it writes exactly that, and nothing else,
+    // before the read that fails. An empty store would mean the probe never
+    // wrote, so it fails this too.
+    let mut written = s14_written_objects(&fixture);
+    written.sort();
+    assert_eq!(
+        written,
+        [
+            (
+                "commit".to_owned(),
+                "knives: check that the commit store takes a write".to_owned()
+            ),
+            (
+                "tree".to_owned(),
+                "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_owned()
+            ),
+        ],
+        "the cut wrote other than exactly its commit-store probe before it failed"
+    );
     drop(fault);
     s14_assert_unchanged(&fixture, &before, &names, &output);
 }

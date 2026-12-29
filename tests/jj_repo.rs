@@ -971,6 +971,46 @@ fn a_staged_rebase_names_the_packed_refs_lock_that_blocks_its_commit_write() {
 }
 
 #[test]
+fn the_commit_write_probe_records_nothing_and_leaves_one_commit_however_often_it_runs() {
+    // Given: a checkout with a branch, and the keep refs, operations and
+    // visible commits it holds.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.jj_work(["new", "main@origin"]);
+    let keep_refs = || {
+        lab::git_output(
+            &lab.work,
+            ["for-each-ref", "--format=%(refname)", "refs/jj/keep/"],
+        )
+    };
+    let before = keep_refs();
+    let operations = operation_ids(&lab.work);
+    let visible = knives::jj::commits_matching(&lab.work, "all()").expect("list visible commits");
+
+    // When: the commit store is probed three times, from three openings.
+    for _ in 0..3 {
+        Repo::open(&lab.work)
+            .expect("open")
+            .probe_commit_write()
+            .expect("the commit store takes a write");
+    }
+
+    // Then: one commit was written, kept by one new keep ref; no operation
+    // records it, and no commit became visible.
+    let after = keep_refs();
+    let added: Vec<&str> = after
+        .lines()
+        .filter(|kept| !before.lines().any(|known| known == *kept))
+        .collect();
+    assert_eq!(added.len(), 1, "{added:?}");
+    assert_eq!(operation_ids(&lab.work), operations);
+    assert_eq!(
+        knives::jj::commits_matching(&lab.work, "all()").expect("list visible commits"),
+        visible
+    );
+}
+
+#[test]
 fn describing_a_commit_rewrites_its_message_and_nothing_else() {
     // Given: a merge of alpha and beta, each inserting a section above the
     // trunk's `CHANGELOG.md`, which jj leaves conflicted in the shape a

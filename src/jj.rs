@@ -1596,6 +1596,47 @@ impl Repo {
         &self.path
     }
 
+    /// Write one commit to the commit store and keep nothing of it, so that a
+    /// command whose first commit write comes after long reads fails before
+    /// them, with the error that write would give ([`native_store_error`]).
+    ///
+    /// jj's Git backend writes a `refs/jj/keep/` ref for each commit it
+    /// writes, and Git's ref store takes `packed-refs.lock` for that ref
+    /// while the file exists, so a lock that a Git process left behind fails
+    /// every commit write. The probe is the same commit each time: the root's
+    /// child with the empty tree, a fixed change id, author, committer and
+    /// message, and no signature. However often it is written, it is one
+    /// object with one keep ref, and it is written hidden: no view or
+    /// operation holds it.
+    pub fn probe_commit_write(&self) -> Result<(), JjError> {
+        let store = self.repo.store();
+        let mut change_id = b"knives: commit write probe".to_vec();
+        change_id.resize(store.change_id_length(), 0);
+        let knives = jj_lib::backend::Signature {
+            name: "knives".to_owned(),
+            email: String::new(),
+            timestamp: jj_lib::backend::Timestamp {
+                timestamp: jj_lib::backend::MillisSinceEpoch(0),
+                tz_offset: 0,
+            },
+        };
+        let mut tx = self.repo.start_transaction();
+        let mut probe = tx
+            .repo_mut()
+            .new_commit(
+                vec![store.root_commit_id().clone()],
+                store.empty_merged_tree(),
+            )
+            .set_change_id(jj_lib::backend::ChangeId::new(change_id))
+            .set_author(knives.clone())
+            .set_committer(knives)
+            .set_description("knives: check that the commit store takes a write\n")
+            .detach();
+        probe.set_sign_behavior(jj_lib::settings::SignBehavior::Drop);
+        block_on(probe.write_hidden()).map_err(|error| native_store_error(&error, store))?;
+        Ok(())
+    }
+
     /// This reading, which takes `commit`, a hidden commit, for one the
     /// repository does not hold: every lookup of it, by its id or by a prefix
     /// of it, fails as the lookup of a commit the repository does not hold
