@@ -188,6 +188,89 @@ fn a_keeper_deleted_after_the_confirming_pass_read_refuses_the_cut() {
 }
 
 #[test]
+fn an_idle_working_copy_moved_off_the_work_below_it_after_the_confirming_pass_read_refuses_the_cut()
+{
+    // A working copy keeps its commit and every ancestor. The commit it sits
+    // on is often an empty one without a description, which keeps nothing of
+    // itself: what it kept is the described work below it, and stepping away
+    // strands that (INFRA-10245 review).
+    // Given (R10, K13 1): C1 on top of the published P, held by nothing but
+    // an empty child the work checkout has checked out; and a `jj` that,
+    // just before the fourth `jj git import`, steps that working copy off it.
+    let (lab, home, _previous, on_top) = work_on_a_published_release(None);
+    lab.jj_work(["new", on_top.as_str()]);
+    let (_shim, path, stepped) = lab::jj_that_acts_before_import(&lab, 4, "jj new main@origin");
+
+    // When: the next release is cut.
+    let output = lab::release_command(&lab, &home, lab::ReleaseOutput::Text, &["cut", NEXT])
+        .env("PATH", path)
+        .output()
+        .expect("run knives release cut");
+
+    // Then: the step ran; the cut refused, naming the workspace, and the
+    // next release was not made.
+    let out = String::from_utf8_lossy(&output.stdout).into_owned()
+        + &String::from_utf8_lossy(&output.stderr);
+    assert!(stepped.exists(), "the working copy did not move: {out}");
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains("the working copy of workspace default moved"),
+        "{out}"
+    );
+    assert!(
+        Repo::open(&lab.work)
+            .expect("reopen after the refusal")
+            .resolve_commit(NEXT)
+            .is_err(),
+        "the refused cut was made anyway: {out}"
+    );
+    assert!(
+        lab::is_visible(&lab, &on_top),
+        "C1 is not visible any more: {out}"
+    );
+}
+
+#[test]
+fn a_working_copy_moved_off_work_the_cut_never_reads_refuses_nothing() {
+    // The gate reads the published release and what descends from it. Work
+    // off the trunk, outside that history, is none of the cut's business, so
+    // a working copy that leaves it must refuse nothing (INFRA-10245
+    // review).
+    // Given: a published release; a described commit off the trunk that the
+    // work checkout has checked out and nothing else holds; and a `jj` that,
+    // just before the fourth `jj git import`, steps the working copy off it.
+    let (lab, home, _previous, _on_top) = work_on_a_published_release(Some(("origin", "keep/c1")));
+    lab.jj_work(["new", "main@origin", "-m", "work of my own"]);
+    std::fs::write(lab.work.join("mine.txt"), "mine\n").expect("write the unrelated work");
+    let (_shim, path, stepped) = lab::jj_that_acts_before_import(&lab, 4, "jj new main@origin");
+
+    // When: the next release is cut.
+    let output = lab::release_command(&lab, &home, lab::ReleaseOutput::Text, &["cut", NEXT])
+        .env("PATH", path)
+        .output()
+        .expect("run knives release cut");
+
+    // Then: the step ran, nothing refused for that work, and the cut was
+    // made. The old release stays, as the keeper of C1 gives it descendants,
+    // which is exit 1 and no refusal.
+    let out = String::from_utf8_lossy(&output.stdout).into_owned()
+        + &String::from_utf8_lossy(&output.stderr);
+    assert!(stepped.exists(), "the working copy did not move: {out}");
+    assert!(
+        !out.contains("the working copy of workspace default moved"),
+        "the landing refused for work the cut never reads: {out}"
+    );
+    assert_ne!(output.status.code(), Some(3), "{out}");
+    assert!(
+        Repo::open(&lab.work)
+            .expect("reopen after the cut")
+            .resolve_commit(NEXT)
+            .is_ok(),
+        "the cut was not made: {out}"
+    );
+}
+
+#[test]
 fn a_working_copy_moved_off_the_work_it_kept_after_the_confirming_pass_read_refuses_the_cut() {
     // A working copy keeps its commit and every ancestor from being an
     // orphan, so a workspace that steps off work nothing else holds strands
