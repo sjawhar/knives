@@ -1357,15 +1357,9 @@ enum Held {
 impl Holding {
     /// Hold each call of `real` whose ` $* ` matches `pattern`.
     pub fn new(real: &Path, pattern: &str) -> Self {
-        use std::os::unix::fs::PermissionsExt as _;
-        let root = tempfile::tempdir().expect("holding directory");
-        let bin = root.path().join("bin");
-        std::fs::create_dir_all(&bin).expect("holding bin directory");
-        let name = real.file_name().expect("a program has a file name");
-        let script = bin.join(name);
-        std::fs::write(
-            &script,
-            format!(
+        Self::program(
+            real,
+            &format!(
                 "#!/bin/sh\n\
                  case \" $* \" in\n\
                  {pattern})\n\
@@ -1379,8 +1373,70 @@ impl Holding {
                 real.display()
             ),
         )
-        .expect("write the holding program");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+    }
+
+    /// Hold each `jj` query of `revset` once jj has answered it: the call
+    /// runs the real jj, then waits at the gate before it gives jj's output
+    /// and exit back. What the command read with it is fixed before the gate
+    /// opens, so a test can change the repository between that read and the
+    /// command's next one. A query reaches jj as the alias its
+    /// `--config-file` defines ([`knives::jj::commits_matching`]); a call
+    /// whose file defines another revset, or none, runs at once.
+    pub fn after_query(revset: &str) -> Self {
+        let real = on_path("jj");
+        let holding = Self::program(
+            &real,
+            &format!(
+                "#!/bin/sh\n\
+                 query=\n\
+                 previous=\n\
+                 for argument in \"$@\"; do\n\
+                 \x20 [ \"$previous\" = --config-file ] && query=$argument\n\
+                 \x20 previous=$argument\n\
+                 done\n\
+                 if [ -n \"$LAB_HOLD_GATE\" ] && [ -n \"$query\" ] \
+                 && grep -qxF -f \"$LAB_HOLD_GATE.query\" \"$query\"; then\n\
+                 \x20 answer=\"$LAB_HOLD_GATE.answer.$$\"\n\
+                 \x20 '{real}' \"$@\" > \"$answer.out\" 2> \"$answer.err\"\n\
+                 \x20 status=$?\n\
+                 \x20 : > \"$LAB_HOLD_GATE.waiting\"\n\
+                 \x20 i=0\n\
+                 \x20 while [ ! -e \"$LAB_HOLD_GATE\" ] && [ $i -lt 4800 ]; do sleep 0.05; i=$((i+1)); done\n\
+                 \x20 cat \"$answer.out\"\n\
+                 \x20 cat \"$answer.err\" >&2\n\
+                 \x20 rm -f \"$answer.out\" \"$answer.err\"\n\
+                 \x20 exit $status\n\
+                 fi\n\
+                 exec '{real}' \"$@\"\n",
+                real = real.display()
+            ),
+        );
+        // The line of the query file that defines the alias as `revset`, as
+        // knives spells both: each a TOML string.
+        let spelled = |text: &str| toml::Value::String(text.to_owned()).to_string();
+        std::fs::write(
+            holding.root.path().join("gate.query"),
+            format!(
+                "{} = {}\n",
+                spelled("knives_internal_query()"),
+                spelled(revset)
+            ),
+        )
+        .expect("write the held query");
+        holding
+    }
+
+    /// A holding whose program, first on a `PATH` of its own under `real`'s
+    /// name, is `script`.
+    fn program(real: &Path, script: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().expect("holding directory");
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).expect("holding bin directory");
+        let name = real.file_name().expect("a program has a file name");
+        let script_path = bin.join(name);
+        std::fs::write(&script_path, script).expect("write the holding program");
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
             .expect("make the holding program executable");
         let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
             &std::env::var_os("PATH").expect("PATH"),

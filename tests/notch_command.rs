@@ -1615,11 +1615,27 @@ fn verified(
     home: &tempfile::TempDir,
     subject: &str,
 ) -> (Option<i32>, u64, Vec<String>) {
+    verify_outcome(
+        &verify_command(lab, home, subject)
+            .output()
+            .expect("run knives"),
+    )
+}
+
+/// The unrun command [`verified`] runs.
+fn verify_command(
+    lab: &lab::Lab,
+    home: &tempfile::TempDir,
+    subject: &str,
+) -> std::process::Command {
     let args = ["--json", "notch", subject, "--verify", "--repo", "demo"];
-    let output = lab::knives_command(&lab.work, home.path(), lab.temp_path(), &args)
-        .output()
-        .expect("run knives");
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    lab::knives_command(&lab.work, home.path(), lab.temp_path(), &args)
+}
+
+/// What [`verified`] reads of a verify's `output`.
+fn verify_outcome(output: &Output) -> (Option<i32>, u64, Vec<String>) {
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("verify emits JSON ({error}): {}", lab::text(output)));
     let flags: Vec<String> = report["flags"]
         .as_array()
         .expect("a verify report lists its flags")
@@ -1628,6 +1644,58 @@ fn verified(
         .collect();
     let checked = report["checked"].as_u64().expect("a verify report counts");
     (output.status.code(), checked, flags)
+}
+
+#[test]
+fn a_verify_flags_what_one_state_shows_while_a_rewrite_lands_during_it() {
+    // Given: a note on a branch only the local bookmark holds, whose evidence
+    // names its tip, where the note is anchored. It verifies. The sol
+    // reviewer's INFRA-10245 finding: verify listed the visible commits at
+    // one operation and read the subject's tips at another.
+    let lab = lab::Lab::new();
+    let home = lab_home(&lab);
+    lab.branch("fix-reworded", "reworded.txt", "reworded\n");
+    let head = lab::commit_at(&lab, "fix-reworded").as_str().to_owned();
+    let noted = notch_in(&lab, &home, "fix-reworded", &[head.as_str()]);
+    assert_eq!(written_anchor(&noted).as_deref(), Some(head.as_str()));
+    let before = verified(&lab, &home, "fix-reworded");
+    assert_eq!(before, (Some(0), 1, Vec::new()));
+
+    // When: a verify has listed the visible commits, and before it goes on,
+    // the tip is reworded: the anchor is hidden, and the bookmark is at the
+    // rewrite.
+    let holding = lab::Holding::after_query("all()");
+    let child = holding
+        .hold(&mut verify_command(&lab, &home, "fix-reworded"))
+        .unwrap_or_else(|output| {
+            panic!(
+                "the verify ended before it listed the visible commits: {}",
+                lab::text(&output)
+            )
+        });
+    lab.jj_work(["describe", "fix-reworded", "-m", "fix-reworded, reworded"]);
+    let during = verify_outcome(&holding.release(child));
+
+    // Then: it flags what one state shows: nothing, as before the rewrite,
+    // or the evidence and the anchor gone, as after it. The bookmark's move
+    // alone is what no state shows: the anchor visible beside the rewrite.
+    let after = verified(&lab, &home, "fix-reworded");
+    assert_eq!(
+        after,
+        (
+            Some(1),
+            1,
+            vec![
+                format!("evidence {head} not found in this repository"),
+                format!("anchor {head} vanished"),
+            ]
+        )
+    );
+    assert!(
+        during == before || during == after,
+        "the verify mixed two states: it gave {during:?}, where the state before the rewrite \
+         gives {before:?} and the state after it gives {after:?}"
+    );
 }
 
 #[test]
