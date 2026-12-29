@@ -733,3 +733,67 @@ fn a_read_verb_rewrites_no_working_copy_after_a_plain_git_force_push() {
         lab::text(&members)
     );
 }
+
+#[test]
+fn a_dated_cut_over_a_local_release_behind_its_publish_remote_calls_no_publication_dropped() {
+    // A fixed release branch's cut refuses while its local bookmark is behind
+    // the publish remote's ref, because its orphan gate read the remote's
+    // newer commits as dropped work. A dated release's gate leaves out every
+    // commit a dated release name names, locally or on the publish remote, as
+    // release machinery, so it calls no such commit dropped; the plan's
+    // finding that the name's two refs differ says what changed (INFRA-10245).
+    // Given: P, a dated release of alpha, cut and pushed to origin, with
+    // `P@origin` untracked, so a jj import moves it alone; then B, a merge of
+    // P and `feat/gamma` made by hand with no bookmark on it, published by a
+    // plain `git push` of B to origin's P. The cut's import moves `P@origin`
+    // to B, a fast-forward of P, and the local P stays where it was.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let (home, _consumer) = release_test_home(&lab);
+    let first = knives_release(&lab, &home, &["cut", PREVIOUS]);
+    assert!(first.status.success(), "{}", lab::text(&first));
+    let previous = commit_at(&lab, PREVIOUS);
+    lab.jj_work(["git", "push", "--remote", "origin", "--bookmark", PREVIOUS]);
+    lab.jj_work(["bookmark", "untrack", &format!("{PREVIOUS}@origin")]);
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    lab.jj_work([
+        "new",
+        "-r",
+        previous.as_str(),
+        "-r",
+        "feat/gamma",
+        "-m",
+        "P, composed by hand",
+    ]);
+    let b = CommitId::new(lab.revision(&lab.work, "@", "commit_id"));
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let refspec = format!("{}:refs/heads/{PREVIOUS}", b.as_str());
+    lab::git_output(&lab.work, ["push", "--quiet", "origin", refspec.as_str()]);
+
+    // When: the next release is cut.
+    let cut = knives_release(&lab, &home, &["cut", NEXT]);
+    let out = lab::text(&cut);
+
+    // Then: the cut does not call B, the publish remote's fast-forward of the
+    // local release, dropped work; it cuts the composition in hand, and the
+    // finding that P's two refs differ names B.
+    assert!(
+        !out.contains("would be dropped"),
+        "the cut called B ({}), the publish remote's fast-forward of the local {PREVIOUS} ({}), \
+         dropped work: exit {:?}\n{out}",
+        b.short(),
+        previous.short(),
+        cut.status.code()
+    );
+    assert!(matches!(cut.status.code(), Some(0 | 1)), "{out}");
+    assert!(out.contains(&format!("cut {NEXT} as ")), "{out}");
+    assert!(
+        out.lines().any(|line| {
+            line.contains(&format!("!! {PREVIOUS} names both "))
+                && line.contains(b.short())
+                && line.contains(previous.short())
+                && line.contains("their trees differ")
+        }),
+        "{out}"
+    );
+}
