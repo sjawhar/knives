@@ -546,15 +546,11 @@ fn release_carries_answers_while_a_stale_packed_refs_lock_stands() {
     assert!(lock.exists(), "carries removed a lock it did not take");
 }
 
-#[test]
-fn release_carries_answers_while_a_stale_packed_refs_lock_stands_and_git_holds_a_ref_jj_has_not_imported()
- {
-    // Every release verb first imports Git's refs into jj's view. The
-    // import of a ref jj has not seen keeps the commit it names under a
-    // `refs/jj/keep/` ref, which a stale `packed-refs.lock` refuses: the
-    // read then failed before it read anything (INFRA-10245). Given: a
-    // release, outside work it does not reach, a branch pushed to origin
-    // with Git alone, which jj has not imported, and that lock.
+/// [`release_and_outside_work`], then a branch pushed to origin with Git
+/// alone, which jj has not imported, and a stale `packed-refs.lock`, whose
+/// path this returns. The import of that branch keeps its commit under a
+/// `refs/jj/keep/` ref, which the lock refuses.
+fn outside_work_a_git_only_ref_and_a_stale_lock() -> (Lab, tempfile::TempDir, std::path::PathBuf) {
     let (lab, home) = release_and_outside_work();
     let tree = lab::git_output(
         &lab.work,
@@ -577,20 +573,120 @@ fn release_carries_answers_while_a_stale_packed_refs_lock_stands_and_git_holds_a
     );
     let lock = lab.work.join(".git/packed-refs.lock");
     std::fs::write(&lock, "").expect("leave a stale packed-refs lock");
+    (lab, home, lock)
+}
 
-    // When: carries asks the release about the outside work.
+#[test]
+fn release_carries_answers_while_a_stale_lock_refuses_the_import_and_names_that_as_a_problem() {
+    // Every release verb first imports Git's refs into jj's view, and a
+    // stale lock refused the import of a ref jj had not seen: the read then
+    // failed before it read anything (INFRA-10245). An answer from the view
+    // jj last imported can be stale, so it is no clean answer either.
+    // Given: a release, outside work it does not reach, a branch pushed to
+    // origin with Git alone, and that lock.
+    let (lab, home, lock) = outside_work_a_git_only_ref_and_a_stale_lock();
+
+    // When: carries asks the release about the outside work, as text and as
+    // JSON.
     let (code, said) = carries_stranger(&lab, &home);
+    let json = knives_release_json(
+        &lab,
+        &home,
+        &[
+            "members",
+            "release/2026-08-04",
+            "--carries",
+            "feat/stranger",
+        ],
+    );
 
-    // Then: it answered NOT carried, said the import failed and what that
-    // leaves the read, and the lock is the one it found.
-    assert_eq!(code, Some(1), "carries needed the packed-refs lock: {said}");
+    // Then: each answered NOT carried, named the failed import as a problem
+    // with what it leaves the answer, and exited incomplete; and the lock is
+    // the one it found.
+    assert_eq!(code, Some(3), "{said}");
     assert!(said.contains("NOT carried"), "{said}");
     assert!(
-        said.contains("importing Git's refs failed")
-            && said.contains("jj's view as jj last imported it"),
+        said.lines().any(|line| line
+            .trim_start()
+            .starts_with("unanswered: importing Git's refs failed")
+            && line.contains("jj's view as jj last imported it")),
         "{said}"
     );
+    assert_eq!(json.status.code(), Some(3), "{}", text(&json));
+    let report: serde_json::Value =
+        serde_json::from_slice(&json.stdout).expect("parse carries JSON");
+    assert_eq!(report["checks"][0]["verdict"], "not-carried", "{report}");
+    assert!(
+        report["problems"][0]
+            .as_str()
+            .is_some_and(|problem| problem.starts_with("importing Git's refs failed")),
+        "{report}"
+    );
     assert!(lock.exists(), "carries removed a lock it did not take");
+}
+
+#[test]
+fn a_plan_members_and_census_answer_while_a_stale_lock_refuses_the_import_and_name_that_as_a_problem()
+ {
+    // The plan and every `members` mode share the import's fallback.
+    // Given: the same release, Git-only branch and stale lock.
+    let (lab, home, lock) = outside_work_a_git_only_ref_and_a_stale_lock();
+
+    // When: the plan, bare `members` and the census run, the census as JSON.
+    let plan = knives_release(&lab, &home, &[]);
+    let members = knives_release(&lab, &home, &["members", "release/2026-08-04"]);
+    let census = knives_release_json(&lab, &home, &["members", "--census", "--no-github"]);
+
+    // Then: each answered, exited incomplete and named the failed import.
+    for (verb, output) in [("plan", &plan), ("members", &members)] {
+        let said = text(output);
+        assert_eq!(output.status.code(), Some(3), "{verb}: {said}");
+        assert!(
+            said.lines()
+                .any(|line| line.starts_with("!! importing Git's refs failed")),
+            "{verb}: {said}"
+        );
+    }
+    assert!(
+        stdout(&plan).contains("release/2026-08-04"),
+        "{}",
+        text(&plan)
+    );
+    assert!(
+        stdout(&members).contains("release/2026-08-04 @"),
+        "{}",
+        text(&members)
+    );
+    assert_eq!(census.status.code(), Some(3), "{}", text(&census));
+    let report: serde_json::Value =
+        serde_json::from_slice(&census.stdout).expect("parse census JSON");
+    assert!(
+        report["rows"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()),
+        "{report}"
+    );
+    assert!(
+        report["problems"][0]
+            .as_str()
+            .is_some_and(|problem| problem.starts_with("importing Git's refs failed")),
+        "{report}"
+    );
+    assert!(lock.exists(), "a read removed a lock it did not take");
+}
+
+#[test]
+fn release_carries_without_the_lock_imports_and_names_no_problem() {
+    // A control for the two above: without the lock, the import takes the
+    // Git-only branch and the same carries question is a clean answer.
+    let (lab, home, lock) = outside_work_a_git_only_ref_and_a_stale_lock();
+    std::fs::remove_file(&lock).expect("remove the stale lock");
+
+    let (code, said) = carries_stranger(&lab, &home);
+
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("NOT carried"), "{said}");
+    assert!(!said.contains("importing Git's refs failed"), "{said}");
 }
 
 #[test]
