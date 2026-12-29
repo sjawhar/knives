@@ -547,6 +547,36 @@ fn release_carries_answers_while_a_stale_packed_refs_lock_stands() {
 }
 
 #[test]
+fn release_carries_asked_of_the_trunk_leaves_the_repository_as_it_found_it() {
+    // Against the upstream trunk, carries merges the outside work's change
+    // into the trunk's tree in one three-way merge; a store that writes
+    // through to the repository keeps each tree that merge writes as a Git
+    // object (INFRA-10245). Given: a release, outside work neither it nor
+    // the trunk reaches, and a trunk that moved on since that work's base, so
+    // the merge makes a tree the repository does not hold.
+    let (lab, home) = release_and_outside_work();
+    lab.advance_upstream("advance\n");
+    let before = lab::repository(&lab.work);
+
+    // When: carries asks every target, the upstream trunk among them.
+    let output = knives_release(&lab, &home, &["members", "--carries", "feat/stranger"]);
+    let said = text(&output);
+
+    // Then: the trunk answered NOT carried, and the repository holds every
+    // ref, object, metadata file and lock it held before, and no other.
+    assert!(
+        said.lines()
+            .any(|line| line.contains("NOT carried") && line.contains("main@upstream")),
+        "{said}"
+    );
+    assert_eq!(
+        lab::repository(&lab.work),
+        before,
+        "carries asked of the trunk changed the repository it read: {said}"
+    );
+}
+
+#[test]
 fn release_carries_answers_merged_then_edited_for_an_ancestor_a_hand_resolution_dropped() {
     // Given: the same release, edited by hand to drop the file `feat/pr`
     // wrote, which `feat/later` rewrote; both stay its ancestors.
