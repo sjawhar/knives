@@ -848,6 +848,63 @@ fn a_named_push_of_the_release_made_after_the_confirming_pass_read_refuses_the_i
 }
 
 #[test]
+fn a_member_advanced_after_the_confirming_pass_read_refuses_the_include() {
+    // An include reads each member branch where it is, and records the
+    // commit it includes as a parent. A plain `git push` of that branch made
+    // after the confirming pass's import went unseen: the include recorded
+    // the older commit and left the newer one's work out (INFRA-10245
+    // review). The landing compares each branch the write's checks read with
+    // what it named at the stage's base.
+    // Given: a recorded cut of alpha, a new branch beta, and a `jj` that,
+    // right after the third `jj git import`, adds a commit to beta and
+    // pushes it: knives imports once before the verb, once under the lock
+    // before each pass, and once as the write lands.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let (home, _consumer) = home_after_first_cut(&lab);
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    lab.push_branch("feat/beta");
+    let beta = commit_at(&lab, "feat/beta");
+    let events = entries(&home);
+    let later = lab::git_output(
+        lab.work_path(),
+        [
+            "commit-tree",
+            &format!("{}^{{tree}}", beta.as_str()),
+            "-p",
+            beta.as_str(),
+            "-m",
+            "beta, advanced by hand later",
+        ],
+    );
+    let (_shim, path, pushed) = lab::jj_that_acts_after_imports(
+        &lab,
+        3,
+        &format!("git push -q origin {later}:refs/heads/feat/beta"),
+    );
+
+    // When: beta is included.
+    let output = lab::release_command(
+        &lab,
+        &home,
+        lab::ReleaseOutput::Text,
+        &["include", "feat/beta"],
+    )
+    .env("PATH", path)
+    .output()
+    .expect("run knives release include");
+
+    // Then: the push ran; the include refused, naming the member branch, and
+    // appended no event.
+    let out = text(&output);
+    assert!(pushed.exists(), "the push did not run: {out}");
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(out.contains("feat/beta"), "{out}");
+    assert!(out.contains("the fork changed while"), "{out}");
+    assert_eq!(entries(&home), events, "{out}");
+}
+
+#[test]
 fn an_include_whose_replaced_release_gains_a_bookmark_during_its_push_keeps_it_and_records_nothing()
 {
     // Given: a release and a hook that keeps its replaced commit by another name.

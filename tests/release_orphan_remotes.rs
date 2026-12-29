@@ -145,6 +145,49 @@ fn the_orphan_gate_keeps_a_commit_an_untracked_origin_branch_holds() {
 }
 
 #[test]
+fn a_keeper_deleted_after_the_confirming_pass_read_refuses_the_cut() {
+    // The orphan gate keeps a commit that any branch holds, so each branch
+    // decides what the cut may drop. A plain `git push --delete` of the one
+    // branch holding C1, made after the confirming pass's import, went
+    // unseen: the cut recorded a composition that strands C1 (INFRA-10245
+    // review). The landing compares each branch the write's checks read
+    // with what it named at the stage's base.
+    // Given (R10, K13 1): C1 held only by an untracked branch of `origin`;
+    // and a `jj` that, right after the third `jj git import`, deletes that
+    // branch on origin: knives imports once before the verb, once under the
+    // lock before each pass, and once as the write lands.
+    let (lab, home, _previous, on_top) = work_on_a_published_release(Some(("origin", "bet/n1")));
+    let (_shim, path, deleted) =
+        lab::jj_that_acts_after_imports(&lab, 3, "git push -q origin --delete bet/n1");
+
+    // When: the next release is cut.
+    let output = lab::release_command(&lab, &home, lab::ReleaseOutput::Text, &["cut", NEXT])
+        .env("PATH", path)
+        .output()
+        .expect("run knives release cut");
+
+    // Then: the deletion ran; the cut refused, naming that branch, and the
+    // next release was not made.
+    let out = String::from_utf8_lossy(&output.stdout).into_owned()
+        + &String::from_utf8_lossy(&output.stderr);
+    assert!(deleted.exists(), "the deletion did not run: {out}");
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(out.contains("bet/n1@origin"), "{out}");
+    assert!(out.contains("the fork changed while"), "{out}");
+    assert!(
+        Repo::open(&lab.work)
+            .expect("reopen after the refusal")
+            .resolve_commit(NEXT)
+            .is_err(),
+        "the refused cut was made anyway: {out}"
+    );
+    assert!(
+        lab::is_visible(&lab, &on_top),
+        "C1 is not visible any more: {out}"
+    );
+}
+
+#[test]
 fn the_orphan_gate_keeps_a_commit_a_publish_remote_branch_holds() {
     // Given (R10, K13 2): C1 held only by a branch of the publish remote,
     // under a name that is not a release name.

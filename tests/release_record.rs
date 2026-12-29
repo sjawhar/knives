@@ -1396,6 +1396,78 @@ fn a_local_tag_deleted_while_its_remote_copy_names_the_commit_refuses_nothing() 
     assert_eq!(ledger_entries(&home).len(), entries + 1, "{out}");
 }
 
+#[test]
+fn a_bookmark_another_writer_makes_at_the_commit_the_record_names_refuses_nothing() {
+    // The record makes the name at the commit. Another writer who makes the
+    // same name at the same commit while it runs agrees with the write, so
+    // the landing's comparison of what the checks read must not refuse it.
+    // Given: a hand merge B that no ref names; and a `jj` that, just before
+    // the fourth `jj git import`, creates the release at B.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    lab.jj_work([
+        "new",
+        "-r",
+        "feat/alpha",
+        "-r",
+        "feat/beta",
+        "-m",
+        "merged by hand",
+    ]);
+    lab.jj_work(["new"]);
+    let commit = commit_of(&lab, "@-");
+    let (home, _consumer) = release_test_home(&lab);
+    let entries = ledger_entries(&home).len();
+    let (_shim, path, made) = lab::jj_that_acts_before_import(
+        &lab,
+        4,
+        &format!("jj bookmark create {RELEASE} -r {}", commit.as_str()),
+    );
+
+    // When: it is recorded.
+    let output = record_on_path(&lab, &home, &commit, path);
+
+    // Then: the other writer's bookmark was made, and the record went ahead
+    // with one event.
+    let out = text(&output);
+    assert!(made.exists(), "the bookmark was not made: {out}");
+    assert_eq!(output.status.code(), Some(0), "{out}");
+    assert_eq!(ledger_entries(&home).len(), entries + 1, "{out}");
+    assert_eq!(commit_at(&lab, RELEASE), commit, "{out}");
+}
+
+#[test]
+fn a_release_name_pushed_to_another_remote_after_the_confirming_pass_read_refuses_nothing() {
+    // A release name on a remote that is not the publish remote is no
+    // release of this fork and keeps no commit, so no check reads it and the
+    // landing must not refuse for it.
+    // Given: the release, pushed; a second remote `upstream`; and a `jj`
+    // that, right after the third `jj git import`, pushes a newer release
+    // name there.
+    let (lab, home, commit, _gamma) = hand_merge_named();
+    lab.push_branch(RELEASE);
+    let entries = ledger_entries(&home).len();
+    let (_shim, path, pushed) = lab::jj_that_acts_after_imports(
+        &lab,
+        3,
+        &format!(
+            "git push -q upstream {}:refs/heads/release/2026-08-05 && jj git fetch --remote \
+             upstream",
+            commit.as_str()
+        ),
+    );
+
+    // When: it is recorded.
+    let output = record_on_path(&lab, &home, &commit, path);
+
+    // Then: the push ran, and the record went ahead with one event.
+    let out = text(&output);
+    assert!(pushed.exists(), "the push did not run: {out}");
+    assert_eq!(output.status.code(), Some(0), "{out}");
+    assert_eq!(ledger_entries(&home).len(), entries + 1, "{out}");
+}
+
 /// The events the ledger records about `name`.
 fn events_about(home: &tempfile::TempDir, name: &str) -> Vec<Entry> {
     ledger_entries(home)
