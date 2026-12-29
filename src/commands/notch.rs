@@ -303,17 +303,50 @@ fn commit_selector(subject: Option<&str>) -> Option<&str> {
 }
 
 /// Whether `entry` names `commit`: as its anchor, in its evidence, or as the
-/// subject itself. A prefix matches, because a reader holds the short form a
-/// log printed, and case is ignored, because a person may type either.
+/// subject itself. The match runs BOTH ways, because the reader's selector
+/// and the recorded value are each as long as whoever wrote them chose: a
+/// log prints 7 or 12 characters, a ledger entry often holds all 40. A
+/// one-directional test answers "no entry names it" when the entry holds the
+/// shorter form of the very commit asked about. The shorter of the two must
+/// still be 12 characters, or as long as the selector when that is shorter,
+/// so a short value cannot name half the repository; this is the floor
+/// `release_cut::names_commit` already uses. Case is ignored, because a
+/// person may type either.
 fn names_commit(entry: &Entry, commit: &str) -> bool {
     let named = |candidate: &str| {
-        candidate
-            .get(..commit.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(commit))
+        if candidate.is_empty() || commit.is_empty() || candidate.len() < commit.len().min(12) {
+            return false;
+        }
+        let shared = candidate.len().min(commit.len());
+        candidate[..shared].eq_ignore_ascii_case(&commit[..shared])
     };
     entry.anchor.as_deref().is_some_and(named)
         || entry.subject.as_deref().is_some_and(named)
         || entry.evidence.iter().any(|item| named(item))
+}
+
+/// The entries that name `commit`, in `class` when one is asked for and
+/// under `pr` when one is given. Shared by the read and by `--verify`, so a
+/// verify of a commit checks the entries a read of that commit shows.
+fn entries_naming_commit<'a>(
+    entries: &[&'a Entry],
+    commit: &str,
+    class: Option<EntryClass>,
+    pr: Option<u64>,
+) -> Vec<&'a Entry> {
+    entries
+        .iter()
+        .copied()
+        .filter(|entry| names_commit(entry, commit))
+        .filter(|entry| pr.is_none_or(|number| entry.pr == Some(number)))
+        .filter(|entry| {
+            class.is_none_or(|class| match class {
+                EntryClass::Event => entry.kind.is_event(),
+                EntryClass::Note => entry.kind == crate::ledger::Kind::Note,
+                EntryClass::Disposition => entry.disposition.is_some(),
+            })
+        })
+        .collect()
 }
 
 fn events_fold(entries: &[&Entry]) -> Option<EventsFold> {
@@ -387,16 +420,9 @@ fn read_filtered(
     // answered, rather than report a zero the reader would take for an
     // answer about that commit.
     if let Some(commit) = commit_selector(request.subject).filter(|_| selected.is_empty()) {
-        let named: Vec<Entry> = entries
-            .iter()
-            .filter(|entry| names_commit(entry, commit))
-            .filter(|entry| {
-                entry_class.is_none_or(|class| match class {
-                    EntryClass::Event => entry.kind.is_event(),
-                    EntryClass::Note => entry.kind == crate::ledger::Kind::Note,
-                    EntryClass::Disposition => entry.disposition.is_some(),
-                })
-            })
+        let borrowed: Vec<&Entry> = entries.iter().collect();
+        let named: Vec<Entry> = entries_naming_commit(&borrowed, commit, entry_class, request.pr)
+            .into_iter()
             .cloned()
             .collect();
         return Ok(Report::Read {
@@ -435,6 +461,22 @@ fn verify(
             limit: None,
         },
     );
+    // A commit id is nobody's subject, so an exact-subject verify of one
+    // selected nothing and reported `checked: 0` with no flags, which reads
+    // as a clean verify of that commit. Check the entries a read of the same
+    // selector shows instead.
+    let selected = match commit_selector(request.subject).filter(|_| selected.is_empty()) {
+        Some(commit) => {
+            let borrowed: Vec<&Entry> = entries.iter().collect();
+            entries_naming_commit(
+                &borrowed,
+                commit,
+                request.dispositions.then_some(EntryClass::Disposition),
+                request.pr,
+            )
+        },
+        None => selected,
+    };
     let selected: Vec<Entry> = selected.into_iter().cloned().collect();
     let visible = crate::jj::commits_matching(path, "all()")?
         .into_iter()

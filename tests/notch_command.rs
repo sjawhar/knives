@@ -373,6 +373,157 @@ fn a_commit_read_finds_the_entries_that_name_that_commit() {
 }
 
 #[test]
+fn a_commit_read_matches_a_shorter_recorded_id_and_keeps_the_pull_filter() {
+    // Three clauses the first version of this test left green when broken:
+    // the evidence clause was the only one it exercised, the prefix test ran
+    // one way only, and the commit read ignored --pr, so `notch <id> --pr 99`
+    // answered with an entry stamped with another number.
+    let checkout = checkout();
+    let home = home();
+    let elsewhere = tempfile::tempdir().expect("somewhere else");
+    let commit = "06d778b9c1f04e2a9b0f5e8d7c3a1b2e4f607182";
+    let short = &commit[..12];
+
+    // Recorded SHORT, asked for in full: the reverse of the case the first
+    // test covered.
+    let wrote = knives(
+        &home,
+        &checkout,
+        elsewhere.path(),
+        &[
+            "--json",
+            "notch",
+            "feat/short-evidence",
+            "-m",
+            "recorded with the short form",
+            "--evidence",
+            short,
+            "--pr",
+            "5",
+            "--repo",
+            "a-repo",
+        ],
+    );
+    assert_eq!(wrote.status.code(), Some(0), "{}", lab::text(&wrote));
+
+    let read = knives(
+        &home,
+        &checkout,
+        elsewhere.path(),
+        &["--json", "notch", commit, "--repo", "a-repo"],
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&read.stdout).expect("JSON");
+    assert_eq!(parsed["matched"], 1, "a full id missed its short record: {parsed}");
+    assert_eq!(parsed["read_by"], "commit", "{parsed}");
+
+    // The pull-request filter holds: the entry is stamped 5, so a read under
+    // 99 must find nothing rather than hand back the entry it has.
+    let other_pull = knives(
+        &home,
+        &checkout,
+        elsewhere.path(),
+        &["--json", "notch", commit, "--pr", "99", "--repo", "a-repo"],
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&other_pull.stdout).expect("JSON");
+    assert_eq!(parsed["matched"], 0, "the commit read ignored --pr: {parsed}");
+
+    // Control, so the clause above cannot pass by matching nothing ever: the
+    // entry's own number finds it.
+    let same_pull = knives(
+        &home,
+        &checkout,
+        elsewhere.path(),
+        &["--json", "notch", commit, "--pr", "5", "--repo", "a-repo"],
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&same_pull.stdout).expect("JSON");
+    assert_eq!(parsed["matched"], 1, "the entry's own number missed it: {parsed}");
+
+    // Control: a value too short to name a commit must not match a selector
+    // that merely starts with it.
+    let stumpy = knives(
+        &home,
+        &checkout,
+        elsewhere.path(),
+        &[
+            "--json",
+            "notch",
+            "feat/stumpy",
+            "-m",
+            "a stumpy value",
+            "--evidence",
+            "06d778",
+            "--repo",
+            "a-repo",
+        ],
+    );
+    assert_eq!(stumpy.status.code(), Some(0), "{}", lab::text(&stumpy));
+    let read = knives(
+        &home,
+        &checkout,
+        elsewhere.path(),
+        &["--json", "notch", commit, "--repo", "a-repo"],
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&read.stdout).expect("JSON");
+    assert_eq!(parsed["matched"], 1, "a six-character value named a commit: {parsed}");
+}
+
+#[test]
+fn a_commit_verify_checks_the_entries_that_name_the_commit() {
+    // `--verify` selects by exact subject, so a commit selector selected
+    // nothing and reported checked: 0 with no flags, which reads as a clean
+    // verify of that commit: an empty check scoring as a pass.
+    let checkout = checkout();
+    let home = home();
+    let elsewhere = tempfile::tempdir().expect("somewhere else");
+    let commit = "06d778b9c1f04e2a9b0f5e8d7c3a1b2e4f607182";
+
+    let wrote = knives(
+        &home,
+        &checkout,
+        elsewhere.path(),
+        &[
+            "--json",
+            "notch",
+            "feat/verified-by-commit",
+            "-m",
+            "the member this release carries",
+            "--evidence",
+            commit,
+            "--repo",
+            "a-repo",
+        ],
+    );
+    assert_eq!(wrote.status.code(), Some(0), "{}", lab::text(&wrote));
+
+    let verified = knives(
+        &home,
+        &checkout,
+        elsewhere.path(),
+        &["--json", "notch", commit, "--verify", "--repo", "a-repo"],
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&verified.stdout).expect("JSON");
+    assert_eq!(parsed["checked"], 1, "a commit verify checked nothing: {parsed}");
+
+    // Control: a commit no entry names still checks nothing, so the count
+    // above is the entries found and not a constant.
+    let absent = knives(
+        &home,
+        &checkout,
+        elsewhere.path(),
+        &[
+            "--json",
+            "notch",
+            "0123456789abcdef0123456789abcdef01234567",
+            "--verify",
+            "--repo",
+            "a-repo",
+        ],
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&absent.stdout).expect("JSON");
+    assert_eq!(parsed["checked"], 0, "{parsed}");
+}
+
+#[test]
 fn a_write_without_pr_uses_the_tracked_pull_stamp() {
     let checkout = checkout();
     let home = home();
