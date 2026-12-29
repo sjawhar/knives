@@ -95,6 +95,9 @@ pub struct Stage {
     /// Names whose refs the landing compares with those of the stage's base
     /// although the stage may move none of them ([`Self::watch`]).
     watched: Vec<String>,
+    /// References [`Self::watch_ref`] was given: each compared where it
+    /// names, here or on the one remote, and on no other.
+    watched_refs: Vec<crate::ids::BookmarkRef>,
     /// The reading [`Self::watch`] was given: the base of a stage that
     /// writes nothing.
     watch_base: Option<OperationId>,
@@ -109,6 +112,7 @@ impl Stage {
             releases: Vec::new(),
             branch_move: None,
             watched: Vec::new(),
+            watched_refs: Vec::new(),
             watch_base: None,
         }
     }
@@ -121,6 +125,19 @@ impl Stage {
     /// the stage writes, its base is the reading its first write started at.
     pub fn watch(&mut self, from: &Repo, name: &str) {
         self.watched.push(name.to_owned());
+        if self.watch_base.is_none() {
+            self.watch_base = Some(from.repo.op_id().clone());
+        }
+    }
+
+    /// Have the landing compare what `reference` names, and nothing else of
+    /// that name: a verb that reads one branch on one remote, as a rebase
+    /// reads the branch it moves the release onto, is answered by that ref
+    /// alone. A branch of the same name on another remote is another
+    /// branch, and the same name here is another branch again. The
+    /// comparison asks no [`ReadRefs`]: the verb named this one itself.
+    pub fn watch_ref(&mut self, from: &Repo, reference: crate::ids::BookmarkRef) {
+        self.watched_refs.push(reference);
         if self.watch_base.is_none() {
             self.watch_base = Some(from.repo.op_id().clone());
         }
@@ -285,6 +302,7 @@ impl Stage {
             releases: self.releases,
             branch_move: self.branch_move,
             watched: self.watched,
+            watched_refs: self.watched_refs,
             reads: None,
         })
     }
@@ -456,6 +474,8 @@ pub struct Staged {
     branch_move: Option<BranchMove>,
     /// Names [`Stage::watch`] was given.
     watched: Vec<String>,
+    /// References [`Stage::watch_ref`] was given.
+    watched_refs: Vec<crate::ids::BookmarkRef>,
     /// What [`Self::watch_refs`] was given: which bookmarks and remote refs
     /// the write's checks read.
     reads: Option<Arc<dyn ReadRefs>>,
@@ -675,6 +695,7 @@ impl Staged {
             (&base, &head, &staged, tentative.repo()),
             (&self.releases, &self.watched, self.reads.as_deref()),
         ));
+        moved.extend(self.watched_ref_moves(&base, &head));
         self.read_again((&base, &head, &staged), &mut moved)?;
         Self::check_visibility(&base, &head, &staged, &mut moved)?;
         if let Some(branch_move) = &self.branch_move {
@@ -718,6 +739,52 @@ impl Staged {
             })
             .collect();
         moved.extend(remote_ref_moves(base, head, &names, self.reads.as_deref()));
+        moved.extend(self.watched_ref_moves(base, head));
+        moved
+    }
+
+    /// Each reference [`Stage::watch_ref`] was given that the head names
+    /// otherwise than the base: the one branch the verb read, here or on the
+    /// one remote it named.
+    fn watched_ref_moves(&self, base: &Repo, head: &Repo) -> Vec<Moved> {
+        use crate::ids::BookmarkRef;
+        let mut moved = Vec::new();
+        for reference in &self.watched_refs {
+            let name = JjRefName::new(reference.branch().as_str());
+            match reference {
+                BookmarkRef::Local(_) => {
+                    let (then, now) = (
+                        base.repo.view().get_local_bookmark(name),
+                        head.repo.view().get_local_bookmark(name),
+                    );
+                    if then != now {
+                        moved.push(Moved::Bookmark {
+                            name: name.as_str().to_owned(),
+                            then: shown_target(then),
+                            now: shown_target(now),
+                        });
+                    }
+                }
+                BookmarkRef::Remote { remote, .. } => {
+                    let symbol = jj_lib::ref_name::RemoteRefSymbol {
+                        name,
+                        remote: jj_lib::ref_name::RemoteName::new(remote.as_str()),
+                    };
+                    let (then, now) = (
+                        &base.repo.view().get_remote_bookmark(symbol).target,
+                        &head.repo.view().get_remote_bookmark(symbol).target,
+                    );
+                    if then != now {
+                        moved.push(Moved::Remote {
+                            name: name.as_str().to_owned(),
+                            remote: remote.as_str().to_owned(),
+                            then: shown_target(then),
+                            now: shown_target(now),
+                        });
+                    }
+                }
+            }
+        }
         moved
     }
 
@@ -768,6 +835,18 @@ impl Staged {
                 {
                     add(&remote_ref.target);
                 }
+            }
+        }
+        for reference in &self.watched_refs {
+            let name = JjRefName::new(reference.branch().as_str());
+            match reference {
+                crate::ids::BookmarkRef::Local(_) => add(then.get_local_bookmark(name)),
+                crate::ids::BookmarkRef::Remote { remote, .. } => add(&then
+                    .get_remote_bookmark(jj_lib::ref_name::RemoteRefSymbol {
+                        name,
+                        remote: jj_lib::ref_name::RemoteName::new(remote.as_str()),
+                    })
+                    .target),
             }
         }
         for (_, (before, after)) in

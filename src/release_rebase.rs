@@ -458,11 +458,9 @@ fn stage_rebase(
     // refuses where it moved since ([`knives::jj::Stage::watch`]), as a
     // fast-forward of the upstream trunk during the push would otherwise
     // leave the release on the commit the first pass read.
-    stage.watch(
+    stage.watch_ref(
         opened,
-        knives::ids::BookmarkRef::parse(&destination.reference)
-            .branch()
-            .as_str(),
+        knives::ids::BookmarkRef::parse(&destination.reference),
     );
     let shed_write = shed_stale_bases(
         (fork, opened, &mut stage),
