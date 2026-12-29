@@ -1340,6 +1340,59 @@ fn work_only_a_pruned_remote_ref_named() -> (Lab, CommitId) {
 }
 
 #[test]
+fn importing_git_refs_keeps_a_working_copy_a_new_tag_makes_immutable() {
+    // jj's default `immutable_heads()` holds every tag. A jj command that
+    // finds its workspace's working copy immutable after a write starts a new
+    // empty commit on top of it as the working copy, and `jj git import`
+    // does so after it imports a tag Git set on the working copy, even with
+    // `--ignore-working-copy` (INFRA-10245). knives imports before each
+    // release verb, and its import touches no working copy. Given: work in
+    // the working copy, and a tag set on it with Git alone.
+    let lab = Lab::new();
+    lab.jj_work(["new", "main@origin"]);
+    std::fs::write(lab.work.join("wip.txt"), "work in progress\n").expect("write the work");
+    lab.jj_work(["status"]);
+    let at = || {
+        lab.jj_work_output([
+            "--ignore-working-copy",
+            "log",
+            "--no-graph",
+            "-r",
+            "@",
+            "-T",
+            "commit_id",
+        ])
+    };
+    let before = at();
+    lab::git_output(&lab.work, ["tag", "wip", before.trim()]);
+
+    // When: knives imports Git's refs.
+    knives::jj::import_git_refs(&lab.work).expect("import Git's refs");
+
+    // Then: the tag is in jj's view, and the working copy is the commit it
+    // was.
+    let tagged = lab.jj_work_output([
+        "--ignore-working-copy",
+        "log",
+        "--no-graph",
+        "-r",
+        "wip",
+        "-T",
+        "commit_id",
+    ]);
+    assert_eq!(
+        tagged.trim(),
+        before.trim(),
+        "the import did not take the tag"
+    );
+    assert_eq!(
+        at().trim(),
+        before.trim(),
+        "the import moved the working copy"
+    );
+}
+
+#[test]
 fn a_jj_command_knives_runs_on_the_working_copy_hides_no_work() {
     // A jj command run without `--ignore-working-copy` in a colocated
     // checkout imports Git's refs first, and with jj's default
