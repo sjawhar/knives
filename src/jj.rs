@@ -11741,9 +11741,20 @@ esac
         branch: &[(&str, &str)],
     ) -> (tempfile::TempDir, String, String) {
         let directory = tempfile::tempdir().expect("create repository");
-        let git = |args: &[&str]| graph_fixture_git(directory.path(), args);
+        let (main, side) = replay_fixture_in(directory.path(), trunk, branch);
+        (directory, main, side)
+    }
+
+    /// [`replay_fixture`] at `root`, an empty directory: `main`'s commit and
+    /// `side`'s tip.
+    fn replay_fixture_in(
+        root: &Path,
+        trunk: &[(&str, &str)],
+        branch: &[(&str, &str)],
+    ) -> (String, String) {
+        let git = |args: &[&str]| graph_fixture_git(root, args);
         let write = |file: &str, text: &str| {
-            fs::write(directory.path().join(file), text).expect("write fixture file");
+            fs::write(root.join(file), text).expect("write fixture file");
             git(&["add", file]);
         };
         git(&["init", "-q", "--initial-branch=main"]);
@@ -11766,11 +11777,32 @@ esac
         let side = git(&["rev-parse", "HEAD"]);
         let init = std::process::Command::new("jj")
             .args(["git", "init", "--colocate"])
-            .current_dir(directory.path())
+            .current_dir(root)
             .output()
             .expect("initialize jj");
         assert!(init.status.success(), "{init:?}");
-        (directory, main, side)
+        (main, side)
+    }
+
+    #[test]
+    fn a_replay_reads_a_checkout_whose_path_holds_a_newline() {
+        // The scratch store borrows the repository's objects through a Git
+        // alternate, a file of one path per line (INFRA-10245). Written raw,
+        // a checkout path holding a newline split that line in two, and the
+        // replay could read no object of the repository.
+        let parent = tempfile::tempdir().expect("create a parent directory");
+        let root = parent.path().join("checkout\nwith a newline");
+        fs::create_dir(&root).expect("create the checkout directory");
+        let (main, side) = replay_fixture_in(
+            &root,
+            &[("trunk.txt", "trunk\n")],
+            &[("side.txt", "side\n")],
+        );
+
+        assert_eq!(
+            replayed(&root, &main, &side),
+            (super::RebaseOutcome::CleanNonEmpty, 1)
+        );
     }
 
     /// What replaying `side`'s commits onto `main` gives, and how many
