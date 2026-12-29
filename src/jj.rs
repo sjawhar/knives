@@ -461,6 +461,15 @@ pub enum Moved {
         commit: CommitId,
         rule: String,
     },
+    /// A remote ref of a bookmark the landing moves, or of a release it
+    /// writes, names another commit than at the stage's base
+    /// ([`remote_moves`]).
+    Remote {
+        name: String,
+        remote: String,
+        then: String,
+        now: String,
+    },
 }
 
 impl Moved {
@@ -491,6 +500,16 @@ impl Moved {
                 "{} is immutable now: the immutable_heads() the rebase runs under, {rule}, \
                  holds it",
                 commit.short()
+            ),
+            Self::Remote {
+                name,
+                remote,
+                then,
+                now,
+            } => format!(
+                "{}@{} names {now} now, where it named {then} when this write was checked",
+                inline_human_text(name),
+                inline_human_text(remote)
             ),
         }
     }
@@ -524,6 +543,15 @@ impl Staged {
     /// Tentatively merge the stage on the current head, check every location
     /// that landing would move against its base value, then export and commit.
     ///
+    /// It imports Git's refs first ([`import_git_refs`]): a plain `git push`
+    /// made since the confirming pass read the repository moves only Git's
+    /// remote-tracking ref, which jj's view does not hold until an import.
+    /// Each remote ref of a bookmark the landing moves, or of a release the
+    /// stage writes, must still name what it named at the stage's base
+    /// ([`remote_moves`]): the write was judged against what its publish
+    /// remote held then. What is left is the moment between this import and
+    /// the commit below.
+    ///
     /// The tentative merge and every check run in the reading that replays
     /// ([`Repo::replaying`]) of the head: the copies the merge's rebase
     /// writes, and those a retention preview writes ([`Self::check_retention`]),
@@ -531,6 +559,7 @@ impl Staged {
     /// A landing that passes merges again in the head reading, at the same
     /// operation, and commits that merge.
     pub fn land(&self, description: &str) -> Result<Result<Landed, Vec<Moved>>, JjError> {
+        import_git_refs(&self.path)?;
         let head = Repo::open_to_write(&self.path)?;
         let base = self.load(&self.base, Signing::AsUser)?;
         let staged = self.load(&self.tip, Signing::AsUser)?;
@@ -538,6 +567,10 @@ impl Staged {
         let preview = head.replaying()?;
         let tentative = Self::merged(preview, (&base, &staged), keeps_history)?;
         let mut moved = landing_moves(&base, &head, tentative.repo());
+        moved.extend(remote_moves(
+            (&base, &head, tentative.repo()),
+            &self.releases,
+        ));
         Self::check_visibility(&base, &head, &staged, &mut moved)?;
         if let Some(branch_move) = &self.branch_move {
             branch_move.check((&base, &head, &staged), &mut moved)?;
@@ -833,6 +866,47 @@ fn landing_moves(base: &Repo, head: &Repo, landed: &MutableRepo) -> Vec<Moved> {
         }
     }
     moved
+}
+
+/// Each remote ref, on any remote but jj's own `git`, of a local bookmark
+/// the tentative landing moves or of a release the stage writes
+/// (`releases`), that names another commit at the head than at the stage's
+/// base. A plain `git push` of such a branch, or a fetch, made since the
+/// confirming pass read the repository moves one: the write was judged
+/// against what the remote held at the base, as a fixed release's edit
+/// judges whether its publish remote holds the commit it replaces. A change
+/// of tracking alone is no move.
+fn remote_moves(
+    (base, head, landed): (&Repo, &Repo, &MutableRepo),
+    releases: &[ReleaseRetention],
+) -> Vec<Moved> {
+    let mut names: BTreeSet<String> = jj_lib::refs::diff_named_ref_targets(
+        head.repo.view().local_bookmarks(),
+        landed.view().local_bookmarks(),
+    )
+    .map(|(name, _)| name.as_str().to_owned())
+    .collect();
+    names.extend(
+        releases
+            .iter()
+            .filter_map(|release| release.bookmark.clone()),
+    );
+    jj_lib::refs::diff_named_remote_refs(
+        base.repo.view().all_remote_bookmarks(),
+        head.repo.view().all_remote_bookmarks(),
+    )
+    .filter(|(symbol, (then, now))| {
+        symbol.remote != jj_lib::git::REMOTE_NAME_FOR_LOCAL_GIT_REPO
+            && names.contains(symbol.name.as_str())
+            && then.target != now.target
+    })
+    .map(|(symbol, (then, now))| Moved::Remote {
+        name: symbol.name.as_str().to_owned(),
+        remote: symbol.remote.as_str().to_owned(),
+        then: shown_target(&then.target),
+        now: shown_target(&now.target),
+    })
+    .collect()
 }
 
 /// Commits visible below `wanted` but not `unwanted`, using the staged index.

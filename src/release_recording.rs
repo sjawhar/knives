@@ -232,10 +232,12 @@ impl<'f, T> Recording<'f, T> {
 /// lock was let go for the push among them: a confirming pass that reads
 /// another commit than the first pass read names a changed fork. An import
 /// that fails after the push is told as a confirming pass's error is. The
-/// lock does not fence Git, so a plain push made after the confirming
-/// pass's import is not judged by this verb: the pass reads branches from
-/// jj's view alone from then on, so it leaves what it would leave had the
-/// push come just after its write, and the next verb judges the push.
+/// lock does not fence Git, so the landing imports once more, just before it
+/// commits, and refuses when a remote ref of a branch it moves or a release
+/// it writes moved since the confirming pass read it
+/// ([`knives::jj::Staged::land`]). A plain push made between that import and
+/// the commit, or one of a branch the write neither moves nor writes, is
+/// judged by the next verb.
 ///
 /// Either note calls a pushed ref unrecorded only if the ledger read under
 /// the second lock holds no event whose first evidence is that commit.

@@ -891,11 +891,13 @@ import`), and a verb that records a write imports them again under the fork's lo
 its two passes reads the repository. knives reads jj's view without the import that a plain jj
 command makes first in a colocated checkout, so after a plain `git push` of the release branch the
 view still named the old commit, and a cut judged that commit; and a plain `git push` made while a
-cut pushed its write was not in the view its confirming pass judged. After that import the
-confirming pass reads branches from jj's view alone, and the fork's lock does not fence Git: a plain
-`git push` made after the import, while the confirming pass runs, is not judged by that verb. The
-verb leaves what it would leave had the push come just after its write, and the next verb judges the
-push. The import runs with jj's automatic abandonment off (`git.abandon-unreachable-commits=false`):
+cut pushed its write was not in the view its confirming pass judged. The fork's lock does not fence
+Git, so a write's landing imports once more, just before it commits, and refuses (exit `3`, nothing
+moved or appended) when a remote ref of a branch it moves, or of the release it writes, moved since
+the confirming pass read it: a plain `git push origin integration` made then could publish the
+commit the write replaces. A push made between that last import and the commit, or one that moves
+only a branch the write neither moves nor writes, is judged by the next verb. The import runs with
+jj's automatic abandonment off (`git.abandon-unreachable-commits=false`):
 it moves bookmarks to Git's refs and adds the commits those refs name, and it abandons and rewrites
 nothing. A commit whose only branch a plain `git push` deleted or force-moved stays visible, so the
 orphan gate still refuses a cut that would strand it. It also runs with `--ignore-immutable`, so a
