@@ -771,6 +771,9 @@ impl Staged {
 
     /// Replay the prefix on H for retention checks, preserving rewrite history.
     /// A first write needs no preview operation: H is already its loaded base.
+    /// From the reading that replays, the preview's operation, view and index
+    /// go to its scratch stores ([`scratch::ScratchOpStore`],
+    /// [`scratch::ScratchIndexStore`]): no operation log lists it.
     fn retention_base(&self, base: &Repo, head: &Repo, at: &OperationId) -> Result<Repo, JjError> {
         let repo = if at == &self.base {
             Arc::clone(&head.repo)
@@ -1933,8 +1936,11 @@ impl Repo {
         Self::loader_with(path, signing, &default_backend_factories())
     }
 
-    /// [`Self::loader`] for a reading that replays: its store is a
-    /// [`scratch::ScratchBackend`], and nothing it writes is signed.
+    /// [`Self::loader`] for a reading that replays: its commit store is a
+    /// [`scratch::ScratchBackend`], its operation store a
+    /// [`scratch::ScratchOpStore`] and its index store a
+    /// [`scratch::ScratchIndexStore`], and nothing it writes is signed. An
+    /// operation it writes is never published: no operation log lists it.
     fn replay_loader(path: &Path) -> Result<RepoLoader, JjError> {
         let mut factories = default_backend_factories();
         factories.add_backend(
@@ -1943,6 +1949,20 @@ impl Repo {
                 Ok(Box::new(scratch::ScratchBackend::load(
                     settings, store_path,
                 )?))
+            }),
+        );
+        factories.add_op_store(
+            jj_lib::simple_op_store::SimpleOpStore::NAME,
+            Box::new(|_settings, store_path, root_data| {
+                Ok(Box::new(scratch::ScratchOpStore::load(
+                    store_path, &root_data,
+                )?))
+            }),
+        );
+        factories.add_index_store(
+            jj_lib::default_index::DefaultIndexStore::NAME,
+            Box::new(|_settings, store_path| {
+                Ok(Box::new(scratch::ScratchIndexStore::load(store_path)?))
             }),
         );
         Self::loader_with(path, Signing::Off, &factories)

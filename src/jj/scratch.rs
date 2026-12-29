@@ -19,12 +19,21 @@
 //! which is removed when the store is dropped. A process killed while it
 //! replays leaves that directory under the system's temporary directory,
 //! and nothing in the repository.
+//!
+//! A replay may also write an operation it never publishes, as a landing's
+//! preview of a stage does. jj-lib writes that operation, its view and the
+//! index link of that operation to the repository's operation and index
+//! stores: an operation no operation log lists, whose view can name a
+//! commit only the scratch store held, so that `jj --at-operation` on it
+//! fails. [`ScratchOpStore`] and [`ScratchIndexStore`] read the
+//! repository's stores and write to scratch stores of their own, as
+//! [`ScratchBackend`] does.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
@@ -35,9 +44,18 @@ use jj_lib::backend::{
     CopyHistory, CopyId, CopyRecord, FileId, RelatedCopy, SigningFn, SymlinkId, Tree, TreeId,
 };
 use jj_lib::default_backend_factories::git_backend_settings;
+use jj_lib::default_index::{DefaultIndexStore, DefaultReadonlyIndex};
 use jj_lib::git_backend::GitBackend;
+use jj_lib::index::{MutableIndex, ReadonlyIndex};
+use jj_lib::index_store::{IndexStore, IndexStoreError, IndexStoreResult};
+use jj_lib::object_id::{HexPrefix, PrefixResolution};
+use jj_lib::op_store::{
+    OpStore, OpStoreError, OpStoreResult, Operation, OperationId, RootOperationData, View, ViewId,
+};
 use jj_lib::repo_path::{RepoPath, RepoPathBuf};
 use jj_lib::settings::UserSettings;
+use jj_lib::simple_op_store::SimpleOpStore;
+use jj_lib::store::Store;
 
 /// The repository's Git backend for what it holds, and a scratch Git backend
 /// for what a replay writes (see the module documentation).
@@ -69,10 +87,7 @@ impl ScratchBackend {
     ) -> Result<Self, BackendLoadError> {
         let settings = git_backend_settings(settings).map_err(BackendLoadError::new)?;
         let shared = GitBackend::load(&settings, store_path).map_err(BackendLoadError::new)?;
-        let directory = tempfile::Builder::new()
-            .prefix("knives-replay-")
-            .tempdir()
-            .map_err(BackendLoadError::new)?;
+        let directory = scratch_directory()?;
         let store = directory.path().join("store");
         fs::create_dir(&store).map_err(BackendLoadError::new)?;
         let shared_repo = shared.git_repo();
@@ -266,5 +281,176 @@ impl Backend for ScratchBackend {
         Err(BackendError::Unsupported(
             "a replay's scratch store is never collected: it is removed whole".to_owned(),
         ))
+    }
+}
+
+/// A temporary directory for a scratch store, under the system's temporary
+/// directory, removed when it is dropped.
+fn scratch_directory() -> Result<tempfile::TempDir, BackendLoadError> {
+    tempfile::Builder::new()
+        .prefix("knives-replay-")
+        .tempdir()
+        .map_err(BackendLoadError::new)
+}
+
+/// The repository's operation store for every operation and view it holds,
+/// and a scratch one for every operation and view a replay writes (see the
+/// module documentation).
+#[derive(Debug)]
+pub(super) struct ScratchOpStore {
+    shared: SimpleOpStore,
+    scratch: SimpleOpStore,
+    /// Declared last, so that it is removed after the scratch store.
+    _directory: tempfile::TempDir,
+}
+
+impl ScratchOpStore {
+    /// The operation store at `store_path`, with writes diverted to a new
+    /// scratch store under the system's temporary directory.
+    pub(super) fn load(
+        store_path: &Path,
+        root_data: &RootOperationData,
+    ) -> Result<Self, BackendLoadError> {
+        let directory = scratch_directory()?;
+        let scratch = SimpleOpStore::init(directory.path(), root_data.clone())
+            .map_err(BackendLoadError::new)?;
+        Ok(Self {
+            shared: SimpleOpStore::load(store_path, root_data.clone()),
+            scratch,
+            _directory: directory,
+        })
+    }
+}
+
+/// `scratch`, or, where it does not hold the object, `shared`.
+async fn scratch_or_shared<T, S, F>(scratch: S, shared: impl FnOnce() -> F) -> OpStoreResult<T>
+where
+    S: Future<Output = OpStoreResult<T>>,
+    F: Future<Output = OpStoreResult<T>>,
+{
+    match scratch.await {
+        Err(OpStoreError::ObjectNotFound { .. }) => shared().await,
+        read => read,
+    }
+}
+
+#[async_trait]
+impl OpStore for ScratchOpStore {
+    fn name(&self) -> &str {
+        OpStore::name(&self.shared)
+    }
+
+    fn root_operation_id(&self) -> &OperationId {
+        OpStore::root_operation_id(&self.shared)
+    }
+
+    async fn read_view(&self, id: &ViewId) -> OpStoreResult<View> {
+        scratch_or_shared(OpStore::read_view(&self.scratch, id), || {
+            OpStore::read_view(&self.shared, id)
+        })
+        .await
+    }
+
+    async fn write_view(&self, contents: &View) -> OpStoreResult<ViewId> {
+        OpStore::write_view(&self.scratch, contents).await
+    }
+
+    async fn read_operation(&self, id: &OperationId) -> OpStoreResult<Operation> {
+        scratch_or_shared(OpStore::read_operation(&self.scratch, id), || {
+            OpStore::read_operation(&self.shared, id)
+        })
+        .await
+    }
+
+    async fn write_operation(&self, contents: &Operation) -> OpStoreResult<OperationId> {
+        OpStore::write_operation(&self.scratch, contents).await
+    }
+
+    /// The repository's operations only: nobody names a replay's operation
+    /// by a prefix.
+    async fn resolve_operation_id_prefix(
+        &self,
+        prefix: &HexPrefix,
+    ) -> OpStoreResult<PrefixResolution<OperationId>> {
+        OpStore::resolve_operation_id_prefix(&self.shared, prefix).await
+    }
+
+    async fn gc(&self, _head_ids: &[OperationId], _keep_newer: SystemTime) -> OpStoreResult<()> {
+        Err(OpStoreError::Other(
+            "a replay's scratch operation store is never collected: it is removed whole".into(),
+        ))
+    }
+}
+
+/// The repository's index store for the index at every operation it holds,
+/// and a scratch one for the index of every operation a replay writes,
+/// which it keeps in memory too (see the module documentation).
+#[derive(Debug)]
+pub(super) struct ScratchIndexStore {
+    shared: DefaultIndexStore,
+    scratch: DefaultIndexStore,
+    /// The index of each operation the scratch store wrote. Its segment
+    /// files build on the repository's, which the scratch store's directory
+    /// does not hold, so it is read from here, never loaded again.
+    written: Mutex<HashMap<OperationId, DefaultReadonlyIndex>>,
+    /// Declared last, so that it is removed after the scratch store.
+    _directory: tempfile::TempDir,
+}
+
+impl ScratchIndexStore {
+    /// The index store at `store_path`, with writes diverted to a new scratch
+    /// store under the system's temporary directory.
+    pub(super) fn load(store_path: &Path) -> Result<Self, BackendLoadError> {
+        let directory = scratch_directory()?;
+        let scratch = DefaultIndexStore::init(directory.path()).map_err(BackendLoadError::new)?;
+        Ok(Self {
+            shared: DefaultIndexStore::load(store_path),
+            scratch,
+            written: Mutex::new(HashMap::new()),
+            _directory: directory,
+        })
+    }
+}
+
+#[async_trait(?Send)]
+impl IndexStore for ScratchIndexStore {
+    fn name(&self) -> &str {
+        IndexStore::name(&self.shared)
+    }
+
+    async fn get_index_at_op(
+        &self,
+        op: &jj_lib::operation::Operation,
+        store: &Arc<Store>,
+    ) -> IndexStoreResult<Box<dyn ReadonlyIndex>> {
+        let written = self
+            .written
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(op.id())
+            .cloned();
+        match written {
+            Some(index) => Ok(Box::new(index)),
+            None => IndexStore::get_index_at_op(&self.shared, op, store).await,
+        }
+    }
+
+    fn write_index(
+        &self,
+        index: Box<dyn MutableIndex>,
+        op: &jj_lib::operation::Operation,
+    ) -> IndexStoreResult<Box<dyn ReadonlyIndex>> {
+        let written = IndexStore::write_index(&self.scratch, index, op)?;
+        let default = (written.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<DefaultReadonlyIndex>()
+            .ok_or_else(|| {
+                IndexStoreError::Write("the scratch index store wrote another kind of index".into())
+            })?
+            .clone();
+        self.written
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(op.id().clone(), default);
+        Ok(written)
     }
 }
