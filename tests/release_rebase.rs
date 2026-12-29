@@ -2835,3 +2835,89 @@ fn a_rebase_refuses_a_published_release() {
     );
     assert_eq!(commit_at(&lab, "release/2026-08-04"), cut);
 }
+
+#[test]
+fn a_rebase_whose_commit_store_takes_no_write_fails_before_it_reads_the_repository() {
+    // Given (INFRA-10245): release/2026-08-04, a cut of alpha and beta, a
+    // trunk that moved on, and an empty `packed-refs.lock` that no process
+    // holds in the colocated checkout's Git directory. jj's Git backend
+    // writes a `refs/jj/keep/` ref for each commit it writes, and Git's ref
+    // store takes `packed-refs.lock` for that write while the file exists, so
+    // the commit store takes no write. Every recording verb writes its first
+    // commit only after its pass has read the plan and the repository.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = lab::home_after_first_cut(&lab);
+    lab.advance_upstream("upstream advance\n");
+    let release = commit_at(&lab, "release/2026-08-04");
+    let lock = lab.work.join(".git/packed-refs.lock");
+    std::fs::write(&lock, b"").expect("plant a stale packed-refs lock");
+
+    // When: the release is rebased onto the upstream trunk, held at the
+    // pass's first jj read of the repository: the checkout's rule, its
+    // snapshot, or a revset query.
+    let holding = lab::Holding::new(
+        &lab::on_path("jj"),
+        "*revset-aliases*|*util?snapshot*|*knives_internal_query*",
+    );
+    let mut rebase = release_command(
+        &lab,
+        &home,
+        ReleaseOutput::Text,
+        &["rebase", "main@upstream"],
+    );
+    let started = std::time::Instant::now();
+    let failed = match holding.hold(&mut rebase) {
+        Ok(child) => panic!(
+            "the rebase read the repository through jj before it found that the commit store \
+             takes no write: {}",
+            lab::text(&holding.release(child))
+        ),
+        Err(output) => output,
+    };
+    let took = started.elapsed();
+
+    // Then: it fails within seconds, having said nothing of the fork, with
+    // the error its first commit write gives: the lock, and that the command
+    // can be run again once it is gone. The lock is left as it was, and the
+    // release has not moved.
+    let out = lab::text(&failed);
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    let stdout = String::from_utf8_lossy(&failed.stdout);
+    assert!(!failed.status.success(), "{out}");
+    assert!(
+        stderr.contains("could not open jj repository at commit store: Could not lock packed refs"),
+        "{out}"
+    );
+    let shown = format!("Git ref lock: {lock:?}");
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.contains(&shown) && line.contains("Retry the command.")),
+        "{out}"
+    );
+    assert!(
+        !stdout.lines().any(|line| line.starts_with("demo:")),
+        "the rebase read the fork before it failed: {out}"
+    );
+    assert!(
+        took < std::time::Duration::from_secs(30),
+        "the rebase took {took:?} to fail: {out}"
+    );
+    assert_eq!(
+        std::fs::read(&lock).expect("the lock is left in place"),
+        b"",
+        "{out}"
+    );
+    assert_eq!(commit_at(&lab, "release/2026-08-04"), release, "{out}");
+
+    // When: the lock is gone, and the rebase runs again.
+    std::fs::remove_file(&lock).expect("remove the test's lock");
+    let rebased = knives_release(&lab, &home, &["rebase", "main@upstream"]);
+
+    // Then: the commit store takes its writes, and the release moves.
+    let out = lab::text(&rebased);
+    assert!(rebased.status.success(), "{out}");
+    assert_ne!(commit_at(&lab, "release/2026-08-04"), release, "{out}");
+}
