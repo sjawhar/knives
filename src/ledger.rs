@@ -1323,13 +1323,22 @@ pub struct Filter<'a> {
     pub limit: Option<usize>,
 }
 
+/// Whether `entry` is under pull request `number`: stamped with it, or
+/// written about it by subject, as `#14`.
+///
+/// One predicate, because a reader asking the same question two ways must
+/// get the same answer. A commit read that tested only the stamp hid an
+/// unstamped `#14` note that `notch --pr 14` showed.
+pub fn names_pr(entry: &Entry, number: u64) -> bool {
+    entry.pr == Some(number) || entry.subject.as_deref() == Some(&format!("#{number}"))
+}
+
 /// Entries matching `filter`, oldest first, and how many matched before the limit.
 ///
 /// The count travels with the result so a truncated read can say so: a window
 /// that silently drops the older half of a branch's history is how a reader
 /// concludes the history is short.
 pub fn select<'a>(entries: &'a [Entry], filter: &Filter<'_>) -> (Vec<&'a Entry>, usize) {
-    let pr_subject = filter.pr.map(|number| format!("#{number}"));
     let matched: Vec<&Entry> = entries
         .iter()
         .filter(|entry| {
@@ -1337,11 +1346,7 @@ pub fn select<'a>(entries: &'a [Entry], filter: &Filter<'_>) -> (Vec<&'a Entry>,
                 .subject
                 .is_none_or(|wanted| entry.subject.as_deref() == Some(wanted))
         })
-        .filter(|entry| {
-            filter.pr.is_none_or(|wanted| {
-                entry.pr == Some(wanted) || entry.subject.as_deref() == pr_subject.as_deref()
-            })
-        })
+        .filter(|entry| filter.pr.is_none_or(|wanted| names_pr(entry, wanted)))
         .filter(|entry| {
             filter.only.is_none_or(|class| match class {
                 EntryClass::Event => entry.kind.is_event(),

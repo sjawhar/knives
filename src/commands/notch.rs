@@ -37,6 +37,11 @@ pub enum Report {
         repo: String,
         entries: Vec<Entry>,
         matched: usize,
+        /// `"commit"` where the selector was read as a commit id rather than
+        /// as a subject ([`commit_selector`]), so a reader can tell which
+        /// question was answered. Absent for a subject read.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        read_by: Option<&'static str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         events: Option<EventsFold>,
         /// Each entry or statement this knives reads only in part
@@ -123,6 +128,7 @@ pub fn render(report: &Report) -> String {
             repo,
             entries,
             matched,
+            read_by,
             events,
             problems,
         } => {
@@ -130,13 +136,14 @@ pub fn render(report: &Report) -> String {
             let flagged = problems
                 .iter()
                 .map(|problem| format!("!! {}", crate::ledger::problem_human_text(problem)));
+            let asked = read_by.map_or(String::new(), |how| format!(" read by {how}"));
             if entries.is_empty() && events.is_none() {
-                return std::iter::once(format!("{repo}  no notches yet"))
+                return std::iter::once(format!("{repo}  no notches yet{asked}"))
                     .chain(flagged)
                     .collect::<Vec<_>>()
                     .join("\n");
             }
-            let mut lines = vec![format!("{repo}  {matched} notch(es)")];
+            let mut lines = vec![format!("{repo}  {matched} notch(es){asked}")];
             if *matched > entries.len() {
                 lines.push(format!(
                     "  showing the newest {} of {}",
@@ -278,6 +285,105 @@ fn pr_subject(subject: Option<&str>) -> Option<u64> {
     subject?.strip_prefix('#')?.parse().ok()
 }
 
+/// The selector read as a commit id: hexadecimal, and long enough that a
+/// branch of that name would be a strange one.
+///
+/// A ledger keeps entries under a subject, so a commit id given as the
+/// selector matched nothing and the read printed `matched: 0`. A reader
+/// cannot tell that from a commit nobody has written about, which is why
+/// this exists rather than a hint in the prose.
+fn commit_selector(subject: Option<&str>) -> Option<&str> {
+    const SHORTEST: usize = 7;
+    const LONGEST: usize = 40;
+    let selector = subject?;
+    (selector.len() >= SHORTEST
+        && selector.len() <= LONGEST
+        && selector.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    .then_some(selector)
+}
+
+/// Whether `entry` names `commit`: as its anchor, in its evidence, or as the
+/// subject itself. The match runs BOTH ways, because the reader's selector
+/// and the recorded value are each as long as whoever wrote them chose: a
+/// log prints 7 or 12 characters, a ledger entry often holds all 40. A
+/// one-directional test answers "no entry names it" when the entry holds the
+/// shorter form of the very commit asked about. The shorter of the two must
+/// still be 12 characters, or as long as the selector when that is shorter,
+/// so a short value cannot name half the repository; this is the floor
+/// `release_cut::names_commit` already uses. Case is ignored, because a
+/// person may type either.
+fn names_commit(entry: &Entry, commit: &str) -> bool {
+    let named = |candidate: &str| {
+        // Both sides must read as a commit id. Without this, the two-way
+        // prefix compare below answers yes for any recorded value that
+        // merely BEGINS with the id: a note whose subject is
+        // `<id>-release` is about a release, not about that commit, and
+        // reporting it as a match tells the reader the ledger holds an
+        // entry for a commit nobody wrote about.
+        if candidate.is_empty()
+            || commit.is_empty()
+            || !candidate.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || candidate.len() < commit.len().min(12)
+        {
+            return false;
+        }
+        // No slicing. A recorded value is whatever the writer put there,
+        // and a byte index into text that is not ASCII cuts a character in
+        // half and stops the process. `starts_with` both ways gives the
+        // same answer for every hexadecimal id and cannot panic, which is
+        // what `release_cut::names_commit` does.
+        let lower_candidate = candidate.to_ascii_lowercase();
+        let lower_commit = commit.to_ascii_lowercase();
+        lower_candidate.starts_with(&lower_commit) || lower_commit.starts_with(&lower_candidate)
+    };
+    entry.anchor.as_deref().is_some_and(named)
+        || entry.subject.as_deref().is_some_and(named)
+        || entry.evidence.iter().any(|item| named(item))
+}
+
+/// Which entry class a request asks for, shared by the read and by
+/// `--verify` so that both answer about the same entries. A verify that
+/// checks entries the read does not show reports a count the reader cannot
+/// account for.
+const fn requested_class(request: &Request<'_>) -> Option<EntryClass> {
+    if request.events {
+        Some(EntryClass::Event)
+    } else if request.dispositions {
+        Some(EntryClass::Disposition)
+    } else {
+        None
+    }
+}
+
+/// The entries that name `commit`, in `class` when one is asked for and
+/// under `pr` when one is given. Shared by the read and by `--verify`, so a
+/// verify of a commit checks the entries a read of that commit shows.
+fn entries_naming_commit<'a>(
+    entries: &[&'a Entry],
+    commit: &str,
+    class: Option<EntryClass>,
+    pr: Option<u64>,
+) -> Vec<&'a Entry> {
+    entries
+        .iter()
+        .copied()
+        .filter(|entry| names_commit(entry, commit))
+        // The same test the ordinary read uses, through the one predicate
+        // in `ledger`: a note written as `#14` carries the number in its
+        // SUBJECT and has no stamp, so `entry.pr == Some(14)` alone hid it
+        // from the commit read while `notch --pr 14` showed it. One
+        // ledger, two answers to the same question about the same entry.
+        .filter(|entry| pr.is_none_or(|number| crate::ledger::names_pr(entry, number)))
+        .filter(|entry| {
+            class.is_none_or(|class| match class {
+                EntryClass::Event => entry.kind.is_event(),
+                EntryClass::Note => entry.kind == crate::ledger::Kind::Note,
+                EntryClass::Disposition => entry.disposition.is_some(),
+            })
+        })
+        .collect()
+}
+
 fn events_fold(entries: &[&Entry]) -> Option<EventsFold> {
     let newest = entries.last()?;
     Some(EventsFold {
@@ -318,18 +424,13 @@ fn read_filtered(
             repo: repo.to_string(),
             entries: notes.into_iter().cloned().collect(),
             matched,
+            read_by: None,
             events: events_fold(&events),
             problems,
         });
     }
 
-    let entry_class = if request.events {
-        Some(EntryClass::Event)
-    } else if request.dispositions {
-        Some(EntryClass::Disposition)
-    } else {
-        None
-    };
+    let entry_class = requested_class(request);
     let (selected, matched) = select(
         &entries,
         &Filter {
@@ -343,10 +444,30 @@ fn read_filtered(
             .then_some(RECENT),
         },
     );
+    // A commit id is nobody's subject, so an exact-subject read of one is
+    // always empty. Read it as a commit instead, and say which question was
+    // answered, rather than report a zero the reader would take for an
+    // answer about that commit.
+    if let Some(commit) = commit_selector(request.subject).filter(|_| selected.is_empty()) {
+        let borrowed: Vec<&Entry> = entries.iter().collect();
+        let named: Vec<Entry> = entries_naming_commit(&borrowed, commit, entry_class, request.pr)
+            .into_iter()
+            .cloned()
+            .collect();
+        return Ok(Report::Read {
+            repo: repo.to_string(),
+            matched: named.len(),
+            entries: named,
+            read_by: Some("commit"),
+            events: None,
+            problems,
+        });
+    }
     Ok(Report::Read {
         repo: repo.to_string(),
         entries: selected.into_iter().cloned().collect(),
         matched,
+        read_by: None,
         events: None,
         problems,
     })
@@ -360,15 +481,30 @@ fn verify(
 ) -> anyhow::Result<Report> {
     let read = ledger.read()?;
     let entries = read.entries;
+    // The read's own class, not a narrower one. `--events --verify` took
+    // only `--dispositions` into account here, so a verify of a commit
+    // under `--events` checked the notes as well and printed a count the
+    // reader could not account for: 1 entry shown, 2 checked.
+    let entry_class = requested_class(request);
     let (selected, _) = select(
         &entries,
         &Filter {
             subject: request.subject,
             pr: request.pr,
-            only: request.dispositions.then_some(EntryClass::Disposition),
+            only: entry_class,
             limit: None,
         },
     );
+    // A commit id is nobody's subject, so an exact-subject verify of one
+    // selected nothing and reported `checked: 0` with no flags, which reads
+    // as a clean verify of that commit. Check the entries a read of the same
+    // selector shows instead.
+    let selected = commit_selector(request.subject)
+        .filter(|_| selected.is_empty())
+        .map_or(selected, |commit| {
+            let borrowed: Vec<&Entry> = entries.iter().collect();
+            entries_naming_commit(&borrowed, commit, entry_class, request.pr)
+        });
     let selected: Vec<Entry> = selected.into_iter().cloned().collect();
     let visible = crate::jj::commits_matching(path, "all()")?
         .into_iter()
@@ -517,6 +653,7 @@ mod tests {
     fn a_read_names_the_subject_the_anchor_and_the_stated_pull_request() {
         let report = Report::Read {
             repo: "a-repo".to_owned(),
+            read_by: None,
             entries: vec![entry(
                 Some("feat/log-queue"),
                 Kind::Note,
@@ -538,6 +675,7 @@ mod tests {
     fn human_rendering_escapes_control_characters_from_ledger_fields() {
         let report = Report::Read {
             repo: "a-repo".to_owned(),
+            read_by: None,
             entries: vec![Entry {
                 subject: Some("feat/\u{1b}queue".to_owned()),
                 evidence: vec!["review\u{1b}link\rnext".to_owned()],
@@ -563,6 +701,7 @@ mod tests {
         for entries in [Vec::new(), vec![entry(Some("feat/alpha"), Kind::Note, "a")]] {
             let report = Report::Read {
                 repo: "a-repo".to_owned(),
+                read_by: None,
                 matched: entries.len(),
                 entries,
                 events: None,
@@ -580,6 +719,7 @@ mod tests {
     fn body_rendering_preserves_line_breaks_and_escapes_other_controls() {
         let report = Report::Read {
             repo: "a-repo".to_owned(),
+            read_by: None,
             entries: vec![entry(
                 Some("feat/alpha"),
                 Kind::Note,
@@ -603,6 +743,7 @@ mod tests {
         // branch has no older history.
         let report = Report::Read {
             repo: "a-repo".to_owned(),
+            read_by: None,
             entries: vec![entry(Some("feat/alpha"), Kind::Event, "claimed")],
             matched: 57,
             events: None,
@@ -619,6 +760,7 @@ mod tests {
     fn an_empty_read_says_so_rather_than_printing_a_bare_repo_name() {
         let report = Report::Read {
             repo: "a-repo".to_owned(),
+            read_by: None,
             entries: Vec::new(),
             matched: 0,
             events: None,
