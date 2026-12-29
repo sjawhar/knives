@@ -1280,6 +1280,7 @@ fn assert_large_orphan_sets(
             repo: &repo,
             previous: &alpha,
             keep: keepers,
+            moved: &[],
             tips: &no_dates,
             entry: &entry,
         })
@@ -1313,6 +1314,7 @@ fn assert_large_orphan_sets(
             repo: &repo,
             previous: &alpha,
             keep: &one_keeper,
+            moved: &[],
             tips,
             entry: &entry,
         })

@@ -27,6 +27,7 @@ fn orphaned_commits_past_the_argument_limit() {
             repo: &repo,
             previous: &previous,
             keep,
+            moved: &[],
             tips: &tips,
             entry: &entry,
         })

@@ -845,11 +845,13 @@ pub fn cut_keepers(
 /// working copy of every workspace (`working_copies()`): jj keeps a working
 /// copy and its ancestors visible, and a live workspace's working copy on the
 /// release is a lane's work in progress, whether or not anything has
-/// described it. The previous cut itself, empty undescribed commits,
-/// and commits identified by our strict dated release bookmarks are excluded as
-/// release machinery, not work. A legacy commit that only *describes* itself
-/// like release machinery is deliberately reported: refusing it is safer than
-/// dropping real work.
+/// described it. A working copy in `moved` keeps nothing: the caller's own
+/// steps move it off before the cut runs ([`published_remedy_text`]), though
+/// a keeper of `keep` still keeps it; the cut itself moves none. The previous
+/// cut itself, empty undescribed commits, and commits identified by our
+/// strict dated release bookmarks are excluded as release machinery, not
+/// work. A legacy commit that only *describes* itself like release machinery
+/// is deliberately reported: refusing it is safer than dropping real work.
 ///
 /// The revset runs at the operation `repo` was read at, the one `keep` and
 /// `tips` were read from ([`Repo::commits_matching`]): run at the live
@@ -861,6 +863,7 @@ pub struct OrphanedCommitInput<'a> {
     pub repo: &'a Repo,
     pub previous: &'a CommitId,
     pub keep: &'a [CommitId],
+    pub moved: &'a [CommitId],
     pub tips: &'a BookmarkTips,
     pub entry: &'a RepoEntry,
 }
@@ -872,6 +875,7 @@ pub fn orphaned_commits(
         repo,
         previous,
         keep,
+        moved,
         tips,
         entry,
     } = input;
@@ -880,6 +884,20 @@ pub fn orphaned_commits(
         .map(|commit| commit.as_str().to_owned())
         .collect::<Vec<_>>()
         .join("|");
+    // At most the one working copy the caller moves, so the revset does not
+    // grow with the workspaces.
+    let working_copies = if moved.is_empty() {
+        "working_copies()".to_owned()
+    } else {
+        format!(
+            "(working_copies() ~ ({}))",
+            moved
+                .iter()
+                .map(CommitId::as_str)
+                .collect::<Vec<_>>()
+                .join("|")
+        )
+    };
     let release_commits = our_dated_release_commits(tips, entry);
     let release_commits = if release_commits.is_empty() {
         "none()".to_owned()
@@ -891,7 +909,7 @@ pub fn orphaned_commits(
             .join("|")
     };
     let revset = format!(
-        "::( {}:: ) ~ ::({} | working_copies()) ~ {} ~ ({release_commits}) ~ (empty() & description(exact:\"\"))",
+        "::( {}:: ) ~ ::({} | {working_copies}) ~ {} ~ ({release_commits}) ~ (empty() & description(exact:\"\"))",
         previous.as_str(),
         keepers,
         previous.as_str(),
@@ -1771,10 +1789,12 @@ pub fn unchecked_line(name: &str, commit: &CommitId, standing: &InHandWrite) -> 
 /// off R to the trunk, never onto the write, where the new cut's restore
 /// would land in it. Where R is a descendant of the move's target that the
 /// publish remote lacks, the cut leaves R behind. It then takes
-/// `--allow-drop`, names each commit the orphan gate would drop, R first,
-/// and must find them still visible. A bookmark keeps a commit off that
-/// list: a local one, or a branch of `origin` or of the publish remote,
-/// tracked or not, whose name is not a release name ([`cut_keepers`]). With
+/// `--allow-drop`, names each commit the orphan gate would drop once the name
+/// and this checkout's working copy have moved, R first, and must find them
+/// still visible. A bookmark keeps a commit off that list: a local one, or a
+/// branch of `origin` or of the publish remote, tracked or not, whose name is
+/// not a release name ([`cut_keepers`]). So does another workspace's working
+/// copy, which the steps, taken in this checkout, do not move. With
 /// nothing to drop, the cut takes no `--allow-drop`. Where the publish
 /// remote names another commit than the target, the cut reads the name as
 /// a double cut once. R is redone on the new name, and adopted; R itself,
@@ -1819,17 +1839,21 @@ pub fn published_remedy_text(
     ));
     let remote_holds = publish_remote_holds(repo, commit, published)?;
     let mut cut = vec!["cut a new dated name".to_owned()];
-    // What the cut's orphan gate will find once the name is moved: R and
-    // what rests on it, unless a bookmark keeps them.
+    // What the cut's orphan gate will find once the name is moved, and this
+    // checkout's working copy with it where it is on R or on an empty commit
+    // on R: R and what rests on it, unless a bookmark or another
+    // workspace's working copy keeps them.
     let dropped = match target {
         Some(target) => {
             let mut tips = repo.bookmark_tips()?;
             tips.insert(BookmarkRef::Local(BranchName::new(name)), target.clone());
             let keep = cut_keepers(repo, entry, &tips, target)?;
+            let moved = repo.working_copy_moved_off(commit)?;
             orphaned_commits(OrphanedCommitInput {
                 repo,
                 previous: target,
                 keep: &keep,
+                moved: moved.as_slice(),
                 tips: &tips,
                 entry,
             })?

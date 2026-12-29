@@ -4341,6 +4341,42 @@ impl Repo {
         )
     }
 
+    /// This checkout's working copy where it is `commit` or an empty commit
+    /// whose only parent is `commit`, described or not: the one that `jj new
+    /// 'trunk()'`, run here as the published remedy says, moves off before
+    /// the remedy's cut. `None` where it is neither, where this checkout's
+    /// workspace cannot be read, and where another workspace has the same
+    /// commit checked out, which still keeps it after the move.
+    pub fn working_copy_moved_off(&self, commit: &CommitId) -> Result<Option<CommitId>, JjError> {
+        let Ok(here) = workspace_name_at(&self.path) else {
+            return Ok(None);
+        };
+        let view = self.repo.view();
+        let Some(working) =
+            view.get_wc_commit_id(jj_lib::ref_name::WorkspaceName::new(here.as_str()))
+        else {
+            return Ok(None);
+        };
+        if checked_out_by(self, working)
+            .iter()
+            .any(|workspace| workspace != here.as_str())
+        {
+            return Ok(None);
+        }
+        let id = self.commit(commit.as_str())?.id().clone();
+        let on = working == &id || {
+            let working = self
+                .repo
+                .store()
+                .get_commit(working)
+                .map_err(|error| store_error(&error))?;
+            matches!(working.parent_ids(), [parent] if *parent == id)
+                && block_on(working.is_empty(self.repo.index()))
+                    .map_err(|error| store_error(&error))?
+        };
+        Ok(on.then(|| CommitId::new(working.hex())))
+    }
+
     /// The visible descendants of `id`, itself excluded.
     fn descendants_of(&self, id: &JjCommitId) -> Result<Vec<JjCommitId>, JjError> {
         let revision_error = |error: &dyn std::fmt::Display| JjError::Revision {

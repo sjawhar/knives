@@ -7672,6 +7672,7 @@ fn check_orphan_commits_before_cut(
         repo: opened,
         previous: &previous.1,
         keep: &keep,
+        moved: &[],
         tips: &tips,
         entry,
     })?;
