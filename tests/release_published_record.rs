@@ -36638,3 +36638,82 @@ fn a_plain_git_push_of_the_release_branch_is_the_commit_the_cut_records() {
     );
     assert!(records_carrier(&event, &w0), "{event:?}");
 }
+
+#[test]
+fn a_plain_git_push_of_the_release_branch_during_the_cut_push_is_read_by_the_confirming_pass() {
+    // Given: W0, a cut of `feat/alpha`, pushed and recorded; B, a merge of
+    // W0 and `feat/beta` made by hand, pushed as `integration`; and the
+    // cut of `integration`, whose first pass judged B and whose push of B's
+    // retention ref origin holds. Meanwhile C, a commit on B made with plain
+    // git, is pushed to origin's `integration` by a plain `git push` from the
+    // colocated checkout: Git's `refs/remotes/origin/integration` moves to C,
+    // and no jj command imports it.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "{}", both(&first));
+    let w0 = publish(&lab);
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let b = compose(&lab, &[w0.as_str(), "feat/beta"], |_| {});
+    assert_eq!(publish(&lab), b, "fixture: B is published");
+    let before = entries(&home).len();
+    let holding = lab::Holding::push(&lab.temp_origin());
+    let mut cut = lab::release_command(&lab, &home, lab::ReleaseOutput::Text, &["cut"]);
+    let child = match holding.hold(&mut cut) {
+        Ok(child) => child,
+        Err(output) => panic!(
+            "the cut ended before it pushed its write: {}",
+            both(&output)
+        ),
+    };
+    let tree = format!("{}^{{tree}}", b.as_str());
+    let c = CommitId::new(lab::git_output(
+        lab.work_path(),
+        [
+            "commit-tree",
+            tree.as_str(),
+            "-p",
+            b.as_str(),
+            "-m",
+            "integration, moved on by hand",
+        ],
+    ));
+    let refspec = format!("{}:refs/heads/integration", c.as_str());
+    lab::git_output(
+        lab.work_path(),
+        ["push", "--quiet", "origin", refspec.as_str()],
+    );
+    assert_eq!(
+        (
+            lab::git_output(
+                lab.work_path(),
+                ["rev-parse", "refs/remotes/origin/integration"]
+            ),
+            commit_at(&lab, "integration@origin"),
+        ),
+        (c.as_str().to_owned(), b.clone()),
+        "fixture: Git holds the push, and jj's view has not imported it"
+    );
+
+    // When: the cut's push goes on.
+    let output = holding.release(child);
+    let out = both(&output);
+
+    // Then: the confirming pass, under the fork's lock, reads the branch at
+    // C, not B: the fork changed, so the cut records nothing and exits 3.
+    assert!(
+        output.status.code() == Some(3) && entries(&home).len() == before,
+        "the confirming pass must read Git's move of integration to C ({}) and refuse as a \
+         changed fork: exit {:?}, {} new event(s), newest event's commit {:?} (B is {})\n{out}",
+        c.short(),
+        output.status.code(),
+        entries(&home).len() - before,
+        newest_event(&home).evidence.first(),
+        b.short()
+    );
+    assert!(
+        out.contains("demo: cut wrote nothing: the fork changed while "),
+        "{out}"
+    );
+}
