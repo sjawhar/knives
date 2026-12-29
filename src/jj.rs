@@ -523,31 +523,33 @@ impl Staged {
 
     /// Tentatively merge the stage on the current head, check every location
     /// that landing would move against its base value, then export and commit.
+    ///
+    /// The tentative merge and every check run in the reading that replays
+    /// ([`Repo::replaying`]) of the head: the copies the merge's rebase
+    /// writes, and those a retention preview writes ([`Self::check_retention`]),
+    /// go to the scratch store, so a refusal leaves nothing in the repository.
+    /// A landing that passes merges again in the head reading, at the same
+    /// operation, and commits that merge.
     pub fn land(&self, description: &str) -> Result<Result<Landed, Vec<Moved>>, JjError> {
         let head = Repo::open_to_write(&self.path)?;
         let base = self.load(&self.base, Signing::AsUser)?;
         let staged = self.load(&self.tip, Signing::AsUser)?;
-        let mut tx = head.repo.start_transaction();
-        if self.keeps_history(&base, &staged)? {
-            block_on(tx.merge_operation(base.repo.operation(), staged.repo.operation()))
-                .map_err(|error| staging_error(&error))?;
-        } else {
-            block_on(tx.repo_mut().merge(&base.repo, &staged.repo))
-                .map_err(|error| staging_error(&error))?;
-        }
-        block_on(tx.repo_mut().rebase_descendants())
-            .map_err(|error| native_store_error(&error, head.repo.store()))?;
-        let mut moved = landing_moves(&base, &head, tx.repo());
+        let keeps_history = self.keeps_history(&base, &staged)?;
+        let preview = head.replaying()?;
+        let tentative = Self::merged(preview, (&base, &staged), keeps_history)?;
+        let mut moved = landing_moves(&base, &head, tentative.repo());
         Self::check_visibility(&base, &head, &staged, &mut moved)?;
         if let Some(branch_move) = &self.branch_move {
             branch_move.check((&base, &head, &staged), &mut moved)?;
         }
         if moved.is_empty() {
-            self.check_retention(&base, &head, &mut moved)?;
+            self.check_retention(&base, preview, &mut moved)?;
         }
+        drop(tentative);
         if !moved.is_empty() {
             return Ok(Err(moved));
         }
+        let tx = Self::merged(&head, (&base, &staged), keeps_history)?;
         let workspace = load_workspace(&self.path, &repo_settings(&self.path, Signing::Off)?)
             .map_err(|error| staging_error(&error))?;
         let name = workspace.workspace_name();
@@ -557,6 +559,27 @@ impl Staged {
         Ok(Ok(Landed {
             own_working_copy_moved,
         }))
+    }
+
+    /// The stage, from `base` to `staged`, merged on `onto`, with what rests
+    /// on the commits it moves rebased, in a transaction the caller commits
+    /// or drops. `keeps_history` is [`Self::keeps_history`]'s answer.
+    fn merged(
+        onto: &Repo,
+        (base, staged): (&Repo, &Repo),
+        keeps_history: bool,
+    ) -> Result<Transaction, JjError> {
+        let mut tx = onto.repo.start_transaction();
+        if keeps_history {
+            block_on(tx.merge_operation(base.repo.operation(), staged.repo.operation()))
+                .map_err(|error| staging_error(&error))?;
+        } else {
+            block_on(tx.repo_mut().merge(&base.repo, &staged.repo))
+                .map_err(|error| staging_error(&error))?;
+        }
+        block_on(tx.repo_mut().rebase_descendants())
+            .map_err(|error| native_store_error(&error, onto.repo.store()))?;
+        Ok(tx)
     }
 
     /// Preserve operation predecessors for rewrites of existing changes, not
@@ -657,6 +680,9 @@ impl Staged {
     }
 
     /// Re-run the release finishing code, not merely the original B→P delta.
+    /// `head` is the reading the previews start from: [`Self::land`] passes
+    /// the one that replays, so each preview's copies go to the scratch
+    /// store and the transactions it drops leave nothing in the repository.
     fn check_retention(
         &self,
         base: &Repo,
