@@ -231,7 +231,11 @@ impl<'f, T> Recording<'f, T> {
 /// holds a plain `git push` made before that lock, the one made while the
 /// lock was let go for the push among them: a confirming pass that reads
 /// another commit than the first pass read names a changed fork. An import
-/// that fails after the push is told as a confirming pass's error is.
+/// that fails after the push is told as a confirming pass's error is. The
+/// lock does not fence Git, so a plain push made after the confirming
+/// pass's import is not judged by this verb: the pass reads branches from
+/// jj's view alone from then on, so it leaves what it would leave had the
+/// push come just after its write, and the next verb judges the push.
 ///
 /// Either note calls a pushed ref unrecorded only if the ledger read under
 /// the second lock holds no event whose first evidence is that commit.

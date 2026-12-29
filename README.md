@@ -891,16 +891,19 @@ import`), and a verb that records a write imports them again under the fork's lo
 its two passes reads the repository. knives reads jj's view without the import that a plain jj
 command makes first in a colocated checkout, so after a plain `git push` of the release branch the
 view still named the old commit, and a cut judged that commit; and a plain `git push` made while a
-cut pushed its write was not in the view its confirming pass judged. The import runs with jj's
-automatic abandonment off (`git.abandon-unreachable-commits=false`): it moves bookmarks to Git's
-refs and adds the commits those refs name, and it abandons and rewrites nothing. A commit whose
-only branch a plain `git push` deleted or force-moved stays visible, so the orphan gate still
-refuses a cut that would strand it. It also runs with `--ignore-immutable`, so a tag set with Git
-on a working copy does not make jj start a new empty commit on top of it (jj's default
-`immutable_heads()` holds every tag): no workspace's working copy is moved. Your next jj command
-that snapshots still does that, as jj does for every immutable working copy. The import records a
-jj operation where Git's refs and jj's view differ; jj may also record an operation that merges
-divergent operations, as any jj command does. The import of a ref jj has not seen keeps its
+cut pushed its write was not in the view its confirming pass judged. After that import the
+confirming pass reads branches from jj's view alone, and the fork's lock does not fence Git: a plain
+`git push` made after the import, while the confirming pass runs, is not judged by that verb. The
+verb leaves what it would leave had the push come just after its write, and the next verb judges the
+push. The import runs with jj's automatic abandonment off (`git.abandon-unreachable-commits=false`):
+it moves bookmarks to Git's refs and adds the commits those refs name, and it abandons and rewrites
+nothing. A commit whose only branch a plain `git push` deleted or force-moved stays visible, so the
+orphan gate still refuses a cut that would strand it. It also runs with `--ignore-immutable`, so a
+tag set with Git on a working copy does not make jj start a new empty commit on top of it (jj's
+default `immutable_heads()` holds every tag): no workspace's working copy is moved. Your next jj
+command that snapshots still does that, as jj does for every immutable working copy. The import
+records a jj operation where Git's refs and jj's view differ; jj may also record an operation that
+merges divergent operations, as any jj command does. The import of a ref jj has not seen keeps its
 commit under a `refs/jj/keep/` ref, so a stale `packed-refs.lock` fails it: a plan and `knives
 release members` then say so on stderr and read jj's view as jj last imported it, and every other
 verb fails there. `knives status`, `knives repos` and `knives consumers` do not import: they are
