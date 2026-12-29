@@ -285,6 +285,7 @@ impl Stage {
             releases: self.releases,
             branch_move: self.branch_move,
             watched: self.watched,
+            series: None,
         })
     }
 }
@@ -455,6 +456,8 @@ pub struct Staged {
     branch_move: Option<BranchMove>,
     /// Names [`Stage::watch`] was given.
     watched: Vec<String>,
+    /// The series [`Self::watch_series`] was given.
+    series: Option<crate::ids::ReleaseScheme>,
 }
 
 /// What a successful landing moved in the invoking workspace.
@@ -580,6 +583,15 @@ struct ReleaseRetention {
 }
 
 impl Staged {
+    /// Have the landing compare every release of `scheme`, its local bookmark
+    /// and its remote refs, with those of the stage's base, as it compares
+    /// each name it watches: a release's checks read the series' newest
+    /// release, and a newer one pushed after the confirming pass read the
+    /// repository changes their answer ([`series_moves`]).
+    pub fn watch_series(&mut self, scheme: crate::ids::ReleaseScheme) {
+        self.series = Some(scheme);
+    }
+
     /// Read the unpublished tip, including writes absent from the head's index.
     pub fn opened(&self) -> Result<Repo, JjError> {
         self.load(&self.tip, Signing::Off)
@@ -598,12 +610,14 @@ impl Staged {
     /// remote-tracking ref, which jj's view does not hold until an import.
     /// Each remote ref of a name the write touches must still name what it
     /// named at the stage's base ([`remote_moves`]): the write was judged
-    /// against what its publish remote held then. So must each tag on a
-    /// commit the base holds ([`tag_moves`]): a tag publishes the commit it
-    /// names, which the write's checks read. What is left is the moment
+    /// against what its publish remote held then. It reads again what else
+    /// the write's checks read and an import or another jj command can change
+    /// ([`Self::read_again`]): each release of the series it watches, a
+    /// workspace's working copy on a commit the write records, and the tags
+    /// that publish the history it records. What is left is the moment
     /// between this import and the commit below. A stage that writes nothing
-    /// and only watches names ([`Stage::watch`]) checks those names and the
-    /// tags so, and moves and commits nothing.
+    /// and only watches names ([`Stage::watch`]) checks those names and these
+    /// so, and moves and commits nothing.
     ///
     /// Where the tentative merge fails because jj-lib refuses to write as new
     /// a commit it holds ([`wrote_an_existing_commit`]), while another writer
@@ -627,13 +641,13 @@ impl Staged {
         let base = self.load(&self.base, Signing::AsUser)?;
         if self.base == self.tip {
             let mut moved = self.watched_moves(&base, &head);
-            moved.extend(tag_moves(&base, &head)?);
+            self.read_again((&base, &head, &base), &mut moved)?;
             return Ok(if moved.is_empty() {
                 Ok(Landed {
                     own_working_copy_moved: false,
                 })
             } else {
-                Err(moved)
+                Err(unique(moved))
             });
         }
         let staged = self.load(&self.tip, Signing::AsUser)?;
@@ -659,7 +673,7 @@ impl Staged {
             (&base, &head, &staged, tentative.repo()),
             (&self.releases, &self.watched),
         ));
-        moved.extend(tag_moves(&base, &head)?);
+        self.read_again((&base, &head, &staged), &mut moved)?;
         Self::check_visibility(&base, &head, &staged, &mut moved)?;
         if let Some(branch_move) = &self.branch_move {
             branch_move.check((&base, &head, &staged), &mut moved)?;
@@ -669,7 +683,7 @@ impl Staged {
         }
         drop(tentative);
         if !moved.is_empty() {
-            return Ok(Err(moved));
+            return Ok(Err(unique(moved)));
         }
         let tx = Self::merged(&head, (&base, &staged), keeps_history)?;
         let workspace = load_workspace(&self.path, &repo_settings(&self.path, Signing::Off)?)
@@ -703,6 +717,68 @@ impl Staged {
             .collect();
         moved.extend(remote_ref_moves(base, head, &names));
         moved
+    }
+
+    /// What the write's checks read that a plain `git push` or `git tag`,
+    /// imported at the landing, or another jj command can change, read again
+    /// at `head` and compared with `base`: each release of the watched series
+    /// ([`series_moves`]); each workspace whose working copy moved to a
+    /// commit of a change the write records ([`checked_out_moves`]), which a
+    /// record refuses, as an edit there would change it; and each tag that
+    /// publishes, or published, the history the write records
+    /// ([`tag_moves`]). `staged` is the stage's tip, `base` itself where it
+    /// writes nothing.
+    fn read_again(
+        &self,
+        (base, head, staged): (&Repo, &Repo, &Repo),
+        moved: &mut Vec<Moved>,
+    ) -> Result<(), JjError> {
+        if let Some(scheme) = &self.series {
+            moved.extend(series_moves(base, head, scheme));
+        }
+        let scope = self.recorded(base, staged);
+        moved.extend(checked_out_moves(base, head, staged, &scope)?);
+        moved.extend(tag_moves(base, head, staged, &scope)?);
+        Ok(())
+    }
+
+    /// The commits the write records or replaces: what each watched name and
+    /// its remote refs name at `base`, what each local bookmark the stage
+    /// moves names at `base` and at `staged`, and what each release the stage
+    /// writes names at `base`.
+    fn recorded(&self, base: &Repo, staged: &Repo) -> Vec<JjCommitId> {
+        let (then, ours) = (base.repo.view(), staged.repo.view());
+        let mut commits: Vec<JjCommitId> = Vec::new();
+        let mut add = |target: &RefTarget| {
+            for id in target.adds().flatten() {
+                if !commits.contains(id) {
+                    commits.push(id.clone());
+                }
+            }
+        };
+        for name in &self.watched {
+            let name = JjRefName::new(name);
+            add(then.get_local_bookmark(name));
+            for (symbol, remote_ref) in then.all_remote_bookmarks() {
+                if symbol.name == name
+                    && symbol.remote != jj_lib::git::REMOTE_NAME_FOR_LOCAL_GIT_REPO
+                {
+                    add(&remote_ref.target);
+                }
+            }
+        }
+        for (_, (before, after)) in
+            jj_lib::refs::diff_named_ref_targets(then.local_bookmarks(), ours.local_bookmarks())
+        {
+            add(before);
+            add(after);
+        }
+        for release in &self.releases {
+            if let Some(bookmark) = &release.bookmark {
+                add(then.get_local_bookmark(JjRefName::new(bookmark)));
+            }
+        }
+        commits
     }
 
     /// The stage, from `base` to `staged`, merged on `onto`, with what rests
@@ -1072,30 +1148,122 @@ fn remote_ref_moves(base: &Repo, head: &Repo, names: &BTreeSet<String>) -> Vec<M
     .collect()
 }
 
+/// Each release of `scheme`, its local bookmark or a remote ref of it on any
+/// remote but jj's own `git`, that names another commit at `head` than at
+/// `base`, a release made since included: a release's checks read the
+/// series' newest release, as a record takes a name that sorts after every
+/// other release of its series.
+fn series_moves(base: &Repo, head: &Repo, scheme: &crate::ids::ReleaseScheme) -> Vec<Moved> {
+    let mut moved: Vec<Moved> = jj_lib::refs::diff_named_ref_targets(
+        base.repo.view().local_bookmarks(),
+        head.repo.view().local_bookmarks(),
+    )
+    .filter(|(name, _)| scheme.owns(name.as_str()))
+    .map(|(name, (then, now))| Moved::Bookmark {
+        name: name.as_str().to_owned(),
+        then: shown_target(then),
+        now: shown_target(now),
+    })
+    .collect();
+    moved.extend(
+        jj_lib::refs::diff_named_remote_refs(
+            base.repo.view().all_remote_bookmarks(),
+            head.repo.view().all_remote_bookmarks(),
+        )
+        .filter(|(symbol, (then, now))| {
+            symbol.remote != jj_lib::git::REMOTE_NAME_FOR_LOCAL_GIT_REPO
+                && scheme.owns(symbol.name.as_str())
+                && then.target != now.target
+        })
+        .map(|(symbol, (then, now))| Moved::Remote {
+            name: symbol.name.as_str().to_owned(),
+            remote: symbol.remote.as_str().to_owned(),
+            then: shown_target(&then.target),
+            now: shown_target(&now.target),
+        }),
+    );
+    moved
+}
+
+/// Each workspace whose working copy is another commit at `head` than at
+/// `base` and is a commit of the change of one of `recorded`, the commits the
+/// write records ([`Staged::recorded`]): a record refuses a commit a
+/// workspace has checked out, as an edit there would change it once it is
+/// recorded. `staged` holds every commit of `recorded`.
+fn checked_out_moves(
+    base: &Repo,
+    head: &Repo,
+    staged: &Repo,
+    recorded: &[JjCommitId],
+) -> Result<Vec<Moved>, JjError> {
+    let mut changes = HashSet::new();
+    for id in recorded {
+        let commit = staged
+            .repo
+            .store()
+            .get_commit(id)
+            .map_err(|error| native_store_error(&error, staged.repo.store()))?;
+        changes.insert(commit.change_id().clone());
+    }
+    let mut moved = Vec::new();
+    for (workspace, now) in head.repo.view().wc_commit_ids() {
+        if base.repo.view().get_wc_commit_id(workspace) == Some(now) {
+            continue;
+        }
+        let commit = head
+            .repo
+            .store()
+            .get_commit(now)
+            .map_err(|error| native_store_error(&error, head.repo.store()))?;
+        if changes.contains(commit.change_id()) {
+            moved.push(Moved::WorkingCopy {
+                workspace: workspace.as_str().to_owned(),
+            });
+        }
+    }
+    Ok(moved)
+}
+
 /// Each tag, local or on any remote but jj's own `git`, whose target differs
-/// at `head` from `base` and names, at either, a commit `base` indexes: the
-/// one an import of a `git tag` made since the write's checks read the
-/// repository adds, moves or deletes. A tag publishes the commit it names,
-/// and the checks of a write read that of the commits they judge
-/// ([`Repo::tags_on`]): a tag set on the commit a `cut NAME --at` records
-/// makes the record wait for the push of the name. A tag on a commit `base`
-/// does not index, as a fetch brings with its commit, is on no commit the
-/// write read. jj's `git` remote mirrors the local tags.
-fn tag_moves(base: &Repo, head: &Repo) -> Result<Vec<Moved>, JjError> {
-    let indexed = |target: &RefTarget| -> Result<bool, JjError> {
+/// at `head` from `base` and that changed which tags publish a commit of the
+/// history the write records: a commit `base` indexes, at or below one of
+/// `recorded` ([`Staged::recorded`]), whose tag names, local and remote
+/// alike ([`tag_names_in`]), differ at `head` from `base`. A tag publishes
+/// the commit it names, and the checks of a write read that of the commits
+/// they judge ([`Repo::tags_on`]): a `git tag` on the commit a `cut NAME
+/// --at` records makes the record wait for the push of the name. A tag on a
+/// commit outside that history changes none of those checks, nor does one on
+/// a commit `base` does not index, as a fetch brings with its commit, nor
+/// the deletion of a local tag whose fetched copy still names the commit.
+/// `staged` indexes every commit of `recorded`. jj's `git` remote mirrors the
+/// local tags.
+fn tag_moves(
+    base: &Repo,
+    head: &Repo,
+    staged: &Repo,
+    recorded: &[JjCommitId],
+) -> Result<Vec<Moved>, JjError> {
+    let (then_view, now_view) = (base.repo.view(), head.repo.view());
+    let publishes_recorded_history = |target: &RefTarget| -> Result<bool, JjError> {
         for id in target.adds().flatten() {
-            if block_on(base.repo.index().has_id(id)).map_err(|error| staging_error(&error))? {
-                return Ok(true);
+            if !block_on(base.repo.index().has_id(id)).map_err(|error| staging_error(&error))?
+                || tag_names_in(then_view, id) == tag_names_in(now_view, id)
+            {
+                continue;
+            }
+            for commit in recorded {
+                if staged.backend_is_ancestor(id, commit)? {
+                    return Ok(true);
+                }
             }
         }
         Ok(false)
     };
     let mut moved = Vec::new();
-    for (name, (then, now)) in jj_lib::refs::diff_named_ref_targets(
-        base.repo.view().local_tags(),
-        head.repo.view().local_tags(),
-    ) {
-        if indexed(then)? || indexed(now)? {
+    for (name, (then, now)) in
+        jj_lib::refs::diff_named_ref_targets(then_view.local_tags(), now_view.local_tags())
+    {
+        if publishes_recorded_history(then)? || publishes_recorded_history(now)? {
             moved.push(Moved::Tag {
                 name: name.as_str().to_owned(),
                 remote: None,
@@ -1105,14 +1273,14 @@ fn tag_moves(base: &Repo, head: &Repo) -> Result<Vec<Moved>, JjError> {
         }
     }
     for (symbol, (then, now)) in jj_lib::refs::diff_named_remote_refs(
-        base.repo.view().all_remote_tags(),
-        head.repo.view().all_remote_tags(),
+        then_view.all_remote_tags(),
+        now_view.all_remote_tags(),
     ) {
         if symbol.remote == jj_lib::git::REMOTE_NAME_FOR_LOCAL_GIT_REPO || then.target == now.target
         {
             continue;
         }
-        if indexed(&then.target)? || indexed(&now.target)? {
+        if publishes_recorded_history(&then.target)? || publishes_recorded_history(&now.target)? {
             moved.push(Moved::Tag {
                 name: symbol.name.as_str().to_owned(),
                 remote: Some(symbol.remote.as_str().to_owned()),
@@ -1122,6 +1290,49 @@ fn tag_moves(base: &Repo, head: &Repo) -> Result<Vec<Moved>, JjError> {
         }
     }
     Ok(moved)
+}
+
+/// The names of the tags whose targets in `view` name `id`, local or on any
+/// remote but jj's own `git`, sorted and each once: the one reading of
+/// [`Repo::tags_on`], [`Repo::tags_naming`] and [`tag_moves`].
+fn tag_names_in(view: &jj_lib::view::View, id: &JjCommitId) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for (name, targets) in view.tags() {
+        let on_remote = targets
+            .remote_refs
+            .iter()
+            .filter(|(remote, _)| *remote != jj_lib::git::REMOTE_NAME_FOR_LOCAL_GIT_REPO)
+            .any(|(_, remote_ref)| {
+                remote_ref
+                    .target
+                    .adds()
+                    .flatten()
+                    .any(|target| target == id)
+            });
+        if on_remote
+            || targets
+                .local_target
+                .adds()
+                .flatten()
+                .any(|target| target == id)
+        {
+            names.insert(name.as_str().to_owned());
+        }
+    }
+    names
+}
+
+/// `moved` with each repeated change kept once, in first order: two checks
+/// can name the same move, as the series' and the landing's of the release
+/// it moves.
+fn unique(moved: Vec<Moved>) -> Vec<Moved> {
+    let mut kept: Vec<Moved> = Vec::with_capacity(moved.len());
+    for change in moved {
+        if !kept.contains(&change) {
+            kept.push(change);
+        }
+    }
+    kept
 }
 
 /// Commits visible below `wanted` but not `unwanted`, using the staged index.
@@ -5011,30 +5222,7 @@ impl Repo {
     /// view, sorted and each once: the one comparison of [`Self::tags_on`]
     /// and [`Self::tags_naming`].
     fn tag_names_at(&self, id: &JjCommitId) -> Vec<String> {
-        let mut names = BTreeSet::new();
-        for (name, targets) in self.repo.view().tags() {
-            let on_remote = targets
-                .remote_refs
-                .iter()
-                .filter(|(remote, _)| *remote != jj_lib::git::REMOTE_NAME_FOR_LOCAL_GIT_REPO)
-                .any(|(_, remote_ref)| {
-                    remote_ref
-                        .target
-                        .adds()
-                        .flatten()
-                        .any(|target| target == id)
-                });
-            if on_remote
-                || targets
-                    .local_target
-                    .adds()
-                    .flatten()
-                    .any(|target| target == id)
-            {
-                names.insert(name.as_str().to_owned());
-            }
-        }
-        names.into_iter().collect()
+        tag_names_in(self.repo.view(), id).into_iter().collect()
     }
 
     /// Whether `id` is a full hex commit id of this repository's store: how

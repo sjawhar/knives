@@ -21,9 +21,11 @@ Every write a release command records — a cut, a `cut --at` record, a fixed br
   commit the rebase copies that a tag set or deleted then names, or a fixed
   branch's cut that recorded the publish remote's commit before the push and
   builds a commit of its own after it. Just before it records, it reads Git's
-  refs once more, and refuses so too where a plain `git push` moved a remote
-  ref of the branch it writes or records, or a `git tag` set, moved or
-  deleted a tag on a commit it read, since its second check. Its write moves
+  refs once more, and refuses so too where, since its second check, a plain
+  `git push` moved a remote ref of the branch it writes or records or of
+  another release of the series, a `jj edit` checked out the commit it
+  records, or a `git tag` set, moved or deleted a tag on the history it
+  records. Its write moves
   no bookmark and appends no event, a withdrawal's included; the other
   writer's changes stay. The remote keeps that write's ref. The refusal names any event that
   already records its commit; otherwise, after a locked ledger read, it says

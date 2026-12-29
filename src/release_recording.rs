@@ -240,7 +240,8 @@ impl<'f, T> Recording<'f, T> {
 /// that fails after the push is told as a confirming pass's error is. The
 /// lock does not fence Git, so the landing imports once more, just before the
 /// write is recorded, and refuses when a remote ref of a branch the write
-/// moves, makes, writes or watches, or a tag on a commit the repository held,
+/// moves, makes, writes or watches, a release of the series, a workspace's
+/// working copy on a commit it records, or a tag on the history it records,
 /// moved since the confirming pass read it ([`knives::jj::Staged::land`]); a
 /// write that moves no bookmark watches its branch
 /// ([`knives::jj::Stage::watch`]), and every write lands. A plain push made
@@ -268,9 +269,14 @@ pub(crate) fn record_in_two_passes<T>(
     };
     probe_commit_store(fork)?;
     let first = body(&mut recording)?;
-    let Some(prepared) = recording.prepared.take() else {
+    let Some(mut prepared) = recording.prepared.take() else {
         return Ok(first);
     };
+    // Every write's checks read the series' newest release, so its landing
+    // reads each release of the series again ([`knives::jj::Staged::watch_series`]).
+    if let Some(staged) = prepared.staged.as_mut() {
+        staged.watch_series(fork.entry.release_scheme());
+    }
     for (namespace, commit) in &prepared.writes {
         Publication::of(fork, *namespace).root(commit)?;
     }
