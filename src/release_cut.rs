@@ -404,6 +404,29 @@ pub(crate) fn run_release(
         }
         let trunk_name = entry.trunk_ref();
         let trunk = opened.resolve_commit(&trunk_name)?;
+        let tips = opened.bookmark_tips()?;
+        // A fixed branch's local bookmark behind its publish remote's ref of
+        // the name, which a plain `git push` or a fetch moved alone, is a
+        // stale composition: the orphan gate would read the publish remote's
+        // newer commits as dropped work and name `--allow-drop` for them. The
+        // cut refuses before it, naming the move to the publish remote's
+        // commit ([`knives::release_model::local_release_behind`]). A record
+        // with `--at` reads the commit it names, not the bookmark.
+        if at.is_none()
+            && let Some(previous) = previous_release_for_cut(entry, &tips)
+            && let Some(behind) = knives::release_model::local_release_behind(
+                &opened,
+                entry,
+                &tips,
+                (&previous.0, &previous.1),
+            )?
+        {
+            println!(
+                "{repo}: refusing to cut: {} and cut again; nothing was written",
+                behind.line()
+            );
+            return Ok(Exit::Incomplete);
+        }
         // A record moves nothing, so `--at` strands nothing.
         let orphaned = match at {
             Some(_) => None,
@@ -414,7 +437,6 @@ pub(crate) fn run_release(
         {
             return Ok(exit);
         }
-        let tips = opened.bookmark_tips()?;
         // A fixed branch's newest recorded write that its publish remote's
         // commit does not hold, with how this clone's operation log holds
         // it ([`unpushed_newest`]). Where this clone holds it only as

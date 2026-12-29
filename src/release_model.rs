@@ -88,6 +88,76 @@ pub fn previous_release_for_cut(
     newest_release(tips, &scheme, entry.publish_remote())
 }
 
+/// A fixed branch's local bookmark, the release a cut carries
+/// ([`previous_release_for_cut`]), that is behind the publish remote's ref
+/// of the same name ([`local_release_behind`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalReleaseBehind {
+    pub name: String,
+    pub remote: String,
+    pub local: CommitId,
+    pub published: CommitId,
+}
+
+impl LocalReleaseBehind {
+    /// Both positions and the move that puts the local bookmark on the
+    /// publish remote's commit: ``local NAME (A) is behind NAME@REMOTE (B);
+    /// run `jj bookmark set NAME -r B` ``. The name is shown escaped and
+    /// quoted for the shell inside the command; the remote is a registry
+    /// value, like every other, and not escaped. The command names the
+    /// commit, not `NAME@REMOTE`, so no name needs quoting for jj's revset
+    /// language too.
+    pub fn line(&self) -> String {
+        let (local, published) = (self.local.short(), self.published.short());
+        format!(
+            "local {shown} ({local}) is behind {shown}@{remote} ({published}); run `jj bookmark \
+             set {word} -r {published}`",
+            shown = crate::ledger::inline_human_text(&self.name),
+            remote = self.remote,
+            word = crate::ledger::shell_word(&self.name),
+        )
+    }
+}
+
+/// Both positions where `reference` at `local`, the release the next cut
+/// carries ([`previous_release_for_cut`]), is a fixed branch's local
+/// bookmark behind the publish remote's ref of the same name.
+///
+/// It is behind where that ref names another commit that `local` is an
+/// ancestor of: a plain `git push` or a `jj git fetch` moved the publish
+/// remote's ref, and a remote ref that is not tracked moves alone. A cut
+/// from `local` would carry the stale composition and read the publish
+/// remote's newer commits as dropped work. `None` on every other scheme,
+/// for a remote ref, where the publish remote names no commit of the name
+/// or `local` itself, and where the local bookmark is ahead of it or beside
+/// it: an unpushed edit is the composition in hand, and a cut carries it.
+pub fn local_release_behind(
+    repo: &Repo,
+    entry: &RepoEntry,
+    tips: &BookmarkTips,
+    (reference, local): (&BookmarkRef, &CommitId),
+) -> Result<Option<LocalReleaseBehind>, jj::JjError> {
+    if !matches!(entry.release_scheme(), ReleaseScheme::Fixed(_)) || !reference.is_local() {
+        return Ok(None);
+    }
+    let remote = entry.publish_remote();
+    let Some(published) = tips.get(&BookmarkRef::Remote {
+        branch: reference.branch().clone(),
+        remote: RemoteName::new(remote),
+    }) else {
+        return Ok(None);
+    };
+    if published == local || !repo.is_ancestor(local, published)? {
+        return Ok(None);
+    }
+    Ok(Some(LocalReleaseBehind {
+        name: reference.branch().as_str().to_owned(),
+        remote: remote.to_owned(),
+        local: local.clone(),
+        published: published.clone(),
+    }))
+}
+
 /// The release a record of `name`, a release cut outside knives, follows:
 /// [`previous_release_for_cut`] among every release of the series but
 /// `name`, whose own refs name the commit recorded.
