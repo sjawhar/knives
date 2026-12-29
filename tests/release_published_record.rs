@@ -36513,3 +36513,74 @@ fn a_superseded_parent_loss_merged_with_a_fix_line_charge_keeps_its_loss_referen
     );
     assert_eq!(event.loss_references, [gamma.to_string()], "{event:?}");
 }
+
+#[test]
+fn a_plain_git_push_of_the_release_branch_is_the_commit_the_cut_records() {
+    // Given: W0, a cut of `feat/alpha`, pushed and recorded; B, a merge of
+    // W0 and `feat/beta` made by hand with no bookmark on it, published by a
+    // plain `git push` of B to origin's `integration` from the colocated
+    // checkout, and no jj command run after the push. Git has moved
+    // `refs/remotes/origin/integration` to B; jj's view, which only a jj
+    // command that imports Git refs updates, still has `integration` and
+    // `integration@origin` at W0. That is how oh-my-pi's `sami` release
+    // c0944ab14ded was published on 2026-12-29 (INFRA-10245).
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "{}", both(&first));
+    let w0 = publish(&lab);
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    lab.jj_work([
+        "new",
+        "-r",
+        w0.as_str(),
+        "-r",
+        "feat/beta",
+        "-m",
+        "integration, composed by hand",
+    ]);
+    let b = CommitId::new(lab.revision(lab.work_path(), "@", "commit_id"));
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let refspec = format!("{}:refs/heads/integration", b.as_str());
+    lab::git_output(
+        lab.work_path(),
+        ["push", "--quiet", "origin", refspec.as_str()],
+    );
+    assert_eq!(
+        lab::git_output(
+            lab.work_path(),
+            ["rev-parse", "refs/remotes/origin/integration"]
+        )
+        .trim(),
+        b.as_str(),
+        "fixture: Git holds the push"
+    );
+    assert_eq!(
+        (
+            commit_at(&lab, "integration"),
+            commit_at(&lab, "integration@origin")
+        ),
+        (w0.clone(), w0.clone()),
+        "fixture: jj's view has not imported the push"
+    );
+    let before = entries(&home).len();
+
+    // When: the release is cut.
+    let cut = knives_release(&lab, &home, &["cut"]);
+    let out = both(&cut);
+
+    // Then: the cut judges B, the commit Git's release branch names, and
+    // records it: no orphan gate refusal naming B as dropped work.
+    assert!(!out.contains("would be dropped"), "{out}");
+    assert_ne!(cut.status.code(), Some(3), "{out}");
+    assert_eq!(entries(&home).len(), before + 1, "{out}");
+    let event = newest_event(&home);
+    assert!(event.text.starts_with("cut integration as "), "{event:?}");
+    assert_eq!(
+        event.evidence.first(),
+        Some(&b.as_str().to_owned()),
+        "{event:?}"
+    );
+    assert!(records_carrier(&event, &w0), "{event:?}");
+}
