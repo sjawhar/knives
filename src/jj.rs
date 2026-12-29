@@ -552,6 +552,15 @@ impl Staged {
     /// remote held then. What is left is the moment between this import and
     /// the commit below.
     ///
+    /// Where the tentative merge fails while another writer moved a bookmark
+    /// the stage itself moves ([`stage_moves`]), the landing refuses, naming
+    /// that bookmark, as [`landing_moves`] would had the merge succeeded.
+    /// The merge can fail so: where that writer rewrote a commit the stage
+    /// also moved, keeping all but its committer time, the merge rebases the
+    /// rewrite as the stage rebased the original, and within the same second
+    /// that is the very commit the stage wrote, which jj-lib refuses to write
+    /// as new.
+    ///
     /// The tentative merge and every check run in the reading that replays
     /// ([`Repo::replaying`]) of the head: the copies the merge's rebase
     /// writes, and those a retention preview writes ([`Self::check_retention`]),
@@ -565,7 +574,17 @@ impl Staged {
         let staged = self.load(&self.tip, Signing::AsUser)?;
         let keeps_history = self.keeps_history(&base, &staged)?;
         let preview = head.replaying()?;
-        let tentative = Self::merged(preview, (&base, &staged), keeps_history)?;
+        let tentative = match Self::merged(preview, (&base, &staged), keeps_history) {
+            Ok(tentative) => tentative,
+            Err(error) => {
+                let moved = stage_moves(&base, &head, &staged);
+                return if moved.is_empty() {
+                    Err(error)
+                } else {
+                    Ok(Err(moved))
+                };
+            }
+        };
         let mut moved = landing_moves(&base, &head, tentative.repo());
         moved.extend(remote_moves(
             (&base, &head, tentative.repo()),
@@ -836,6 +855,29 @@ fn shown_target(target: &RefTarget) -> String {
     } else {
         "several commits".to_owned()
     }
+}
+
+/// Each local bookmark the stage itself moves (from `base` to `staged`)
+/// that another writer moved too: the head holds neither its base target
+/// nor the stage's. Merging the stage's move over the other then gives a
+/// conflict, or the stage's target over the head's, so the landing would
+/// move it and [`landing_moves`] would name it; unless the head's target
+/// already descends from the stage's, which this does not read. Read
+/// without a merge, for a merge that failed.
+fn stage_moves(base: &Repo, head: &Repo, staged: &Repo) -> Vec<Moved> {
+    jj_lib::refs::diff_named_ref_targets(
+        base.repo.view().local_bookmarks(),
+        staged.repo.view().local_bookmarks(),
+    )
+    .filter_map(|(name, (then, ours))| {
+        let now = head.repo.view().get_local_bookmark(name);
+        (now != then && now != ours).then(|| Moved::Bookmark {
+            name: name.as_str().to_owned(),
+            then: shown_target(then),
+            now: shown_target(now),
+        })
+    })
+    .collect()
 }
 
 /// Every local bookmark and workspace the tentative landing, not just the
