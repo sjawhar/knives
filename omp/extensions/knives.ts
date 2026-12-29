@@ -74,8 +74,24 @@ function modelContext(branch: readonly SessionEntry[], toolCallId: string): Mode
 
 export default function knivesExtension(pi: ExtensionAPI): void {
   const options = readOptions(undefined);
-  let sessionId: string | undefined;
-  let hooks: KnivesHooks | undefined;
+  // The hooks for the session and directory omp is in now. omp keeps this one extension instance
+  // when /new, /resume, /fork or /branch moves it to another session file, and a switch whose
+  // later step fails rolls back to the old session without another event, so each hook reads the
+  // session from its own context instead of from the last session event.
+  let bound:
+    | { readonly sessionId: string; readonly cwd: string; readonly hooks: KnivesHooks }
+    | undefined;
+  const hooksFor = (
+    ctx: ExtensionContext
+  ): { readonly sessionId: string; readonly hooks: KnivesHooks } => {
+    const sessionId = ctx.sessionManager.getSessionId();
+    if (bound?.sessionId !== sessionId || bound.cwd !== ctx.cwd)
+      bound = { sessionId, cwd: ctx.cwd, hooks: createKnivesHooks(ctx.cwd, options) };
+    return bound;
+  };
+  // The session each relevant tool call started in. A result that settles after a switch (a tool
+  // that ran past its deadline) reaches the new session, whose model never sees it.
+  const callSessions = new Map<string, string>();
 
   pi.on("resources_discover", async () => {
     if (!options.skills) return {};
@@ -83,20 +99,32 @@ export default function knivesExtension(pi: ExtensionAPI): void {
     return directory === null ? {} : { skillPaths: [directory] };
   });
 
-  // omp keeps this one extension instance when /new, /resume, /fork or /branch moves it to another
-  // session file (session_switch, session_branch), and that file has its own session id: without
-  // these, every hook after the move would speak for the session the process started with.
+  // Handling these with no session reducer registered makes omp read the whole history before
+  // each of them, so the tool hook's `getBranch()` never meets a partially read session.
   const bindSession = async (_event: unknown, ctx: ExtensionContext): Promise<void> => {
-    sessionId = ctx.sessionManager.getSessionId();
-    hooks = createKnivesHooks(ctx.cwd, options);
+    hooksFor(ctx);
   };
   pi.on("session_start", bindSession);
   pi.on("session_switch", bindSession);
   pi.on("session_branch", bindSession);
 
+  pi.on("tool_call", async (event, ctx: ExtensionContext) => {
+    if (!relevantTools.has(event.toolName)) return;
+    callSessions.set(event.toolCallId, ctx.sessionManager.getSessionId());
+    // An abandoned call leaves its entry behind, so the oldest go once the map is larger than any
+    // turn's calls.
+    for (const id of callSessions.keys()) {
+      if (callSessions.size <= 256) break;
+      callSessions.delete(id);
+    }
+  });
+
   pi.on("tool_result", async (event, ctx: ExtensionContext) => {
-    if (!relevantTools.has(event.toolName) || sessionId === undefined || hooks === undefined)
-      return;
+    if (!relevantTools.has(event.toolName)) return;
+    const origin = callSessions.get(event.toolCallId);
+    callSessions.delete(event.toolCallId);
+    const { sessionId, hooks } = hooksFor(ctx);
+    if (origin !== undefined && origin !== sessionId) return;
 
     const output = { title: "", output: "", metadata: {} };
     await hooks["tool.execute.after"](
@@ -119,8 +147,8 @@ export default function knivesExtension(pi: ExtensionAPI): void {
     return { content: [...event.content, { type: "text", text: output.output }] };
   });
 
-  pi.on("before_agent_start", async (event) => {
-    if (sessionId === undefined || hooks === undefined) return;
+  pi.on("before_agent_start", async (event, ctx: ExtensionContext) => {
+    const { sessionId, hooks } = hooksFor(ctx);
 
     // The turn's freshly built base, not `ctx.getSystemPrompt()`: that still holds the previous
     // turn's prompt with this block in it, and returning nothing publishes the base without it.
@@ -131,8 +159,8 @@ export default function knivesExtension(pi: ExtensionAPI): void {
     return { systemPrompt: system };
   });
 
-  pi.on("session.compacting", async () => {
-    if (sessionId === undefined || hooks === undefined) return;
+  pi.on("session.compacting", async (_event, ctx: ExtensionContext) => {
+    const { sessionId, hooks } = hooksFor(ctx);
     await hooks["experimental.session.compacting"]({ sessionID: sessionId }, { context: [] });
   });
 }
