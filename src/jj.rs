@@ -5039,7 +5039,7 @@ fn fetch_remotes(repo: &Path) -> Result<(), JjError> {
             &repo,
             "--ignore-working-copy",
             "--config",
-            "git.abandon-unreachable-commits=false",
+            NO_ABANDONING_IMPORT,
             "git",
             "fetch",
             "--all-remotes",
@@ -5047,6 +5047,15 @@ fn fetch_remotes(repo: &Path) -> Result<(), JjError> {
     )?;
     Ok(())
 }
+
+/// The `--config` value under which the import of Git's refs that a jj
+/// command makes abandons nothing: every jj command knives runs that can
+/// import passes it ([`import_git_refs`], [`fetch_remotes`],
+/// [`snapshot_checkout`], [`snapshot_workspace`], [`update_stale_checkout`],
+/// [`add_workspace`]). A jj command run in a colocated checkout without
+/// `--ignore-working-copy` imports first, and jj's default import abandons
+/// each commit that a ref Git deleted or moved no longer reaches.
+const NO_ABANDONING_IMPORT: &str = "git.abandon-unreachable-commits=false";
 
 /// Import Git's refs into jj's view of the colocated checkout at `repo`
 /// (`jj git import`), with jj's automatic abandonment off.
@@ -5079,7 +5088,7 @@ pub fn import_git_refs(repo: &Path) -> Result<(), JjError> {
             &path(repo),
             "--ignore-working-copy",
             "--config",
-            "git.abandon-unreachable-commits=false",
+            NO_ABANDONING_IMPORT,
             "git",
             "import",
         ],
@@ -6079,6 +6088,8 @@ pub fn add_workspace(
         [
             "--repository",
             &repo,
+            "--config",
+            NO_ABANDONING_IMPORT,
             "workspace",
             "add",
             "--name",
@@ -9888,9 +9899,20 @@ impl std::fmt::Display for WorkingCopySnapshot {
 /// before it lands the move, so the move rewrites what the working copy holds
 /// and the landing's compare-and-swap reads an edit made during the push
 /// ([`Staged::land`]). What jj warns of while it snapshots is jj's own to
-/// say, and is not read here.
+/// say, and is not read here. The import of Git's refs that the snapshot
+/// makes first abandons nothing ([`NO_ABANDONING_IMPORT`]).
 pub fn snapshot_checkout(repo: &Path) -> Result<(), JjError> {
-    let _ = command_output("jj", &["--repository", &path(repo), "util", "snapshot"])?;
+    let _ = command_output(
+        "jj",
+        &[
+            "--repository",
+            &path(repo),
+            "--config",
+            NO_ABANDONING_IMPORT,
+            "util",
+            "snapshot",
+        ],
+    )?;
     Ok(())
 }
 
@@ -9899,11 +9921,20 @@ pub fn snapshot_checkout(repo: &Path) -> Result<(), JjError> {
 ///
 /// It also resets a colocated git `HEAD`, as jj does for a working copy its
 /// own command moved. A landing commits in process and leaves the files on
-/// disk as they were ([`Landed::own_working_copy_moved`]).
+/// disk as they were ([`Landed::own_working_copy_moved`]). The import of
+/// Git's refs that the command makes first abandons nothing
+/// ([`NO_ABANDONING_IMPORT`]).
 pub fn update_stale_checkout(repo: &Path) -> Result<(), JjError> {
     let _ = command_output(
         "jj",
-        &["--repository", &path(repo), "workspace", "update-stale"],
+        &[
+            "--repository",
+            &path(repo),
+            "--config",
+            NO_ABANDONING_IMPORT,
+            "workspace",
+            "update-stale",
+        ],
     )?;
     Ok(())
 }
@@ -9921,10 +9952,22 @@ pub fn update_stale_checkout(repo: &Path) -> Result<(), JjError> {
 /// name that is not UTF-8) as a warning and still exits 0, and removing the
 /// directory would then lose what it left out. Any warning counts, not one
 /// spelling: a warning this code does not know is no proof the snapshot is
-/// whole. What jj did snapshot stays in its commit either way.
+/// whole. What jj did snapshot stays in its commit either way. The import of
+/// Git's refs that the snapshot makes first abandons nothing
+/// ([`NO_ABANDONING_IMPORT`]).
 pub fn snapshot_workspace(directory: &Path) -> Result<WorkingCopySnapshot, JjError> {
     let shown = path(directory);
-    let (_, warnings) = command_output("jj", &["--repository", &shown, "util", "snapshot"])?;
+    let (_, warnings) = command_output(
+        "jj",
+        &[
+            "--repository",
+            &shown,
+            "--config",
+            NO_ABANDONING_IMPORT,
+            "util",
+            "snapshot",
+        ],
+    )?;
     if warnings
         .lines()
         .any(|line| line.trim_start().starts_with("Warning:"))
