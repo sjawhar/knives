@@ -791,6 +791,102 @@ fn an_include_whose_release_another_writer_moves_during_its_push_moves_nothing_a
     assert!(release_parents(&lab, RELEASE).contains(&commit_at(&lab, "feat/gamma")));
 }
 
+/// A directory holding a `jj` that runs the real one and, right after the
+/// `after`th `jj git import` that succeeds, runs `script` in the work
+/// checkout, as another writer of the clone would; and the `PATH` that puts
+/// it first. The marker this returns exists once the script ran.
+fn jj_that_acts_after_imports(
+    lab: &Lab,
+    after: u32,
+    script: &str,
+) -> (tempfile::TempDir, std::ffi::OsString, PathBuf) {
+    let path = std::env::var_os("PATH").expect("PATH is set");
+    let real = std::env::split_paths(&path)
+        .map(|directory| directory.join("jj"))
+        .find(|candidate| candidate.is_file())
+        .expect("jj on PATH");
+    let shim = tempfile::tempdir().expect("create the jj shim directory");
+    let count = shim.path().join("imports");
+    let marker = shim.path().join("acted");
+    let body = format!(
+        "#!/bin/sh\n\"{real}\" \"$@\"\nstatus=$?\nif [ $status -eq 0 ]; then\n  case \" $* \" \
+         in\n    *\" git import \"*)\n      n=$(cat '{count}' 2>/dev/null || echo 0)\n      \
+         n=$((n + 1))\n      echo \"$n\" > '{count}'\n      if [ \"$n\" -eq {after} ]; then\n        \
+         ( cd '{work}' && {script} ) || exit 1\n        touch '{marker}'\n      fi\n      ;;\n  \
+         esac\nfi\nexit $status\n",
+        real = real.display(),
+        count = count.display(),
+        marker = marker.display(),
+        work = lab.work_path().display(),
+    );
+    let jj = shim.path().join("jj");
+    std::fs::write(&jj, body).expect("write the jj shim");
+    let mut permissions = std::fs::metadata(&jj).expect("read the shim").permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(&jj, permissions).expect("make the shim executable");
+    let path = std::env::join_paths(
+        std::iter::once(shim.path().to_path_buf()).chain(std::env::split_paths(&path)),
+    )
+    .expect("join PATH");
+    (shim, path, marker)
+}
+
+#[test]
+fn a_named_push_of_the_release_made_after_the_confirming_pass_read_refuses_the_include() {
+    // A verb reads Git's refs at the import that starts its confirming pass.
+    // A plain push of the release branch made after that import, by name,
+    // published the old commit while the include replaced it and recorded
+    // the new one: the edit's check of what its publish remote holds never
+    // saw the push (INFRA-10245). The landing reads Git's refs once more,
+    // just before it commits, and refuses a remote ref of a release it
+    // writes that moved since the pass read it.
+    // Given: a fork released on the fixed branch `integration`, whose
+    // recorded cut A the publish remote does not hold; a new branch beta;
+    // and a jj that, right after the third `jj git import`, pushes
+    // `integration` to origin by name: knives imports once before the verb
+    // and once under the lock before each pass, so the push lands after the
+    // confirming pass read the repository.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let home = lab::fixed_home(&lab, "integration");
+    let cut = knives_release(&lab, &home, &["cut"]);
+    assert!(cut.status.success(), "{}", text(&cut));
+    let a = commit_at(&lab, "integration");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let events = entries(&home);
+    let (_shim, path, pushed) =
+        jj_that_acts_after_imports(&lab, 3, "git push -q origin integration");
+
+    // When: beta is included.
+    let output = lab::release_command(
+        &lab,
+        &home,
+        lab::ReleaseOutput::Text,
+        &["include", "feat/beta"],
+    )
+    .env("PATH", path)
+    .output()
+    .expect("run knives release include");
+
+    // Then: the push ran and published A; the include refused, naming the
+    // remote ref that moved; the branch is still A; and no event was
+    // appended.
+    let out = text(&output);
+    assert!(pushed.exists(), "the push did not run: {out}");
+    assert_eq!(
+        git_output(
+            &lab.temp_origin(),
+            ["rev-parse", "--verify", "refs/heads/integration"]
+        ),
+        a.as_str()
+    );
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(out.contains("integration@origin"), "{out}");
+    assert!(out.contains("the fork changed while"), "{out}");
+    assert_eq!(commit_at(&lab, "integration"), a, "{out}");
+    assert_eq!(entries(&home), events, "{out}");
+}
+
 #[test]
 fn an_include_whose_replaced_release_gains_a_bookmark_during_its_push_keeps_it_and_records_nothing()
 {

@@ -1513,3 +1513,81 @@ fn a_landing_leaves_no_keep_ref_of_a_preview_it_dropped() {
         );
     }
 }
+
+#[test]
+fn a_landing_refuses_a_remote_ref_of_a_name_it_writes_that_moved_since_the_stage_read_it() {
+    // A recording verb's confirming pass checks its write against the
+    // repository as it read it. A plain `git push` of a branch the write
+    // moves, made after that read, moves only Git's remote-tracking ref,
+    // which jj's view does not hold until something imports it, so the
+    // landing committed the write against a publish remote it never saw
+    // (INFRA-10245). The landing imports Git's refs once more and refuses a
+    // remote ref of a name it moves or a release it writes that moved since
+    // the stage's base.
+    for moved in [None, Some("release/staged"), Some("outside")] {
+        // Given: `outside`, an advanced upstream, and a stage that rebases
+        // `outside` onto it and writes `release/staged` on the rebased
+        // commit, published to origin; then, but in the control, a push
+        // with Git alone of the trunk to that name on origin.
+        let lab = Lab::new();
+        lab.branch("outside", "outside.txt", "outside\n");
+        lab.advance_upstream("upstream advance\n");
+        let repo = Repo::open(&lab.work).expect("open the lab");
+        let original = repo.resolve_commit("outside").expect("outside");
+        let trunk = repo
+            .resolve_commit("main@upstream")
+            .expect("the upstream trunk");
+        drop(repo);
+        let mut stage = knives::jj::Stage::new(&lab.work);
+        stage
+            .rebase_branch_onto((&original, &trunk), (None, "test: stage a rebase"))
+            .expect("stage the rebase");
+        let rebased = stage
+            .opened()
+            .expect("read the stage")
+            .resolve_commit("outside")
+            .expect("the rebased outside");
+        let parents = [rebased];
+        knives::jj::write_release(
+            knives::jj::Writing::Staged(&mut stage),
+            &knives::jj::ReleaseWrite {
+                source: None,
+                parents: &parents,
+                measured: knives::jj::Measured::WithoutCarriers(&[]),
+                message: Some("release: staged on the rebased outside"),
+                bookmark: Some("release/staged"),
+                publish_remote: Some("origin"),
+                earlier: &[],
+                operation: "test: stage a release",
+            },
+        )
+        .expect("stage the release");
+        let staged = stage.finish().expect("a staged operation");
+        if let Some(name) = moved {
+            lab::git_output(
+                &lab.work,
+                [
+                    "push",
+                    "-q",
+                    "origin",
+                    &format!("+{}:refs/heads/{name}", trunk.as_str()),
+                ],
+            );
+        }
+
+        // When: the stage lands.
+        let landed = staged.land("test: land");
+
+        // Then: the control landed; each push refused the landing, naming
+        // the remote ref that moved.
+        match moved {
+            None => assert!(matches!(landed, Ok(Ok(_))), "control: {landed:?}"),
+            Some(name) => assert!(
+                matches!(&landed, Ok(Err(changed)) if changed
+                    .iter()
+                    .any(|change| change.line().starts_with(&format!("{name}@origin ")))),
+                "{name}: {landed:?}"
+            ),
+        }
+    }
+}
