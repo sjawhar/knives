@@ -1160,7 +1160,10 @@ pub(crate) fn run_release(
                 // commit, so it stages no operation: the second pass checks
                 // the commit and every answer again under the lock, and
                 // appends nothing where one changed while the commit's ref
-                // was pushed.
+                // was pushed. Its stage only watches the branch: just before
+                // the record, the landing reads Git's refs once more, and
+                // refuses where the branch or its remote ref moved since
+                // this pass read them ([`knives::jj::Stage::watch`]).
                 let withdrawal_events: Vec<EventDraft> = withdrawals
                     .iter()
                     .zip(&withdrawn)
@@ -1199,9 +1202,11 @@ pub(crate) fn run_release(
                     verdict
                 };
                 if matches!(recording.pass(), Pass::Build) {
+                    let mut stage = knives::jj::Stage::new(path);
+                    stage.watch(&opened, &name);
                     recording.prepare(Prepared {
                         writes: vec![(Namespace::Cuts, published.clone())],
-                        staged: None,
+                        staged: stage.finish(),
                         verdict,
                         report: Vec::new(),
                         carried: None,
@@ -6990,18 +6995,22 @@ fn record_hand_cut(
         .fact("the exit", &cut.exit());
     if matches!(recording.pass(), Pass::Build) {
         // The commit is visible already: the one operation is the name's
-        // local bookmark, where no ref of it exists.
-        let staged = if held.named {
-            None
+        // local bookmark, where no ref of it exists. Where the bookmark names
+        // the commit already, the stage only watches it: just before the
+        // record, the landing reads Git's refs once more, and refuses where
+        // the bookmark or its remote ref moved since this pass read them
+        // ([`knives::jj::Stage::watch`]).
+        let mut stage = knives::jj::Stage::new(&fork.checkout.path);
+        if held.named {
+            stage.watch(opened, name);
         } else {
-            let mut stage = knives::jj::Stage::new(&fork.checkout.path);
             knives::jj::set_bookmark(
                 knives::jj::Writing::Staged(&mut stage),
                 name,
                 commit.as_str(),
             )?;
-            stage.finish()
-        };
+        }
+        let staged = stage.finish();
         recording.prepare(Prepared {
             writes: vec![(Namespace::Cuts, commit.clone())],
             staged,

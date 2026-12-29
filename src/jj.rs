@@ -92,6 +92,12 @@ pub struct Stage {
     /// readings of the repository its landing makes again at the head
     /// ([`Staged::land`]).
     branch_move: Option<BranchMove>,
+    /// Names whose refs the landing compares with those of the stage's base
+    /// although the stage may move none of them ([`Self::watch`]).
+    watched: Vec<String>,
+    /// The reading [`Self::watch`] was given: the base of a stage that
+    /// writes nothing.
+    watch_base: Option<OperationId>,
 }
 
 impl Stage {
@@ -102,6 +108,21 @@ impl Stage {
             chain: None,
             releases: Vec::new(),
             branch_move: None,
+            watched: Vec::new(),
+            watch_base: None,
+        }
+    }
+
+    /// Have the landing compare the local bookmark `name` and its remote
+    /// refs with those of `from`, the reading the write's checks used, as it
+    /// compares each name the stage moves ([`Staged::land`]). A stage that
+    /// writes nothing still lands then: it reads Git's refs once more just
+    /// before its write is recorded, and moves and commits nothing. Where
+    /// the stage writes, its base is the reading its first write started at.
+    pub fn watch(&mut self, from: &Repo, name: &str) {
+        self.watched.push(name.to_owned());
+        if self.watch_base.is_none() {
+            self.watch_base = Some(from.repo.op_id().clone());
         }
     }
 
@@ -250,14 +271,20 @@ impl Stage {
         Ok(())
     }
 
-    /// Finish the chain, or return no landing when nothing was staged.
+    /// Finish the chain, or return no landing when nothing was staged and
+    /// nothing watched ([`Self::watch`]). A stage that only watches lands at
+    /// the reading it watched from, with nothing to write.
     pub fn finish(self) -> Option<Staged> {
-        self.chain.map(|(base, tip)| Staged {
+        let (base, tip) = self
+            .chain
+            .or_else(|| self.watch_base.map(|base| (base.clone(), base)))?;
+        Some(Staged {
             path: self.path,
             base,
             tip,
             releases: self.releases,
             branch_move: self.branch_move,
+            watched: self.watched,
         })
     }
 }
@@ -426,6 +453,8 @@ pub struct Staged {
     tip: OperationId,
     releases: Vec<ReleaseRetention>,
     branch_move: Option<BranchMove>,
+    /// Names [`Stage::watch`] was given.
+    watched: Vec<String>,
 }
 
 /// What a successful landing moved in the invoking workspace.
@@ -546,20 +575,22 @@ impl Staged {
     /// It imports Git's refs first ([`import_git_refs`]): a plain `git push`
     /// made since the confirming pass read the repository moves only Git's
     /// remote-tracking ref, which jj's view does not hold until an import.
-    /// Each remote ref of a bookmark the landing moves, or of a release the
-    /// stage writes, must still name what it named at the stage's base
-    /// ([`remote_moves`]): the write was judged against what its publish
-    /// remote held then. What is left is the moment between this import and
-    /// the commit below.
+    /// Each remote ref of a name the write touches must still name what it
+    /// named at the stage's base ([`remote_moves`]): the write was judged
+    /// against what its publish remote held then. What is left is the moment
+    /// between this import and the commit below. A stage that writes nothing
+    /// and only watches names ([`Stage::watch`]) checks those names so, and
+    /// moves and commits nothing.
     ///
-    /// Where the tentative merge fails while another writer moved a bookmark
-    /// the stage itself moves ([`stage_moves`]), the landing refuses, naming
-    /// that bookmark, as [`landing_moves`] would had the merge succeeded.
-    /// The merge can fail so: where that writer rewrote a commit the stage
-    /// also moved, keeping all but its committer time, the merge rebases the
-    /// rewrite as the stage rebased the original, and within the same second
-    /// that is the very commit the stage wrote, which jj-lib refuses to write
-    /// as new.
+    /// Where the tentative merge fails because jj-lib refuses to write as new
+    /// a commit it holds ([`wrote_an_existing_commit`]), while another writer
+    /// moved a bookmark the stage itself moves ([`stage_moves`]), the landing
+    /// refuses, naming that bookmark, as [`landing_moves`] would had the merge
+    /// succeeded. That writer's move explains the failure: where it rewrote a
+    /// commit the stage also moved, keeping all but its committer time, the
+    /// merge rebases the rewrite as the stage rebased the original, and within
+    /// the same second that is the very commit the stage wrote. Every other
+    /// failure of the merge is returned as it is.
     ///
     /// The tentative merge and every check run in the reading that replays
     /// ([`Repo::replaying`]) of the head: the copies the merge's rebase
@@ -571,13 +602,27 @@ impl Staged {
         import_git_refs(&self.path)?;
         let head = Repo::open_to_write(&self.path)?;
         let base = self.load(&self.base, Signing::AsUser)?;
+        if self.base == self.tip {
+            let moved = self.watched_moves(&base, &head);
+            return Ok(if moved.is_empty() {
+                Ok(Landed {
+                    own_working_copy_moved: false,
+                })
+            } else {
+                Err(moved)
+            });
+        }
         let staged = self.load(&self.tip, Signing::AsUser)?;
         let keeps_history = self.keeps_history(&base, &staged)?;
         let preview = head.replaying()?;
         let tentative = match Self::merged(preview, (&base, &staged), keeps_history) {
             Ok(tentative) => tentative,
             Err(error) => {
-                let moved = stage_moves(&base, &head, &staged);
+                let moved = if wrote_an_existing_commit(&error) {
+                    stage_moves(&base, &head, &staged)
+                } else {
+                    Vec::new()
+                };
                 return if moved.is_empty() {
                     Err(error)
                 } else {
@@ -587,8 +632,8 @@ impl Staged {
         };
         let mut moved = landing_moves(&base, &head, tentative.repo());
         moved.extend(remote_moves(
-            (&base, &head, tentative.repo()),
-            &self.releases,
+            (&base, &head, &staged, tentative.repo()),
+            (&self.releases, &self.watched),
         ));
         Self::check_visibility(&base, &head, &staged, &mut moved)?;
         if let Some(branch_move) = &self.branch_move {
@@ -611,6 +656,28 @@ impl Staged {
         Ok(Ok(Landed {
             own_working_copy_moved,
         }))
+    }
+
+    /// For a stage that writes nothing: each watched local bookmark
+    /// ([`Stage::watch`]) the head names otherwise than the base, and each of
+    /// their remote refs that moved ([`remote_ref_moves`]).
+    fn watched_moves(&self, base: &Repo, head: &Repo) -> Vec<Moved> {
+        let names: BTreeSet<String> = self.watched.iter().cloned().collect();
+        let mut moved: Vec<Moved> = names
+            .iter()
+            .filter_map(|name| {
+                let name = JjRefName::new(name);
+                let then = base.repo.view().get_local_bookmark(name);
+                let now = head.repo.view().get_local_bookmark(name);
+                (then != now).then(|| Moved::Bookmark {
+                    name: name.as_str().to_owned(),
+                    then: shown_target(then),
+                    now: shown_target(now),
+                })
+            })
+            .collect();
+        moved.extend(remote_ref_moves(base, head, &names));
+        moved
     }
 
     /// The stage, from `base` to `staged`, merged on `onto`, with what rests
@@ -857,6 +924,16 @@ fn shown_target(target: &RefTarget) -> String {
     }
 }
 
+/// Whether `error` is jj-lib's refusal to write as new a commit its index
+/// already holds (`CommitBuilder::write`: "Newly-created commit {id} already
+/// exists"), which jj-lib raises as a plain `BackendError::Other` and knives
+/// reads as a store error ([`native_store_error`]). The same-second landing
+/// test locks the text: `a_landing_refuses_a_branch_another_writer_rewrote_in_the_second_the_stage_moved_it`.
+fn wrote_an_existing_commit(error: &JjError) -> bool {
+    matches!(error, JjError::Open { detail, .. }
+        if detail.starts_with("Newly-created commit ") && detail.ends_with(" already exists"))
+}
+
 /// Each local bookmark the stage itself moves (from `base` to `staged`)
 /// that another writer moved too: the head holds neither its base target
 /// nor the stage's. Merging the stage's move over the other then gives a
@@ -913,22 +990,29 @@ fn landing_moves(base: &Repo, head: &Repo, landed: &MutableRepo) -> Vec<Moved> {
     moved
 }
 
-/// Each remote ref, on any remote but jj's own `git`, of a local bookmark
-/// the tentative landing moves or of a release the stage writes
-/// (`releases`), that names another commit at the head than at the stage's
-/// base. A plain `git push` of such a branch, or a fetch, made since the
-/// confirming pass read the repository moves one: the write was judged
-/// against what the remote held at the base, as a fixed release's edit
-/// judges whether its publish remote holds the commit it replaces. A change
-/// of tracking alone is no move.
+/// Each remote ref, on any remote but jj's own `git`, of a name the write
+/// touches, that names another commit at the head than at the stage's base
+/// ([`remote_ref_moves`]). The names: each local bookmark the stage itself
+/// moves (from `base` to `staged`), even one the head already names as the
+/// stage does; each the tentative landing moves (from `head` to `landed`);
+/// each release the stage writes (`releases`); and each the stage watches
+/// (`watched`, [`Stage::watch`]). A plain `git push` of such a branch, or a
+/// fetch, made since the confirming pass read the repository moves one: the
+/// write was judged against what the remote held at the base, as a fixed
+/// release's edit judges whether its publish remote holds the commit it
+/// replaces.
 fn remote_moves(
-    (base, head, landed): (&Repo, &Repo, &MutableRepo),
-    releases: &[ReleaseRetention],
+    (base, head, staged, landed): (&Repo, &Repo, &Repo, &MutableRepo),
+    (releases, watched): (&[ReleaseRetention], &[String]),
 ) -> Vec<Moved> {
     let mut names: BTreeSet<String> = jj_lib::refs::diff_named_ref_targets(
+        base.repo.view().local_bookmarks(),
+        staged.repo.view().local_bookmarks(),
+    )
+    .chain(jj_lib::refs::diff_named_ref_targets(
         head.repo.view().local_bookmarks(),
         landed.view().local_bookmarks(),
-    )
+    ))
     .map(|(name, _)| name.as_str().to_owned())
     .collect();
     names.extend(
@@ -936,6 +1020,15 @@ fn remote_moves(
             .iter()
             .filter_map(|release| release.bookmark.clone()),
     );
+    names.extend(watched.iter().cloned());
+    remote_ref_moves(base, head, &names)
+}
+
+/// Each remote ref of one of `names`, on any remote but jj's own `git`, that
+/// names another commit at `head` than at `base`. A change of tracking alone
+/// is no move. jj's `git` remote mirrors Git's local branches, which knives'
+/// own exports move.
+fn remote_ref_moves(base: &Repo, head: &Repo, names: &BTreeSet<String>) -> Vec<Moved> {
     jj_lib::refs::diff_named_remote_refs(
         base.repo.view().all_remote_bookmarks(),
         head.repo.view().all_remote_bookmarks(),
