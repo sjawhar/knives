@@ -1436,6 +1436,62 @@ fn a_jj_command_knives_runs_on_the_working_copy_hides_no_work() {
     );
 }
 
+/// A lab with `outside` and an advanced upstream, and a stage that rebases
+/// `outside` onto it, writes a release on the rebased commit, then restores
+/// `outside` to its original commit; and, with `concurrent_child`, an
+/// anonymous child of the original made while the stage waits, which the
+/// landing's preview of the stage up to the release rebases.
+fn staged_release_then_restore(concurrent_child: bool) -> (Lab, knives::jj::Staged) {
+    let lab = Lab::new();
+    lab.branch("outside", "outside.txt", "outside\n");
+    lab.advance_upstream("upstream advance\n");
+    let repo = Repo::open(&lab.work).expect("open the lab");
+    let original = repo.resolve_commit("outside").expect("outside");
+    let trunk = repo
+        .resolve_commit("main@upstream")
+        .expect("the upstream trunk");
+    drop(repo);
+    let mut stage = knives::jj::Stage::new(&lab.work);
+    stage
+        .rebase_branch_onto((&original, &trunk), (None, "test: stage a rebase"))
+        .expect("stage the rebase");
+    let moved = stage
+        .opened()
+        .expect("read the stage")
+        .resolve_commit("outside")
+        .expect("the rebased outside");
+    assert_ne!(moved, original, "fixture: the stage rebased outside");
+    let parents = [moved];
+    knives::jj::write_release(
+        knives::jj::Writing::Staged(&mut stage),
+        &knives::jj::ReleaseWrite {
+            source: None,
+            parents: &parents,
+            measured: knives::jj::Measured::WithoutCarriers(&[]),
+            message: Some("release: staged on the rebased outside"),
+            bookmark: Some("release/staged"),
+            publish_remote: None,
+            earlier: &[],
+            operation: "test: stage a release",
+        },
+    )
+    .expect("stage the release");
+    knives::jj::restore_local_bookmarks(
+        knives::jj::Writing::Staged(&mut stage),
+        &[("outside".to_owned(), original.clone())],
+        "test: restore the original outside",
+    )
+    .expect("stage the restore");
+    let staged = stage.finish().expect("a staged operation");
+    if concurrent_child {
+        lab.jj_work(["new", original.as_str(), "-m", "concurrent anonymous child"]);
+        std::fs::write(lab.work.join("concurrent.txt"), "independent work\n")
+            .expect("write the child's file");
+        lab.jj_work(["new", "main@origin"]);
+    }
+    (lab, staged)
+}
+
 #[test]
 fn a_landing_leaves_no_keep_ref_of_a_preview_it_dropped() {
     // A landing merges the stage on the current head and rebases what
@@ -1444,58 +1500,8 @@ fn a_landing_leaves_no_keep_ref_of_a_preview_it_dropped() {
     // drops. Through the repository's own store each stayed there under a
     // `refs/jj/keep/` ref (INFRA-10245).
     for concurrent_child in [false, true] {
-        // Given: `outside`, an advanced upstream, and a stage that rebases
-        // `outside` onto it, writes a release on the rebased commit, then
-        // restores `outside` to its original commit.
-        let lab = Lab::new();
-        lab.branch("outside", "outside.txt", "outside\n");
-        lab.advance_upstream("upstream advance\n");
-        let repo = Repo::open(&lab.work).expect("open the lab");
-        let original = repo.resolve_commit("outside").expect("outside");
-        let trunk = repo
-            .resolve_commit("main@upstream")
-            .expect("the upstream trunk");
-        drop(repo);
-        let mut stage = knives::jj::Stage::new(&lab.work);
-        stage
-            .rebase_branch_onto((&original, &trunk), (None, "test: stage a rebase"))
-            .expect("stage the rebase");
-        let moved = stage
-            .opened()
-            .expect("read the stage")
-            .resolve_commit("outside")
-            .expect("the rebased outside");
-        assert_ne!(moved, original, "fixture: the stage rebased outside");
-        let parents = [moved];
-        knives::jj::write_release(
-            knives::jj::Writing::Staged(&mut stage),
-            &knives::jj::ReleaseWrite {
-                source: None,
-                parents: &parents,
-                measured: knives::jj::Measured::WithoutCarriers(&[]),
-                message: Some("release: staged on the rebased outside"),
-                bookmark: Some("release/staged"),
-                publish_remote: None,
-                earlier: &[],
-                operation: "test: stage a release",
-            },
-        )
-        .expect("stage the release");
-        knives::jj::restore_local_bookmarks(
-            knives::jj::Writing::Staged(&mut stage),
-            &[("outside".to_owned(), original.clone())],
-            "test: restore the original outside",
-        )
-        .expect("stage the restore");
-        let staged = stage.finish().expect("a staged operation");
-        // And, in the second run: an anonymous child of the original, made
-        // while the stage waits.
-        if concurrent_child {
-            lab.jj_work(["new", original.as_str(), "-m", "concurrent anonymous child"]);
-            std::fs::write(lab.work.join("concurrent.txt"), "independent work\n")
-                .expect("write the child's file");
-            lab.jj_work(["new", "main@origin"]);
-        }
+        // Given: the stage, and in the second run the concurrent child.
+        let (lab, staged) = staged_release_then_restore(concurrent_child);
 
         // When: the stage lands.
         let landed = staged.land("test: land");
@@ -1514,6 +1520,49 @@ fn a_landing_leaves_no_keep_ref_of_a_preview_it_dropped() {
     }
 }
 
+/// A lab with `outside` and an advanced upstream, and a stage that rebases
+/// `outside` onto the upstream trunk, then, in a second operation, writes
+/// `release/staged` on the rebased commit, published to origin; with that
+/// trunk. The release's write starts at an operation the stage made, so its
+/// landing previews the stage up to that operation on the head.
+fn staged_rebase_then_release() -> (Lab, knives::jj::Staged, CommitId) {
+    let lab = Lab::new();
+    lab.branch("outside", "outside.txt", "outside\n");
+    lab.advance_upstream("upstream advance\n");
+    let repo = Repo::open(&lab.work).expect("open the lab");
+    let original = repo.resolve_commit("outside").expect("outside");
+    let trunk = repo
+        .resolve_commit("main@upstream")
+        .expect("the upstream trunk");
+    drop(repo);
+    let mut stage = knives::jj::Stage::new(&lab.work);
+    stage
+        .rebase_branch_onto((&original, &trunk), (None, "test: stage a rebase"))
+        .expect("stage the rebase");
+    let rebased = stage
+        .opened()
+        .expect("read the stage")
+        .resolve_commit("outside")
+        .expect("the rebased outside");
+    let parents = [rebased];
+    knives::jj::write_release(
+        knives::jj::Writing::Staged(&mut stage),
+        &knives::jj::ReleaseWrite {
+            source: None,
+            parents: &parents,
+            measured: knives::jj::Measured::WithoutCarriers(&[]),
+            message: Some("release: staged on the rebased outside"),
+            bookmark: Some("release/staged"),
+            publish_remote: Some("origin"),
+            earlier: &[],
+            operation: "test: stage a release",
+        },
+    )
+    .expect("stage the release");
+    let staged = stage.finish().expect("a staged operation");
+    (lab, staged, trunk)
+}
+
 #[test]
 fn a_landing_refuses_a_remote_ref_of_a_name_it_writes_that_moved_since_the_stage_read_it() {
     // A recording verb's confirming pass checks its write against the
@@ -1525,44 +1574,9 @@ fn a_landing_refuses_a_remote_ref_of_a_name_it_writes_that_moved_since_the_stage
     // remote ref of a name it moves or a release it writes that moved since
     // the stage's base.
     for moved in [None, Some("release/staged"), Some("outside")] {
-        // Given: `outside`, an advanced upstream, and a stage that rebases
-        // `outside` onto it and writes `release/staged` on the rebased
-        // commit, published to origin; then, but in the control, a push
-        // with Git alone of the trunk to that name on origin.
-        let lab = Lab::new();
-        lab.branch("outside", "outside.txt", "outside\n");
-        lab.advance_upstream("upstream advance\n");
-        let repo = Repo::open(&lab.work).expect("open the lab");
-        let original = repo.resolve_commit("outside").expect("outside");
-        let trunk = repo
-            .resolve_commit("main@upstream")
-            .expect("the upstream trunk");
-        drop(repo);
-        let mut stage = knives::jj::Stage::new(&lab.work);
-        stage
-            .rebase_branch_onto((&original, &trunk), (None, "test: stage a rebase"))
-            .expect("stage the rebase");
-        let rebased = stage
-            .opened()
-            .expect("read the stage")
-            .resolve_commit("outside")
-            .expect("the rebased outside");
-        let parents = [rebased];
-        knives::jj::write_release(
-            knives::jj::Writing::Staged(&mut stage),
-            &knives::jj::ReleaseWrite {
-                source: None,
-                parents: &parents,
-                measured: knives::jj::Measured::WithoutCarriers(&[]),
-                message: Some("release: staged on the rebased outside"),
-                bookmark: Some("release/staged"),
-                publish_remote: Some("origin"),
-                earlier: &[],
-                operation: "test: stage a release",
-            },
-        )
-        .expect("stage the release");
-        let staged = stage.finish().expect("a staged operation");
+        // Given: the stage; then, but in the control, a push with Git alone
+        // of the trunk to that name on origin.
+        let (lab, staged, trunk) = staged_rebase_then_release();
         if let Some(name) = moved {
             lab::git_output(
                 &lab.work,
@@ -1589,5 +1603,108 @@ fn a_landing_refuses_a_remote_ref_of_a_name_it_writes_that_moved_since_the_stage
                 "{name}: {landed:?}"
             ),
         }
+    }
+}
+
+/// The names of the entries of `directory`.
+fn entries_of(directory: &std::path::Path) -> BTreeSet<String> {
+    std::fs::read_dir(directory)
+        .expect("list the directory")
+        .map(|entry| {
+            entry
+                .expect("read an entry")
+                .file_name()
+                .into_string()
+                .expect("a UTF-8 name")
+        })
+        .collect()
+}
+
+#[test]
+fn a_landing_records_no_operation_of_its_retention_preview() {
+    // A landing previews the stage up to each release write's operation on
+    // the head, to check what that write keeps and hides. The preview's
+    // commits go to a scratch store, but its operation, view and index link
+    // went to the repository's: an operation jj lists nowhere, and, when the
+    // preview rebased a commit, a view naming a commit no store holds, so
+    // `jj --at-operation` on it failed (INFRA-10245 review). The reading
+    // that replays writes operations, views and indexes to scratch stores
+    // too.
+    for concurrent_child in [true, false] {
+        // Given: a stage whose release is written at an operation it made,
+        // and in the second run a child the preview rebases.
+        let (lab, staged) = staged_release_then_restore(concurrent_child);
+        let store = lab.work.join(".jj/repo");
+        let operations = store.join("op_store/operations");
+        let views = store.join("op_store/views");
+        let links = store.join("index/op_links");
+        let before = (
+            entries_of(&operations),
+            entries_of(&views),
+            entries_of(&links),
+        );
+
+        // When: it lands.
+        let landed = staged.land("test: land");
+
+        // Then: it landed, and each operation and index link the
+        // repository gained loads, and is of an operation the operation log
+        // lists.
+        assert!(
+            matches!(landed, Ok(Ok(_))),
+            "concurrent child {concurrent_child}: {landed:?}"
+        );
+        let gained = |directory: &std::path::Path, then: &BTreeSet<String>| {
+            entries_of(directory)
+                .difference(then)
+                .filter(|name| !name.starts_with('.') && !name.contains(".tmp"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let new_operations = gained(&operations, &before.0);
+        let new_views = gained(&views, &before.1);
+        let new_links = gained(&links, &before.2);
+        for operation in &new_operations {
+            let at = Command::new("jj")
+                .args([
+                    "--ignore-working-copy",
+                    "--at-operation",
+                    operation,
+                    "log",
+                    "--no-graph",
+                    "-r",
+                    "heads(all())",
+                    "-T",
+                    "commit_id",
+                ])
+                .current_dir(&lab.work)
+                .output()
+                .expect("run jj log");
+            assert!(
+                at.status.success(),
+                "concurrent child {concurrent_child}: jj --at-operation {operation}: {}",
+                String::from_utf8_lossy(&at.stderr)
+            );
+        }
+        let listed: BTreeSet<String> = operation_ids(&lab.work).into_iter().collect();
+        for operation in &new_operations {
+            assert!(
+                listed.contains(operation),
+                "concurrent child {concurrent_child}: operation {operation} is in no operation \
+                 log: {new_operations:?}"
+            );
+        }
+        for link in &new_links {
+            assert!(
+                listed.contains(link),
+                "concurrent child {concurrent_child}: index link {link} is of no listed \
+                 operation: {new_links:?}"
+            );
+        }
+        assert!(
+            new_views.len() <= new_operations.len(),
+            "concurrent child {concurrent_child}: views {new_views:?} for operations \
+             {new_operations:?}"
+        );
     }
 }
