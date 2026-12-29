@@ -5106,6 +5106,15 @@ const NO_ABANDONING_IMPORT: &str = "git.abandon-unreachable-commits=false";
 /// leave the workspace whose working copy moved stale. So the import runs
 /// with `git.abandon-unreachable-commits=false`: it moves refs and adds the
 /// commits they name, and abandons and rewrites nothing.
+///
+/// A jj command also starts a new empty commit on top of its workspace's
+/// working copy when its write leaves that commit immutable (jj-cli,
+/// `finish_transaction_locked`), as an imported tag on it does under jj's
+/// default `immutable_heads()`, which holds every tag. So the import runs
+/// with `--ignore-immutable`, under which only the root commit is
+/// immutable; it rewrites nothing, so the flag changes nothing else. The
+/// user's next jj command that snapshots still starts that commit, as jj
+/// does for every immutable working copy.
 pub fn import_git_refs(repo: &Path) -> Result<(), JjError> {
     let _ = command(
         "jj",
@@ -5113,6 +5122,7 @@ pub fn import_git_refs(repo: &Path) -> Result<(), JjError> {
             "--repository",
             &path(repo),
             "--ignore-working-copy",
+            "--ignore-immutable",
             "--config",
             NO_ABANDONING_IMPORT,
             "git",
