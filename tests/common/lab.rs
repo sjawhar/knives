@@ -2581,3 +2581,45 @@ fn files_under(directory: &Path) -> Vec<String> {
     files.sort();
     files
 }
+
+/// The message of the one commit a recording verb writes to probe the
+/// commit store before it reads anything, which no operation holds.
+pub const STORE_PROBE_MESSAGE: &str = "knives: check that the commit store takes a write";
+
+/// Each `refs/jj/keep/*` ref of the colocated checkout at `checkout` whose
+/// commit jj does not hold, by its commit id and subject, other than the
+/// commit-store probe ([`STORE_PROBE_MESSAGE`]): commits written in a
+/// transaction that was dropped, which no operation and no index holds.
+pub fn keep_refs_jj_does_not_hold(checkout: &Path) -> Vec<(String, String)> {
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(checkout)
+            .output()
+            .expect("run git");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    git(&["for-each-ref", "--format=%(objectname)", "refs/jj/keep"])
+        .lines()
+        .filter_map(|id| {
+            let subject = git(&["log", "-1", "--format=%s", id]);
+            let held = Command::new("jj")
+                .args([
+                    "--ignore-working-copy",
+                    "log",
+                    "--no-graph",
+                    "-T",
+                    "commit_id",
+                    "-r",
+                    id,
+                ])
+                .current_dir(checkout)
+                .output()
+                .expect("run jj")
+                .status
+                .success();
+            (!held && subject != STORE_PROBE_MESSAGE).then(|| (id.to_owned(), subject))
+        })
+        .collect()
+}

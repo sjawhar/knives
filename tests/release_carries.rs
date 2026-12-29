@@ -592,6 +592,61 @@ fn release_carries_answers_merged_then_edited_for_an_ancestor_a_hand_resolution_
     }
 }
 
+#[test]
+fn release_carries_answers_merged_then_edited_and_leaves_the_repository_as_it_found_it() {
+    // A merged-then-edited verdict reads each commit since the branch by its
+    // own change: its tree against the automatic merge of its parents, a
+    // merge that a store that writes through to the repository keeps as Git
+    // objects (INFRA-10245). Given: two branches, and a merge of them made
+    // with Git that keeps only the first's tree, so no tool ever wrote their
+    // automatic merge.
+    let lab = Lab::new();
+    lab.branch("feat/a", "a.txt", "a\n");
+    lab.branch("feat/b", "b.txt", "b\n");
+    let (home, _consumer) = release_test_home(&lab);
+    let (a, b) = (commit_at(&lab, "feat/a"), commit_at(&lab, "feat/b"));
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&lab.work)
+            .output()
+            .expect("run git");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    let tree = git(&["rev-parse", &format!("{}^{{tree}}", a.as_str())]);
+    let merge = git(&[
+        "-c",
+        "user.name=Lab",
+        "-c",
+        "user.email=lab@example.com",
+        "commit-tree",
+        &tree,
+        "-p",
+        a.as_str(),
+        "-p",
+        b.as_str(),
+        "-m",
+        "merge, b dropped",
+    ]);
+    git(&["branch", "merged", &merge]);
+    lab.jj_work(["git", "import"]);
+    let before = lab::repository(&lab.work);
+
+    // When: carries asks the merge about `feat/b`.
+    let output = knives_release(&lab, &home, &["members", &merge, "--carries", "feat/b"]);
+    let said = text(&output);
+
+    // Then: it answered merged-then-edited, and the repository holds every
+    // ref, object, metadata file and lock it held before, and no other.
+    assert!(said.contains("merged-then-edited "), "{said}");
+    assert_eq!(
+        lab::repository(&lab.work),
+        before,
+        "a merged-then-edited reading changed the repository: {said}"
+    );
+}
+
 /// The branch the release-resolution tests ask about.
 const MEMBER: &str = "feat/member";
 /// The release that the tests of the own-lines reading cut and ask about.

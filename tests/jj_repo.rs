@@ -1279,3 +1279,47 @@ fn a_staged_release_can_expose_a_parent_that_was_already_hidden_at_its_base() {
     assert_eq!(lab::commit_at(&lab, "release/staged"), written.commit);
     assert!(lab::is_visible(&lab, &alpha));
 }
+
+#[test]
+fn measuring_a_resolution_writes_nothing_to_the_repository() {
+    // A cut or an edit measures a fix by hand against a fresh merge of its
+    // parents, then replays the fix's change onto the cut, each in a
+    // transaction it drops. Through the repository's own store, each commit
+    // those transactions wrote stayed there under a `refs/jj/keep/` ref
+    // (INFRA-10245).
+    // Given: two branches, and a merge of them made by hand that adds a file
+    // of its own.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let alpha = lab::commit_at(&lab, "feat/alpha");
+    let beta = lab::commit_at(&lab, "feat/beta");
+    lab.jj_work(["new", alpha.as_str(), beta.as_str(), "-m", "resolution"]);
+    std::fs::write(lab.work.join("fix.txt"), "fixed by hand\n").expect("write the fix");
+    let resolution =
+        CommitId::new(lab.jj_work_output(["log", "--no-graph", "-r", "@", "-T", "commit_id"]));
+    lab.jj_work(["new", "main@origin"]);
+    let before = lab::repository(&lab.work);
+
+    // When: the fix is measured against the merge of both branches, onto
+    // alpha alone.
+    let repo = Repo::open(&lab.work).expect("open the lab");
+    let parents = [alpha.clone(), beta];
+    let uncarried = repo
+        .uncarried_resolution_paths(
+            knives::jj::ResolutionBaseline::Automerge(&parents),
+            &resolution,
+            &alpha,
+        )
+        .expect("measure the fix");
+    drop(repo);
+
+    // Then: alpha does not carry the fix, and the repository holds every
+    // ref, object, metadata file and lock it held before, and no other.
+    assert!(uncarried.contains(&"fix.txt".to_owned()), "{uncarried:?}");
+    assert_eq!(
+        lab::repository(&lab.work),
+        before,
+        "measuring a resolution changed the repository"
+    );
+}

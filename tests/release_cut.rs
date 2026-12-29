@@ -6170,3 +6170,62 @@ fn a_cut_whose_commit_store_takes_no_write_fails_before_it_reads_a_member() {
     assert!(cut.status.success(), "{out}");
     assert!(!not_cut(&lab), "{out}");
 }
+
+#[test]
+fn a_cut_and_an_edit_leave_no_keep_ref_of_a_candidate_they_dropped() {
+    // A cut audits a candidate built in a transaction it drops, and an edit
+    // does the same; each then writes the release again in a transaction it
+    // commits. jj's Git backend keeps a `refs/jj/keep/` ref for every commit
+    // written through it, so each dropped candidate stayed in the repository
+    // under a ref no operation names (INFRA-10245).
+    // Given: two branches.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = release_test_home(&lab);
+
+    // When: the first release is cut, then a third branch is included.
+    let cut = knives_release(&lab, &home, &["cut", "release/2026-08-04"]);
+    let after_cut = lab::keep_refs_jj_does_not_hold(&lab.work);
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    let include = knives_release(&lab, &home, &["include", "feat/gamma"]);
+    let after_include = lab::keep_refs_jj_does_not_hold(&lab.work);
+
+    // Then: both wrote, and every keep ref names a commit jj holds, or the
+    // commit-store probe.
+    assert!(cut.status.success(), "{}", both_streams(&cut));
+    assert!(include.status.success(), "{}", both_streams(&include));
+    assert!(
+        after_cut.is_empty() && after_include.is_empty(),
+        "keep refs of dropped commits: after the cut {after_cut:?}, after the include \
+         {after_include:?}"
+    );
+}
+
+#[test]
+fn checks_of_a_fix_by_hand_leave_no_keep_ref_of_a_commit_they_dropped() {
+    // An adopt measures a fix by hand against a fresh merge of the release's
+    // parents, and each later edit and cut checks that what it writes still
+    // holds the fix: each builds that merge, and replays the fix onto what it
+    // checks, in a transaction it drops (INFRA-10245).
+    // Given: a release whose conflict in `f` was resolved by hand and adopted.
+    let (lab, home) = lab::adopted_release(lab::Resolution::DVersion);
+    let after_adopt = lab::keep_refs_jj_does_not_hold(&lab.work);
+
+    // When: another branch is included, and the next release is cut.
+    lab.branch("feat/z", "z.txt", "z\n");
+    let include = knives_release(&lab, &home, &["include", "feat/z"]);
+    let after_include = lab::keep_refs_jj_does_not_hold(&lab.work);
+    let cut = knives_release(&lab, &home, &["cut", "release/2026-08-05"]);
+    let after_cut = lab::keep_refs_jj_does_not_hold(&lab.work);
+
+    // Then: both wrote, and every keep ref names a commit jj holds, or the
+    // commit-store probe.
+    assert!(include.status.success(), "{}", both_streams(&include));
+    assert!(cut.status.success(), "{}", both_streams(&cut));
+    assert!(
+        after_adopt.is_empty() && after_include.is_empty() && after_cut.is_empty(),
+        "keep refs of dropped commits: after the adopt {after_adopt:?}, after the include \
+         {after_include:?}, after the cut {after_cut:?}"
+    );
+}
