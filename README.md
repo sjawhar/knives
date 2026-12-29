@@ -80,7 +80,10 @@ to the repository: the landed probe of `knives status`, and `knives release memb
 `--census`, replay commits in a scratch Git store under the system's temporary directory, which
 borrows the repository's objects and is removed when the command ends (a killed command leaves it
 there, named `knives-replay-*`). They add no ref, object, commit-metadata file or lock file, and
-they answer while a stale lock stands.
+they answer while a stale lock stands. A cut or an edit builds the candidate it audits in such a
+store too, and so does each check of a fix by hand (the fresh merge it is measured against, and its
+replay onto what is checked): of the verb's commits, the repository gains only the store probe and
+the commits the verb records.
 
 ## What it remembers
 
