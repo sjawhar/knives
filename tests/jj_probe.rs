@@ -1,10 +1,12 @@
 //! `probe_landed`: whether a branch's content reached the trunk, ancestry aside.
 //!
 //! A squash merge lands content ancestry cannot see. The probe replays the
-//! branch onto the trunk in scratch commits no operation ever records, writes nothing
-//! to the shared op log, never abandons a commit it did not create, forks and
-//! probes against the configured trunk, and answers the same from many threads
-//! as from one.
+//! branch onto the trunk in scratch commits no operation ever records and no
+//! store of the repository holds, writes nothing to the shared op log, never
+//! abandons a commit it did not create, forks and probes against the
+//! configured trunk, and answers the same from many threads as from one. How
+//! many commits a replay writes is read in its scratch store, by the unit
+//! tests of `replay_range` in `src/jj.rs`.
 
 #![allow(
     clippy::expect_used,
@@ -23,9 +25,8 @@ use lab::{Lab, extend_branch, operation_ids};
 use std::path::Path;
 use std::process::Command;
 
-/// Every commit object in a colocated checkout's git store, reachable or not.
-/// A probe's replay runs in a transaction it drops, so no operation records
-/// the commits it wrote, but their objects stay: this counts what it replayed.
+/// Every commit object in a colocated checkout's git store, reachable or not:
+/// a probe's replay adds none of them.
 fn stored_commits(checkout: &Path) -> usize {
     let output = Command::new("git")
         .args([
@@ -337,14 +338,7 @@ fn the_probe_never_abandons_a_commit_it_did_not_create() {
 }
 
 #[test]
-fn a_branch_that_conflicts_at_its_first_commit_is_judged_without_replaying_the_rest() {
-    // Replaying a commit onto a conflicted parent carries the parent's conflict
-    // forward with this commit's change added to it, so down a long branch whose
-    // first replay conflicts the unresolved conflict can grow, and the later
-    // replays then cost far more than the first: on a 1,328-commit branch forked
-    // 31,332 commits behind the trunk, a `knives status` that replayed the whole
-    // range was still running when it was killed at 900 s. The first conflict
-    // already decides the verdict, so nothing past it is replayed.
+fn a_long_branch_that_conflicts_at_its_first_commit_reads_conflicted() {
     // Given: upstream adds a file, and a twelve-commit branch writes its own
     // version of it in every commit
     let lab = Lab::new();
@@ -359,12 +353,12 @@ fn a_branch_that_conflicts_at_its_first_commit_is_judged_without_replaying_the_r
     let outcome = probe_landed(&lab.work, &BranchName::new("feat/long"), "main@upstream")
         .expect("probe landed");
 
-    // Then: it conflicts, and only the commit that conflicted was replayed
+    // Then: it conflicts, and the repository's store holds no replay
     assert_eq!(outcome, RebaseOutcome::Conflicted);
     assert_eq!(
-        stored_commits(&lab.work) - before,
-        1,
-        "the probe replayed past the first conflict"
+        stored_commits(&lab.work),
+        before,
+        "the probe wrote its replays to the repository"
     );
 }
 
@@ -384,12 +378,13 @@ fn a_conflict_after_clean_commits_still_conflicts() {
     let outcome = probe_landed(&lab.work, &BranchName::new("feat/late"), "main@upstream")
         .expect("probe landed");
 
-    // Then: the late conflict decides it, and the replay stopped there
+    // Then: the late conflict decides it, and the repository's store holds
+    // no replay
     assert_eq!(outcome, RebaseOutcome::Conflicted);
     assert_eq!(
-        stored_commits(&lab.work) - before,
-        3,
-        "the probe replayed past the conflicting third commit"
+        stored_commits(&lab.work),
+        before,
+        "the probe wrote its replays to the repository"
     );
 }
 

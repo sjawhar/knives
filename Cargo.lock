@@ -1863,9 +1863,11 @@ name = "knives"
 version = "7.7.1"
 dependencies = [
  "anyhow",
+ "async-trait",
  "clap",
  "ctor",
  "dtor",
+ "futures",
  "futures-core",
  "insta",
  "jiff 0.2.35",

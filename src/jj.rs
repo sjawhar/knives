@@ -2,6 +2,7 @@ mod edit;
 #[path = "jj_placement.rs"]
 mod placement;
 mod process_limit;
+mod scratch;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -1712,15 +1713,31 @@ impl Repo {
         Self::load(path, Signing::AsUser, None)
     }
 
+    /// Open the repository at its head operation to replay commits that are
+    /// dropped: [`Self::open`], except that every object a replay writes goes
+    /// to a scratch store of its own ([`scratch::ScratchBackend`]), removed
+    /// with the reading, so that the repository gains no ref, object,
+    /// commit-metadata file or ref lock from it.
+    fn open_to_replay(path: &Path) -> Result<Self, JjError> {
+        Self::load_from(path, &Self::replay_loader(path)?, None)
+    }
+
     fn load(path: &Path, signing: Signing, at: Option<&Operation>) -> Result<Self, JjError> {
+        Self::load_from(path, &Self::loader(path, signing)?, at)
+    }
+
+    fn load_from(
+        path: &Path,
+        loader: &RepoLoader,
+        at: Option<&Operation>,
+    ) -> Result<Self, JjError> {
         let open_error = |detail: String| JjError::Open {
             path: path.display().to_string(),
             detail,
         };
-        let loader = Self::loader(path, signing)?;
         let operation = at
             .cloned()
-            .map_or_else(|| Self::head_operation(path, &loader), Ok)
+            .map_or_else(|| Self::head_operation(path, loader), Ok)
             .map_err(|error| native_open_error(&path.display(), &error, loader.store()))?;
         let repo =
             block_on(loader.load_at(&operation)).map_err(|error| open_error(error.to_string()))?;
@@ -1764,8 +1781,31 @@ impl Repo {
     }
 
     fn loader(path: &Path, signing: Signing) -> Result<RepoLoader, JjError> {
+        Self::loader_with(path, signing, &default_backend_factories())
+    }
+
+    /// [`Self::loader`] for a reading that replays: its store is a
+    /// [`scratch::ScratchBackend`], and nothing it writes is signed.
+    fn replay_loader(path: &Path) -> Result<RepoLoader, JjError> {
+        let mut factories = default_backend_factories();
+        factories.add_backend(
+            GitBackend::NAME,
+            Box::new(|settings, store_path| {
+                Ok(Box::new(scratch::ScratchBackend::load(
+                    settings, store_path,
+                )?))
+            }),
+        );
+        Self::loader_with(path, Signing::Off, &factories)
+    }
+
+    fn loader_with(
+        path: &Path,
+        signing: Signing,
+        factories: &jj_lib::store_factories::StoreFactories,
+    ) -> Result<RepoLoader, JjError> {
         let settings = repo_settings(path, signing)?;
-        default_backend_factories()
+        factories
             .load_repo(&settings, &path.join(".jj/repo"))
             .map_err(|error| JjError::Open {
                 path: path.display().to_string(),
@@ -5104,9 +5144,10 @@ fn ls_remote_args<'a>(remote_url: &'a str, patterns: &[&'a str]) -> Vec<&'a str>
 
 /// Replays a branch onto `onto` as a dropped-transaction read.
 ///
-/// No operation records it and no bookmark of the repository's own moves. Each
-/// replay does stay in the commit store, under the internal ref jj gives every
-/// commit it writes, until a `jj util gc` collects what no head reaches.
+/// No operation records it and no bookmark of the repository's own moves.
+/// The replay writes its commits, trees and files to a scratch store
+/// ([`Repo::open_to_replay`]), so the repository gains no ref, object,
+/// commit-metadata file or ref lock from it.
 pub fn probe_landed(
     repo: &Path,
     branch: &BranchName,
@@ -5687,17 +5728,17 @@ fn tree_holds(tree: &MergedTree, path: &str) -> Result<bool, JjError> {
 
 /// Replays `base..revision` onto a target and classifies the resulting content.
 ///
-/// A read, not a mutation, in the same dropped-transaction style as
-/// [`Repo::uncarried_resolution_paths`]. Each commit is placed where `jj
-/// duplicate -r <range> -d <onto>` puts it, by the rewrite that command runs
-/// (see [`replay_range`]).
+/// A read, not a mutation: the replay runs in a transaction that is dropped,
+/// on a reading whose writes go to a scratch store ([`Repo::open_to_replay`]).
+/// Each commit is placed where `jj duplicate -r <range> -d <onto>` puts it,
+/// by the rewrite that command runs (see [`replay_range`]).
 pub fn probe_revision(
     repo: &Path,
     base: &str,
     revision: &str,
     onto: &str,
 ) -> Result<RebaseOutcome, JjError> {
-    let repo = Repo::open(repo)?;
+    let repo = Repo::open_to_replay(repo)?;
     let base = repo.commit(base)?;
     let revision = repo.commit(revision)?;
     let onto = repo.commit(onto)?;
@@ -11552,6 +11593,114 @@ esac
             super::uncarried_change(&mut tx, (base, &resolution), &target)
                 .expect("compare the nested resolution with the target")
                 .contains(&"d/child".to_owned())
+        );
+    }
+
+    /// A colocated repository whose trunk `main` and branch `side` fork from
+    /// one commit: `main` gains a commit holding the `trunk` files, and
+    /// `side` gains one commit for each of the `branch` files, in order. The
+    /// directory, `main`'s commit and `side`'s tip.
+    fn replay_fixture(
+        trunk: &[(&str, &str)],
+        branch: &[(&str, &str)],
+    ) -> (tempfile::TempDir, String, String) {
+        let directory = tempfile::tempdir().expect("create repository");
+        let git = |args: &[&str]| graph_fixture_git(directory.path(), args);
+        let write = |file: &str, text: &str| {
+            fs::write(directory.path().join(file), text).expect("write fixture file");
+            git(&["add", file]);
+        };
+        git(&["init", "-q", "--initial-branch=main"]);
+        git(&["config", "user.name", "Proof"]);
+        git(&["config", "user.email", "proof@example.test"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        write("README.md", "seed\n");
+        git(&["commit", "-qm", "seed"]);
+        git(&["branch", "side"]);
+        for (file, text) in trunk {
+            write(file, text);
+        }
+        git(&["commit", "-qm", "trunk"]);
+        let main = git(&["rev-parse", "HEAD"]);
+        git(&["checkout", "-q", "side"]);
+        for (file, text) in branch {
+            write(file, text);
+            git(&["commit", "-qm", file]);
+        }
+        let side = git(&["rev-parse", "HEAD"]);
+        let init = std::process::Command::new("jj")
+            .args(["git", "init", "--colocate"])
+            .current_dir(directory.path())
+            .output()
+            .expect("initialize jj");
+        assert!(init.status.success(), "{init:?}");
+        (directory, main, side)
+    }
+
+    /// What replaying `side`'s commits onto `main` gives, and how many
+    /// commits the replay wrote, as its scratch store counts them.
+    fn replayed(directory: &Path, main: &str, side: &str) -> (super::RebaseOutcome, usize) {
+        use jj_lib::repo::Repo as _;
+
+        let repo = super::Repo::open_to_replay(directory).expect("open to replay");
+        let main = repo.commit(main).expect("read main");
+        let side = repo.commit(side).expect("read side");
+        let targets = repo
+            .range_newest_first(std::slice::from_ref(main.id()), side.id())
+            .expect("read the range");
+        let mut tx = repo.repo.start_transaction();
+        let outcome = super::replay_range(tx.repo_mut(), &targets, main.id()).expect("replay");
+        let written = tx
+            .repo()
+            .store()
+            .backend_impl::<super::scratch::ScratchBackend>()
+            .expect("a replay's store")
+            .written_commits();
+        (outcome, written)
+    }
+
+    #[test]
+    fn a_replay_that_conflicts_at_its_first_commit_writes_no_other() {
+        // Replaying a commit onto a conflicted parent carries the parent's
+        // conflict forward with this commit's change added to it, so down a
+        // long branch whose first replay conflicts the unresolved conflict can
+        // grow, and the later replays then cost far more than the first: on a
+        // 1,328-commit branch forked 31,332 commits behind the trunk, a
+        // `knives status` that replayed the whole range was still running
+        // when it was killed at 900 s. The first conflict already decides the
+        // verdict, so nothing past it is replayed.
+        let branch: Vec<(&str, String)> = (0..12)
+            .map(|index| ("shared.txt", format!("ours {index}\n")))
+            .collect();
+        let branch: Vec<(&str, &str)> = branch
+            .iter()
+            .map(|(file, text)| (*file, text.as_str()))
+            .collect();
+        let (directory, main, side) = replay_fixture(&[("shared.txt", "upstream\n")], &branch);
+
+        assert_eq!(
+            replayed(directory.path(), &main, &side),
+            (super::RebaseOutcome::Conflicted, 1),
+            "the replay went past the first conflict"
+        );
+    }
+
+    #[test]
+    fn a_replay_stops_at_a_conflict_after_clean_commits() {
+        let (directory, main, side) = replay_fixture(
+            &[("shared.txt", "upstream\n")],
+            &[
+                ("first.txt", "first\n"),
+                ("second.txt", "second\n"),
+                ("shared.txt", "ours\n"),
+                ("fourth.txt", "fourth\n"),
+            ],
+        );
+
+        assert_eq!(
+            replayed(directory.path(), &main, &side),
+            (super::RebaseOutcome::Conflicted, 3),
+            "the replay went past the conflicting third commit"
         );
     }
 
