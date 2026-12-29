@@ -2587,10 +2587,13 @@ fn files_under(directory: &Path) -> Vec<String> {
 pub const STORE_PROBE_MESSAGE: &str = "knives: check that the commit store takes a write";
 
 /// Each `refs/jj/keep/*` ref of the colocated checkout at `checkout` whose
-/// commit jj does not hold, by its commit id and subject, other than the
-/// commit-store probe ([`STORE_PROBE_MESSAGE`]): commits written in a
-/// transaction that was dropped, which no operation and no index holds.
-pub fn keep_refs_jj_does_not_hold(checkout: &Path) -> Vec<(String, String)> {
+/// commit nothing else holds, by its commit id and subject: jj does not
+/// hold it, no other Git ref reaches it (a published write's root under
+/// `refs/knives/` reaches that write and its parents), and it is not the
+/// commit-store probe ([`STORE_PROBE_MESSAGE`]). These are commits written
+/// in a transaction that was dropped, or in a stage that never landed,
+/// which no operation, no index and no ref holds.
+pub fn keep_refs_of_dropped_commits(checkout: &Path) -> Vec<(String, String)> {
     let git = |args: &[&str]| {
         let output = Command::new("git")
             .args(args)
@@ -2600,8 +2603,14 @@ pub fn keep_refs_jj_does_not_hold(checkout: &Path) -> Vec<(String, String)> {
         assert!(output.status.success(), "git {args:?}: {output:?}");
         String::from_utf8_lossy(&output.stdout).trim().to_owned()
     };
+    let named: std::collections::BTreeSet<String> =
+        git(&["rev-list", "--exclude=refs/jj/keep/*", "--all"])
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
     git(&["for-each-ref", "--format=%(objectname)", "refs/jj/keep"])
         .lines()
+        .filter(|id| !named.contains(*id))
         .filter_map(|id| {
             let subject = git(&["log", "-1", "--format=%s", id]);
             let held = Command::new("jj")

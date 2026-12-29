@@ -6186,10 +6186,10 @@ fn a_cut_and_an_edit_leave_no_keep_ref_of_a_candidate_they_dropped() {
 
     // When: the first release is cut, then a third branch is included.
     let cut = knives_release(&lab, &home, &["cut", "release/2026-08-04"]);
-    let after_cut = lab::keep_refs_jj_does_not_hold(&lab.work);
+    let after_cut = lab::keep_refs_of_dropped_commits(&lab.work);
     lab.branch("feat/gamma", "gamma.txt", "gamma\n");
     let include = knives_release(&lab, &home, &["include", "feat/gamma"]);
-    let after_include = lab::keep_refs_jj_does_not_hold(&lab.work);
+    let after_include = lab::keep_refs_of_dropped_commits(&lab.work);
 
     // Then: both wrote, and every keep ref names a commit jj holds, or the
     // commit-store probe.
@@ -6210,14 +6210,14 @@ fn checks_of_a_fix_by_hand_leave_no_keep_ref_of_a_commit_they_dropped() {
     // checks, in a transaction it drops (INFRA-10245).
     // Given: a release whose conflict in `f` was resolved by hand and adopted.
     let (lab, home) = lab::adopted_release(lab::Resolution::DVersion);
-    let after_adopt = lab::keep_refs_jj_does_not_hold(&lab.work);
+    let after_adopt = lab::keep_refs_of_dropped_commits(&lab.work);
 
     // When: another branch is included, and the next release is cut.
     lab.branch("feat/z", "z.txt", "z\n");
     let include = knives_release(&lab, &home, &["include", "feat/z"]);
-    let after_include = lab::keep_refs_jj_does_not_hold(&lab.work);
+    let after_include = lab::keep_refs_of_dropped_commits(&lab.work);
     let cut = knives_release(&lab, &home, &["cut", "release/2026-08-05"]);
-    let after_cut = lab::keep_refs_jj_does_not_hold(&lab.work);
+    let after_cut = lab::keep_refs_of_dropped_commits(&lab.work);
 
     // Then: both wrote, and every keep ref names a commit jj holds, or the
     // commit-store probe.

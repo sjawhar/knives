@@ -1259,6 +1259,54 @@ fn a_rebase_whose_release_another_writer_rebases_onto_its_target_during_its_push
     }
 }
 
+#[test]
+fn a_rebase_that_refuses_a_child_made_during_its_push_leaves_no_keep_ref_of_its_preview() {
+    // The landing merges the stage on the head and rebases what rests on
+    // the commits it moves, then refuses a new descendant of a commit the
+    // rebase hides, and drops that merge. Through the repository's own store
+    // the tentative copy of the new child stayed there under a
+    // `refs/jj/keep/` ref (INFRA-10245).
+    // Given: a recorded cut of alpha and beta, an advanced upstream, and a
+    // publish remote whose hook, before it takes the rebase's write, makes
+    // an anonymous child of alpha, as another writer would.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = lab::home_after_first_cut(&lab);
+    lab.advance_upstream("upstream advance\n");
+    lab.jj_work(["new", "main@origin"]);
+    let alpha = commit_at(&lab, "feat/alpha");
+    let marker = lab.temp_path().join("hook-made-a-child");
+    let _hook = lab::take_knives_refs_after(
+        &lab.temp_origin(),
+        &lab::jj_once_from_hook(
+            lab.work_path(),
+            &marker,
+            &format!("new --no-edit {} -m concurrent-child", alpha.as_str()),
+        ),
+    );
+
+    // When: the release is rebased onto the advanced upstream.
+    let output = knives_release(&lab, &home, &["rebase", "main@upstream", "--no-drop"]);
+
+    // Then: the hook ran, the rebase refused, and no keep ref names a copy
+    // of the new child that nothing holds. The stage's own writes stay, as
+    // a refused write's do: the write it published, and the draft of the
+    // release its move rebased before the write rewrote its message.
+    let out = both(&output);
+    assert!(marker.exists(), "the hook did not run: {out}");
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    let copies: Vec<(String, String)> = lab::keep_refs_of_dropped_commits(&lab.work)
+        .into_iter()
+        .filter(|(_, subject)| subject == "concurrent-child")
+        .collect();
+    assert_eq!(
+        copies,
+        Vec::<(String, String)>::new(),
+        "keep refs of dropped copies of the new child: {out}"
+    );
+}
+
 /// A release of alpha and beta whose first parent is the trunk, a stale base
 /// the rebase sheds in a write of its own before it moves, its message a
 /// block naming all three parents; an advanced upstream; and a rule a person

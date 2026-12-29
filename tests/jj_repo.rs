@@ -1382,3 +1382,81 @@ fn a_jj_command_knives_runs_on_the_working_copy_hides_no_work() {
         "these hid work whose only ref Git deleted: {hid:?}"
     );
 }
+
+#[test]
+fn a_landing_leaves_no_keep_ref_of_a_preview_it_dropped() {
+    // A landing merges the stage on the current head and rebases what
+    // rests on what it moves, then previews each staged release's
+    // retention on that merge: tentative copies, built in transactions it
+    // drops. Through the repository's own store each stayed there under a
+    // `refs/jj/keep/` ref (INFRA-10245).
+    for concurrent_child in [false, true] {
+        // Given: `outside`, an advanced upstream, and a stage that rebases
+        // `outside` onto it, writes a release on the rebased commit, then
+        // restores `outside` to its original commit.
+        let lab = Lab::new();
+        lab.branch("outside", "outside.txt", "outside\n");
+        lab.advance_upstream("upstream advance\n");
+        let repo = Repo::open(&lab.work).expect("open the lab");
+        let original = repo.resolve_commit("outside").expect("outside");
+        let trunk = repo
+            .resolve_commit("main@upstream")
+            .expect("the upstream trunk");
+        drop(repo);
+        let mut stage = knives::jj::Stage::new(&lab.work);
+        stage
+            .rebase_branch_onto((&original, &trunk), (None, "test: stage a rebase"))
+            .expect("stage the rebase");
+        let moved = stage
+            .opened()
+            .expect("read the stage")
+            .resolve_commit("outside")
+            .expect("the rebased outside");
+        assert_ne!(moved, original, "fixture: the stage rebased outside");
+        let parents = [moved];
+        knives::jj::write_release(
+            knives::jj::Writing::Staged(&mut stage),
+            &knives::jj::ReleaseWrite {
+                source: None,
+                parents: &parents,
+                measured: knives::jj::Measured::WithoutCarriers(&[]),
+                message: Some("release: staged on the rebased outside"),
+                bookmark: Some("release/staged"),
+                publish_remote: None,
+                earlier: &[],
+                operation: "test: stage a release",
+            },
+        )
+        .expect("stage the release");
+        knives::jj::restore_local_bookmarks(
+            knives::jj::Writing::Staged(&mut stage),
+            &[("outside".to_owned(), original.clone())],
+            "test: restore the original outside",
+        )
+        .expect("stage the restore");
+        let staged = stage.finish().expect("a staged operation");
+        // And, in the second run: an anonymous child of the original, made
+        // while the stage waits.
+        if concurrent_child {
+            lab.jj_work(["new", original.as_str(), "-m", "concurrent anonymous child"]);
+            std::fs::write(lab.work.join("concurrent.txt"), "independent work\n")
+                .expect("write the child's file");
+            lab.jj_work(["new", "main@origin"]);
+        }
+
+        // When: the stage lands.
+        let landed = staged.land("test: land");
+
+        // Then: it landed, and every keep ref names a commit something
+        // holds.
+        assert!(
+            matches!(landed, Ok(Ok(_))),
+            "concurrent child {concurrent_child}: {landed:?}"
+        );
+        assert_eq!(
+            lab::keep_refs_of_dropped_commits(&lab.work),
+            Vec::<(String, String)>::new(),
+            "concurrent child {concurrent_child}: keep refs of dropped commits"
+        );
+    }
+}
