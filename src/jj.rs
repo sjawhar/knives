@@ -11,7 +11,7 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
@@ -730,6 +730,7 @@ impl Staged {
             repo,
             path: self.path.clone(),
             concealed: None,
+            replaying: OnceLock::new(),
         })
     }
 }
@@ -936,6 +937,9 @@ pub struct Repo {
     /// The hidden commit this reading takes for one the repository does not
     /// hold ([`Self::concealing`]); `None` for every other reading.
     concealed: Option<JjCommitId>,
+    /// This reading's operation, read again with a scratch store for a
+    /// replay that is dropped ([`Self::replaying`]), made on first use.
+    replaying: OnceLock<Box<Self>>,
 }
 
 /// Working-copy moves for the requested workspaces and the walk's coverage.
@@ -1722,6 +1726,36 @@ impl Repo {
         Self::load_from(path, &Self::replay_loader(path)?, None)
     }
 
+    /// This reading's operation, read again as [`Self::open_to_replay`]
+    /// reads the head: every object a replay writes in it goes to a scratch
+    /// store of its own ([`scratch::ScratchBackend`]), so the repository
+    /// gains no ref, object, commit-metadata file or ref lock from it. Made
+    /// once per reading, the first time a replay needs it, and removed with
+    /// the reading.
+    fn replaying(&self) -> Result<&Self, JjError> {
+        if let Some(replaying) = self.replaying.get() {
+            return Ok(replaying);
+        }
+        let opened = Self::load_from(
+            &self.path,
+            &Self::replay_loader(&self.path)?,
+            Some(self.repo.operation()),
+        )?;
+        Ok(self.replaying.get_or_init(|| Box::new(opened)))
+    }
+
+    /// `commit`, a commit this reading resolves, as the reading that
+    /// replays reads it ([`Self::replaying`]): the trees a replay merges from
+    /// it are written to the scratch store too.
+    fn to_replay(&self, commit: &CommitId) -> Result<jj_lib::commit::Commit, JjError> {
+        let id = self.commit(commit.as_str())?.id().clone();
+        self.replaying()?
+            .repo
+            .store()
+            .get_commit(&id)
+            .map_err(|error| store_error(&error))
+    }
+
     fn load(path: &Path, signing: Signing, at: Option<&Operation>) -> Result<Self, JjError> {
         Self::load_from(path, &Self::loader(path, signing)?, at)
     }
@@ -1745,6 +1779,7 @@ impl Repo {
             repo,
             path: path.to_owned(),
             concealed: None,
+            replaying: OnceLock::new(),
         })
     }
 
@@ -1758,6 +1793,7 @@ impl Repo {
             repo,
             path: path.to_owned(),
             concealed: None,
+            replaying: OnceLock::new(),
         })
     }
 
@@ -2518,21 +2554,24 @@ impl Repo {
     /// counts only at a path of the revision's change: one the target holds
     /// elsewhere is not the revision's, and the replay carries it along
     /// unchanged.
+    ///
+    /// The replay runs in the reading that replays ([`Self::replaying`]), so
+    /// the repository gains no commit, ref, object or ref lock from it.
     pub fn base_replay_outcome(
         &self,
         revision: &CommitId,
         base: &CommitId,
         target: &CommitId,
     ) -> Result<RebaseOutcome, JjError> {
-        let base = self.commit(base.as_str())?;
-        let revision = self.commit(revision.as_str())?;
-        let target = self.commit(target.as_str())?;
+        let base = self.to_replay(base)?;
+        let revision = self.to_replay(revision)?;
+        let target = self.to_replay(target)?;
         let mut changed = Vec::new();
         for entry in collect_stream(base.tree().diff(&revision.tree(), &EverythingMatcher)) {
             entry.values.map_err(|error| store_error(&error))?;
             changed.push(entry.path.as_internal_file_string().to_owned());
         }
-        let mut tx = self.repo.start_transaction();
+        let mut tx = self.replaying()?.repo.start_transaction();
         let tree = replayed_tree(&base.tree(), revision.tree(), &target.tree())?;
         let replayed = replayed_commit(&mut tx, (base.id(), tree), target.id())?;
         let conflicted = conflicted_paths(&replayed.tree())?
