@@ -89,7 +89,7 @@ pub(crate) enum Pass<'p, T> {
 pub(crate) struct Confirmed<T> {
     pub(crate) carried: T,
     pub(crate) report: Vec<Line>,
-    pub(crate) landed: Option<Landed>,
+    pub(crate) landed: Landed,
 }
 
 /// One execution of a command body, owned by the shared driver.
@@ -185,18 +185,24 @@ impl<'f, T> Recording<'f, T> {
         if !self.changed.is_empty() {
             return Ok(None);
         }
-        let landed = match &prepared.staged {
-            Some(staged) => match staged.land(description)? {
-                Ok(landed) => Some(landed),
-                Err(moved) => {
-                    self.changed = moved.iter().map(knives::jj::Moved::line).collect();
-                    if let Some(hold) = self.hold.take() {
-                        hold.discard();
-                    }
-                    return Ok(None);
+        // Every write lands, if only to read Git's refs once more and check
+        // what it watches ([`knives::jj::Stage::watch`]): a first pass that
+        // staged nothing and watched nothing would record without that read.
+        let Some(staged) = &prepared.staged else {
+            anyhow::bail!(
+                "a prepared write has no landing: its first pass staged nothing and watched no \
+                 name"
+            );
+        };
+        let landed = match staged.land(description)? {
+            Ok(landed) => landed,
+            Err(moved) => {
+                self.changed = moved.iter().map(knives::jj::Moved::line).collect();
+                if let Some(hold) = self.hold.take() {
+                    hold.discard();
                 }
-            },
-            None => None,
+                return Ok(None);
+            }
         };
         if let Some(hold) = self.hold.take() {
             hold.discard();
@@ -234,11 +240,12 @@ impl<'f, T> Recording<'f, T> {
 /// that fails after the push is told as a confirming pass's error is. The
 /// lock does not fence Git, so the landing imports once more, just before the
 /// write is recorded, and refuses when a remote ref of a branch the write
-/// moves, makes, writes or watches moved since the confirming pass read it
-/// ([`knives::jj::Staged::land`]); a write that moves no bookmark watches its
-/// branch ([`knives::jj::Stage::watch`]). A plain push made between that
-/// import and the record, or one of a branch the write neither moves nor
-/// writes, is judged by the next verb.
+/// moves, makes, writes or watches, or a tag on a commit the repository held,
+/// moved since the confirming pass read it ([`knives::jj::Staged::land`]); a
+/// write that moves no bookmark watches its branch
+/// ([`knives::jj::Stage::watch`]), and every write lands. A plain push made
+/// between that import and the record, or one of a branch the write neither
+/// moves nor writes, is judged by the next verb.
 ///
 /// Either note calls a pushed ref unrecorded only if the ledger read under
 /// the second lock holds no event whose first evidence is that commit.

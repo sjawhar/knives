@@ -899,10 +899,13 @@ cut pushed its write was not in the view its confirming pass judged. The fork's 
 Git, so a write's landing imports once more, just before it is recorded, and refuses (exit `3`, its
 write moved and appended nothing) when a remote ref of a branch the write moves, makes or writes
 moved since the confirming pass read it: a plain `git push origin integration` made then could
-publish the commit the write replaces. A write that moves no bookmark, as a fixed branch's record of
-its publish remote's commit or a `cut --at` whose bookmark names the commit already, checks its
-branch so too. A push made between that last import and the record, or one of a branch the write
-neither moves nor writes, is judged by the next verb. The import runs with jj's automatic abandonment
+publish the commit the write replaces. It refuses so too when a tag on a commit the checkout held
+then was set, moved or deleted: a tag publishes the commit it names, as a `git tag` on the commit a
+`cut NAME --at` records makes the record wait for the push of the name. A write that moves no
+bookmark, as a fixed branch's record of its publish remote's commit, a `cut --at` whose bookmark
+names the commit already, or an `adopt` that rewrites no parent line, checks its branch so too. A
+push made between that last import and the record, or one of a branch the write neither moves nor
+writes, is judged by the next verb. The import runs with jj's automatic abandonment
 off (`git.abandon-unreachable-commits=false`): it moves bookmarks to Git's refs and adds the commits
 those refs name, and it abandons and rewrites nothing. A commit whose only branch a plain `git push` deleted or force-moved stays visible, so the
 orphan gate still refuses a cut that would strand it. It also runs with `--ignore-immutable`, so a

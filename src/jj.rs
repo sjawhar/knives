@@ -499,6 +499,14 @@ pub enum Moved {
         then: String,
         now: String,
     },
+    /// A tag, local or on a remote, set, moved or deleted since the stage's
+    /// base, on a commit the base holds ([`tag_moves`]).
+    Tag {
+        name: String,
+        remote: Option<String>,
+        then: String,
+        now: String,
+    },
 }
 
 impl Moved {
@@ -540,6 +548,19 @@ impl Moved {
                 inline_human_text(name),
                 inline_human_text(remote)
             ),
+            Self::Tag {
+                name,
+                remote,
+                then,
+                now,
+            } => format!(
+                "tag {}{} names {now} now, where it named {then} when this write was checked",
+                inline_human_text(name),
+                remote.as_ref().map_or_else(String::new, |remote| format!(
+                    "@{}",
+                    inline_human_text(remote)
+                ))
+            ),
         }
     }
 }
@@ -577,10 +598,12 @@ impl Staged {
     /// remote-tracking ref, which jj's view does not hold until an import.
     /// Each remote ref of a name the write touches must still name what it
     /// named at the stage's base ([`remote_moves`]): the write was judged
-    /// against what its publish remote held then. What is left is the moment
+    /// against what its publish remote held then. So must each tag on a
+    /// commit the base holds ([`tag_moves`]): a tag publishes the commit it
+    /// names, which the write's checks read. What is left is the moment
     /// between this import and the commit below. A stage that writes nothing
-    /// and only watches names ([`Stage::watch`]) checks those names so, and
-    /// moves and commits nothing.
+    /// and only watches names ([`Stage::watch`]) checks those names and the
+    /// tags so, and moves and commits nothing.
     ///
     /// Where the tentative merge fails because jj-lib refuses to write as new
     /// a commit it holds ([`wrote_an_existing_commit`]), while another writer
@@ -603,7 +626,8 @@ impl Staged {
         let head = Repo::open_to_write(&self.path)?;
         let base = self.load(&self.base, Signing::AsUser)?;
         if self.base == self.tip {
-            let moved = self.watched_moves(&base, &head);
+            let mut moved = self.watched_moves(&base, &head);
+            moved.extend(tag_moves(&base, &head)?);
             return Ok(if moved.is_empty() {
                 Ok(Landed {
                     own_working_copy_moved: false,
@@ -635,6 +659,7 @@ impl Staged {
             (&base, &head, &staged, tentative.repo()),
             (&self.releases, &self.watched),
         ));
+        moved.extend(tag_moves(&base, &head)?);
         Self::check_visibility(&base, &head, &staged, &mut moved)?;
         if let Some(branch_move) = &self.branch_move {
             branch_move.check((&base, &head, &staged), &mut moved)?;
@@ -1045,6 +1070,58 @@ fn remote_ref_moves(base: &Repo, head: &Repo, names: &BTreeSet<String>) -> Vec<M
         now: shown_target(&now.target),
     })
     .collect()
+}
+
+/// Each tag, local or on any remote but jj's own `git`, whose target differs
+/// at `head` from `base` and names, at either, a commit `base` indexes: the
+/// one an import of a `git tag` made since the write's checks read the
+/// repository adds, moves or deletes. A tag publishes the commit it names,
+/// and the checks of a write read that of the commits they judge
+/// ([`Repo::tags_on`]): a tag set on the commit a `cut NAME --at` records
+/// makes the record wait for the push of the name. A tag on a commit `base`
+/// does not index, as a fetch brings with its commit, is on no commit the
+/// write read. jj's `git` remote mirrors the local tags.
+fn tag_moves(base: &Repo, head: &Repo) -> Result<Vec<Moved>, JjError> {
+    let indexed = |target: &RefTarget| -> Result<bool, JjError> {
+        for id in target.adds().flatten() {
+            if block_on(base.repo.index().has_id(id)).map_err(|error| staging_error(&error))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    let mut moved = Vec::new();
+    for (name, (then, now)) in jj_lib::refs::diff_named_ref_targets(
+        base.repo.view().local_tags(),
+        head.repo.view().local_tags(),
+    ) {
+        if indexed(then)? || indexed(now)? {
+            moved.push(Moved::Tag {
+                name: name.as_str().to_owned(),
+                remote: None,
+                then: shown_target(then),
+                now: shown_target(now),
+            });
+        }
+    }
+    for (symbol, (then, now)) in jj_lib::refs::diff_named_remote_refs(
+        base.repo.view().all_remote_tags(),
+        head.repo.view().all_remote_tags(),
+    ) {
+        if symbol.remote == jj_lib::git::REMOTE_NAME_FOR_LOCAL_GIT_REPO || then.target == now.target
+        {
+            continue;
+        }
+        if indexed(&then.target)? || indexed(&now.target)? {
+            moved.push(Moved::Tag {
+                name: symbol.name.as_str().to_owned(),
+                remote: Some(symbol.remote.as_str().to_owned()),
+                then: shown_target(&then.target),
+                now: shown_target(&now.target),
+            });
+        }
+    }
+    Ok(moved)
 }
 
 /// Commits visible below `wanted` but not `unwanted`, using the staged index.

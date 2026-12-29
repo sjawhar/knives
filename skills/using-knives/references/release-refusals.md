@@ -20,14 +20,17 @@ Every write a release command records — a cut, a `cut --at` record, a fixed br
   that a tag made then holds under the checkout's `immutable_heads()`, a
   commit the rebase copies that a tag set or deleted then names, or a fixed
   branch's cut that recorded the publish remote's commit before the push and
-  builds a commit of its own after it. It moves no bookmark
-  and appends no event, a withdrawal's included; the other writer's changes
-  stay. The remote keeps that write's ref. The refusal names any event that
+  builds a commit of its own after it. Just before it records, it reads Git's
+  refs once more, and refuses so too where a plain `git push` moved a remote
+  ref of the branch it writes or records, or a `git tag` set, moved or
+  deleted a tag on a commit it read, since its second check. Its write moves
+  no bookmark and appends no event, a withdrawal's included; the other
+  writer's changes stay. The remote keeps that write's ref. The refusal names any event that
   already records its commit; otherwise, after a locked ledger read, it says
   the write is unrecorded. No reader treats the ref alone as a recorded write.
   Run the same command again against the fork as it is now.
 - An error in that second check is no changed fork: the command names the
-  write it pushed, says it moved no bookmark and appended no event, and fails
+  write it pushed, says its write moved no bookmark and appended no event, and fails
   with that error. Read the error before you run the command again.
 - A `cut --at` whose second pass finds that another writer already recorded
   its same name at its same commit returns the normal already-recorded result,

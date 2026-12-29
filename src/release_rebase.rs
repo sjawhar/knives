@@ -666,7 +666,7 @@ fn finish_rebase(
             last.as_ref(),
         )
     });
-    if !landed.is_some_and(|landed| landed.own_working_copy_moved) {
+    if !landed.own_working_copy_moved {
         return recorded;
     }
     match knives::jj::update_stale_checkout(path) {
