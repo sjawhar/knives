@@ -586,6 +586,12 @@ fn run_audit(
 /// a write imports again under the lock before each of its passes
 /// ([`release_recording::record_in_two_passes`]), so a plain push made
 /// while the lock was let go is in the view its confirming pass judges.
+///
+/// The import of a ref jj has not seen keeps the commit it names under a
+/// `refs/jj/keep/` ref, so a stale `packed-refs.lock` fails it. A plan and
+/// `members` read and write nothing else, so for them a failed import is
+/// no error: they say it failed and read the view as jj last imported it
+/// ([`import_for_a_read`]). Every other verb writes, and fails there.
 #[allow(
     clippy::too_many_arguments,
     reason = "the fork, the action, the extra consumers, the output format and the cwd binding are independent inputs"
@@ -601,7 +607,11 @@ fn dispatch_release(
     output: Output,
     bound: Bound<'_>,
 ) -> anyhow::Result<Exit> {
-    knives::jj::import_git_refs(&fork.checkout.path)?;
+    if matches!(action, None | Some(ReleaseAction::Members { .. })) {
+        import_for_a_read(fork);
+    } else {
+        knives::jj::import_git_refs(&fork.checkout.path)?;
+    }
     let _lock = matches!(action, Some(ReleaseAction::Reap))
         .then(|| ForkLock::acquire(&fork.upstream))
         .transpose()?;
@@ -727,6 +737,22 @@ fn dispatch_release(
             resolution_only,
             bound,
         ),
+    }
+}
+
+/// Import Git's refs for a release verb that only reads, a plan or
+/// `members`. A failed import is said on stderr, with what it leaves the
+/// read, and the read goes on with jj's view as jj last imported it: a
+/// stale `packed-refs.lock` refuses the keep ref the import of a new ref
+/// writes, and the read itself takes no ref lock.
+fn import_for_a_read(fork: &Fork<'_>) {
+    if let Err(error) = knives::jj::import_git_refs(&fork.checkout.path) {
+        let error = knives::ledger::problem_human_text(&error.to_string());
+        eprintln!(
+            "{}: importing Git's refs failed, so this read uses jj's view as jj last imported it, \
+             without any ref a plain Git command changed since: {error}",
+            fork.name
+        );
     }
 }
 
