@@ -72,10 +72,98 @@ function modelContext(branch: readonly SessionEntry[], toolCallId: string): Mode
   return { turn, guidance: [...guidance], notices: [...notices] };
 }
 
+/**
+ * omp's session reducer that keeps nothing. Before `session_start` and `resources_discover`, omp
+ * reads every entry of a session it resumed from its newest compaction for each extension that
+ * handles one and registers no reducer: on a 592 MB session that made a restart take 29-33 s to its
+ * first prompt instead of 4-6 s. These handlers read no entry, and the tool hook reads the branch
+ * omp holds (`readModelContext`), so the reducer needs no state.
+ */
+const readsNoHistory = {
+  id: "knives.reads-no-history",
+  version: 1,
+  scope: "path",
+  retains: "nothing",
+  init: (): Record<string, never> => ({}),
+  step: (): void => {},
+  read: (): undefined => undefined,
+  validate: (state: unknown): state is Record<string, never> =>
+    typeof state === "object" &&
+    state !== null &&
+    !Array.isArray(state) &&
+    Object.keys(state).length === 0,
+};
+
+/**
+ * Registers `readsNoHistory` where omp has session reducers. The pinned omp types and an omp older
+ * than session reducers have no `registerSessionReducer`, so it is called by name. omp refuses an
+ * id that a copy of this extension loaded from another path registered: the refusal is logged, and
+ * resumes then read every entry, as before.
+ */
+function declareReadsNoHistory(pi: ExtensionAPI): void {
+  const register = Reflect.get(pi, "registerSessionReducer");
+  if (typeof register !== "function") return;
+  try {
+    Reflect.apply(register, pi, [readsNoHistory]);
+  } catch (error) {
+    const logger: unknown = Reflect.get(pi, "logger");
+    const warn: unknown = logger === undefined ? undefined : Reflect.get(Object(logger), "warn");
+    if (typeof warn === "function") {
+      Reflect.apply(warn, logger, [
+        "knives: omp refused its session reducer, so a resumed session reads every entry first",
+        {
+          id: readsNoHistory.id,
+          error: error instanceof Error ? error.message : String(error),
+        },
+      ]);
+    }
+  }
+}
+
+/**
+ * The model's context at the call `toolCallId`, from the branch as far back as omp holds it
+ * (`getLoadedBranch()`, which never meets omp's fence): the whole branch once the history is
+ * loaded; of a session resumed from its newest compaction, the leaf back to the first entry that
+ * open read. That part holds every entry this process appended, also those a later compaction left
+ * before its own cut. Where it holds a compaction or `/clear`, it holds the newest one on the
+ * branch, so the blocks read from it are those of the whole branch. Where it holds none, as after
+ * a branch change to an entry before the compaction the session opened from, the whole branch is
+ * read, loaded first. Where the walk finds no assistant message holding the call, the turn is the
+ * call's id, as on the whole branch: omp appends an assistant message once its request capture
+ * settles, so a fast tool's result can come first. An omp without `getLoadedBranch()` reads the
+ * whole branch, loaded first where its fence asks for it.
+ */
+function readModelContext(
+  manager: ExtensionContext["sessionManager"],
+  toolCallId: string
+): ModelContext | Promise<ModelContext> {
+  const loadedBranch: unknown = Reflect.get(manager, "getLoadedBranch");
+  if (typeof loadedBranch === "function") {
+    const held: readonly SessionEntry[] = Reflect.apply(loadedBranch, manager, []);
+    const isHistoryLoaded: unknown = Reflect.get(manager, "isHistoryLoaded");
+    const whole =
+      typeof isHistoryLoaded === "function" && Reflect.apply(isHistoryLoaded, manager, []);
+    if (whole === true || held.some((e) => e.type === "compaction" || e.type === "reset_boundary"))
+      return modelContext(held, toolCallId);
+  }
+  try {
+    return modelContext(manager.getBranch(), toolCallId);
+  } catch (error) {
+    const load: unknown = Reflect.get(manager, "loadHistory");
+    const fence = error instanceof Error && error.name === "SessionHistoryNotLoadedError";
+    if (!fence || typeof load !== "function") throw error;
+    const loaded: Promise<void> = Reflect.apply(load, manager, [
+      "knives: which of its blocks the model still sees",
+    ]);
+    return loaded.then(() => modelContext(manager.getBranch(), toolCallId));
+  }
+}
+
 export default function knivesExtension(pi: ExtensionAPI): void {
   const options = readOptions(undefined);
   let sessionId: string | undefined;
   let hooks: KnivesHooks | undefined;
+  declareReadsNoHistory(pi);
 
   pi.on("resources_discover", async () => {
     if (!options.skills) return {};
@@ -104,7 +192,7 @@ export default function knivesExtension(pi: ExtensionAPI): void {
         // chat guidance — so the binary injects none of it into a tool result again.
         system: ctx.getSystemPrompt(),
         // Which of the blocks it injected the model still sees, so it injects a lost one again.
-        context: modelContext(ctx.sessionManager.getBranch(), event.toolCallId),
+        context: await readModelContext(ctx.sessionManager, event.toolCallId),
       },
       output
     );
