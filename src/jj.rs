@@ -4982,7 +4982,18 @@ pub fn fetch_all<'a>(
     Ok(notes)
 }
 
-/// Fetch every configured remote with `jj git fetch --all-remotes`.
+/// Fetch every configured remote with `jj git fetch --all-remotes`, with
+/// jj's automatic abandonment off.
+///
+/// jj's default fetch abandons each commit that a remote branch the remote
+/// deleted or force-moved no longer reaches and no bookmark or working copy
+/// keeps, and rebases what rests on it onto the remote's rewrite. A commit
+/// whose only branch the remote deleted would then be hidden before any
+/// knives gate judged it, and the orphan gate of the next cut could no longer
+/// refuse a cut that strands it. So the fetch runs with
+/// `git.abandon-unreachable-commits=false`, as the import of Git's refs does
+/// ([`import_git_refs`]): it moves remote bookmarks and adds the commits they
+/// name, and abandons and rewrites nothing.
 fn fetch_remotes(repo: &Path) -> Result<(), JjError> {
     let repo = path(repo);
     // `--ignore-working-copy` is not an optimisation here, it is what makes the
@@ -4997,6 +5008,8 @@ fn fetch_remotes(repo: &Path) -> Result<(), JjError> {
             "--repository",
             &repo,
             "--ignore-working-copy",
+            "--config",
+            "git.abandon-unreachable-commits=false",
             "git",
             "fetch",
             "--all-remotes",
@@ -6525,6 +6538,8 @@ fn diagnose_fetch_failure(
                     "--repository",
                     repo,
                     "--ignore-working-copy",
+                    "--config",
+                    "git.abandon-unreachable-commits=false",
                     "git",
                     "fetch",
                     "--all-remotes",
