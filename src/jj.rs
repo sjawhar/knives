@@ -1653,6 +1653,9 @@ impl Repo {
         let concealed = self.commit(commit.as_str())?.id().clone();
         Ok(Self {
             concealed: Some(concealed),
+            // The reading that replays takes what this one conceals, so it
+            // is made again for the new concealment.
+            replaying: OnceLock::new(),
             ..self
         })
     }
@@ -1729,18 +1732,28 @@ impl Repo {
     /// This reading's operation, read again as [`Self::open_to_replay`]
     /// reads the head: every object a replay writes in it goes to a scratch
     /// store of its own ([`scratch::ScratchBackend`]), so the repository
-    /// gains no ref, object, commit-metadata file or ref lock from it. Made
-    /// once per reading, the first time a replay needs it, and removed with
-    /// the reading.
+    /// gains no ref, object, commit-metadata file or ref lock from it. It
+    /// conceals what this reading conceals ([`Self::concealing`]). Made once
+    /// per reading, the first time a replay needs it, and removed with the
+    /// reading. A reading that already replays is its own.
     fn replaying(&self) -> Result<&Self, JjError> {
+        if self
+            .repo
+            .store()
+            .backend_impl::<scratch::ScratchBackend>()
+            .is_some()
+        {
+            return Ok(self);
+        }
         if let Some(replaying) = self.replaying.get() {
             return Ok(replaying);
         }
-        let opened = Self::load_from(
+        let mut opened = Self::load_from(
             &self.path,
             &Self::replay_loader(&self.path)?,
             Some(self.repo.operation()),
         )?;
+        opened.concealed.clone_from(&self.concealed);
         Ok(self.replaying.get_or_init(|| Box::new(opened)))
     }
 
@@ -2598,7 +2611,9 @@ impl Repo {
     /// changed what `revision` brought after it was merged, the evidence of
     /// a merged-then-edited verdict. A commit's change is its tree against
     /// the automatic merge of its parents, so a merge is read by its own
-    /// resolution, as `jj diff` shows it.
+    /// resolution, as `jj diff` shows it. The merges are made in the reading
+    /// that replays ([`Self::replaying`]), so a tree one writes goes to the
+    /// scratch store, not the repository.
     pub fn edited_since(
         &self,
         revision: &CommitId,
@@ -2618,7 +2633,8 @@ impl Repo {
         let matcher = jj_lib::matchers::FilesMatcher::new(&paths);
         let target = self.commit(target.as_str())?;
         let since = self.range_newest_first(std::slice::from_ref(tip.id()), target.id())?;
-        let store = self.repo.store();
+        let replaying = self.replaying()?;
+        let store = replaying.repo.store();
         let mut edited = Vec::new();
         for id in &since {
             let commit = store.get_commit(id).map_err(|error| store_error(&error))?;
@@ -2631,7 +2647,7 @@ impl Repo {
                         .map_err(|error| store_error(&error))
                 })
                 .collect::<Result<_, _>>()?;
-            let merged = block_on(merge_commit_trees(self.repo.as_ref(), &parents))
+            let merged = block_on(merge_commit_trees(replaying.repo.as_ref(), &parents))
                 .map_err(|error| store_error(&error))?;
             let mut diff = merged.diff(&commit.tree(), &matcher);
             let mut changed = false;
@@ -2998,19 +3014,22 @@ impl Repo {
 
     /// The paths of the change `resolution` holds against `baseline` that
     /// `onto`, a commit, does not carry ([`uncarried_change`]), in a scratch
-    /// transaction that is dropped unwritten.
+    /// transaction that is dropped unwritten. The baseline and the replay are
+    /// built in the reading that replays ([`Self::replaying`]), so the
+    /// repository gains no commit, ref, object or ref lock from them.
     pub fn uncarried_resolution_paths(
         &self,
         baseline: ResolutionBaseline<'_>,
         resolution: &CommitId,
         onto: &CommitId,
     ) -> Result<Vec<String>, JjError> {
+        let replaying = self.replaying()?;
         let (resolution, onto) = (
-            self.commit(resolution.as_str())?,
-            self.commit(onto.as_str())?,
+            replaying.commit(resolution.as_str())?,
+            replaying.commit(onto.as_str())?,
         );
-        let base = baseline_tree(self, baseline)?;
-        let mut tx = self.repo.start_transaction();
+        let base = baseline_tree(replaying, baseline)?;
+        let mut tx = replaying.repo.start_transaction();
         let uncarried = uncarried_change(&mut tx, (base, &resolution), &onto);
         // Dropped, never committed: the probe leaves no trace in the op log.
         drop(tx);
@@ -3442,7 +3461,9 @@ impl Repo {
     /// whose reference is `reference`, a recorded write, read with
     /// `members`, the members of the release being checked, each with its
     /// name, and `adopt`, the adopt's commit with the baseline its fix is
-    /// measured against ([`Self::hold_of`]).
+    /// measured against ([`Self::hold_of`]). The hold is read in the reading
+    /// that replays ([`Self::replaying`]): the baseline it builds and the
+    /// file merges it resolves go to the scratch store, not the repository.
     pub fn reference_hold(
         &self,
         subject: &CommitId,
@@ -3450,11 +3471,13 @@ impl Repo {
         (path, adopt): (&str, (&CommitId, ResolutionBaseline<'_>)),
     ) -> Result<ReferenceHold, JjError> {
         let path = internal_path(path)?;
-        let held = path_value_at(&self.commit(subject.as_str())?.tree(), path)?;
-        self.hold_of(&held, (reference, members), (path, adopt))
+        let replaying = self.replaying()?;
+        let held = path_value_at(&replaying.commit(subject.as_str())?.tree(), path)?;
+        replaying.hold_of(&held, (reference, members), (path, adopt))
     }
 
-    /// Read the same hold for a cut, with the cut-only unique-result proof.
+    /// Read the same hold for a cut, with the cut-only unique-result proof,
+    /// in the reading that replays, as [`Self::reference_hold`] reads it.
     pub fn cut_reference_hold(
         &self,
         subject: &CommitId,
@@ -3462,8 +3485,9 @@ impl Repo {
         (path, adopt): (&str, (&CommitId, ResolutionBaseline<'_>)),
     ) -> Result<ReferenceHold, JjError> {
         let path = internal_path(path)?;
-        let held = path_value_at(&self.commit(subject.as_str())?.tree(), path)?;
-        self.cut_hold(&held, (reference, members), (path, adopt))
+        let replaying = self.replaying()?;
+        let held = path_value_at(&replaying.commit(subject.as_str())?.tree(), path)?;
+        replaying.cut_hold(&held, (reference, members), (path, adopt))
     }
 
     /// A cut may prove an otherwise undecided fix only by constructing the
@@ -4181,15 +4205,19 @@ impl Repo {
     /// changed it since the write: jj's own rebase of the write over a
     /// rewritten member, and a knives write onto the same members, which also
     /// writes the release-log union ([`union_release_logs`]), so either tree
-    /// counts. A tree with conflicts compares by its ids like any other.
+    /// counts. A tree with conflicts compares by its ids like any other. The
+    /// rebase is built in the reading that replays ([`Self::replaying`]), so
+    /// the repository gains no commit, ref, object or ref lock from it.
     pub fn holds_rebased_write(
         &self,
         (write, composed): (&CommitId, &[CommitId]),
         members: &[CommitId],
         release: &CommitId,
     ) -> Result<bool, JjError> {
-        let release = self.commit(release.as_str())?;
-        let (rebased, member_trees, written) = self.rebased_write((write, composed), members)?;
+        let replaying = self.replaying()?;
+        let release = replaying.commit(release.as_str())?;
+        let (rebased, member_trees, written) =
+            replaying.rebased_write((write, composed), members)?;
         if rebased.tree_ids() == release.tree_ids() {
             return Ok(true);
         }
@@ -7902,10 +7930,13 @@ pub struct ResolutionChanges {
 /// parents with the release-log union ([`merged_release`]).
 ///
 /// A rebuilt write and the automerge are built in scratch transactions that
-/// are dropped unwritten, so reading a baseline writes nothing an operation
-/// names; the trees they wrote stay readable from the store. Their union is
-/// the one every release write makes.
+/// are dropped unwritten, in the reading that replays ([`Repo::replaying`]),
+/// so reading a baseline writes nothing an operation names and nothing to
+/// the repository; the trees they wrote stay readable from the scratch store
+/// until the reading is dropped. Every caller reads the baseline in a reading
+/// that replays. Their union is the one every release write makes.
 fn baseline_tree(repo: &Repo, baseline: ResolutionBaseline<'_>) -> Result<MergedTree, JjError> {
+    let repo = repo.replaying()?;
     Ok(match baseline {
         ResolutionBaseline::Written(commit) => repo.commit(commit.as_str())?.tree(),
         ResolutionBaseline::Rebuilt {
@@ -7927,15 +7958,17 @@ fn baseline_tree(repo: &Repo, baseline: ResolutionBaseline<'_>) -> Result<Merged
 /// and `resolution`, sorted by whether the baseline held a conflict there,
 /// with the content the baseline held at each.
 ///
-/// Measuring a resolution writes nothing an operation names. The baseline's
-/// union is the one every release write makes, so a release log the union
-/// resolves is no conflict of the baseline, and a log a person changed past
-/// it is a change beyond the conflicts.
+/// Measuring a resolution writes nothing an operation names, and nothing to
+/// the repository: it reads in the reading that replays ([`Repo::replaying`]).
+/// The baseline's union is the one every release write makes, so a release
+/// log the union resolves is no conflict of the baseline, and a log a person
+/// changed past it is a change beyond the conflicts.
 pub fn resolution_changes(
     repo: &Repo,
     baseline: ResolutionBaseline<'_>,
     resolution: &CommitId,
 ) -> Result<ResolutionChanges, JjError> {
+    let repo = repo.replaying()?;
     let resolution = repo.commit(resolution.as_str())?.tree();
     let baseline = baseline_tree(repo, baseline)?;
     let store = repo.repo.store();
@@ -8008,9 +8041,13 @@ impl std::fmt::Debug for Candidate {
 }
 
 /// Build `spec`'s release commit in a scratch transaction, for auditing.
+///
+/// The reading replays ([`Repo::open_to_replay`]): the candidate and every
+/// commit and tree its audit builds go to the scratch store, so the
+/// repository gains none of them and no `refs/jj/keep/` ref for them.
 pub fn candidate_release(repo: &Path, spec: CutSpec) -> Result<Candidate, JjError> {
     validate_parents(spec.source.as_ref(), &spec.parents)?;
-    let repo = Repo::open(repo)?;
+    let repo = Repo::open_to_replay(repo)?;
     let mut tx = repo.repo.start_transaction();
     let (commit, unions) = spec_commit(&repo, &mut tx, &spec)?;
     Ok(Candidate {

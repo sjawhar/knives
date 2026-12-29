@@ -133,6 +133,10 @@ impl std::fmt::Debug for EditCandidate<'_> {
 /// Build an edit's `write` in a scratch transaction, for spec R11's check
 /// ([`EditCandidate`]), with what the edit's `record` says of its parents.
 ///
+/// The reading replays ([`Repo::open_to_replay`]): the candidate and every
+/// commit and tree its check builds go to the scratch store, so the
+/// repository gains none of them and no `refs/jj/keep/` ref for them.
+///
 /// An edit duplicates the release in hand, so the write must name its
 /// source: one that names none is refused before anything is built, as an
 /// empty or repeated parent set is.
@@ -148,7 +152,7 @@ pub fn edit_candidate<'w>(
             detail: "an edit duplicates the release in hand, and this write names none".to_owned(),
         });
     };
-    let repo = Repo::open(repo)?;
+    let repo = Repo::open_to_replay(repo)?;
     let mut tx = repo.repo.start_transaction();
     let built = built_edit(&repo, &mut tx, write, (source, record))?;
     Ok(EditCandidate {
