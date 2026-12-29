@@ -547,6 +547,53 @@ fn release_carries_answers_while_a_stale_packed_refs_lock_stands() {
 }
 
 #[test]
+fn release_carries_answers_while_a_stale_packed_refs_lock_stands_and_git_holds_a_ref_jj_has_not_imported()
+ {
+    // Every release verb first imports Git's refs into jj's view. The
+    // import of a ref jj has not seen keeps the commit it names under a
+    // `refs/jj/keep/` ref, which a stale `packed-refs.lock` refuses: the
+    // read then failed before it read anything (INFRA-10245). Given: a
+    // release, outside work it does not reach, a branch pushed to origin
+    // with Git alone, which jj has not imported, and that lock.
+    let (lab, home) = release_and_outside_work();
+    let tree = lab::git_output(
+        &lab.work,
+        ["log", "-1", "--format=%T", "refs/remotes/origin/main"],
+    );
+    let git_only = lab::git_output(
+        &lab.work,
+        [
+            "commit-tree",
+            &tree,
+            "-p",
+            "refs/remotes/origin/main",
+            "-m",
+            "git only",
+        ],
+    );
+    lab::git_output(
+        &lab.work,
+        ["push", "origin", &format!("{git_only}:refs/heads/git-only")],
+    );
+    let lock = lab.work.join(".git/packed-refs.lock");
+    std::fs::write(&lock, "").expect("leave a stale packed-refs lock");
+
+    // When: carries asks the release about the outside work.
+    let (code, said) = carries_stranger(&lab, &home);
+
+    // Then: it answered NOT carried, said the import failed and what that
+    // leaves the read, and the lock is the one it found.
+    assert_eq!(code, Some(1), "carries needed the packed-refs lock: {said}");
+    assert!(said.contains("NOT carried"), "{said}");
+    assert!(
+        said.contains("importing Git's refs failed")
+            && said.contains("jj's view as jj last imported it"),
+        "{said}"
+    );
+    assert!(lock.exists(), "carries removed a lock it did not take");
+}
+
+#[test]
 fn release_carries_asked_of_the_trunk_leaves_the_repository_as_it_found_it() {
     // Against the upstream trunk, carries merges the outside work's change
     // into the trunk's tree in one three-way merge; a store that writes
