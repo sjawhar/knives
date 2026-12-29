@@ -284,3 +284,140 @@ fn the_published_remedy_names_a_commit_nothing_holds() {
         "{stdout}"
     );
 }
+
+/// What holds work on top of P besides a bookmark's tip: W, the working
+/// copy of a second workspace, and S2, the copy of a commit S that a fetch
+/// in this clone made, while a branch of `origin` still names S.
+struct HeldBeyondTips {
+    /// The working copy of the workspace `held`: on P, not empty, and with
+    /// no description, as a lane's working copy is once it snapshots a file.
+    working_copy: CommitId,
+    /// S, a merge of P and `side@origin` pushed as `scratch/merge` and
+    /// forgotten here: hidden in this clone, still named by
+    /// `scratch/merge@origin`.
+    original: CommitId,
+    /// S2, the visible commit of S's change the fetch made when it rebased S
+    /// onto `side`'s rewrite.
+    copy: CommitId,
+}
+
+/// Add [`HeldBeyondTips`] to [`work_on_a_published_release`]'s fork, in
+/// the shape that blocked the cut of oh-my-pi's `sami` release c0944ab14ded
+/// (INFRA-10245): a live lane's working copy on the release, and a scratch
+/// chain that `jj git fetch` rebased onto the new version of a parent
+/// another clone rewrote. The checkout states knives' own
+/// `immutable_heads()` (as `knives start` writes it), which leaves an
+/// untracked remote branch mutable, so the fetch rewrites S.
+fn held_beyond_tips(lab: &Lab) -> HeldBeyondTips {
+    let rule = lab::lab_entry(lab).immutable_heads();
+    lab.jj_work([
+        "config",
+        "set",
+        "--repo",
+        "revset-aliases.\"immutable_heads()\"",
+        rule.as_str(),
+    ]);
+
+    // W: a second workspace on P whose working copy snapshots a file.
+    let held = lab.temp_path().join("held");
+    let held_path = held.to_str().expect("utf-8 path");
+    lab.jj_work([
+        "workspace",
+        "add",
+        "--name",
+        "held",
+        "-r",
+        PREVIOUS,
+        held_path,
+    ]);
+    std::fs::write(held.join("w.txt"), "a lane's unfinished work\n").expect("write W");
+    lab::jj(&held, ["status"]);
+    let working_copy = CommitId::new(lab.revision(&lab.work, "held@", "commit_id"));
+    assert_eq!(
+        (
+            lab.revision(&lab.work, "held@", "empty"),
+            lab.revision(&lab.work, "held@", "description"),
+            lab.revision(&lab.work, "held@-", "commit_id"),
+        ),
+        (
+            "false".to_owned(),
+            String::new(),
+            commit_at(lab, PREVIOUS).to_string()
+        ),
+        "W must be a non-empty, undescribed working copy on P"
+    );
+
+    // S: a merge of P and another clone's `side`, pushed and forgotten.
+    lab.foreign_origin_branch("main@origin", "side", "side\n");
+    lab.jj_work(["git", "fetch", "--remote", "origin"]);
+    lab.jj_work(["new", PREVIOUS, "side@origin", "-m", "scratch: P with side"]);
+    std::fs::write(lab.work.join("s.txt"), "scratch\n").expect("write S");
+    lab.jj_work(["bookmark", "create", "scratch/merge", "-r", "@"]);
+    lab.jj_work(["new", "main@origin"]);
+    lab.jj_work([
+        "git",
+        "push",
+        "--remote",
+        "origin",
+        "--bookmark",
+        "scratch/merge",
+    ]);
+    lab.jj_work(["bookmark", "forget", "scratch/merge"]);
+    let original = commit_at(lab, "scratch/merge@origin");
+
+    // The other clone rewrites `side`; the fetch here rebases S onto it.
+    lab.rewrite_in_second_clone("side", "side, rewritten\n");
+    lab.jj_work(["git", "fetch", "--remote", "origin"]);
+    let repo = Repo::open(&lab.work).expect("open after the fetch");
+    let change = repo.change_id_of(original.as_str()).expect("S's change");
+    let copies = repo
+        .visible_commits_of_change(change.as_str())
+        .expect("S's visible copies");
+    let [copy] = copies.as_slice() else {
+        panic!("the fetch must leave one visible copy of S: {copies:?}");
+    };
+    assert!(
+        !repo.is_visible(&original).expect("S's visibility")
+            && commit_at(lab, "scratch/merge@origin") == original
+            && *copy != original,
+        "S must be hidden and still named by scratch/merge@origin, and S2 a new commit"
+    );
+    HeldBeyondTips {
+        working_copy,
+        original,
+        copy: copy.clone(),
+    }
+}
+
+#[test]
+fn a_workspace_working_copy_and_a_fetch_rewritten_copy_are_kept() {
+    // Given (INFRA-10245): C1 on P, held by an untracked branch of `origin`;
+    // W, a second workspace's non-empty working copy on P; and S2, the copy
+    // of S that a fetch made, where `scratch/merge@origin` still names S.
+    let (lab, home, _previous, on_top) = work_on_a_published_release(Some(("origin", "bet/n1")));
+    let held = held_beyond_tips(&lab);
+
+    // When: the next release is cut.
+    let output = knives_release(&lab, &home, &["cut", NEXT]);
+
+    // Then: the orphan gate keeps W and S2 as it keeps C1, and the cut is
+    // made.
+    for commit in [&on_top, &held.working_copy, &held.copy] {
+        assert_not_refused_for(&output, commit);
+    }
+    assert_ne!(held.original, held.copy);
+}
+
+#[test]
+fn work_nothing_holds_is_refused_beside_a_held_working_copy_and_copy() {
+    // Given (INFRA-10245, a control): C1 on P, held by nothing; W and S2 as
+    // in [`a_workspace_working_copy_and_a_fetch_rewritten_copy_are_kept`].
+    let (lab, home, _previous, on_top) = work_on_a_published_release(None);
+    held_beyond_tips(&lab);
+
+    // When: the next release is cut.
+    let output = knives_release(&lab, &home, &["cut", NEXT]);
+
+    // Then: the orphan gate refuses it and lists C1 alone.
+    assert_refused_for(&lab, &output, &on_top);
+}
