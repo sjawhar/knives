@@ -904,10 +904,11 @@ default `immutable_heads()` holds every tag): no workspace's working copy is mov
 command that snapshots still does that, as jj does for every immutable working copy. The import
 records a jj operation where Git's refs and jj's view differ; jj may also record an operation that
 merges divergent operations, as any jj command does. The import of a ref jj has not seen keeps its
-commit under a `refs/jj/keep/` ref, so a stale `packed-refs.lock` fails it: a plan and `knives
-release members` then say so on stderr and read jj's view as jj last imported it, and every other
-verb fails there. `knives status`, `knives repos` and `knives consumers` do not import: they are
-reports, and read jj's view as it is. `knives start` and `knives sync` fetch first.
+commit under a `refs/jj/keep/` ref, so a stale `packed-refs.lock` fails it. A plan and `knives
+release members` (every mode) then still answer, from jj's view as jj last imported it, and name the
+failed import as a problem: they exit `3`, and with `--json` the problem is in `problems`. Every
+other verb fails there. `knives status`, `knives repos` and `knives consumers` do not import: they
+are reports, and read jj's view as it is. `knives start` and `knives sync` fetch first.
 
 On a fork with a fixed release branch, a cut refuses (exit `3`, nothing written) before its orphan
 gate when the branch's local bookmark is behind the publish remote's ref of the same name, as after
