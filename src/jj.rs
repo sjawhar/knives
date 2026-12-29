@@ -673,7 +673,7 @@ impl Staged {
         let mut moved = landing_moves(&base, &head, tentative.repo());
         moved.extend(remote_moves(
             (&base, &head, &staged, tentative.repo()),
-            (&self.releases, &self.watched),
+            (&self.releases, &self.watched, self.reads.as_deref()),
         ));
         self.read_again((&base, &head, &staged), &mut moved)?;
         Self::check_visibility(&base, &head, &staged, &mut moved)?;
@@ -717,7 +717,7 @@ impl Staged {
                 })
             })
             .collect();
-        moved.extend(remote_ref_moves(base, head, &names));
+        moved.extend(remote_ref_moves(base, head, &names, self.reads.as_deref()));
         moved
     }
 
@@ -1107,7 +1107,7 @@ fn landing_moves(base: &Repo, head: &Repo, landed: &MutableRepo) -> Vec<Moved> {
 /// replaces.
 fn remote_moves(
     (base, head, staged, landed): (&Repo, &Repo, &Repo, &MutableRepo),
-    (releases, watched): (&[ReleaseRetention], &[String]),
+    (releases, watched, reads): (&[ReleaseRetention], &[String], Option<&dyn ReadRefs>),
 ) -> Vec<Moved> {
     let mut names: BTreeSet<String> = jj_lib::refs::diff_named_ref_targets(
         base.repo.view().local_bookmarks(),
@@ -1125,14 +1125,21 @@ fn remote_moves(
             .filter_map(|release| release.bookmark.clone()),
     );
     names.extend(watched.iter().cloned());
-    remote_ref_moves(base, head, &names)
+    remote_ref_moves(base, head, &names, reads)
 }
 
-/// Each remote ref of one of `names`, on any remote but jj's own `git`, that
-/// names another commit at `head` than at `base`. A change of tracking alone
-/// is no move. jj's `git` remote mirrors Git's local branches, which knives'
-/// own exports move.
-fn remote_ref_moves(base: &Repo, head: &Repo, names: &BTreeSet<String>) -> Vec<Moved> {
+/// Each remote ref of one of `names`, on any remote but jj's own `git` and
+/// but one `reads` says no check reads, that names another commit at `head`
+/// than at `base`. A change of tracking alone is no move. jj's `git` remote
+/// mirrors Git's local branches, which knives' own exports move, and a
+/// branch of a release's name on a remote that does not publish it is no
+/// release of the fork.
+fn remote_ref_moves(
+    base: &Repo,
+    head: &Repo,
+    names: &BTreeSet<String>,
+    reads: Option<&dyn ReadRefs>,
+) -> Vec<Moved> {
     jj_lib::refs::diff_named_remote_refs(
         base.repo.view().all_remote_bookmarks(),
         head.repo.view().all_remote_bookmarks(),
@@ -1141,6 +1148,12 @@ fn remote_ref_moves(base: &Repo, head: &Repo, names: &BTreeSet<String>) -> Vec<M
         symbol.remote != jj_lib::git::REMOTE_NAME_FOR_LOCAL_GIT_REPO
             && names.contains(symbol.name.as_str())
             && then.target != now.target
+            && reads.is_none_or(|reads| {
+                reads.reads(&crate::ids::BookmarkRef::Remote {
+                    branch: crate::ids::BranchName::new(symbol.name.as_str()),
+                    remote: crate::ids::RemoteName::new(symbol.remote.as_str()),
+                })
+            })
     })
     .map(|(symbol, (then, now))| Moved::Remote {
         name: symbol.name.as_str().to_owned(),
@@ -1160,21 +1173,34 @@ fn remote_ref_moves(base: &Repo, head: &Repo, names: &BTreeSet<String>) -> Vec<M
 pub trait ReadRefs: std::fmt::Debug + Send + Sync {
     /// Whether a write's checks read what `reference` names.
     fn reads(&self, reference: &crate::ids::BookmarkRef) -> bool;
+
+    /// Whether a `reference` that names a commit where it named none before
+    /// changes an answer: a release of a series does, as a record takes a
+    /// name that sorts after every other release. A keeper made since keeps
+    /// one commit more, which strands nothing, so its appearance alone
+    /// refuses nothing.
+    fn ordered(&self, reference: &crate::ids::BookmarkRef) -> bool;
 }
 
 /// Each bookmark and each remote ref, on any remote but jj's own `git`,
 /// that `reads` names as one the write's checks read and that names another
 /// commit at `head` than at `base`, unless `staged` names there what `head`
 /// does: the stage's own write, which another writer may have made too.
+///
+/// A name that named no commit at `base` is left out unless `reads` orders
+/// it ([`ReadRefs::ordered`]): a keeper made while the write ran keeps one
+/// commit more, and strands none.
 fn read_ref_moves(base: &Repo, head: &Repo, staged: &Repo, reads: &dyn ReadRefs) -> Vec<Moved> {
     use crate::ids::{BookmarkRef, BranchName, RemoteName};
     let mut moved: Vec<Moved> = jj_lib::refs::diff_named_ref_targets(
         base.repo.view().local_bookmarks(),
         head.repo.view().local_bookmarks(),
     )
-    .filter(|(name, (_, now))| {
+    .filter(|(name, (then, now))| {
+        let reference = BookmarkRef::Local(BranchName::new(name.as_str()));
         *now != staged.repo.view().get_local_bookmark(name)
-            && reads.reads(&BookmarkRef::Local(BranchName::new(name.as_str())))
+            && reads.reads(&reference)
+            && (!then.is_absent() || reads.ordered(&reference))
     })
     .map(|(name, (then, now))| Moved::Bookmark {
         name: name.as_str().to_owned(),
@@ -1188,12 +1214,14 @@ fn read_ref_moves(base: &Repo, head: &Repo, staged: &Repo, reads: &dyn ReadRefs)
             head.repo.view().all_remote_bookmarks(),
         )
         .filter(|(symbol, (then, now))| {
+            let reference = BookmarkRef::Remote {
+                branch: BranchName::new(symbol.name.as_str()),
+                remote: RemoteName::new(symbol.remote.as_str()),
+            };
             symbol.remote != jj_lib::git::REMOTE_NAME_FOR_LOCAL_GIT_REPO
                 && then.target != now.target
-                && reads.reads(&BookmarkRef::Remote {
-                    branch: BranchName::new(symbol.name.as_str()),
-                    remote: RemoteName::new(symbol.remote.as_str()),
-                })
+                && reads.reads(&reference)
+                && (!then.target.is_absent() || reads.ordered(&reference))
         })
         .map(|(symbol, (then, now))| Moved::Remote {
             name: symbol.name.as_str().to_owned(),
@@ -1206,10 +1234,14 @@ fn read_ref_moves(base: &Repo, head: &Repo, staged: &Repo, reads: &dyn ReadRefs)
 }
 
 /// Each workspace whose working copy is another commit at `head` than at
-/// `base` and is a commit of the change of one of `recorded`, the commits the
-/// write records ([`Staged::recorded`]): a record refuses a commit a
+/// `base` and either now holds a commit of the change of one of `recorded`,
+/// the commits the write records ([`Staged::recorded`]), or has left the
+/// commit it held to no other workspace: a record refuses a commit a
 /// workspace has checked out, as an edit there would change it once it is
-/// recorded. `staged` holds every commit of `recorded`.
+/// recorded, and a working copy keeps its commit from being an orphan, so
+/// one that moves away can strand it. An empty commit without a description
+/// is no orphan and strands nothing, so an idle working copy leaving one is
+/// no move. `staged` holds every commit of `recorded`.
 fn checked_out_moves(
     base: &Repo,
     head: &Repo,
@@ -1225,9 +1257,37 @@ fn checked_out_moves(
             .map_err(|error| native_store_error(&error, staged.repo.store()))?;
         changes.insert(commit.change_id().clone());
     }
+    let kept: HashSet<&JjCommitId> = head.repo.view().wc_commit_ids().values().collect();
     let mut moved = Vec::new();
+    for (workspace, before) in base.repo.view().wc_commit_ids() {
+        let now = head.repo.view().get_wc_commit_id(workspace);
+        if now == Some(before) || kept.contains(before) {
+            continue;
+        }
+        let commit = base
+            .repo
+            .store()
+            .get_commit(before)
+            .map_err(|error| native_store_error(&error, base.repo.store()))?;
+        // A working copy that held nothing kept nothing: the orphan gate
+        // leaves out a commit that is empty and has no description, as an
+        // idle working copy is.
+        if commit.description().is_empty()
+            && block_on(commit.is_empty(base.repo.index()))
+                .map_err(|error| staging_error(&error))?
+        {
+            continue;
+        }
+        moved.push(Moved::WorkingCopy {
+            workspace: workspace.as_str().to_owned(),
+        });
+    }
     for (workspace, now) in head.repo.view().wc_commit_ids() {
-        if base.repo.view().get_wc_commit_id(workspace) == Some(now) {
+        if base.repo.view().get_wc_commit_id(workspace) == Some(now)
+            || moved
+                .iter()
+                .any(|change| matches!(change, Moved::WorkingCopy { workspace: named } if named == workspace.as_str()))
+        {
             continue;
         }
         let commit = head

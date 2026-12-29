@@ -454,6 +454,16 @@ fn stage_rebase(
     let path = &fork.checkout.path;
     knives::jj::snapshot_checkout(path)?;
     let mut stage = Stage::new(path);
+    // The target the move reads: the landing reads Git's refs once more and
+    // refuses where it moved since ([`knives::jj::Stage::watch`]), as a
+    // fast-forward of the upstream trunk during the push would otherwise
+    // leave the release on the commit the first pass read.
+    stage.watch(
+        opened,
+        knives::ids::BookmarkRef::parse(&destination.reference)
+            .branch()
+            .as_str(),
+    );
     let shed_write = shed_stale_bases(
         (fork, opened, &mut stage),
         (release_name, release_commit),

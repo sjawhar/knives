@@ -901,15 +901,18 @@ write moved and appended nothing) when a remote ref of a branch the write moves,
 moved since the confirming pass read it: a plain `git push origin integration` made then could
 publish the commit the write replaces. It refuses so too when, since then, a release of the series
 moved or appeared, here or on a remote, as a record takes a name that sorts after every other
-release; when a workspace checked out a commit the write records; or when a tag that publishes the
+release; when a workspace checked out a commit the write records, or stepped off a commit no other
+workspace holds, which its working copy kept from being an orphan; or when a tag that publishes the
 history the write records was set, moved or deleted, as a `git tag` on the commit a `cut NAME --at`
 records makes the record wait for the push of the name. It refuses so too when any branch the
-write's checks read moved: a member branch, which gives the commit a write records, and any branch
-that keeps a commit from being an orphan, which is every branch but a release name here or on
-`origin` (and on the publish remote where the fork publishes releases to one of its own). A tag on
-a commit outside the history the write records, the deletion of a local tag whose fetched copy
-still names the commit, a release name on a remote that is not the publish remote, and another
-writer who makes the very name and commit the write makes refuse nothing. A write that moves no
+write's checks read moved: a member branch, which gives the commit a write records; any branch that
+keeps a commit from being an orphan, which is every branch but a release name here or on `origin`
+(and on the publish remote where the fork publishes releases to one of its own); the trunk, which
+every member is measured from and a rebase moves onto; and a dated cut of any series of the fork,
+on the remote that publishes that series. A tag on a commit outside the history the write records,
+the deletion of a local tag whose fetched copy still names the commit, a release name on a remote
+that does not publish it, a keeper that appeared while the write ran, and another writer who makes
+the very name and commit the write makes refuse nothing. A write that moves no
 bookmark, as a fixed branch's record of its publish remote's commit, a `cut --at` whose bookmark
 names the commit already, or an `adopt` that rewrites no parent line, checks its branch so too. A
 push made between that last import and the record, or one of a branch no check reads, is judged by

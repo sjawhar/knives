@@ -811,31 +811,135 @@ fn keeps_commits(reference: &BookmarkRef, scheme: &ReleaseScheme, split_release:
 ///
 /// For the landing's last reading of Git's refs
 /// ([`crate::jj::Staged::watch_refs`]): a commit a cut keeps from being an
-/// orphan ([`keeps_commits`]), which every member branch is, or a dated cut
+/// orphan ([`keeps_commits`]), which every member branch is; a dated cut
 /// of a series of the fork ([`crate::ids::is_our_dated_cut`]), which a
-/// record compares its name with and a cut leaves out of its orphans.
+/// record compares its name with and a cut leaves out of its orphans; and
+/// the trunk, which every member is measured from and a rebase moves onto.
 #[derive(Debug)]
 pub struct ForkRefs {
+    entry: RepoEntry,
     scheme: ReleaseScheme,
-    publish_remote: String,
     split_release: bool,
+    trunk: BookmarkRef,
 }
 
 impl ForkRefs {
+    /// Whether `reference` names this fork's fixed release branch, here or
+    /// on the remote that publishes it: the name its writes record, which
+    /// no dated rule covers. Another remote's branch of that name is no
+    /// release of the fork, and no check reads it.
+    fn names_the_fixed_release(&self, reference: &BookmarkRef) -> bool {
+        let ReleaseScheme::Fixed(fixed) = &self.scheme else {
+            return false;
+        };
+        reference.branch() == fixed
+            && match reference {
+                BookmarkRef::Local(_) => true,
+                BookmarkRef::Remote { branch, remote } => {
+                    remote.as_str() == self.entry.publish_remote_for_release_name(branch.as_str())
+                }
+            }
+    }
+
     /// [`ForkRefs`] of `entry`.
     pub fn of(entry: &RepoEntry) -> Self {
         Self {
+            entry: entry.clone(),
             scheme: entry.release_scheme(),
-            publish_remote: entry.publish_remote().to_owned(),
             split_release: entry.has_split_release(),
+            trunk: BookmarkRef::parse(&entry.trunk_ref()),
         }
     }
 }
 
 impl crate::jj::ReadRefs for ForkRefs {
     fn reads(&self, reference: &BookmarkRef) -> bool {
-        keeps_commits(reference, &self.scheme, self.split_release)
-            || crate::ids::is_our_dated_cut(reference, &self.publish_remote)
+        *reference == self.trunk
+            || keeps_commits(reference, &self.scheme, self.split_release)
+            || self.ordered(reference)
+            || self.names_the_fixed_release(reference)
+    }
+
+    fn ordered(&self, reference: &BookmarkRef) -> bool {
+        self.entry.is_our_dated_cut(reference)
+    }
+}
+
+#[cfg(test)]
+mod fork_refs_tests {
+    use super::*;
+    use crate::config::{PublishRemote, SeriesEntry};
+    use crate::jj::ReadRefs as _;
+
+    /// A fork that publishes its default series to its own `release` remote
+    /// and its series `old` to `origin`, as a split fork does.
+    fn split_fork() -> RepoEntry {
+        let mut entry = RepoEntry::new(
+            "https://forge.invalid/up/tool",
+            "https://forge.invalid/me/tool",
+        );
+        entry.release = Some("https://forge.invalid/me/tool-releases".to_owned());
+        entry.series.insert(
+            "old".to_owned(),
+            SeriesEntry {
+                base: "main".to_owned(),
+                base_remote: crate::config::BaseRemote::default(),
+                publish_remote: Some(PublishRemote::Origin),
+            },
+        );
+        entry
+    }
+
+    #[test]
+    fn a_dated_cut_is_read_on_the_remote_that_publishes_its_own_series() {
+        let entry = split_fork();
+        let refs = ForkRefs::of(&entry);
+        let reference = |name: &str| BookmarkRef::parse(name);
+        // Each series' cut is read on the remote that publishes that series,
+        // as the orphan gate leaves out the releases of every series.
+        assert!(refs.reads(&reference("release/old/2026-08-04@origin")));
+        assert!(refs.reads(&reference("release/2026-08-04@release")));
+        assert!(refs.reads(&reference("release/2026-08-04")));
+        // Not on another remote: there it is no release of this fork.
+        assert!(!refs.reads(&reference("release/2026-08-04@origin")));
+        assert!(!refs.reads(&reference("release/old/2026-08-04@upstream")));
+        // A name under the prefix that no cut key reads is no release, and
+        // no keeper either.
+        assert!(!refs.reads(&reference("release/not-a-date@release")));
+        assert!(!refs.reads(&reference("release/not-a-date@origin")));
+        assert!(!refs.reads(&reference("release/not-a-date")));
+        // The trunk is read: every member is measured from it.
+        assert!(refs.reads(&reference("main@upstream")));
+        // A member branch is a keeper, here and on origin, not elsewhere.
+        assert!(refs.reads(&reference("feat/beta")));
+        assert!(refs.reads(&reference("feat/beta@origin")));
+        assert!(!refs.reads(&reference("feat/beta@upstream")));
+    }
+
+    #[test]
+    fn a_fixed_release_branch_is_read_here_and_on_the_remote_that_publishes_it() {
+        let mut entry = RepoEntry::new(
+            "https://forge.invalid/up/tool",
+            "https://forge.invalid/me/tool",
+        );
+        entry.release_branch = Some("integration".to_owned());
+        let refs = ForkRefs::of(&entry);
+        assert!(refs.reads(&BookmarkRef::parse("integration")));
+        assert!(refs.reads(&BookmarkRef::parse("integration@origin")));
+        assert!(!refs.reads(&BookmarkRef::parse("integration@upstream")));
+        // Its appearance alone orders nothing: there is one release name.
+        assert!(!refs.ordered(&BookmarkRef::parse("integration@origin")));
+    }
+
+    #[test]
+    fn only_a_dated_cut_counts_where_it_names_a_commit_it_did_not_name_before() {
+        let entry = split_fork();
+        let refs = ForkRefs::of(&entry);
+        // A release made while the write ran changes which name sorts last.
+        assert!(refs.ordered(&BookmarkRef::parse("release/2026-08-05@release")));
+        // A keeper made then keeps one commit more, and strands none.
+        assert!(!refs.ordered(&BookmarkRef::parse("feat/gamma@origin")));
+        assert!(!refs.ordered(&BookmarkRef::parse("main@upstream")));
     }
 }
 

@@ -241,9 +241,9 @@ impl<'f, T> Recording<'f, T> {
 /// lock does not fence Git, so the landing imports once more, just before the
 /// write is recorded, and refuses when a remote ref of a branch the write
 /// moves, makes, writes or watches, a branch its checks read (a member, a
-/// keeper, a release of the series), a workspace's working copy on a commit
-/// it records, or a tag on the history it records, moved since the
-/// confirming pass read it ([`knives::jj::Staged::land`]); a
+/// keeper, the trunk, a dated cut of any series), a workspace's working copy
+/// on a commit it records or on work it alone kept, or a tag on the history
+/// it records, moved since the confirming pass read it ([`knives::jj::Staged::land`]); a
 /// write that moves no bookmark watches its branch
 /// ([`knives::jj::Stage::watch`]), and every write lands. A plain push made
 /// between that import and the record, or one of a branch the write neither
