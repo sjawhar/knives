@@ -1323,3 +1323,62 @@ fn measuring_a_resolution_writes_nothing_to_the_repository() {
         "measuring a resolution changed the repository"
     );
 }
+
+/// A checkout holding `C`, a commit jj knows only as `scratch-gone@origin`,
+/// after the remote deleted that branch and a plain `git fetch --prune`
+/// removed its remote-tracking ref, which jj has not imported yet.
+fn work_only_a_pruned_remote_ref_named() -> (Lab, CommitId) {
+    let lab = Lab::new();
+    lab.foreign_origin_branch("main@origin", "scratch-gone", "gone\n");
+    lab.jj_work(["git", "fetch", "--remote", "origin"]);
+    let c = lab::commit_at(&lab, "scratch-gone@origin");
+    lab::git_output(
+        &lab.work,
+        ["update-ref", "-d", "refs/remotes/origin/scratch-gone"],
+    );
+    (lab, c)
+}
+
+#[test]
+fn a_jj_command_knives_runs_on_the_working_copy_hides_no_work() {
+    // A jj command run without `--ignore-working-copy` in a colocated
+    // checkout imports Git's refs first, and with jj's default
+    // `git.abandon-unreachable-commits` that import abandons a commit whose
+    // only ref Git deleted (INFRA-10245). `release rebase` snapshots so in
+    // each pass, `start` adds a workspace, a workspace's removal snapshots
+    // it, and a landing updates a stale working copy.
+    type Step = fn(&Lab) -> Result<(), knives::jj::JjError>;
+    let steps: [(&str, Step); 4] = [
+        ("snapshot_checkout", |lab| {
+            knives::jj::snapshot_checkout(&lab.work)
+        }),
+        ("snapshot_workspace", |lab| {
+            knives::jj::snapshot_workspace(&lab.work).map(drop)
+        }),
+        ("update_stale_checkout", |lab| {
+            knives::jj::update_stale_checkout(&lab.work)
+        }),
+        ("add_workspace", |lab| {
+            let added = lab.temp_path().join("added-by-knives");
+            knives::jj::add_workspace(&lab.work, "added-by-knives", &added, "main@origin")
+        }),
+    ];
+    let mut hid = Vec::new();
+    for (name, step) in steps {
+        // Given: work only a pruned remote-tracking ref named.
+        let (lab, c) = work_only_a_pruned_remote_ref_named();
+
+        // When: knives runs the jj command.
+        step(&lab).unwrap_or_else(|error| panic!("{name}: {error}"));
+
+        // Then: C is still visible.
+        let repo = Repo::open(&lab.work).expect("open the lab");
+        if !repo.is_visible(&c).expect("visibility answerable") {
+            hid.push(name);
+        }
+    }
+    assert!(
+        hid.is_empty(),
+        "these hid work whose only ref Git deleted: {hid:?}"
+    );
+}
