@@ -240,9 +240,10 @@ impl<'f, T> Recording<'f, T> {
 /// that fails after the push is told as a confirming pass's error is. The
 /// lock does not fence Git, so the landing imports once more, just before the
 /// write is recorded, and refuses when a remote ref of a branch the write
-/// moves, makes, writes or watches, a release of the series, a workspace's
-/// working copy on a commit it records, or a tag on the history it records,
-/// moved since the confirming pass read it ([`knives::jj::Staged::land`]); a
+/// moves, makes, writes or watches, a branch its checks read (a member, a
+/// keeper, a release of the series), a workspace's working copy on a commit
+/// it records, or a tag on the history it records, moved since the
+/// confirming pass read it ([`knives::jj::Staged::land`]); a
 /// write that moves no bookmark watches its branch
 /// ([`knives::jj::Stage::watch`]), and every write lands. A plain push made
 /// between that import and the record, or one of a branch the write neither
@@ -272,10 +273,13 @@ pub(crate) fn record_in_two_passes<T>(
     let Some(mut prepared) = recording.prepared.take() else {
         return Ok(first);
     };
-    // Every write's checks read the series' newest release, so its landing
-    // reads each release of the series again ([`knives::jj::Staged::watch_series`]).
+    // A write's checks read the member branches, the keepers of the commits
+    // it judges and the releases of the series, so its landing reads each of
+    // them again ([`knives::jj::Staged::watch_refs`]).
     if let Some(staged) = prepared.staged.as_mut() {
-        staged.watch_series(fork.entry.release_scheme());
+        staged.watch_refs(std::sync::Arc::new(
+            knives::commands::release::ForkRefs::of(fork.entry),
+        ));
     }
     for (namespace, commit) in &prepared.writes {
         Publication::of(fork, *namespace).root(commit)?;

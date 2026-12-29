@@ -794,6 +794,51 @@ pub fn members_base(
 /// previous release's own parents (the cut carries them verbatim by commit
 /// id, so they are kept by construction whatever their bookmarks are
 /// doing); and the upstream trunk, `trunk`.
+/// Whether a cut's keepers count what `reference` names ([`cut_keepers`]):
+/// any local bookmark that is no release name, and such a bookmark on
+/// `origin`, or on `release` where the fork publishes releases there.
+fn keeps_commits(reference: &BookmarkRef, scheme: &ReleaseScheme, split_release: bool) -> bool {
+    !is_release_name(reference.branch(), scheme)
+        && match reference {
+            BookmarkRef::Local(_) => true,
+            BookmarkRef::Remote { remote, .. } => {
+                remote.as_str() == "origin" || (split_release && remote.as_str() == "release")
+            }
+        }
+}
+
+/// What a fork's release verbs read of a bookmark or a remote ref.
+///
+/// For the landing's last reading of Git's refs
+/// ([`crate::jj::Staged::watch_refs`]): a commit a cut keeps from being an
+/// orphan ([`keeps_commits`]), which every member branch is, or a dated cut
+/// of a series of the fork ([`crate::ids::is_our_dated_cut`]), which a
+/// record compares its name with and a cut leaves out of its orphans.
+#[derive(Debug)]
+pub struct ForkRefs {
+    scheme: ReleaseScheme,
+    publish_remote: String,
+    split_release: bool,
+}
+
+impl ForkRefs {
+    /// [`ForkRefs`] of `entry`.
+    pub fn of(entry: &RepoEntry) -> Self {
+        Self {
+            scheme: entry.release_scheme(),
+            publish_remote: entry.publish_remote().to_owned(),
+            split_release: entry.has_split_release(),
+        }
+    }
+}
+
+impl crate::jj::ReadRefs for ForkRefs {
+    fn reads(&self, reference: &BookmarkRef) -> bool {
+        keeps_commits(reference, &self.scheme, self.split_release)
+            || crate::ids::is_our_dated_cut(reference, &self.publish_remote)
+    }
+}
+
 pub fn cut_keepers(
     repo: &Repo,
     entry: &RepoEntry,
@@ -802,15 +847,7 @@ pub fn cut_keepers(
 ) -> Result<Vec<CommitId>, crate::jj::JjError> {
     let scheme = &entry.release_scheme();
     let split_release = entry.has_split_release();
-    let keeps = |reference: &BookmarkRef| {
-        !is_release_name(reference.branch(), scheme)
-            && match reference {
-                BookmarkRef::Local(_) => true,
-                BookmarkRef::Remote { remote, .. } => {
-                    remote.as_str() == "origin" || (split_release && remote.as_str() == "release")
-                }
-            }
-    };
+    let keeps = |reference: &BookmarkRef| keeps_commits(reference, scheme, split_release);
     let mut keep: Vec<CommitId> = tips
         .iter()
         .filter(|&(reference, _)| keeps(reference))

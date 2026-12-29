@@ -285,7 +285,7 @@ impl Stage {
             releases: self.releases,
             branch_move: self.branch_move,
             watched: self.watched,
-            series: None,
+            reads: None,
         })
     }
 }
@@ -456,8 +456,9 @@ pub struct Staged {
     branch_move: Option<BranchMove>,
     /// Names [`Stage::watch`] was given.
     watched: Vec<String>,
-    /// The series [`Self::watch_series`] was given.
-    series: Option<crate::ids::ReleaseScheme>,
+    /// What [`Self::watch_refs`] was given: which bookmarks and remote refs
+    /// the write's checks read.
+    reads: Option<Arc<dyn ReadRefs>>,
 }
 
 /// What a successful landing moved in the invoking workspace.
@@ -583,13 +584,14 @@ struct ReleaseRetention {
 }
 
 impl Staged {
-    /// Have the landing compare every release of `scheme`, its local bookmark
-    /// and its remote refs, with those of the stage's base, as it compares
-    /// each name it watches: a release's checks read the series' newest
-    /// release, and a newer one pushed after the confirming pass read the
-    /// repository changes their answer ([`series_moves`]).
-    pub fn watch_series(&mut self, scheme: crate::ids::ReleaseScheme) {
-        self.series = Some(scheme);
+    /// Have the landing compare every bookmark and remote ref `reads` names
+    /// as one the write's checks read with those of the stage's base
+    /// ([`read_ref_moves`]): a member branch, a commit's keeper and a
+    /// release of the series each decide what the write records, and a
+    /// plain `git push` or another jj command moves them under no lock of
+    /// ours.
+    pub fn watch_refs(&mut self, reads: Arc<dyn ReadRefs>) {
+        self.reads = Some(reads);
     }
 
     /// Read the unpublished tip, including writes absent from the head's index.
@@ -721,8 +723,9 @@ impl Staged {
 
     /// What the write's checks read that a plain `git push` or `git tag`,
     /// imported at the landing, or another jj command can change, read again
-    /// at `head` and compared with `base`: each release of the watched series
-    /// ([`series_moves`]); each workspace whose working copy moved to a
+    /// at `head` and compared with `base`: each bookmark and remote ref the
+    /// write's checks read ([`read_ref_moves`]); each workspace whose
+    /// working copy moved to a
     /// commit of a change the write records ([`checked_out_moves`]), which a
     /// record refuses, as an edit there would change it; and each tag that
     /// publishes, or published, the history the write records
@@ -733,8 +736,8 @@ impl Staged {
         (base, head, staged): (&Repo, &Repo, &Repo),
         moved: &mut Vec<Moved>,
     ) -> Result<(), JjError> {
-        if let Some(scheme) = &self.series {
-            moved.extend(series_moves(base, head, scheme));
+        if let Some(reads) = &self.reads {
+            moved.extend(read_ref_moves(base, head, staged, reads.as_ref()));
         }
         let scope = self.recorded(base, staged);
         moved.extend(checked_out_moves(base, head, staged, &scope)?);
@@ -1148,17 +1151,31 @@ fn remote_ref_moves(base: &Repo, head: &Repo, names: &BTreeSet<String>) -> Vec<M
     .collect()
 }
 
-/// Each release of `scheme`, its local bookmark or a remote ref of it on any
-/// remote but jj's own `git`, that names another commit at `head` than at
-/// `base`, a release made since included: a release's checks read the
-/// series' newest release, as a record takes a name that sorts after every
-/// other release of its series.
-fn series_moves(base: &Repo, head: &Repo, scheme: &crate::ids::ReleaseScheme) -> Vec<Moved> {
+/// Whether a fork's release verbs read what a bookmark or a remote ref names.
+///
+/// A member branch, a commit's keeper and a release of a series each decide
+/// what a write records, and no lock of ours fences the plain `git push` or
+/// the jj command that moves one, so the landing compares each of them again
+/// ([`Staged::watch_refs`]).
+pub trait ReadRefs: std::fmt::Debug + Send + Sync {
+    /// Whether a write's checks read what `reference` names.
+    fn reads(&self, reference: &crate::ids::BookmarkRef) -> bool;
+}
+
+/// Each bookmark and each remote ref, on any remote but jj's own `git`,
+/// that `reads` names as one the write's checks read and that names another
+/// commit at `head` than at `base`, unless `staged` names there what `head`
+/// does: the stage's own write, which another writer may have made too.
+fn read_ref_moves(base: &Repo, head: &Repo, staged: &Repo, reads: &dyn ReadRefs) -> Vec<Moved> {
+    use crate::ids::{BookmarkRef, BranchName, RemoteName};
     let mut moved: Vec<Moved> = jj_lib::refs::diff_named_ref_targets(
         base.repo.view().local_bookmarks(),
         head.repo.view().local_bookmarks(),
     )
-    .filter(|(name, _)| scheme.owns(name.as_str()))
+    .filter(|(name, (_, now))| {
+        *now != staged.repo.view().get_local_bookmark(name)
+            && reads.reads(&BookmarkRef::Local(BranchName::new(name.as_str())))
+    })
     .map(|(name, (then, now))| Moved::Bookmark {
         name: name.as_str().to_owned(),
         then: shown_target(then),
@@ -1172,8 +1189,11 @@ fn series_moves(base: &Repo, head: &Repo, scheme: &crate::ids::ReleaseScheme) ->
         )
         .filter(|(symbol, (then, now))| {
             symbol.remote != jj_lib::git::REMOTE_NAME_FOR_LOCAL_GIT_REPO
-                && scheme.owns(symbol.name.as_str())
                 && then.target != now.target
+                && reads.reads(&BookmarkRef::Remote {
+                    branch: BranchName::new(symbol.name.as_str()),
+                    remote: RemoteName::new(symbol.remote.as_str()),
+                })
         })
         .map(|(symbol, (then, now))| Moved::Remote {
             name: symbol.name.as_str().to_owned(),
