@@ -506,7 +506,12 @@ fn verify(
             entries_naming_commit(&borrowed, commit, entry_class, request.pr)
         });
     let selected: Vec<Entry> = selected.into_iter().cloned().collect();
-    let visible = crate::jj::commits_matching(path, "all()")?
+    // One reading of the repository for both checks: the visible commits and
+    // the subject's tips from separate reads mix two states when a rewrite
+    // lands between them, and flag an anchor as moved that neither shows.
+    let opened = crate::jj::Repo::open(path)?;
+    let visible = opened
+        .commits_matching("all()")?
         .into_iter()
         .map(|commit| commit.as_str().to_owned())
         .collect();
@@ -517,7 +522,7 @@ fn verify(
         .iter()
         .filter_map(|entry| entry.subject.as_deref())
         .collect();
-    let tips = crate::jj::Repo::open(path)?.tips_of_each(&subjects);
+    let tips = opened.tips_of_each(&subjects);
     let flags = verify_entries(&selected, &visible, |subject| {
         tips.get(subject).map_or(&[][..], Vec::as_slice)
     });
