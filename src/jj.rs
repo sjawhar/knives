@@ -4927,8 +4927,10 @@ fn fetch_remotes(repo: &Path) -> Result<(), JjError> {
 }
 
 /// Import Git's refs into jj's view of the colocated checkout at `repo`
-/// (`jj git import`), as a jj command run there without
-/// `--ignore-working-copy` does before anything else.
+/// (`jj git import`), with jj's automatic abandonment off.
+///
+/// A jj command run there without `--ignore-working-copy` imports so before
+/// anything else, with abandonment on unless configured off.
 ///
 /// knives reads a checkout in process or with `--ignore-working-copy`, and
 /// neither imports. A plain `git push` of a branch moves Git's
@@ -4936,7 +4938,17 @@ fn fetch_remotes(repo: &Path) -> Result<(), JjError> {
 /// local bookmark that tracks it, at the old commit until some jj command
 /// imports; a reader of that view judges the old commit. The import touches
 /// no working copy, and records an operation only where Git's refs differ
-/// from jj's view.
+/// from jj's view, or where jj reconciles divergent operations first, as
+/// any jj command does.
+///
+/// jj's default import abandons each commit that a ref Git moved or
+/// deleted no longer reaches and no bookmark keeps, and rebases what rests
+/// on it, a workspace's working copy among them. A plain `git push` that
+/// deletes or force-moves a remote branch would then hide work only that
+/// branch named, which the orphan gate of the next cut must still see, and
+/// leave the workspace whose working copy moved stale. So the import runs
+/// with `git.abandon-unreachable-commits=false`: it moves refs and adds the
+/// commits they name, and abandons and rewrites nothing.
 pub fn import_git_refs(repo: &Path) -> Result<(), JjError> {
     let _ = command(
         "jj",
@@ -4944,6 +4956,8 @@ pub fn import_git_refs(repo: &Path) -> Result<(), JjError> {
             "--repository",
             &path(repo),
             "--ignore-working-copy",
+            "--config",
+            "git.abandon-unreachable-commits=false",
             "git",
             "import",
         ],
