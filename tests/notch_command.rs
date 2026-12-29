@@ -413,7 +413,10 @@ fn a_commit_read_matches_a_shorter_recorded_id_and_keeps_the_pull_filter() {
         &["--json", "notch", commit, "--repo", "a-repo"],
     );
     let parsed: serde_json::Value = serde_json::from_slice(&read.stdout).expect("JSON");
-    assert_eq!(parsed["matched"], 1, "a full id missed its short record: {parsed}");
+    assert_eq!(
+        parsed["matched"], 1,
+        "a full id missed its short record: {parsed}"
+    );
     assert_eq!(parsed["read_by"], "commit", "{parsed}");
 
     // The pull-request filter holds: the entry is stamped 5, so a read under
@@ -425,7 +428,10 @@ fn a_commit_read_matches_a_shorter_recorded_id_and_keeps_the_pull_filter() {
         &["--json", "notch", commit, "--pr", "99", "--repo", "a-repo"],
     );
     let parsed: serde_json::Value = serde_json::from_slice(&other_pull.stdout).expect("JSON");
-    assert_eq!(parsed["matched"], 0, "the commit read ignored --pr: {parsed}");
+    assert_eq!(
+        parsed["matched"], 0,
+        "the commit read ignored --pr: {parsed}"
+    );
 
     // Control, so the clause above cannot pass by matching nothing ever: the
     // entry's own number finds it.
@@ -436,7 +442,10 @@ fn a_commit_read_matches_a_shorter_recorded_id_and_keeps_the_pull_filter() {
         &["--json", "notch", commit, "--pr", "5", "--repo", "a-repo"],
     );
     let parsed: serde_json::Value = serde_json::from_slice(&same_pull.stdout).expect("JSON");
-    assert_eq!(parsed["matched"], 1, "the entry's own number missed it: {parsed}");
+    assert_eq!(
+        parsed["matched"], 1,
+        "the entry's own number missed it: {parsed}"
+    );
 
     // Control: a value too short to name a commit must not match a selector
     // that merely starts with it.
@@ -464,7 +473,128 @@ fn a_commit_read_matches_a_shorter_recorded_id_and_keeps_the_pull_filter() {
         &["--json", "notch", commit, "--repo", "a-repo"],
     );
     let parsed: serde_json::Value = serde_json::from_slice(&read.stdout).expect("JSON");
-    assert_eq!(parsed["matched"], 1, "a six-character value named a commit: {parsed}");
+    assert_eq!(
+        parsed["matched"], 1,
+        "a six-character value named a commit: {parsed}"
+    );
+}
+
+#[test]
+fn a_commit_read_finds_an_entry_by_its_anchor() {
+    // Deleting the anchor clause from `names_commit` left every case green:
+    // all of them record the commit as EVIDENCE. This one records it
+    // nowhere — the note has no evidence, so its anchor is the only place
+    // the commit appears — and it needs a repository whose tip jujutsu can
+    // resolve, which the plain fixture checkout has not.
+    let lab = lab::Lab::new();
+    let home = lab_home(&lab);
+    lab.branch("feat-anchored", "anchored.txt", "a head to anchor at\n");
+    let wrote = notch_in(&lab, &home, "feat-anchored", &[]);
+    let anchor = written_anchor(&wrote)
+        .filter(|anchor| anchor.len() >= 12)
+        .expect("UNKNOWN: no anchor was written, so the anchor clause is not exercised");
+    let read = lab::knives_command(
+        &lab.work,
+        home.path(),
+        lab.temp_path(),
+        &["--json", "notch", anchor.as_str(), "--repo", "demo"],
+    )
+    .env("KNIVES_OWNER", "ses_fff688")
+    .output()
+    .expect("run knives");
+    assert_eq!(read.status.code(), Some(0), "{}", lab::text(&read));
+    let parsed: serde_json::Value = serde_json::from_slice(&read.stdout).expect("JSON");
+    assert_eq!(
+        parsed["matched"], 1,
+        "a read by the anchor found nothing: {parsed}"
+    );
+    assert_eq!(parsed["read_by"], "commit", "{parsed}");
+}
+
+#[test]
+fn a_commit_read_finds_an_entry_by_its_subject_and_survives_a_value_that_is_not_ascii() {
+    // Deleting the subject clause left every other case green for the same
+    // reason: they all record the commit as evidence. The second case is a
+    // value that is not ASCII, which the tool accepts and which a byte
+    // index into it cut in half, stopping the process with a panic.
+    let checkout = checkout();
+    let home = home();
+    let elsewhere = tempfile::tempdir().expect("somewhere else");
+
+    // THE SUBJECT CLAUSE. An entry whose subject IS a commit id: a note
+    // about one commit rather than about a branch. The subject is recorded
+    // SHORT and read in full, so the ordinary exact-subject compare cannot
+    // answer and only the commit path can: with the subject clause deleted
+    // this read finds nothing.
+    let subject_commit = "3f2a1d9e8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a39";
+    let short_subject = &subject_commit[..12];
+    let wrote = knives(
+        &home,
+        &checkout,
+        elsewhere.path(),
+        &[
+            "--json",
+            "notch",
+            short_subject,
+            "-m",
+            "a note whose subject is a commit",
+            "--repo",
+            "a-repo",
+        ],
+    );
+    assert_eq!(wrote.status.code(), Some(0), "{}", lab::text(&wrote));
+    let read = knives(
+        &home,
+        &checkout,
+        elsewhere.path(),
+        &["--json", "notch", subject_commit, "--repo", "a-repo"],
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&read.stdout).expect("JSON");
+    assert_eq!(
+        parsed["matched"], 1,
+        "a read by the subject commit found nothing: {parsed}"
+    );
+    assert_eq!(parsed["read_by"], "commit", "{parsed}");
+
+    // A VALUE THAT IS NOT ASCII. 25 three-byte characters: 75 bytes, so a
+    // byte index of 40 falls inside a character. The read must answer, not
+    // stop.
+    let wide = "\u{3b1}".repeat(25);
+    let wrote = knives(
+        &home,
+        &checkout,
+        elsewhere.path(),
+        &[
+            "--json",
+            "notch",
+            "feat/wide-evidence",
+            "-m",
+            "evidence that is not ASCII",
+            "--evidence",
+            wide.as_str(),
+            "--repo",
+            "a-repo",
+        ],
+    );
+    assert_eq!(wrote.status.code(), Some(0), "{}", lab::text(&wrote));
+    let commit = "06d778b9c1f04e2a9b0f5e8d7c3a1b2e4f607182";
+    let read = knives(
+        &home,
+        &checkout,
+        elsewhere.path(),
+        &["--json", "notch", commit, "--repo", "a-repo"],
+    );
+    assert_eq!(
+        read.status.code(),
+        Some(0),
+        "a read past a value that is not ASCII did not answer: {}",
+        lab::text(&read)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&read.stdout).expect("JSON");
+    assert_eq!(
+        parsed["matched"], 0,
+        "a wide value named a commit: {parsed}"
+    );
 }
 
 #[test]
@@ -502,7 +632,10 @@ fn a_commit_verify_checks_the_entries_that_name_the_commit() {
         &["--json", "notch", commit, "--verify", "--repo", "a-repo"],
     );
     let parsed: serde_json::Value = serde_json::from_slice(&verified.stdout).expect("JSON");
-    assert_eq!(parsed["checked"], 1, "a commit verify checked nothing: {parsed}");
+    assert_eq!(
+        parsed["checked"], 1,
+        "a commit verify checked nothing: {parsed}"
+    );
 
     // Control: a commit no entry names still checks nothing, so the count
     // above is the entries found and not a constant.

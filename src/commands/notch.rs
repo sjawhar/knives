@@ -317,8 +317,14 @@ fn names_commit(entry: &Entry, commit: &str) -> bool {
         if candidate.is_empty() || commit.is_empty() || candidate.len() < commit.len().min(12) {
             return false;
         }
-        let shared = candidate.len().min(commit.len());
-        candidate[..shared].eq_ignore_ascii_case(&commit[..shared])
+        // No slicing. A recorded value is whatever the writer put there,
+        // and a byte index into text that is not ASCII cuts a character in
+        // half and stops the process. `starts_with` both ways gives the
+        // same answer for every hexadecimal id and cannot panic, which is
+        // what `release_cut::names_commit` does.
+        let lower_candidate = candidate.to_ascii_lowercase();
+        let lower_commit = commit.to_ascii_lowercase();
+        lower_candidate.starts_with(&lower_commit) || lower_commit.starts_with(&lower_candidate)
     };
     entry.anchor.as_deref().is_some_and(named)
         || entry.subject.as_deref().is_some_and(named)
@@ -465,8 +471,9 @@ fn verify(
     // selected nothing and reported `checked: 0` with no flags, which reads
     // as a clean verify of that commit. Check the entries a read of the same
     // selector shows instead.
-    let selected = match commit_selector(request.subject).filter(|_| selected.is_empty()) {
-        Some(commit) => {
+    let selected = commit_selector(request.subject)
+        .filter(|_| selected.is_empty())
+        .map_or(selected, |commit| {
             let borrowed: Vec<&Entry> = entries.iter().collect();
             entries_naming_commit(
                 &borrowed,
@@ -474,9 +481,7 @@ fn verify(
                 request.dispositions.then_some(EntryClass::Disposition),
                 request.pr,
             )
-        },
-        None => selected,
-    };
+        });
     let selected: Vec<Entry> = selected.into_iter().cloned().collect();
     let visible = crate::jj::commits_matching(path, "all()")?
         .into_iter()
