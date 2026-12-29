@@ -36717,3 +36717,90 @@ fn a_plain_git_push_of_the_release_branch_during_the_cut_push_is_read_by_the_con
         "{out}"
     );
 }
+
+#[test]
+fn a_cut_refuses_a_local_release_branch_behind_its_publish_remote_naming_the_move() {
+    // Given: A, a cut of `feat/alpha`, pushed and recorded; then
+    // `integration@origin` untracked, so a jj import or fetch moves it and
+    // leaves the local `integration` where it is; then B, a merge of A and
+    // `feat/beta` made by hand with no bookmark on it, published by a plain
+    // `git push` of B to origin's `integration`. The cut's import moves
+    // `integration@origin` to B, a fast-forward of A, and the local
+    // `integration` stays at A (INFRA-10245).
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "{}", both(&first));
+    let a = publish(&lab);
+    lab.jj_work(["bookmark", "untrack", "integration@origin"]);
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    lab.jj_work([
+        "new",
+        "-r",
+        a.as_str(),
+        "-r",
+        "feat/beta",
+        "-m",
+        "integration, composed by hand",
+    ]);
+    let b = CommitId::new(lab.revision(lab.work_path(), "@", "commit_id"));
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let refspec = format!("{}:refs/heads/integration", b.as_str());
+    lab::git_output(
+        lab.work_path(),
+        ["push", "--quiet", "origin", refspec.as_str()],
+    );
+    let before = entries(&home).len();
+
+    // When: the release is cut.
+    let cut = knives_release(&lab, &home, &["cut"]);
+    let out = both(&cut);
+
+    // Then: the cut does not call B dropped work; it refuses because the
+    // local branch is behind its publish remote, naming both positions and
+    // the move that fixes it, and writes and moves nothing.
+    assert!(
+        !out.contains("would be dropped"),
+        "the cut must not call B ({}), the publish remote's fast-forward of the local release, \
+         dropped work: {out}",
+        b.short()
+    );
+    assert!(
+        out.contains(&format!(
+            "demo: refusing to cut: local integration ({}) is behind integration@origin ({}); \
+             run `jj bookmark set integration -r {}` and cut again; nothing was written\n",
+            a.short(),
+            b.short(),
+            b.short()
+        )),
+        "{out}"
+    );
+    assert_eq!(cut.status.code(), Some(3), "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+    assert_eq!(
+        (
+            commit_at(&lab, "integration"),
+            commit_at(&lab, "integration@origin")
+        ),
+        (a.clone(), b.clone()),
+        "the refusal moves nothing: {out}"
+    );
+
+    // When: the printed command is run, then the release is cut again.
+    lab.jj_work(["bookmark", "set", "integration", "-r", b.short()]);
+    let again = knives_release(&lab, &home, &["cut"]);
+    let out = both(&again);
+
+    // Then: the cut records B, with A as its carrier.
+    assert_ne!(again.status.code(), Some(3), "{out}");
+    assert_eq!(entries(&home).len(), before + 1, "{out}");
+    let event = newest_event(&home);
+    assert!(event.text.starts_with("cut integration as "), "{event:?}");
+    assert_eq!(
+        event.evidence.first(),
+        Some(&b.as_str().to_owned()),
+        "{event:?}"
+    );
+    assert!(records_carrier(&event, &a), "{event:?}");
+}
