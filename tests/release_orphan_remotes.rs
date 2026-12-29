@@ -421,3 +421,40 @@ fn work_nothing_holds_is_refused_beside_a_held_working_copy_and_copy() {
     // Then: the orphan gate refuses it and lists C1 alone.
     assert_refused_for(&lab, &output, &on_top);
 }
+
+#[test]
+fn a_branch_pushed_on_the_release_while_the_cut_runs_is_judged_from_one_state() {
+    // Given (INFRA-10245): C1 on P, held by an untracked branch of `origin`;
+    // the cut started and held at its first revset query, after it opened
+    // the repository and read the bookmarks it keeps; meanwhile another lane
+    // makes C2 on P, pushes it as `bet/n2` and forgets its local bookmark,
+    // so this clone holds C2 as `bet/n2@origin` alone, as a lane's
+    // `jj describe` imported a new branch on oh-my-pi's release during its
+    // cut.
+    let (lab, home, _previous, on_top) = work_on_a_published_release(Some(("origin", "bet/n1")));
+    let holding = lab::Holding::new(&lab::on_path("jj"), "*knives_internal_query*");
+    let mut cut = lab::release_command(&lab, &home, lab::ReleaseOutput::Text, &["cut", NEXT]);
+    let child = match holding.hold(&mut cut) {
+        Ok(child) => child,
+        Err(output) => panic!(
+            "the cut ended before its first revset query: {}",
+            lab::text(&output)
+        ),
+    };
+    lab.jj_work(["new", PREVIOUS, "-m", "work made while the cut runs"]);
+    std::fs::write(lab.work.join("n2.txt"), "n2\n").expect("write C2");
+    lab.jj_work(["bookmark", "create", "bet/n2", "-r", "@"]);
+    lab.jj_work(["new", "main@origin"]);
+    lab.jj_work(["git", "push", "--remote", "origin", "--bookmark", "bet/n2"]);
+    lab.jj_work(["bookmark", "forget", "bet/n2"]);
+    let made = commit_at(&lab, "bet/n2@origin");
+
+    // When: the cut goes on.
+    let output = holding.release(child);
+
+    // Then: the orphan gate judges the state the cut read its keepers from,
+    // where C2 does not exist yet, and the cut is made: it lists neither C1
+    // nor C2.
+    assert_not_refused_for(&output, &on_top);
+    assert_not_refused_for(&output, &made);
+}
