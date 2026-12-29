@@ -226,6 +226,13 @@ impl<'f, T> Recording<'f, T> {
 /// path that the fork's change made it take as a changed fork
 /// ([`Recording::changed_path`]), never as an error.
 ///
+/// Each pass imports Git's refs under its lock, before the body opens the
+/// repository ([`knives::jj::import_git_refs`]), so the view it judges
+/// holds a plain `git push` made before that lock, the one made while the
+/// lock was let go for the push among them: a confirming pass that reads
+/// another commit than the first pass read names a changed fork. An import
+/// that fails after the push is told as a confirming pass's error is.
+///
 /// Either note calls a pushed ref unrecorded only if the ledger read under
 /// the second lock holds no event whose first evidence is that commit.
 /// Otherwise it identifies the event. If that locked read is unavailable, the
@@ -236,6 +243,7 @@ pub(crate) fn record_in_two_passes<T>(
     body: impl Fn(&mut Recording<'_, T>) -> anyhow::Result<Exit>,
 ) -> anyhow::Result<Exit> {
     let lock = ForkHold::of(ForkLock::acquire(&fork.upstream)?);
+    knives::jj::import_git_refs(&fork.checkout.path)?;
     let mut recording = Recording {
         lock: &lock,
         building: true,
@@ -271,6 +279,18 @@ pub(crate) fn record_in_two_passes<T>(
     // Capture this under the second lock: a refusing body may release the
     // lock before looking up a fetch remedy on the network.
     let ledger = Ledger::for_fork(fork).read();
+    if let Err(error) = knives::jj::import_git_refs(&fork.checkout.path) {
+        stopped_on_error(
+            fork,
+            verb,
+            &prepared.writes,
+            ledger.as_ref().ok().map(|read| read.entries.as_slice()),
+        );
+        return Err(anyhow::Error::new(error).context(format!(
+            "{}: {verb} could not import Git's refs again after the push",
+            fork.name
+        )));
+    }
     let mut recording = Recording {
         lock: &lock,
         building: false,
