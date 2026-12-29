@@ -985,11 +985,15 @@ test.serial(
       id,
       message: { role: "toolResult", content: [{ type: "text", text }] },
     });
-    // The block before the compaction has left the model's context; the two after it are there.
+    // The blocks before the newest boundary have left the model's context (an older compaction and
+    // a /clear sit before it); the two after it are there.
     const branch: Entry[] = [
+      assistant("t0"),
+      toolResult("t0-result", `out ${block("guidance", "aaa0")}`),
+      { type: "compaction", id: "c0" },
       assistant("t1"),
       toolResult("t1-result", `out ${block("guidance", "aaa1")}`),
-      { type: "compaction", id: "c1" },
+      { type: "reset_boundary", id: "r1" },
       assistant("t2"),
       toolResult("t2-result", `out ${block("guidance", "ccc3")}${block("notice", "ddd4")}`),
       assistant("t3"),
@@ -1003,9 +1007,11 @@ test.serial(
       knivesExtension({ on: (name: string, handler: Handler) => handlers.set(name, handler) });
       const sessionManager = { getSessionId: () => "whole", getBranch: () => [...branch] };
       await handlers.get("session_start")?.({}, { cwd: "/repo", sessionManager });
-      // `late-call` is in no assistant message the branch holds yet: omp appends that message once
-      // its request capture settles, so a fast tool's result can come first.
-      for (const toolCallId of ["t3-call", "late-call"]) {
+      // `t1-call` is a late result whose turn sits before the newest boundary (omp's per-call
+      // deadline gave the model a timeout result and ran on). `late-call` is in no assistant message
+      // the branch holds yet: omp appends that message once its request capture settles, so a fast
+      // tool's result can come first.
+      for (const toolCallId of ["t3-call", "t1-call", "late-call"]) {
         await handlers.get("tool_result")?.(
           {
             toolName: "read",
@@ -1027,8 +1033,58 @@ test.serial(
         });
       expect(sent).toEqual([
         { turn: "t3", guidance: ["ccc3", "ddd4"], notices: ["ddd4"] },
+        { turn: "t1", guidance: ["ccc3", "ddd4"], notices: ["ddd4"] },
         { turn: "late-call", guidance: ["ccc3", "ddd4"], notices: ["ddd4"] },
       ]);
+    });
+  }
+);
+
+test.serial(
+  "the OMP adapter speaks for the session omp moved it to with /new, /resume, /fork or /branch",
+  async () => {
+    type Handler = (event: unknown, ctx: unknown) => Promise<unknown>;
+    await mockRequest("{}", async (record) => {
+      const handlers = new Map<string, Handler>();
+      // Loaded by path for the reason the chat-turn test above gives: omp's types stay out of
+      // the plugin's typecheck.
+      const adapter = join(import.meta.dir, "..", "omp", "extensions", "knives.ts");
+      const knivesExtension = (await import(adapter)).default as (api: unknown) => void;
+      knivesExtension({ on: (name: string, handler: Handler) => handlers.set(name, handler) });
+      const session = (id: string) => ({ getSessionId: () => id, getBranch: () => [] });
+      const read = async (id: string): Promise<void> => {
+        await handlers.get("tool_result")?.(
+          {
+            toolName: "read",
+            toolCallId: `${id}-call`,
+            input: { path: "/repo/src/file.ts" },
+            content: [{ type: "text", text: "tool output" }],
+          },
+          { getSystemPrompt: () => ["base"], sessionManager: session(id) }
+        );
+      };
+      await handlers.get("session_start")?.({}, { cwd: "/repo", sessionManager: session("first") });
+      await read("first");
+      await handlers.get("session_switch")?.(
+        { type: "session_switch", reason: "resume" },
+        { cwd: "/repo", sessionManager: session("resumed") }
+      );
+      await read("resumed");
+      await handlers.get("session_branch")?.(
+        { type: "session_branch", reason: "fork" },
+        { cwd: "/repo", sessionManager: session("forked") }
+      );
+      await read("forked");
+      const sessions = (await readFile(`${record}.stdin`, "utf8"))
+        .split("\n")
+        .filter((line) => line.length > 0)
+        .map((line) => {
+          const request: unknown = JSON.parse(line);
+          return typeof request === "object" && request !== null && "session_id" in request
+            ? request.session_id
+            : undefined;
+        });
+      expect(sessions).toEqual(["first", "resumed", "forked"]);
     });
   }
 );

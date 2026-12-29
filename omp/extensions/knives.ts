@@ -83,10 +83,16 @@ export default function knivesExtension(pi: ExtensionAPI): void {
     return directory === null ? {} : { skillPaths: [directory] };
   });
 
-  pi.on("session_start", async (_event, ctx: ExtensionContext) => {
+  // omp keeps this one extension instance when /new, /resume, /fork or /branch moves it to another
+  // session file (session_switch, session_branch), and that file has its own session id: without
+  // these, every hook after the move would speak for the session the process started with.
+  const bindSession = async (_event: unknown, ctx: ExtensionContext): Promise<void> => {
     sessionId = ctx.sessionManager.getSessionId();
     hooks = createKnivesHooks(ctx.cwd, options);
-  });
+  };
+  pi.on("session_start", bindSession);
+  pi.on("session_switch", bindSession);
+  pi.on("session_branch", bindSession);
 
   pi.on("tool_result", async (event, ctx: ExtensionContext) => {
     if (!relevantTools.has(event.toolName) || sessionId === undefined || hooks === undefined)
