@@ -905,6 +905,47 @@ fn a_member_advanced_after_the_confirming_pass_read_refuses_the_include() {
 }
 
 #[test]
+fn a_target_advanced_after_the_confirming_pass_read_refuses_the_rebase() {
+    // A rebase moves the release onto the commit its target names. A plain
+    // `git push` of that target made after the confirming pass's import went
+    // unseen: the rebase moved the release onto the older commit and
+    // recorded it (INFRA-10245 review). The landing reads the target again.
+    // Given: a recorded cut of alpha and beta; and a `jj` that, right after
+    // the third `jj git import`, advances upstream's trunk and fetches it.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = home_after_first_cut(&lab);
+    lab.advance_upstream("upstream advance\n");
+    let before = commit_at(&lab, "main@upstream");
+    let events = entries(&home);
+    let (_shim, path, pushed) =
+        lab::jj_that_acts_before_import(&lab, 4, "jj git fetch --remote upstream");
+    lab.advance_upstream_unfetched("a later upstream advance\n");
+
+    // When: the release is rebased onto the trunk.
+    let output = lab::release_command(
+        &lab,
+        &home,
+        lab::ReleaseOutput::Text,
+        &["rebase", "main@upstream"],
+    )
+    .env("PATH", path)
+    .output()
+    .expect("run knives release rebase");
+
+    // Then: the fetch ran and the trunk moved; the rebase refused, naming
+    // the target, and appended no event.
+    let out = text(&output);
+    assert!(pushed.exists(), "the fetch did not run: {out}");
+    assert_ne!(commit_at(&lab, "main@upstream"), before, "{out}");
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(out.contains("main@upstream"), "{out}");
+    assert!(out.contains("the fork changed while"), "{out}");
+    assert_eq!(entries(&home), events, "{out}");
+}
+
+#[test]
 fn an_include_whose_replaced_release_gains_a_bookmark_during_its_push_keeps_it_and_records_nothing()
 {
     // Given: a release and a hook that keeps its replaced commit by another name.

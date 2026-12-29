@@ -188,6 +188,49 @@ fn a_keeper_deleted_after_the_confirming_pass_read_refuses_the_cut() {
 }
 
 #[test]
+fn a_working_copy_moved_off_the_work_it_kept_after_the_confirming_pass_read_refuses_the_cut() {
+    // A working copy keeps its commit and every ancestor from being an
+    // orphan, so a workspace that steps off work nothing else holds strands
+    // it. A `jj new` made after the confirming pass's import went unseen,
+    // and the cut recorded a composition that strands C1 (INFRA-10245
+    // review).
+    // Given (R10, K13 1): C1 on top of the published P, held by nothing but
+    // the work checkout, which has it checked out; and a `jj` that, just
+    // before the fourth `jj git import`, steps that working copy off it.
+    let (lab, home, _previous, on_top) = work_on_a_published_release(None);
+    lab.jj_work(["edit", on_top.as_str()]);
+    let (_shim, path, stepped) = lab::jj_that_acts_before_import(&lab, 4, "jj new main@origin");
+
+    // When: the next release is cut.
+    let output = lab::release_command(&lab, &home, lab::ReleaseOutput::Text, &["cut", NEXT])
+        .env("PATH", path)
+        .output()
+        .expect("run knives release cut");
+
+    // Then: the step ran; the cut refused, naming the workspace, and the
+    // next release was not made.
+    let out = String::from_utf8_lossy(&output.stdout).into_owned()
+        + &String::from_utf8_lossy(&output.stderr);
+    assert!(stepped.exists(), "the working copy did not move: {out}");
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains("the working copy of workspace default moved"),
+        "{out}"
+    );
+    assert!(
+        Repo::open(&lab.work)
+            .expect("reopen after the refusal")
+            .resolve_commit(NEXT)
+            .is_err(),
+        "the refused cut was made anyway: {out}"
+    );
+    assert!(
+        lab::is_visible(&lab, &on_top),
+        "C1 is not visible any more: {out}"
+    );
+}
+
+#[test]
 fn the_orphan_gate_keeps_a_commit_a_publish_remote_branch_holds() {
     // Given (R10, K13 2): C1 held only by a branch of the publish remote,
     // under a name that is not a release name.
