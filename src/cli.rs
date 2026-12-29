@@ -32,6 +32,27 @@ fn reason_text(value: &str) -> Result<String, String> {
         .ok_or_else(|| "a why must hold a reason, not be empty or only whitespace".to_owned())
 }
 
+/// A `--new-base` reason or `--new-base-proof` link. It is a reason's text
+/// ([`reason_text`]) that also holds no semicolon, the mark a cut event's
+/// text joins its parts with: an operator's words are kept raw in that
+/// text, and a reader of a later cut asks whether the text holds
+/// `; not held against `, `; union: `, `; unchecked: ` or `; recorded:
+/// composed outside knives` (`release_model::not_held_against`,
+/// `CompositionBaseline::stand_in`, `native_cut`). Without a semicolon in
+/// the words, none of those can read what the operator wrote as a part of
+/// the record.
+fn new_base_text(value: &str) -> Result<String, String> {
+    let text = reason_text(value)?;
+    if text.contains(';') {
+        return Err(
+            "a new base's reason and its proof must hold no `;`, which marks off the parts of a \
+             record's text; write the words without it"
+                .to_owned(),
+        );
+    }
+    Ok(text)
+}
+
 /// A notch's `-m` that holds text. A note is read later by someone who was
 /// not there, and an empty or whitespace-only one tells them nothing: its
 /// evidence and anchor say what it is about, never what happened. A shell
@@ -1080,21 +1101,36 @@ pub enum ReleaseAction {
         /// Use it where the fork moved onto a newer upstream commit and its
         /// line was rebuilt there, so the recorded members of the old chain
         /// are no longer what the release is made of. The record holds the
-        /// release to none of them: no member of the old chain is read, and
-        /// no line of one is named lost. Its own member parents are read as
-        /// any cut reads them, and the next ordinary cut is held to those.
+        /// release to none of them: none of its members is compared with
+        /// one of theirs, and no line of one is named lost. Its own member
+        /// parents are read as any cut reads them, and the next ordinary
+        /// cut is held to those.
         ///
         /// It is refused unless every member parent of the release stands
         /// on a newer upstream commit than the branch's newest recorded
         /// write: the one upstream commit that they all stand on must be
         /// above that write's own, and the two must differ. A member still
-        /// on the old base is named and refused. A carrier is no member,
-        /// so a release whose own members all stand on the new base,
-        /// merged onto the old record, passes: knives cannot tell that
-        /// from a line rebuilt on the new base, and the reason and the
-        /// proof link stand in the record for whoever reads it. It records
-        /// the publish remote's commit of the branch, so push the release
-        /// first. Every other refusal stays.
+        /// on the old base is named and refused, and so is a member that
+        /// the upstream trunk already holds, which stands where the trunk
+        /// stands and of which this repository reads no line of its own.
+        /// A release that merges no earlier recorded write of the branch
+        /// is refused too: without the record it leaves, there is nothing
+        /// to read it against. A carrier is no member, so a release whose
+        /// own members all stand on the new base, merged onto the old
+        /// record, passes: knives cannot tell that from a line rebuilt on
+        /// the new base, and the reason and the proof link stand in the
+        /// record for whoever reads it. It records the publish remote's
+        /// commit of the branch, so push the release first.
+        ///
+        /// What stays: the refusals above, and every refusal that reads the
+        /// release's own members (a line of one of them that the release
+        /// lost, a file that neither they nor the trunk explain). What ends
+        /// is the hold on the old chain. The record says nothing of a fix
+        /// by hand of the old chain that the release drops, keeps in part
+        /// or rewrites to text no parent holds, and at such a file the next
+        /// cut does not hold the fix either; at a file where the release
+        /// keeps it whole, the next cut holds it. The proof answers for
+        /// those changes. Neither REASON nor LINK may hold a semicolon.
         ///
         /// The event says `; starts a new upstream base at <commit>; why
         /// the new base: <REASON>; proof of the earlier changes: <LINK>;
@@ -1103,7 +1139,7 @@ pub enum ReleaseAction {
         #[arg(
             long,
             value_name = "REASON",
-            value_parser = reason_text,
+            value_parser = new_base_text,
             requires = "new_base_proof",
             conflicts_with_all = ["at", "corrects", "predecessor", "member", "tree"]
         )]
@@ -1111,7 +1147,7 @@ pub enum ReleaseAction {
         /// Where the proof lives that names every change of the old base and
         /// what became of it. knives stores the link and judges no proof.
         /// Requires `--new-base`.
-        #[arg(long, value_name = "LINK", value_parser = reason_text, requires = "new_base")]
+        #[arg(long, value_name = "LINK", value_parser = new_base_text, requires = "new_base")]
         new_base_proof: Option<String>,
     },
     /// Rebase the composition onto an upstream commit, as `jj rebase -b <release> -d <target>`.

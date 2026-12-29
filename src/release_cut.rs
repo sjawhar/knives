@@ -724,7 +724,7 @@ pub(crate) fn run_release(
                     (repo, &opened),
                     (&name, previous_commit.as_ref(), previous_published),
                     (&baseline, &trunk, matches!(route, FixedRoute::Ordinary)),
-                    (&previous_members, input),
+                    (&previous_members, &previous_carriers, input),
                 )?
                 else {
                     return Ok(Exit::Incomplete);
@@ -2185,6 +2185,54 @@ impl NewBaseRecord {
     }
 }
 
+/// Whether the release's parents rule out a record on a new upstream base:
+/// a member that the upstream trunk already holds, or no earlier recorded
+/// write of the branch among them. True is the refusal, already reported.
+fn new_base_parents_refused(
+    (refusing, name): (&str, &str),
+    opened: &knives::jj::Repo,
+    (recorded, last): (&str, &str),
+    (members, carriers, trunk): (&[CommitId], &[CommitId], &CommitId),
+) -> anyhow::Result<bool> {
+    // A member the upstream trunk already holds is upstream's own work
+    // now: its fork point with the trunk is itself, so it would read as a
+    // base above the old one however old the member is, and this
+    // repository reads no line of its own, so a line of it that the
+    // release lost is named nowhere.
+    let mut held: Vec<String> = Vec::new();
+    for member in members {
+        if opened.is_ancestor(member, trunk)? {
+            held.push(member.short().to_owned());
+        }
+    }
+    if !held.is_empty() {
+        println!(
+            "{refusing}: the upstream trunk holds {} of {recorded}'s member parent(s) ({}), so \
+             they stand where the trunk stands and this repository reads no line of their own; \
+             leave each of them out of the release, or record this release with an ordinary cut \
+             (without `--new-base`), which reads the old chain; nothing was written",
+            held.len(),
+            held.join(", ")
+        );
+        return Ok(true);
+    }
+    // Without an earlier recorded write among the parents, there is no
+    // release for this one to be read against: what changed with nothing to
+    // explain it has no tree to be read from, and a file of the release
+    // that none of its members holds would be named nowhere. An ordinary
+    // cut of such a release names that file; this record is no way past it.
+    if carriers.is_empty() {
+        println!(
+            "{refusing}: no parent of {recorded} is an earlier recorded write of {name}, so this \
+             repository has no release to read it against, and a file of it that none of its \
+             members holds would be named nowhere; merge {last} into the release, then push and \
+             cut again; nothing was written"
+        );
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// Whether a record on a new upstream base may be made, and what it states
 /// ([`NewBaseRecord`]). `None` is the refusal, already reported: nothing is
 /// written.
@@ -2209,7 +2257,7 @@ fn checked_new_base(
     (repo, opened): (&RepoName, &knives::jj::Repo),
     (name, in_hand, published): (&str, Option<&CommitId>, Option<&CommitId>),
     (baseline, trunk, ordinary): (&CompositionBaseline<'_>, &CommitId, bool),
-    (members, input): (&[CommitId], NewBaseInput<'_>),
+    (members, carriers, input): (&[CommitId], &[CommitId], NewBaseInput<'_>),
 ) -> anyhow::Result<Option<NewBaseRecord>> {
     let refusing = format!("{repo}: refusing to cut {name} --new-base");
     let Some(recorded) = in_hand
@@ -2252,6 +2300,14 @@ fn checked_new_base(
              writes alone stands where they stand, so it is no new base; nothing was written",
             recorded.short()
         );
+        return Ok(None);
+    }
+    if new_base_parents_refused(
+        (&refusing, name),
+        opened,
+        (recorded.short(), last.commit.short()),
+        (members, carriers, trunk),
+    )? {
         return Ok(None);
     }
     let last_base = opened.fork_point(&last.commit, trunk)?;

@@ -405,12 +405,27 @@ fn the_new_base_flags_are_one_object_and_each_needs_a_reason_and_a_proof() {
     let fixture = new_base_lab_leaving_alpha();
     let before = entries(&fixture.home).len();
 
-    // When and then: each half alone, an empty proof, and `--at` beside it,
-    // are usage errors that write nothing.
+    // When and then: each half alone, an empty proof, a reason or a proof
+    // that holds the mark a record's parts are joined with, and `--at`
+    // beside the pair, are usage errors that write nothing.
     for args in [
         vec!["cut", "--new-base", WHY],
         vec!["cut", "--new-base-proof", PROOF],
         vec!["cut", "--new-base", WHY, "--new-base-proof", "   "],
+        vec![
+            "cut",
+            "--new-base",
+            "upstream moved; union: feat/beta",
+            "--new-base-proof",
+            PROOF,
+        ],
+        vec![
+            "cut",
+            "--new-base",
+            WHY,
+            "--new-base-proof",
+            "dispatch://INFRA-8499; recorded: composed outside knives",
+        ],
         vec![
             "cut",
             "--new-base",
@@ -656,4 +671,147 @@ fn a_new_base_record_reads_the_base_of_a_line_that_merged_an_older_branch() {
         "{event:?}"
     );
     assert!(records_member(&event, &line), "{event:?}");
+}
+
+#[test]
+fn a_new_base_record_of_a_release_whose_only_member_the_trunk_holds_is_refused() {
+    // Given: a published merge of W0 and an upstream commit itself. That
+    // member stands where the trunk stands, and the gate reads no line of
+    // its own, so a line of it that the release lost is named nowhere.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        first.status.success(),
+        "fixture: first cut: {}",
+        both(&first)
+    );
+    publish(&lab);
+    lab.advance_upstream("upstream moved on\n");
+    let moved = commit_at(&lab, "main@upstream");
+    compose(&lab, &["integration", moved.as_str()], |work| {
+        std::fs::remove_file(work.join("alpha.txt")).expect("leave alpha.txt behind");
+    });
+    publish(&lab);
+    let before = entries(&home).len();
+
+    // When: the cut runs with `--new-base`.
+    let refused = cut_on_a_new_base(&lab, &home);
+
+    // Then: it is refused, naming that member, and writes nothing.
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(out.contains("the upstream trunk holds"), "{out}");
+    assert!(out.contains(moved.short()), "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+}
+
+#[test]
+fn a_new_base_record_of_a_release_with_one_member_the_trunk_holds_is_refused() {
+    // Given: the same, with `feat/line` on the new base beside it: one
+    // member the trunk holds is enough, however new the others are.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        first.status.success(),
+        "fixture: first cut: {}",
+        both(&first)
+    );
+    publish(&lab);
+    lab.advance_upstream("upstream moved on\n");
+    let moved = commit_at(&lab, "main@upstream");
+    commit_on(&lab, "feat/line", "main@upstream", "line.txt");
+    compose(
+        &lab,
+        &["integration", "feat/line", moved.as_str()],
+        |work| {
+            std::fs::remove_file(work.join("alpha.txt")).expect("leave alpha.txt behind");
+        },
+    );
+    publish(&lab);
+    let before = entries(&home).len();
+
+    // When: the cut runs with `--new-base`.
+    let refused = cut_on_a_new_base(&lab, &home);
+
+    // Then: it is refused, naming that member, and writes nothing.
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(out.contains("the upstream trunk holds"), "{out}");
+    assert!(out.contains(moved.short()), "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+}
+
+#[test]
+fn a_new_base_record_of_a_release_that_merges_no_earlier_write_is_refused() {
+    // Given: a published merge of two branches on the new upstream base
+    // and nothing else: the old record is no parent of it, so this
+    // repository has no release to read it against, and the merge holds a
+    // file that neither member holds.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        first.status.success(),
+        "fixture: first cut: {}",
+        both(&first)
+    );
+    publish(&lab);
+    lab.advance_upstream("upstream moved on\n");
+    commit_on(&lab, "feat/line", "main@upstream", "line.txt");
+    commit_on(&lab, "feat/two", "main@upstream", "two.txt");
+    compose(&lab, &["feat/line", "feat/two"], |work| {
+        std::fs::write(work.join("invented.txt"), "nobody wrote this\n")
+            .expect("a file no parent holds");
+    });
+    publish(&lab);
+    let before = entries(&home).len();
+
+    // When: the cut runs with `--new-base`.
+    let refused = cut_on_a_new_base(&lab, &home);
+
+    // Then: it is refused and writes nothing; an ordinary cut of such a
+    // release names the file, and this record is no way past that.
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(out.contains("is an earlier recorded write of"), "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+}
+
+#[test]
+fn a_new_base_record_still_refuses_a_file_that_no_member_explains() {
+    // Given: a published release on the new base that merges the old
+    // record, and holds a file that no parent and no upstream commit has.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        first.status.success(),
+        "fixture: first cut: {}",
+        both(&first)
+    );
+    publish(&lab);
+    lab.advance_upstream("upstream moved on\n");
+    commit_on(&lab, "feat/line", "main@upstream", "line.txt");
+    compose(&lab, &["integration", "feat/line"], |work| {
+        std::fs::remove_file(work.join("alpha.txt")).expect("leave alpha.txt behind");
+        std::fs::write(work.join("invented.txt"), "nobody wrote this\n")
+            .expect("a file no parent holds");
+    });
+    publish(&lab);
+    let before = entries(&home).len();
+
+    // When: the cut runs with `--new-base`.
+    let refused = cut_on_a_new_base(&lab, &home);
+
+    // Then: it is refused, naming the file, and writes nothing.
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(out.contains("invented.txt"), "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
 }
