@@ -2345,6 +2345,16 @@ fn plan_scanned(
             remote: RemoteName::new(publish_remote),
         })
         .cloned();
+    // A fixed branch's local bookmark behind its publish remote's ref, which
+    // the cut refuses to carry, is said here too, with the same move.
+    if let Some(behind) =
+        crate::release_model::local_release_behind(repo, entry, &tips, (&reference, &commit))?
+    {
+        plan.notes.push(format!(
+            "{} before a cut, which refuses until then",
+            behind.line()
+        ));
+    }
 
     let trunks = trunk_positions(repo, entry)?;
     let trunk_tip = repo.resolve_commit(&entry.trunk_ref()).ok();
