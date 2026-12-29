@@ -454,3 +454,139 @@ fn an_empty_commit_at_the_tip_does_not_make_a_branch_read_as_landed() {
     // Then: the first replay's content decides it, not the empty last one
     assert_eq!(outcome, RebaseOutcome::CleanNonEmpty);
 }
+
+/// What a read must leave as it found it in a colocated checkout: every ref,
+/// every Git object, every file of jj's commit metadata
+/// (`.jj/repo/store/extra`), and every lock file under `.git` and `.jj`.
+#[derive(Debug, PartialEq, Eq)]
+struct Repository {
+    refs: Vec<String>,
+    objects: Vec<String>,
+    commit_metadata: Vec<String>,
+    locks: Vec<String>,
+}
+
+fn repository(checkout: &Path) -> Repository {
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(checkout)
+            .output()
+            .expect("run git");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        let mut lines: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        lines.sort();
+        lines
+    };
+    let mut locks = files_under(&checkout.join(".git"));
+    locks.extend(files_under(&checkout.join(".jj")));
+    locks.retain(|path| {
+        let path = Path::new(path);
+        path.file_name().is_some_and(|name| name == "lock")
+            || path
+                .extension()
+                .is_some_and(|extension| extension == "lock")
+    });
+    Repository {
+        refs: git(&["for-each-ref", "--format=%(refname) %(objectname)"]),
+        objects: git(&[
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check=%(objectname) %(objecttype)",
+        ]),
+        commit_metadata: files_under(&checkout.join(".jj/repo/store/extra")),
+        locks,
+    }
+}
+
+/// Every file under `directory`, recursively, by its full path, sorted.
+fn files_under(directory: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(&next).expect("list a repository directory") {
+            let path = entry.expect("read a directory entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(path.display().to_string());
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// `knives --json status demo --no-github`, which runs the landed probe: the
+/// landed verdict it gives `branch`, if any, and all it said.
+fn status_landed(lab: &Lab, home: &tempfile::TempDir, branch: &str) -> (Option<String>, String) {
+    let output = lab::knives(lab, home, &["--json", "status", "demo", "--no-github"]);
+    let said = lab::text(&output);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("status JSON ({error}): {said}"));
+    let landed = report["branches"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["name"] == branch))
+        .and_then(|row| row["landed"].as_str())
+        .map(str::to_owned);
+    (landed, said)
+}
+
+#[test]
+fn the_landed_probe_of_status_leaves_the_repository_as_it_found_it() {
+    // On 2026-12-29 one `knives status` wrote 701 replayed commits into a
+    // fork's shared store in 88 seconds: a `refs/jj/keep/*` ref, a Git object
+    // and a commit-metadata table file for each, and no operation recorded
+    // any of it. A read writes nothing to the repository it reads.
+    // Given: an open branch, a trunk that moved on, and refs packed as a
+    // repository that has run `git gc` holds them.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.advance_upstream("advance\n");
+    lab::git_output(&lab.work, ["pack-refs", "--all"]);
+    let (home, _consumer) = lab::release_test_home(&lab);
+    let before = repository(&lab.work);
+
+    // When: status runs with the landed probe.
+    let (landed, said) = status_landed(&lab, &home, "feat/alpha");
+
+    // Then: the probe replayed the branch and answered, and the repository
+    // holds every ref, object, metadata file and lock it held before, and no
+    // other.
+    assert_eq!(landed.as_deref(), Some("not-in-trunk"), "{said}");
+    assert_eq!(
+        repository(&lab.work),
+        before,
+        "the landed probe of a status changed the repository it read"
+    );
+}
+
+#[test]
+fn the_landed_probe_of_status_answers_while_a_stale_packed_refs_lock_stands() {
+    // A writer killed while it holds `.git/packed-refs.lock` leaves the lock
+    // behind, as the process that wrote those 701 commits did. A read takes
+    // no ref lock, so it answers while one stands.
+    // Given: an open branch, a trunk that moved on, packed refs, and the
+    // lock a killed writer left.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.advance_upstream("advance\n");
+    lab::git_output(&lab.work, ["pack-refs", "--all"]);
+    let (home, _consumer) = lab::release_test_home(&lab);
+    let lock = lab.work.join(".git/packed-refs.lock");
+    std::fs::write(&lock, "").expect("leave a stale packed-refs lock");
+
+    // When: status runs with the landed probe.
+    let (landed, said) = status_landed(&lab, &home, "feat/alpha");
+
+    // Then: the probe answered, and the lock is the one it found.
+    assert_eq!(
+        landed.as_deref(),
+        Some("not-in-trunk"),
+        "the landed probe of a status needed the packed-refs lock: {said}"
+    );
+    assert!(lock.exists(), "status removed a lock it did not take");
+}
