@@ -612,9 +612,10 @@ pub(crate) fn run_release(
                 };
                 match &route {
                     FixedRoute::Historical(_) => (release::CarriedFrom::Recorded, String::new()),
-                    FixedRoute::Ordinary | FixedRoute::Plain(_) => {
-                        (from, announce_unchecked(repo, &in_hand, &standing))
-                    }
+                    FixedRoute::Ordinary | FixedRoute::Plain(_) => (
+                        from,
+                        announce_unchecked(repo, &in_hand, &standing, release::UncheckedWrite::Cut),
+                    ),
                 }
             }
             (None, _) => (release::CarriedFrom::Unledgered, String::new()),

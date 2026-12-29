@@ -1375,8 +1375,10 @@ fn a_fixed_cut_of_a_published_commit_edited_by_hand_records_it_unchecked_and_mak
     let output = knives_release(&lab, &home, &["cut"]);
 
     // Then: it records the published commit, says knives could not check
-    // it against its recorded writes (the event carries the unchecked mark),
-    // writes one event, makes no commit, and leaves the bookmark on it.
+    // it against its recorded writes and that the cut records it as it is
+    // (the event carries the unchecked mark), never that the maintainer
+    // must edit the composition first; writes one event, makes no commit,
+    // and leaves the bookmark on it.
     let out = both_streams(&output);
     assert_ne!(output.status.code(), Some(3), "{out}");
     assert!(
@@ -1386,7 +1388,15 @@ fn a_fixed_cut_of_a_published_commit_edited_by_hand_records_it_unchecked_and_mak
         )),
         "{out}"
     );
-    assert!(out.contains("knives could not check integration"), "{out}");
+    assert!(
+        out.contains(&format!(
+            "demo: knives could not check integration at {} against its recorded writes: its \
+             members match no recorded write, so they changed outside knives; knives did not \
+             fetch; a cut records its composition as it is, the cut's event marked unchecked\n",
+            published.short()
+        )) && !out.contains("make the change with"),
+        "{out}"
+    );
     assert_eq!(ledger(), before + 1, "{out}");
     assert_eq!(commit_at(&lab, "integration"), published, "{out}");
 }

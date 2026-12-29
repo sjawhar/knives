@@ -869,10 +869,19 @@ operation the cut read its keepers from (`--at-operation`), so a commit that ano
 imports while the cut runs is judged by the next cut, never against keepers that predate it.
 
 Every `knives release` verb first imports Git's refs into jj's view of the checkout (`jj git
-import`). knives reads jj's view without the import that a plain jj command makes first in a
-colocated checkout, so after a plain `git push` of the release branch the view still named the old
-commit, and a cut judged that commit. The import records a jj operation only where Git's refs and
-jj's view differ.
+import`), and a verb that records a write imports them again under the fork's lock before each of
+its two passes reads the repository. knives reads jj's view without the import that a plain jj
+command makes first in a colocated checkout, so after a plain `git push` of the release branch the
+view still named the old commit, and a cut judged that commit; and a plain `git push` made while a
+cut pushed its write was not in the view its confirming pass judged. The import runs with jj's
+automatic abandonment off (`git.abandon-unreachable-commits=false`): it moves bookmarks to Git's
+refs and adds the commits those refs name, and it abandons and rewrites nothing. A commit whose
+only branch a plain `git push` deleted or force-moved stays visible, so the orphan gate still
+refuses a cut that would strand it, and no workspace's working copy is moved. The import records a
+jj operation where Git's refs and jj's view differ; jj may also record an operation that merges
+divergent operations, as any jj command does. `knives status`, `knives repos` and `knives
+consumers` do not import: they are reports, and read jj's view as it is. `knives start` and `knives
+sync` fetch first.
 
 `--allow-drop DROP` lets a cut or record go without the one drop that DROP names, and only that one; repeat it for each. DROP is a commit, by at least its first 12 characters (a member the gate names as a drop, one that an edit left out and no member of the release being checked holds, or that the commit's history does not hold, a commit the orphan gate names, or the newest recorded write where this repository does not hold it, or, on a fixed release branch's plain cut, holds it only as another clone's write that it never kept visible and the publish remote does not hold, below), or a file of a fix by hand, by its path for every adopt that lacks it there or as `ADOPT:PATH` for one adopt. A drop that no DROP names still refuses, and a DROP that names no drop refuses the write (exit `3`, nothing written). Each refusal ends with `  name each drop: --allow-drop …`, giving the flag of every drop it lists.
 

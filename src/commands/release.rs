@@ -1579,6 +1579,25 @@ const NO_MATCH_REMEDY: &str = "make the change with `knives release include`, `d
                                `advance` (a member added by hand: drop it, then include it); \
                                that write records the new composition, marked unchecked";
 
+/// What a cut over a release whose members match no recorded write does: it
+/// records the composition in hand, a fixed branch's publish remote's commit
+/// itself where that is the composition, with the unchecked mark. It states
+/// a rule, true whether or not the cut then writes.
+const NO_MATCH_CUT: &str =
+    "a cut records its composition as it is, the cut's event marked unchecked";
+
+/// The write that prints [`unchecked_line`] before it writes: what records
+/// a release whose members match no recorded write differs between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UncheckedWrite {
+    /// A cut, which records the composition in hand as it is
+    /// ([`NO_MATCH_CUT`]).
+    Cut,
+    /// An edit, a rebase or its drop of landed members, which writes a new
+    /// composition ([`NO_MATCH_REMEDY`]).
+    Edit,
+}
+
 /// The refusal of a release whose members match no recorded write.
 ///
 /// It is one line after the repository's name ([`NoMatch`]): `adopt` refuses
@@ -1731,9 +1750,15 @@ const NO_RECORD_REMEDY: &str =
 /// prints before it writes ([`Unchecked`], [`InHandWrite::NoRecord`]).
 ///
 /// It says knives could not check it, why, that knives did not fetch, and
-/// what records it. `None` for a release knives checked, and for an
-/// unrecorded one, which every write refuses before it gets here.
-pub fn unchecked_line(name: &str, commit: &CommitId, standing: &InHandWrite) -> Option<String> {
+/// what records it, which for a release whose members match no recorded
+/// write depends on `writer`. `None` for a release knives checked, and for
+/// an unrecorded one, which every write refuses before it gets here.
+pub fn unchecked_line(
+    name: &str,
+    commit: &CommitId,
+    standing: &InHandWrite,
+    writer: UncheckedWrite,
+) -> Option<String> {
     // `None` is a name the ledger records no write of.
     let unchecked = match standing {
         InHandWrite::Unchecked(unchecked) => Some(unchecked),
@@ -1758,7 +1783,11 @@ pub fn unchecked_line(name: &str, commit: &CommitId, standing: &InHandWrite) -> 
         ),
         Some(Unchecked::NoMatch(_)) => (
             "its members match no recorded write, so they changed outside knives".to_owned(),
-            NO_MATCH_REMEDY.to_owned(),
+            match writer {
+                UncheckedWrite::Cut => NO_MATCH_CUT,
+                UncheckedWrite::Edit => NO_MATCH_REMEDY,
+            }
+            .to_owned(),
         ),
         Some(Unchecked::Inherited { write, reason }) => (
             format!(
@@ -3250,8 +3279,9 @@ pub fn render(plan: &Plan) -> String {
     });
     lines.push(
         "  planning by default. `knives release cut [name]` names a new cut of this \
-           composition verbatim; `include`, `drop` and `advance` edit it. Nothing here \
-           ever pushes."
+           composition verbatim; `include`, `drop` and `advance` edit it. A plan pushes \
+           nothing; a cut or an edit never pushes the release branch, and pushes the commit \
+           it writes to the publish remote as a `refs/knives/` ref."
             .to_owned(),
     );
     lines.join("\n")

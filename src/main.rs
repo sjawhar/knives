@@ -570,7 +570,8 @@ fn run_audit(
 /// last write.
 /// `decide` records no write: it pulls the ledger, then takes the lock for
 /// the commit it reads and the one event it appends. A plan and `members`
-/// write nothing and take no lock.
+/// record no write and take no lock, though the import below may record a
+/// jj operation for them, as for every verb.
 ///
 /// Every verb reads the release branch from jj's view of the checkout, and
 /// knives reads that view without the import of Git's refs that a plain jj
@@ -578,7 +579,13 @@ fn run_audit(
 /// view still names the old commit, and a cut judged it and refused the
 /// pushed commit as dropped work (INFRA-10245). So every verb first imports
 /// Git's refs ([`knives::jj::import_git_refs`]), before it opens the
-/// repository; a plan or `members` then records at most that import.
+/// repository, with jj's automatic abandonment off, so the import moves
+/// bookmarks and abandons and rewrites no commit. It records an operation
+/// only where Git's refs differ from jj's view, or where jj merges
+/// divergent operations first, as any jj command does. A verb that records
+/// a write imports again under the lock before each of its passes
+/// ([`release_recording::record_in_two_passes`]), so a plain push made
+/// while the lock was let go is in the view its confirming pass judges.
 #[allow(
     clippy::too_many_arguments,
     reason = "the fork, the action, the extra consumers, the output format and the cwd binding are independent inputs"
