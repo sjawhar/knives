@@ -2508,7 +2508,9 @@ impl Repo {
     /// series and a branch whose additions are later reverted.
     ///
     /// `--carries` and `--census` read a revision the target does not reach
-    /// this way ([`crate::carriage::check`]).
+    /// this way ([`crate::carriage::check`]). The merge reads the trees in
+    /// the reading that replays ([`Self::replaying`]), so each tree it
+    /// writes goes to the scratch store, not the repository.
     pub fn tree_replay_outcome(
         &self,
         revision: &CommitId,
@@ -2520,9 +2522,9 @@ impl Repo {
                 revision: revision.as_str().to_owned(),
                 detail: format!("no unique common ancestor with {}", target.as_str()),
             })?;
-        let base = self.commit(base.as_str())?;
-        let target = self.commit(target.as_str())?;
-        let revision = self.commit(revision.as_str())?;
+        let base = self.to_replay(&base)?;
+        let target = self.to_replay(target)?;
+        let revision = self.to_replay(revision)?;
         let merged = block_on(MergedTree::merge(Merge::from_vec(vec![
             (target.tree(), "target".to_owned()),
             (base.tree(), "base".to_owned()),
