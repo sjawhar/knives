@@ -1606,6 +1606,77 @@ fn a_landing_refuses_a_remote_ref_of_a_name_it_writes_that_moved_since_the_stage
     }
 }
 
+/// Sleep until just after the next whole second, so that what follows starts
+/// a second of its own.
+fn wait_for_a_new_second() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("a clock after 1970");
+    std::thread::sleep(
+        std::time::Duration::from_secs(1)
+            .saturating_sub(std::time::Duration::from_nanos(u64::from(
+                now.subsec_nanos(),
+            )))
+            .saturating_add(std::time::Duration::from_millis(10)),
+    );
+}
+
+#[test]
+fn a_landing_refuses_a_branch_another_writer_rewrote_in_the_second_the_stage_moved_it() {
+    // jj-lib refuses to write as new a commit its index already holds
+    // ("Newly-created commit ... already exists"). A landing merged the
+    // stage on the head before it compared any bookmark. Where another
+    // writer had rewritten a commit the stage also moved, keeping all but
+    // its committer time, the merge rebased that rewrite as the stage had
+    // rebased the original, and, within the same second, wrote the very
+    // commit the stage wrote: the landing failed with that error after the
+    // push, where it refuses a changed fork (INFRA-10245, seen as a flaky
+    // `a_rebase_whose_release_another_writer_moves_during_its_push_...`).
+    // Each bookmark the stage moves is compared with the head before any
+    // merge. A run that crosses a second boundary lands no collision, so
+    // the scenario runs three times.
+    for attempt in 0..3 {
+        // Given: a branch `outside` of two commits and an advanced
+        // upstream; then, at the start of a second, a stage that moves the
+        // branch onto the upstream trunk, and another writer's rewrite of
+        // the branch's tip that keeps all but its committer time.
+        let lab = Lab::new();
+        lab.branch("outside", "outside.txt", "outside\n");
+        lab::extend_branch(&lab, "outside", "follow.txt", "follow-up\n");
+        lab.advance_upstream("upstream advance\n");
+        let repo = Repo::open(&lab.work).expect("open the lab");
+        let tip = repo.resolve_commit("outside").expect("outside");
+        let trunk = repo
+            .resolve_commit("main@upstream")
+            .expect("the upstream trunk");
+        drop(repo);
+        wait_for_a_new_second();
+        let mut stage = knives::jj::Stage::new(&lab.work);
+        stage
+            .rebase_branch_onto((&tip, &trunk), (None, "test: stage a rebase"))
+            .expect("stage the rebase");
+        let staged = stage.finish().expect("a staged operation");
+        lab.jj_work([
+            "metaedit",
+            "--force-rewrite",
+            "--ignore-immutable",
+            "-r",
+            "outside",
+        ]);
+
+        // When: the stage lands.
+        let landed = staged.land("test: land");
+
+        // Then: it refuses, naming the branch the other writer moved.
+        assert!(
+            matches!(&landed, Ok(Err(changed)) if changed
+                .iter()
+                .any(|change| change.line().starts_with("outside names "))),
+            "attempt {attempt}: {landed:?}"
+        );
+    }
+}
+
 /// The names of the entries of `directory`.
 fn entries_of(directory: &std::path::Path) -> BTreeSet<String> {
     std::fs::read_dir(directory)
