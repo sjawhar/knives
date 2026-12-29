@@ -54,7 +54,7 @@ use knives::ledger::{Ledger, Scribe};
 use knives::store::{ForkLock, Store, StoreError, SyncLock, default_state_path};
 use release_adopt::run_release_adopt;
 use release_carries::{run_release_census, run_release_members, run_revision_carries};
-use release_cut::{ReleaseInvocation, run_reap, run_release};
+use release_cut::{NewBaseArgs, ReleaseInvocation, run_reap, run_release};
 use release_decide::run_release_decide;
 use release_edit::{ReleaseEdit, run_release_edit};
 use release_rebase::run_rebase;
@@ -600,6 +600,8 @@ fn dispatch_release(
             member,
             tree,
             corrects,
+            new_base,
+            new_base_proof,
         }) => run_release(
             fork,
             extra_consumers,
@@ -612,6 +614,12 @@ fn dispatch_release(
                 member,
                 tree,
                 corrects,
+                // The grammar asks for both halves together
+                // ([`knives::cli::ReleaseAction::Cut`]), so the invocation
+                // carries the one object they are.
+                new_base: new_base
+                    .zip(new_base_proof)
+                    .map(|(reason, proof)| Box::new(NewBaseArgs { reason, proof })),
             },
             bound,
         ),

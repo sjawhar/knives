@@ -1073,6 +1073,46 @@ pub enum ReleaseAction {
         /// a withdrawn write for a write of the branch again.
         #[arg(long, value_name = "WRITE")]
         corrects: Option<String>,
+        /// On a fixed release branch, record the published commit as the
+        /// start of a new upstream base, with REASON for why the chain of
+        /// records starts afresh. Requires `--new-base-proof`.
+        ///
+        /// Use it where the fork moved onto a newer upstream commit and its
+        /// line was rebuilt there, so the recorded members of the old chain
+        /// are no longer what the release is made of. The record holds the
+        /// release to none of them: no member of the old chain is read, and
+        /// no line of one is named lost. Its own member parents are read as
+        /// any cut reads them, and the next ordinary cut is held to those.
+        ///
+        /// It is refused unless every member parent of the release stands
+        /// on a newer upstream commit than the branch's newest recorded
+        /// write: the one upstream commit that they all stand on must be
+        /// above that write's own, and the two must differ. A member still
+        /// on the old base is named and refused. A carrier is no member,
+        /// so a release whose own members all stand on the new base,
+        /// merged onto the old record, passes: knives cannot tell that
+        /// from a line rebuilt on the new base, and the reason and the
+        /// proof link stand in the record for whoever reads it. It records
+        /// the publish remote's commit of the branch, so push the release
+        /// first. Every other refusal stays.
+        ///
+        /// The event says `; starts a new upstream base at <commit>; why
+        /// the new base: <REASON>; proof of the earlier changes: <LINK>;
+        /// the old chain's last record is <name> <commit>, which stood on
+        /// <commit>`. The old chain's entries are left as they are.
+        #[arg(
+            long,
+            value_name = "REASON",
+            value_parser = reason_text,
+            requires = "new_base_proof",
+            conflicts_with_all = ["at", "corrects", "predecessor", "member", "tree"]
+        )]
+        new_base: Option<String>,
+        /// Where the proof lives that names every change of the old base and
+        /// what became of it. knives stores the link and judges no proof.
+        /// Requires `--new-base`.
+        #[arg(long, value_name = "LINK", value_parser = reason_text, requires = "new_base")]
+        new_base_proof: Option<String>,
     },
     /// Rebase the composition onto an upstream commit, as `jj rebase -b <release> -d <target>`.
     ///
