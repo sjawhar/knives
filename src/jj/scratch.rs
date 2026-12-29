@@ -84,11 +84,18 @@ impl ScratchBackend {
         );
         let info = store.join("git").join("objects").join("info");
         fs::create_dir_all(&info).map_err(BackendLoadError::new)?;
-        let mut alternate = shared_repo
+        let objects = shared_repo
             .common_dir()
             .join("objects")
             .into_os_string()
             .into_encoded_bytes();
+        // One path per line. A path that needs it, one holding a newline
+        // among them, is written in Git's C-style quoting, which Git and
+        // gitoxide read back (`gix_quote::ansi_c::undo`); any other path is
+        // written as it is.
+        let mut alternate: Vec<u8> = gix_quote::ansi_c::quote(objects.as_slice().into())
+            .into_owned()
+            .into();
         alternate.push(b'\n');
         fs::write(info.join("alternates"), alternate).map_err(BackendLoadError::new)?;
         let scratch = GitBackend::load(&settings, &store).map_err(BackendLoadError::new)?;
