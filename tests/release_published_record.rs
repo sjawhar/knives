@@ -36718,15 +36718,15 @@ fn a_plain_git_push_of_the_release_branch_during_the_cut_push_is_read_by_the_con
     );
 }
 
-#[test]
-fn a_cut_refuses_a_local_release_branch_behind_its_publish_remote_naming_the_move() {
-    // Given: A, a cut of `feat/alpha`, pushed and recorded; then
-    // `integration@origin` untracked, so a jj import or fetch moves it and
-    // leaves the local `integration` where it is; then B, a merge of A and
-    // `feat/beta` made by hand with no bookmark on it, published by a plain
-    // `git push` of B to origin's `integration`. The cut's import moves
-    // `integration@origin` to B, a fast-forward of A, and the local
-    // `integration` stays at A (INFRA-10245).
+/// A, a cut of `feat/alpha`, pushed and recorded; then
+/// `integration@origin` untracked, so a jj import or fetch moves it and
+/// leaves the local `integration` where it is; then B, a merge of A and
+/// `feat/beta` made by hand with no bookmark on it, published by a plain
+/// `git push` of B to origin's `integration`. The next knives command's
+/// import moves `integration@origin` to B, a fast-forward of A, and the
+/// local `integration` stays at A (INFRA-10245). Returns the lab, its home,
+/// A and B.
+fn local_release_behind_its_publish_remote() -> (Lab, tempfile::TempDir, CommitId, CommitId) {
     let lab = Lab::new();
     lab.branch("feat/alpha", "alpha.txt", "alpha\n");
     let home = fixed_home(&lab);
@@ -36751,6 +36751,13 @@ fn a_cut_refuses_a_local_release_branch_behind_its_publish_remote_naming_the_mov
         lab.work_path(),
         ["push", "--quiet", "origin", refspec.as_str()],
     );
+    (lab, home, a, b)
+}
+
+#[test]
+fn a_cut_refuses_a_local_release_branch_behind_its_publish_remote_naming_the_move() {
+    // Given: [`local_release_behind_its_publish_remote`].
+    let (lab, home, a, b) = local_release_behind_its_publish_remote();
     let before = entries(&home).len();
 
     // When: the release is cut.
@@ -36803,4 +36810,43 @@ fn a_cut_refuses_a_local_release_branch_behind_its_publish_remote_naming_the_mov
         "{event:?}"
     );
     assert!(records_carrier(&event, &a), "{event:?}");
+}
+
+#[test]
+fn the_plan_names_the_move_of_a_local_release_branch_behind_its_publish_remote() {
+    // Given: [`local_release_behind_its_publish_remote`].
+    let (lab, home, a, b) = local_release_behind_its_publish_remote();
+    let note = format!(
+        "! local integration ({}) is behind integration@origin ({}); run `jj bookmark set \
+         integration -r {}` before a cut, which refuses until then\n",
+        a.short(),
+        b.short(),
+        b.short()
+    );
+
+    // When: the plan is read.
+    let plan = knives_release(&lab, &home, &[]);
+    let out = both(&plan);
+
+    // Then: it says what the cut refuses for, with the same move, as a note:
+    // its exit stays the one its finding that the name's two refs differ
+    // gives.
+    assert!(out.contains(&note), "{out}");
+    assert_eq!(plan.status.code(), Some(1), "{out}");
+
+    // When: the printed command is run, then the plan is read; then the
+    // local branch is moved ahead of its publish remote, and the plan is
+    // read again.
+    lab.jj_work(["bookmark", "set", "integration", "-r", b.short()]);
+    let moved = knives_release(&lab, &home, &[]);
+    lab.jj_work(["new", "-r", b.as_str(), "-m", "integration, edited here"]);
+    lab.jj_work(["bookmark", "set", "integration", "-r", "@"]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let ahead = knives_release(&lab, &home, &[]);
+
+    // Then: neither plan says the local branch is behind.
+    for output in [&moved, &ahead] {
+        let out = both(output);
+        assert!(!out.contains("is behind integration@origin"), "{out}");
+    }
 }
