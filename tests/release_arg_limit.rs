@@ -21,9 +21,10 @@ fn orphaned_commits_past_the_argument_limit() {
     let orphan = commit_at(&lab, "feat/orphan");
     let tips = BTreeMap::new();
     let entry = knives::config::RepoEntry::new("u", "o");
+    let repo = knives::jj::Repo::open(&lab.work).expect("open the work checkout");
     let query = |keep: &[_]| {
         orphaned_commits(OrphanedCommitInput {
-            repo_path: &lab.work,
+            repo: &repo,
             previous: &previous,
             keep,
             tips: &tips,

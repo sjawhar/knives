@@ -8841,11 +8841,32 @@ fn guard_bookmark_motion(
 /// The revset reaches jj as an alias in a temporary config file
 /// (`--config-file`), never in argv.
 pub fn commits_matching(repo: &Path, revset: &str) -> Result<Vec<CommitId>, JjError> {
-    Ok(log_commit_ids(repo, &[], revset)?
+    Ok(listed_commit_ids(&log_commit_ids(repo, &[], revset)?))
+}
+
+/// Each commit id `jj log` listed in `output`, one per line.
+fn listed_commit_ids(output: &str) -> Vec<CommitId> {
+    output
         .lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| CommitId::new(line.trim()))
-        .collect())
+        .collect()
+}
+
+impl Repo {
+    /// [`commits_matching`], read at the operation this reading is at
+    /// (`--at-operation`), as [`Self::carries_work_past`] reads: a revset
+    /// built from what this reading holds, its bookmarks among them, is
+    /// judged against the same state, not against the operations other
+    /// processes recorded since it was loaded.
+    pub fn commits_matching(&self, revset: &str) -> Result<Vec<CommitId>, JjError> {
+        let operation = self.repo.op_id().hex();
+        Ok(listed_commit_ids(&log_commit_ids(
+            &self.path,
+            &["--at-operation", operation.as_str()],
+            revset,
+        )?))
+    }
 }
 
 /// Names reaped and names whose abandon was refused, from one operation.

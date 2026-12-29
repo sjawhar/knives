@@ -7669,7 +7669,7 @@ fn check_orphan_commits_before_cut(
     };
     let keep = release::cut_keepers(opened, entry, &tips, &previous.1)?;
     let orphans = release::orphaned_commits(release::OrphanedCommitInput {
-        repo_path: &fork.checkout.path,
+        repo: opened,
         previous: &previous.1,
         keep: &keep,
         tips: &tips,

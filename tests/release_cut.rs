@@ -1274,9 +1274,10 @@ fn assert_large_orphan_sets(
     let orphan = commit_at(lab, "orphan-descendant");
     let no_dates = std::collections::BTreeMap::new();
     let entry = knives::config::RepoEntry::new("u", "o");
+    let repo = knives::jj::Repo::open(lab.work_path()).expect("open the work checkout");
     let query_keepers = |keepers: &[_]| {
         orphaned_commits(OrphanedCommitInput {
-            repo_path: lab.work_path(),
+            repo: &repo,
             previous: &alpha,
             keep: keepers,
             tips: &no_dates,
@@ -1309,7 +1310,7 @@ fn assert_large_orphan_sets(
     let published_ref = BookmarkRef::Local(BranchName::new("release/2026-08-04.99999"));
     let query = |tips: &_| {
         orphaned_commits(OrphanedCommitInput {
-            repo_path: lab.work_path(),
+            repo: &repo,
             previous: &alpha,
             keep: &one_keeper,
             tips,

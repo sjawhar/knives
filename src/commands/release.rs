@@ -846,9 +846,15 @@ pub fn cut_keepers(
 /// release machinery, not work. A legacy commit that only *describes* itself
 /// like release machinery is deliberately reported: refusing it is safer than
 /// dropping real work.
+///
+/// The revset runs at the operation `repo` was read at, the one `keep` and
+/// `tips` were read from ([`Repo::commits_matching`]): run at the live
+/// operation, it judged commits another process made or imported after the
+/// cut opened the repository against keepers that predate them, and refused
+/// a branch imported on the release during the cut as dropped work.
 #[derive(Debug, Clone, Copy)]
 pub struct OrphanedCommitInput<'a> {
-    pub repo_path: &'a Path,
+    pub repo: &'a Repo,
     pub previous: &'a CommitId,
     pub keep: &'a [CommitId],
     pub tips: &'a BookmarkTips,
@@ -859,7 +865,7 @@ pub fn orphaned_commits(
     input: OrphanedCommitInput<'_>,
 ) -> Result<Vec<CommitId>, crate::jj::JjError> {
     let OrphanedCommitInput {
-        repo_path,
+        repo,
         previous,
         keep,
         tips,
@@ -886,7 +892,7 @@ pub fn orphaned_commits(
         keepers,
         previous.as_str(),
     );
-    crate::jj::commits_matching(repo_path, &revset)
+    repo.commits_matching(&revset)
 }
 
 /// Commit identities currently named by our strict dated release references,
@@ -1817,7 +1823,7 @@ pub fn published_remedy_text(
             tips.insert(BookmarkRef::Local(BranchName::new(name)), target.clone());
             let keep = cut_keepers(repo, entry, &tips, target)?;
             orphaned_commits(OrphanedCommitInput {
-                repo_path: repo.path(),
+                repo,
                 previous: target,
                 keep: &keep,
                 tips: &tips,
