@@ -4805,6 +4805,31 @@ fn fetch_remotes(repo: &Path) -> Result<(), JjError> {
     Ok(())
 }
 
+/// Import Git's refs into jj's view of the colocated checkout at `repo`
+/// (`jj git import`), as a jj command run there without
+/// `--ignore-working-copy` does before anything else.
+///
+/// knives reads a checkout in process or with `--ignore-working-copy`, and
+/// neither imports. A plain `git push` of a branch moves Git's
+/// remote-tracking ref, and jj's view keeps the remote bookmark, and the
+/// local bookmark that tracks it, at the old commit until some jj command
+/// imports; a reader of that view judges the old commit. The import touches
+/// no working copy, and records an operation only where Git's refs differ
+/// from jj's view.
+pub fn import_git_refs(repo: &Path) -> Result<(), JjError> {
+    let _ = command(
+        "jj",
+        [
+            "--repository",
+            &path(repo),
+            "--ignore-working-copy",
+            "git",
+            "import",
+        ],
+    )?;
+    Ok(())
+}
+
 /// Fetch the release writes `remote`, the fork's publish remote, keeps as
 /// `refs/knives/{cuts,edits,adopts}/<full commit id>`, as each recording
 /// command publishes them ([`crate::ledger_retention::Publication`]), and
@@ -9372,16 +9397,7 @@ pub fn fetch_pull_ref(repo: &Path, remote_url: &str, number: u64) -> Result<Comm
         "git",
         &["--git-dir", &git_dir_arg, "fetch", remote_url, &refspec],
     )?;
-    let _ = command(
-        "jj",
-        [
-            "--repository",
-            &path(repo),
-            "--ignore-working-copy",
-            "git",
-            "import",
-        ],
-    )?;
+    import_git_refs(repo)?;
     let found = command(
         "jj",
         [

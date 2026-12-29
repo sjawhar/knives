@@ -571,6 +571,14 @@ fn run_audit(
 /// `decide` records no write: it pulls the ledger, then takes the lock for
 /// the commit it reads and the one event it appends. A plan and `members`
 /// write nothing and take no lock.
+///
+/// Every verb reads the release branch from jj's view of the checkout, and
+/// knives reads that view without the import of Git's refs that a plain jj
+/// command makes first: after a plain `git push` of the release branch, the
+/// view still names the old commit, and a cut judged it and refused the
+/// pushed commit as dropped work (INFRA-10245). So every verb first imports
+/// Git's refs ([`knives::jj::import_git_refs`]), before it opens the
+/// repository; a plan or `members` then records at most that import.
 #[allow(
     clippy::too_many_arguments,
     reason = "the fork, the action, the extra consumers, the output format and the cwd binding are independent inputs"
@@ -586,6 +594,7 @@ fn dispatch_release(
     output: Output,
     bound: Bound<'_>,
 ) -> anyhow::Result<Exit> {
+    knives::jj::import_git_refs(&fork.checkout.path)?;
     let _lock = matches!(action, Some(ReleaseAction::Reap))
         .then(|| ForkLock::acquire(&fork.upstream))
         .transpose()?;
