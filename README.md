@@ -124,7 +124,14 @@ another commit now.
 
 A read selects entries by subject. A selector that is a commit id (7 to 40 hexadecimal
 characters) and is no entry's subject is read as a commit instead: the entries whose anchor,
-evidence or subject begins with it. The report then carries `read_by: commit`, and the prose says
+evidence or subject names it. The match runs BOTH ways, because a selector and a recorded value
+are each as long as whoever wrote them chose: a log prints 7 or 12 characters where a ledger
+entry often holds all 40, so the entry is found whether its value is the longer or the shorter
+form. The shorter of the two must still be 12 characters, or as long as the selector when that is
+shorter, so a short value cannot name half the repository. Case is ignored. `--pr` narrows a
+commit read to the entries stamped with that pull request, and `--verify` with a commit selector
+re-checks the entries the same read shows, rather than reporting `checked: 0` because no entry's
+subject is that commit. The report carries `read_by: commit`, and the prose says
 "read by commit", so a reader can tell that answer from a subject read. Before this a commit id
 matched nothing and printed `matched: 0`, which looked like a commit nobody had written about.
 
