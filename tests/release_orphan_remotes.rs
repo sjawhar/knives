@@ -614,3 +614,122 @@ fn a_branch_pushed_on_the_release_while_the_cut_runs_is_judged_from_one_state() 
     assert_not_refused_for(&output, &on_top);
     assert_not_refused_for(&output, &made);
 }
+
+#[test]
+fn work_whose_only_branch_git_deleted_stays_visible_and_is_refused() {
+    // Given (INFRA-10245): C1 on P, held only by `scratch@origin`; then
+    // origin's `scratch` deleted by a plain `git push` from the colocated
+    // checkout, which deletes Git's `refs/remotes/origin/scratch` too, and
+    // no jj command run since: jj's view still has `scratch@origin` at C1.
+    // An import with jj's default `git.abandon-unreachable-commits` would
+    // abandon C1, as it is no longer reachable from any ref.
+    let (lab, home, _previous, on_top) = work_on_a_published_release(Some(("origin", "scratch")));
+    lab::git_output(
+        &lab.work,
+        ["push", "--quiet", "origin", ":refs/heads/scratch"],
+    );
+    assert_eq!(
+        (
+            lab::git_output(&lab.work, ["for-each-ref", "refs/remotes/origin/scratch"]),
+            commit_at(&lab, "scratch@origin"),
+        ),
+        (String::new(), on_top.clone()),
+        "fixture: Git deleted the branch, and jj's view has not imported the deletion"
+    );
+
+    // When: a verb that only reads runs, which imports Git's refs; then the
+    // next release is cut.
+    let members = knives_release(&lab, &home, &["members", PREVIOUS]);
+    let visible = lab.revision(
+        &lab.work,
+        &format!("visible_heads() & {}", on_top.as_str()),
+        "commit_id",
+    );
+    let output = knives_release(&lab, &home, &["cut", NEXT]);
+
+    // Then: the import abandoned nothing, so C1 is still a visible head,
+    // and the orphan gate refuses the cut, naming C1 and its override.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        visible == on_top.as_str() && output.status.code() == Some(3),
+        "C1 must stay visible after the import and the cut must refuse it: visible heads \
+         holding C1: {visible:?}; cut exit {:?}\nmembers: {}\ncut: {}",
+        output.status.code(),
+        lab::text(&members),
+        lab::text(&output)
+    );
+    assert_refused_for(&lab, &output, &on_top);
+    assert!(
+        stdout.contains(&format!(
+            "  name each drop: --allow-drop {}\n",
+            on_top.short()
+        )),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn a_read_verb_rewrites_no_working_copy_after_a_plain_git_force_push() {
+    // Given (INFRA-10245): X, a commit on `main@origin` pushed as origin's
+    // `side` and forgotten here, so only `side@origin` holds it; the
+    // default workspace's working copy on X; then a plain
+    // `git push --force` from the colocated checkout moves origin's `side`,
+    // and Git's `refs/remotes/origin/side`, back to `main`, and no jj
+    // command runs since. An import with jj's default
+    // `git.abandon-unreachable-commits` would abandon X and rebase the
+    // working copy off it, which leaves the workspace stale.
+    let (lab, home, _previous, _on_top) = work_on_a_published_release(None);
+    lab.jj_work(["new", "main@origin", "-m", "work on side"]);
+    std::fs::write(lab.work.join("x.txt"), "x\n").expect("write X");
+    lab.jj_work(["bookmark", "create", "side", "-r", "@"]);
+    lab.jj_work(["new"]);
+    let x = commit_at(&lab, "side");
+    lab.jj_work(["git", "push", "--remote", "origin", "--bookmark", "side"]);
+    lab.jj_work(["bookmark", "forget", "side"]);
+    let working_copy = lab.revision(&lab.work, "@", "commit_id");
+    assert_eq!(
+        lab.revision(&lab.work, "@-", "commit_id"),
+        x.as_str(),
+        "fixture: the working copy is on X"
+    );
+    lab::git_output(
+        &lab.work,
+        [
+            "push",
+            "--quiet",
+            "--force",
+            "origin",
+            "refs/remotes/origin/main:refs/heads/side",
+        ],
+    );
+    assert_eq!(
+        (
+            lab::git_output(&lab.work, ["rev-parse", "refs/remotes/origin/side"]),
+            commit_at(&lab, "side@origin"),
+        ),
+        (
+            commit_at(&lab, "main@origin").as_str().to_owned(),
+            x.clone()
+        ),
+        "fixture: Git moved the branch off X, and jj's view has not imported the move"
+    );
+
+    // When: a verb that only reads runs, which imports Git's refs.
+    let members = knives_release(&lab, &home, &["members", PREVIOUS]);
+
+    // Then: X is still visible, and the working copy is the commit it was.
+    assert_eq!(
+        (
+            lab.revision(
+                &lab.work,
+                &format!("{} & ::visible_heads()", x.as_str()),
+                "commit_id"
+            ),
+            lab.revision(&lab.work, "@", "commit_id"),
+        ),
+        (x.as_str().to_owned(), working_copy),
+        "the import must abandon nothing and rewrite no working copy: (X where visible, the \
+         default workspace's working copy) after `members`:\n{}",
+        lab::text(&members)
+    );
+}
