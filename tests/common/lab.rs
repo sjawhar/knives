@@ -2642,6 +2642,28 @@ pub fn jj_that_acts_after_imports(
     after: u32,
     script: &str,
 ) -> (tempfile::TempDir, std::ffi::OsString, PathBuf) {
+    jj_that_acts_at_import(lab, (after, true), script)
+}
+
+/// [`jj_that_acts_after_imports`], but `script` runs just before the
+/// `before`th `jj git import` starts, so that it acts after everything the
+/// command read before that import, jj's own operations included.
+pub fn jj_that_acts_before_import(
+    lab: &Lab,
+    before: u32,
+    script: &str,
+) -> (tempfile::TempDir, std::ffi::OsString, PathBuf) {
+    jj_that_acts_at_import(lab, (before, false), script)
+}
+
+/// The shim of [`jj_that_acts_after_imports`] and
+/// [`jj_that_acts_before_import`]: `script` runs at the `nth` `jj git
+/// import`, after it where `after`, else before it.
+fn jj_that_acts_at_import(
+    lab: &Lab,
+    (nth, after): (u32, bool),
+    script: &str,
+) -> (tempfile::TempDir, std::ffi::OsString, PathBuf) {
     let path = std::env::var_os("PATH").expect("PATH is set");
     let real = std::env::split_paths(&path)
         .map(|directory| directory.join("jj"))
@@ -2650,17 +2672,29 @@ pub fn jj_that_acts_after_imports(
     let shim = tempfile::tempdir().expect("create the jj shim directory");
     let count = shim.path().join("imports");
     let marker = shim.path().join("acted");
-    let body = format!(
-        "#!/bin/sh\n\"{real}\" \"$@\"\nstatus=$?\nif [ $status -eq 0 ]; then\n  case \" $* \" \
-         in\n    *\" git import \"*)\n      n=$(cat '{count}' 2>/dev/null || echo 0)\n      \
-         n=$((n + 1))\n      echo \"$n\" > '{count}'\n      if [ \"$n\" -eq {after} ]; then\n        \
-         ( cd '{work}' && {script} ) || exit 1\n        touch '{marker}'\n      fi\n      ;;\n  \
-         esac\nfi\nexit $status\n",
-        real = real.display(),
-        count = count.display(),
-        marker = marker.display(),
+    let act = format!(
+        "( cd '{work}' && {script} ) || exit 1\n  touch '{marker}'\n",
         work = lab.work_path().display(),
+        marker = marker.display(),
     );
+    let body = if after {
+        format!(
+            "#!/bin/sh\n\"{real}\" \"$@\"\nstatus=$?\nif [ $status -eq 0 ]; then\n  case \" $* \" \\
+             in\n    *\" git import \"*)\n      n=$(cat '{count}' 2>/dev/null || echo 0)\n      \\
+             n=$((n + 1))\n      echo \"$n\" > '{count}'\n      if [ \"$n\" -eq {nth} ]; then\n  \\
+             {act}      fi\n      ;;\n  esac\nfi\nexit $status\n",
+            real = real.display(),
+            count = count.display(),
+        )
+    } else {
+        format!(
+            "#!/bin/sh\ncase \" $* \" in\n  *\" git import \"*)\n    n=$(cat '{count}' \\
+             2>/dev/null || echo 0)\n    n=$((n + 1))\n    echo \"$n\" > '{count}'\n    if [ \\
+             \"$n\" -eq {nth} ]; then\n  {act}    fi\n    ;;\nesac\nexec \"{real}\" \"$@\"\n",
+            real = real.display(),
+            count = count.display(),
+        )
+    };
     let jj = shim.path().join("jj");
     std::fs::write(&jj, body).expect("write the jj shim");
     let mut permissions = std::fs::metadata(&jj).expect("read the shim").permissions();
