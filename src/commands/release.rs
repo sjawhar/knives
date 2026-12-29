@@ -781,9 +781,15 @@ pub fn members_base(
 /// Every commit a divergent such bookmark names (it has no single tip, but
 /// each target is still bookmarked work — a member whose bookmark also
 /// pointed at its merged pull request head read as dropped by the cut that
-/// carried it); the previous release's own parents (the cut carries them
-/// verbatim by commit id, so they are kept by construction whatever their
-/// bookmarks are doing); and the upstream trunk, `trunk`.
+/// carried it). Where such a bookmark names a commit this clone has hidden,
+/// every visible commit of that commit's change: a local bookmark follows a
+/// rewrite and a remote branch does not, so a fetch that rebased a branch
+/// onto a parent another clone rewrote left the remote naming the hidden
+/// original and its visible copy held by nothing. Only the hidden targets
+/// add commits, so the list does not grow with the remote's branches. The
+/// previous release's own parents (the cut carries them verbatim by commit
+/// id, so they are kept by construction whatever their bookmarks are
+/// doing); and the upstream trunk, `trunk`.
 pub fn cut_keepers(
     repo: &Repo,
     entry: &RepoEntry,
@@ -811,10 +817,17 @@ pub fn cut_keepers(
             keep.extend(commits);
         }
     }
-    keep.extend(repo.parent_commits(previous.as_str())?);
-    keep.push(repo.resolve_commit(&entry.trunk_ref())?);
     // A remote's tip is often the local bookmark's commit: the callers join
     // the list into one revset, which needs each commit once.
+    keep.sort();
+    keep.dedup();
+    let mut copies = Vec::new();
+    for commit in &keep {
+        copies.extend(repo.visible_copies_if_hidden(commit)?);
+    }
+    keep.extend(copies);
+    keep.extend(repo.parent_commits(previous.as_str())?);
+    keep.push(repo.resolve_commit(&entry.trunk_ref())?);
     keep.sort();
     keep.dedup();
     Ok(keep)
@@ -824,8 +837,11 @@ pub fn cut_keepers(
 /// from any of its visible descendants, and from no keeper.
 ///
 /// A descendant counts whatever holds it: a local bookmark, a remote branch,
-/// tracked or not, or nothing at all. Keepers are [`cut_keepers`]. The
-/// previous cut itself, empty undescribed working copies,
+/// tracked or not, or nothing at all. Keepers are [`cut_keepers`] and the
+/// working copy of every workspace (`working_copies()`): jj keeps a working
+/// copy and its ancestors visible, and a live workspace's working copy on the
+/// release is a lane's work in progress, whether or not anything has
+/// described it. The previous cut itself, empty undescribed commits,
 /// and commits identified by our strict dated release bookmarks are excluded as
 /// release machinery, not work. A legacy commit that only *describes* itself
 /// like release machinery is deliberately reported: refusing it is safer than
@@ -865,7 +881,7 @@ pub fn orphaned_commits(
             .join("|")
     };
     let revset = format!(
-        "::( {}:: ) ~ ::({}) ~ {} ~ ({release_commits}) ~ (empty() & description(exact:\"\"))",
+        "::( {}:: ) ~ ::({} | working_copies()) ~ {} ~ ({release_commits}) ~ (empty() & description(exact:\"\"))",
         previous.as_str(),
         keepers,
         previous.as_str(),

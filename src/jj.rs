@@ -4007,6 +4007,30 @@ impl Repo {
         })
     }
 
+    /// Where `commit` is hidden here, the visible commits of its change: the
+    /// copies a rewrite in this clone made of it, as when `jj git fetch`
+    /// rebases a branch onto a parent that another clone rewrote, while a
+    /// remote branch still names the original. Empty where `commit` is
+    /// visible, and where no visible commit has its change (it was
+    /// abandoned).
+    pub fn visible_copies_if_hidden(&self, commit: &CommitId) -> Result<Vec<CommitId>, JjError> {
+        let found = self.commit(commit.as_str())?;
+        let resolved =
+            block_on(self.repo.resolve_change_id(found.change_id())).map_err(|error| {
+                JjError::Revision {
+                    revision: commit.as_str().to_owned(),
+                    detail: error.to_string(),
+                }
+            })?;
+        Ok(match resolved {
+            Some(targets) if !targets.has_visible(found.id()) => targets
+                .visible_with_offsets()
+                .map(|(_, id)| commit_id(id))
+                .collect(),
+            _ => Vec::new(),
+        })
+    }
+
     /// Whether `release`'s tree is exactly `write`'s own change rebased onto
     /// `members` ([`Self::rebased_write`]); `composed` is what `write`
     /// composes.
