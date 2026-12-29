@@ -244,6 +244,7 @@ pub(crate) fn record_in_two_passes<T>(
         completed: false,
         changed: Vec::new(),
     };
+    probe_commit_store(fork)?;
     let first = body(&mut recording)?;
     let Some(prepared) = recording.prepared.take() else {
         return Ok(first);
@@ -278,7 +279,7 @@ pub(crate) fn record_in_two_passes<T>(
         completed: false,
         changed: Vec::new(),
     };
-    let result = body(&mut recording);
+    let result = probe_commit_store(fork).and_then(|()| body(&mut recording));
     if recording.completed {
         drop(recording.hold.take());
         return result;
@@ -305,6 +306,20 @@ pub(crate) fn record_in_two_passes<T>(
     }
     changed_fork(fork, verb, &prepared.writes, &recording.changed, ledger);
     Ok(Exit::Incomplete)
+}
+
+/// Write one commit to the fork's commit store, under its lock, before a
+/// pass's body reads anything ([`knives::jj::Repo::probe_commit_write`]).
+///
+/// Each recording verb writes its first commit only after its pass has read
+/// the plan, the ledger and the repository, which takes minutes on a large
+/// fork. Where the commit store takes no write, as where a Git process left
+/// `packed-refs.lock` behind, the pass fails here instead, with the error
+/// that write would give. In the second pass that error is a confirming
+/// pass's error ([`record_in_two_passes`]).
+fn probe_commit_store(fork: &Fork<'_>) -> anyhow::Result<()> {
+    knives::jj::Repo::open(&fork.checkout.path)?.probe_commit_write()?;
+    Ok(())
 }
 
 /// Explain the pushed refs and the unchanged bookmarks and ledger.
