@@ -963,6 +963,76 @@ test.serial.skipIf(realBinary.length === 0)(
   }
 );
 
+test.serial(
+  "the OMP adapter reports the call's turn and only the blocks after the newest compaction",
+  async () => {
+    type Handler = (event: unknown, ctx: unknown) => Promise<unknown>;
+    type Part = { readonly type: string; readonly text?: string; readonly id?: string };
+    type Entry = {
+      readonly type: string;
+      readonly id: string;
+      readonly message?: { readonly role: string; readonly content: readonly Part[] };
+    };
+    const block = (kind: "guidance" | "notice", nonce: string): string =>
+      `<knives-${kind}-${nonce} repo="managed">body</knives-${kind}-${nonce}>`;
+    const assistant = (id: string): Entry => ({
+      type: "message",
+      id,
+      message: { role: "assistant", content: [{ type: "toolCall", id: `${id}-call` }] },
+    });
+    const toolResult = (id: string, text: string): Entry => ({
+      type: "message",
+      id,
+      message: { role: "toolResult", content: [{ type: "text", text }] },
+    });
+    // The block before the compaction has left the model's context; the two after it are there.
+    const branch: Entry[] = [
+      assistant("t1"),
+      toolResult("t1-result", `out ${block("guidance", "aaa1")}`),
+      { type: "compaction", id: "c1" },
+      assistant("t2"),
+      toolResult("t2-result", `out ${block("guidance", "ccc3")}${block("notice", "ddd4")}`),
+      assistant("t3"),
+    ];
+    await mockRequest("{}", async (record) => {
+      const handlers = new Map<string, Handler>();
+      // Loaded by path for the reason the chat-turn test above gives: omp's types stay out of
+      // the plugin's typecheck.
+      const adapter = join(import.meta.dir, "..", "omp", "extensions", "knives.ts");
+      const knivesExtension = (await import(adapter)).default as (api: unknown) => void;
+      knivesExtension({ on: (name: string, handler: Handler) => handlers.set(name, handler) });
+      const sessionManager = { getSessionId: () => "whole", getBranch: () => [...branch] };
+      await handlers.get("session_start")?.({}, { cwd: "/repo", sessionManager });
+      // `late-call` is in no assistant message the branch holds yet: omp appends that message once
+      // its request capture settles, so a fast tool's result can come first.
+      for (const toolCallId of ["t3-call", "late-call"]) {
+        await handlers.get("tool_result")?.(
+          {
+            toolName: "read",
+            toolCallId,
+            input: { path: "/repo/src/file.ts" },
+            content: [{ type: "text", text: "tool output" }],
+          },
+          { getSystemPrompt: () => ["base"], sessionManager }
+        );
+      }
+      const sent = (await readFile(`${record}.stdin`, "utf8"))
+        .split("\n")
+        .filter((line) => line.length > 0)
+        .map((line) => {
+          const request: unknown = JSON.parse(line);
+          return typeof request === "object" && request !== null && "context" in request
+            ? request.context
+            : undefined;
+        });
+      expect(sent).toEqual([
+        { turn: "t3", guidance: ["ccc3", "ddd4"], notices: ["ddd4"] },
+        { turn: "late-call", guidance: ["ccc3", "ddd4"], notices: ["ddd4"] },
+      ]);
+    });
+  }
+);
+
 test.serial.skipIf(realBinary.length === 0)(
   "preserves the binary budget after pathless bash",
   async () => {
