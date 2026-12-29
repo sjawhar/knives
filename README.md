@@ -72,6 +72,16 @@ automatically: an active process can hold the lock with no open file descriptor.
 An interrupted packed-ref rewrite can also leave `packed-refs.new`. If a retry names that file,
 check that the repository is still idle before removing it. Do not remove `packed-refs` itself.
 
+A release verb that records a write writes one fixed commit to the repository's commit store under
+the fork's lock before each of its two passes reads anything. A store that takes no commit write,
+such as one where a killed Git or Jujutsu process left `packed-refs.lock`, fails the command there,
+with the error its first real write would give, not after minutes of reading. Reads write nothing
+to the repository: the landed probe of `knives status`, and `knives release members --carries` and
+`--census`, replay commits in a scratch Git store under the system's temporary directory, which
+borrows the repository's objects and is removed when the command ends (a killed command leaves it
+there, named `knives-replay-*`). They add no ref, object, commit-metadata file or lock file, and
+they answer while a stale lock stands.
+
 ## What it remembers
 
 Local state is computed on demand. Forge discovery uses
@@ -882,6 +892,14 @@ jj operation where Git's refs and jj's view differ; jj may also record an operat
 divergent operations, as any jj command does. `knives status`, `knives repos` and `knives
 consumers` do not import: they are reports, and read jj's view as it is. `knives start` and `knives
 sync` fetch first.
+
+On a fork with a fixed release branch, a cut refuses (exit `3`, nothing written) before its orphan
+gate when the branch's local bookmark is behind the publish remote's ref of the same name, as after
+a plain `git push` or a `jj git fetch` moved that ref while it was not tracked: the cut would carry
+the old composition and read the publish remote's newer commits as dropped work. The refusal names
+both commits and the `jj bookmark set <branch> -r <commit>` that puts the bookmark on the publish
+remote's commit, and the plan says the same as a note. A local bookmark ahead of or beside its
+publish remote is the composition in hand, and a cut carries it.
 
 `--allow-drop DROP` lets a cut or record go without the one drop that DROP names, and only that one; repeat it for each. DROP is a commit, by at least its first 12 characters (a member the gate names as a drop, one that an edit left out and no member of the release being checked holds, or that the commit's history does not hold, a commit the orphan gate names, or the newest recorded write where this repository does not hold it, or, on a fixed release branch's plain cut, holds it only as another clone's write that it never kept visible and the publish remote does not hold, below), or a file of a fix by hand, by its path for every adopt that lacks it there or as `ADOPT:PATH` for one adopt. A drop that no DROP names still refuses, and a DROP that names no drop refuses the write (exit `3`, nothing written). Each refusal ends with `  name each drop: --allow-drop …`, giving the flag of every drop it lists.
 
