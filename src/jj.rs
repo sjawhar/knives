@@ -4007,12 +4007,22 @@ impl Repo {
         })
     }
 
-    /// Where `commit` is hidden here, the visible commits of its change: the
-    /// copies a rewrite in this clone made of it, as when `jj git fetch`
-    /// rebases a branch onto a parent that another clone rewrote, while a
-    /// remote branch still names the original. Empty where `commit` is
-    /// visible, and where no visible commit has its change (it was
-    /// abandoned).
+    /// Where `commit` is hidden here, its visible successors by rewrite
+    /// history: the visible commits of its change whose predecessors, as this
+    /// clone's operation log records them, include `commit`, transitively
+    /// ([`jj_lib::evolution::walk_predecessors`]). They are the copies a
+    /// rewrite in this clone made of it, as when `jj git fetch` rebases a
+    /// branch onto a parent that another clone rewrote, while a remote branch
+    /// still names the original. A visible commit that only shares the change
+    /// id, such as a divergent version that a concurrent rewrite of an earlier
+    /// commit made, is no rewrite of `commit` and is left out. Empty where
+    /// `commit` is visible, and where no visible commit has its change (it
+    /// was abandoned).
+    ///
+    /// Only a hidden `commit` whose change has a visible commit is walked:
+    /// each such visible commit's rewrite history, back through the operation
+    /// log until it reaches `commit`, the start of that history, or the
+    /// oldest operation that records rewrites.
     pub fn visible_copies_if_hidden(&self, commit: &CommitId) -> Result<Vec<CommitId>, JjError> {
         let found = self.commit(commit.as_str())?;
         let resolved =
@@ -4022,13 +4032,23 @@ impl Repo {
                     detail: error.to_string(),
                 }
             })?;
-        Ok(match resolved {
-            Some(targets) if !targets.has_visible(found.id()) => targets
-                .visible_with_offsets()
-                .map(|(_, id)| commit_id(id))
-                .collect(),
-            _ => Vec::new(),
-        })
+        let Some(targets) = resolved.filter(|targets| !targets.has_visible(found.id())) else {
+            return Ok(Vec::new());
+        };
+        let mut successors = Vec::new();
+        for (_, candidate) in targets.visible_with_offsets() {
+            let rewritten =
+                is_predecessor(&self.repo, found.id(), candidate).map_err(|detail| {
+                    JjError::Revision {
+                        revision: candidate.to_string(),
+                        detail,
+                    }
+                })?;
+            if rewritten {
+                successors.push(commit_id(candidate));
+            }
+        }
+        Ok(successors)
     }
 
     /// Whether `release`'s tree is exactly `write`'s own change rebased onto

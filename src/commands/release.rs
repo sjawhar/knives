@@ -782,11 +782,15 @@ pub fn members_base(
 /// each target is still bookmarked work — a member whose bookmark also
 /// pointed at its merged pull request head read as dropped by the cut that
 /// carried it). Where such a bookmark names a commit this clone has hidden,
-/// every visible commit of that commit's change: a local bookmark follows a
-/// rewrite and a remote branch does not, so a fetch that rebased a branch
-/// onto a parent another clone rewrote left the remote naming the hidden
-/// original and its visible copy held by nothing. Only the hidden targets
-/// add commits, so the list does not grow with the remote's branches. The
+/// that commit's visible successors by rewrite history
+/// ([`Repo::visible_copies_if_hidden`]): a local bookmark follows a rewrite
+/// and a remote branch does not, so a fetch that rebased a branch onto a
+/// parent another clone rewrote left the remote naming the hidden original
+/// and its visible copy held by nothing. A visible commit that only shares
+/// the hidden commit's change id, such as a divergent version that no rewrite
+/// of it made, is not kept. Only the hidden targets add commits, so the list
+/// does not grow with the remote's branches, and only their visible commits
+/// of the same change are walked back through the operation log. The
 /// previous release's own parents (the cut carries them verbatim by commit
 /// id, so they are kept by construction whatever their bookmarks are
 /// doing); and the upstream trunk, `trunk`.
@@ -821,11 +825,11 @@ pub fn cut_keepers(
     // the list into one revset, which needs each commit once.
     keep.sort();
     keep.dedup();
-    let mut copies = Vec::new();
+    let mut successors = Vec::new();
     for commit in &keep {
-        copies.extend(repo.visible_copies_if_hidden(commit)?);
+        successors.extend(repo.visible_copies_if_hidden(commit)?);
     }
-    keep.extend(copies);
+    keep.extend(successors);
     keep.extend(repo.parent_commits(previous.as_str())?);
     keep.push(repo.resolve_commit(&entry.trunk_ref())?);
     keep.sort();
