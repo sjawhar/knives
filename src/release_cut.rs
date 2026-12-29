@@ -63,6 +63,12 @@ pub(crate) enum ReleaseInvocation {
         /// The recorded write `--corrects` withdraws as the fixed branch's
         /// published commit is recorded in its place.
         corrects: Option<String>,
+        /// Why the chain of records starts afresh on a new upstream base,
+        /// and where the proof of what became of every earlier change
+        /// lives, from `--new-base` and `--new-base-proof`, which the
+        /// grammar asks for together ([`NewBaseArgs`]). Behind a pointer,
+        /// so a cut of any other shape carries one word, not two strings.
+        new_base: Option<Box<NewBaseArgs>>,
     },
 }
 
@@ -345,6 +351,7 @@ pub(crate) fn run_release(
         at,
         corrects,
         historical,
+        new_base: new_base_input,
     } = match requested_cut(invocation, &scheme, entry) {
         Ok(request) => request,
         Err(exit) => return Ok(exit),
@@ -703,6 +710,30 @@ pub(crate) fn run_release(
         {
             baseline.read_against_history_of(&opened, commit)?;
         }
+        // A record that starts a new upstream base is held to no record of
+        // the old chain: its members are the composition in hand's own, and
+        // the proof its event links, not this gate, answers for what became
+        // of every earlier change ([`checked_new_base`]). The baseline read
+        // above says whether the release really stands on a newer upstream
+        // commit, and what the record states; then it is set aside, so the
+        // gate holds no recorded member and reads none
+        // ([`recorded_composition_check`]).
+        let new_base = match new_base_input {
+            Some(input) => {
+                let Some(record) = checked_new_base(
+                    (repo, &opened),
+                    (&name, previous_commit.as_ref(), previous_published),
+                    (&baseline, &trunk, matches!(route, FixedRoute::Ordinary)),
+                    (&previous_members, &previous_carriers, input),
+                )?
+                else {
+                    return Ok(Exit::Incomplete);
+                };
+                baseline = CompositionBaseline::read(&[], entry, None);
+                Some(record)
+            }
+            None => None,
+        };
         let mut member_pins = knives::release_pins::Pins::of_baseline(&baseline);
         if let FixedRoute::Historical(historical) = &route {
             member_pins.pending(&historical.predecessor, &historical.members);
@@ -718,8 +749,12 @@ pub(crate) fn run_release(
         // are its carrier's, the recorded write the plain commits are on
         // ([`plain_release`]), never a plain commit. A first cut's are its
         // own parents.
+        // A record on a new upstream base keeps no member of the old chain
+        // through a carrier: the release is made of its own member parents,
+        // which the gate then reads as a first cut's ([`checked_new_base`]).
         let in_hand_reading = previous
             .as_ref()
+            .filter(|_| new_base.is_none())
             .map(|(reference, commit)| {
                 let release = (ledger.as_slice(), reference.branch().as_str());
                 let read = route.plain().map_or(commit, |plain| &plain.carrier);
@@ -990,7 +1025,12 @@ pub(crate) fn run_release(
                         forward_members: Some(&gate.baseline),
                         // The drift is the published commit's own change
                         // over the release it was made on, never over
-                        // itself: a file no member explains is named.
+                        // itself: a file no member explains is named. A
+                        // record on a new upstream base reads it too: its
+                        // own members, which stand on that base, explain
+                        // every file upstream changed between the two
+                        // bases, and a file none of them explains is a
+                        // change by hand there as anywhere else.
                         drift_from: carriers
                             .first()
                             .or_else(|| followed.map(|write| &write.commit))
@@ -1062,6 +1102,7 @@ pub(crate) fn run_release(
                     inherited_predecessor: in_hand_reading
                         .as_ref()
                         .and_then(|reading| reading.inherited_predecessor.as_ref()),
+                    new_base: new_base.as_ref(),
                 };
                 // Each withdrawal's line names each member of the write it
                 // withdraws that the published commit does not carry, read
@@ -1124,6 +1165,7 @@ pub(crate) fn run_release(
                     )
                     .fact("the withdrawals", &withdrawal_events)
                     .fact("the cut event", &event)
+                    .fact("the new upstream base", &new_base)
                     .fact("the exit", &completed.exit());
                 let verdict = if let FixedRoute::Historical(historical) = &route {
                     verdict.fact(
@@ -1163,9 +1205,16 @@ pub(crate) fn run_release(
                         repo,
                         (&name, publish_remote),
                         published,
-                        gate.baseline.previous_cut.as_ref()
+                        new_base
+                            .as_ref()
+                            .map_or(gate.baseline.previous_cut.as_ref(), |record| {
+                                record.previous_cut.as_ref()
+                            })
                     )
                 );
+                if let Some(record) = &new_base {
+                    println!("{}", record.line(repo));
+                }
                 if let Some(line) = missed
                     .as_ref()
                     .and_then(|missed| missed.line(repo, (&name, published)))
@@ -1366,6 +1415,7 @@ pub(crate) fn run_release(
             inherited_predecessor: in_hand_reading
                 .as_ref()
                 .and_then(|reading| reading.inherited_predecessor.as_ref()),
+            new_base: None,
         };
         let event = cut_event(entry, &opened, &completed, &written)?;
         let verdict = Verdict::default()
@@ -1951,11 +2001,32 @@ struct RequestedCut<'a> {
     /// The recorded write `--corrects` withdraws.
     corrects: Option<&'a str>,
     historical: Option<HistoricalInput<'a>>,
+    /// What `--new-base` and `--new-base-proof` state ([`NewBaseInput`]).
+    new_base: Option<NewBaseInput<'a>>,
+}
+
+/// What `--new-base REASON --new-base-proof LINK` states: why the chain of
+/// records starts afresh on a new upstream base, and where the proof of
+/// what became of every earlier change lives. knives stores the link and
+/// judges no proof ([`checked_new_base`]).
+#[derive(Debug, Clone, Copy)]
+struct NewBaseInput<'a> {
+    reason: &'a str,
+    proof: &'a str,
+}
+
+/// What `--new-base` and `--new-base-proof` gave, as the invocation carries
+/// them ([`ReleaseInvocation::Cut`]). The grammar asks for both together,
+/// so the pair is one object from the start.
+#[derive(Debug)]
+pub(crate) struct NewBaseArgs {
+    pub(crate) reason: String,
+    pub(crate) proof: String,
 }
 
 /// The name a cut takes, `--allow-drop` with `--allow-loss`, the commit
-/// `--at` records the name at, and the write `--corrects` withdraws, or the
-/// usage error's exit after saying why.
+/// `--at` records the name at, the write `--corrects` withdraws, and what
+/// `--new-base` states, or the usage error's exit after saying why.
 fn requested_cut<'a>(
     invocation: &'a ReleaseInvocation,
     scheme: &knives::ids::ReleaseScheme,
@@ -1968,6 +2039,7 @@ fn requested_cut<'a>(
             at: None,
             corrects: None,
             historical: None,
+            new_base: None,
         }),
         ReleaseInvocation::Cut {
             name,
@@ -1978,6 +2050,7 @@ fn requested_cut<'a>(
             predecessor,
             member,
             tree,
+            new_base,
         } => {
             let historical = match (predecessor.as_deref(), member.as_slice(), tree.as_deref()) {
                 (None, [], None) => None,
@@ -2008,6 +2081,22 @@ fn requested_cut<'a>(
                 );
                 return Err(Exit::Usage);
             }
+            // The grammar asks for both halves together, so the pair is one
+            // object; only the fork's shape is left to answer for.
+            let new_base = match new_base.as_deref() {
+                None => None,
+                Some(args) if matches!(scheme, ReleaseScheme::Fixed(_)) => Some(NewBaseInput {
+                    reason: &args.reason,
+                    proof: &args.proof,
+                }),
+                Some(_) => {
+                    eprintln!(
+                        "--new-base records a fixed release branch's published commit as the \
+                         start of a new upstream base, and this repo has no fixed release branch"
+                    );
+                    return Err(Exit::Usage);
+                }
+            };
             // A series' own prefix is refused first, with its own reason: the
             // grammar would refuse it too, as a name with no date.
             match name
@@ -2023,6 +2112,7 @@ fn requested_cut<'a>(
                     at: at.as_deref(),
                     corrects: corrects.as_deref(),
                     historical,
+                    new_base,
                 }),
                 Err(message) => {
                     eprintln!("{message}");
@@ -2031,6 +2121,247 @@ fn requested_cut<'a>(
             }
         }
     }
+}
+
+/// What a record that starts a new upstream base states, once the ledger
+/// and the repository have answered for it ([`checked_new_base`]).
+#[derive(Debug)]
+struct NewBaseRecord {
+    /// The upstream commit every member parent of the recorded release
+    /// stands on: their one common fork point with the trunk. A member
+    /// still on the old base holds this down to the old base, and the
+    /// record is refused ([`checked_new_base`]).
+    base: CommitId,
+    /// The old chain's last record, the branch's newest recorded write,
+    /// whose own base `base` is above. The event names it, so a reader of
+    /// the record finds the chain it leaves.
+    last: RecordedCut,
+    /// The upstream commit `last` stands on.
+    last_base: CommitId,
+    /// The old chain's previous cut, which the record's own line names as
+    /// every record of a published commit names it
+    /// ([`recorded_published_line`]).
+    previous_cut: Option<RecordedCut>,
+    /// Why the chain starts afresh, from `--new-base`.
+    reason: String,
+    /// Where the proof of what became of every earlier change lives, from
+    /// `--new-base-proof`.
+    proof: String,
+}
+
+impl NewBaseRecord {
+    /// What the cut event says about the new base: where the release
+    /// stands, why the chain starts afresh, the proof of the earlier
+    /// changes, and the old chain's last record with the base that one
+    /// stood on. The reason and the link are the operator's words, kept raw
+    /// as a loss reason is, and the record of the old chain follows them,
+    /// so neither is read as a mark at the end of the text ([`cut_event`]).
+    fn event_text(&self) -> String {
+        format!(
+            "; starts a new upstream base at {}; why the new base: {}; proof of the earlier \
+             changes: {}; the old chain's last record is {} {}, which stood on {}",
+            self.base.as_str(),
+            self.reason,
+            self.proof,
+            self.last.name,
+            self.last.commit.short(),
+            self.last_base.short()
+        )
+    }
+
+    /// What the record prints beside the line of a recorded published
+    /// composition. The record's name and commit are a ledger entry's
+    /// subject and evidence, so each is escaped.
+    fn line(&self, repo: &RepoName) -> String {
+        format!(
+            "{repo}: it starts a new upstream base at {}: the old chain's last record is {} {}, \
+             which stood on {}; proof of the earlier changes: {}",
+            self.base.short(),
+            inline_human_text(&self.last.name),
+            inline_human_text(self.last.commit.short()),
+            self.last_base.short(),
+            inline_human_text(&self.proof)
+        )
+    }
+}
+
+/// Whether the release's parents rule out a record on a new upstream base:
+/// a member that the upstream trunk already holds, or no earlier recorded
+/// write of the branch among them. True is the refusal, already reported.
+fn new_base_parents_refused(
+    (refusing, name): (&str, &str),
+    opened: &knives::jj::Repo,
+    (recorded, last): (&str, &str),
+    (members, carriers, trunk): (&[CommitId], &[CommitId], &CommitId),
+) -> anyhow::Result<bool> {
+    // A member the upstream trunk already holds is upstream's own work
+    // now: its fork point with the trunk is itself, so it would read as a
+    // base above the old one however old the member is, and this
+    // repository reads no line of its own, so a line of it that the
+    // release lost is named nowhere.
+    let mut held: Vec<String> = Vec::new();
+    for member in members {
+        if opened.is_ancestor(member, trunk)? {
+            held.push(member.short().to_owned());
+        }
+    }
+    if !held.is_empty() {
+        println!(
+            "{refusing}: the upstream trunk holds {} of {recorded}'s member parent(s) ({}), so \
+             they stand where the trunk stands and this repository reads no line of their own; \
+             leave each of them out of the release, or record this release with an ordinary cut \
+             (without `--new-base`), which reads the old chain; nothing was written",
+            held.len(),
+            held.join(", ")
+        );
+        return Ok(true);
+    }
+    // Without an earlier recorded write among the parents, there is no
+    // release for this one to be read against: what changed with nothing to
+    // explain it has no tree to be read from, and a file of the release
+    // that none of its members holds would be named nowhere. An ordinary
+    // cut of such a release names that file; this record is no way past it.
+    if carriers.is_empty() {
+        println!(
+            "{refusing}: no parent of {recorded} is an earlier recorded write of {name}, so this \
+             repository has no release to read it against, and a file of it that none of its \
+             members holds would be named nowhere; merge {last} into the release, then push and \
+             cut again; nothing was written"
+        );
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Whether a record on a new upstream base may be made, and what it states
+/// ([`NewBaseRecord`]). `None` is the refusal, already reported: nothing is
+/// written.
+///
+/// Such a record holds the release to no member of the old chain, so it is
+/// allowed only where the release really stands on a newer upstream commit
+/// than the branch's newest recorded write: the one upstream commit that
+/// every one of `members`, the release's own member parents, stands on
+/// must be above that write's own fork point with the trunk, and the two
+/// must differ. One member still on the old base holds that commit down to
+/// the old base, and the record is refused, naming it. A carrier is no
+/// member, so a release whose own members all stand on the new base,
+/// merged onto the old record, passes: knives cannot tell that from a line
+/// rebuilt on the new base, and the reason and the proof link stand in the
+/// record for whoever reads it.
+///
+/// It records the fixed branch's published commit, the composition in
+/// hand, as an ordinary cut records it: a release of plain commits on a
+/// recorded write stands where that write stands, so it is no new base,
+/// and the evidence routes are refused by the grammar ([`requested_cut`]).
+fn checked_new_base(
+    (repo, opened): (&RepoName, &knives::jj::Repo),
+    (name, in_hand, published): (&str, Option<&CommitId>, Option<&CommitId>),
+    (baseline, trunk, ordinary): (&CompositionBaseline<'_>, &CommitId, bool),
+    (members, carriers, input): (&[CommitId], &[CommitId], NewBaseInput<'_>),
+) -> anyhow::Result<Option<NewBaseRecord>> {
+    let refusing = format!("{repo}: refusing to cut {name} --new-base");
+    let Some(recorded) = in_hand
+        .zip(published)
+        .and_then(|(in_hand, published)| (in_hand == published).then_some(published))
+    else {
+        println!(
+            "{refusing}: a record on a new upstream base records the composition in hand where \
+             the publish remote holds it; push the release, then cut again; nothing was written"
+        );
+        return Ok(None);
+    };
+    if !ordinary {
+        println!(
+            "{refusing}: {} is a release of plain commits on a recorded write, which stands \
+             where that write stands; nothing was written",
+            recorded.short()
+        );
+        return Ok(None);
+    }
+    let Some(last) = baseline.newest_write.as_ref() else {
+        println!(
+            "{refusing}: the ledger records no write of {name}, so there is no base to leave; an \
+             ordinary cut records the first one; nothing was written"
+        );
+        return Ok(None);
+    };
+    if opened.resolve_commit(last.commit.as_str()).is_err() {
+        println!(
+            "{refusing}: this repository does not hold {}, {name}'s newest recorded write, so it \
+             cannot read the upstream base that write stands on; run `knives sync`, then cut \
+             again; nothing was written",
+            inline_human_text(last.commit.short())
+        );
+        return Ok(None);
+    }
+    if members.is_empty() {
+        println!(
+            "{refusing}: no parent of {} is a member of its own: a release that merges recorded \
+             writes alone stands where they stand, so it is no new base; nothing was written",
+            recorded.short()
+        );
+        return Ok(None);
+    }
+    if new_base_parents_refused(
+        (&refusing, name),
+        opened,
+        (recorded.short(), last.commit.short()),
+        (members, carriers, trunk),
+    )? {
+        return Ok(None);
+    }
+    let last_base = opened.fork_point(&last.commit, trunk)?;
+    let Some(base) = opened.common_ancestor(members, trunk)? else {
+        println!(
+            "{refusing}: the histories of {}'s members and of the upstream trunk meet at more \
+             than one commit, so this repository cannot read the one upstream base the members \
+             stand on; rebase them onto one upstream commit, then push and cut again; nothing \
+             was written",
+            recorded.short()
+        );
+        return Ok(None);
+    };
+    if base == last_base || !opened.is_ancestor(&last_base, &base)? {
+        // Which members hold the base down, so the operator knows what to
+        // rebase. Where the members' own bases are all above the old one and
+        // their common base is not, no single member is the reason.
+        let mut below = Vec::new();
+        for member in members {
+            let own = opened.fork_point(member, trunk)?;
+            if own == last_base || !opened.is_ancestor(&last_base, &own)? {
+                below.push(member.short().to_owned());
+            }
+        }
+        let which = if below.is_empty() {
+            "no member alone stands on the old base: the members' own bases differ, and the one \
+             they share is no higher than the old base"
+                .to_owned()
+        } else {
+            format!(
+                "member(s) no higher than the old base: {}; rebase each of them onto the new \
+                 upstream commit, then push and cut again",
+                below.join(", ")
+            )
+        };
+        println!(
+            "{refusing}: the newest upstream commit that every member of {} stands on is {}, and \
+             {}, {name}'s newest recorded write, stands on {}; a new base is one the old base is \
+             below; {which}; nothing was written",
+            recorded.short(),
+            base.short(),
+            inline_human_text(last.commit.short()),
+            last_base.short()
+        );
+        return Ok(None);
+    }
+    Ok(Some(NewBaseRecord {
+        base,
+        last: last.clone(),
+        last_base,
+        previous_cut: baseline.previous_cut.clone(),
+        reason: input.reason.to_owned(),
+        proof: input.proof.to_owned(),
+    }))
 }
 
 /// A correction's ordinary withdrawals and the transient qualification
@@ -5798,6 +6129,10 @@ struct CompletedCut<'a> {
     /// ([`HistoricalRecord::unread_drops`]).
     unread_drops: &'a [String],
     inherited_predecessor: Option<&'a CommitId>,
+    /// What a record that starts a new upstream base states, which its
+    /// event names after the members it merges ([`NewBaseRecord`]); `None`
+    /// for every other cut.
+    new_base: Option<&'a NewBaseRecord>,
 }
 
 impl CompletedCut<'_> {
@@ -5919,13 +6254,22 @@ fn cut_event(
         cut.lost.iter().chain(&cut.check.lost),
         (cut.loss, cut.created),
     );
+    // A record that starts a new upstream base says so after the members it
+    // merges and the writes it carries, and before the lines it lost: it
+    // ends with the old chain's last record, so the operator's words in it
+    // are never the last thing a reader of the end of the text sees
+    // ([`NewBaseRecord::event_text`]).
+    let new_base = cut
+        .new_base
+        .map(NewBaseRecord::event_text)
+        .unwrap_or_default();
     Ok(EventDraft {
         subject: Some(cut.name.to_owned()),
         historical: cut.historical.cloned(),
         inherited_predecessor: cut.inherited_predecessor.map(ToString::to_string),
         text: format!(
             "cut {} as {} (change {}) with {} parent(s): \
-             {members_text}{historical}{carried_writes}{kept_text}{lost}{delta}{}{}{}",
+             {members_text}{historical}{carried_writes}{kept_text}{new_base}{lost}{delta}{}{}{}",
             cut.name,
             cut.created.short(),
             change.short(),
@@ -6605,6 +6949,7 @@ fn record_hand_cut(
         historical: None,
         unread_drops: &[],
         inherited_predecessor: None,
+        new_base: None,
     };
     let unpushed = held.published.is_none();
     let event = cut_event(entry, opened, &cut, &opened.write_facts(commit)?)?;
