@@ -298,6 +298,81 @@ fn a_write_pr_stamps_the_entry_and_a_pr_read_finds_it() {
 }
 
 #[test]
+fn a_commit_read_finds_the_entries_that_name_that_commit() {
+    // A reader who has a commit id and asks the ledger about it must not be
+    // told "no entries" when entries about it exist. The subject filter is an
+    // exact string compare, so before this a commit id matched nothing and
+    // printed matched: 0, which reads as a clean negative rather than as "I
+    // looked for the wrong thing".
+    let checkout = checkout();
+    let home = home();
+    let elsewhere = tempfile::tempdir().expect("somewhere else");
+    let commit = "06d778b9c1f04e2a9b0f5e8d7c3a1b2e4f607182";
+
+    let wrote = knives(
+        &home,
+        &checkout,
+        elsewhere.path(),
+        &[
+            "--json",
+            "notch",
+            "feat/log-queue",
+            "-m",
+            "the member this release carries",
+            "--evidence",
+            commit,
+            "--repo",
+            "a-repo",
+        ],
+    );
+    assert_eq!(wrote.status.code(), Some(0), "{}", lab::text(&wrote));
+
+    // The full commit id finds it, and so does the short form a person reads
+    // from a log.
+    for asked in [commit, &commit[..8]] {
+        let read = knives(
+            &home,
+            &checkout,
+            elsewhere.path(),
+            &["--json", "notch", asked, "--repo", "a-repo"],
+        );
+        assert_eq!(read.status.code(), Some(0), "{}", lab::text(&read));
+        let parsed: serde_json::Value = serde_json::from_slice(&read.stdout).expect("JSON");
+        assert_eq!(parsed["matched"], 1, "asked {asked}: {parsed}");
+        assert_eq!(parsed["entries"][0]["subject"], "feat/log-queue");
+        assert_eq!(parsed["read_by"], "commit", "asked {asked}: {parsed}");
+    }
+
+    // Control: a commit id no entry names still reads as nothing, so the read
+    // can report an empty ledger for that commit.
+    let absent = knives(
+        &home,
+        &checkout,
+        elsewhere.path(),
+        &[
+            "--json",
+            "notch",
+            "0123456789abcdef0123456789abcdef01234567",
+            "--repo",
+            "a-repo",
+        ],
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&absent.stdout).expect("JSON");
+    assert_eq!(parsed["matched"], 0, "{parsed}");
+
+    // Control: a branch subject still reads by subject, and says so.
+    let by_subject = knives(
+        &home,
+        &checkout,
+        elsewhere.path(),
+        &["--json", "notch", "feat/log-queue", "--repo", "a-repo"],
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&by_subject.stdout).expect("JSON");
+    assert_eq!(parsed["matched"], 1, "{parsed}");
+    assert!(parsed.get("read_by").is_none(), "{parsed}");
+}
+
+#[test]
 fn a_write_without_pr_uses_the_tracked_pull_stamp() {
     let checkout = checkout();
     let home = home();

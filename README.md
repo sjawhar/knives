@@ -122,6 +122,12 @@ the subject's tips, and that local bookmark is missing or a remote holds the sub
 write says so on stderr. `--verify` flags an anchor as moved when the ref it was read from is at
 another commit now.
 
+A read selects entries by subject. A selector that is a commit id (7 to 40 hexadecimal
+characters) and is no entry's subject is read as a commit instead: the entries whose anchor,
+evidence or subject begins with it. The report then carries `read_by: commit`, and the prose says
+"read by commit", so a reader can tell that answer from a subject read. Before this a commit id
+matched nothing and printed `matched: 0`, which looked like a commit nobody had written about.
+
 Before recording a cut, an edit or an adopt, knives keeps its commit under the
 immutable Git ref `refs/knives/cuts/<full-commit-id>`,
 `refs/knives/edits/<full-commit-id>` or `refs/knives/adopts/<full-commit-id>`

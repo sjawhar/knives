@@ -37,6 +37,11 @@ pub enum Report {
         repo: String,
         entries: Vec<Entry>,
         matched: usize,
+        /// `"commit"` where the selector was read as a commit id rather than
+        /// as a subject ([`commit_selector`]), so a reader can tell which
+        /// question was answered. Absent for a subject read.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        read_by: Option<&'static str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         events: Option<EventsFold>,
         /// Each entry or statement this knives reads only in part
@@ -123,6 +128,7 @@ pub fn render(report: &Report) -> String {
             repo,
             entries,
             matched,
+            read_by,
             events,
             problems,
         } => {
@@ -130,13 +136,14 @@ pub fn render(report: &Report) -> String {
             let flagged = problems
                 .iter()
                 .map(|problem| format!("!! {}", crate::ledger::problem_human_text(problem)));
+            let asked = read_by.map_or(String::new(), |how| format!(" read by {how}"));
             if entries.is_empty() && events.is_none() {
-                return std::iter::once(format!("{repo}  no notches yet"))
+                return std::iter::once(format!("{repo}  no notches yet{asked}"))
                     .chain(flagged)
                     .collect::<Vec<_>>()
                     .join("\n");
             }
-            let mut lines = vec![format!("{repo}  {matched} notch(es)")];
+            let mut lines = vec![format!("{repo}  {matched} notch(es){asked}")];
             if *matched > entries.len() {
                 lines.push(format!(
                     "  showing the newest {} of {}",
@@ -278,6 +285,37 @@ fn pr_subject(subject: Option<&str>) -> Option<u64> {
     subject?.strip_prefix('#')?.parse().ok()
 }
 
+/// The selector read as a commit id: hexadecimal, and long enough that a
+/// branch of that name would be a strange one.
+///
+/// A ledger keeps entries under a subject, so a commit id given as the
+/// selector matched nothing and the read printed `matched: 0`. A reader
+/// cannot tell that from a commit nobody has written about, which is why
+/// this exists rather than a hint in the prose.
+fn commit_selector(subject: Option<&str>) -> Option<&str> {
+    const SHORTEST: usize = 7;
+    const LONGEST: usize = 40;
+    let selector = subject?;
+    (selector.len() >= SHORTEST
+        && selector.len() <= LONGEST
+        && selector.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    .then_some(selector)
+}
+
+/// Whether `entry` names `commit`: as its anchor, in its evidence, or as the
+/// subject itself. A prefix matches, because a reader holds the short form a
+/// log printed, and case is ignored, because a person may type either.
+fn names_commit(entry: &Entry, commit: &str) -> bool {
+    let named = |candidate: &str| {
+        candidate
+            .get(..commit.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(commit))
+    };
+    entry.anchor.as_deref().is_some_and(named)
+        || entry.subject.as_deref().is_some_and(named)
+        || entry.evidence.iter().any(|item| named(item))
+}
+
 fn events_fold(entries: &[&Entry]) -> Option<EventsFold> {
     let newest = entries.last()?;
     Some(EventsFold {
@@ -318,6 +356,7 @@ fn read_filtered(
             repo: repo.to_string(),
             entries: notes.into_iter().cloned().collect(),
             matched,
+            read_by: None,
             events: events_fold(&events),
             problems,
         });
@@ -343,10 +382,37 @@ fn read_filtered(
             .then_some(RECENT),
         },
     );
+    // A commit id is nobody's subject, so an exact-subject read of one is
+    // always empty. Read it as a commit instead, and say which question was
+    // answered, rather than report a zero the reader would take for an
+    // answer about that commit.
+    if let Some(commit) = commit_selector(request.subject).filter(|_| selected.is_empty()) {
+        let named: Vec<Entry> = entries
+            .iter()
+            .filter(|entry| names_commit(entry, commit))
+            .filter(|entry| {
+                entry_class.is_none_or(|class| match class {
+                    EntryClass::Event => entry.kind.is_event(),
+                    EntryClass::Note => entry.kind == crate::ledger::Kind::Note,
+                    EntryClass::Disposition => entry.disposition.is_some(),
+                })
+            })
+            .cloned()
+            .collect();
+        return Ok(Report::Read {
+            repo: repo.to_string(),
+            matched: named.len(),
+            entries: named,
+            read_by: Some("commit"),
+            events: None,
+            problems,
+        });
+    }
     Ok(Report::Read {
         repo: repo.to_string(),
         entries: selected.into_iter().cloned().collect(),
         matched,
+        read_by: None,
         events: None,
         problems,
     })
@@ -517,6 +583,7 @@ mod tests {
     fn a_read_names_the_subject_the_anchor_and_the_stated_pull_request() {
         let report = Report::Read {
             repo: "a-repo".to_owned(),
+            read_by: None,
             entries: vec![entry(
                 Some("feat/log-queue"),
                 Kind::Note,
@@ -538,6 +605,7 @@ mod tests {
     fn human_rendering_escapes_control_characters_from_ledger_fields() {
         let report = Report::Read {
             repo: "a-repo".to_owned(),
+            read_by: None,
             entries: vec![Entry {
                 subject: Some("feat/\u{1b}queue".to_owned()),
                 evidence: vec!["review\u{1b}link\rnext".to_owned()],
@@ -563,6 +631,7 @@ mod tests {
         for entries in [Vec::new(), vec![entry(Some("feat/alpha"), Kind::Note, "a")]] {
             let report = Report::Read {
                 repo: "a-repo".to_owned(),
+                read_by: None,
                 matched: entries.len(),
                 entries,
                 events: None,
@@ -580,6 +649,7 @@ mod tests {
     fn body_rendering_preserves_line_breaks_and_escapes_other_controls() {
         let report = Report::Read {
             repo: "a-repo".to_owned(),
+            read_by: None,
             entries: vec![entry(
                 Some("feat/alpha"),
                 Kind::Note,
@@ -603,6 +673,7 @@ mod tests {
         // branch has no older history.
         let report = Report::Read {
             repo: "a-repo".to_owned(),
+            read_by: None,
             entries: vec![entry(Some("feat/alpha"), Kind::Event, "claimed")],
             matched: 57,
             events: None,
@@ -619,6 +690,7 @@ mod tests {
     fn an_empty_read_says_so_rather_than_printing_a_bare_repo_name() {
         let report = Report::Read {
             repo: "a-repo".to_owned(),
+            read_by: None,
             entries: Vec::new(),
             matched: 0,
             events: None,
