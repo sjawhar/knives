@@ -7307,26 +7307,35 @@ fn record_hand_cut(
     )? {
         Ok(held) => held,
         Err(exit) => {
+            // With `--expect`, a name recorded already is no match: nothing
+            // compared that record's losses with the packet. The first pass
+            // refuses; in the second, another writer recorded it during the
+            // push, which is the change of the fork every record refuses.
+            if exit == Exit::Ok
+                && let Some(packet) = allow_drop.expect()
+            {
+                if matches!(recording.pass(), Pass::Build) {
+                    println!(
+                        "{repo}: refusing to cut {}: it is recorded already, so nothing compared \
+                         it with the approved packet {}; nothing was written",
+                        inline_human_text(name),
+                        packet.shown()
+                    );
+                    return Ok(Err(Exit::Incomplete));
+                }
+                let change = format!(
+                    "another writer recorded {}, and nothing compared that record with the \
+                     approved packet {}",
+                    inline_human_text(name),
+                    packet.shown()
+                );
+                return Ok(Err(recording.changed_path(change)));
+            }
             if exit == Exit::Ok
                 && let Ok(commit) = opened.resolve_commit(at)
                 && recording.complete_if_recorded(name, &commit, &ledger)
             {
                 return Ok(Ok(exit));
-            }
-            // A name recorded already ends the first pass before anything
-            // is compared: with `--expect` that is no match. The second
-            // pass keeps its exit, as the first compared.
-            if exit == Exit::Ok
-                && matches!(recording.pass(), Pass::Build)
-                && let Some(packet) = allow_drop.expect()
-            {
-                println!(
-                    "{repo}: refusing to cut {}: it is recorded already, so nothing compared it \
-                     with the approved packet {}; nothing was written",
-                    inline_human_text(name),
-                    packet.shown()
-                );
-                return Ok(Err(Exit::Incomplete));
             }
             return Ok(Err(exit));
         }

@@ -2046,3 +2046,115 @@ fn review_a_packet_with_an_empty_approval_is_unreadable() {
     let output = fixture.cut_expecting(&packet);
     assert_eq!(output.status.code(), Some(3), "{}", both(&output));
 }
+
+/// Another writer's record of what `args` records, with other losses: made
+/// by a real cut, then taken back (its event file, its root refs), and given
+/// again by the publish remote's hook while the next cut pushes. The event
+/// file's text names a line that no packet approved.
+fn recorded_by_another_writer_during_the_push(
+    (lab, home): (&Lab, &tempfile::TempDir),
+    commit: &CommitId,
+    args: &[&str],
+) {
+    let ledger = lab::ledger_path(home.path());
+    let files = || -> std::collections::BTreeSet<PathBuf> {
+        std::fs::read_dir(&ledger)
+            .expect("read the ledger")
+            .map(|entry| entry.expect("a ledger entry").path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "md"))
+            .collect()
+    };
+    let before = files();
+    let other = knives_release(lab, home, args);
+    assert!(records(home, commit), "fixture: {}", both(&other));
+    let after = files();
+    let event = after
+        .difference(&before)
+        .next()
+        .expect("the other event")
+        .clone();
+    let text = std::fs::read_to_string(&event).expect("read it");
+    let changed = text.replacen("; lost: alpha.txt:2", "; lost: alpha.txt:99", 1);
+    assert_ne!(text, changed, "fixture: the event names the loss: {text}");
+    let aside = lab.temp_path().join("other-event.md");
+    std::fs::write(&aside, changed).expect("set the event aside");
+    std::fs::remove_file(&event).expect("take the event back");
+    let root = format!("refs/knives/cuts/{}", commit.as_str());
+    lab::git_output(lab.work_path(), ["update-ref", "-d", &root]);
+    lab::git_output(&lab.temp_origin(), ["update-ref", "-d", &root]);
+    assert!(!records(home, commit), "fixture: taken back");
+    let _hook = lab::take_knives_refs_after(
+        &lab.temp_origin(),
+        &format!("  cp '{}' '{}'", aside.display(), event.display()),
+    );
+}
+
+#[test]
+fn race_dated_second_pass_over_another_writers_record_with_other_losses() {
+    let fixture = dated_lab();
+    let name = "release/2026-08-05";
+    let lab = &fixture.lab;
+    lab.jj_work(["new", "-r", "feat/beta", "-r", "feat/alpha", "-m", name]);
+    lab.jj_work(["bookmark", "create", name, "-r", "@"]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    lab.push_branch(name);
+    let commit = commit_at(lab, name);
+    let report = lab::release_command(
+        lab,
+        &fixture.home,
+        lab::ReleaseOutput::Json,
+        &["cut", name, "--at", commit.as_str()],
+    )
+    .output()
+    .expect("run");
+    let mut packet: Value = serde_json::from_slice(&report.stdout)
+        .unwrap_or_else(|error| panic!("a report: {error}\n{}", both(&report)));
+    packet["approved_by"] = approval();
+    recorded_by_another_writer_during_the_push(
+        (lab, &fixture.home),
+        &commit,
+        &[
+            "cut",
+            name,
+            "--at",
+            commit.as_str(),
+            "--allow-loss",
+            "another writer",
+        ],
+    );
+    let path = write_packet(lab, &packet);
+    let output = knives_release(
+        lab,
+        &fixture.home,
+        &[
+            "cut",
+            name,
+            "--at",
+            commit.as_str(),
+            "--allow-loss",
+            REASON,
+            "--expect",
+            path_text(&path),
+        ],
+    );
+    std::println!("DATED exit {:?}\n{}", output.status.code(), both(&output));
+    std::println!(
+        "DATED event {}",
+        ledger_entries(&fixture.home).pop().expect("event").text
+    );
+    assert_eq!(output.status.code(), Some(3), "{}", both(&output));
+}
+
+#[test]
+fn race_fixed_second_pass_over_another_writers_record_with_other_losses() {
+    let fixture = two_lost_lines();
+    let packet = fixture.packet(&TWO_LINES);
+    recorded_by_another_writer_during_the_push(
+        (&fixture.lab, &fixture.home),
+        &fixture.published,
+        &["cut", "--allow-loss", "another writer"],
+    );
+    let output = fixture.cut_expecting(&packet);
+    std::println!("FIXED exit {:?}\n{}", output.status.code(), both(&output));
+    assert_eq!(output.status.code(), Some(3), "{}", both(&output));
+}
