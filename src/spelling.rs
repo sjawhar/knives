@@ -80,12 +80,13 @@ fn spellings_of(physical: &Path) -> Vec<PathBuf> {
     })
 }
 
-/// The mount points this process's mount table lists at or below `path`,
-/// other than that of the mount `path` is reached through: what a recursive
-/// removal of `path` would descend into, and so delete the files of another
-/// filesystem or of another directory bound there. A mount that a later
-/// mount hides is listed too: the table alone does not say which files lie
-/// under it.
+/// The mount points at or below `path`, other than that of the mount `path`
+/// is reached through.
+///
+/// These are what a recursive removal of `path` would descend into, and so
+/// delete the files of another filesystem or of another directory bound
+/// there. A mount that a later mount hides is listed too: the table alone
+/// does not say which files lie under it.
 ///
 /// Empty where the system keeps no mount table (`/proc` absent); `Err`
 /// where `path` cannot be resolved or the table cannot be read.
@@ -98,11 +99,11 @@ pub fn mounts_within(path: &Path) -> std::io::Result<Vec<PathBuf>> {
     }
 }
 
-/// The mount points this process's mount table lists at, above or below
-/// `path` whose mounts no path reaches any more: each is covered by a mount
-/// made later at the same point or above it. A directory recorded under
-/// such a mount can be missing from `path` and still be on disk, out of
-/// this process's sight.
+/// The mount points at, above or below `path` that a later mount covers.
+///
+/// No path reaches such a mount any more: a mount made later at the same
+/// point or above it covers it. A directory recorded under such a mount can
+/// be missing from `path` and still be on disk, out of this process's sight.
 ///
 /// `path` need not exist: the part of it that does is resolved through
 /// symbolic links. Empty where the table cannot be read or does not say
@@ -202,13 +203,12 @@ fn serving<'m>(mounts: &'m [Mount], path: &Path) -> Option<&'m Mount> {
     // A tree has no cycle, but a table written by hand can: each step goes
     // one mount deeper, so no walk is longer than the table.
     for _ in 0..mounts.len() {
+        let under = current.id;
         let next = mounts
             .iter()
             .rev()
             .filter(|mount| {
-                mount.parent == current.id
-                    && mount.id != current.id
-                    && path.starts_with(&mount.point)
+                mount.parent == under && mount.id != under && path.starts_with(&mount.point)
             })
             .min_by_key(|mount| mount.point.components().count());
         match next {

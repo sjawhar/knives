@@ -126,11 +126,13 @@ impl Claim {
     }
 }
 
-/// Which directory `knives start` opened as a claim's workspace: where it
-/// was, and its device and inode, which a copy of it does not share however
-/// it is reached. `finish` removes the directory jj's record leads it to
-/// only where this names it ([`WorkspaceStamp::names`]); kept in this
-/// machine's state file alone, as the directory is this machine's.
+/// Which directory `knives start` opened as a claim's workspace.
+///
+/// It records where the directory was, and its device and inode, which a
+/// copy of it does not share however it is reached. `finish` removes the
+/// directory jj's record leads it to only where this names it
+/// ([`WorkspaceStamp::names`]). It is kept in this machine's state file
+/// alone, as the directory is this machine's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceStamp {
     /// The workspace's path when `start` opened it.

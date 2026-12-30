@@ -107,10 +107,12 @@ fn locate_workspace(checkout: &Path, workspace: &str, fallback: PathBuf) -> Path
     first.clone()
 }
 
-/// The distinct directories jj's record of this branch's workspace names
-/// through the checkout's spellings ([`registered_workspace_paths`]) that
-/// hold this checkout's workspace of that name: one where the record is
-/// whole, two where a separate copy of the workspace sits where one
+/// The distinct directories that jj's record of this branch's workspace
+/// leads to and that hold this checkout's workspace of that name.
+///
+/// The record is read through each of the checkout's spellings
+/// ([`registered_workspace_paths`]): it leads to one directory where it is
+/// whole, and to two where a separate copy of the workspace sits where one
 /// spelling reads the record. Directories are told apart by device and
 /// inode, so one directory reached through two spellings counts once.
 pub fn recorded_workspaces(fork: &Fork<'_>, branch: &BranchName) -> Vec<PathBuf> {
@@ -360,7 +362,9 @@ pub fn run(
 /// [`Exit::Ok`]), which directory that is, by device and inode
 /// ([`WorkspaceStamp`]): `finish` removes that directory and no other, not a
 /// copy of it that jj's record reads as the workspace from another spelling
-/// of the checkout. A workspace that is not at its path any more clears what
+/// of the checkout. A symbolic link at the path is read where it leads: the
+/// directory there is the workspace `start` took up, which `finish` removes
+/// with the link. A workspace that is not at its path any more clears what
 /// an earlier `start` recorded. A record that cannot be saved is said on
 /// stderr and changes no exit: the claim and the workspace are in place, and
 /// a `finish` with no record falls back to jj's alone.
@@ -370,9 +374,15 @@ fn stamp_if_opened(exit: Exit, store: &mut Store, fork: &Fork<'_>, branch: &Bran
     }
     let directory = workspace_path(fork, branch);
     let name = WorkspaceName::new(workspace_for(branch.as_str()));
-    let stamp = is_workspace_named(&directory, &fork.checkout.path, &name)
-        .then(|| WorkspaceStamp::of(&directory))
-        .flatten();
+    let linked = std::fs::symlink_metadata(&directory).is_ok_and(|found| found.is_symlink());
+    let landed = if linked {
+        directory.canonicalize().ok()
+    } else {
+        Some(directory.clone())
+    };
+    let stamp = landed
+        .filter(|landed| is_workspace_named(landed, &fork.checkout.path, &name))
+        .and_then(|_| WorkspaceStamp::of(&directory));
     store.stamp_workspace(
         &BranchTarget::new(fork.upstream.clone(), branch.clone()),
         stamp,

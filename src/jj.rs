@@ -9867,10 +9867,11 @@ pub fn registered_workspace_path(repo: &Path, name: &str) -> Result<Option<PathB
 }
 
 /// Every directory jj's record of workspace `name` of `repo` names, while
-/// the repository still has a workspace of that name: the record read
-/// against each path the mount table shows the checkout at
-/// ([`crate::spelling::every`]), `repo` as given first among them where the
-/// table shows no other. Empty when it has none, or recorded no path for it.
+/// the repository still has a workspace of that name.
+///
+/// The record is read against each path the mount table shows the checkout
+/// at ([`crate::spelling::every`]), and against `repo` as given where it is
+/// not among them. Empty when it has none, or recorded no path for it.
 ///
 /// jj stores the path relative to `.jj/repo` as spelled by the process that
 /// added the workspace, and a bind mount gives the checkout two spellings

@@ -1548,9 +1548,14 @@ fn claimed(home: &tempfile::TempDir, branch: &str) -> bool {
         return false;
     };
     let state: serde_json::Value = serde_json::from_str(&text).expect("the state file is JSON");
-    state["claims"]
-        .as_object()
-        .is_some_and(|claims| claims.values().any(|claim| claim["branch"] == branch))
+    state
+        .get("claims")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|claims| {
+            claims
+                .values()
+                .any(|claim| claim.get("branch").is_some_and(|name| name == branch))
+        })
 }
 
 /// The state file in `home` without what `start` recorded of its

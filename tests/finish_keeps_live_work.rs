@@ -545,8 +545,9 @@ fn behind_two_links(workspace: &Path) -> PathBuf {
 }
 
 #[test]
-fn finish_keeps_the_edit_of_a_workspace_behind_a_chain_of_links() {
-    // Given: the workspace, with an edit, reached through two symbolic links
+fn finish_keeps_the_edit_of_a_workspace_behind_a_chain_of_links_and_removes_it() {
+    // Given: the workspace `start` opened, with an edit, moved and reached
+    // through two symbolic links
     let lab = Lab::new();
     let (home, _consumer) = release_test_home(&lab);
     let workspace = start(&lab, &home);
@@ -556,7 +557,8 @@ fn finish_keeps_the_edit_of_a_workspace_behind_a_chain_of_links() {
     // When: the branch is finished
     let finished = finish(&lab, &home, &[]);
 
-    // Then: the edit is in a commit, and the links and the directory stay
+    // Then: the edit is in a commit; the directory and the link at the path
+    // are removed, and only then the registration
     assert!(finished.status.success(), "{}", shown(&finished));
     let carrying = jj(
         &lab.work,
@@ -570,7 +572,80 @@ fn finish_keeps_the_edit_of_a_workspace_behind_a_chain_of_links() {
         ],
     );
     assert!(!carrying.trim().is_empty(), "{}", shown(&finished));
-    assert!(real.join("notes.txt").is_file());
+    assert!(
+        std::fs::symlink_metadata(&real).is_err(),
+        "the directory behind the links survived: {}",
+        shown(&finished)
+    );
+    assert!(
+        std::fs::symlink_metadata(&workspace).is_err(),
+        "the link at the path survived: {}",
+        shown(&finished)
+    );
+    let names = jj(&lab.work, &["workspace", "list", "-T", r#"name ++ "\n""#]);
+    assert!(!names.contains("feat-gamma"), "{names}");
+}
+
+#[test]
+fn finish_refuses_a_link_to_a_workspace_start_recorded_no_directory_for() {
+    // Given: the workspace reached through two symbolic links, under a claim
+    // an older knives took, which recorded no directory
+    let lab = Lab::new();
+    let (home, _consumer) = release_test_home(&lab);
+    let workspace = start(&lab, &home);
+    let real = behind_two_links(&workspace);
+    let path = home.path().join("state.json");
+    let mut state: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("read state"))
+            .expect("parse state");
+    state
+        .as_object_mut()
+        .expect("state object")
+        .remove("workspaces");
+    std::fs::write(&path, state.to_string()).expect("write state");
+
+    // When: the branch is finished
+    let refused = finish(&lab, &home, &[]);
+
+    // Then: it refuses, naming the link and the directory it leads to; the
+    // directory, the link, the registration and the claim stay
+    assert_eq!(refused.status.code(), Some(3), "{}", shown(&refused));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    let target = real.canonicalize().expect("resolve the directory");
+    assert!(
+        stderr.contains(&format!(
+            "{} is a symbolic link to {}",
+            workspace.display(),
+            target.display()
+        )),
+        "{}",
+        shown(&refused)
+    );
+    assert!(real.join(".jj").is_dir());
+    assert!(std::fs::symlink_metadata(&workspace).is_ok());
+    let names = jj(&lab.work, &["workspace", "list", "-T", r#"name ++ "\n""#]);
+    assert!(names.contains("feat-gamma"), "{names}");
+    assert!(claim_held(&home));
+
+    // When: `start` takes the directory as the workspace, as the refusal
+    // says, and the branch is finished again
+    start(&lab, &home);
+    let finished = finish(&lab, &home, &[]);
+
+    // Then: the directory and the link go, then the registration
+    assert!(finished.status.success(), "{}", shown(&finished));
+    assert!(
+        std::fs::symlink_metadata(&real).is_err(),
+        "{}",
+        shown(&finished)
+    );
+    assert!(
+        std::fs::symlink_metadata(&workspace).is_err(),
+        "{}",
+        shown(&finished)
+    );
+    let names = jj(&lab.work, &["workspace", "list", "-T", r#"name ++ "\n""#]);
+    assert!(!names.contains("feat-gamma"), "{names}");
 }
 
 #[test]
