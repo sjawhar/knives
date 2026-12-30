@@ -1656,6 +1656,24 @@ fn a_head_word_after_the_terminator_is_not_the_head_flag() {
 }
 
 #[test]
+fn pr_create_injects_the_bookmark_when_the_body_spells_a_head_flag() {
+    let seen = gh_args_seen_on_a_bookmark(&["pr", "create", "-t", "--", "--body", "--head"]);
+    assert_eq!(
+        seen,
+        [
+            "pr",
+            "create",
+            "-t",
+            "--",
+            "--body",
+            "--head",
+            "--head",
+            "feat/alpha"
+        ]
+    );
+}
+
+#[test]
 fn pr_create_does_not_duplicate_explicit_head() {
     // Given: a jj working copy and an explicit --head.
     let lab = lab::Lab::new();
@@ -1838,6 +1856,46 @@ fn a_helper_refusal_is_relayed_and_stops_gh() {
     assert!(
         !log.exists(),
         "gh must not run on its own auth after a refusal"
+    );
+}
+
+#[test]
+fn an_inherited_github_token_keeps_the_app_helper_gate() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let helper_dir = fake_app_token();
+    let gitconfig = token_config(helper_dir.path(), "agent");
+    let (dir, log) = fake_gh();
+    let run = || {
+        knives_cmd(helper_dir.path())
+            .args(["gh", "--", "api", "repos/acme/work"])
+            .current_dir(scratch.path())
+            .env("KNIVES_REAL_GH", dir.path().join("gh"))
+            .env("FAKE_GH_LOG", &log)
+            .env("GITHUB_TOKEN", "FixtureAmbientGitHubToken")
+            .env("PATH", helper_path(helper_dir.path()))
+            .env("GIT_CONFIG_GLOBAL", &gitconfig)
+            .output()
+            .expect("run knives gh")
+    };
+
+    let output = run();
+    assert_eq!(output.status.code(), Some(0));
+    let used_app = fs::read_to_string(&log)
+        .expect("gh ran")
+        .lines()
+        .any(|line| line == "GH_TOKEN=tok-acme");
+    fs::remove_file(&log).expect("reset gh invocation marker");
+
+    fs::write(
+        helper_dir.path().join("gh-app-token"),
+        "#!/bin/sh\nprintf 'quit=1\\n'\nexit 1\n",
+    )
+    .expect("write refusing helper");
+    let refused = run();
+    assert_eq!(
+        (used_app, refused.status.code(), log.exists()),
+        (true, Some(1), false),
+        "helper success must supply the App token; helper refusal must stop before gh"
     );
 }
 

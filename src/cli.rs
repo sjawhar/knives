@@ -722,9 +722,11 @@ pub enum Command {
     /// subcommands that need a current branch, then run the real gh. Output
     /// bytes and exit code are gh's own. In an agent context each call also
     /// appends one JSON line naming the session, the box, the command, the
-    /// token's profile, the exit code and a failed call's HTTP status and rate
-    /// refusal, never a token or a body; gh's stderr then reaches ours through
-    /// a pipe knives reads, so it is no terminal, can land after stdout gh
+    /// token's profile, the exit code and any refusal evidence. For a failed
+    /// single-response `gh api` call, Knives can retain the HTTP status,
+    /// selected JSON error fields and the rate-limit headers. Other commands
+    /// can retain gh's scrubbed refusal diagnostic. In an agent context gh's
+    /// stderr reaches ours through a pipe, so it is no terminal, can land after stdout gh
     /// wrote later, and holds knives until every process sharing it, such as
     /// a browser `--web` started, closes it. `gh auth` keeps our stderr, so
     /// its line names no status or refusal. The line goes to
@@ -733,7 +735,7 @@ pub enum Command {
     /// else `$XDG_STATE_HOME/knives/gh-calls`. The `--` is required so gh's
     /// flags (its own --json among them) are never parsed as ours.
     Gh {
-        /// Everything after `--`, passed to gh verbatim.
+        /// Arguments to gh.
         #[arg(last = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },

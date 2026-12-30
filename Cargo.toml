@@ -44,6 +44,7 @@ clap = { version = "4", features = ["derive"] }
 # through jj-lib.
 futures-core = "0.3"
 jiff = "0.2"
+regex = "1"
 # `process` for process-group signals: after a ledger fetch or push times out,
 # Git and its helpers (`git-remote-https`, `ssh`) get time to clean up before
 # a forced stop. `Child::kill` would leave helpers holding the output pipes.
