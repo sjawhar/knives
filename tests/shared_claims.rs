@@ -2894,8 +2894,10 @@ fn a_finish_whose_release_cannot_be_sent_releases_nothing() {
             "{stderr}"
         );
         // And: nothing was released: the claim ref, this machine's copy,
-        // its entries and its ref are as they were, and so is the
-        // workspace.
+        // its entries and its ref are as they were. The workspace was
+        // removed before the release, which comes only once the removal is
+        // done, and stays removed: the claim keeps the branch until a finish
+        // sends the release.
         let after = (
             shared.claim(BRANCH).map(|held| held.commit),
             one.claim(BRANCH),
@@ -2903,7 +2905,10 @@ fn a_finish_whose_release_cannot_be_sent_releases_nothing() {
             one.machine_ref(),
         );
         assert_eq!(after, before);
-        assert!(one.workspace(BRANCH).join(".jj").is_dir());
+        assert!(
+            std::fs::symlink_metadata(one.workspace(BRANCH)).is_err(),
+            "{stderr}"
+        );
 
         // When: the pushes reach the remote again, and the finish runs
         // again.
@@ -3038,7 +3043,7 @@ fn a_finish_whose_ledger_lock_stays_held_gives_up_at_its_bound_and_releases_noth
         one.entries(),
         one.machine_ref(),
     );
-    let _held = hold_ledger_lock(one.home.path());
+    let held = hold_ledger_lock(one.home.path());
 
     // When: owner one finishes the branch, with the wait bounded at three
     // seconds.
@@ -3081,7 +3086,9 @@ fn a_finish_whose_ledger_lock_stays_held_gives_up_at_its_bound_and_releases_noth
         "{stderr}"
     );
     // And: nothing was released: the claim ref, this machine's copy, its
-    // entries and its ref are as they were, and so is the workspace.
+    // entries and its ref are as they were. The workspace was removed before
+    // the release, which comes only once the removal is done, and stays
+    // removed: the claim keeps the branch until a finish sends the release.
     let after = (
         shared.claim(BRANCH).map(|held| held.commit),
         one.claim(BRANCH),
@@ -3089,7 +3096,18 @@ fn a_finish_whose_ledger_lock_stays_held_gives_up_at_its_bound_and_releases_noth
         one.machine_ref(),
     );
     assert_eq!(after, before);
-    assert!(one.workspace(BRANCH).join(".jj").is_dir());
+    assert!(
+        std::fs::symlink_metadata(one.workspace(BRANCH)).is_err(),
+        "{stderr}"
+    );
+
+    // When: the lock is free, and the finish runs again
+    drop(held);
+    one.ran("owner-one", &["--text", "finish", BRANCH, "--repo", "demo"]);
+
+    // Then: the claim is released on the ledger
+    assert!(shared.claim(BRANCH).is_none());
+    assert_eq!(one.claim(BRANCH), Value::Null);
 }
 
 #[test]
