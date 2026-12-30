@@ -4694,12 +4694,28 @@ impl Repo {
         base: &CommitId,
         tip: &CommitId,
     ) -> Result<BTreeSet<ChangeId>, JjError> {
+        // The index holds each commit's change id, so the range's change ids
+        // need no commit read. Reading them through `commits_between` decoded
+        // every commit of the range twice (the store caches only the last 100
+        // commits it read); a release cut asks this for each local branch
+        // against each trunk position, and in a profile of one on a fork that
+        // decoding was a third of the main thread's samples. The walk the
+        // range would take reaches exactly the range: a commit of `base..tip`
+        // reaches `tip` only through commits that are in it too.
         let base = self.commit(base.as_str())?.id().clone();
-        Ok(self
-            .commits_between(std::slice::from_ref(&base), tip)?
-            .iter()
-            .map(|commit| ChangeId::new(commit.change_id().to_string()))
-            .collect())
+        let tip = self.commit(tip.as_str())?.id().clone();
+        let revision = tip.hex();
+        let revision_error = revset_error(&revision);
+        let range = ResolvedRevsetExpression::commits(vec![base])
+            .range(&ResolvedRevsetExpression::commit(tip));
+        let revset = range.evaluate(self.repo.as_ref()).map_err(revision_error)?;
+        collect_stream(revset.commit_change_ids())
+            .into_iter()
+            .map(|pair| {
+                pair.map(|(_, change)| ChangeId::new(change.to_string()))
+                    .map_err(revision_error)
+            })
+            .collect()
     }
 
     fn commit(&self, revision: &str) -> Result<jj_lib::commit::Commit, JjError> {
@@ -11098,6 +11114,145 @@ mod tests {
         }
         super::block_on(transaction.commit("knives test: set bookmarks"))
             .expect("write the bookmarks");
+    }
+
+    /// A history for [`super::Repo::change_ids_between`]: `base`, then `a`
+    /// and `b` on it, a side commit `c` on `base`, `merge` of `b` and `c`,
+    /// and `elsewhere` on the root, the working copy, outside every range.
+    struct ChangeRanges {
+        checkout: std::path::PathBuf,
+        base: String,
+        a: String,
+        b: String,
+        c: String,
+        merge: String,
+        elsewhere: String,
+        _environment: EnvironmentGuard,
+        _directory: tempfile::TempDir,
+    }
+
+    fn change_ranges_fixture() -> ChangeRanges {
+        let (directory, checkout, environment) = resolution_fixture();
+        let jj = |args: &[&str]| fixture_command("jj", &checkout, args);
+        jj(&["describe", "-m", "base"]);
+        let base = working_copy_id(&checkout);
+        jj(&["new", "-m", "a"]);
+        let a = working_copy_id(&checkout);
+        jj(&["new", "-m", "b"]);
+        let b = working_copy_id(&checkout);
+        jj(&["new", &base, "-m", "c"]);
+        let c = working_copy_id(&checkout);
+        jj(&["new", &b, &c, "-m", "merge"]);
+        let merge = working_copy_id(&checkout);
+        jj(&["new", "root()", "-m", "elsewhere"]);
+        let elsewhere = working_copy_id(&checkout);
+        ChangeRanges {
+            checkout,
+            base,
+            a,
+            b,
+            c,
+            merge,
+            elsewhere,
+            _environment: environment,
+            _directory: directory,
+        }
+    }
+
+    /// The change ids jj lists for the revset `revset` in `checkout`.
+    fn listed_change_ids(
+        checkout: &Path,
+        revset: &str,
+    ) -> std::collections::BTreeSet<crate::ids::ChangeId> {
+        fixture_command(
+            "jj",
+            checkout,
+            &[
+                "log",
+                "--no-graph",
+                "-r",
+                revset,
+                "-T",
+                r#"change_id ++ "\n""#,
+            ],
+        )
+        .lines()
+        .map(crate::ids::ChangeId::new)
+        .collect()
+    }
+
+    #[test]
+    fn the_change_ids_between_two_commits_are_those_jj_lists_for_the_range() {
+        let _lock = environment_lock();
+        let fixture = change_ranges_fixture();
+        let ChangeRanges {
+            checkout,
+            base,
+            b,
+            c,
+            merge,
+            elsewhere,
+            ..
+        } = &fixture;
+        let repo = super::Repo::open(checkout).expect("open fixture");
+        for (from, to) in [
+            (base, merge),
+            (b, merge),
+            (c, merge),
+            (merge, merge),
+            (merge, base),
+            (elsewhere, merge),
+            (base, elsewhere),
+        ] {
+            let listed = listed_change_ids(checkout, &format!("{from}..{to}"));
+            let read = repo
+                .change_ids_between(&CommitId::new(from.as_str()), &CommitId::new(to.as_str()))
+                .expect("change ids between");
+            assert_eq!(read, listed, "{from}..{to}");
+        }
+        assert_eq!(
+            listed_change_ids(checkout, &format!("{base}..{merge}")).len(),
+            4,
+            "a, b, c and the merge"
+        );
+    }
+
+    #[test]
+    fn the_change_ids_between_two_commits_are_read_without_their_commits() {
+        // The index holds every commit's change id. With the git object of
+        // `a`, inside `base..merge`, gone, reading `a` fails, and the range's
+        // change ids still read: they came from the index.
+        let _lock = environment_lock();
+        let fixture = change_ranges_fixture();
+        let ChangeRanges {
+            checkout,
+            base,
+            a,
+            merge,
+            ..
+        } = &fixture;
+        let listed = listed_change_ids(checkout, &format!("{base}..{merge}"));
+        let store = checkout.join(".jj/repo/store");
+        let git_target = fs::read_to_string(store.join("git_target")).expect("read git_target");
+        let objects = store.join(git_target.trim()).join("objects");
+        fs::remove_file(objects.join(&a[..2]).join(&a[2..])).expect("remove a's git object");
+        let repo = super::Repo::open(checkout).expect("open fixture");
+        assert!(
+            repo.commit_ids_between(
+                &[CommitId::new(base.as_str())],
+                &CommitId::new(merge.as_str())
+            )
+            .is_err(),
+            "the walk over base..merge still read {a}"
+        );
+        assert_eq!(
+            repo.change_ids_between(
+                &CommitId::new(base.as_str()),
+                &CommitId::new(merge.as_str())
+            )
+            .expect("change ids between"),
+            listed
+        );
     }
 
     #[test]
