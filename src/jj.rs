@@ -2290,6 +2290,29 @@ impl Repo {
         commits: &[&CommitId],
         tip: &CommitId,
     ) -> Result<Vec<bool>, JjError> {
+        self.held_in_history(commits, tip, false)
+    }
+
+    /// [`Self::in_history_of`], but `true` only for each of `commits` in
+    /// `tip`'s history that no other of them there descends from: the newest
+    /// of them in that history by ancestry, never by their order. Two of
+    /// them made apart, neither in the other's history, are both newest. One
+    /// revset evaluation answers for all of them.
+    pub fn newest_in_history_of(
+        &self,
+        commits: &[&CommitId],
+        tip: &CommitId,
+    ) -> Result<Vec<bool>, JjError> {
+        self.held_in_history(commits, tip, true)
+    }
+
+    /// [`Self::in_history_of`], or with `newest` [`Self::newest_in_history_of`].
+    fn held_in_history(
+        &self,
+        commits: &[&CommitId],
+        tip: &CommitId,
+        newest: bool,
+    ) -> Result<Vec<bool>, JjError> {
         let held: Vec<Option<JjCommitId>> = commits
             .iter()
             .map(|commit| self.history_commit_id(commit.as_str()))
@@ -2312,14 +2335,17 @@ impl Repo {
             return Ok(vec![false; commits.len()]);
         }
         let tip_id = self.commit(tip.as_str())?.id().clone();
-        let ancestors = self.revset_ids(
-            ResolvedRevsetExpression::commits(ids)
-                .intersection(&ResolvedRevsetExpression::commit(tip_id).ancestors()),
-            tip.as_str(),
-        )?;
+        let in_history = ResolvedRevsetExpression::commits(ids)
+            .intersection(&ResolvedRevsetExpression::commit(tip_id).ancestors());
+        let answer = if newest {
+            in_history.heads()
+        } else {
+            in_history
+        };
+        let answered = self.revset_ids(answer, tip.as_str())?;
         Ok(held
             .iter()
-            .map(|id| id.as_ref().is_some_and(|id| ancestors.contains(id)))
+            .map(|id| id.as_ref().is_some_and(|id| answered.contains(id)))
             .collect())
     }
 

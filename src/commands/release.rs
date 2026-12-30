@@ -2198,9 +2198,11 @@ fn listed_candidates(candidates: &[(Option<PublishedBy>, CommitId)]) -> (Vec<usi
 /// never recorded, and each member built on one, but no member forked from
 /// the trunk. Each is counted, and none is read but through the index. The
 /// earlier writes are every one `writes` knows ([`EarlierWrites::known`]):
-/// those this repository holds, newest first, then each parent an event
-/// lists with the carrier label; the text names the first of them in
-/// `tip`'s history.
+/// those this repository holds, newest recorded first, then each parent an
+/// event lists with the carrier label. The text names the newest of them in
+/// `tip`'s history by ancestry, one that no other there descends from
+/// ([`Repo::newest_in_history_of`]), whichever kind it is and wherever the
+/// ledger recorded it; of several made apart, the first in that order.
 /// Where at least `below` stand below `tip`, it lists them as candidates,
 /// never as records to make ([`listed_candidates`]), oldest first and `tip`
 /// last, each marked with what publishes it ([`published_by`]) or that
@@ -2246,8 +2248,8 @@ pub fn unrecorded_releases_below(
     }
     let Some(write) = known
         .iter()
-        .zip(repo.in_history_of(&known, &tip)?)
-        .find_map(|(write, in_history)| in_history.then_some(*write))
+        .zip(repo.newest_in_history_of(&known, &tip)?)
+        .find_map(|(write, newest)| newest.then_some(*write))
     else {
         return Ok(None);
     };

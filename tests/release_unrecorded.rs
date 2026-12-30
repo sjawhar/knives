@@ -4563,3 +4563,109 @@ fn a_run_of_unnamed_commits_lists_the_oldest_twenty_and_counts_the_rest() {
     );
     assert_eq!(ledger_entries(&home), before);
 }
+
+#[test]
+fn after_an_adopt_the_write_named_is_the_newest_in_the_tips_history() {
+    // Given: W, the first cut, recorded and pushed; P, a commit on W made by
+    // hand and published; then an `include` whose write is fast-forwarded
+    // onto P and recorded by `adopt`, as the fork recipe does. So the ledger
+    // records the adopted write E, on another line, and lists P, a parent of
+    // E, with the carrier label. Then A on P and B on A, each tagged, and T
+    // on B, published. W and P are both in T's history, and P descends from
+    // W; E is not in T's history.
+    let (lab, home, original) = first_cut_pushed();
+    let git = git_in_work(&lab);
+    let tree = git(&["rev-parse", &format!("{}^{{tree}}", original.as_str())]);
+    let carrier = commit_tree(&git, &tree, &[original.as_str()], "published on W");
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    release_ran(&lab, &home, &["include", "feat/gamma"]);
+    let edit = commit_at(&lab, FIXED);
+    publish_made_with_git(&lab, &carrier);
+    lab.jj_work([
+        "bookmark",
+        "set",
+        FIXED,
+        "-r",
+        edit.as_str(),
+        "--allow-backwards",
+    ]);
+    fast_forward(&lab, FIXED);
+    release_ran(
+        &lab,
+        &home,
+        &["adopt", "--why", "fast-forward onto the published P"],
+    );
+    let adopted = newest_write(&home);
+    lab.jj_work(["bookmark", "create", "other-line", "-r", adopted.as_str()]);
+    let label = knives::release_model::carrier_label(FIXED);
+    assert!(
+        newest_event(&home, FIXED)
+            .parents
+            .iter()
+            .any(|parent| parent.commit == carrier.as_str() && parent.branches.contains(&label)),
+        "fixture: the adopt lists P with the carrier label"
+    );
+    let a = commit_tree(&git, &tree, &[carrier.as_str()], "unrecorded release A");
+    let b = commit_tree(&git, &tree, &[a.as_str()], "unrecorded release B");
+    let tip = commit_tree(&git, &tree, &[b.as_str()], "published release T");
+    git(&["update-ref", "refs/tags/older-release-a", a.as_str()]);
+    git(&["update-ref", "refs/tags/older-release-b", b.as_str()]);
+    publish_made_with_git(&lab, &tip);
+    lab.branch("feat/x", "x.txt", "x\n");
+    let before = ledger_entries(&home);
+    {
+        let opened = Repo::open(&lab.work).expect("open the work checkout");
+        let writes =
+            knives::release_model::EarlierWrites::read(&opened, FIXED, &before, Some(&tip))
+                .expect("read the earlier writes");
+        let known: Vec<&CommitId> = writes.known().collect();
+        let in_tip: Vec<&CommitId> = known
+            .iter()
+            .zip(
+                opened
+                    .in_history_of(&known, &tip)
+                    .expect("read T's history"),
+            )
+            .filter_map(|(write, in_tip)| in_tip.then_some(*write))
+            .collect();
+        assert_eq!(
+            in_tip,
+            [&original, &carrier],
+            "fixture: W, then P, in the order knives knows them"
+        );
+        assert!(
+            opened
+                .is_ancestor(&original, &carrier)
+                .expect("read P's history"),
+            "fixture: P descends from W"
+        );
+        assert!(
+            !opened
+                .is_ancestor(&adopted, &tip)
+                .expect("read T's history"),
+            "fixture: E is not in T's history"
+        );
+    }
+
+    // When: a member is included.
+    let included = knives_release(&lab, &home, &["include", "feat/x"]);
+
+    // Then: it is refused and writes nothing, lists A, B and T, and names P,
+    // not W, as the newest earlier write in T's history.
+    let listed = [
+        (&a, mark(Named::Tag("older-release-a"))),
+        (&b, mark(Named::Tag("older-release-b"))),
+        (&tip, UNNAMED.to_owned()),
+    ];
+    let expected = candidates_named((&tip, "2", &carrier), &listed);
+    assert_eq!(
+        include_refused(&included),
+        [format!(
+            "demo: include refused, nothing written: {}; {expected}",
+            several_heads_refusal(&tip)
+        )],
+        "{}",
+        text(&included)
+    );
+    assert_eq!(ledger_entries(&home), before);
+}
