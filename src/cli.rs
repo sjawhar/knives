@@ -1010,6 +1010,33 @@ pub enum ReleaseAction {
         /// no line, the flag changes nothing.
         #[arg(long, value_name = "REASON", value_parser = reason_text)]
         allow_loss: Option<String>,
+        /// With `--allow-loss`, cut only where the losses and the composition
+        /// that the cut finds are exactly those of FILE, the approved packet:
+        /// the approving review's own record of the losses it waived. The
+        /// cut reads FILE once, at its start, and compares inside the
+        /// command, in its first pass before it makes its root ref and in
+        /// its second pass again. A difference in the first pass refuses
+        /// with exit 3, naming the first difference, and writes nothing; in
+        /// the second, it is the change of the fork every recording command
+        /// refuses. Every other refusal stays.
+        ///
+        /// FILE is one JSON object, UTF-8: `release` (`name`, `commit`, null
+        /// only for a cut that builds its commit), `composition` (`members`,
+        /// each `name` and `commit`; `carriers`, each `commit`;
+        /// `read_against`, a write or null), `losses` (at least one record:
+        /// `member`, `listing_write`, `path`, `kind`, `line`, `text`,
+        /// `lost_in`, `fix`, `multiplicity`) and `approved_by` (`approver`,
+        /// `approval`). A write is `release`, `kind` (`cut` or `edit`) and
+        /// `commit`. Each value is knives' own: a line's text with its tabs,
+        /// and for `added-file-changed` the digest of the release file's
+        /// non-blank lines. Every field is required, every commit a full id,
+        /// every integer 1 to 4294967295; an unknown or repeated field, or
+        /// two records of one identity (every field but `multiplicity`),
+        /// makes FILE unreadable, which refuses the cut. Members and
+        /// carriers compare as sets; a record matches `multiplicity`
+        /// findings equal in every field.
+        #[arg(long, value_name = "FILE", requires = "allow_loss")]
+        expect: Option<PathBuf>,
         /// Record a release cut outside knives: the commit becomes NAME's
         /// recorded cut; no commit is made. On a fixed release branch, omit
         /// NAME: REV must be the publish remote's commit of the branch or in

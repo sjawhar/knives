@@ -40,6 +40,7 @@ use knives::store::BranchLock;
 use knives::{say as println, say_err as eprintln};
 
 use super::release_edit::{announce_unchecked, recorded_parents, report_hidden, union_event_text};
+use super::release_expect::{ApprovedPacket, Found, Loss};
 use super::release_recording::{
     ForkHold, Pass, Prepared, Recording, Verdict, record_in_two_passes,
 };
@@ -52,8 +53,10 @@ pub(crate) enum ReleaseInvocation {
         /// Each drop `--allow-drop` names ([`AllowDrop`]).
         allow_drop: Vec<String>,
         /// The reason `--allow-loss` gives for the lost lines of a member
-        /// the cut merges ([`AllowDrop::loss`]).
-        allow_loss: Option<String>,
+        /// the cut merges ([`AllowDrop::loss`]), with the approved packet
+        /// `--expect` names, which the grammar takes only with it
+        /// ([`AllowLossArgs`]). Behind a pointer, as `new_base` is.
+        allow_loss: Option<Box<AllowLossArgs>>,
         /// The commit `--at` records `name` at: a release cut outside knives,
         /// or on a fixed branch a commit its publish remote holds.
         at: Option<String>,
@@ -70,6 +73,18 @@ pub(crate) enum ReleaseInvocation {
         /// so a cut of any other shape carries one word, not two strings.
         new_base: Option<Box<NewBaseArgs>>,
     },
+}
+
+/// What `--allow-loss` and `--expect` gave, as the invocation carries them
+/// ([`ReleaseInvocation::Cut`]). The grammar takes `--expect` only with
+/// `--allow-loss`, so the pair is one object from the start.
+#[derive(Debug)]
+pub(crate) struct AllowLossArgs {
+    /// The reason `--allow-loss` gives.
+    pub(crate) reason: String,
+    /// The file of the approved packet `--expect` names, which bounds the
+    /// reason ([`AllowDrop::expect`]).
+    pub(crate) expect: Option<std::path::PathBuf>,
 }
 
 /// The drops that `--allow-drop` names: each one a cut or a record may go
@@ -94,6 +109,10 @@ pub(crate) enum ReleaseInvocation {
 /// holds it ([`release::CompositionCheck::removed`]).
 /// The lines that state each drop and each loss are held until then, so a
 /// refusal is never told after a line that reads as if the write went ahead.
+/// With `--expect`, the approved packet bounds `--allow-loss`: a cut goes
+/// ahead only where what it found is exactly the packet's
+/// ([`expected_packet`]), and in the first pass those lines wait for that
+/// comparison too ([`Self::deferred`]).
 pub(crate) struct AllowDrop {
     named: Vec<String>,
     /// What each value of `named` was found to name, in its order.
@@ -103,6 +122,15 @@ pub(crate) struct AllowDrop {
     /// The lines that state what the write goes ahead without
     /// ([`Self::state`]), printed by [`Self::settle`].
     stated: std::cell::RefCell<Vec<String>>,
+    /// The approved packet `--expect` names, read once at the start of the
+    /// run ([`ApprovedPacket::read`]), which both passes compare what the
+    /// cut found with ([`expected_packet`]); `None` without `--expect`.
+    expect: Option<std::rc::Rc<ApprovedPacket>>,
+    /// Whether [`Self::settle`] holds the stated lines for the comparison
+    /// with the packet to print ([`Self::emit_stated`]): in the first pass
+    /// of a cut with `--expect`, which refuses where what it found is not
+    /// the packet's, so no such refusal follows them.
+    deferred: bool,
 }
 
 /// What one value of `--allow-drop` was found to name ([`AllowDrop`]).
@@ -124,15 +152,38 @@ impl AllowDrop {
             marks,
             loss,
             stated: std::cell::RefCell::default(),
+            expect: None,
+            deferred: false,
         }
     }
 
-    /// The same values and reason, none of them asked yet: each pass of a
-    /// recording command reads them anew, since a pass marks the values it
-    /// asks and [`Self::settle`] prints and drains what it stated
-    /// ([`super::release_recording::record_in_two_passes`]).
-    fn afresh(&self) -> Self {
-        Self::new(self.named.clone(), self.loss.clone())
+    /// The same values and reason, bounded by `packet`, the approved packet
+    /// `--expect` names ([`Self::expect`]).
+    fn expecting(self, packet: ApprovedPacket) -> Self {
+        Self {
+            expect: Some(std::rc::Rc::new(packet)),
+            ..self
+        }
+    }
+
+    /// The same values, reason and packet, none of them asked yet: each
+    /// pass of a recording command reads them anew, since a pass marks the
+    /// values it asks and [`Self::settle`] prints and drains what it stated
+    /// ([`super::release_recording::record_in_two_passes`]). `building` is
+    /// whether the pass is the first, which, with a packet, holds the
+    /// stated lines for the comparison with it ([`Self::deferred`]).
+    fn afresh(&self, building: bool) -> Self {
+        Self {
+            expect: self.expect.clone(),
+            deferred: building && self.expect.is_some(),
+            ..Self::new(self.named.clone(), self.loss.clone())
+        }
+    }
+
+    /// The approved packet `--expect` names, which what the cut finds must
+    /// be exactly ([`expected_packet`]); `None` without `--expect`.
+    fn expect(&self) -> Option<&ApprovedPacket> {
+        self.expect.as_deref()
     }
 
     /// The reason `--allow-loss` gave, with which a cut, of a fixed release
@@ -229,7 +280,8 @@ impl AllowDrop {
     /// value names nothing that the write drops, exit 3, nothing written and
     /// no stated drop printed, naming `--allow-loss` where such a value names
     /// a member whose lines the write lost; otherwise each stated line
-    /// ([`Self::state`]), printed now, and `None`.
+    /// ([`Self::state`]), printed now, or held for the comparison with the
+    /// approved packet where [`Self::deferred`], and `None`.
     fn settle(&self, repo: &RepoName) -> Option<Exit> {
         let unused: Vec<(String, bool)> = self
             .named
@@ -239,8 +291,8 @@ impl AllowDrop {
             .map(|(value, mark)| (shell_word(value), mark.merged))
             .collect();
         if unused.is_empty() {
-            for line in self.stated.borrow_mut().drain(..) {
-                println!("{line}");
+            if !self.deferred {
+                self.emit_stated();
             }
             return None;
         }
@@ -265,6 +317,15 @@ impl AllowDrop {
             unused.join(", ")
         );
         Some(Exit::Incomplete)
+    }
+
+    /// Print each stated line that [`Self::settle`] has not printed yet:
+    /// those it held for the comparison with the approved packet, once
+    /// what the cut found matched it ([`expected_packet`]).
+    fn emit_stated(&self) {
+        for line in self.stated.borrow_mut().drain(..) {
+            println!("{line}");
+        }
     }
 }
 
@@ -348,6 +409,7 @@ pub(crate) fn run_release(
     let RequestedCut {
         name: cut_name,
         allow_drop,
+        expect,
         at,
         corrects,
         historical,
@@ -355,6 +417,16 @@ pub(crate) fn run_release(
     } = match requested_cut(invocation, &scheme, entry) {
         Ok(request) => request,
         Err(exit) => return Ok(exit),
+    };
+    // The approved packet is read once, before anything else, and both
+    // passes compare with that one reading: a packet that changes under the
+    // command does not change its decision.
+    let allow_drop = match (expect, cut_name.as_deref()) {
+        (Some(file), Some(name)) => match expecting(repo, name, allow_drop, file) {
+            Ok(allow_drop) => allow_drop,
+            Err(exit) => return Ok(exit),
+        },
+        _ => allow_drop,
     };
     let consumers = release::ConsumerInputs {
         slugs: &entry.consumers,
@@ -374,7 +446,7 @@ pub(crate) fn run_release(
     // answered, and reads the repository and the ledger it decides from
     // under it ([`release::Fetched::plan`]).
     record_in_two_passes::<Option<StagedCut>>(fork, "cut", |recording| {
-        let allow_drop = allow_drop.afresh();
+        let allow_drop = allow_drop.afresh(matches!(recording.pass(), Pass::Build));
         let lock = recording.lock();
         let opened = knives::jj::Repo::open(path)?;
         // The ledger the plan read, a fixed branch's writes in the order of
@@ -1145,6 +1217,18 @@ pub(crate) fn run_release(
                     .collect();
                 let written = opened.write_facts(published)?;
                 let event = cut_event(entry, &opened, &completed, &written)?;
+                // With `--expect`, what the record found is compared with
+                // the approved packet before anything is written, and again
+                // in the second pass ([`expected_packet`]).
+                let expected = match expected_packet(
+                    (fork, &opened, matches!(recording.pass(), Pass::Build)),
+                    &allow_drop,
+                    (&completed, &written, &event),
+                    false,
+                )? {
+                    Ok(expected) => expected,
+                    Err(exit) => return Ok(exit),
+                };
                 let verdict = Verdict::default()
                     .fact("the recorded commit", published)
                     .fact("the previous release", &previous)
@@ -1175,6 +1259,7 @@ pub(crate) fn run_release(
                 } else {
                     verdict
                 };
+                let verdict = with_expected(verdict, expected.as_deref());
                 if matches!(recording.pass(), Pass::Build) {
                     recording.prepare(Prepared {
                         writes: vec![(Namespace::Cuts, published.clone())],
@@ -1418,6 +1503,19 @@ pub(crate) fn run_release(
             new_base: None,
         };
         let event = cut_event(entry, &opened, &completed, &written)?;
+        // With `--expect`, what the cut found is compared with the approved
+        // packet before its root ref is made: the stage holds objects that
+        // no head, op head or ref shows ([`knives::jj::Stage`]), and again
+        // in the second pass ([`expected_packet`]).
+        let expected = match expected_packet(
+            (fork, &opened, matches!(recording.pass(), Pass::Build)),
+            &allow_drop,
+            (&completed, &written, &event),
+            true,
+        )? {
+            Ok(expected) => expected,
+            Err(exit) => return Ok(exit),
+        };
         let verdict = Verdict::default()
             .write(&checked)
             .fact("the previous release", &previous)
@@ -1434,6 +1532,7 @@ pub(crate) fn run_release(
             )
             .fact("the cut event", &event)
             .fact("the exit", &completed.exit());
+        let verdict = with_expected(verdict, expected.as_deref());
         if matches!(recording.pass(), Pass::Build) {
             recording.prepare(Prepared {
                 writes: vec![(Namespace::Cuts, created.clone())],
@@ -1996,6 +2095,9 @@ struct RequestedCut<'a> {
     name: Option<String>,
     /// What `--allow-drop` names and the reason `--allow-loss` gives.
     allow_drop: AllowDrop,
+    /// The file of the approved packet `--expect` names, which the cut
+    /// reads once, before it reads anything else ([`ApprovedPacket::read`]).
+    expect: Option<&'a std::path::Path>,
     /// The commit `--at` records the name at.
     at: Option<&'a str>,
     /// The recorded write `--corrects` withdraws.
@@ -2036,6 +2138,7 @@ fn requested_cut<'a>(
         ReleaseInvocation::Plan => Ok(RequestedCut {
             name: None,
             allow_drop: AllowDrop::new(Vec::new(), None),
+            expect: None,
             at: None,
             corrects: None,
             historical: None,
@@ -2108,7 +2211,11 @@ fn requested_cut<'a>(
             {
                 Ok(name) => Ok(RequestedCut {
                     name: Some(name),
-                    allow_drop: AllowDrop::new(allow_drop.clone(), allow_loss.clone()),
+                    allow_drop: AllowDrop::new(
+                        allow_drop.clone(),
+                        allow_loss.as_ref().map(|loss| loss.reason.clone()),
+                    ),
+                    expect: allow_loss.as_ref().and_then(|loss| loss.expect.as_deref()),
                     at: at.as_deref(),
                     corrects: corrects.as_deref(),
                     historical,
@@ -6187,22 +6294,7 @@ fn cut_event(
     written: &knives::jj::WriteFacts,
 ) -> anyhow::Result<EventDraft> {
     let change = &written.change;
-    let members: std::borrow::Cow<'_, [(String, CommitId)]> =
-        if let Some(composition) = cut.composition {
-            std::borrow::Cow::Borrowed(composition)
-        } else if cut.plain.is_some() {
-            std::borrow::Cow::Borrowed(&[])
-        } else {
-            let parents: Vec<CommitId> = written
-                .parents
-                .iter()
-                .filter(|&parent| !cut.carriers.contains(parent))
-                .cloned()
-                .collect();
-            std::borrow::Cow::Owned(release::parent_sources(
-                opened, entry, cut.scheme, &parents,
-            )?)
-        };
+    let members = event_members(entry, opened, cut, written)?;
     let members_text = cut
         .plain
         .map_or_else(|| members_event_text(&members), PlainRelease::event_text);
@@ -6289,6 +6381,184 @@ fn cut_event(
             .loss_references
             .iter()
             .map(|tip| tip.as_str().to_owned())
+            .collect(),
+    })
+}
+
+/// The members `cut`'s event merges, each with its name, as its text names
+/// them ([`cut_event`]): its composition where knives did not compose it
+/// ([`CompletedCut::composition`]); none for a release of plain commits
+/// ([`CompletedCut::plain`]); else each parent of `written` that is no
+/// carrier, named by [`release::parent_sources`].
+fn event_members<'c>(
+    entry: &knives::config::RepoEntry,
+    opened: &knives::jj::Repo,
+    cut: &CompletedCut<'c>,
+    written: &knives::jj::WriteFacts,
+) -> anyhow::Result<Cow<'c, [(String, CommitId)]>> {
+    if let Some(composition) = cut.composition {
+        return Ok(Cow::Borrowed(composition));
+    }
+    if cut.plain.is_some() {
+        return Ok(Cow::Borrowed(&[]));
+    }
+    let parents: Vec<CommitId> = written
+        .parents
+        .iter()
+        .filter(|&parent| !cut.carriers.contains(parent))
+        .cloned()
+        .collect();
+    Ok(Cow::Owned(release::parent_sources(
+        opened, entry, cut.scheme, &parents,
+    )?))
+}
+
+/// Read the approved packet at `file`, which `--expect` names, and bound
+/// `allow_drop`'s `--allow-loss` by it ([`AllowDrop::expecting`]); the
+/// cut is of `name`. A packet that is unreadable ([`ApprovedPacket::read`])
+/// refuses the cut: exit 3, before it reads anything else, so nothing is
+/// written.
+fn expecting(
+    repo: &RepoName,
+    name: &str,
+    allow_drop: AllowDrop,
+    file: &std::path::Path,
+) -> Result<AllowDrop, Exit> {
+    match ApprovedPacket::read(file) {
+        Ok(packet) => Ok(allow_drop.expecting(packet)),
+        Err(reason) => {
+            println!(
+                "{repo}: refusing to cut {}: the approved packet {} is unreadable: {reason}; \
+                 nothing was written",
+                inline_human_text(name),
+                inline_human_text(&file.display().to_string())
+            );
+            Err(Exit::Incomplete)
+        }
+    }
+}
+
+/// Compare what `cut`, whose event is `event` and whose commit's facts are
+/// `written`, found with the approved packet `--expect` names, where it
+/// names one ([`AllowDrop::expect`]); `builds` says whether the cut builds
+/// its commit, `building` whether this is the first pass.
+///
+/// `Ok(None)` without a packet: the cut is as it always was. In the first
+/// pass a difference is refused here, before the write's root ref is made,
+/// so nothing at all is written: exit 3, naming the first difference
+/// ([`ApprovedPacket::difference`]). A match prints the lines that state
+/// what the cut goes ahead without, which [`AllowDrop::settle`] held for
+/// it, and says that it matched. `Ok(Some(outcome))` is the comparison's
+/// outcome for the pass's verdict ([`with_expected`]). In the second pass
+/// a difference is said, in the output held for its refusal, and is the
+/// outcome, so the verdict differs from the first pass's and
+/// [`Recording::confirm`] refuses as it refuses any change of the fork,
+/// after the push the first pass made, which its note reports.
+fn expected_packet(
+    (fork, opened, building): (&Fork<'_>, &knives::jj::Repo, bool),
+    allow_drop: &AllowDrop,
+    (cut, written, event): (&CompletedCut<'_>, &knives::jj::WriteFacts, &EventDraft),
+    builds: bool,
+) -> anyhow::Result<Result<Option<String>, Exit>> {
+    let Some(packet) = allow_drop.expect() else {
+        return Ok(Ok(None));
+    };
+    let found = found_cut((fork.entry, opened), cut, (written, event), builds)?;
+    let repo = &fork.name;
+    Ok(match packet.difference(&found) {
+        None => {
+            allow_drop.emit_stated();
+            if building {
+                println!(
+                    "{repo}: --expect: what the cut found is exactly the approved packet {}, \
+                     approved by {}",
+                    packet.shown(),
+                    packet.approved_by()
+                );
+            }
+            Ok(Some("what the cut found is exactly the packet".to_owned()))
+        }
+        Some(difference) if building => {
+            println!(
+                "{repo}: refusing to cut {}: what it found is not the approved packet {}: \
+                 {difference}; nothing was written",
+                inline_human_text(cut.name),
+                packet.shown()
+            );
+            Err(Exit::Incomplete)
+        }
+        Some(difference) => {
+            println!(
+                "{repo}: --expect: what the cut finds now is not the approved packet {}: \
+                 {difference}",
+                packet.shown()
+            );
+            Ok(Some(difference))
+        }
+    })
+}
+
+/// `verdict` with `expected`, the outcome of the comparison with the
+/// approved packet ([`expected_packet`]), where `--expect` names one; the
+/// same verdict without it, so a cut without `--expect` compares between
+/// its passes what it always compared.
+fn with_expected(verdict: Verdict, expected: Option<&str>) -> Verdict {
+    match expected {
+        Some(outcome) => verdict.fact("the comparison with the approved packet", &outcome),
+        None => verdict,
+    }
+}
+
+/// What `cut`, whose event is `event`, found, as the event records it, for
+/// the comparison with the approved packet ([`Found`]): its release and
+/// commit; every member the event records ([`EventDraft::evidence`] after
+/// the commit), each named as the event's text names its members
+/// ([`event_members`]), and each it keeps beyond them, a kept or an
+/// unverified member, by [`release::parent_sources`], or by its short id
+/// where this repository cannot read it; its carriers; the record it is
+/// read against, the first it was held against; and each line it records
+/// as lost, from every check that found one, in the event's order
+/// ([`lost_event_text`]).
+fn found_cut<'c>(
+    (entry, opened): (&knives::config::RepoEntry, &knives::jj::Repo),
+    cut: &'c CompletedCut<'_>,
+    (written, event): (&knives::jj::WriteFacts, &EventDraft),
+    builds: bool,
+) -> anyhow::Result<Found<'c>> {
+    let named = event_members(entry, opened, cut, written)?;
+    let mut members = Vec::with_capacity(event.evidence.len().saturating_sub(1));
+    for sha in event.evidence.iter().skip(1) {
+        let commit = CommitId::new(sha.as_str());
+        let name = match named.iter().find(|(_, member)| *member == commit) {
+            Some((name, _)) => name.clone(),
+            None => {
+                release::parent_sources(opened, entry, cut.scheme, std::slice::from_ref(&commit))
+                    .ok()
+                    .and_then(|mut named| named.pop())
+                    .map_or_else(|| commit.short().to_owned(), |(name, _)| name)
+            }
+        };
+        members.push((name, commit));
+    }
+    Ok(Found {
+        release: cut.name,
+        commit: cut.created,
+        builds,
+        members,
+        carriers: cut.carriers,
+        read_against: cut
+            .held
+            .map(|held| release::ListingReference::of(held.first.recorded())),
+        losses: cut
+            .lost
+            .iter()
+            .chain(&cut.check.lost)
+            .flat_map(|member| {
+                member
+                    .lines
+                    .iter()
+                    .map(move |line| Loss::found(member, line))
+            })
             .collect(),
     })
 }
@@ -6952,7 +7222,20 @@ fn record_hand_cut(
         new_base: None,
     };
     let unpushed = held.published.is_none();
-    let event = cut_event(entry, opened, &cut, &opened.write_facts(commit)?)?;
+    let written = opened.write_facts(commit)?;
+    let event = cut_event(entry, opened, &cut, &written)?;
+    // With `--expect`, what the record found is compared with the approved
+    // packet before anything is written, and again in the second pass
+    // ([`expected_packet`]).
+    let expected = match expected_packet(
+        (fork, opened, matches!(recording.pass(), Pass::Build)),
+        allow_drop,
+        (&cut, &written, &event),
+        false,
+    )? {
+        Ok(expected) => expected,
+        Err(exit) => return Ok(Err(exit)),
+    };
     let verdict = Verdict::default()
         .fact("the recorded commit", commit)
         .fact("whether it makes the name", &!held.named)
@@ -6965,6 +7248,7 @@ fn record_hand_cut(
         )
         .fact("the cut event", &event)
         .fact("the exit", &cut.exit());
+    let verdict = with_expected(verdict, expected.as_deref());
     if matches!(recording.pass(), Pass::Build) {
         // The commit is visible already: the one operation is the name's
         // local bookmark, where no ref of it exists.

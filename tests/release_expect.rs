@@ -1,0 +1,1204 @@
+//! `knives release cut --allow-loss REASON --expect PACKET`: the cut refuses
+//! unless the losses and the composition it found are exactly the approved
+//! packet's, compared inside the command before its first write.
+//!
+//! The packet comes from the review that approved the loss. Each loss record
+//! holds knives' native values: the member charged and its listing write, the
+//! path, kind, line and text of `own_lines::Lost`, the release that lost it
+//! and the fix by hand it belongs to. The first pass compares before the
+//! write's root ref is made; a mismatch there writes nothing at all. The
+//! second pass compares again: a mismatch there is the drift refusal every
+//! recording command gives, after the push it already made.
+
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    reason = "a fixture or assertion that cannot proceed IS the test failure"
+)]
+
+#[path = "common/lab.rs"]
+mod lab;
+
+use std::path::{Path, PathBuf};
+
+use knives::ids::CommitId;
+use lab::{Lab, commit_at, knives_release, ledger_entries};
+use serde_json::{Value, json};
+
+/// The reason every cut here gives `--allow-loss`.
+const REASON: &str = "review: the approved losses";
+
+fn both(output: &std::process::Output) -> String {
+    format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+/// Push `integration` and fetch it back; its published commit.
+fn publish(lab: &Lab) -> CommitId {
+    lab.push_branch("integration");
+    lab.fetch_work();
+    let published = commit_at(lab, "integration@origin");
+    assert_eq!(commit_at(lab, "integration"), published, "fixture: publish");
+    published
+}
+
+/// `integration` moved to a merge of `parents` made by hand, `edit` run on
+/// its working copy first; the working copy off it. Its commit.
+fn compose(lab: &Lab, parents: &[&str], edit: impl FnOnce(&Path)) -> CommitId {
+    let mut args = vec!["new"];
+    for parent in parents {
+        args.extend(["-r", *parent]);
+    }
+    args.extend(["-m", "integration, composed by hand"]);
+    lab::jj_in(lab.work_path(), &args);
+    edit(lab.work_path());
+    lab.jj_work([
+        "bookmark",
+        "set",
+        "integration",
+        "-r",
+        "@",
+        "--allow-backwards",
+    ]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    commit_at(lab, "integration")
+}
+
+/// A bookmark `name` at one commit on the trunk that adds each of `files`.
+fn branch_with(lab: &Lab, name: &str, files: &[(&str, &str)]) -> CommitId {
+    lab.jj_work(["new", "-r", "main@origin", "-m", name]);
+    for (file, content) in files {
+        std::fs::write(lab.work_path().join(file), content).expect("write a member's file");
+    }
+    lab.jj_work(["bookmark", "create", name, "-r", "@"]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    commit_at(lab, name)
+}
+
+/// What [`fixed_lab`] built: the fixed release branch `integration`.
+struct FixedLab {
+    lab: Lab,
+    home: tempfile::TempDir,
+    /// W0, the first cut of `feat/alpha`, published.
+    w0: CommitId,
+    alpha: CommitId,
+    beta: CommitId,
+    /// The publish remote's commit of `integration`, a merge of W0 and
+    /// `feat/beta` made by hand, which the next plain cut records.
+    published: CommitId,
+}
+
+impl FixedLab {
+    /// `knives release cut` with `args` after it.
+    fn cut(&self, args: &[&str]) -> std::process::Output {
+        let mut all = vec!["cut"];
+        all.extend_from_slice(args);
+        knives_release(&self.lab, &self.home, &all)
+    }
+
+    /// `cut --allow-loss REASON --expect PACKET`, the packet written first.
+    fn cut_expecting(&self, packet: &Value) -> std::process::Output {
+        let path = write_packet(&self.lab, packet);
+        self.cut(&["--allow-loss", REASON, "--expect", path_text(&path)])
+    }
+
+    /// The packet that approves exactly what the cut finds: `feat/alpha`'s
+    /// lines `lost`, each lost in the published commit, read against W0.
+    fn packet(&self, lost: &[(u32, &str)]) -> Value {
+        let w0 = write_value("integration", "cut", &self.w0);
+        let losses: Vec<Value> = lost
+            .iter()
+            .map(|(line, text)| {
+                loss(
+                    &member_value(&format!("feat/alpha@{}", self.alpha.short()), &self.alpha),
+                    &w0,
+                    ("alpha.txt", "added", Some(*line), Some(text)),
+                    Some(&self.published),
+                )
+            })
+            .collect();
+        packet(
+            ("integration", Some(&self.published)),
+            &json!({
+                "members": [
+                    member_value("feat/beta", &self.beta),
+                    member_value("feat/alpha", &self.alpha),
+                ],
+                "carriers": [{ "commit": self.w0.as_str() }],
+                "read_against": w0,
+            }),
+            &losses,
+        )
+    }
+
+    /// Whether nothing of the record of the published commit was written:
+    /// no event records it, no root ref keeps it here, and the publish
+    /// remote holds no ref of it.
+    fn wrote_nothing(&self, before: usize) -> bool {
+        ledger_entries(&self.home).len() == before
+            && !records(&self.home, &self.published)
+            && root_ref(self.lab.work_path(), &self.published).is_none()
+            && root_ref(&self.lab.temp_origin(), &self.published).is_none()
+    }
+}
+
+/// W0, the first cut of `feat/alpha` holding `alpha`, published; then
+/// `feat/beta`; then `integration` published by hand as a merge of W0 and
+/// `feat/beta`, `edit` run on the merge.
+fn fixed_lab(alpha: &str, edit: impl FnOnce(&Path)) -> FixedLab {
+    fixed_lab_with(alpha, |_| (), edit)
+}
+
+/// [`fixed_lab`] with `between` run after `feat/beta` is made and before
+/// the merge is composed.
+fn fixed_lab_with(alpha: &str, between: impl FnOnce(&Lab), edit: impl FnOnce(&Path)) -> FixedLab {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", alpha);
+    let home = lab::fixed_home(&lab, "integration");
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        first.status.success(),
+        "fixture: first cut: {}",
+        both(&first)
+    );
+    let w0 = publish(&lab);
+    lab.branch("feat/beta", "beta.txt", "beta one\n");
+    between(&lab);
+    compose(&lab, &["integration", "feat/beta"], edit);
+    let published = publish(&lab);
+    FixedLab {
+        alpha: commit_at(&lab, "feat/alpha"),
+        beta: commit_at(&lab, "feat/beta"),
+        lab,
+        home,
+        w0,
+        published,
+    }
+}
+
+/// [`fixed_lab`] of `feat/alpha` holding three lines, whose merge keeps
+/// only the first: the cut finds lines 2 and 3 lost.
+fn two_lost_lines() -> FixedLab {
+    fixed_lab("alpha one\nalpha two\nalpha three\n", |work| {
+        std::fs::write(work.join("alpha.txt"), "alpha one\n").expect("lose two lines");
+    })
+}
+
+/// The two lines [`two_lost_lines`] loses, as the packet states them.
+const TWO_LINES: [(u32, &str); 2] = [(2, "alpha two"), (3, "alpha three")];
+
+fn member_value(name: &str, commit: &CommitId) -> Value {
+    json!({ "name": name, "commit": commit.as_str() })
+}
+
+fn write_value(release: &str, kind: &str, commit: &CommitId) -> Value {
+    json!({ "release": release, "kind": kind, "commit": commit.as_str() })
+}
+
+/// One loss record of multiplicity 1, with no fix by hand.
+fn loss(
+    member: &Value,
+    listing: &Value,
+    (path, kind, line, text): (&str, &str, Option<u32>, Option<&str>),
+    lost_in: Option<&CommitId>,
+) -> Value {
+    json!({
+        "member": member,
+        "listing_write": listing,
+        "path": path,
+        "kind": kind,
+        "line": line,
+        "text": text,
+        "lost_in": lost_in.map(CommitId::as_str),
+        "fix": null,
+        "multiplicity": 1,
+    })
+}
+
+fn packet(
+    (name, commit): (&str, Option<&CommitId>),
+    composition: &Value,
+    losses: &[Value],
+) -> Value {
+    json!({
+        "release": { "name": name, "commit": commit.map(CommitId::as_str) },
+        "composition": composition,
+        "losses": losses,
+        "approved_by": {
+            "approver": "the release owner",
+            "approval": "dispatch://INFRA-10264/approval",
+        },
+    })
+}
+
+/// Write `packet` to a new file in the lab; its path.
+fn write_packet(lab: &Lab, packet: &Value) -> PathBuf {
+    let text = serde_json::to_string_pretty(packet).expect("serialize the packet");
+    write_packet_text(lab, text.as_bytes())
+}
+
+/// Write `bytes` as a packet file in the lab; its path.
+fn write_packet_text(lab: &Lab, bytes: &[u8]) -> PathBuf {
+    let file = tempfile::Builder::new()
+        .prefix("packet-")
+        .suffix(".json")
+        .tempfile_in(lab.temp_path())
+        .expect("create a packet file");
+    std::fs::write(file.path(), bytes).expect("write the packet");
+    let (_, path) = file.keep().expect("keep the packet file");
+    path
+}
+
+fn path_text(path: &Path) -> &str {
+    path.to_str().expect("a UTF-8 packet path")
+}
+
+/// The commit `refs/knives/cuts/<commit>` names in the git repository at
+/// `repository`, or `None` where no such ref exists.
+fn root_ref(repository: &Path, commit: &CommitId) -> Option<String> {
+    let reference = format!("refs/knives/cuts/{}", commit.as_str());
+    let listed = lab::git_output(
+        repository,
+        ["for-each-ref", "--format=%(refname) %(objectname)"],
+    );
+    listed.lines().find_map(|line| {
+        let (name, object) = line.split_once(' ')?;
+        (name == reference).then(|| object.to_owned())
+    })
+}
+
+/// Whether an event of the ledger records `commit` as its write.
+fn records(home: &tempfile::TempDir, commit: &CommitId) -> bool {
+    ledger_entries(home).iter().any(|event| {
+        event.kind.is_event() && event.evidence.first().map(String::as_str) == Some(commit.as_str())
+    })
+}
+
+/// The newest event, which must record `commit`.
+fn event_recording(home: &tempfile::TempDir, commit: &CommitId) -> knives::ledger::Entry {
+    let event = ledger_entries(home).pop().expect("an event");
+    assert_eq!(
+        event.evidence.first().map(String::as_str),
+        Some(commit.as_str()),
+        "{event:?}"
+    );
+    event
+}
+
+fn records_cut(output: &std::process::Output, home: &tempfile::TempDir, commit: &CommitId) {
+    let out = both(output);
+    assert_eq!(output.status.code(), Some(0), "{out}");
+    assert!(records(home, commit), "{out}");
+}
+
+/// The refusal of a first-pass mismatch, naming `difference`.
+fn refused_naming(output: &std::process::Output, difference: &str) -> String {
+    let out = both(output);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains("demo: refusing to cut integration: what it found is not the approved packet"),
+        "{out}"
+    );
+    assert!(out.contains(difference), "{difference}\n{out}");
+    assert!(out.contains("nothing was written"), "{out}");
+    out
+}
+
+#[test]
+fn a_stable_extra_loss_the_packet_does_not_hold_refuses_and_writes_nothing() {
+    // Given: a published merge that loses lines 2 and 3 of `feat/alpha`,
+    // and a packet that approves line 2 alone.
+    let fixture = two_lost_lines();
+    let before = ledger_entries(&fixture.home).len();
+    let approved = fixture.packet(&TWO_LINES[..1]);
+
+    // When: the cut runs with the packet.
+    let refused = fixture.cut_expecting(&approved);
+
+    // Then: it refuses in its first pass, naming line 3, which the packet
+    // does not hold, and writes nothing: no event, no root ref, no push.
+    refused_naming(&refused, "it finds a loss the packet does not hold");
+    assert!(both(&refused).contains("alpha.txt:3"), "{}", both(&refused));
+    assert!(fixture.wrote_nothing(before), "{}", both(&refused));
+
+    // When (control): the packet that approves both lines.
+    let recorded = fixture.cut_expecting(&fixture.packet(&TWO_LINES));
+
+    // Then: the same cut records the published commit.
+    records_cut(&recorded, &fixture.home, &fixture.published);
+}
+
+#[test]
+fn a_changed_composition_whose_rows_are_the_same_refuses() {
+    // Given: `feat/beta` described again before the merge is composed, so
+    // the release merges its new commit under the same name and content;
+    // and a packet that approves the same lost line, the same rows, with
+    // the composition the review saw: `feat/beta` at its old commit.
+    let mut old_beta = None;
+    let fixture = fixed_lab_with(
+        "alpha one\nalpha two\n",
+        |lab| {
+            old_beta = Some(commit_at(lab, "feat/beta"));
+            lab.jj_work(["describe", "feat/beta", "-m", "feat/beta, described again"]);
+        },
+        |work| std::fs::write(work.join("alpha.txt"), "alpha one\n").expect("lose a line"),
+    );
+    let old_beta = old_beta.expect("fixture: the old commit of feat/beta");
+    assert_ne!(old_beta, fixture.beta, "fixture: feat/beta was rewritten");
+    let before = ledger_entries(&fixture.home).len();
+    let mut approved = fixture.packet(&[(2, "alpha two")]);
+    approved["composition"]["members"][0] = member_value("feat/beta", &old_beta);
+
+    // When: the cut runs with the packet.
+    let refused = fixture.cut_expecting(&approved);
+
+    // Then: it refuses, naming the member the packet does not hold, and
+    // writes nothing.
+    refused_naming(&refused, "which the packet's composition does not hold");
+    assert!(
+        both(&refused).contains(fixture.beta.as_str()),
+        "{}",
+        both(&refused)
+    );
+    assert!(fixture.wrote_nothing(before), "{}", both(&refused));
+
+    // When (control): the packet with the composition the cut finds.
+    let recorded = fixture.cut_expecting(&fixture.packet(&[(2, "alpha two")]));
+
+    // Then: it records.
+    records_cut(&recorded, &fixture.home, &fixture.published);
+}
+
+#[test]
+fn zero_findings_with_a_packet_that_holds_records_refuses() {
+    // Given: a published merge that keeps every line, and a packet that
+    // approves a lost line.
+    let fixture = fixed_lab("alpha one\nalpha two\n", |_| {});
+    let before = ledger_entries(&fixture.home).len();
+    let approved = fixture.packet(&[(2, "alpha two")]);
+
+    // When: the cut runs with `--allow-loss` and the packet.
+    let refused = fixture.cut_expecting(&approved);
+
+    // Then: it refuses, as a run that finds no loss matches no packet, and
+    // writes nothing.
+    refused_naming(&refused, "it finds no loss at all");
+    assert!(fixture.wrote_nothing(before), "{}", both(&refused));
+
+    // When (control): the same cut with `--allow-loss` and no packet.
+    let recorded = fixture.cut(&["--allow-loss", REASON]);
+
+    // Then: it records: the packet alone refused it.
+    records_cut(&recorded, &fixture.home, &fixture.published);
+}
+
+#[test]
+fn a_second_pass_that_differs_after_a_matching_first_pass_refuses_with_the_drift_wording() {
+    // Given: a packet that matches the first pass exactly, and a publish
+    // remote whose pre-receive hook, before it takes the cut's root ref,
+    // deletes the bookmark `feat/alpha`, so the second pass names the
+    // member charged by its commit alone.
+    let fixture = two_lost_lines();
+    let before = ledger_entries(&fixture.home);
+    let marker = fixture.lab.temp_path().join("hook-deleted-feat-alpha");
+    let _hook = lab::take_knives_refs_after(
+        &fixture.lab.temp_origin(),
+        &lab::jj_once_from_hook(
+            fixture.lab.work_path(),
+            &marker,
+            "bookmark delete feat/alpha",
+        ),
+    );
+
+    // When: the cut runs with the packet.
+    let refused = fixture.cut_expecting(&fixture.packet(&TWO_LINES));
+
+    // Then: the first pass matched and pushed; the second refuses with the
+    // drift wording, naming the comparison; the root ref is here and on
+    // the publish remote; no event is appended; and the note reports the
+    // push as a write that no event records.
+    let out = both(&refused);
+    assert!(marker.is_file(), "the first pass reached the push: {out}");
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    let published = &fixture.published;
+    let reference = format!("refs/knives/cuts/{}", published.as_str());
+    for expected in [
+        format!(
+            "demo: cut wrote nothing: the fork changed while {} was pushed to origin as \
+             {reference}: ",
+            published.short()
+        ),
+        "the comparison with the approved packet changed".to_owned(),
+        "this command moved no bookmark and appended no event".to_owned(),
+        format!(
+            "origin keeps {reference} as a write that no event records, which no reader takes \
+             for a recorded write"
+        ),
+    ] {
+        assert!(out.contains(&expected), "{expected}\n{out}");
+    }
+    assert_eq!(ledger_entries(&fixture.home), before, "{out}");
+    assert_eq!(
+        root_ref(fixture.lab.work_path(), published).as_deref(),
+        Some(published.as_str()),
+        "{out}"
+    );
+    assert_eq!(
+        root_ref(&fixture.lab.temp_origin(), published).as_deref(),
+        Some(published.as_str()),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_first_pass_mismatch_makes_no_root_ref_pushes_nothing_and_appends_no_event() {
+    // Given: a packet whose one record names the wrong release that lost
+    // the line, and a publish remote whose hook marks any push of a
+    // `refs/knives/*` ref.
+    let fixture = two_lost_lines();
+    let before = ledger_entries(&fixture.home);
+    let mut approved = fixture.packet(&TWO_LINES);
+    approved["losses"][1]["lost_in"] = json!(fixture.w0.as_str());
+    let marker = fixture.lab.temp_path().join("hook-saw-a-push");
+    let _hook = lab::take_knives_refs_after(
+        &fixture.lab.temp_origin(),
+        &format!("  touch '{}'", marker.display()),
+    );
+
+    // When: the cut runs with the packet.
+    let refused = fixture.cut_expecting(&approved);
+
+    // Then: it refuses, naming the record; no root ref is anywhere, the
+    // remote saw no push, and no event is appended.
+    let out = refused_naming(&refused, "it finds a loss the packet does not hold");
+    assert!(!marker.exists(), "no push reached the remote: {out}");
+    assert_eq!(ledger_entries(&fixture.home), before, "{out}");
+    assert_eq!(
+        root_ref(fixture.lab.work_path(), &fixture.published),
+        None,
+        "{out}"
+    );
+    assert_eq!(
+        root_ref(&fixture.lab.temp_origin(), &fixture.published),
+        None,
+        "{out}"
+    );
+}
+
+/// `text` with each of `ids`, full then short, and the change id after
+/// `(change `, replaced by a name: an event of one lab read as another's.
+fn normalized(text: &str, ids: &[(&CommitId, &str)]) -> String {
+    let mut text = text.to_owned();
+    for (commit, name) in ids {
+        text = text.replace(commit.as_str(), name);
+        text = text.replace(commit.short(), name);
+    }
+    if let Some(start) = text.find("(change ") {
+        let from = start + "(change ".len();
+        if let Some(length) = text[from..].find(')') {
+            text.replace_range(from..from + length, "CHANGE");
+        }
+    }
+    text
+}
+
+/// The newest event of `fixture`, every part of it normalized.
+fn normalized_event(fixture: &FixedLab) -> Vec<String> {
+    let ids = [
+        (&fixture.w0, "W0"),
+        (&fixture.alpha, "ALPHA"),
+        (&fixture.beta, "BETA"),
+        (&fixture.published, "PUBLISHED"),
+    ];
+    let event = event_recording(&fixture.home, &fixture.published);
+    let mut parts = vec![normalized(&event.text, &ids)];
+    parts.extend(event.evidence.iter().map(|sha| normalized(sha, &ids)));
+    parts.extend(
+        event
+            .parents
+            .iter()
+            .map(|parent| normalized(&format!("{} {:?}", parent.commit, parent.branches), &ids)),
+    );
+    parts.extend(
+        event
+            .loss_references
+            .iter()
+            .map(|sha| normalized(sha, &ids)),
+    );
+    parts
+}
+
+#[test]
+fn a_run_whose_findings_match_the_packet_records_as_before() {
+    // Given: two labs built alike, each a published merge that loses lines
+    // 2 and 3 of `feat/alpha`.
+    let expecting = two_lost_lines();
+    let plain = two_lost_lines();
+
+    // When: one cut runs with the packet that approves exactly those two
+    // lines, the other with `--allow-loss` alone, as before.
+    let recorded = expecting.cut_expecting(&expecting.packet(&TWO_LINES));
+    let before = plain.cut(&["--allow-loss", REASON]);
+
+    // Then: both record with the same exit, and their events are the same,
+    // each lab's commits named alike; the root ref of the one checked is
+    // here and on the publish remote.
+    let out = both(&recorded);
+    assert_eq!(
+        recorded.status.code(),
+        before.status.code(),
+        "{out}\n{}",
+        both(&before)
+    );
+    assert_eq!(recorded.status.code(), Some(0), "{out}");
+    let event = normalized_event(&expecting);
+    assert_eq!(event, normalized_event(&plain), "{out}");
+    assert!(
+        event[0].contains("; lost: alpha.txt:2, alpha.txt:3 ("),
+        "{event:?}"
+    );
+    let published = &expecting.published;
+    for repository in [expecting.lab.work_path(), &expecting.lab.temp_origin()] {
+        assert_eq!(
+            root_ref(repository, published).as_deref(),
+            Some(published.as_str()),
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn expect_without_allow_loss_is_a_usage_error() {
+    // Given: a published merge that loses a line, and its packet.
+    let fixture = fixed_lab("alpha one\nalpha two\n", |work| {
+        std::fs::write(work.join("alpha.txt"), "alpha one\n").expect("lose a line");
+    });
+    let before = ledger_entries(&fixture.home).len();
+    let path = write_packet(&fixture.lab, &fixture.packet(&[(2, "alpha two")]));
+
+    // When: the cut runs with `--expect` and no `--allow-loss`.
+    let refused = fixture.cut(&["--expect", path_text(&path)]);
+
+    // Then: it is a usage error that names `--allow-loss`, and writes
+    // nothing.
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(2), "{out}");
+    assert!(out.contains("--allow-loss <REASON>"), "{out}");
+    assert!(fixture.wrote_nothing(before), "{out}");
+
+    // When (control): the same with `--allow-loss`.
+    let recorded = fixture.cut(&["--allow-loss", REASON, "--expect", path_text(&path)]);
+
+    // Then: it records.
+    records_cut(&recorded, &fixture.home, &fixture.published);
+}
+
+/// Replace the one place `from` appears in `text` with `to`.
+fn replaced_once(text: &str, from: &str, to: &str) -> String {
+    assert_eq!(
+        text.matches(from).count(),
+        1,
+        "fixture: {from} once in {text}"
+    );
+    text.replacen(from, to, 1)
+}
+
+/// Each packet [`an_unreadable_packet_refuses_and_writes_nothing`] gives,
+/// with what it holds wrong: each a change of the valid `packet`'s compact
+/// text.
+fn unreadable_packets(fixture: &FixedLab, packet: &Value) -> Vec<(&'static str, Vec<u8>)> {
+    let text = serde_json::to_string(packet).expect("serialize the packet");
+    let alpha = fixture.alpha.as_str();
+    let mut without_lost_in = packet.clone();
+    without_lost_in["losses"][0]
+        .as_object_mut()
+        .expect("a record")
+        .remove("lost_in");
+    let mut without_commit = packet.clone();
+    without_commit["release"]
+        .as_object_mut()
+        .expect("the release")
+        .remove("commit");
+    let mut twice = packet.clone();
+    let record = twice["losses"][0].clone();
+    twice["losses"].as_array_mut().expect("losses").push(record);
+    let mut empty = packet.clone();
+    empty["losses"] = json!([]);
+    vec![
+        ("not JSON", b"{ \"release\": ".to_vec()),
+        ("not UTF-8", [b"{\"release\":\"\xff\"}".as_slice()].concat()),
+        (
+            "a duplicate key at the top",
+            replaced_once(&text, "\"approved_by\":", "\"losses\":[],\"approved_by\":").into_bytes(),
+        ),
+        (
+            "a duplicate key in a record",
+            replaced_once(
+                &text,
+                "\"path\":\"alpha.txt\"",
+                "\"path\":\"alpha.txt\",\"path\":\"alpha.txt\"",
+            )
+            .into_bytes(),
+        ),
+        (
+            "an unknown field",
+            replaced_once(&text, "\"path\":", "\"note\":\"x\",\"path\":").into_bytes(),
+        ),
+        (
+            "a missing field",
+            serde_json::to_vec(&without_lost_in).expect("serialize"),
+        ),
+        (
+            "a missing nullable field",
+            serde_json::to_vec(&without_commit).expect("serialize"),
+        ),
+        (
+            "a short commit id",
+            text.replace(alpha, &alpha[..12]).into_bytes(),
+        ),
+        (
+            "an uppercase commit id",
+            text.replace(alpha, &alpha.to_ascii_uppercase())
+                .into_bytes(),
+        ),
+        (
+            "two records of one identity",
+            serde_json::to_vec(&twice).expect("serialize"),
+        ),
+        (
+            "an empty losses array",
+            serde_json::to_vec(&empty).expect("serialize"),
+        ),
+        (
+            "an integer with a fraction",
+            replaced_once(&text, "\"multiplicity\":1", "\"multiplicity\":1.0").into_bytes(),
+        ),
+        (
+            "an integer with an exponent",
+            replaced_once(&text, "\"line\":2", "\"line\":2e0").into_bytes(),
+        ),
+        (
+            "a zero multiplicity",
+            replaced_once(&text, "\"multiplicity\":1", "\"multiplicity\":0").into_bytes(),
+        ),
+        (
+            "an integer above 4294967295",
+            replaced_once(&text, "\"line\":2", "\"line\":4294967296").into_bytes(),
+        ),
+        (
+            "a value of the wrong type",
+            replaced_once(&text, "\"line\":2", "\"line\":\"2\"").into_bytes(),
+        ),
+        (
+            "an unknown kind",
+            replaced_once(&text, "\"kind\":\"added\"", "\"kind\":\"lost\"").into_bytes(),
+        ),
+    ]
+}
+
+#[test]
+fn an_unreadable_packet_refuses_and_writes_nothing() {
+    // Given: a published merge that loses a line, and the packet that
+    // approves it exactly.
+    let fixture = fixed_lab("alpha one\nalpha two\n", |work| {
+        std::fs::write(work.join("alpha.txt"), "alpha one\n").expect("lose a line");
+    });
+    let before = ledger_entries(&fixture.home).len();
+    let approved = fixture.packet(&[(2, "alpha two")]);
+    let missing = fixture.lab.temp_path().join("no-such-packet.json");
+    let mut cases = vec![("a file that does not exist", missing)];
+    for (what, bytes) in unreadable_packets(&fixture, &approved) {
+        cases.push((what, write_packet_text(&fixture.lab, &bytes)));
+    }
+
+    for (what, path) in &cases {
+        // When: the cut runs with the packet that holds this fault.
+        let refused = fixture.cut(&["--allow-loss", REASON, "--expect", path_text(path)]);
+
+        // Then: it refuses, calling the packet unreadable, and writes
+        // nothing.
+        let out = both(&refused);
+        assert_eq!(refused.status.code(), Some(3), "{what}: {out}");
+        assert!(
+            out.contains("demo: refusing to cut integration: the approved packet"),
+            "{what}: {out}"
+        );
+        assert!(out.contains("is unreadable: "), "{what}: {out}");
+        assert!(fixture.wrote_nothing(before), "{what}: {out}");
+    }
+
+    // When (control): the packet without a fault.
+    let recorded = fixture.cut_expecting(&approved);
+
+    // Then: it records.
+    records_cut(&recorded, &fixture.home, &fixture.published);
+}
+
+/// What [`new_base_lab`] built.
+struct NewBaseLab {
+    fixture: FixedLab,
+    /// `feat/line`, the member on the new upstream base.
+    line: CommitId,
+}
+
+/// W0, the first cut of `feat/alpha`, published; upstream moves on;
+/// `feat/line` on the new upstream commit, adding two lines; then
+/// `integration` published by hand as a merge of W0 and `feat/line` that
+/// leaves `feat/alpha` behind and replaces both lines of `feat/line`.
+fn new_base_lab() -> NewBaseLab {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    let home = lab::fixed_home(&lab, "integration");
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        first.status.success(),
+        "fixture: first cut: {}",
+        both(&first)
+    );
+    let w0 = publish(&lab);
+    lab.advance_upstream("upstream moved on\n");
+    lab.jj_work(["new", "-r", "main@upstream", "-m", "feat/line"]);
+    std::fs::write(lab.work_path().join("line.txt"), "line one\nline two\n").expect("write");
+    lab.jj_work(["bookmark", "create", "feat/line", "-r", "@"]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let line = commit_at(&lab, "feat/line");
+    compose(&lab, &["integration", "feat/line"], |work| {
+        std::fs::remove_file(work.join("alpha.txt")).expect("leave feat/alpha behind");
+        std::fs::write(work.join("line.txt"), "replaced\n").expect("lose both lines");
+    });
+    let published = publish(&lab);
+    NewBaseLab {
+        fixture: FixedLab {
+            alpha: commit_at(&lab, "feat/alpha"),
+            beta: line.clone(),
+            lab,
+            home,
+            w0,
+            published,
+        },
+        line,
+    }
+}
+
+impl NewBaseLab {
+    /// The packet of the new-base record that loses `lost` of `feat/line`:
+    /// no write lists the member, and no record is read against.
+    fn packet(&self, lost: &[(u32, &str)]) -> Value {
+        let fixture = &self.fixture;
+        let losses: Vec<Value> = lost
+            .iter()
+            .map(|(line, text)| {
+                loss(
+                    &member_value(&format!("feat/line@{}", self.line.short()), &self.line),
+                    &Value::Null,
+                    ("line.txt", "added", Some(*line), Some(text)),
+                    Some(&fixture.published),
+                )
+            })
+            .collect();
+        packet(
+            ("integration", Some(&fixture.published)),
+            &json!({
+                "members": [member_value("feat/line", &self.line)],
+                "carriers": [{ "commit": fixture.w0.as_str() }],
+                "read_against": null,
+            }),
+            &losses,
+        )
+    }
+
+    fn cut(&self, packet: &Value) -> std::process::Output {
+        let path = write_packet(&self.fixture.lab, packet);
+        self.fixture.cut(&[
+            "--new-base",
+            "the fork moved to a new upstream base",
+            "--new-base-proof",
+            "dispatch://INFRA-10264/proof",
+            "--allow-loss",
+            REASON,
+            "--expect",
+            path_text(&path),
+        ])
+    }
+}
+
+#[test]
+fn a_new_base_cut_compares_the_losses_the_audit_of_its_own_parents_finds() {
+    // Given: a published merge on a new upstream base that loses both
+    // lines of `feat/line`, its own member, which the audit of its parents
+    // finds; and a packet that approves line 2 alone.
+    let new_base = new_base_lab();
+    let fixture = &new_base.fixture;
+    let before = ledger_entries(&fixture.home).len();
+
+    // When: the new-base cut runs with that packet.
+    let refused = new_base.cut(&new_base.packet(&[(2, "line two")]));
+
+    // Then: it refuses, naming line 1, and writes nothing.
+    refused_naming(&refused, "it finds a loss the packet does not hold");
+    assert!(both(&refused).contains("line.txt:1"), "{}", both(&refused));
+    assert!(fixture.wrote_nothing(before), "{}", both(&refused));
+
+    // When: the packet that approves both lines.
+    let recorded = new_base.cut(&new_base.packet(&[(1, "line one"), (2, "line two")]));
+
+    // Then: it records the new base, with both lines lost.
+    records_cut(&recorded, &fixture.home, &fixture.published);
+    let event = event_recording(&fixture.home, &fixture.published);
+    assert!(
+        event.text.contains("; starts a new upstream base at "),
+        "{event:?}"
+    );
+    assert!(
+        event.text.contains("; lost: line.txt:1, line.txt:2 ("),
+        "{event:?}"
+    );
+}
+
+#[test]
+fn a_record_of_multiplicity_two_refuses_a_run_that_finds_it_once() {
+    // Given: a published merge that loses line 2 of `feat/alpha` once, and
+    // a packet whose one record of that line has multiplicity 2.
+    let fixture = fixed_lab("alpha one\nalpha two\n", |work| {
+        std::fs::write(work.join("alpha.txt"), "alpha one\n").expect("lose a line");
+    });
+    let before = ledger_entries(&fixture.home).len();
+    let mut approved = fixture.packet(&[(2, "alpha two")]);
+    approved["losses"][0]["multiplicity"] = json!(2);
+
+    // When: the cut runs with it.
+    let refused = fixture.cut_expecting(&approved);
+
+    // Then: it refuses, naming the count, and writes nothing.
+    refused_naming(
+        &refused,
+        "it finds 1 of a loss whose multiplicity in the packet is 2",
+    );
+    assert!(fixture.wrote_nothing(before), "{}", both(&refused));
+
+    // When (control): multiplicity 1.
+    let recorded = fixture.cut_expecting(&fixture.packet(&[(2, "alpha two")]));
+
+    // Then: it records.
+    records_cut(&recorded, &fixture.home, &fixture.published);
+}
+
+#[test]
+fn a_line_with_a_tab_matches_only_its_native_text() {
+    // Given: a published merge that loses `alpha<TAB>two`, and a packet
+    // that states that line as knives prints it, U+FFFD for the tab.
+    let fixture = fixed_lab("alpha one\nalpha\ttwo\n", |work| {
+        std::fs::write(work.join("alpha.txt"), "alpha one\n").expect("lose a line");
+    });
+    let before = ledger_entries(&fixture.home).len();
+    let printed = fixture.packet(&[(2, "alpha\u{fffd}two")]);
+
+    // When: the cut runs with it.
+    let refused = fixture.cut_expecting(&printed);
+
+    // Then: it refuses, and writes nothing.
+    refused_naming(&refused, "it finds a loss the packet does not hold");
+    assert!(fixture.wrote_nothing(before), "{}", both(&refused));
+
+    // When: the packet holds the line's native text, with the tab.
+    let recorded = fixture.cut_expecting(&fixture.packet(&[(2, "alpha\ttwo")]));
+
+    // Then: it records.
+    records_cut(&recorded, &fixture.home, &fixture.published);
+}
+
+/// Lowercase hexadecimal of `bytes`.
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
+}
+
+/// knives' digest of `text`'s non-blank lines (`own_lines::non_blank_digest`):
+/// SHA-256 over each line without its line ending, its length first as an
+/// eight-byte big-endian number.
+fn non_blank_digest(text: &str) -> String {
+    use sha2::Digest as _;
+    let mut hash = sha2::Sha256::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        hash.update(
+            u64::try_from(line.len())
+                .expect("a short line")
+                .to_be_bytes(),
+        );
+        hash.update(line.as_bytes());
+    }
+    hex(&hash.finalize())
+}
+
+#[test]
+fn an_added_file_changed_record_holds_the_non_blank_digest_not_a_file_hash() {
+    // Given: `feat/alpha` adds `a.txt` and `f.txt`; the published merge
+    // loses line 2 of `a.txt` and holds `f.txt` changed, which the cut
+    // finds as an added file changed; and a packet that gives `f.txt` the
+    // SHA-256 of the release file's bytes.
+    let lab = Lab::new();
+    let alpha = branch_with(
+        &lab,
+        "feat/alpha",
+        &[("a.txt", "one\ntwo\n"), ("f.txt", "a\nc\n")],
+    );
+    let home = lab::fixed_home(&lab, "integration");
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        first.status.success(),
+        "fixture: first cut: {}",
+        both(&first)
+    );
+    let w0 = publish(&lab);
+    lab.branch("feat/beta", "beta.txt", "beta one\n");
+    let held = "a\nb\nc\n";
+    compose(&lab, &["integration", "feat/beta"], |work| {
+        std::fs::write(work.join("a.txt"), "one\n").expect("lose a line");
+        std::fs::write(work.join("f.txt"), held).expect("change the added file");
+    });
+    let published = publish(&lab);
+    let fixture = FixedLab {
+        beta: commit_at(&lab, "feat/beta"),
+        lab,
+        home,
+        w0,
+        alpha,
+        published,
+    };
+    let before = ledger_entries(&fixture.home).len();
+    let packet_with = |digest: &str| {
+        let mut packet = fixture.packet(&[(2, "two")]);
+        packet["losses"][0]["path"] = json!("a.txt");
+        let mut changed = packet["losses"][0].clone();
+        changed["path"] = json!("f.txt");
+        changed["kind"] = json!("added-file-changed");
+        changed["line"] = Value::Null;
+        changed["text"] = json!(digest);
+        packet["losses"]
+            .as_array_mut()
+            .expect("losses")
+            .push(changed);
+        packet
+    };
+    let file_hash = {
+        use sha2::Digest as _;
+        hex(&sha2::Sha256::digest(held.as_bytes()))
+    };
+    assert_ne!(
+        file_hash,
+        non_blank_digest(held),
+        "fixture: two different digests"
+    );
+
+    // When: the cut runs with that packet.
+    let refused = fixture.cut_expecting(&packet_with(&file_hash));
+
+    // Then: it refuses, and writes nothing.
+    refused_naming(&refused, "it finds a loss the packet does not hold");
+    assert!(fixture.wrote_nothing(before), "{}", both(&refused));
+
+    // When: the packet gives knives' digest of the non-blank lines.
+    let recorded = fixture.cut_expecting(&packet_with(&non_blank_digest(held)));
+
+    // Then: it records.
+    records_cut(&recorded, &fixture.home, &fixture.published);
+}
+
+/// What [`dated_lab`] built.
+struct DatedLab {
+    lab: Lab,
+    home: tempfile::TempDir,
+    /// The first cut, `release/2026-08-04`.
+    first: CommitId,
+    /// `feat/alpha`'s old tip, which the first cut merged.
+    old: CommitId,
+    /// `feat/alpha`'s new tip, on the old one, which rewrites `alpha two`.
+    new: CommitId,
+    beta: CommitId,
+}
+
+/// `release/2026-08-04`, a cut of `feat/alpha` (`alpha one`, `alpha two`)
+/// and `feat/beta`; `drop feat/alpha`; then `feat/alpha` moved to a commit
+/// on its old tip that rewrites `alpha two`, and `include feat/alpha`. The
+/// next cut builds its commit, and loses `alpha two` of the old tip.
+fn dated_lab() -> DatedLab {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = lab::release_test_home(&lab);
+    let first = knives_release(&lab, &home, &["cut", "release/2026-08-04"]);
+    assert!(
+        first.status.success(),
+        "fixture: first cut: {}",
+        both(&first)
+    );
+    let first = commit_at(&lab, "release/2026-08-04");
+    let old = commit_at(&lab, "feat/alpha");
+    let dropped = knives_release(&lab, &home, &["drop", "feat/alpha", "--why", "reworked"]);
+    assert!(
+        dropped.status.success(),
+        "fixture: drop: {}",
+        both(&dropped)
+    );
+    lab::extend_branch(&lab, "feat/alpha", "alpha.txt", "alpha one\nalpha TWO\n");
+    let included = knives_release(&lab, &home, &["include", "feat/alpha"]);
+    assert!(
+        included.status.success(),
+        "fixture: include: {}",
+        both(&included)
+    );
+    DatedLab {
+        new: commit_at(&lab, "feat/alpha"),
+        beta: commit_at(&lab, "feat/beta"),
+        lab,
+        home,
+        first,
+        old,
+    }
+}
+
+impl DatedLab {
+    /// The packet of the next cut, which builds its commit: no commit, the
+    /// two member parents, the first cut read against, and `alpha two` of
+    /// the old tip lost in the cut itself.
+    fn packet(&self, alpha: &CommitId) -> Value {
+        let first = write_value("release/2026-08-04", "cut", &self.first);
+        packet(
+            ("release/2026-08-05", None),
+            &json!({
+                "members": [
+                    member_value("feat/beta", &self.beta),
+                    member_value("feat/alpha", alpha),
+                ],
+                "carriers": [],
+                "read_against": first,
+            }),
+            &[loss(
+                &member_value(self.old.short(), &self.old),
+                &first,
+                ("alpha.txt", "added", Some(2), Some("alpha two")),
+                None,
+            )],
+        )
+    }
+
+    fn cut(&self, packet: &Value) -> std::process::Output {
+        let path = write_packet(&self.lab, packet);
+        knives_release(
+            &self.lab,
+            &self.home,
+            &[
+                "cut",
+                "release/2026-08-05",
+                "--allow-loss",
+                REASON,
+                "--expect",
+                path_text(&path),
+            ],
+        )
+    }
+
+    fn cut_exists(&self) -> bool {
+        knives::jj::Repo::open(self.lab.work_path())
+            .expect("open the work checkout")
+            .resolve_commit("release/2026-08-05")
+            .is_ok()
+    }
+}
+
+#[test]
+fn a_cut_that_builds_its_commit_compares_its_composition() {
+    // Given: a cut that builds its commit, and a packet whose composition
+    // names `feat/alpha` at its old tip, not the new one it merges.
+    let fixture = dated_lab();
+    let before = ledger_entries(&fixture.home).len();
+
+    // When: the cut runs with that packet.
+    let refused = fixture.cut(&fixture.packet(&fixture.old));
+
+    // Then: it refuses, naming the member, and writes nothing: no release,
+    // no root ref, no event.
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains(
+            "demo: refusing to cut release/2026-08-05: what it found is not the approved packet"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("which the packet's composition does not hold"),
+        "{out}"
+    );
+    assert!(out.contains(fixture.new.as_str()), "{out}");
+    assert!(!fixture.cut_exists(), "{out}");
+    assert_eq!(ledger_entries(&fixture.home).len(), before, "{out}");
+    let listed = lab::git_output(
+        &fixture.lab.temp_origin(),
+        ["for-each-ref", "refs/knives/cuts/"],
+    );
+    assert_eq!(
+        listed.lines().count(),
+        1,
+        "only the first cut's root: {listed}\n{out}"
+    );
+
+    // When: the packet whose composition is the cut's, its commit null.
+    let recorded = fixture.cut(&fixture.packet(&fixture.new));
+
+    // Then: it builds and records the cut, with the line lost.
+    let out = both(&recorded);
+    assert_eq!(recorded.status.code(), Some(0), "{out}");
+    assert!(fixture.cut_exists(), "{out}");
+    let event = ledger_entries(&fixture.home)
+        .pop()
+        .expect("the cut's event");
+    assert!(
+        event.text.starts_with("cut release/2026-08-05 as "),
+        "{event:?}"
+    );
+    assert!(event.text.contains("; lost: alpha.txt:2 ("), "{event:?}");
+}
+
+#[test]
+fn a_fixed_cut_of_the_published_commit_needs_that_commit_named() {
+    // Given: a published merge that loses a line, recorded by a plain cut,
+    // which records the publish remote's commit.
+    let fixture = fixed_lab("alpha one\nalpha two\n", |work| {
+        std::fs::write(work.join("alpha.txt"), "alpha one\n").expect("lose a line");
+    });
+    let before = ledger_entries(&fixture.home).len();
+
+    // When: the packet's release commit names another commit, then null.
+    for (commit, difference) in [
+        (
+            json!(fixture.w0.as_str()),
+            format!("the packet's release commit is {}", fixture.w0.as_str()),
+        ),
+        (
+            Value::Null,
+            "the packet's release commit is null, and it records the existing commit".to_owned(),
+        ),
+    ] {
+        let mut approved = fixture.packet(&[(2, "alpha two")]);
+        approved["release"]["commit"] = commit;
+        let refused = fixture.cut_expecting(&approved);
+
+        // Then: each refuses, naming the commit, and writes nothing.
+        refused_naming(&refused, &difference);
+        assert!(fixture.wrote_nothing(before), "{}", both(&refused));
+    }
+
+    // When (control): the published commit.
+    let recorded = fixture.cut_expecting(&fixture.packet(&[(2, "alpha two")]));
+
+    // Then: it records.
+    records_cut(&recorded, &fixture.home, &fixture.published);
+}
