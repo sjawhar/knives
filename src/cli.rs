@@ -1115,21 +1115,24 @@ pub enum ReleaseAction {
         /// stands and of which this repository reads no line of its own.
         /// A release that merges no earlier write of the branch is refused
         /// too: without the write it leaves, there is nothing to read it
-        /// against. That write is the newest recorded write, or a release
-        /// of the old chain published after it that no event records: a
-        /// parent that descends from the newest recorded write, that the
-        /// upstream trunk does not hold, and that a tag or a `record:
-        /// published` note of the branch names. The record reads it as the
-        /// old chain's end, a carrier and no member, and names it, so no
-        /// release published after the last record needs a record of its
-        /// own first. A parent that descends from the newest recorded write
-        /// and that nothing publishes is refused, naming it. A carrier is
-        /// no member, so a release whose own members all stand on the new
-        /// base, merged onto the old record, passes: knives cannot tell
-        /// that from a line rebuilt on the new base, and the reason and the
-        /// proof link stand in the record for whoever reads it. It records
-        /// the publish remote's commit of the branch, so push the release
-        /// first.
+        /// against. That write is an earlier recorded write, or a release
+        /// of the old chain published after the newest one that no event
+        /// records: a parent that holds the newest recorded write (a
+        /// descendant, the same change, or a descendant of a standing
+        /// rewrite of it), that the upstream trunk does not hold, and that a
+        /// `record: published` note of the branch names (`knives notch
+        /// <branch> -m "record: published ..." --evidence <commit>`). A tag
+        /// is not enough: it names no branch. The record reads such a
+        /// parent as the old chain's end, a carrier and no member, and
+        /// names it, so no release published after the last record needs a
+        /// record of its own first. A parent that holds the newest recorded
+        /// write and that no such note names is refused, naming it. A
+        /// carrier is no member, so a release whose own members all stand
+        /// on the new base, merged onto the old record, passes: knives
+        /// cannot tell that from a line rebuilt on the new base, and the
+        /// reason and the proof link stand in the record for whoever reads
+        /// it. It records the publish remote's commit of the branch, so
+        /// push the release first.
         ///
         /// What stays: the refusals above, and every refusal that reads the
         /// release's own members (a line of one of them that the release

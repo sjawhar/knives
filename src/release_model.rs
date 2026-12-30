@@ -2552,8 +2552,8 @@ impl EarlierWrites {
     /// and no member, and labels it so in its parent set
     /// ([`carrier_label`]), which makes it an earlier write for every later
     /// read too. Only that record holds them, once it has checked that each
-    /// descends from the newest recorded write and that a tag or a `record:
-    /// published` note publishes it (`release_cut::old_chain_ends`).
+    /// holds the newest recorded write and that a `record: published` note
+    /// of the branch names it (`release_cut::old_chain_ends`).
     pub fn hold_old_chain_ends(&mut self, ends: &[CommitId]) {
         self.push_held(ends.to_vec());
     }
