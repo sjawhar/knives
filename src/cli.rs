@@ -1113,14 +1113,23 @@ pub enum ReleaseAction {
         /// on the old base is named and refused, and so is a member that
         /// the upstream trunk already holds, which stands where the trunk
         /// stands and of which this repository reads no line of its own.
-        /// A release that merges no earlier recorded write of the branch
-        /// is refused too: without the record it leaves, there is nothing
-        /// to read it against. A carrier is no member, so a release whose
-        /// own members all stand on the new base, merged onto the old
-        /// record, passes: knives cannot tell that from a line rebuilt on
-        /// the new base, and the reason and the proof link stand in the
-        /// record for whoever reads it. It records the publish remote's
-        /// commit of the branch, so push the release first.
+        /// A release that merges no earlier write of the branch is refused
+        /// too: without the write it leaves, there is nothing to read it
+        /// against. That write is the newest recorded write, or a release
+        /// of the old chain published after it that no event records: a
+        /// parent that descends from the newest recorded write, that the
+        /// upstream trunk does not hold, and that a tag or a `record:
+        /// published` note of the branch names. The record reads it as the
+        /// old chain's end, a carrier and no member, and names it, so no
+        /// release published after the last record needs a record of its
+        /// own first. A parent that descends from the newest recorded write
+        /// and that nothing publishes is refused, naming it. A carrier is
+        /// no member, so a release whose own members all stand on the new
+        /// base, merged onto the old record, passes: knives cannot tell
+        /// that from a line rebuilt on the new base, and the reason and the
+        /// proof link stand in the record for whoever reads it. It records
+        /// the publish remote's commit of the branch, so push the release
+        /// first.
         ///
         /// What stays: the refusals above, and every refusal that reads the
         /// release's own members (a line of one of them that the release
@@ -1135,7 +1144,9 @@ pub enum ReleaseAction {
         /// The event says `; starts a new upstream base at <commit>; why
         /// the new base: <REASON>; proof of the earlier changes: <LINK>;
         /// the old chain's last record is <name> <commit>, which stood on
-        /// <commit>`. The old chain's entries are left as they are.
+        /// <commit>`, then `; the old chain ends at <commit>, which no event
+        /// records` where the release merges such an end. The old chain's
+        /// entries are left as they are.
         #[arg(
             long,
             value_name = "REASON",
