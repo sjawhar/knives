@@ -2050,12 +2050,13 @@ fn review_a_packet_with_an_empty_approval_is_unreadable() {
 /// Another writer's record of what `args` records, with other losses: made
 /// by a real cut, then taken back (its event file, its root refs), and given
 /// again by the publish remote's hook while the next cut pushes. The event
-/// file's text names a line that no packet approved.
+/// file's text names a line that no packet approved. The number of ledger
+/// entries once it is taken back.
 fn recorded_by_another_writer_during_the_push(
     (lab, home): (&Lab, &tempfile::TempDir),
     commit: &CommitId,
     args: &[&str],
-) {
+) -> usize {
     let ledger = lab::ledger_path(home.path());
     let files = || -> std::collections::BTreeSet<PathBuf> {
         std::fs::read_dir(&ledger)
@@ -2087,6 +2088,57 @@ fn recorded_by_another_writer_during_the_push(
         &lab.temp_origin(),
         &format!("  cp '{}' '{}'", aside.display(), event.display()),
     );
+    ledger_entries(home).len()
+}
+
+/// Assert what a cut that matched its packet in the first pass and then
+/// found another writer's record of its write in the second, `output`, did:
+/// it said the match, refused with the drift refusal naming `change`, kept
+/// the root ref of `commit` it pushed, here and on the publish remote, and
+/// appended nothing: the ledger of `home` holds one entry more than
+/// `before`, the other writer's, which names `alpha.txt:99`.
+fn refused_over_another_writers_record(
+    (lab, home): (&Lab, &tempfile::TempDir),
+    (output, change): (&std::process::Output, &str),
+    commit: &CommitId,
+    before: usize,
+) {
+    let out = both(output);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains("demo: --expect: what the cut found is exactly the approved packet"),
+        "the first pass matched: {out}"
+    );
+    let pushed = format!(
+        "demo: cut wrote nothing: the fork changed while {} was pushed to origin as \
+         refs/knives/cuts/{}",
+        commit.short(),
+        commit.as_str()
+    );
+    assert!(out.contains(&pushed), "{out}");
+    assert!(
+        out.contains(change),
+        "the drift refusal names {change:?}: {out}"
+    );
+    for repository in [lab.work_path().to_path_buf(), lab.temp_origin()] {
+        assert_eq!(
+            root_ref(&repository, commit).as_deref(),
+            Some(commit.as_str()),
+            "the pushed root ref stays in {}: {out}",
+            repository.display()
+        );
+    }
+    let entries = ledger_entries(home);
+    assert_eq!(entries.len(), before + 1, "{entries:?}\n{out}");
+    let newest = entries.last().expect("the other writer's event");
+    assert!(
+        newest.text.contains("lost: alpha.txt:99") && newest.text.contains("another writer"),
+        "the one new entry is the other writer's: {newest:?}\n{out}"
+    );
+    assert!(
+        !entries.iter().any(|entry| entry.text.contains(REASON)),
+        "this cut appended no event: {entries:?}"
+    );
 }
 
 #[test]
@@ -2110,7 +2162,7 @@ fn race_dated_second_pass_over_another_writers_record_with_other_losses() {
     let mut packet: Value = serde_json::from_slice(&report.stdout)
         .unwrap_or_else(|error| panic!("a report: {error}\n{}", both(&report)));
     packet["approved_by"] = approval();
-    recorded_by_another_writer_during_the_push(
+    let before = recorded_by_another_writer_during_the_push(
         (lab, &fixture.home),
         &commit,
         &[
@@ -2137,24 +2189,257 @@ fn race_dated_second_pass_over_another_writers_record_with_other_losses() {
             path_text(&path),
         ],
     );
-    std::println!("DATED exit {:?}\n{}", output.status.code(), both(&output));
-    std::println!(
-        "DATED event {}",
-        ledger_entries(&fixture.home).pop().expect("event").text
+    refused_over_another_writers_record(
+        (lab, &fixture.home),
+        (
+            &output,
+            &format!(
+                "another writer recorded {name}, and nothing compared that record with the \
+                 approved packet {}",
+                path_text(&path)
+            ),
+        ),
+        &commit,
+        before,
     );
-    assert_eq!(output.status.code(), Some(3), "{}", both(&output));
 }
 
 #[test]
 fn race_fixed_second_pass_over_another_writers_record_with_other_losses() {
     let fixture = two_lost_lines();
     let packet = fixture.packet(&TWO_LINES);
-    recorded_by_another_writer_during_the_push(
+    let before = recorded_by_another_writer_during_the_push(
         (&fixture.lab, &fixture.home),
         &fixture.published,
         &["cut", "--allow-loss", "another writer"],
     );
     let output = fixture.cut_expecting(&packet);
-    std::println!("FIXED exit {:?}\n{}", output.status.code(), both(&output));
-    assert_eq!(output.status.code(), Some(3), "{}", both(&output));
+    assert!(
+        both(&output)
+            .contains("demo: refusing to cut integration: identical to integration@origin"),
+        "{}",
+        both(&output)
+    );
+    refused_over_another_writers_record(
+        (&fixture.lab, &fixture.home),
+        (&output, FIXED_CHANGE),
+        &fixture.published,
+        before,
+    );
+}
+
+/// What the drift refusal of a fixed branch's cut names where another
+/// writer recorded its write during the push: its second pass refuses the
+/// cut as identical to the publish remote's commit, which it now records.
+const FIXED_CHANGE: &str = "a check gave another answer, as said above";
+
+/// Pull `home`'s ledger from the shared remote and send its own there.
+fn sweep_ledger(home: &tempfile::TempDir) {
+    let swept = lab::knives_command(
+        home.path(),
+        home.path(),
+        home.path(),
+        &["--text", "ledger", "sweep"],
+    )
+    .output()
+    .expect("run knives ledger sweep");
+    assert!(swept.status.success(), "{}", both(&swept));
+}
+
+/// The events of `home`'s ledger whose first evidence is `commit`.
+fn events_of(home: &tempfile::TempDir, commit: &CommitId) -> Vec<knives::ledger::Entry> {
+    ledger_entries(home)
+        .into_iter()
+        .filter(|entry| {
+            entry.kind.is_event()
+                && entry.evidence.first().map(String::as_str) == Some(commit.as_str())
+        })
+        .collect()
+}
+
+/// What [`shared_dated_lab`] built.
+struct SharedLab {
+    fixture: DatedLab,
+    name: &'static str,
+    commit: CommitId,
+    /// A second machine's config home, a writer on the same ledger remote.
+    beta: tempfile::TempDir,
+    /// A third machine's, which reads what the ledger remote holds.
+    observer: tempfile::TempDir,
+    _remote: tempfile::TempDir,
+}
+
+/// [`dated_lab`]'s next release, merged by hand and pushed, which no
+/// ledger records; the lab's config home sharing its ledger, as machine
+/// `alpha`, through a real bare ledger remote with two more homes.
+fn shared_dated_lab() -> SharedLab {
+    let fixture = dated_lab();
+    let name = "release/2026-08-05";
+    let lab = &fixture.lab;
+    lab.jj_work(["new", "-r", "feat/beta", "-r", "feat/alpha", "-m", name]);
+    lab.jj_work(["bookmark", "create", name, "-r", "@"]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    lab.push_branch(name);
+    let commit = commit_at(lab, name);
+    lab.upstream_at_forge_url(lab::UPSTREAM);
+    let home = fixture.home.path();
+    let registry = home.join("repos.toml");
+    let config = std::fs::read_to_string(&registry)
+        .expect("read the registry")
+        .replace(&lab.upstream.display().to_string(), lab::UPSTREAM);
+    std::fs::write(&registry, format!("{config}ledger = \"{}\"\n", lab::LEDGER))
+        .expect("share the ledger");
+    let ledger = lab::ledger_path(home);
+    let legacy = home.join("ledger/demo");
+    assert_ne!(
+        legacy, ledger,
+        "fixture: the upstream's identity moves the ledger"
+    );
+    std::fs::create_dir_all(ledger.parent().expect("the ledger's parent"))
+        .expect("make the ledger's parent");
+    std::fs::rename(&legacy, &ledger).expect("move the ledger to its shared namespace");
+    let (remote_dir, remote) = lab::bare_remote();
+    lab::share(home, "alpha", &remote);
+    sweep_ledger(&fixture.home);
+    let beta = lab::second_machine(home);
+    lab::share(beta.path(), "beta", &remote);
+    let observer = lab::second_machine(home);
+    lab::share(observer.path(), "observer", &remote);
+    sweep_ledger(&beta);
+    assert_eq!(
+        ledger_entries(&fixture.home),
+        ledger_entries(&beta),
+        "fixture: the second machine pulled the first's ledger"
+    );
+    assert!(!records(&fixture.home, &commit), "fixture: unrecorded");
+    SharedLab {
+        fixture,
+        name,
+        commit,
+        beta,
+        observer,
+        _remote: remote_dir,
+    }
+}
+
+/// The cut `NAME --at REV --allow-loss REASON` on the first machine, with
+/// the packet of its findings where `expect`, held before it pushes its
+/// root ref, while the second machine records the same name and commit and
+/// sends its event to the shared ledger remote, which the first machine has
+/// not pulled; then let go. What it said, and the events of the commit the
+/// ledger remote holds after it.
+fn cut_while_another_machine_records(
+    shared: &SharedLab,
+    expect: bool,
+) -> (std::process::Output, Vec<knives::ledger::Entry>) {
+    let (lab, home) = (&shared.fixture.lab, &shared.fixture.home);
+    let (name, commit) = (shared.name, &shared.commit);
+    let packet = expect.then(|| {
+        let report = lab::release_command(
+            lab,
+            home,
+            lab::ReleaseOutput::Json,
+            &["cut", name, "--at", commit.as_str()],
+        )
+        .output()
+        .expect("run the report");
+        let mut packet: Value = serde_json::from_slice(&report.stdout)
+            .unwrap_or_else(|error| panic!("a report: {error}\n{}", both(&report)));
+        packet["approved_by"] = approval();
+        write_packet(lab, &packet)
+    });
+    let mut args = vec!["cut", name, "--at", commit.as_str(), "--allow-loss", REASON];
+    if let Some(path) = &packet {
+        args.extend(["--expect", path_text(path)]);
+    }
+    let gate = lab::Holding::git("*' push '*'refs/knives/cuts/'*");
+    let mut command = lab::release_command(lab, home, lab::ReleaseOutput::Text, &args);
+    let held = gate
+        .hold(&mut command)
+        .unwrap_or_else(|output| panic!("the cut never pushed its root: {}", both(&output)));
+    assert!(
+        root_ref(&lab.temp_origin(), commit).is_none(),
+        "fixture: held before its push"
+    );
+    let other = knives_release(
+        lab,
+        &shared.beta,
+        &[
+            "cut",
+            name,
+            "--at",
+            commit.as_str(),
+            "--allow-loss",
+            "another machine",
+        ],
+    );
+    assert_eq!(other.status.code(), Some(0), "{}", both(&other));
+    sweep_ledger(&shared.observer);
+    assert_eq!(
+        events_of(&shared.observer, commit).len(),
+        1,
+        "fixture: the ledger remote holds the second machine's record"
+    );
+    assert!(
+        !records(home, commit),
+        "fixture: the first machine has not pulled it"
+    );
+    let output = gate.release(held);
+    sweep_ledger(&shared.observer);
+    (output, events_of(&shared.observer, commit))
+}
+
+#[test]
+fn race_shared_ledger_a_record_another_machine_sends_during_the_push_refuses_expect() {
+    let shared = shared_dated_lab();
+    let (output, events) = cut_while_another_machine_records(&shared, true);
+    let out = both(&output);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains("demo: --expect: what the cut found is exactly the approved packet"),
+        "the first pass matched: {out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "demo: cut wrote nothing: the fork changed while {} was pushed to origin as \
+             refs/knives/cuts/{}",
+            shared.commit.short(),
+            shared.commit.as_str()
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "another writer recorded {}, and nothing compared that record with the approved \
+             packet",
+            shared.name
+        )),
+        "{out}"
+    );
+    assert_eq!(
+        root_ref(&shared.fixture.lab.temp_origin(), &shared.commit).as_deref(),
+        Some(shared.commit.as_str()),
+        "the pushed root ref stays: {out}"
+    );
+    assert_eq!(
+        events.len(),
+        1,
+        "one record of the commit: {events:?}\n{out}"
+    );
+    assert!(events[0].text.contains("another machine"), "{events:?}");
+}
+
+#[test]
+fn race_shared_ledger_a_record_another_machine_sends_during_the_push_is_recorded_once() {
+    let shared = shared_dated_lab();
+    let (output, events) = cut_while_another_machine_records(&shared, false);
+    let out = both(&output);
+    assert_eq!(output.status.code(), Some(0), "{out}");
+    assert!(out.contains("already recorded"), "{out}");
+    assert_eq!(
+        events.len(),
+        1,
+        "one record of the commit: {events:?}\n{out}"
+    );
+    assert!(events[0].text.contains("another machine"), "{events:?}");
 }

@@ -108,7 +108,7 @@ pub(crate) fn run_release_adopt(
     // records; the second takes the lock again and checks everything again
     // before it moves anything or appends the event
     // ([`record_in_two_passes`]).
-    record_in_two_passes(fork, "adopt", |recording| {
+    record_in_two_passes(fork, bound.registry, "adopt", |recording| {
         adopt_pass(
             (fork, &fetched, &consumers),
             (reference, why, allow_loss),

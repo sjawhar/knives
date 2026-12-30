@@ -114,7 +114,7 @@ pub(crate) fn run_rebase(
     // fork's lock and reads the plan, the repository and the ledger it
     // decides from under it ([`release::Fetched::plan`]); the push of what
     // the first pass stages runs between the passes, with no lock held.
-    record_in_two_passes(fork, "rebase", |recording| {
+    record_in_two_passes(fork, bound.registry, "rebase", |recording| {
         rebase_pass(
             fork,
             (&fetched, &consumers),

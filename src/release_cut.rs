@@ -517,7 +517,7 @@ pub(crate) fn run_release(
     // A cut writes, so each pass takes its fork's lock, once the network has
     // answered, and reads the repository and the ledger it decides from
     // under it ([`release::Fetched::plan`]).
-    record_in_two_passes::<Option<StagedCut>>(fork, "cut", |recording| {
+    record_in_two_passes::<Option<StagedCut>>(fork, bound.registry, "cut", |recording| {
         let allow_drop = allow_drop.afresh(matches!(recording.pass(), Pass::Build));
         let lock = recording.lock();
         let opened = knives::jj::Repo::open(path)?;

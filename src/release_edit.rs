@@ -817,7 +817,7 @@ fn edit_release(
         heads,
     };
     let fetched = release::fetch(fork, bound.registry, &consumers);
-    record_in_two_passes(fork, change.verb(), |recording| {
+    record_in_two_passes(fork, bound.registry, change.verb(), |recording| {
         edit_release_pass(
             fork,
             &fetched,
