@@ -2193,10 +2193,14 @@ fn listed_candidates(candidates: &[(Option<PublishedBy>, CommitId)]) -> (Vec<usi
 /// it, or `None`.
 ///
 /// Its candidates are the commits of `tip`'s history, `tip` left out, that
-/// hold an earlier write of `name` (`writes`) and are in no history of one
+/// hold an earlier write of `name` and are in no history of one
 /// ([`Repo::commits_on_writes`]): each release published on a write and
 /// never recorded, and each member built on one, but no member forked from
-/// the trunk. Each is counted, and none is read but through the index.
+/// the trunk. Each is counted, and none is read but through the index. The
+/// earlier writes are every one `writes` knows ([`EarlierWrites::known`]):
+/// those this repository holds, newest first, then each parent an event
+/// lists with the carrier label; the text names the first of them in
+/// `tip`'s history.
 /// Where at least `below` stand below `tip`, it lists them as candidates,
 /// never as records to make ([`listed_candidates`]), oldest first and `tip`
 /// last, each marked with what publishes it ([`published_by`]) or that
@@ -2207,8 +2211,8 @@ fn listed_candidates(candidates: &[(Option<PublishedBy>, CommitId)]) -> (Vec<usi
 /// each to be checked and only releases recorded, oldest first.
 ///
 /// It is `None`, so the refusal says what it said before, where fewer stand
-/// below, where `tip`'s history holds no earlier write this repository
-/// holds, or where `knives release cut --at <tip>` records `tip` with
+/// below, where `tip`'s history holds none of those earlier writes, or
+/// where `knives release cut --at <tip>` records `tip` with
 /// nothing to record first: a release of plain commits among which no
 /// release stands published and never recorded ([`plain_reading`]); or a
 /// commit one of whose parents is an earlier write, with nothing that a tag
@@ -2240,11 +2244,10 @@ pub fn unrecorded_releases_below(
     if candidates.len() < below || carried {
         return Ok(None);
     }
-    let held: Vec<&CommitId> = writes.commits().iter().collect();
-    let Some(write) = held
+    let Some(write) = known
         .iter()
-        .zip(repo.in_history_of(&held, &tip)?)
-        .find_map(|(write, held)| held.then_some(*write))
+        .zip(repo.in_history_of(&known, &tip)?)
+        .find_map(|(write, in_history)| in_history.then_some(*write))
     else {
         return Ok(None);
     };

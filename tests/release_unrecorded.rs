@@ -4415,3 +4415,151 @@ fn an_include_over_a_release_forked_inside_a_recorded_write_keeps_its_one_head_r
     );
     assert_eq!(ledger_entries(&home), before);
 }
+
+#[test]
+fn a_parent_labelled_as_a_carrier_is_enough_to_list_the_candidates_above_it() {
+    // Given: P, a commit on the trunk; A on P and B on A, each tagged; T on
+    // B, published. W, a merge of P and the first cut, on another line. The
+    // ledger holds one event: it records W and lists P with the carrier
+    // label, so P is an earlier write of integration that no event records
+    // as a write, and W is not in T's history.
+    let (lab, home, original) = first_cut_pushed();
+    let git = git_in_work(&lab);
+    let trunk = commit_at(&lab, "main@upstream");
+    let tree = git(&["rev-parse", &format!("{}^{{tree}}", original.as_str())]);
+    let carrier = commit_tree(&git, &tree, &[trunk.as_str()], "older published carrier");
+    let a = commit_tree(&git, &tree, &[carrier.as_str()], "unrecorded release a");
+    let b = commit_tree(&git, &tree, &[a.as_str()], "unrecorded release b");
+    let tip = commit_tree(&git, &tree, &[b.as_str()], "unrecorded release tip");
+    let w = commit_tree(
+        &git,
+        &tree,
+        &[carrier.as_str(), original.as_str()],
+        "adopted on another line",
+    );
+    git(&["update-ref", "refs/heads/other-line", w.as_str()]);
+    git(&["update-ref", "refs/tags/older-release-a", a.as_str()]);
+    git(&["update-ref", "refs/tags/older-release-b", b.as_str()]);
+    publish_made_with_git(&lab, &tip);
+    let mut event = newest_event(&home, FIXED);
+    event.text = format!(
+        "edited {FIXED} as {} with 2 parent(s): adopted: a resolution",
+        w.short()
+    );
+    event.evidence = vec![w.as_str().to_owned(), original.as_str().to_owned()];
+    event.parents = vec![
+        knives::ledger::RecordedParent {
+            commit: original.as_str().to_owned(),
+            branches: vec!["feat/alpha".to_owned()],
+        },
+        knives::ledger::RecordedParent {
+            commit: carrier.as_str().to_owned(),
+            branches: vec![knives::release_model::carrier_label(FIXED)],
+        },
+    ];
+    let ledger = knives::ledger::Ledger::at(lab::ledger_path(home.path()));
+    let records = ledger.entry_reads().expect("fixture records");
+    assert_eq!(records.len(), 1, "fixture: the first cut's event alone");
+    std::fs::remove_file(&records[0].0).expect("remove the first cut's event");
+    ledger
+        .append(&event)
+        .expect("install the event that labels P");
+    {
+        let opened = Repo::open(&lab.work).expect("open the work checkout");
+        let installed = ledger_entries(&home);
+        let writes =
+            knives::release_model::EarlierWrites::read(&opened, FIXED, &installed, Some(&tip))
+                .expect("read the earlier writes");
+        assert_eq!(
+            writes.commits(),
+            std::slice::from_ref(&w),
+            "fixture: W is the one held"
+        );
+        assert_eq!(
+            writes.carriers(std::slice::from_ref(&carrier)),
+            std::slice::from_ref(&carrier),
+            "fixture: P is an earlier write by its label"
+        );
+        let known: Vec<&CommitId> = writes.known().collect();
+        assert_eq!(
+            opened
+                .in_history_of(&known, &tip)
+                .expect("read T's history"),
+            [false, true],
+            "fixture: P is in T's history and W is not"
+        );
+    }
+    lab.branch("feat/x", "x.txt", "x\n");
+    let before = ledger_entries(&home);
+
+    // When: a member is included.
+    let included = knives_release(&lab, &home, &["include", "feat/x"]);
+
+    // Then: it is refused and writes nothing, and it lists A, B and T as
+    // candidates, oldest first, with P the earlier write in T's history.
+    let listed = [
+        (&a, mark(Named::Tag("older-release-a"))),
+        (&b, mark(Named::Tag("older-release-b"))),
+        (&tip, UNNAMED.to_owned()),
+    ];
+    let expected = candidates_named((&tip, "2", &carrier), &listed);
+    assert_eq!(
+        include_refused(&included),
+        [format!(
+            "demo: include refused, nothing written: {}; {expected}",
+            several_heads_refusal(&tip)
+        )],
+        "{}",
+        text(&included)
+    );
+    assert_eq!(ledger_entries(&home), before);
+}
+
+#[test]
+fn a_run_of_unnamed_commits_lists_the_oldest_twenty_and_counts_the_rest() {
+    // Given: W, the first cut, recorded; a run of 25 commits, each on the
+    // one before it and the first on W, none named by a tag or a note; and
+    // T, the last of them, published.
+    let (lab, home, write) = first_cut_pushed();
+    let git = git_in_work(&lab);
+    let tree = git(&["rev-parse", &format!("{}^{{tree}}", write.as_str())]);
+    let mut run: Vec<CommitId> = Vec::new();
+    for number in 1..=25 {
+        let prior = run.last().unwrap_or(&write).as_str().to_owned();
+        run.push(commit_tree(
+            &git,
+            &tree,
+            &[prior.as_str()],
+            &format!("unnamed {number}"),
+        ));
+    }
+    let Some(tip) = run.last() else {
+        panic!("fixture: 25 commits");
+    };
+    publish_made_with_git(&lab, tip);
+    lab.branch("feat/x", "x.txt", "x\n");
+    let before = ledger_entries(&home);
+
+    // When: a member is included.
+    let included = knives_release(&lab, &home, &["include", "feat/x"]);
+
+    // Then: it is refused and writes nothing. It counts the 24 commits below
+    // T and lists the oldest 20 of them, by id, oldest first, then T, and
+    // says the other 4 are left out.
+    let listed: Vec<(&CommitId, String)> = run[..20]
+        .iter()
+        .chain(std::iter::once(tip))
+        .map(|commit| (commit, UNNAMED.to_owned()))
+        .collect();
+    let expected = candidates_cut_short((tip, "24", &write), &listed, Some((4, 0)));
+    assert_eq!(
+        include_refused(&included),
+        [format!(
+            "demo: include refused, nothing written: {}; {expected}",
+            several_heads_refusal(tip)
+        )],
+        "{}",
+        text(&included)
+    );
+    assert_eq!(ledger_entries(&home), before);
+}
