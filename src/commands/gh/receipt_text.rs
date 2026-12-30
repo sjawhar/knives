@@ -1,5 +1,6 @@
 //! Text kept in a receipt is separate from the streams returned to the caller.
 
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use regex::{Match, Regex};
@@ -16,7 +17,9 @@ static CREDENTIALS: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
         r#"(?ix)
         (?:gh[pousr]_|github_pat_)[a-z0-9_.~%-]*
-        | (?:\b(?:basic|bearer|token|access_token)(?:["']?\s*[=:]\s*|\s+))+
+        | (?:\b(?:basic|bearer|token|access_token)(?:["']?\s*[=:]\s*|\s+)
+           | \b(?:[a-z0-9_-]*[-_](?:secret|token)|password|passwd|private[-_]key
+                |authorization|cookie|api[-_]?key)["']?\s*[=:]\s*)+
           (?:"(?:\\[\s\S]|[^"\\])*(?:"|\\?\z)
            | '(?:\\[\s\S]|[^'\\])*(?:'|\\?\z)
            | [^\s"'<>`,;)\]}]+)
@@ -64,17 +67,23 @@ pub(super) fn scrub(text: &str, args: &[String], truncated: bool) -> String {
     }
     if text.contains('%') {
         let (decoded, original_offsets) = decode_ascii_escapes(text);
-        for range in credential_runs(&decoded, credentials, wrapped, evidence) {
+        let mut mark_decoded = |range: Range<usize>, state| {
             if let Some((&start, &end)) = original_offsets
                 .get(range.start)
                 .zip(original_offsets.get(range.end))
             {
-                mark(&mut visibility, start..end, Visibility::Redact);
+                mark(&mut visibility, start..end, state);
             }
+        };
+        for range in credential_runs(&decoded, credentials, wrapped, evidence) {
+            mark_decoded(range, Visibility::Redact);
+        }
+        for found in urls.find_iter(&decoded) {
+            mark_url(found, &mut mark_decoded);
         }
     }
     for found in urls.find_iter(text) {
-        mark_url(found, &mut visibility);
+        mark_url(found, |range, state| mark(&mut visibility, range, state));
     }
     let mut output = String::with_capacity(text.len());
     let mut redacting = false;
@@ -136,8 +145,8 @@ fn credential_runs<'a>(
     })
 }
 
-/// Match credentials after URL decoding while marking their bytes in the original text.
-fn decode_ascii_escapes(text: &str) -> (String, Vec<usize>) {
+/// Decode ASCII percent escapes and map each decoded byte boundary to the original.
+pub(super) fn decode_ascii_escapes(text: &str) -> (String, Vec<usize>) {
     let mut decoded = String::with_capacity(text.len());
     let mut original_offsets = Vec::with_capacity(text.len() + 1);
     original_offsets.push(0);
@@ -166,13 +175,12 @@ fn mark(visibility: &mut [Visibility], range: std::ops::Range<usize>, state: Vis
     }
 }
 
-fn mark_url(url: Match<'_>, visibility: &mut [Visibility]) {
+fn mark_url(url: Match<'_>, mut mark: impl FnMut(Range<usize>, Visibility)) {
     let raw = url
         .as_str()
         .trim_end_matches([')', ']', '}', ',', ';', '.', '\'']);
     let address = raw.split(['?', '#']).next().unwrap_or_default();
     mark(
-        visibility,
         url.start() + address.len()..url.start() + raw.len(),
         Visibility::Remove,
     );
@@ -180,17 +188,13 @@ fn mark_url(url: Match<'_>, visibility: &mut [Visibility]) {
         return;
     };
     if after_scheme.contains("://") {
-        mark(
-            visibility,
-            url.start()..url.start() + address.len(),
-            Visibility::Redact,
-        );
+        mark(url.start()..url.start() + address.len(), Visibility::Redact);
         return;
     }
     let authority = after_scheme.split('/').next().unwrap_or_default();
     if let Some(at) = authority.rfind('@') {
         let start = url.start() + scheme.len() + 2;
-        mark(visibility, start..start + at + 1, Visibility::Remove);
+        mark(start..start + at + 1, Visibility::Remove);
     }
 }
 

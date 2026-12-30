@@ -34,7 +34,9 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::api_response::{JSON_PARSE_MAX, ResponseHead};
-use super::receipt_text::{DIAGNOSTIC_MAX, body_fields, graphql_rate_limited, scrub};
+use super::receipt_text::{
+    DIAGNOSTIC_MAX, body_fields, decode_ascii_escapes, graphql_rate_limited, scrub,
+};
 
 /// The variable that names the directory the records go to, ahead of the
 /// default ([`log_dir`]).
@@ -125,9 +127,22 @@ struct Record<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     response_body_bytes: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    rate_limit_headers: Option<&'a std::collections::BTreeMap<&'static str, String>>,
+    rate_limit_headers: Option<RateLimitHeaders<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rate_limit_resource: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_headers_unavailable_reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_headers_truncated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     refusal_stderr: Option<&'a str>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum RateLimitHeaders<'a> {
+    Captured(&'a std::collections::BTreeMap<&'static str, String>),
+    Unavailable,
 }
 
 /// What a call's record holds until it is written.
@@ -142,6 +157,7 @@ struct Pending {
     http_status: Option<u16>,
     response: Option<Response>,
     refusal_stderr: Option<String>,
+    refusal_is_graphql_diagnostic: bool,
 }
 
 #[derive(Debug)]
@@ -267,6 +283,7 @@ impl Call {
             http_status: None,
             response: None,
             refusal_stderr: None,
+            refusal_is_graphql_diagnostic: false,
         })));
         if watch_signals {
             record_on_signal(Arc::clone(&pending), Arc::clone(&signalled));
@@ -336,6 +353,8 @@ impl Call {
                     || pending.http_status.is_none() && status.is_some())
             {
                 pending.refusal = Some(refusal);
+                pending.refusal_is_graphql_diagnostic = diagnostic.is_some()
+                    && (message.starts_with("GraphQL: ") || message.contains(": GraphQL: "));
                 if let Some(diagnostic) = diagnostic {
                     pending.refusal_stderr = Some(diagnostic);
                 }
@@ -517,6 +536,11 @@ impl Pending {
         let api = command.as_deref() == Some("api");
         let failed = exit_code != 0;
         let response = self.response.as_ref().filter(|_| failed);
+        let typed_graphql = failed
+            && !api
+            && response.is_none()
+            && self.http_status.is_none()
+            && self.refusal_is_graphql_diagnostic;
         let record = Record {
             time: self.started.to_string(),
             session_id: session_id(),
@@ -546,7 +570,14 @@ impl Pending {
             response_body_bytes: response
                 .filter(|response| response.body.is_none())
                 .map(|response| response.body_bytes),
-            rate_limit_headers: response.map(|response| &response.head.rate_limit_headers),
+            rate_limit_headers: response
+                .map(|response| RateLimitHeaders::Captured(&response.head.rate_limit_headers))
+                .or_else(|| typed_graphql.then_some(RateLimitHeaders::Unavailable)),
+            rate_limit_resource: typed_graphql.then_some("graphql"),
+            response_headers_unavailable_reason: typed_graphql
+                .then_some("gh typed command exposes no response headers"),
+            response_headers_truncated: response
+                .and_then(|response| response.head.truncated.then_some(true)),
             refusal_stderr: self.refusal_stderr.as_deref().filter(|_| failed),
         };
         let Ok(mut line) = serde_json::to_vec(&record) else {
@@ -846,7 +877,10 @@ const TOKEN_PREFIXES: &[&str] = &["ghs_", "gho_", "ghu_", "ghr_", "ghp_", "githu
 /// search's terms) and anything holding a GitHub token's prefix.
 fn kept(word: &str) -> Option<Cow<'_, str>> {
     let free_text = word.chars().any(|c| c.is_whitespace() || c.is_control());
-    let token = TOKEN_PREFIXES.iter().any(|prefix| word.contains(prefix));
+    let decoded = word.contains('%').then(|| decode_ascii_escapes(word).0);
+    let token = TOKEN_PREFIXES
+        .iter()
+        .any(|prefix| decoded.as_deref().unwrap_or(word).contains(prefix));
     (!free_text && !token).then(|| clean(word))
 }
 

@@ -748,7 +748,12 @@ fn api_refusal_receipt(
     } else {
         body.to_owned()
     };
-    assert_eq!(output.stdout, expected_stdout.as_bytes(), "{args:?}");
+    assert!(
+        output.stdout == expected_stdout.as_bytes(),
+        "stdout for {args:?}: expected {} bytes, got {}",
+        expected_stdout.len(),
+        output.stdout.len()
+    );
     let mut found = records(&log);
     assert_eq!(found.len(), 1, "{found:?}");
     found.pop().expect("one stored receipt").1
@@ -815,6 +820,7 @@ fn refused_responses_can_be_classified_after_reading_the_receipt() {
             "x-ratelimit-used": if remaining == "0" { "15000" } else { "5729" },
             "x-ratelimit-reset": "1798592400",
             "x-ratelimit-resource": resource,
+            "x-github-request-id": "ABCD:4321:6789",
         });
         if let Some(retry) = retry {
             headers["retry-after"] = retry.into();
@@ -851,6 +857,128 @@ fn refused_responses_can_be_classified_after_reading_the_receipt() {
         assert_eq!(response_limit(&receipt), None, "headerless {class} control");
     }
     assert!(unknown.is_empty(), "unclassified refusals: {unknown:#?}");
+}
+
+#[test]
+fn oversized_response_headers_keep_stdout_and_mark_the_receipt() {
+    let body = format!(
+        "{:113}",
+        r#"{"message":"API rate limit exceeded for installation ID 170684165."}"#
+    );
+    assert_eq!(body.len(), 113);
+    let headers = serde_json::json!({
+        "X-GitHub-Request-Id": "ABCD:4321:6789",
+        "X-Padding": "x".repeat(66_000),
+        "X-RateLimit-Remaining": "0",
+    });
+    for args in [
+        &["api", "repos/acme/widgets"][..],
+        &["api", "repos/acme/widgets", "--include"],
+    ] {
+        let receipt = api_refusal_receipt(
+            args,
+            ApiRefusal {
+                status: 403,
+                body: &body,
+                stderr: "gh: API rate limit exceeded (HTTP 403)\n",
+            },
+            &headers,
+        );
+        assert_eq!(receipt["response_headers_truncated"], true);
+        assert_eq!(receipt["http_status"], 403);
+        assert_eq!(receipt["refusal"], "primary");
+        assert_eq!(
+            receipt["rate_limit_headers"],
+            serde_json::json!({"x-github-request-id": "ABCD:4321:6789"})
+        );
+        let saved: serde_json::Value =
+            serde_json::from_str(receipt["response_body"].as_str().expect("stored JSON"))
+                .expect("valid stored JSON");
+        assert_eq!(
+            saved["message"],
+            "API rate limit exceeded for installation ID 170684165."
+        );
+    }
+}
+
+#[test]
+fn refusal_receipts_keep_no_secret_fields_or_encoded_url_userinfo() {
+    let evidence = "API rate limit exceeded for installation ID 170684165.";
+    let secrets = [
+        ("client_secret", "SyntheticOAuthValue"),
+        ("fixture_secret", "SyntheticCustomSecret"),
+        ("fixture_token", "SyntheticCustomToken"),
+        ("password", "SyntheticPassword"),
+        ("passwd", "SyntheticPasswd"),
+        ("private_key", "SyntheticPrivateKey"),
+        ("refresh_token", "SyntheticRefreshToken"),
+        ("id_token", "SyntheticIdentityToken"),
+        ("authorization", "SyntheticAuthorization"),
+        ("cookie", "SyntheticCookie"),
+        ("api_key", "SyntheticApiKey"),
+        ("apikey", "SyntheticCompactApiKey"),
+    ];
+    let mut message = evidence.to_owned();
+    for (key, value) in secrets {
+        use std::fmt::Write as _;
+        write!(message, r#" {{"{key}":"{value}"}}"#).expect("nested JSON fixture");
+    }
+    message.push_str(
+        " https%3A%2F%2Ffixture%3ASyntheticEncodedUserInfo%40forge.example%2Flimit?signature%3DSyntheticEncodedQuery",
+    );
+    let body = serde_json::json!({"message": message}).to_string();
+    let stderr = format!("gh: {message} (HTTP 403)\n");
+    let receipt = api_refusal_receipt(
+        &["api", "repos/acme/widgets"],
+        ApiRefusal {
+            status: 403,
+            body: &body,
+            stderr: &stderr,
+        },
+        &serde_json::json!({}),
+    );
+    let mut leaked = Vec::new();
+    for field in ["response_body", "refusal_stderr"] {
+        let saved = receipt[field].as_str().expect("stored diagnostic");
+        assert!(saved.contains(evidence), "lost rate evidence in {field}");
+        assert!(saved.contains("forge.example"), "lost host in {field}");
+        for (key, value) in secrets {
+            if saved.contains(value) {
+                leaked.push((field, key));
+            }
+        }
+        if saved.contains("SyntheticEncodedUserInfo") {
+            leaked.push((field, "encoded URL userinfo"));
+        }
+        if saved.contains("SyntheticEncodedQuery") {
+            leaked.push((field, "encoded URL query"));
+        }
+    }
+    assert!(
+        leaked.is_empty(),
+        "receipt leaked synthetic fields: {leaked:?}"
+    );
+}
+
+#[test]
+fn a_percent_encoded_token_in_an_api_endpoint_is_never_recorded() {
+    let receipt = api_refusal_receipt(
+        &["api", "repos/acme/widgets/ghp%5FSyntheticPath"],
+        ApiRefusal {
+            status: 403,
+            body: r#"{"message":"API rate limit exceeded."}"#,
+            stderr: "gh: API rate limit exceeded (HTTP 403)\n",
+        },
+        &serde_json::json!({}),
+    );
+    assert_eq!(receipt["command"], "api");
+    assert_eq!(receipt["refusal"], "primary");
+    assert!(
+        !receipt.to_string().contains("SyntheticPath"),
+        "receipt kept an encoded token from the endpoint"
+    );
+    assert_eq!(receipt["path"], serde_json::Value::Null);
+    assert_eq!(receipt["args"], serde_json::json!([]));
 }
 
 #[test]
@@ -903,7 +1031,19 @@ fn statusless_graphql_refusals_keep_the_named_limit() {
         }
         assert_eq!(receipt["http_status"], serde_json::Value::Null);
         assert_eq!(receipt["refusal_stderr"], line.trim_end());
-        assert!(receipt.get("rate_limit_headers").is_none());
+        assert_eq!(receipt["rate_limit_resource"], "graphql", "typed resource");
+        assert_eq!(
+            receipt.get("rate_limit_headers"),
+            Some(&serde_json::Value::Null)
+        );
+        assert_eq!(
+            receipt["response_headers_unavailable_reason"],
+            "gh typed command exposes no response headers"
+        );
+        assert_eq!(receipt["profile"], "agent");
+        assert_eq!(receipt["owner"], "acme");
+        assert_eq!(receipt["token"], "installation");
+        assert!(!receipt.to_string().contains(TOKEN));
     }
     assert!(
         mismatches.is_empty(),

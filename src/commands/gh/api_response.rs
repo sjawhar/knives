@@ -13,21 +13,22 @@ const RATE_LIMIT_HEADERS: &[&str] = &[
     "x-ratelimit-reset",
     "x-ratelimit-resource",
     "retry-after",
+    "x-github-request-id",
 ];
 
 #[derive(Debug)]
 pub(super) struct ResponseHead {
     pub(super) status: u16,
     pub(super) rate_limit_headers: BTreeMap<&'static str, String>,
+    pub(super) truncated: bool,
 }
 
-/// Read just the status and headers. Return the consumed bytes even when
-/// they were no response prefix, so a caller relaying stdout can copy them.
+/// Read up to the header capture limit and parse only complete lines.
+/// Return the prefix even when it must be relayed as ordinary stdout.
 fn read_head(input: &mut impl BufRead) -> (Vec<u8>, Option<ResponseHead>) {
     let mut input = input.take(HEADER_MAX);
     let mut raw = Vec::new();
     let mut head = None;
-    let mut complete = false;
     loop {
         let start = raw.len();
         if !input
@@ -37,17 +38,20 @@ fn read_head(input: &mut impl BufRead) -> (Vec<u8>, Option<ResponseHead>) {
             break;
         }
         let line = raw.get(start..).unwrap_or_default();
+        if !line.ends_with(b"\n") {
+            break;
+        }
         if start == 0 {
             head = response_status(line).map(|status| ResponseHead {
                 status,
                 rate_limit_headers: BTreeMap::new(),
+                truncated: false,
             });
             if head.is_none() {
                 break;
             }
         } else if matches!(line, b"\n" | b"\r\n") {
-            complete = true;
-            break;
+            return (raw, head);
         } else if let Some(head) = &mut head {
             let text = String::from_utf8_lossy(line);
             if let Some((name, value)) = text.split_once(':')
@@ -60,7 +64,37 @@ fn read_head(input: &mut impl BufRead) -> (Vec<u8>, Option<ResponseHead>) {
             }
         }
     }
-    (raw, head.filter(|_| complete))
+    let truncated = head.filter(|_| input.limit() == 0).map(|mut head| {
+        head.truncated = true;
+        head
+    });
+    (raw, truncated)
+}
+
+/// Consume the rest of an oversized header block without buffering it.
+/// The blank line can straddle the capture limit or a buffer boundary.
+fn drain_head(input: &mut impl BufRead, prefix: &[u8], mut forward: impl FnMut(&[u8])) -> bool {
+    let mut line_start = prefix.ends_with(b"\n");
+    let mut after_cr = prefix.ends_with(b"\n\r");
+    loop {
+        let buffer = match input.fill_buf() {
+            Ok(buffer) if !buffer.is_empty() => buffer,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            _ => return false,
+        };
+        let blank = buffer.iter().position(|&byte| {
+            let blank = byte == b'\n' && (line_start || after_cr);
+            after_cr = line_start && byte == b'\r';
+            line_start = byte == b'\n';
+            blank
+        });
+        let length = blank.map_or(buffer.len(), |end| end + 1);
+        forward(buffer.get(..length).unwrap_or_default());
+        input.consume(length);
+        if blank.is_some() {
+            return true;
+        }
+    }
 }
 
 fn response_status(line: &[u8]) -> Option<u16> {
@@ -92,6 +126,13 @@ pub(super) fn relay(
     } else {
         Ok(())
     };
+    if head.as_ref().is_some_and(|head| head.truncated) {
+        drain_head(&mut input, &raw, |chunk| {
+            if include && written.is_ok() {
+                written = output.write_all(chunk);
+            }
+        });
+    }
     let mut body = Vec::new();
     let mut body_bytes = 0_usize;
     let mut buffer = [0_u8; 8192];
@@ -121,9 +162,13 @@ pub(super) fn relay(
 /// The body in the forge's captured stdout. A gh shim or test fixture with
 /// no response prefix can still supply the plain output.
 pub(super) fn strip_head(stdout: &mut Vec<u8>) -> Option<ResponseHead> {
-    let (raw, head) = read_head(&mut stdout.as_slice());
-    if head.is_some() {
-        stdout.drain(..raw.len());
+    let mut input = stdout.as_slice();
+    let (raw, head) = read_head(&mut input);
+    let head = head?;
+    if head.truncated && !drain_head(&mut input, &raw, |_| {}) {
+        return None;
     }
-    head
+    let consumed = stdout.len() - input.len();
+    stdout.drain(..consumed);
+    Some(head)
 }
