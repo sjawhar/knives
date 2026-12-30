@@ -20,10 +20,18 @@ pub struct Line {
 thread_local! {
     /// Nested holds belong to this command's thread, never another writer.
     static HOLDS: RefCell<Vec<Vec<Line>>> = const { RefCell::new(Vec::new()) };
+    /// Whether a [`HumanToStderr`] guard sends this thread's stdout lines to
+    /// stderr.
+    static HUMAN_TO_STDERR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Print a line, or save it in the innermost active hold.
+/// Print a line, or save it in the innermost active hold. A stdout line goes
+/// to stderr while a [`HumanToStderr`] guard lives.
 pub fn say(stream: Stream, text: String) {
+    let stream = match stream {
+        Stream::Out if HUMAN_TO_STDERR.get() => Stream::Err,
+        stream => stream,
+    };
     let line = Line { stream, text };
     HOLDS.with_borrow_mut(|holds| {
         if let Some(held) = holds.last_mut() {
@@ -35,6 +43,30 @@ pub fn say(stream: Stream, text: String) {
             }
         }
     });
+}
+
+/// While it lives, every line [`say`] would print on stdout goes to stderr:
+/// for a command whose stdout holds one machine-readable object, which it
+/// prints itself, past [`say`] ([`human_to_stderr`]).
+#[must_use]
+#[derive(Debug)]
+pub struct HumanToStderr {
+    /// Whether stdout lines went to stderr before this guard, which its drop
+    /// restores.
+    before: bool,
+}
+
+/// Send this thread's stdout lines to stderr until the guard drops.
+pub fn human_to_stderr() -> HumanToStderr {
+    HumanToStderr {
+        before: HUMAN_TO_STDERR.replace(true),
+    }
+}
+
+impl Drop for HumanToStderr {
+    fn drop(&mut self) {
+        HUMAN_TO_STDERR.set(self.before);
+    }
 }
 
 /// A scoped output hold. Unconsumed lines are emitted on drop, so an error
