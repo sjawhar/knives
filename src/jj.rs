@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use futures_core::Stream as _;
 use jj_lib::backend::{
-    BackendError, BackendResult, CommitId as JjCommitId, CopyId, FileId, MergedTreeValue,
-    MergedTreeValueExt as _, TreeValue,
+    Backend as _, BackendError, BackendResult, CommitId as JjCommitId, CopyId, FileId,
+    MergedTreeValue, MergedTreeValueExt as _, TreeValue,
 };
 use jj_lib::config::{ConfigLayer, ConfigResolutionContext, ConfigSource, StackedConfig};
 use jj_lib::conflict_labels::ConflictLabels;
@@ -728,10 +728,13 @@ impl Staged {
                 .map_err(|error| staging_error(&error))?
                 .leave_unpublished()
         };
+        // A preview's commits are read through `head`'s store, so through the
+        // backend `head` found its parents flag for.
         Ok(Repo {
             repo,
             path: self.path.clone(),
             concealed: None,
+            rewritten_parents: head.rewritten_parents,
         })
     }
 }
@@ -938,6 +941,12 @@ pub struct Repo {
     /// The hidden commit this reading takes for one the repository does not
     /// hold ([`Self::concealing`]); `None` for every other reading.
     concealed: Option<JjCommitId>,
+    /// Whether jj-lib's git backend may read a commit of this reading with
+    /// other parents than the index holds for it, through shallow roots or
+    /// replace refs, as found when this reading loaded
+    /// ([`backend_may_rewrite_parents`]). [`Self::change_ids_between`] then
+    /// walks the commits rather than read the index.
+    rewritten_parents: bool,
 }
 
 /// Working-copy moves for the requested workspaces and the walk's coverage.
@@ -1680,29 +1689,35 @@ impl Repo {
             detail,
         };
         let loader = Self::loader(path, signing)?;
+        let shallow = git_lists_shallow_roots(loader.store());
         let operation = at
             .cloned()
             .map_or_else(|| Self::head_operation(path, &loader), Ok)
             .map_err(|error| native_open_error(&path.display(), &error, loader.store()))?;
         let repo =
             block_on(loader.load_at(&operation)).map_err(|error| open_error(error.to_string()))?;
+        let rewritten_parents = backend_may_rewrite_parents(&repo, shallow);
         Ok(Self {
             repo,
             path: path.to_owned(),
             concealed: None,
+            rewritten_parents,
         })
     }
 
     /// Load an unpublished or historical operation by id with one loader.
     fn load_operation(path: &Path, signing: Signing, id: &OperationId) -> Result<Self, JjError> {
         let loader = Self::loader(path, signing)?;
+        let shallow = git_lists_shallow_roots(loader.store());
         let operation =
             block_on(loader.load_operation(id)).map_err(|error| staging_error(&error))?;
         let repo = block_on(loader.load_at(&operation)).map_err(|error| staging_error(&error))?;
+        let rewritten_parents = backend_may_rewrite_parents(&repo, shallow);
         Ok(Self {
             repo,
             path: path.to_owned(),
             concealed: None,
+            rewritten_parents,
         })
     }
 
@@ -4694,24 +4709,27 @@ impl Repo {
         base: &CommitId,
         tip: &CommitId,
     ) -> Result<BTreeSet<ChangeId>, JjError> {
-        // The index holds each commit's change id, so the range's change ids
-        // need no commit read. Reading them through `commits_between` decoded
-        // every commit of the range twice (the store caches only the last 100
-        // commits it read); a release cut asks this for each local branch
-        // against each trunk position, and in a profile of one on a fork that
-        // decoding was a third of the main thread's samples. The walk the
-        // range would take reaches exactly the range: a commit of `base..tip`
-        // reaches `tip` only through commits that are in it too.
+        // The index holds each commit's change id, so the change ids of the
+        // range's interior commits need no commit read; only `base` and `tip`
+        // still resolve through `Self::commit`, which reads each from the
+        // store and decodes it on a cache miss. Reading the range through
+        // `commits_between` decoded every commit of it twice (the store caches
+        // only the last 100 commits it read); a release cut asks this for each
+        // local branch against each trunk position, and in a profile of one on
+        // a fork that decoding was a third of the main thread's samples. The
+        // walk the range would take reaches exactly the range: a commit of
+        // `base..tip` reaches `tip` only through commits that are in it too.
         //
         // That holds while the index and the commits agree on each commit's
-        // parents. In a shallow git repository they need not: jj-lib reads a
-        // shallow root with the root commit as its only parent, while the
-        // index keeps the parents it recorded if it saw the history whole,
-        // before a `git fetch --depth` cut it. The walk stops at the shallow
-        // root and the index does not, so where git lists shallow roots the
-        // range is walked through its commits as before.
+        // parents. jj-lib's git backend can read a commit with other parents
+        // than the index recorded for it: a shallow root with the root commit
+        // as its only parent, after a `git fetch --depth` cut a history the
+        // index saw whole, and a commit a `refs/replace/` ref names with its
+        // replacement's parents. Where this reading's backend may do either
+        // (`Self::rewritten_parents`), the range is walked through its commits
+        // as before.
         let base = self.commit(base.as_str())?.id().clone();
-        if self.may_list_shallow_roots() {
+        if self.rewritten_parents {
             return Ok(self
                 .commits_between(std::slice::from_ref(&base), tip)?
                 .iter()
@@ -4731,23 +4749,6 @@ impl Repo {
                     .map_err(revision_error)
             })
             .collect()
-    }
-
-    /// Whether git may list shallow roots for this repository: commits jj-lib
-    /// reads with the root commit as their only parent, whatever parents the
-    /// index recorded for them. This reads the list jj-lib's git backend
-    /// reads, and a list git cannot read counts as one. A repository on
-    /// another backend has none.
-    fn may_list_shallow_roots(&self) -> bool {
-        self.repo
-            .store()
-            .backend_impl::<GitBackend>()
-            .is_some_and(|backend| {
-                !backend
-                    .git_repo()
-                    .shallow_commits()
-                    .is_ok_and(|roots| roots.is_none())
-            })
     }
 
     fn commit(&self, revision: &str) -> Result<jj_lib::commit::Commit, JjError> {
@@ -5728,6 +5729,53 @@ fn store_error(error: &jj_lib::backend::BackendError) -> JjError {
 
 fn native_store_error(error: &BackendError, store: &jj_lib::store::Store) -> JjError {
     native_open_error(&"commit store", error, store)
+}
+
+/// Whether git lists shallow roots for `store`'s repository now, or cannot
+/// read its list, as gix reads it for jj-lib's git backend. A repository on
+/// another backend lists none.
+fn git_lists_shallow_roots(store: &jj_lib::store::Store) -> bool {
+    store.backend_impl::<GitBackend>().is_some_and(|backend| {
+        !backend
+            .git_repo()
+            .shallow_commits()
+            .is_ok_and(|roots| roots.is_none())
+    })
+}
+
+/// Whether jj-lib's git backend for `repo` may read a commit with other
+/// parents than `repo`'s index recorded for it ([`Repo::change_ids_between`]),
+/// given whether git listed shallow roots before `repo`'s loader read any
+/// commit (`shallow_before`). A repository on another backend reads the
+/// parents its index holds.
+///
+/// The backend applies the replace refs gix found when it opened the
+/// repository, and reads git's shallow roots once, at its first commit read,
+/// and keeps them while the store lives. So this reads one of `repo`'s heads
+/// through the backend, to make that first read happen now if the load did
+/// not, and takes the backend for one that lists shallow roots if git listed
+/// them before or after it. A backend that could not read a head, so that
+/// its list may still be read later, counts as one that rewrites parents.
+fn backend_may_rewrite_parents(repo: &ReadonlyRepo, shallow_before: bool) -> bool {
+    let store = repo.store();
+    let Some(backend) = store.backend_impl::<GitBackend>() else {
+        return false;
+    };
+    let root = store.root_commit_id();
+    let read = repo
+        .view()
+        .heads()
+        .iter()
+        .filter(|head| *head != root)
+        .any(|head| block_on(backend.read_commit(head)).is_ok());
+    let replaced = backend
+        .git_repo()
+        .objects
+        .store_ref()
+        .replacements()
+        .next()
+        .is_some();
+    !read || shallow_before || git_lists_shallow_roots(store) || replaced
 }
 
 fn native_open_error(
@@ -11316,23 +11364,7 @@ mod tests {
         );
         drop(whole);
 
-        let remote = checkout.with_file_name("shallow-source.git");
-        let remote = remote.to_str().expect("UTF-8 remote path");
-        fixture_command("git", checkout, &["init", "--bare", remote]);
-        fixture_command(
-            "git",
-            checkout,
-            &["push", remote, &format!("{b}:refs/heads/tip")],
-        );
-        fixture_command(
-            "git",
-            checkout,
-            &["fetch", "--depth=2", "--no-tags", remote, "refs/heads/tip"],
-        );
-        assert_eq!(
-            fixture_command("git", checkout, &["rev-parse", "--is-shallow-repository"]),
-            "true"
-        );
+        fetch_two_deep(checkout, b);
         fixture_command(
             "git",
             checkout,
@@ -11408,6 +11440,196 @@ mod tests {
                 .change_ids_between(&from, &to)
                 .expect("range around a concealed interior commit"),
             listed
+        );
+    }
+
+    /// The change ids of `from..to` as the walk over the commits reads them:
+    /// through the parents jj-lib's git backend gives each commit.
+    fn walked_change_ids(
+        repo: &super::Repo,
+        from: &CommitId,
+        to: &CommitId,
+    ) -> std::collections::BTreeSet<crate::ids::ChangeId> {
+        let start = repo
+            .commit(from.as_str())
+            .expect("read the range's base")
+            .id()
+            .clone();
+        repo.commits_between(&[start], to)
+            .expect("walk the commits")
+            .iter()
+            .map(|commit| crate::ids::ChangeId::new(commit.change_id().to_string()))
+            .collect()
+    }
+
+    /// Fetches `tip` two commits deep from a new bare repository beside
+    /// `checkout`, so that git lists `tip`'s parent as a shallow root.
+    /// Returns the bare repository's path, to fetch from again.
+    fn fetch_two_deep(checkout: &Path, tip: &str) -> String {
+        let remote = checkout.with_file_name("shallow-source.git");
+        let remote = remote.to_str().expect("UTF-8 remote path").to_owned();
+        fixture_command("git", checkout, &["init", "--bare", &remote]);
+        fixture_command(
+            "git",
+            checkout,
+            &["push", &remote, &format!("{tip}:refs/heads/tip")],
+        );
+        fixture_command(
+            "git",
+            checkout,
+            &["fetch", "--depth=2", "--no-tags", &remote, "refs/heads/tip"],
+        );
+        assert_eq!(
+            fixture_command("git", checkout, &["rev-parse", "--is-shallow-repository"]),
+            "true"
+        );
+        remote
+    }
+
+    #[test]
+    fn a_range_through_a_replace_ref_holds_what_the_commit_walk_reaches() {
+        // jj indexed `base`, `a` and `b`. `git replace a elsewhere` then makes
+        // jj-lib read `a` with `elsewhere`'s parents, the root commit alone,
+        // while the index keeps `base` as `a`'s parent. The walk over the
+        // commits reaches `b` and `a` only; the range must hold the same.
+        let _lock = environment_lock();
+        let fixture = change_ranges_fixture();
+        let ChangeRanges {
+            checkout,
+            base,
+            a,
+            b,
+            elsewhere,
+            ..
+        } = &fixture;
+        let (from, to) = (CommitId::new(elsewhere.as_str()), CommitId::new(b.as_str()));
+        let whole = super::Repo::open(checkout).expect("open before the replace ref");
+        let below = whole.change_id_of(base).expect("change id of base");
+        let complete = whole.change_ids_between(&from, &to).expect("whole range");
+        assert!(
+            complete.len() == 3 && complete.contains(&below),
+            "base, a and b: {complete:?}"
+        );
+        drop(whole);
+
+        fixture_command("git", checkout, &["replace", a, elsewhere]);
+        assert_eq!(
+            fixture_command("git", checkout, &["rev-parse", "--is-shallow-repository"]),
+            "false"
+        );
+        let replaced = super::Repo::open(checkout).expect("open with the replace ref");
+        assert_eq!(
+            replaced.commit(a).expect("read a").parent_ids(),
+            replaced
+                .commit(elsewhere)
+                .expect("read elsewhere")
+                .parent_ids(),
+            "jj-lib must read a with the replacement's parents, or this test proves nothing"
+        );
+        let walked = walked_change_ids(&replaced, &from, &to);
+        assert!(
+            walked.len() == 2 && !walked.contains(&below),
+            "a and b: {walked:?}"
+        );
+        assert_eq!(
+            replaced
+                .change_ids_between(&from, &to)
+                .expect("range through the replace ref"),
+            walked
+        );
+    }
+
+    #[test]
+    fn a_range_read_after_git_deepens_the_history_holds_what_the_open_reading_walks() {
+        // jj-lib's git backend reads git's shallow roots once and keeps them.
+        // With `a` a shallow root when this reading opened, a later
+        // `git fetch --unshallow` changes git's list and not the reading's:
+        // the reading's walk still stops at `a`, and so must its range. A
+        // reading opened after the fetch reads the whole history in both.
+        use jj_lib::repo::Repo as _;
+
+        let _lock = environment_lock();
+        let fixture = change_ranges_fixture();
+        let ChangeRanges {
+            checkout,
+            base,
+            a,
+            b,
+            elsewhere,
+            ..
+        } = &fixture;
+        let (from, to) = (CommitId::new(elsewhere.as_str()), CommitId::new(b.as_str()));
+        let remote = fetch_two_deep(checkout, b);
+        let held = super::Repo::open(checkout).expect("open the shallow history");
+        let below = held.change_id_of(base).expect("change id of base");
+        assert_eq!(
+            held.commit(a).expect("read a").parent_ids(),
+            [held.repo.store().root_commit_id().clone()],
+            "jj-lib must read a as a shallow root, or this test proves nothing"
+        );
+
+        fixture_command(
+            "git",
+            checkout,
+            &[
+                "fetch",
+                "--unshallow",
+                "--no-tags",
+                &remote,
+                "refs/heads/tip",
+            ],
+        );
+        assert_eq!(
+            fixture_command("git", checkout, &["rev-parse", "--is-shallow-repository"]),
+            "false"
+        );
+        let walked = walked_change_ids(&held, &from, &to);
+        assert!(
+            walked.len() == 2 && !walked.contains(&below),
+            "a and b: {walked:?}"
+        );
+        assert_eq!(
+            held.change_ids_between(&from, &to)
+                .expect("range in the held reading"),
+            walked
+        );
+        let reopened = super::Repo::open(checkout).expect("open the whole history");
+        let whole = walked_change_ids(&reopened, &from, &to);
+        assert!(
+            whole.len() == 3 && whole.contains(&below),
+            "base, a and b: {whole:?}"
+        );
+        assert_eq!(
+            reopened
+                .change_ids_between(&from, &to)
+                .expect("range in the new reading"),
+            whole
+        );
+    }
+
+    #[test]
+    fn a_range_read_after_git_shortens_the_history_holds_what_the_open_reading_walks() {
+        // The other way round: this reading opened on the whole history, and
+        // then, before it read a commit, a `git fetch --depth=2` made `a` a
+        // shallow root. Whichever list of shallow roots the reading's backend
+        // took, the reading's range must hold what its walk reaches.
+        let _lock = environment_lock();
+        let fixture = change_ranges_fixture();
+        let ChangeRanges {
+            checkout,
+            b,
+            elsewhere,
+            ..
+        } = &fixture;
+        let (from, to) = (CommitId::new(elsewhere.as_str()), CommitId::new(b.as_str()));
+        let held = super::Repo::open(checkout).expect("open the whole history");
+
+        fetch_two_deep(checkout, b);
+        let walked = walked_change_ids(&held, &from, &to);
+        assert_eq!(
+            held.change_ids_between(&from, &to)
+                .expect("range in the held reading"),
+            walked
         );
     }
 

@@ -534,14 +534,26 @@ fn a_landed_member_that_kept_growing_gets_one_answer_from_plan_include_and_advan
     assert_eq!(parents.len(), before);
 }
 
+/// How the fixture of [`alpha_below_a_later_branch`] leaves git's history of
+/// `feat/elsewhere` after jj indexed it whole.
+#[derive(Clone, Copy, Debug)]
+enum History {
+    /// As jj indexed it.
+    Whole,
+    /// A `git fetch --depth=2` of feat/elsewhere's tip makes the commit below
+    /// the tip a shallow root, with the rebased alpha beyond it.
+    Shallow,
+    /// `git replace` gives the commit below the tip the parents (and the rest)
+    /// of `main@upstream`, so the rebased alpha is no longer below it.
+    Replaced,
+}
+
 /// A published release `integration` that holds alpha's commit from before a
 /// rebase, and a branch `feat/elsewhere` two commits ahead of the rebased
 /// alpha: only alpha's change id, two commits below feat/elsewhere's tip, ties
-/// that branch to the released alpha. With `shallow`, a `git fetch --depth=2`
-/// of feat/elsewhere's tip, after jj indexed the whole history, makes the
-/// commit below the tip a shallow root, with the rebased alpha beyond it.
+/// that branch to the released alpha, until `history` cuts that tie.
 /// Returns the published release's commit, for `cut --at`.
-fn alpha_below_a_later_branch(shallow: bool) -> (Lab, tempfile::TempDir, CommitId) {
+fn alpha_below_a_later_branch(history: History) -> (Lab, tempfile::TempDir, CommitId) {
     let lab = Lab::new();
     lab.branch("feat/alpha", "alpha.txt", "alpha\n");
     lab.branch("feat/beta", "beta.txt", "beta\n");
@@ -593,23 +605,34 @@ fn alpha_below_a_later_branch(shallow: bool) -> (Lab, tempfile::TempDir, CommitI
     lab.push_branch("integration");
     lab.fetch_work();
     let at = commit_at(&lab, "integration@origin");
-    if shallow {
-        let tip = commit_at(&lab, "feat/elsewhere");
-        let remote = lab.temp_path().join("shallow-source.git");
-        lab::git_bare_repository(&remote);
-        let remote = remote.to_str().expect("UTF-8 remote path");
-        lab::git_output(
-            lab.work_path(),
-            ["push", remote, &format!("{tip}:refs/heads/tip")],
-        );
-        lab::git_output(
-            lab.work_path(),
-            ["fetch", "--depth=2", "--no-tags", remote, "refs/heads/tip"],
-        );
-        assert_eq!(
-            lab::git_output(lab.work_path(), ["rev-parse", "--is-shallow-repository"]),
-            "true"
-        );
+    let tip = commit_at(&lab, "feat/elsewhere");
+    match history {
+        History::Whole => {}
+        History::Shallow => {
+            let remote = lab.temp_path().join("shallow-source.git");
+            lab::git_bare_repository(&remote);
+            let remote = remote.to_str().expect("UTF-8 remote path");
+            lab::git_output(
+                lab.work_path(),
+                ["push", remote, &format!("{tip}:refs/heads/tip")],
+            );
+            lab::git_output(
+                lab.work_path(),
+                ["fetch", "--depth=2", "--no-tags", remote, "refs/heads/tip"],
+            );
+            assert_eq!(
+                lab::git_output(lab.work_path(), ["rev-parse", "--is-shallow-repository"]),
+                "true"
+            );
+        }
+        History::Replaced => {
+            let below = lab::git_output(lab.work_path(), ["rev-parse", &format!("{tip}^")]);
+            let upstream = commit_at(&lab, "main@upstream");
+            lab::git_output(
+                lab.work_path(),
+                ["replace", below.as_str(), upstream.as_str()],
+            );
+        }
     }
     (lab, home, at)
 }
@@ -624,20 +647,45 @@ fn a_cut_reads_a_branch_only_down_to_a_shallow_boundary() {
                     `knives release advance feat/elsewhere` moves it";
     let missing = "feat/elsewhere is not in integration; \
                    `knives release include feat/elsewhere` adds it";
-    for (shallow, wanted, unwanted) in [(false, advanced, missing), (true, missing, advanced)] {
-        let (lab, home, at) = alpha_below_a_later_branch(shallow);
+    for (history, wanted, unwanted) in [
+        (History::Whole, advanced, missing),
+        (History::Shallow, missing, advanced),
+    ] {
+        let (lab, home, at) = alpha_below_a_later_branch(history);
 
         let cut = knives_release(&lab, &home, &["cut", "--at", at.as_str()]);
 
         let stdout = String::from_utf8_lossy(&cut.stdout);
         assert!(
             cut.status.success(),
-            "shallow {shallow}: {stdout}\n{}",
+            "{history:?}: {stdout}\n{}",
             String::from_utf8_lossy(&cut.stderr)
         );
         assert!(
             stdout.contains(wanted) && !stdout.contains(unwanted),
-            "shallow {shallow}: {stdout}"
+            "{history:?}: {stdout}"
         );
     }
+}
+
+#[test]
+fn a_cut_reads_a_branch_through_a_replace_ref_as_jj_reads_it() {
+    // With the whole history the cut takes feat/elsewhere for alpha moved on
+    // (the test above). A `git replace` of the commit below its tip with
+    // main@upstream leaves feat/elsewhere sharing nothing with the release in
+    // what jj reads, as below a shallow boundary.
+    let (lab, home, at) = alpha_below_a_later_branch(History::Replaced);
+
+    let cut = knives_release(&lab, &home, &["cut", "--at", at.as_str()]);
+
+    let stdout = String::from_utf8_lossy(&cut.stdout);
+    assert!(
+        stdout.contains(
+            "feat/elsewhere is not in integration; \
+             `knives release include feat/elsewhere` adds it"
+        ) && !stdout.contains("feat/elsewhere has advanced past its parent"),
+        "exit {:?}: {stdout}\n{}",
+        cut.status.code(),
+        String::from_utf8_lossy(&cut.stderr)
+    );
 }
