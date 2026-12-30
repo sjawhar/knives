@@ -20,7 +20,12 @@ use crate::remote_url::same_remote;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Checkout {
     /// The checkout root: the directory holding the `.git` directory. A
-    /// workspace resolves to its checkout, never to itself.
+    /// workspace resolves to its checkout, never to itself. Spelled
+    /// canonically ([`crate::spelling::canonical`]), whichever spelling the
+    /// caller reached it by: jj reads the path it recorded for each workspace
+    /// relative to the checkout as spelled, so a clone reached through a bind
+    /// mount (`~/src` mounting `/data/src`) would otherwise find a workspace
+    /// at one path from `/data/src` and at another from `~/src`.
     pub path: PathBuf,
     pub remotes: BTreeMap<String, String>,
 }
@@ -635,7 +640,7 @@ pub fn here<'a>(registry: &'a Registry, cwd: &Path) -> Result<Fork<'a>, Unbound<
         name,
         entry,
         checkout: Checkout {
-            path: root,
+            path: crate::spelling::canonical(&root).unwrap_or(root),
             remotes,
         },
     })
@@ -735,7 +740,7 @@ pub fn scan<'a>(registry: &'a Registry, home: &Path) -> Scan<'a> {
                     continue;
                 };
                 if let Some((name, entry)) = entry_for(registry, upstream) {
-                    let path = directory.canonicalize().unwrap_or(directory);
+                    let path = crate::spelling::canonical(&directory).unwrap_or(directory);
                     candidates
                         .entry(name)
                         .or_insert((entry, Vec::new()))

@@ -550,6 +550,13 @@ inside a jj checkout below `~`; a `knives start` workspace is not a candidate, a
 you stand in it. An entry with no checkout found reads `not on this machine`, and an entry with two
 is refused with both paths named.
 
+A checkout has one spelling, however you reached it: knives resolves its path through symbolic
+links and then reads it through the mount that shows the most of its filesystem. Where `~/src` is a
+bind mount of `/data/src`, a clone found as `~/src/x` is `/data/src/x` to every command, so the
+paths jj recorded for its workspaces (relative to the clone) name the same directories whichever
+way the command was started. A process working in a workspace counts as live under any of its
+spellings.
+
 ## Commands
 
 | | |

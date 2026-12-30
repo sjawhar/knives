@@ -98,17 +98,18 @@ fn locate_workspace(checkout: &Path, workspace: &str, fallback: PathBuf) -> Path
 /// Whether the current directory is inside this branch's workspace.
 ///
 /// Possession is the one claim check that needs no identity: standing in the
-/// workspace is being the one working there. `cwd` is a physical path, so the
-/// workspace's directory is canonicalised before the comparison — a path
-/// spelled through a symlink (a directory on another disk) never matched
-/// otherwise. And the directory must be this checkout's workspace of this name:
-/// with `workspaces` free to point anywhere, standing in a directory at the path
-/// is not standing in the workspace.
+/// workspace is being the one working there. `cwd` is a physical path, but
+/// reached by whichever mount the caller entered through, so both it and the
+/// workspace's directory are spelled canonically before the comparison
+/// ([`crate::spelling::canonical`]) — a path spelled through a symlink (a
+/// directory on another disk) or a bind mount never matched otherwise. And the
+/// directory must be this checkout's workspace of this name: with `workspaces`
+/// free to point anywhere, standing in a directory at the path is not standing
+/// in the workspace.
 pub fn possesses(cwd: &Path, fork: &Fork<'_>, branch: &BranchName) -> bool {
     let directory = workspace_path(fork, branch);
-    directory
-        .canonicalize()
-        .is_ok_and(|canonical| cwd.starts_with(canonical))
+    let cwd = crate::spelling::canonical(cwd).unwrap_or_else(|_| cwd.to_owned());
+    crate::spelling::canonical(&directory).is_ok_and(|canonical| cwd.starts_with(canonical))
         && is_workspace_named(
             &directory,
             &fork.checkout.path,
@@ -135,9 +136,10 @@ pub fn possesses(cwd: &Path, fork: &Fork<'_>, branch: &BranchName) -> bool {
 /// working copy it belongs to, which is never what anyone meant. The registry
 /// cannot check it — the checkout is found, not stated — so the two verbs that
 /// would use the directory do. The directory is
-/// canonicalised when it exists, as the checkout already is, so a spelling
-/// through a symlink is judged by where it lands; one that does not exist yet
-/// has only its spelling.
+/// spelled canonically when it exists ([`crate::spelling::canonical`]), as the
+/// checkout already is, so a spelling through a symlink or a bind mount is
+/// judged by where it lands; one that does not exist yet has only its
+/// spelling.
 ///
 /// Both lines are refusals a terminal reads. The registered checkout is found
 /// on disk, and the workspace directory is the path jj recorded for the name
@@ -147,9 +149,7 @@ pub fn possesses(cwd: &Path, fork: &Fork<'_>, branch: &BranchName) -> bool {
 pub fn collides_with_checkout(fork: &Fork<'_>, branch: &BranchName) -> Option<String> {
     let checkout = &fork.checkout.path;
     let spelled = fork.workspace_root();
-    let root = spelled
-        .canonicalize()
-        .unwrap_or_else(|_| spelled.to_owned());
+    let root = crate::spelling::canonical(spelled).unwrap_or_else(|_| spelled.to_owned());
     let workspace = workspace_for(branch.as_str());
     let configured = root.join(&workspace);
     // An existing workspace is judged where it is; a new one where it would go.

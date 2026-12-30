@@ -1039,10 +1039,17 @@ fn name_if_still_visible(fork: &Fork<'_>, branch: &BranchName, empty: &WorkingCo
 /// directory that exists, as it does when `finish` runs from the checkout.
 /// As where the send of the ledger entries finds its directory gone
 /// (`src/main.rs`), a move that fails is no error of its own: a later step
-/// that then cannot open the repository says so.
+/// that then cannot open the repository says so. Both directories are spelled
+/// canonically ([`knives::spelling::canonical`]): the current one is spelled by
+/// whichever mount the caller entered through.
 fn leave_before_removal(directory: &Path, checkout: &Path) {
-    let inside = match (std::env::current_dir(), directory.canonicalize()) {
-        (Ok(current), Ok(directory)) => current.starts_with(directory),
+    let inside = match (
+        std::env::current_dir(),
+        knives::spelling::canonical(directory),
+    ) {
+        (Ok(current), Ok(directory)) => knives::spelling::canonical(&current)
+            .unwrap_or(current)
+            .starts_with(directory),
         _ => false,
     };
     if inside {

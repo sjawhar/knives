@@ -14,6 +14,12 @@
 #[path = "common/lab.rs"]
 mod lab;
 
+#[cfg(target_os = "linux")]
+#[path = "common/bind_mount.rs"]
+mod bind_mount;
+
+#[cfg(target_os = "linux")]
+use bind_mount::{Mount, Through};
 use lab::Lab;
 use std::path::{Path, PathBuf};
 
@@ -897,4 +903,543 @@ fn a_root_inside_the_checkout_refuses_new_workspaces_only() {
     // Then: it is removed from where it is
     assert!(finished.status.success(), "{finished:?}");
     assert!(!workspace.exists(), "finish left {}", workspace.display());
+}
+
+/// The lab's directory under a second spelling ([`bind_mount`]): a clone
+/// reached as `<root>/home/src/work` is the one at `<lab>/work`, but `..`
+/// above the mount point is `<root>/home`, not the lab's parent.
+#[cfg(target_os = "linux")]
+struct BindMounted {
+    lab: Lab,
+    /// The config home.
+    home: tempfile::TempDir,
+    /// The scan root of a caller outside every checkout: `<root>/home`.
+    scan_home: PathBuf,
+    /// Where the lab's directory is mounted again: `<root>/home/src`.
+    mount_point: PathBuf,
+    /// The configured workspace root.
+    workspaces: PathBuf,
+    _root: tempfile::TempDir,
+}
+
+#[cfg(target_os = "linux")]
+impl BindMounted {
+    /// Workspaces rooted outside the lab's directory, at
+    /// `<root>/knives-ws/demo`, as a container roots them at
+    /// `/data/worktrees/<name>` beside the bind-mounted `/data/src`:
+    /// reachable by one spelling only.
+    fn new() -> Self {
+        Self::build(|root, _| root.join("knives-ws").join("demo"))
+    }
+
+    /// Workspaces rooted inside the lab's directory, at `<lab>/ws/demo`, so
+    /// that the mount shows them too, as it shows workspaces made beside a
+    /// clone in `/data/src`.
+    fn with_workspaces_under_the_mount() -> Self {
+        Self::build(|_, lab| lab.temp_path().join("ws").join("demo"))
+    }
+
+    fn build(workspaces_of: impl FnOnce(&Path, &Lab) -> PathBuf) -> Self {
+        bind_mount::assert_available();
+        let root = tempfile::tempdir().expect("create root");
+        let lab = Lab::new_in(root.path());
+        let scan_home = root.path().join("home");
+        let mount_point = scan_home.join("src");
+        std::fs::create_dir_all(&mount_point).expect("create mount point");
+        let workspaces = workspaces_of(root.path(), &lab);
+        let home = tempfile::tempdir().expect("create config home");
+        let mounted = Self {
+            lab,
+            home,
+            scan_home,
+            mount_point,
+            workspaces,
+            _root: root,
+        };
+        mounted.root_workspaces_at(&mounted.workspaces);
+        mounted
+    }
+
+    /// Point the registry's `workspaces` at `workspaces`.
+    fn root_workspaces_at(&self, workspaces: &Path) {
+        std::fs::write(
+            self.home.path().join("repos.toml"),
+            format!(
+                "[repos.demo]\nupstream = \"{}\"\n\
+                 origin = \"https://forge.invalid/acme/work.git\"\nworkspaces = \"{}\"\n",
+                self.lab.upstream.display(),
+                workspaces.display(),
+            ),
+        )
+        .expect("write registry");
+    }
+
+    /// The lab's directory shown at [`Self::mount_point`].
+    fn mount(&self) -> Mount<'_> {
+        Mount {
+            source: self.lab.temp_path(),
+            mount_point: &self.mount_point,
+        }
+    }
+
+    /// `path`, inside the lab's directory, as the mount spells it.
+    fn through_mount(&self, path: &Path) -> PathBuf {
+        self.mount().spell(path)
+    }
+
+    /// knives run by `owner` from the scan root, outside every checkout, in
+    /// a user and mount namespace of its own where the lab's directory is
+    /// mounted at [`Self::mount_point`]: the scan of `HOME` finds the clone
+    /// only through the mount.
+    fn knives_through_mount(&self, owner: &str, args: &[&str]) -> std::process::Output {
+        self.knives_through_mount_as(
+            Through {
+                owner: Some(owner),
+                directory: &self.scan_home,
+                sleeper: None,
+            },
+            args,
+        )
+    }
+
+    /// [`Self::knives_through_mount`], run as `through` says.
+    fn knives_through_mount_as(&self, through: Through<'_>, args: &[&str]) -> std::process::Output {
+        let knives = lab::knives_command(&self.scan_home, self.home.path(), &self.scan_home, args);
+        self.run_through_mount(&knives, through)
+    }
+
+    /// `jj` with `args`, run in `directory` as the mount spells it, as a
+    /// person or an older knives working through `~/src` ran it.
+    fn jj_through_mount(&self, directory: &Path, args: &[&str]) -> std::process::Output {
+        let mut jj = std::process::Command::new("jj");
+        jj.args(args);
+        self.run_through_mount(
+            &jj,
+            Through {
+                owner: None,
+                directory,
+                sleeper: None,
+            },
+        )
+    }
+
+    /// `command` run as `through` says, where the lab's directory is mounted
+    /// at [`Self::mount_point`] ([`Mount::run`]).
+    fn run_through_mount(
+        &self,
+        command: &std::process::Command,
+        through: Through<'_>,
+    ) -> std::process::Output {
+        self.mount().run(command, through)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn finish_through_a_bind_mounted_clone_removes_the_workspace_start_made() {
+    // Given: feat/gamma started from the clone's own spelling, into the
+    // configured root outside the lab's directory
+    let mounted = BindMounted::new();
+    let started = start_gamma(&mounted.lab, &mounted.home);
+    assert!(started.status.success(), "{started:?}");
+    let workspace = mounted.workspaces.join("feat-gamma");
+    assert!(workspace.is_dir(), "fixture: workspace not created");
+
+    // When: the owner finishes it by name from outside every checkout, where
+    // the clone is found through the bind mount
+    let finished = mounted.knives_through_mount(
+        "ses_fff688",
+        &["--text", "finish", "feat/gamma", "--repo", "demo"],
+    );
+
+    // Then: the directory start made is removed, not looked for under the
+    // mount point's parent, and the workspace is no longer registered
+    assert!(
+        finished.status.success(),
+        "finish failed: {}",
+        String::from_utf8_lossy(&finished.stderr)
+    );
+    assert!(
+        !workspace.exists(),
+        "finish left {}: {}",
+        workspace.display(),
+        String::from_utf8_lossy(&finished.stdout)
+    );
+    assert_eq!(workspaces_of(&mounted.lab.work), vec!["default".to_owned()]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn start_through_a_bind_mounted_clone_resumes_the_workspace_where_it_is() {
+    // Given: feat/gamma started from the clone's own spelling, into the
+    // configured root outside the lab's directory
+    let mounted = BindMounted::new();
+    let started = start_gamma(&mounted.lab, &mounted.home);
+    assert!(started.status.success(), "{started:?}");
+    let workspace = mounted.workspaces.join("feat-gamma");
+    assert!(workspace.is_dir(), "fixture: workspace not created");
+
+    // When: the owner starts it again by name from outside every checkout,
+    // where the clone is found through the bind mount
+    let resumed = mounted.knives_through_mount(
+        "ses_fff688",
+        &[
+            "--text",
+            "start",
+            "feat/gamma",
+            "--repo",
+            "demo",
+            "--why",
+            "port it",
+        ],
+    );
+
+    // Then: it resumes in the workspace start made, rather than calling it
+    // missing under the mount point's parent and offering a `--force` rebuild
+    // that would forget it
+    let stdout = String::from_utf8_lossy(&resumed.stdout);
+    assert!(
+        resumed.status.success(),
+        "start failed: {}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    assert!(
+        stdout.contains(&format!("workspace {} at ", workspace.display())),
+        "start did not resume in {}: {stdout}",
+        workspace.display()
+    );
+    assert_eq!(
+        workspaces_of(&mounted.lab.work),
+        vec!["default".to_owned(), "feat-gamma".to_owned()]
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn finish_through_a_bind_mounted_clone_finds_a_workspace_made_under_an_earlier_root() {
+    // Given: feat/gamma started from the clone's own spelling under root A,
+    // then the registry moved to root B, so that only the path jj recorded
+    // says where the workspace is
+    let mounted = BindMounted::new();
+    let started = start_gamma(&mounted.lab, &mounted.home);
+    assert!(started.status.success(), "{started:?}");
+    let workspace = mounted.workspaces.join("feat-gamma");
+    assert!(workspace.is_dir(), "fixture: workspace not created");
+    let moved = mounted
+        .workspaces
+        .parent()
+        .expect("root parent")
+        .join("moved");
+    mounted.root_workspaces_at(&moved);
+
+    // When: the owner finishes it by name from outside every checkout, where
+    // the clone is found through the bind mount
+    let finished = mounted.knives_through_mount(
+        "ses_fff688",
+        &["--text", "finish", "feat/gamma", "--repo", "demo"],
+    );
+
+    // Then: jj's record is read against the clone's one spelling, and names
+    // the directory start made
+    assert!(
+        finished.status.success(),
+        "finish failed: {}",
+        String::from_utf8_lossy(&finished.stderr)
+    );
+    assert!(
+        !workspace.exists(),
+        "finish left {}: {}",
+        workspace.display(),
+        String::from_utf8_lossy(&finished.stdout)
+    );
+    assert_eq!(workspaces_of(&mounted.lab.work), vec!["default".to_owned()]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn finish_refuses_while_a_process_works_in_the_workspace_through_a_bind_mount() {
+    // Given: feat/gamma started from the clone's own spelling, and a process
+    // working in its workspace as the bind mount spells it
+    let mounted = BindMounted::with_workspaces_under_the_mount();
+    let started = start_gamma(&mounted.lab, &mounted.home);
+    assert!(started.status.success(), "{started:?}");
+    let workspace = mounted.workspaces.join("feat-gamma");
+    assert!(workspace.is_dir(), "fixture: workspace not created");
+    let through_mount = mounted.through_mount(&workspace);
+    let finish = ["--text", "finish", "feat/gamma", "--repo", "demo"];
+
+    // When: the owner finishes it while that process runs
+    let refused = mounted.knives_through_mount_as(
+        Through {
+            owner: Some("ses_fff688"),
+            directory: &mounted.scan_home,
+            sleeper: Some(&through_mount),
+        },
+        &finish,
+    );
+
+    // Then: the process counts, whichever spelling it entered by: finish
+    // refuses and names it, and the workspace stays
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(
+        refused.status.code(),
+        Some(2),
+        "stdout: {}\nstderr: {stderr}",
+        String::from_utf8_lossy(&refused.stdout)
+    );
+    assert!(stderr.contains("(sleep 120)"), "stderr: {stderr}");
+    assert!(workspace.is_dir(), "the workspace directory was removed");
+    assert_eq!(
+        workspaces_of(&mounted.lab.work),
+        vec!["default".to_owned(), "feat-gamma".to_owned()]
+    );
+
+    // When: the process is gone
+    let finished = mounted.knives_through_mount("ses_fff688", &finish);
+
+    // Then: finish goes through and removes the workspace
+    assert!(
+        finished.status.success(),
+        "finish failed: {}",
+        String::from_utf8_lossy(&finished.stderr)
+    );
+    assert!(
+        !workspace.exists(),
+        "finish left {}: {}",
+        workspace.display(),
+        String::from_utf8_lossy(&finished.stdout)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn standing_in_the_workspace_through_a_bind_mount_is_possession() {
+    // Given: feat/gamma started by one owner from the clone's own spelling
+    let mounted = BindMounted::with_workspaces_under_the_mount();
+    let started = start_gamma(&mounted.lab, &mounted.home);
+    assert!(started.status.success(), "{started:?}");
+    let workspace = mounted.workspaces.join("feat-gamma");
+    assert!(workspace.is_dir(), "fixture: workspace not created");
+    let through_mount = mounted.through_mount(&workspace);
+
+    // When: another identity starts the branch from inside the workspace, as
+    // the bind mount spells it
+    let resumed = mounted.knives_through_mount_as(
+        Through {
+            owner: Some("ses_aaa111"),
+            directory: &through_mount,
+            sleeper: None,
+        },
+        &[
+            "--text",
+            "start",
+            "feat/gamma",
+            "--repo",
+            "demo",
+            "--why",
+            "take over",
+        ],
+    );
+
+    // Then: standing in the workspace is possession, whichever spelling the
+    // shell entered by
+    assert!(
+        resumed.status.success(),
+        "start from inside the workspace was refused: {}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&resumed.stdout).contains("resumed via workspace possession"),
+        "{}",
+        String::from_utf8_lossy(&resumed.stdout)
+    );
+
+    // When: the claim's owner finishes the branch from inside the workspace,
+    // the same way
+    let finished = mounted.knives_through_mount_as(
+        Through {
+            owner: Some("ses_fff688"),
+            directory: &through_mount,
+            sleeper: None,
+        },
+        &["--text", "finish", "feat/gamma", "--repo", "demo"],
+    );
+
+    // Then: the workspace is removed
+    assert!(
+        finished.status.success(),
+        "finish from inside the workspace failed: {}",
+        String::from_utf8_lossy(&finished.stderr)
+    );
+    assert!(
+        !workspace.exists(),
+        "finish left {}: {}",
+        workspace.display(),
+        String::from_utf8_lossy(&finished.stdout)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_workspace_jj_added_through_a_bind_mount_is_adopted_and_finished() {
+    // Given: feat-gamma's workspace added by jj run in the clone as the bind
+    // mount spells it, as a person or an older knives working through `~/src`
+    // left one: its pointer to the repository names the store through the
+    // mount, and jj recorded its path relative to that spelling
+    let mounted = BindMounted::new();
+    let workspace = mounted.workspaces.join("feat-gamma");
+    std::fs::create_dir_all(&mounted.workspaces).expect("create workspaces root");
+    let added = mounted.jj_through_mount(
+        &mounted.through_mount(&mounted.lab.work),
+        &[
+            "workspace",
+            "add",
+            "--name",
+            "feat-gamma",
+            workspace.to_str().expect("utf-8 path"),
+        ],
+    );
+    assert!(added.status.success(), "{added:?}");
+
+    // When: the owner starts the branch, then finishes it, by name from
+    // outside every checkout
+    let started = mounted.knives_through_mount(
+        "ses_fff688",
+        &[
+            "--text",
+            "start",
+            "feat/gamma",
+            "--repo",
+            "demo",
+            "--why",
+            "port it",
+        ],
+    );
+    let finished = mounted.knives_through_mount(
+        "ses_fff688",
+        &["--text", "finish", "feat/gamma", "--repo", "demo"],
+    );
+
+    // Then: the workspace is this checkout's whichever spelling its pointer
+    // used: it is adopted, then removed
+    assert!(
+        started.status.success()
+            && String::from_utf8_lossy(&started.stdout).contains("adopted existing workspace"),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&started.stdout),
+        String::from_utf8_lossy(&started.stderr)
+    );
+    assert!(
+        finished.status.success(),
+        "finish failed: {}",
+        String::from_utf8_lossy(&finished.stderr)
+    );
+    assert!(
+        !workspace.exists(),
+        "finish left {}: {}",
+        workspace.display(),
+        String::from_utf8_lossy(&finished.stdout)
+    );
+    assert_eq!(workspaces_of(&mounted.lab.work), vec!["default".to_owned()]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_workspace_jj_added_through_a_bind_mount_and_forgotten_is_registered_again() {
+    // Given: feat-gamma's workspace added by jj run in the clone as the bind
+    // mount spells it, with work in it, then forgotten with its directory
+    // left on disk, as `finish --no-cleanup` leaves one: its pointer to the
+    // repository names the store through the mount, so jj reads it only
+    // where the mount is
+    let mounted = BindMounted::new();
+    let workspace = mounted.workspaces.join("feat-gamma");
+    std::fs::create_dir_all(&mounted.workspaces).expect("create workspaces root");
+    let added = mounted.jj_through_mount(
+        &mounted.through_mount(&mounted.lab.work),
+        &[
+            "workspace",
+            "add",
+            "--name",
+            "feat-gamma",
+            workspace.to_str().expect("utf-8 path"),
+        ],
+    );
+    assert!(added.status.success(), "{added:?}");
+    std::fs::write(workspace.join("in-progress.txt"), "keep this\n").expect("write work");
+    let change_of = || {
+        let log = mounted.jj_through_mount(
+            &workspace,
+            &["log", "--no-graph", "-r", "@", "-T", "change_id"],
+        );
+        assert!(log.status.success(), "{log:?}");
+        String::from_utf8(log.stdout).expect("utf-8 change id")
+    };
+    let change = change_of();
+    mounted.lab.jj_work(["workspace", "forget", "feat-gamma"]);
+    assert_eq!(workspaces_of(&mounted.lab.work), vec!["default".to_owned()]);
+
+    // When: the owner starts the branch by name from outside every checkout
+    let started = mounted.knives_through_mount(
+        "ses_fff688",
+        &[
+            "--text",
+            "start",
+            "feat/gamma",
+            "--repo",
+            "demo",
+            "--why",
+            "resume it",
+        ],
+    );
+
+    // Then: the directory is this checkout's workspace whichever spelling its
+    // pointer used: jj is told about it again, on the working copy it had
+    assert!(
+        started.status.success()
+            && String::from_utf8_lossy(&started.stdout).contains("adopted existing workspace"),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&started.stdout),
+        String::from_utf8_lossy(&started.stderr)
+    );
+    assert_eq!(
+        workspaces_of(&mounted.lab.work),
+        vec!["default".to_owned(), "feat-gamma".to_owned()]
+    );
+    assert_eq!(change_of(), change);
+    assert!(workspace.join("in-progress.txt").is_file());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_root_spelled_through_a_bind_mount_into_the_checkout_refuses_new_workspaces() {
+    // Given: `workspaces` naming a directory inside the checkout, spelled
+    // through the bind mount
+    let mounted = BindMounted::new();
+    let inside = mounted.lab.work.join(".worktrees");
+    std::fs::create_dir(&inside).expect("create the directory inside the checkout");
+    mounted.root_workspaces_at(&mounted.through_mount(&inside));
+
+    // When: a new branch is started by name from outside every checkout
+    let refused = mounted.knives_through_mount(
+        "ses_fff688",
+        &[
+            "--text",
+            "start",
+            "feat/delta",
+            "--repo",
+            "demo",
+            "--why",
+            "new",
+        ],
+    );
+
+    // Then: the root is judged where it lands, inside the checkout, and refused
+    assert!(
+        !refused.status.success()
+            && String::from_utf8_lossy(&refused.stderr).contains("is inside the checkout"),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(!inside.join("feat-delta").exists());
 }

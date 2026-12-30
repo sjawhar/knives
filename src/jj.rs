@@ -1804,13 +1804,10 @@ impl Repo {
                 detail: error.to_string(),
             })?;
         let workspace_repo_path =
-            workspace
-                .repo_path()
-                .canonicalize()
-                .map_err(|error| JjError::Open {
-                    path: workspace.repo_path().display().to_string(),
-                    detail: error.to_string(),
-                })?;
+            crate::spelling::canonical(workspace.repo_path()).map_err(|error| JjError::Open {
+                path: workspace.repo_path().display().to_string(),
+                detail: error.to_string(),
+            })?;
         if workspace_repo_path != expected {
             return Err(JjError::WorkspaceRepositoryMismatch {
                 workspace: destination.to_owned(),
@@ -1881,6 +1878,9 @@ impl Repo {
 
     /// The repository store a directory belongs to: through its `.jj/repo` pointer
     /// when it is a secondary workspace, or its own store when it is the checkout.
+    /// Spelled canonically ([`crate::spelling::canonical`]), so a pointer written
+    /// through one spelling of the checkout (`~/src/x`, a bind mount of
+    /// `/data/src/x`) names the store the checkout opened through another has.
     fn repository_store_path(workspace: &Path) -> Result<PathBuf, JjError> {
         let repo_pointer = workspace.join(".jj/repo");
         let repository = if repo_pointer.is_file() {
@@ -1904,7 +1904,7 @@ impl Repo {
         } else {
             repo_pointer
         };
-        repository.canonicalize().map_err(|error| JjError::Open {
+        crate::spelling::canonical(&repository).map_err(|error| JjError::Open {
             path: repository.display().to_string(),
             detail: error.to_string(),
         })

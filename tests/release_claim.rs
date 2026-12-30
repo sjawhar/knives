@@ -22,6 +22,10 @@
 #[path = "common/lab.rs"]
 mod lab;
 
+#[cfg(target_os = "linux")]
+#[path = "common/bind_mount.rs"]
+mod bind_mount;
+
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
@@ -789,6 +793,57 @@ fn finish_of_a_release_claim_run_inside_its_workspace_sweeps_earlier_writes() {
         "{out}"
     );
     assert!(!is_visible(&lab, &adopted), "{out}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn finish_of_a_release_claim_run_inside_its_workspace_through_a_bind_mount_sweeps() {
+    // Given: the fixture of
+    // `finish_of_a_release_claim_run_inside_its_workspace_sweeps_earlier_writes`,
+    // and the lab's directory mounted a second time, the way a container's
+    // `~/src` is a bind mount of `/data/src`
+    bind_mount::assert_available();
+    let (lab, home, claim, adopted) = hand_resolved_release();
+    third_member(&lab, "gamma.txt");
+    let included = release_ran_in(&lab, &home, &claim, &["include", "feat/gamma"]);
+    assert!(
+        included.contains(&kept_by_the_write(&adopted)),
+        "{included}"
+    );
+    let mount_point = TempDir::new().expect("create mount point");
+    let mount = bind_mount::Mount {
+        source: lab.temp_path(),
+        mount_point: mount_point.path(),
+    };
+
+    // When: `finish` runs with the claim workspace, as the mount spells it,
+    // as its current directory
+    let finished = mount.run(
+        &lab::knives_command(
+            &lab.work,
+            home.path(),
+            lab.temp_path(),
+            &["--text", "finish", RELEASE, "--repo", "demo"],
+        ),
+        bind_mount::Through {
+            owner: Some(OWNER),
+            directory: &mount.spell(&claim),
+            sleeper: None,
+        },
+    );
+
+    // Then: it moves out of the workspace before removing it, whichever mount
+    // it entered through, so the sweep after the removal runs: no "could not
+    // sweep" line, and the adopted commit is abandoned and hidden
+    let out = text(&finished);
+    assert_eq!(finished.status.code(), Some(0), "{out}");
+    assert!(!out.contains("could not sweep"), "{out}");
+    assert!(
+        stdout(&finished).contains(&abandoned_by_finish(&adopted)),
+        "{out}"
+    );
+    assert!(!is_visible(&lab, &adopted), "{out}");
+    assert!(!claim.exists(), "{out}");
 }
 
 #[test]

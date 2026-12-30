@@ -58,6 +58,7 @@ pub mod release_pins;
 pub mod remote_url;
 pub mod seen;
 pub mod snapshot;
+pub mod spelling;
 pub mod statement;
 pub mod store;
 pub mod timing;
