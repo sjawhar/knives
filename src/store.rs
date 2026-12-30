@@ -185,10 +185,10 @@ impl WorkspaceStamp {
 
     /// Whether `now` is where [`Self::resolved`] lay when this was recorded
     /// ([`Self::placement`]): the same path on its filesystem, on the same
-    /// device wherever the device can be compared ([`Self::names`]). Where
-    /// nothing was recorded, nothing says it moved.
-    pub fn placed_as(&self, now: &crate::spelling::Placement) -> bool {
-        self.placement.as_ref().is_none_or(|then| {
+    /// device wherever the device can be compared ([`Self::names`]). `None`
+    /// where nothing was recorded: that does not say it did not move.
+    pub fn placed_as(&self, now: &crate::spelling::Placement) -> Option<bool> {
+        self.placement.as_ref().map(|then| {
             then.path == now.path && (!self.in_this_boot() || then.device == now.device)
         })
     }

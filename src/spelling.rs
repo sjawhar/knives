@@ -141,12 +141,13 @@ pub struct Placement {
 /// Where `path` lies on its filesystem ([`Placement`]), with the point of
 /// the mount it is reached through ([`holder_of`]).
 ///
-/// `path` is read as written: it need not exist, and no symbolic link in it
-/// is resolved. `None` where the table cannot be read or holds no mount
-/// above `path`.
+/// `path` need not exist: the symbolic links in as much of it as exists are
+/// resolved ([`resolved_as_far_as_exists`]), so a link that now stands where
+/// a mount stood, to the same place, leaves the placement as it was. `None`
+/// where the table cannot be read or holds no mount above `path`.
 pub fn placement(path: &Path) -> Option<(Placement, PathBuf)> {
     let table = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-    placed(path, &table)
+    placed(&resolved_as_far_as_exists(path), &table)
 }
 
 /// [`placement`], read from `table`.
