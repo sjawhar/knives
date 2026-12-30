@@ -1074,6 +1074,37 @@ fn a_percent_encoded_token_in_an_api_endpoint_is_never_recorded() {
 }
 
 #[test]
+fn a_credential_or_a_token_in_any_case_in_the_call_is_never_recorded() {
+    // Given: an agent's calls on an inherited opaque credential whose words
+    // hold that credential, or a token prefix in upper case.
+    const CREDENTIAL: &str = "OpaqueArgCredential";
+    for args in [
+        &["api", "repos/acme/OpaqueArgCredential/pulls"][..],
+        &["api", "-X", "OpaqueArgCredential", "repos/acme/widgets"],
+        &["pr", "view", "GHP_UpperCaseFixture", "-R", "acme/widgets"],
+    ] {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let log = scratch.path().join("calls");
+        let mut command = knives_gh_command(
+            scratch.path(),
+            args,
+            &[("KNIVES_GH_CALL_LOG_DIR", &log)],
+            &[("OMP_SESSION_ID", SESSION), ("GH_TOKEN", CREDENTIAL)],
+        );
+        command.env_remove("GH_HOST");
+
+        // When: knives runs each.
+        command.output().expect("run knives gh");
+
+        // Then: the record holds neither, in any case.
+        assert_eq!(records(&log).len(), 1, "{args:?}");
+        let written = every_byte(&log).to_ascii_lowercase();
+        assert!(!written.contains("opaqueargcredential"), "{written}");
+        assert!(!written.contains("ghp_"), "{written}");
+    }
+}
+
+#[test]
 fn an_opaque_inherited_credential_is_scrubbed_from_every_refusal_field() {
     const CREDENTIAL: &str = "FixtureOpaqueCredential";
     let scratch = tempfile::tempdir().expect("scratch");
@@ -2101,6 +2132,163 @@ fn captured_api_stdout_write_failure_exits_nonzero() {
     assert_eq!(
         found[0].1["exit_code"],
         result.status.code().expect("normal exit")
+    );
+}
+
+/// Spawns `command` with stdout and stderr piped, reads a few bytes of its
+/// stdout, closes that pipe as `| head -c 16` does, and waits.
+fn read_a_little_then_close(command: &mut Command) -> Output {
+    use std::io::Read as _;
+    let mut child = command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("start the writer");
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut first = [0_u8; 16];
+    stdout.read_exact(&mut first).expect("read the first bytes");
+    drop(stdout);
+    child.wait_with_output().expect("wait for the writer")
+}
+
+#[test]
+fn a_captured_api_call_whose_reader_closes_stdout_ends_as_gh_does_without_knives() {
+    use std::os::unix::process::ExitStatusExt as _;
+    // Given: a gh whose `gh api` answer is longer than a pipe holds, and
+    // which, as gh does, dies by SIGPIPE when it writes to a closed stdout.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let root = scratch.path();
+    let log = root.join("calls");
+    let mut command = knives_gh_command(
+        root,
+        &["api", "repos/acme/widgets"],
+        &[("KNIVES_GH_CALL_LOG_DIR", &log)],
+        &[("OMP_SESSION_ID", SESSION)],
+    );
+    fs::write(
+        root.join("gh"),
+        "#!/bin/sh\nprintf 'HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\n\\r\\n'\nexec head -c 8388608 /dev/zero\n",
+    )
+    .expect("write long gh");
+
+    // When: the caller reads a little of knives' stdout and closes it, and
+    // the same of gh's own stdout, as when gh writes to the caller itself.
+    let knives = read_a_little_then_close(&mut command);
+    let alone = read_a_little_then_close(&mut Command::new(root.join("gh")));
+
+    // Then: knives exits as the shell reports gh's end, and says no more than
+    // gh does; the record holds that exit.
+    let signal = alone.status.signal().expect("gh ended by a signal");
+    assert_eq!(signal, 13, "{alone:?}");
+    assert_eq!(knives.status.code(), Some(128 + signal), "{knives:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&knives.stderr),
+        String::from_utf8_lossy(&alone.stderr)
+    );
+    let found = records(&log);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].1["exit_code"], 141);
+}
+
+#[test]
+fn a_watch_restart_s_fresh_token_is_kept_out_of_the_record() {
+    // Given: an agent's watch that outlives its window (one second), whose
+    // fresh token is opaque, and whose second run's refusal names it.
+    const RENEWED: &str = "OpaqueRenewedWatchCred";
+    let scratch = tempfile::tempdir().expect("scratch");
+    let root = scratch.path();
+    let log = root.join("calls");
+    let mut command = knives_gh_command(
+        root,
+        WATCH,
+        &[("KNIVES_GH_CALL_LOG_DIR", &log)],
+        &[("OMP_SESSION_ID", SESSION)],
+    );
+    command.env("KNIVES_GH_WATCH_RESTART_SECS", "1");
+    for name in ["GH_HOST", "GH_REPO", "GH_TOKEN", "GITHUB_TOKEN"] {
+        command.env_remove(name);
+    }
+    let runs = root.join("runs");
+    let mints = root.join("mints");
+    fs::write(
+        root.join("gh"),
+        format!(
+            "#!/bin/sh\nn=$(($(cat '{runs}' 2>/dev/null || echo 0) + 1))\necho \"$n\" > '{runs}'\nif [ \"$n\" -gt 1 ]; then printf 'failed to get run: HTTP 403: API rate limit exceeded for installation ID 170684165. Seen %s (https://api.github.com/repos/acme/widgets/actions/runs/9)\\n' \"$GH_TOKEN\" >&2; exit 1; fi\nexec sleep 3\n",
+            runs = runs.display()
+        ),
+    )
+    .expect("write watching gh");
+    fs::write(
+        root.join("gh-app-token"),
+        format!(
+            "#!/bin/sh\ncat >/dev/null\nn=$(($(cat '{mints}' 2>/dev/null || echo 0) + 1))\necho \"$n\" > '{mints}'\nif [ \"$n\" -gt 1 ]; then t={RENEWED}; else t={TOKEN}; fi\nprintf 'username=x-access-token\\npassword=%s\\n' \"$t\"\n",
+            mints = mints.display()
+        ),
+    )
+    .expect("write counting gh-app-token");
+
+    // When: knives runs it.
+    let output = command.output().expect("run knives gh");
+
+    // Then: gh's second run reported its refusal, and the record names it
+    // without the token that run used.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains(RENEWED), "{stderr}");
+    let found = records(&log);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].1["refusal"], "primary");
+    assert_eq!(found[0].1["http_status"], 403);
+    assert!(!every_byte(&log).contains(RENEWED), "{found:?}");
+}
+
+#[test]
+fn a_refused_request_s_answer_outlasts_a_later_request_that_succeeded() {
+    // Given: an agent's typed call whose first request GitHub refused with
+    // its primary limit's headers and whose next request it answered.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let log = scratch.path().join("calls");
+    let url = "http://api.github.localhost/repos/acme/widgets/actions/runs";
+    let refused = gh_trace(
+        url,
+        "403 Forbidden",
+        &[
+            "Content-Type: application/json; charset=utf-8",
+            "X-Ratelimit-Remaining: 0",
+            "X-Ratelimit-Resource: core",
+        ],
+        &serde_json::json!({"message": "API rate limit exceeded for installation ID 170684165."}),
+    );
+    let answered = gh_trace(
+        "http://api.github.localhost/repos/acme/widgets",
+        "200 OK",
+        &["Content-Type: application/json; charset=utf-8"],
+        &serde_json::json!({"name": "widgets"}),
+    );
+    let line = format!(
+        "failed to get runs: HTTP 403: API rate limit exceeded for installation ID 170684165. ({url})\n"
+    );
+
+    // When: knives runs it.
+    let output = traced_call(
+        scratch.path(),
+        &["run", "list", "-R", "acme/widgets"],
+        &format!("{refused}{answered}"),
+        &line,
+    )
+    .output()
+    .expect("run knives gh");
+
+    // Then: the record keeps the refusal's status and headers.
+    assert_eq!(String::from_utf8_lossy(&output.stderr), line);
+    let found = records(&log);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let (_, receipt) = &found[0];
+    assert_eq!(receipt["refusal"], "primary");
+    assert_eq!(receipt["http_status"], 403);
+    assert_eq!(
+        receipt["rate_limit_headers"],
+        serde_json::json!({"x-ratelimit-remaining": "0", "x-ratelimit-resource": "core"})
     );
 }
 

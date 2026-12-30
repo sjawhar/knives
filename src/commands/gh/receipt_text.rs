@@ -56,7 +56,9 @@ enum Visibility {
 }
 
 /// Find all secrets in the original text so overlapping matches cannot
-/// hide the prefix used to identify a credential.
+/// hide the prefix used to identify a credential. A request value echoed
+/// inside GitHub's limit wording yields to it; a credential's value never
+/// does, so it is hidden last.
 pub(super) fn scrub(text: &str, echoes: Echoes<'_>, truncated: bool) -> String {
     let (Some(urls), Some(credentials), Some(wrapped), Some(evidence)) = (
         URLS.as_ref(),
@@ -67,32 +69,41 @@ pub(super) fn scrub(text: &str, echoes: Echoes<'_>, truncated: bool) -> String {
         return String::new();
     };
     let mut visibility = vec![Visibility::Keep; text.len()];
-    mark_echoes(text, echoes, truncated, &mut visibility);
-    for found in evidence.find_iter(text) {
-        mark(&mut visibility, found.range(), Visibility::Keep);
+    for range in argv_echoes(text, echoes.args, truncated, evidence) {
+        mark(&mut visibility, range, Visibility::Redact);
     }
     for range in credential_runs(text, credentials, wrapped, evidence) {
         mark(&mut visibility, range, Visibility::Redact);
     }
-    if text.contains('%') {
-        let (decoded, original_offsets) = decode_ascii_escapes(text);
+    let decoded = text.contains('%').then(|| decode_ascii_escapes(text));
+    if let Some((decoded, offsets)) = &decoded {
         let mut mark_decoded = |range: Range<usize>, state| {
-            if let Some((&start, &end)) = original_offsets
-                .get(range.start)
-                .zip(original_offsets.get(range.end))
-            {
-                mark(&mut visibility, start..end, state);
+            if let Some(range) = original_range(offsets, range) {
+                mark(&mut visibility, range, state);
             }
         };
-        for range in credential_runs(&decoded, credentials, wrapped, evidence) {
+        for range in argv_echoes(decoded, echoes.args, truncated, evidence) {
             mark_decoded(range, Visibility::Redact);
         }
-        for found in urls.find_iter(&decoded) {
+        for range in credential_runs(decoded, credentials, wrapped, evidence) {
+            mark_decoded(range, Visibility::Redact);
+        }
+        for found in urls.find_iter(decoded) {
             mark_url(found, &mut mark_decoded);
         }
     }
     for found in urls.find_iter(text) {
         mark_url(found, |range, state| mark(&mut visibility, range, state));
+    }
+    for range in credential_echoes(text, echoes.credentials, truncated) {
+        hide(&mut visibility, range);
+    }
+    if let Some((decoded, offsets)) = &decoded {
+        for range in credential_echoes(decoded, echoes.credentials, truncated) {
+            if let Some(range) = original_range(offsets, range) {
+                hide(&mut visibility, range);
+            }
+        }
     }
     let mut output = String::with_capacity(text.len());
     let mut redacting = false;
@@ -184,6 +195,21 @@ fn mark(visibility: &mut [Visibility], range: std::ops::Range<usize>, state: Vis
     }
 }
 
+/// Redacts what `range` still shows; bytes already removed stay removed.
+fn hide(visibility: &mut [Visibility], range: Range<usize>) {
+    for byte in visibility.get_mut(range).into_iter().flatten() {
+        if matches!(*byte, Visibility::Keep) {
+            *byte = Visibility::Redact;
+        }
+    }
+}
+
+/// The original text's range for a range of its decoded form
+/// ([`decode_ascii_escapes`]).
+fn original_range(offsets: &[usize], range: Range<usize>) -> Option<Range<usize>> {
+    Some(*offsets.get(range.start)?..*offsets.get(range.end)?)
+}
+
 fn mark_url(url: Match<'_>, mut mark: impl FnMut(Range<usize>, Visibility)) {
     let raw = url
         .as_str()
@@ -244,35 +270,136 @@ fn request_values(args: &[String]) -> impl Iterator<Item = &str> {
     })
 }
 
-fn mark_echoes(text: &str, echoes: Echoes<'_>, truncated: bool, visibility: &mut [Visibility]) {
-    let credentials = echoes
-        .credentials
-        .iter()
-        .map(String::as_str)
-        .filter(|value| !value.is_empty())
-        .map(|value| (value, true));
-    let arguments = request_values(echoes.args).map(|value| (value, false));
-    for (value, credential) in arguments.chain(credentials) {
-        let clipped = if truncated {
-            clipped_echo(text, value)
-        } else {
-            None
-        };
-        let matches = text
-            .match_indices(value)
-            .map(|(start, _)| start..start + value.len());
-        for range in matches.chain(clipped.map(|start| start..text.len())) {
-            // A short argument inside a longer word is likely that word; a
-            // credential is removed wherever it appears.
-            if credential
-                || value.len() >= 8
-                || Some(range.start) == clipped
-                || !embedded_in_word(text, &range)
+/// Where `value` appears in `text`, each with whether it is the start of
+/// `value` cut off at the end of a truncated `text`.
+fn echo_ranges<'a>(
+    text: &'a str,
+    value: &'a str,
+    truncated: bool,
+) -> impl Iterator<Item = (Range<usize>, bool)> + 'a {
+    let clipped = truncated.then(|| clipped_echo(text, value)).flatten();
+    text.match_indices(value)
+        .map(|(start, _)| (start..start + value.len(), false))
+        .chain(clipped.map(|start| (start..text.len(), true)))
+}
+
+/// The request values of `args` that `text` echoes, less the bytes of
+/// GitHub's limit wording, which a short value such as a count can match.
+fn argv_echoes(
+    text: &str,
+    args: &[String],
+    truncated: bool,
+    evidence: &Regex,
+) -> Vec<Range<usize>> {
+    let mut echoed = vec![false; text.len()];
+    for value in request_values(args) {
+        for (range, clipped) in echo_ranges(text, value, truncated) {
+            // A short argument inside a longer word is likely that word.
+            if (clipped || value.len() >= 8 || !embedded_in_word(text, &range))
+                && let Some(bytes) = echoed.get_mut(range)
             {
-                mark(visibility, range, Visibility::Redact);
+                bytes.fill(true);
             }
         }
     }
+    for found in evidence.find_iter(text) {
+        if let Some(bytes) = echoed.get_mut(found.range()) {
+            bytes.fill(false);
+        }
+    }
+    let mut runs = Vec::new();
+    let mut start = None;
+    for (at, flag) in echoed.into_iter().chain([false]).enumerate() {
+        match (flag, start) {
+            (true, None) => start = Some(at),
+            (false, Some(from)) => {
+                runs.push(from..at);
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    runs
+}
+
+/// Where `text` holds a credential's value, whatever surrounds it, as it is
+/// or in a base64 form ([`credential_forms`]).
+fn credential_echoes(text: &str, credentials: &[String], truncated: bool) -> Vec<Range<usize>> {
+    credentials
+        .iter()
+        .map(String::as_str)
+        .filter(|value| !value.is_empty())
+        .flat_map(credential_forms)
+        .flat_map(|form| {
+            echo_ranges(text, &form, truncated)
+                .map(|(range, _)| range)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// The fewest characters of a base64 fragment searched for: a shorter one
+/// would match unrelated text.
+const FRAGMENT_MIN: usize = 8;
+
+/// `value` and its base64 forms, standard and URL-safe, padded and not: of
+/// the value alone, of the `x-access-token:<value>` pair gh's git credential
+/// helper answers with, and, at each of the three byte alignments, the
+/// characters that encode only the value's bytes, so a pair with any other
+/// prefix is found too.
+pub(super) fn credential_forms(value: &str) -> Vec<String> {
+    let mut forms = vec![value.to_owned()];
+    for plain in [value.to_owned(), format!("x-access-token:{value}")] {
+        for url_safe in [false, true] {
+            let padded = base64(plain.as_bytes(), url_safe);
+            forms.push(padded.trim_end_matches('=').to_owned());
+            forms.push(padded);
+        }
+    }
+    for shift in 0..3 {
+        let mut shifted = vec![0_u8; shift];
+        shifted.extend_from_slice(value.as_bytes());
+        let first = (shift * 8).div_ceil(6);
+        let end = shifted.len() * 8 / 6;
+        for url_safe in [false, true] {
+            let encoded = base64(&shifted, url_safe);
+            if let Some(fragment) = encoded
+                .get(first..end)
+                .filter(|fragment| fragment.len() >= FRAGMENT_MIN)
+            {
+                forms.push(fragment.to_owned());
+            }
+        }
+    }
+    forms.retain(|form| !form.is_empty());
+    forms.sort();
+    forms.dedup();
+    forms
+}
+
+/// RFC 4648 base64 of `bytes`, padded, in the URL-safe alphabet when asked.
+fn base64(bytes: &[u8], url_safe: bool) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let word = chunk.iter().enumerate().fold(0_u32, |word, (at, &byte)| {
+            word | (u32::from(byte) << (16 - 8 * at))
+        });
+        for index in 0..4 {
+            if index > chunk.len() {
+                encoded.push('=');
+                continue;
+            }
+            let sextet = usize::try_from((word >> (18 - 6 * index)) & 63).unwrap_or_default();
+            let symbol = ALPHABET.get(sextet).copied().unwrap_or(b'=');
+            encoded.push(match (url_safe, symbol) {
+                (true, b'+') => '-',
+                (true, b'/') => '_',
+                (_, symbol) => char::from(symbol),
+            });
+        }
+    }
+    encoded
 }
 
 fn embedded_in_word(text: &str, range: &std::ops::Range<usize>) -> bool {
@@ -407,5 +534,100 @@ mod tests {
         let kept = scrub("API rate limit exceeded for IDZq7x.", echoes, false);
         assert!(!kept.contains("Zq7"), "{kept}");
         assert!(kept.contains("API rate limit exceeded"), "{kept}");
+    }
+
+    #[test]
+    fn a_percent_encoded_credential_without_a_prefix_is_removed() {
+        let credentials = ["Zq7".to_owned(), "tok+1/2=".to_owned()];
+        let echoes = Echoes {
+            args: &[],
+            credentials: &credentials,
+        };
+        let kept = scrub(
+            "API rate limit exceeded for %5Aq7 and tok%2B1%2F2%3D.",
+            echoes,
+            false,
+        );
+        for shown in ["%5Aq7", "Zq7", "tok%2B1%2F2%3D", "tok+1/2="] {
+            assert!(!kept.contains(shown), "{kept}");
+        }
+        assert!(kept.starts_with("API rate limit exceeded for "), "{kept}");
+    }
+
+    #[test]
+    fn a_credential_inside_github_s_limit_wording_is_removed() {
+        let credentials = ["12345".to_owned()];
+        let echoes = Echoes {
+            args: &[],
+            credentials: &credentials,
+        };
+        let kept = scrub(
+            "API rate limit exceeded for installation ID 12345.",
+            echoes,
+            false,
+        );
+        assert!(!kept.contains("12345"), "{kept}");
+        assert!(
+            kept.starts_with("API rate limit exceeded for installation ID "),
+            "{kept}"
+        );
+    }
+
+    #[test]
+    fn an_argument_inside_github_s_limit_wording_is_kept() {
+        let args = ["api".to_owned(), "-f".to_owned(), "id=170684165".to_owned()];
+        let echoes = Echoes {
+            args: &args,
+            credentials: &[],
+        };
+        let message = "API rate limit exceeded for installation ID 170684165.";
+        assert_eq!(scrub(message, echoes, false), message);
+    }
+
+    #[test]
+    fn a_credential_in_base64_is_removed() {
+        let credentials = ["Opaque~Cred??>>".to_owned()];
+        let echoes = Echoes {
+            args: &[],
+            credentials: &credentials,
+        };
+        // Standard and URL-safe, the value alone and gh's git credential
+        // pair, and a pair with another user (python3 base64 module).
+        for encoded in [
+            "T3BhcXVlfkNyZWQ/Pz4+",
+            "T3BhcXVlfkNyZWQ_Pz4-",
+            "eC1hY2Nlc3MtdG9rZW46T3BhcXVlfkNyZWQ/Pz4+",
+            "eC1hY2Nlc3MtdG9rZW46T3BhcXVlfkNyZWQ_Pz4-",
+            "c29tZW9uZTpPcGFxdWV+Q3JlZD8/Pj4=",
+        ] {
+            let kept = scrub(
+                &format!("GitHub said {encoded} for this call"),
+                echoes,
+                false,
+            );
+            assert!(kept.contains(REDACTED), "{kept}");
+            for shown in [encoded, "T3BhcXVlfkNyZWQ", "PcGFxdWV+Q3JlZD8/Pj"] {
+                assert!(!kept.contains(shown), "{kept}");
+            }
+            assert!(kept.starts_with("GitHub said "), "{kept}");
+        }
+    }
+
+    #[test]
+    fn base64_matches_rfc_4648() {
+        for (plain, standard, url_safe) in [
+            ("", "", ""),
+            ("f", "Zg==", "Zg=="),
+            ("fo", "Zm8=", "Zm8="),
+            ("foo", "Zm9v", "Zm9v"),
+            (
+                "Opaque~Cred??>>",
+                "T3BhcXVlfkNyZWQ/Pz4+",
+                "T3BhcXVlfkNyZWQ_Pz4-",
+            ),
+        ] {
+            assert_eq!(base64(plain.as_bytes(), false), standard);
+            assert_eq!(base64(plain.as_bytes(), true), url_safe);
+        }
     }
 }

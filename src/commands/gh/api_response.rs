@@ -123,13 +123,21 @@ pub(super) fn response_status(prefix: &[u8]) -> Option<u16> {
 
 /// A caller that explicitly requested the headers needs them on stdout too.
 /// For an implicit `--include`, send only the body to the caller. Keep
-/// draining the child after a write error so its diagnostic can be recorded.
+/// draining the child after a write error so its diagnostic can be recorded,
+/// except when the caller closed stdout: then stop reading and close the
+/// child's stdout, so gh's next write meets the closed pipe and gh ends by
+/// `SIGPIPE`, as it does when it writes to the caller's stdout itself.
 pub(super) fn relay(
     input: std::process::ChildStdout,
     include: bool,
     call: &super::call_log::Call,
 ) -> std::io::Result<()> {
     use std::io::Write as _;
+    let closed = |written: &std::io::Result<()>| {
+        written
+            .as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::BrokenPipe)
+    };
     let mut input = std::io::BufReader::new(input);
     let mut output = std::io::stdout().lock();
     let mut written = Ok(());
@@ -141,7 +149,7 @@ pub(super) fn relay(
     let mut body = Vec::new();
     let mut body_bytes = 0_usize;
     let mut buffer = [0_u8; 8192];
-    loop {
+    while !closed(&written) {
         let read = match input.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => read,
@@ -149,15 +157,16 @@ pub(super) fn relay(
             Err(_) => break,
         };
         let chunk = buffer.get(..read).unwrap_or_default();
-        if written.is_ok() {
-            written = output.write_all(chunk);
-        }
         if head.is_some() {
             body_bytes = body_bytes.saturating_add(read);
             let kept = read.min(JSON_PARSE_MAX - body.len());
             body.extend_from_slice(chunk.get(..kept).unwrap_or_default());
         }
+        if written.is_ok() {
+            written = output.write_all(chunk);
+        }
     }
+    drop(input);
     if let Some(head) = head {
         call.saw_response(head, &body, body_bytes);
     }

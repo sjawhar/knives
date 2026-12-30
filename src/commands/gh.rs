@@ -444,11 +444,15 @@ fn relay_stderr(mut stderr: std::process::ChildStderr, call: &call_log::Call) ->
         );
         let _ = std::io::stderr().write_all(&relayed);
         relayed.clear();
-        call.saw_trace(trace.take_traced());
+        for traced in trace.take_traced() {
+            call.saw_trace(traced);
+        }
     }
     trace.finish(&mut relayed, &mut read_line);
     let _ = std::io::stderr().write_all(&relayed);
-    call.saw_trace(trace.take_traced());
+    for traced in trace.take_traced() {
+        call.saw_trace(traced);
+    }
     unresolved
 }
 
@@ -520,15 +524,30 @@ fn run_with_stderr(
             Ok(()),
         )
     };
-    let mut code = child.wait().map_or_else(|_| gh_not_found(), exit_code);
-    if let Err(error) = stdout_result {
-        use std::io::Write as _;
-        let _ = writeln!(
-            std::io::stderr(),
-            "knives gh: could not relay stdout: {error}"
-        );
-        if code == 0 {
-            code = 1;
+    let status = child.wait();
+    let mut code = status
+        .as_ref()
+        .map_or_else(|_| gh_not_found(), |status| exit_code(*status));
+    match stdout_result {
+        Ok(()) => {}
+        // The caller closed stdout. Without knives gh writes to it itself and
+        // ends by SIGPIPE on its next write, and says nothing; the relay closed
+        // gh's stdout for that, so only a gh that wrote its last byte first
+        // still exits by itself.
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+            if !status.is_ok_and(|status| status.signal().is_some()) {
+                code = 128 + rustix::process::Signal::PIPE.as_raw();
+            }
+        }
+        Err(error) => {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "knives gh: could not relay stdout: {error}"
+            );
+            if code == 0 {
+                code = 1;
+            }
         }
     }
     (code, unresolved)
@@ -626,6 +645,13 @@ fn gh_exit_code(gh: &mut Command, renew: Option<&str>, call: Option<&call_log::C
         leave_alternate_screen();
         match mint_token(target, WATCH_TOKEN_LIFETIME) {
             Mint::Token(minted) => {
+                if let Some(call) = call {
+                    call.minted(
+                        &minted.profile,
+                        credential_path(target).and_then(|path| path.split('/').next()),
+                        &minted.token,
+                    );
+                }
                 gh.env("GH_TOKEN", minted.token);
             }
             Mint::Refused(code) => return code,
@@ -1077,7 +1103,9 @@ impl ForgeReceipt {
             trace.feed(&output.stderr, &mut stderr, &mut read_line);
             trace.finish(&mut stderr, &mut read_line);
             output.stderr = stderr;
-            call.saw_trace(trace.into_traced());
+            for traced in trace.into_traced() {
+                call.saw_trace(traced);
+            }
             if let Some(head) = head {
                 call.saw_response(head, &output.stdout, output.stdout.len());
             }

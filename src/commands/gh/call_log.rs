@@ -37,7 +37,8 @@ use super::api_response::{HEADER_VALUE_MAX, JSON_PARSE_MAX, ResponseHead};
 use super::debug_trace::{self, Mode, Traced};
 use super::receipt_auth::{Auth, url_host};
 use super::receipt_text::{
-    DIAGNOSTIC_MAX, Echoes, body_fields, decode_ascii_escapes, graphql_rate_limited, scrub,
+    DIAGNOSTIC_MAX, Echoes, body_fields, credential_forms, decode_ascii_escapes,
+    graphql_rate_limited, scrub,
 };
 
 /// The variable that names the directory the records go to, ahead of the
@@ -245,6 +246,11 @@ impl Response {
             _ => body.or_else(|| stderr.filter(|_| !self.body_read)),
         }
     }
+
+    /// Whether GitHub's answer refused the call for a limit.
+    fn refuses(&self) -> bool {
+        self.refusal(None).is_some()
+    }
 }
 
 /// GitHub's answer to a call's request: its head, the body as far as knives
@@ -375,7 +381,7 @@ impl Call {
                 .unwrap_or_else(PoisonError::into_inner)
                 .as_mut()
                 .map_or(Mode::Off, |pending| {
-                    let (_, command, _) = command_and_words(&pending.args);
+                    let (_, command, _) = command_and_words(&pending.args, &pending.credentials.0);
                     let mode = debug_trace::mode(command.as_deref(), &pending.args);
                     pending.trace = mode;
                     mode
@@ -389,10 +395,9 @@ impl Call {
     }
 
     /// What gh's trace showed of this call's last request. Each run of a
-    /// watch replaces the last one's.
+    /// watch replaces the last one's, unless that one refused the call.
     pub(super) fn saw_trace(&self, traced: Traced) {
         match traced {
-            Traced::Nothing => {}
             Traced::Response {
                 head,
                 body,
@@ -407,7 +412,9 @@ impl Call {
                 });
             }
             Traced::Unreadable(reason) => self.with_pending(|pending| {
-                pending.response = None;
+                if !pending.response.as_ref().is_some_and(Response::refuses) {
+                    pending.response = None;
+                }
                 pending.trace_gap = Some(reason);
             }),
         }
@@ -553,7 +560,9 @@ impl Call {
 
     /// Keep a refused response: its status, the rate headers with their
     /// values scrubbed, and the body's selected fields. The record holds the
-    /// last request's answer, so one that refused nothing clears an earlier.
+    /// first answer that refused the call for a limit, which is the evidence
+    /// the record exists for; until one does, it holds the last request's
+    /// answer, so one that refused nothing clears an earlier.
     fn keep_response(&self, answer: Answer<'_>) {
         let Answer {
             mut head,
@@ -562,6 +571,9 @@ impl Call {
             graphql,
         } = answer;
         self.with_pending(|pending| {
+            if pending.response.as_ref().is_some_and(Response::refuses) {
+                return;
+            }
             pending.trace_gap = None;
             pending.response = None;
             if head.status >= 400 || head.status == 200 && graphql {
@@ -722,7 +734,8 @@ impl Pending {
     /// Append this call's one line, with `exit_code`.
     fn write(&self, exit_code: i32) {
         let box_name = box_name();
-        let (at, command, words) = command_and_words(&self.args);
+        let credentials = &self.credentials.0;
+        let (at, command, words) = command_and_words(&self.args, credentials);
         // From the subcommand on, as the `gh api` readers read a call.
         let call = self.args.get(at..).unwrap_or_default();
         let api = command.as_deref() == Some("api");
@@ -742,9 +755,13 @@ impl Pending {
             box_name: &box_name,
             command,
             args: words,
-            method: if api { api_method(call) } else { None },
+            method: if api {
+                api_method(call, credentials)
+            } else {
+                None
+            },
             path: if api {
-                super::api_endpoint(call).and_then(kept)
+                super::api_endpoint(call).and_then(|path| kept(path, credentials))
             } else {
                 None
             },
@@ -834,18 +851,25 @@ fn is_diagnostic(text: &str) -> bool {
 /// "API rate limit already exceeded for installation ID <n>" (for user ID, or
 /// address). A bare phrase in arbitrary output can be an echoed label.
 ///
+/// A line that is not gh's diagnostic ([`is_diagnostic`]) names neither: an
+/// echoed label can hold a refusal's words and a status alike.
+///
 /// A line with no status names no limit: go-gh joins the messages of all a
 /// response's GraphQL errors with ", ", and a message can hold ", " too, so
 /// the line cannot say which error, if any, a limit refused. Only GitHub's
 /// response names it ([`Response::refusal`]).
 fn read_stderr_line(line: &[u8], tail: &[u8]) -> (Option<Refusal>, Option<u16>) {
+    if !is_diagnostic(&String::from_utf8_lossy(line)) {
+        return (None, None);
+    }
     let text = String::from_utf8_lossy(line).to_ascii_lowercase();
     let status = http_status(&text)
         .or_else(|| http_status(&String::from_utf8_lossy(tail).to_ascii_lowercase()));
     let refusal = match status {
-        None | Some(200) => (is_diagnostic(&String::from_utf8_lossy(line))
-            && LIMIT_WORDS.iter().any(|words| text.contains(words)))
-        .then_some(Refusal::Unknown),
+        None | Some(200) => LIMIT_WORDS
+            .iter()
+            .any(|words| text.contains(words))
+            .then_some(Refusal::Unknown),
         Some(status) => classify_limit(&text, status),
     };
     (refusal, status)
@@ -1063,7 +1087,10 @@ fn append(dir: &Path, name: &str, line: &[u8]) -> std::io::Result<()> {
 /// `api`. After it come at most two words, up to the first flag, since a
 /// flag's value can be a body, and up to the first word [`kept`] refuses; one
 /// alone for `gh search`, whose second word is the query.
-fn command_and_words(args: &[String]) -> (usize, Option<Cow<'_, str>>, Vec<Cow<'_, str>>) {
+fn command_and_words<'a>(
+    args: &'a [String],
+    credentials: &[String],
+) -> (usize, Option<Cow<'a, str>>, Vec<Cow<'a, str>>) {
     let words = super::before_terminator(args);
     let mut index = 0;
     while let Some(word) = words.get(index) {
@@ -1083,10 +1110,10 @@ fn command_and_words(args: &[String]) -> (usize, Option<Cow<'_, str>>, Vec<Cow<'
         .unwrap_or_default()
         .iter()
         .take_while(|word| !word.starts_with('-'))
-        .map_while(|word| kept(word))
+        .map_while(|word| kept(word, credentials))
         .take(keep)
         .collect();
-    (index, kept(command), kept_words)
+    (index, kept(command, credentials), kept_words)
 }
 
 /// The prefixes of GitHub's tokens: an App installation's, an OAuth app's, a
@@ -1095,14 +1122,22 @@ const TOKEN_PREFIXES: &[&str] = &["ghs_", "gho_", "ghu_", "ghr_", "ghp_", "githu
 
 /// `word` as a record keeps it ([`clean`]), or None for a word a record never
 /// holds: free text (whitespace or a control character: a title, a body, a
-/// search's terms) and anything holding a GitHub token's prefix.
-fn kept(word: &str) -> Option<Cow<'_, str>> {
+/// search's terms), anything holding a GitHub token's prefix in any case,
+/// and anything holding the value of a credential gh could send
+/// (`credentials`), as it is, percent-decoded or in base64.
+fn kept<'a>(word: &'a str, credentials: &[String]) -> Option<Cow<'a, str>> {
     let free_text = word.chars().any(|c| c.is_whitespace() || c.is_control());
     let decoded = word.contains('%').then(|| decode_ascii_escapes(word).0);
-    let token = TOKEN_PREFIXES
+    let plain = decoded.as_deref().unwrap_or(word);
+    let lower = plain.to_ascii_lowercase();
+    let token = TOKEN_PREFIXES.iter().any(|prefix| lower.contains(prefix));
+    let credential = credentials
         .iter()
-        .any(|prefix| decoded.as_deref().unwrap_or(word).contains(prefix));
-    (!free_text && !token).then(|| clean(word))
+        .map(String::as_str)
+        .filter(|value| !value.is_empty())
+        .flat_map(credential_forms)
+        .any(|form| word.contains(&form) || plain.contains(&form));
+    (!free_text && !token && !credential).then(|| clean(word))
 }
 
 /// `word` without its query string, which can hold search terms, and without
@@ -1140,7 +1175,7 @@ fn truncate(word: &str) -> &str {
 /// `-X`/`--method`, in upper case, else POST when it adds a parameter, else
 /// GET, as gh decides; None for a named method a record keeps no word of
 /// ([`kept`]).
-fn api_method(args: &[String]) -> Option<String> {
+fn api_method(args: &[String], credentials: &[String]) -> Option<String> {
     let words = super::before_terminator(args);
     let mut method = None;
     let mut parameters = false;
@@ -1170,7 +1205,7 @@ fn api_method(args: &[String]) -> Option<String> {
     }
     method.map_or_else(
         || Some(if parameters { "POST" } else { "GET" }.to_owned()),
-        |method| kept(&method).map(|method| method.to_ascii_uppercase()),
+        |method| kept(&method, credentials).map(|method| method.to_ascii_uppercase()),
     )
 }
 
@@ -1239,6 +1274,11 @@ mod tests {
                 None,
                 None,
             ),
+            (
+                "label 'secondary rate limit (HTTP 403)' was not found",
+                None,
+                None,
+            ),
             ("HTTP 2: not a status", None, None),
             ("see the HTTP 4031) docs", None, None),
             ("", None, None),
@@ -1267,14 +1307,14 @@ mod tests {
             (&["api", "repos/a/b", "--", "-XPOST"], "GET"),
         ] {
             assert_eq!(
-                api_method(&words(args)).as_deref(),
+                api_method(&words(args), &[]).as_deref(),
                 Some(method),
                 "{args:?}"
             );
         }
         // A named method a record keeps no word of: free text or a token.
-        assert_eq!(api_method(&words(&["api", "-X", "a b", "x"])), None);
-        assert_eq!(api_method(&words(&["api", "-X", "ghp_x", "x"])), None);
+        assert_eq!(api_method(&words(&["api", "-X", "a b", "x"]), &[]), None);
+        assert_eq!(api_method(&words(&["api", "-X", "ghp_x", "x"]), &[]), None);
     }
 
     #[test]
@@ -1332,9 +1372,40 @@ mod tests {
             ),
         ] {
             let owned = words(args);
-            let (_, got_command, got) = command_and_words(&owned);
+            let (_, got_command, got) = command_and_words(&owned, &[]);
             assert_eq!(got_command.as_deref(), command, "{args:?}");
             assert_eq!(got, expected, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_word_holding_a_credential_or_an_uppercase_token_prefix_is_never_kept() {
+        let credentials = ["OpaqueArgCred".to_owned()];
+        for word in [
+            "repos/a/OpaqueArgCred/pulls",
+            "repos/a/Opaque%41rgCred/pulls",
+            "T3BhcXVlQXJnQ3JlZA",
+            "GHP_UpperCaseFixture",
+            "Ghs%5FMixedCaseFixture",
+        ] {
+            assert_eq!(kept(word, &credentials), None, "{word}");
+        }
+        assert_eq!(
+            kept("repos/a/b/pulls", &credentials).as_deref(),
+            Some("repos/a/b/pulls")
+        );
+        let owned = words(&["pr", "view", "OpaqueArgCred", "--json", "title"]);
+        let (_, command, got) = command_and_words(&owned, &credentials);
+        assert_eq!(command.as_deref(), Some("pr"));
+        assert_eq!(got, ["view"]);
+        let owned = words(&["OpaqueArgCred", "pr", "list"]);
+        assert_eq!(command_and_words(&owned, &credentials).1, None);
+        for method in ["OpaqueArgCred", "GHP_x"] {
+            assert_eq!(
+                api_method(&words(&["api", "-X", method, "x"]), &credentials),
+                None,
+                "{method}"
+            );
         }
     }
 
