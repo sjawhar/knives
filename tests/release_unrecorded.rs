@@ -4414,6 +4414,78 @@ fn an_include_over_a_release_forked_inside_a_recorded_write_keeps_its_one_head_r
         text(&included)
     );
     assert_eq!(ledger_entries(&home), before);
+
+    // When: T is cut with `--at`, as that line says.
+    let cut = knives_release(&lab, &home, &["cut", "--at", t.as_str()]);
+
+    // Then: the cut reads T by its own rules and refuses it: x, T's one
+    // parent, holds an earlier write and is none. Nothing is written.
+    assert_eq!(cut.status.code(), Some(3), "{}", text(&cut));
+    assert!(
+        stdout(&cut).contains(&format!(
+            "demo: refusing to cut integration: no parent of {} is a write of integration the \
+             ledger records",
+            t.short()
+        )),
+        "{}",
+        text(&cut)
+    );
+    assert_eq!(ledger_entries(&home), before);
+}
+
+#[test]
+fn a_tagged_member_beside_the_write_keeps_the_list_though_a_cut_of_the_tip_records_it() {
+    // Given: W, the first cut, recorded; a member on W, tagged as a test
+    // build; and T, a merge of W and the member, tagged and published. The
+    // member is the one commit that no event records below T.
+    let (lab, home, write) = first_cut_pushed();
+    lab.jj_work(["new", "-r", write.as_str(), "-m", "feat/rooted"]);
+    std::fs::write(lab.work.join("rooted.txt"), "rooted\n").expect("write the member");
+    lab.jj_work(["bookmark", "create", "feat/rooted", "-r", "@"]);
+    step_off_onto_trunk(&lab);
+    let member = commit_at(&lab, "feat/rooted");
+    let git = git_in_work(&lab);
+    let tree = git(&["rev-parse", &format!("{}^{{tree}}", member.as_str())]);
+    let tip = commit_tree(
+        &git,
+        &tree,
+        &[write.as_str(), member.as_str()],
+        "integration, published by hand",
+    );
+    git(&["update-ref", "refs/tags/v1.0.0-int.1", tip.as_str()]);
+    git(&["update-ref", "refs/tags/member-test-build", member.as_str()]);
+    publish_made_with_git(&lab, &tip);
+    lab.branch("feat/x", "x.txt", "x\n");
+    let before = ledger_entries(&home);
+
+    // When: a member is included.
+    let included = knives_release(&lab, &home, &["include", "feat/x"]);
+
+    // Then: it is refused and writes nothing, and it lists the member and T
+    // as candidates: a tag names the member, and knives cannot tell a
+    // tagged member from a release.
+    let listed = [
+        (&member, mark(Named::Tag("member-test-build"))),
+        (&tip, mark(Named::Tag("v1.0.0-int.1"))),
+    ];
+    let expected = candidates_named((&tip, "1", &write), &listed);
+    assert_eq!(
+        include_refused(&included),
+        [format!(
+            "demo: include refused, nothing written: {}; {expected}",
+            several_heads_refusal(&tip)
+        )],
+        "{}",
+        text(&included)
+    );
+    assert_eq!(ledger_entries(&home), before);
+
+    // When: T itself is cut with `--at`.
+    let cut = knives_release(&lab, &home, &["cut", "--at", tip.as_str()]);
+
+    // Then: the cut carries W, reads the member as a member, and records T.
+    assert!(matches!(cut.status.code(), Some(0 | 1)), "{}", text(&cut));
+    assert_eq!(newest_write(&home), tip, "{}", text(&cut));
 }
 
 #[test]

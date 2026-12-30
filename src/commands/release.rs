@@ -1950,11 +1950,12 @@ pub fn in_hand_refusal(
 /// records writes of the name, so it is a release published without knives.
 /// A write over it records a parent set that leaves that release out, so the
 /// ledger would never hold the release, and its writes would no longer read
-/// in the order of their history. `knives release cut --at <commit>` records
-/// it first; where more commits that no event records stand below it, each
-/// holding an earlier write, the refusal names them as candidates instead,
-/// unless that cut records it with nothing to record first
-/// ([`unrecorded_releases_below`]). A name the ledger records no
+/// in the order of their history. The refusal names `knives release cut
+/// --at <commit>`, the cut that would record it first, which reads the
+/// commit by its own rules and can refuse it; where more commits that no
+/// event records stand below it, each holding an earlier write, it names
+/// them as candidates instead, but in the cases [`unrecorded_releases_below`]
+/// keeps that one command for. A name the ledger records no
 /// write of is not refused, its publish remote's commit being an earlier
 /// write, so a fork whose ledger predates knives is not blocked
 /// ([`InHandWrite::NoRecord`]); and a dated or series release, whose every
@@ -2213,13 +2214,17 @@ fn listed_candidates(candidates: &[(Option<PublishedBy>, CommitId)]) -> (Vec<usi
 /// each to be checked and only releases recorded, oldest first.
 ///
 /// It is `None`, so the refusal says what it said before, where fewer stand
-/// below, where `tip`'s history holds none of those earlier writes, or
-/// where `knives release cut --at <tip>` records `tip` with
-/// nothing to record first: a release of plain commits among which no
-/// release stands published and never recorded ([`plain_reading`]); or a
-/// commit one of whose parents is an earlier write, with nothing that a tag
-/// or a note names among the candidates, as the cut then carries that write
-/// and reads the others as members.
+/// below, where `tip`'s history holds none of those earlier writes, where
+/// `tip` is a release of plain commits among which no release stands
+/// published and never recorded ([`plain_reading`]), or where one of
+/// `tip`'s parents is an earlier write and nothing that a tag or a note
+/// names is among the candidates, as the cut of `tip` then carries that
+/// write and reads the others as members. The one command that text gives
+/// is the cut that would record `tip`, which can still refuse it, as where
+/// `tip`'s parents hold an earlier write and none of them is one. Where a
+/// parent of `tip` is an earlier write, a candidate that a tag or a note
+/// names keeps the list, though that candidate may be a member (a tagged
+/// test build, say) and the cut of `tip` can then record `tip` as it is.
 pub fn unrecorded_releases_below(
     (repo, ledger): (&Repo, &[Entry]),
     (name, tip): (&str, &CommitId),
