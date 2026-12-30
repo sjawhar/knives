@@ -1110,12 +1110,13 @@ fn a_new_base_record_ends_an_old_chain_on_a_metadata_rewrite_of_its_last_record(
 }
 
 /// A record on a new base over the lab where the release merges `order`,
-/// W0 among them, and keeps W1's `beta.txt`: W1 holds W0, so the release's
-/// change over W1 is the drift, and W1 is the old chain's end as where the
-/// release merges W1 alone.
-fn assert_reads_drift_from_the_end(order: &[TailParent]) {
+/// W0 among them, and keeps W1's `beta.txt`, W0 rewritten in its metadata
+/// alone before its first push where `rewrite_w0` says so: W1 holds W0, so
+/// the release's change over W1 is the drift, and W1 is the old chain's end
+/// as where the release merges W1 alone.
+fn assert_reads_drift_from_the_end(order: &[TailParent], rewrite_w0: bool) {
     // Given: that lab.
-    let fixture = tail_lab_merging(W1Published::Note, false, order, |work| {
+    let fixture = tail_lab_merging(W1Published::Note, rewrite_w0, order, |work| {
         std::fs::write(work.join("beta.txt"), "beta one\n").expect("keep W1's beta.txt");
     });
     let before = entries(&fixture.home);
@@ -1133,12 +1134,20 @@ fn assert_reads_drift_from_the_end(order: &[TailParent]) {
 
 #[test]
 fn a_new_base_record_over_the_last_record_then_the_end_reads_drift_from_the_end() {
-    assert_reads_drift_from_the_end(&[TailParent::W0, TailParent::W1, TailParent::Line]);
+    assert_reads_drift_from_the_end(&[TailParent::W0, TailParent::W1, TailParent::Line], false);
 }
 
 #[test]
 fn a_new_base_record_over_the_end_then_the_last_record_reads_drift_from_the_end() {
-    assert_reads_drift_from_the_end(&[TailParent::W1, TailParent::W0, TailParent::Line]);
+    assert_reads_drift_from_the_end(&[TailParent::W1, TailParent::W0, TailParent::Line], false);
+}
+
+#[test]
+fn a_new_base_record_over_the_last_record_and_an_end_on_its_unchanged_rewrite_reads_drift_from_the_end()
+ {
+    // W1 stands on W0 rewritten in its metadata alone, not on W0 itself: the
+    // rewrite holds all W0 holds, so W1 holds W0 too.
+    assert_reads_drift_from_the_end(&[TailParent::W0, TailParent::W1, TailParent::Line], true);
 }
 
 #[test]
@@ -1414,6 +1423,302 @@ fn a_new_base_record_reads_a_branch_on_a_trunk_that_merged_the_last_record_as_a_
         !event.text.contains("the old chain ends at"),
         "{}",
         event.text
+    );
+}
+
+/// Which clone rewrites W0 in [`changed_rewrite_lab`].
+#[derive(Clone, Copy)]
+enum RewrittenIn {
+    /// The work checkout, where the cut runs: its operation log records W0'
+    /// as W0 rewritten.
+    ThisClone,
+    /// The lab's second clone, which also makes W1 and pushes it under a
+    /// bookmark of its own, so no fetch moves a bookmark of the work
+    /// checkout off W0: the work checkout fetches W0' as a parent of W1 and
+    /// records no rewrite of W0. A fetch that moved `integration` from W0 to
+    /// a commit of its change would record one.
+    AnotherClone,
+}
+
+/// [`changed_rewrite_lab`]: the lab, its home, and W0, W1 and `feat/line`.
+struct ChangedRewrite {
+    lab: Lab,
+    home: tempfile::TempDir,
+    w0: CommitId,
+    w1: CommitId,
+    line: CommitId,
+}
+
+impl ChangedRewrite {
+    /// `cut --new-base WHY --new-base-proof PROOF` in the work checkout.
+    fn cut_on_a_new_base(&self) -> std::process::Output {
+        cut_on_a_new_base(&self.lab, &self.home)
+    }
+}
+
+/// `integration` moved to W1, a merge of the new trunk and W0' made in
+/// `rewritten`, W0' rewritten from the published W0 (its change) to add a
+/// file; not yet pushed from the work checkout. W1.
+fn release_on_a_changed_rewrite(lab: &Lab, w0: &CommitId, rewritten: RewrittenIn) -> CommitId {
+    let squash_into_w0 = [
+        "squash",
+        "--into",
+        w0.as_str(),
+        "--use-destination-message",
+        "--ignore-immutable",
+    ];
+    let elsewhere = match rewritten {
+        RewrittenIn::ThisClone => {
+            lab.jj_work(["new", "-r", w0.as_str(), "-m", "a change by hand"]);
+            std::fs::write(lab.work_path().join("rewrite.txt"), "rewritten\n")
+                .expect("a file of the rewrite");
+            lab.jj_work(squash_into_w0);
+            lab.jj_work(["new", "-r", "main@origin"]);
+            let rewrite = commit_at(lab, "integration");
+            return compose(lab, &["main@upstream", rewrite.as_str()], |_| {});
+        }
+        RewrittenIn::AnotherClone => &lab.second,
+    };
+    let upstream = lab.upstream.to_str().expect("utf-8 path");
+    lab::jj_in(elsewhere, &["git", "remote", "add", "upstream", upstream]);
+    lab::jj_in(elsewhere, &["git", "fetch", "--all-remotes"]);
+    let change = ["new", "-r", w0.as_str(), "-m", "a change by hand"];
+    lab::jj_in(elsewhere, &change);
+    std::fs::write(elsewhere.join("rewrite.txt"), "rewritten elsewhere\n")
+        .expect("a file of the rewrite");
+    lab::jj_in(elsewhere, &squash_into_w0);
+    let message = "integration, composed by hand elsewhere";
+    let w1 = ["new", "-r", "main@upstream", "-r", "@-", "-m", message];
+    lab::jj_in(elsewhere, &w1);
+    lab::jj_in(elsewhere, &["bookmark", "create", "elsewhere", "-r", "@"]);
+    let push = [
+        "git",
+        "push",
+        "--remote",
+        "origin",
+        "--bookmark",
+        "elsewhere",
+    ];
+    lab::jj_in(elsewhere, &push);
+    lab.fetch_work();
+    let w1 = commit_at(lab, "elsewhere@origin");
+    let moved = [
+        "bookmark",
+        "set",
+        "integration",
+        "-r",
+        w1.as_str(),
+        "--allow-backwards",
+    ];
+    lab.jj_work(moved);
+    // W1 is published on `integration` alone, as a release is.
+    lab::jj_in(elsewhere, &["bookmark", "delete", "elsewhere"]);
+    lab::jj_in(
+        elsewhere,
+        &["git", "push", "--remote", "origin", "--deleted"],
+    );
+    w1
+}
+
+/// Whether the work checkout's operation log records `rewrite` as `w0`
+/// rewritten: `jj evolog` of `rewrite` lists `w0`.
+fn records_rewrite(lab: &Lab, rewrite: &CommitId, w0: &CommitId) -> bool {
+    let evolog = std::process::Command::new("jj")
+        .args([
+            "--ignore-working-copy",
+            "evolog",
+            "--no-graph",
+            "-r",
+            rewrite.as_str(),
+            "-T",
+            "commit.commit_id() ++ \" \"",
+        ])
+        .current_dir(lab.work_path())
+        .output()
+        .expect("run jj evolog");
+    assert!(evolog.status.success(), "fixture: jj evolog: {evolog:?}");
+    String::from_utf8_lossy(&evolog.stdout).contains(w0.as_str())
+}
+
+/// W0, the first cut of `feat/alpha`, published; upstream moves on; then
+/// W0' rewritten from W0 (its change) in `rewritten`, to add a file, a
+/// change of its tree no event records, and W1, published by hand as a
+/// merge of W0' and the new trunk, which a full-id note names where
+/// `published` says so; `feat/line` on the new trunk; then `integration`
+/// published as a merge of `parents`, in that order.
+fn changed_rewrite_lab(
+    published: bool,
+    rewritten: RewrittenIn,
+    parents: &[TailParent],
+) -> ChangedRewrite {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        first.status.success(),
+        "fixture: first cut: {}",
+        both(&first)
+    );
+    let w0 = publish(&lab);
+    lab.advance_upstream("upstream moved on\n");
+    let w1 = release_on_a_changed_rewrite(&lab, &w0, rewritten);
+    assert_eq!(publish(&lab), w1, "fixture: W1 is published");
+    let rewrite = lab::release_parents(&lab, "integration")
+        .into_iter()
+        .find(|parent| *parent != commit_at(&lab, "main@upstream"))
+        .expect("fixture: W1 stands on W0'");
+    assert_ne!(rewrite, w0, "fixture: W0 rewritten");
+    assert_eq!(
+        lab.revision(lab.work_path(), rewrite.as_str(), "change_id"),
+        lab.revision(lab.work_path(), w0.as_str(), "change_id"),
+        "fixture: W0' is W0's change"
+    );
+    assert_eq!(
+        records_rewrite(&lab, &rewrite, &w0),
+        matches!(rewritten, RewrittenIn::ThisClone),
+        "fixture: the work checkout records W0' as W0 rewritten only where it rewrote W0"
+    );
+    if published {
+        note_published(&lab, &home, &w1);
+    }
+    let line = commit_on(&lab, "feat/line", "main@upstream", "line.txt");
+    let parents: Vec<&str> = parents
+        .iter()
+        .map(|parent| match parent {
+            TailParent::W0 => w0.as_str(),
+            TailParent::W1 => w1.as_str(),
+            TailParent::Line => "feat/line",
+        })
+        .collect();
+    compose(&lab, &parents, |_| {});
+    publish(&lab);
+    ChangedRewrite {
+        lab,
+        home,
+        w0,
+        w1,
+        line,
+    }
+}
+
+/// A record on a new base over [`changed_rewrite_lab`] with no note of W1,
+/// W0 rewritten in `rewritten`, where the release merges W0, W1 and
+/// `feat/line`: W1 holds W0's change though not W0.
+fn assert_refuses_an_unnoted_release_on_a_changed_rewrite(rewritten: RewrittenIn) {
+    // Given: that lab.
+    let fixture = changed_rewrite_lab(
+        false,
+        rewritten,
+        &[TailParent::W0, TailParent::W1, TailParent::Line],
+    );
+    let before = entries(&fixture.home).len();
+
+    // When: the cut runs with `--new-base`.
+    let refused = fixture.cut_on_a_new_base();
+
+    // Then: it is refused, naming W1 and the note with its full id, and
+    // writes nothing: W1 is a release of the old chain, or a branch stacked
+    // on one.
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains("no `record: published` note of integration names it by its full id"),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("--evidence {}", fixture.w1.as_str())),
+        "{out}"
+    );
+    assert_eq!(entries(&fixture.home).len(), before, "{out}");
+}
+
+#[test]
+fn a_new_base_record_refuses_an_unnoted_release_on_a_rewrite_that_changed_the_last_record() {
+    assert_refuses_an_unnoted_release_on_a_changed_rewrite(RewrittenIn::ThisClone);
+}
+
+#[test]
+fn a_new_base_record_refuses_an_unnoted_release_on_a_rewrite_another_clone_made() {
+    assert_refuses_an_unnoted_release_on_a_changed_rewrite(RewrittenIn::AnotherClone);
+}
+
+#[test]
+fn a_new_base_record_ends_the_old_chain_at_a_noted_release_on_a_rewrite_another_clone_made() {
+    // Given: the lab where another clone rewrote W0 and made W1, a full-id
+    // note names W1, and the release merges W1 and `feat/line` alone.
+    let fixture = changed_rewrite_lab(
+        true,
+        RewrittenIn::AnotherClone,
+        &[TailParent::W1, TailParent::Line],
+    );
+    let before = entries(&fixture.home).len();
+
+    // When: the cut runs with `--new-base`.
+    let recorded = fixture.cut_on_a_new_base();
+
+    // Then: it records W1 as the old chain's end, a carrier, and
+    // `feat/line` as its member.
+    let out = both(&recorded);
+    assert_eq!(entries(&fixture.home).len(), before + 1, "{out}");
+    let event = newest_event(&fixture.home);
+    assert!(
+        event.text.contains(&format!(
+            "the old chain ends at {}, which no event records",
+            fixture.w1.short()
+        )),
+        "{}",
+        event.text
+    );
+    assert!(records_carrier(&event, &fixture.w1), "{event:?}");
+    assert!(records_member(&event, &fixture.line), "{event:?}");
+}
+
+/// A record on a new base over [`changed_rewrite_lab`] with a noted W1,
+/// W0 rewritten in `rewritten`, where the release merges `order`, W0 among
+/// them: W1 stands on W0', which changed W0's tree, so W1 does not hold
+/// W0, and no one release holds every earlier write the release merges.
+fn assert_refused_with_no_end_holding_the_others(rewritten: RewrittenIn, order: &[TailParent]) {
+    // Given: that lab.
+    let fixture = changed_rewrite_lab(true, rewritten, order);
+    let before = entries(&fixture.home).len();
+
+    // When: the cut runs with `--new-base`.
+    let refused = fixture.cut_on_a_new_base();
+
+    // Then: it is refused, naming W1 and W0, in either order, and writes
+    // nothing.
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(out.contains("no end of the old chain among"), "{out}");
+    assert!(
+        out.contains(fixture.w1.short()) && out.contains(fixture.w0.short()),
+        "{out}"
+    );
+    assert_eq!(entries(&fixture.home).len(), before, "{out}");
+}
+
+#[test]
+fn a_new_base_record_refuses_an_end_that_does_not_hold_the_last_record_it_merges() {
+    assert_refused_with_no_end_holding_the_others(
+        RewrittenIn::ThisClone,
+        &[TailParent::W0, TailParent::W1, TailParent::Line],
+    );
+}
+
+#[test]
+fn a_new_base_record_refuses_an_end_that_does_not_hold_the_last_record_it_merges_after_it() {
+    assert_refused_with_no_end_holding_the_others(
+        RewrittenIn::ThisClone,
+        &[TailParent::W1, TailParent::W0, TailParent::Line],
+    );
+}
+
+#[test]
+fn a_new_base_record_refuses_an_end_on_a_rewrite_another_clone_made_beside_the_last_record() {
+    assert_refused_with_no_end_holding_the_others(
+        RewrittenIn::AnotherClone,
+        &[TailParent::W0, TailParent::W1, TailParent::Line],
     );
 }
 

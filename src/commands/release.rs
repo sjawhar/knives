@@ -343,11 +343,13 @@ mod published_note_tests {
             "record: published! Release v1",
             "record: published\u{2014} Release v1",
             "record: published (v1)",
+            "record: published- Release went live",
         ] {
             assert!(states_publication(stated), "{stated}");
         }
         for unstated in [
             "record: published? no, this commit was only a candidate",
+            "record: published ? No, this was only a candidate",
             "record: publishedx",
             "record: published-candidate",
             "record: published_v1",
