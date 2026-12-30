@@ -1034,7 +1034,7 @@ pub(crate) fn run_release(
                 // members of the write they are on, and its whole change over
                 // that write is the fix by hand its record holds, so no drift
                 // is read.
-                let drift_carrier = newest_carrier(&opened, &carriers)?;
+                let drift_carrier = drift_carrier(&opened, &carriers, &old_chain.ends)?;
                 let committed = CommittedCut {
                     commit: published,
                     parents: &parents,
@@ -1049,10 +1049,10 @@ pub(crate) fn run_release(
                         // The drift is the published commit's own change
                         // over the release it was made on, never over
                         // itself: a file no member explains is named. That
-                        // release is the carrier that holds every other,
-                        // whatever the order of the parents
-                        // ([`newest_carrier`]). A record on a new upstream
-                        // base reads it too: its own members, which stand
+                        // release is the first carrier, or on a record on a
+                        // new upstream base the old chain's end that holds
+                        // every other carrier ([`drift_carrier`]). Such a
+                        // record reads it too: its own members, which stand
                         // on that base, explain every file upstream changed
                         // between the two bases, and a file none of them
                         // explains is a change by hand there as anywhere
@@ -2490,13 +2490,14 @@ struct OldChainEnds {
 /// A tag does not: it is read in this clone, any clone may set one, and it
 /// names no branch, so a tag on a branch stacked on the release would take
 /// that branch out of the member audit. Nor does a prefix of its id, which
-/// may name another commit. A parent with no such note is `unpublished`,
-/// unless it holds the write through the trunk alone
-/// ([`holds_through_trunk`]): a branch made on a trunk that merged the
-/// release, which is a member as on every other cut. Where the ledger
-/// records no write of `name`, or this repository does not hold the newest
-/// one, nothing counts, and [`checked_new_base`] refuses the record for
-/// that reason.
+/// may name another commit. A parent with no such note is `unpublished`
+/// where it holds the write apart from the trunk
+/// ([`holds_apart_from_trunk`]); one that holds it through the trunk's
+/// history alone, as a branch made on a trunk that merged the release
+/// does, is a member as on every other cut. Where the ledger records no
+/// write of `name`, or this repository does not hold the newest one,
+/// nothing counts, and [`checked_new_base`] refuses the record for that
+/// reason.
 fn old_chain_ends(
     opened: &knives::jj::Repo,
     (ledger, name, entry): (&[knives::ledger::Entry], &str, &knives::config::RepoEntry),
@@ -2521,54 +2522,62 @@ fn old_chain_ends(
         }
         if notes.note_names_in_full(&parent) {
             found.ends.push(parent);
-        } else if !holds_through_trunk(opened, &last, (&parent, trunk))? {
+        } else if holds_apart_from_trunk(opened, &last, (&parent, trunk))? {
             found.unpublished.push(parent);
         }
     }
     Ok(found)
 }
 
-/// Whether `parent` holds `last`, the branch's newest recorded write,
-/// through the upstream `trunk`: a fork point of the two holds `last`
-/// ([`knives::release_model::published_holds`]) and is no commit of
-/// `last`'s own change, as where upstream merged the release and `parent`
-/// is a branch made on the trunk since. A release of the old chain made on
-/// `last` forks from the trunk at `last` itself, or below it.
-fn holds_through_trunk(
+/// Whether `parent` holds `last`, the branch's newest recorded write, apart
+/// from the upstream `trunk`: along a path that holds no commit the trunk
+/// holds before it reaches `last`, a commit of `last`'s change, or a
+/// standing rewrite of `last` ([`knives::jj::Repo::reaches_apart_from`]).
+/// So a release of the old chain made on `last` holds it apart from the
+/// trunk whether or not it merged the trunk too, and so does every commit
+/// when the trunk does not hold `last`; a branch made on a trunk that
+/// merged the release holds it only through the trunk.
+fn holds_apart_from_trunk(
     opened: &knives::jj::Repo,
     last: &CommitId,
     (parent, trunk): (&CommitId, &CommitId),
 ) -> anyhow::Result<bool> {
-    let own_change = opened.change_id_of(last.as_str())?;
-    for fork in opened.fork_points(parent, trunk)? {
-        if opened.change_id_of(fork.as_str())? != own_change
-            && knives::release_model::published_holds(opened, last, &fork)?
-        {
-            return Ok(true);
+    let mut targets = vec![last.clone()];
+    let change = opened.change_id_of(last.as_str())?;
+    for commit in opened
+        .visible_commits_of_change(change.as_str())?
+        .into_iter()
+        .chain(opened.standing_rewrites_of(last)?)
+    {
+        if !targets.contains(&commit) {
+            targets.push(commit);
         }
     }
-    Ok(false)
+    Ok(opened.reaches_apart_from(parent, &targets, trunk)?)
 }
 
-/// The carrier of a release that holds every other carrier of it
-/// ([`knives::release_model::published_holds`]): the release it was made
-/// on, such as the old chain's end where a record on a new upstream base
-/// merges the last record too. The first carrier where none holds all the
-/// others, and `None` where there is none. The order of the parents does
-/// not change the answer where one holds all.
-fn newest_carrier<'c>(
+/// The carrier the published commit's drift is read from. On a record on
+/// a new upstream base, an old chain's end that every other carrier is an
+/// ancestor of ([`old_chain_ends`]): the release the commit was made on, so
+/// a release that merges the last record as well as its end reads as one
+/// that merges the end alone, in either order. Else, and on every other
+/// record, the first carrier, `None` where there is none. Only an end
+/// counts, and only by descent: a carrier that holds another by its change
+/// or as a standing rewrite of it, such as a rewrite of a recorded write,
+/// can carry a change by hand of its own, and read as the base it would
+/// hide it.
+fn drift_carrier<'c>(
     opened: &knives::jj::Repo,
     carriers: &'c [CommitId],
+    ends: &[CommitId],
 ) -> anyhow::Result<Option<&'c CommitId>> {
-    'candidates: for candidate in carriers {
+    'ends: for end in carriers.iter().filter(|carrier| ends.contains(carrier)) {
         for other in carriers {
-            if other != candidate
-                && !knives::release_model::published_holds(opened, other, candidate)?
-            {
-                continue 'candidates;
+            if other != end && !opened.is_ancestor(other, end)? {
+                continue 'ends;
             }
         }
-        return Ok(Some(candidate));
+        return Ok(Some(end));
     }
     Ok(carriers.first())
 }

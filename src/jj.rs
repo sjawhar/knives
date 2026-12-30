@@ -2998,22 +2998,33 @@ impl Repo {
         }
     }
 
-    /// The newest commits that both `commit` and `tip` reach: their fork
-    /// point, or each of them where the histories criss-cross.
-    /// [`Self::common_ancestor`] answers only where there is one.
-    pub fn fork_points(&self, commit: &CommitId, tip: &CommitId) -> Result<Vec<CommitId>, JjError> {
-        let commit = self.commit(commit.as_str())?.id().clone();
-        let tip = self.commit(tip.as_str())?.id().clone();
-        let common = block_on(
-            self.repo
-                .index()
-                .common_ancestors(std::slice::from_ref(&commit), std::slice::from_ref(&tip)),
-        )
-        .map_err(|error| JjError::Revision {
-            revision: commit.to_string(),
-            detail: error.to_string(),
-        })?;
-        Ok(common.iter().map(commit_id).collect())
+    /// Whether `tip` reaches one of `targets` along a path that holds no
+    /// commit `trunk` holds before it: one of `targets`, or a child of one,
+    /// is in `trunk..tip`. Every ancestor of a commit `trunk` holds is one
+    /// `trunk` holds too, so a path that passes through the trunk's history
+    /// reaches a target only through a child the trunk holds, and a path
+    /// that does not leaves a child, or the target itself, outside it.
+    pub fn reaches_apart_from(
+        &self,
+        tip: &CommitId,
+        targets: &[CommitId],
+        trunk: &CommitId,
+    ) -> Result<bool, JjError> {
+        let tip_id = self.commit(tip.as_str())?.id().clone();
+        let trunk_id = self.commit(trunk.as_str())?.id().clone();
+        let mut ids = Vec::new();
+        for target in targets {
+            ids.push(self.commit(target.as_str())?.id().clone());
+        }
+        let targets = ResolvedRevsetExpression::commits(ids);
+        let found = self.revset_ids(
+            targets.union(&targets.children()).intersection(
+                &ResolvedRevsetExpression::commit(trunk_id)
+                    .range(&ResolvedRevsetExpression::commit(tip_id)),
+            ),
+            tip.as_str(),
+        )?;
+        Ok(!found.is_empty())
     }
 
     /// Whether `commit` and `tip` share history: some commit other than the

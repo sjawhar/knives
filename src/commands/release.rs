@@ -311,10 +311,12 @@ pub fn published_release(
 pub struct PublishedNotes<'l>(Vec<&'l Entry>);
 
 /// Whether a note's text states a publication: `record:`, then the word
-/// `published` ended by a space, `.`, `:`, `;`, `,` or the end of the text,
-/// as in `record: published v1.2 at …` or `record: published. Cut …`.
+/// `published`, ended by the end of the text or by a character that is no
+/// letter, digit, `_`, `-` or `?`, as in `record: published v1.2 at …`,
+/// `record: published. Cut …` or `record: published! Release …`.
 /// `record: published? no, …` asks and states nothing, and neither does
-/// `record: publishedx`; the words after `published` are the writer's.
+/// `record: publishedx` or `record: published-candidate`, another word; the
+/// words after `published` are the writer's.
 fn states_publication(text: &str) -> bool {
     text.trim_start()
         .strip_prefix("record:")
@@ -323,7 +325,7 @@ fn states_publication(text: &str) -> bool {
             after
                 .chars()
                 .next()
-                .is_none_or(|next| next.is_whitespace() || matches!(next, '.' | ':' | ';' | ','))
+                .is_none_or(|next| !(next.is_alphanumeric() || matches!(next, '_' | '-' | '?')))
         })
 }
 
