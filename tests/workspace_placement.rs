@@ -613,11 +613,12 @@ fn start_refuses_a_branch_named_for_the_primary_workspace_under_a_configured_dir
 }
 
 #[test]
-fn finish_leaves_a_symbolic_link_at_the_workspace_path_alone() {
+fn finish_refuses_a_symbolic_link_at_the_workspace_path_to_a_directory_start_did_not_record() {
     // Given: a real workspace of this branch, moved away from the path jj
-    // recorded, and a symbolic link to it at that path. `remove_dir_all`
-    // unlinks a symlink rather than following it; reporting that as "removed"
-    // would hide a live directory whose registration is gone.
+    // recorded, and a symbolic link to it at that path, with no `start` that
+    // recorded the directory. `remove_dir_all` unlinks a symlink rather than
+    // following it, and forgetting the registration would leave a live
+    // directory nothing names.
     let lab = Lab::new();
     let (home, _workspaces) = home_with_workspaces(&lab);
     let recorded = home.path().join("elsewhere").join("feat-gamma");
@@ -635,8 +636,9 @@ fn finish_leaves_a_symbolic_link_at_the_workspace_path_alone() {
         &["--text", "finish", "feat/gamma", "--repo", "demo"],
     );
 
-    // Then: the link and its target survive, and the output says what it found
-    assert!(finished.status.success(), "{finished:?}");
+    // Then: it refuses, naming the link and its target; both survive, and
+    // so does the registration
+    assert_eq!(finished.status.code(), Some(3), "{finished:?}");
     assert!(
         std::fs::symlink_metadata(&recorded)
             .expect("link metadata")
@@ -648,10 +650,19 @@ fn finish_leaves_a_symbolic_link_at_the_workspace_path_alone() {
         moved.join(".jj").is_dir(),
         "finish removed the link's target"
     );
-    let stdout = String::from_utf8_lossy(&finished.stdout);
+    let stderr = String::from_utf8_lossy(&finished.stderr);
+    let target = moved.canonicalize().expect("resolve the target");
     assert!(
-        stdout.contains("symbolic link") && !stdout.contains("removed"),
-        "finish misdescribed a symbolic link: {stdout}"
+        stderr.contains(&format!(
+            "{} is a symbolic link to {}",
+            recorded.display(),
+            target.display()
+        )),
+        "finish did not name the link and its target: {finished:?}"
+    );
+    assert_eq!(
+        workspaces_of(&lab.work),
+        vec!["default".to_owned(), "feat-gamma".to_owned()]
     );
 }
 
