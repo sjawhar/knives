@@ -4702,7 +4702,22 @@ impl Repo {
         // decoding was a third of the main thread's samples. The walk the
         // range would take reaches exactly the range: a commit of `base..tip`
         // reaches `tip` only through commits that are in it too.
+        //
+        // That holds while the index and the commits agree on each commit's
+        // parents. In a shallow git repository they need not: jj-lib reads a
+        // shallow root with the root commit as its only parent, while the
+        // index keeps the parents it recorded if it saw the history whole,
+        // before a `git fetch --depth` cut it. The walk stops at the shallow
+        // root and the index does not, so where git lists shallow roots the
+        // range is walked through its commits as before.
         let base = self.commit(base.as_str())?.id().clone();
+        if self.may_list_shallow_roots() {
+            return Ok(self
+                .commits_between(std::slice::from_ref(&base), tip)?
+                .iter()
+                .map(|commit| ChangeId::new(commit.change_id().to_string()))
+                .collect());
+        }
         let tip = self.commit(tip.as_str())?.id().clone();
         let revision = tip.hex();
         let revision_error = revset_error(&revision);
@@ -4716,6 +4731,23 @@ impl Repo {
                     .map_err(revision_error)
             })
             .collect()
+    }
+
+    /// Whether git may list shallow roots for this repository: commits jj-lib
+    /// reads with the root commit as their only parent, whatever parents the
+    /// index recorded for them. This reads the list jj-lib's git backend
+    /// reads, and a list git cannot read counts as one. A repository on
+    /// another backend has none.
+    fn may_list_shallow_roots(&self) -> bool {
+        self.repo
+            .store()
+            .backend_impl::<GitBackend>()
+            .is_some_and(|backend| {
+                !backend
+                    .git_repo()
+                    .shallow_commits()
+                    .is_ok_and(|roots| roots.is_none())
+            })
     }
 
     fn commit(&self, revision: &str) -> Result<jj_lib::commit::Commit, JjError> {
@@ -11251,6 +11283,130 @@ mod tests {
                 &CommitId::new(merge.as_str())
             )
             .expect("change ids between"),
+            listed
+        );
+    }
+
+    #[test]
+    fn a_range_across_a_shallow_boundary_holds_what_the_commit_walk_reaches() {
+        // jj indexed `base`, `a` and `b` while the history was whole. A
+        // `git fetch --depth=2` of `b` then makes `a` a shallow root: jj-lib
+        // reads `a` with the root commit as its only parent, while the index
+        // keeps `base` as `a`'s parent and `base`'s object stays. The walk
+        // over the commits stops at `a`; the range must stop there too.
+        use jj_lib::repo::Repo as _;
+
+        let _lock = environment_lock();
+        let fixture = change_ranges_fixture();
+        let ChangeRanges {
+            checkout,
+            base,
+            a,
+            b,
+            elsewhere,
+            ..
+        } = &fixture;
+        let (from, to) = (CommitId::new(elsewhere.as_str()), CommitId::new(b.as_str()));
+        let whole = super::Repo::open(checkout).expect("open whole history");
+        let below = whole.change_id_of(base).expect("change id of base");
+        let complete = whole.change_ids_between(&from, &to).expect("whole range");
+        assert!(
+            complete.len() == 3 && complete.contains(&below),
+            "base, a and b: {complete:?}"
+        );
+        drop(whole);
+
+        let remote = checkout.with_file_name("shallow-source.git");
+        let remote = remote.to_str().expect("UTF-8 remote path");
+        fixture_command("git", checkout, &["init", "--bare", remote]);
+        fixture_command(
+            "git",
+            checkout,
+            &["push", remote, &format!("{b}:refs/heads/tip")],
+        );
+        fixture_command(
+            "git",
+            checkout,
+            &["fetch", "--depth=2", "--no-tags", remote, "refs/heads/tip"],
+        );
+        assert_eq!(
+            fixture_command("git", checkout, &["rev-parse", "--is-shallow-repository"]),
+            "true"
+        );
+        fixture_command(
+            "git",
+            checkout,
+            &["cat-file", "-e", &format!("{base}^{{commit}}")],
+        );
+
+        let shallow = super::Repo::open(checkout).expect("open shallow history");
+        let boundary = shallow.commit(a).expect("read a");
+        assert_eq!(
+            boundary.parent_ids(),
+            [shallow.repo.store().root_commit_id().clone()],
+            "jj-lib must read a as a shallow root, or this test proves nothing"
+        );
+        let start = shallow
+            .commit(elsewhere)
+            .expect("read elsewhere")
+            .id()
+            .clone();
+        let walked: std::collections::BTreeSet<_> = shallow
+            .commits_between(&[start], &to)
+            .expect("walk the commits")
+            .iter()
+            .map(|commit| crate::ids::ChangeId::new(commit.change_id().to_string()))
+            .collect();
+        assert!(
+            walked.len() == 2 && !walked.contains(&below),
+            "a and b: {walked:?}"
+        );
+        assert_eq!(
+            shallow
+                .change_ids_between(&from, &to)
+                .expect("shallow range"),
+            walked
+        );
+    }
+
+    #[test]
+    fn a_range_with_a_concealed_endpoint_fails_and_a_concealed_interior_commit_counts() {
+        let _lock = environment_lock();
+        let fixture = change_ranges_fixture();
+        let ChangeRanges {
+            checkout,
+            base,
+            a,
+            merge,
+            ..
+        } = &fixture;
+        let (from, to) = (CommitId::new(base.as_str()), CommitId::new(merge.as_str()));
+        let listed = listed_change_ids(checkout, &format!("{base}..{merge}"));
+        assert_eq!(listed.len(), 4, "a, b, c and the merge");
+        for concealed in [&from, &to] {
+            let reading = super::Repo::open(checkout)
+                .expect("open fixture")
+                .concealing(concealed)
+                .expect("conceal an endpoint");
+            match reading.change_ids_between(&from, &to) {
+                Err(JjError::Revision { revision, detail }) => {
+                    assert_eq!(revision, concealed.as_str());
+                    assert_eq!(
+                        detail,
+                        "this reading takes it for a commit the repository does not hold"
+                    );
+                }
+                other => panic!("concealed endpoint {concealed} gave {other:?}"),
+            }
+        }
+        let reading = super::Repo::open(checkout)
+            .expect("open fixture")
+            .concealing(&CommitId::new(a.as_str()))
+            .expect("conceal an interior commit");
+        assert_eq!(
+            reading
+                .change_ids_between(&from, &to)
+                .expect("range around a concealed interior commit"),
             listed
         );
     }

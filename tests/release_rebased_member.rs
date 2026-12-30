@@ -533,3 +533,111 @@ fn a_landed_member_that_kept_growing_gets_one_answer_from_plan_include_and_advan
     );
     assert_eq!(parents.len(), before);
 }
+
+/// A published release `integration` that holds alpha's commit from before a
+/// rebase, and a branch `feat/elsewhere` two commits ahead of the rebased
+/// alpha: only alpha's change id, two commits below feat/elsewhere's tip, ties
+/// that branch to the released alpha. With `shallow`, a `git fetch --depth=2`
+/// of feat/elsewhere's tip, after jj indexed the whole history, makes the
+/// commit below the tip a shallow root, with the rebased alpha beyond it.
+/// Returns the published release's commit, for `cut --at`.
+fn alpha_below_a_later_branch(shallow: bool) -> (Lab, tempfile::TempDir, CommitId) {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let old_alpha = commit_at(&lab, "feat/alpha");
+    lab.jj_work(["new", "main@upstream", "-m", "new base"]);
+    lab.jj_work(["rebase", "-r", "feat/alpha", "-d", "@"]);
+    let new_alpha = commit_at(&lab, "feat/alpha");
+    let repo = Repo::open(lab.work_path()).expect("open");
+    assert!(
+        old_alpha != new_alpha
+            && repo.change_id_of(old_alpha.as_str()).expect("old change")
+                == repo.change_id_of(new_alpha.as_str()).expect("new change"),
+        "the rebase must rewrite alpha and keep its change"
+    );
+    drop(repo);
+    lab.jj_work(["new", new_alpha.as_str(), "-m", "below the tip"]);
+    lab.jj_work(["new", "-m", "elsewhere tip"]);
+    lab.jj_work(["bookmark", "create", "feat/elsewhere", "-r", "@"]);
+    lab.jj_work([
+        "bookmark",
+        "set",
+        "feat/alpha",
+        "--allow-backwards",
+        "-r",
+        old_alpha.as_str(),
+    ]);
+    let (home, _consumer) = release_test_home(&lab);
+    std::fs::remove_file(home.path().join("local-consumer")).expect("remove the consumer");
+    let registry = home.path().join("repos.toml");
+    let config = std::fs::read_to_string(&registry).expect("read the registry");
+    std::fs::write(
+        &registry,
+        format!("{config}release_branch = \"integration\"\n"),
+    )
+    .expect("fix the release branch");
+    lab.jj_work([
+        "new",
+        "-r",
+        "main@upstream",
+        "-r",
+        "feat/alpha",
+        "-r",
+        "feat/beta",
+        "-m",
+        "published release",
+    ]);
+    lab.jj_work(["bookmark", "create", "integration", "-r", "@"]);
+    lab.jj_work(["new", "main@upstream"]);
+    lab.push_branch("integration");
+    lab.fetch_work();
+    let at = commit_at(&lab, "integration@origin");
+    if shallow {
+        let tip = commit_at(&lab, "feat/elsewhere");
+        let remote = lab.temp_path().join("shallow-source.git");
+        lab::git_bare_repository(&remote);
+        let remote = remote.to_str().expect("UTF-8 remote path");
+        lab::git_output(
+            lab.work_path(),
+            ["push", remote, &format!("{tip}:refs/heads/tip")],
+        );
+        lab::git_output(
+            lab.work_path(),
+            ["fetch", "--depth=2", "--no-tags", remote, "refs/heads/tip"],
+        );
+        assert_eq!(
+            lab::git_output(lab.work_path(), ["rev-parse", "--is-shallow-repository"]),
+            "true"
+        );
+    }
+    (lab, home, at)
+}
+
+#[test]
+fn a_cut_reads_a_branch_only_down_to_a_shallow_boundary() {
+    // With the whole history, feat/elsewhere carries the released alpha's
+    // change, so the cut takes it for alpha moved on. Below a shallow
+    // boundary jj reads no parents, so in a shallow clone feat/elsewhere
+    // shares nothing with the release.
+    let advanced = "feat/elsewhere has advanced past its parent in integration; \
+                    `knives release advance feat/elsewhere` moves it";
+    let missing = "feat/elsewhere is not in integration; \
+                   `knives release include feat/elsewhere` adds it";
+    for (shallow, wanted, unwanted) in [(false, advanced, missing), (true, missing, advanced)] {
+        let (lab, home, at) = alpha_below_a_later_branch(shallow);
+
+        let cut = knives_release(&lab, &home, &["cut", "--at", at.as_str()]);
+
+        let stdout = String::from_utf8_lossy(&cut.stdout);
+        assert!(
+            cut.status.success(),
+            "shallow {shallow}: {stdout}\n{}",
+            String::from_utf8_lossy(&cut.stderr)
+        );
+        assert!(
+            stdout.contains(wanted) && !stdout.contains(unwanted),
+            "shallow {shallow}: {stdout}"
+        );
+    }
+}
