@@ -357,25 +357,23 @@ impl std::fmt::Display for PublishError {
         match self {
             Self::Retain(_) => write!(
                 f,
-                "{facts}; no event was appended, and every bookmark is where it was before this \
-                 command"
+                "{facts}; no event was appended, and the write moved no bookmark"
             ),
             Self::UrlsUnread { remote, .. } => write!(
                 f,
-                "{facts}; no event was appended, and every bookmark is where it was before this \
-                 command, so the same command makes the write again once git reads the URLs of \
-                 {remote}"
+                "{facts}; no event was appended, and the write moved no bookmark, so the same \
+                 command makes the write again once git reads the URLs of {remote}"
             ),
             Self::PushesElsewhere { remote, .. } => write!(
                 f,
-                "{facts}; no event was appended, and every bookmark is where it was before this \
-                 command, so the same command makes the write again once every push URL of \
-                 {remote} names the repository its fetch URL names"
+                "{facts}; no event was appended, and the write moved no bookmark, so the same \
+                 command makes the write again once every push URL of {remote} names the \
+                 repository its fetch URL names"
             ),
             Self::Refused { remote, .. } => write!(
                 f,
-                "{facts}; no event was appended, and every bookmark is where it was before this \
-                 command, so the same command makes the write again once {remote} takes the push"
+                "{facts}; no event was appended, and the write moved no bookmark, so the same \
+                 command makes the write again once {remote} takes the push"
             ),
         }
     }

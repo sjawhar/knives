@@ -382,6 +382,27 @@ impl Lab {
         jj(&self.work, ["git", "fetch", "--remote", "upstream"]);
     }
 
+    /// A commit on upstream's own branch `name`, pushed there, without the
+    /// work checkout fetching upstream afterwards: its `<name>@upstream`
+    /// view stays behind.
+    pub(crate) fn advance_upstream_branch_unfetched(&self, name: &str, content: &str) {
+        git(&self.maintainer, &self.trunk, ["checkout", name]);
+        std::fs::write(self.maintainer.join("UPSTREAM.md"), content)
+            .expect("write upstream branch advance");
+        git(&self.maintainer, &self.trunk, ["add", "UPSTREAM.md"]);
+        git(
+            &self.maintainer,
+            &self.trunk,
+            ["commit", "-m", "advance the upstream branch"],
+        );
+        git(&self.maintainer, &self.trunk, ["push", "origin", name]);
+        git(
+            &self.maintainer,
+            &self.trunk,
+            ["checkout", self.trunk.as_str()],
+        );
+    }
+
     /// [`Self::advance_upstream`] without the work checkout fetching upstream
     /// afterwards: its `main@upstream` view stays behind.
     pub(crate) fn advance_upstream_unfetched(&self, content: &str) {
@@ -1357,15 +1378,9 @@ enum Held {
 impl Holding {
     /// Hold each call of `real` whose ` $* ` matches `pattern`.
     pub fn new(real: &Path, pattern: &str) -> Self {
-        use std::os::unix::fs::PermissionsExt as _;
-        let root = tempfile::tempdir().expect("holding directory");
-        let bin = root.path().join("bin");
-        std::fs::create_dir_all(&bin).expect("holding bin directory");
-        let name = real.file_name().expect("a program has a file name");
-        let script = bin.join(name);
-        std::fs::write(
-            &script,
-            format!(
+        Self::program(
+            real,
+            &format!(
                 "#!/bin/sh\n\
                  case \" $* \" in\n\
                  {pattern})\n\
@@ -1379,8 +1394,70 @@ impl Holding {
                 real.display()
             ),
         )
-        .expect("write the holding program");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+    }
+
+    /// Hold each `jj` query of `revset` once jj has answered it: the call
+    /// runs the real jj, then waits at the gate before it gives jj's output
+    /// and exit back. What the command read with it is fixed before the gate
+    /// opens, so a test can change the repository between that read and the
+    /// command's next one. A query reaches jj as the alias its
+    /// `--config-file` defines ([`knives::jj::commits_matching`]); a call
+    /// whose file defines another revset, or none, runs at once.
+    pub fn after_query(revset: &str) -> Self {
+        let real = on_path("jj");
+        let holding = Self::program(
+            &real,
+            &format!(
+                "#!/bin/sh\n\
+                 query=\n\
+                 previous=\n\
+                 for argument in \"$@\"; do\n\
+                 \x20 [ \"$previous\" = --config-file ] && query=$argument\n\
+                 \x20 previous=$argument\n\
+                 done\n\
+                 if [ -n \"$LAB_HOLD_GATE\" ] && [ -n \"$query\" ] \
+                 && grep -qxF -f \"$LAB_HOLD_GATE.query\" \"$query\"; then\n\
+                 \x20 answer=\"$LAB_HOLD_GATE.answer.$$\"\n\
+                 \x20 '{real}' \"$@\" > \"$answer.out\" 2> \"$answer.err\"\n\
+                 \x20 status=$?\n\
+                 \x20 : > \"$LAB_HOLD_GATE.waiting\"\n\
+                 \x20 i=0\n\
+                 \x20 while [ ! -e \"$LAB_HOLD_GATE\" ] && [ $i -lt 4800 ]; do sleep 0.05; i=$((i+1)); done\n\
+                 \x20 cat \"$answer.out\"\n\
+                 \x20 cat \"$answer.err\" >&2\n\
+                 \x20 rm -f \"$answer.out\" \"$answer.err\"\n\
+                 \x20 exit $status\n\
+                 fi\n\
+                 exec '{real}' \"$@\"\n",
+                real = real.display()
+            ),
+        );
+        // The line of the query file that defines the alias as `revset`, as
+        // knives spells both: each a TOML string.
+        let spelled = |text: &str| toml::Value::String(text.to_owned()).to_string();
+        std::fs::write(
+            holding.root.path().join("gate.query"),
+            format!(
+                "{} = {}\n",
+                spelled("knives_internal_query()"),
+                spelled(revset)
+            ),
+        )
+        .expect("write the held query");
+        holding
+    }
+
+    /// A holding whose program, first on a `PATH` of its own under `real`'s
+    /// name, is `script`.
+    fn program(real: &Path, script: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().expect("holding directory");
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).expect("holding bin directory");
+        let name = real.file_name().expect("a program has a file name");
+        let script_path = bin.join(name);
+        std::fs::write(&script_path, script).expect("write the holding program");
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
             .expect("make the holding program executable");
         let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
             &std::env::var_os("PATH").expect("PATH"),
@@ -2457,4 +2534,196 @@ pub fn another_place_on_this_host() -> String {
         "fixture: this test runs in the other namespace"
     );
     format!("{host} {other}")
+}
+
+/// What a read must leave as it found it in a colocated checkout: every ref,
+/// every Git object, every file of jj's commit metadata
+/// (`.jj/repo/store/extra`), and every lock file under `.git` and `.jj`
+/// ([`repository`]).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Repository {
+    refs: Vec<String>,
+    objects: Vec<String>,
+    commit_metadata: Vec<String>,
+    locks: Vec<String>,
+}
+
+/// [`Repository`] of the colocated checkout at `checkout`.
+pub fn repository(checkout: &Path) -> Repository {
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(checkout)
+            .output()
+            .expect("run git");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        let mut lines: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        lines.sort();
+        lines
+    };
+    let mut locks = files_under(&checkout.join(".git"));
+    locks.extend(files_under(&checkout.join(".jj")));
+    locks.retain(|path| {
+        let path = Path::new(path);
+        path.file_name().is_some_and(|name| name == "lock")
+            || path
+                .extension()
+                .is_some_and(|extension| extension == "lock")
+    });
+    Repository {
+        refs: git(&["for-each-ref", "--format=%(refname) %(objectname)"]),
+        objects: git(&[
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check=%(objectname) %(objecttype)",
+        ]),
+        commit_metadata: files_under(&checkout.join(".jj/repo/store/extra")),
+        locks,
+    }
+}
+
+/// Every file under `directory`, recursively, by its full path, sorted.
+fn files_under(directory: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(&next).expect("list a repository directory") {
+            let path = entry.expect("read a directory entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(path.display().to_string());
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// The message of the one commit a recording verb writes to probe the
+/// commit store before it reads anything, which no operation holds.
+pub const STORE_PROBE_MESSAGE: &str = "knives: check that the commit store takes a write";
+
+/// Each `refs/jj/keep/*` ref of the colocated checkout at `checkout` whose
+/// commit nothing else holds, by its commit id and subject: jj does not
+/// hold it, no other Git ref reaches it (a published write's root under
+/// `refs/knives/` reaches that write and its parents), and it is not the
+/// commit-store probe ([`STORE_PROBE_MESSAGE`]). These are commits written
+/// in a transaction that was dropped, or in a stage that never landed,
+/// which no operation, no index and no ref holds.
+pub fn keep_refs_of_dropped_commits(checkout: &Path) -> Vec<(String, String)> {
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(checkout)
+            .output()
+            .expect("run git");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    let named: std::collections::BTreeSet<String> =
+        git(&["rev-list", "--exclude=refs/jj/keep/*", "--all"])
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+    git(&["for-each-ref", "--format=%(objectname)", "refs/jj/keep"])
+        .lines()
+        .filter(|id| !named.contains(*id))
+        .filter_map(|id| {
+            let subject = git(&["log", "-1", "--format=%s", id]);
+            let held = Command::new("jj")
+                .args([
+                    "--ignore-working-copy",
+                    "log",
+                    "--no-graph",
+                    "-T",
+                    "commit_id",
+                    "-r",
+                    id,
+                ])
+                .current_dir(checkout)
+                .output()
+                .expect("run jj")
+                .status
+                .success();
+            (!held && subject != STORE_PROBE_MESSAGE).then(|| (id.to_owned(), subject))
+        })
+        .collect()
+}
+
+/// A directory holding a `jj` that runs the real one and, right after the
+/// `after`th `jj git import` that succeeds, runs `script` in the work
+/// checkout, as another writer of the clone would; and the `PATH` that puts
+/// it first. The marker this returns exists once the script ran.
+pub fn jj_that_acts_after_imports(
+    lab: &Lab,
+    after: u32,
+    script: &str,
+) -> (tempfile::TempDir, std::ffi::OsString, PathBuf) {
+    jj_that_acts_at_import(lab, (after, true), script)
+}
+
+/// [`jj_that_acts_after_imports`], but `script` runs just before the
+/// `before`th `jj git import` starts, so that it acts after everything the
+/// command read before that import, jj's own operations included.
+pub fn jj_that_acts_before_import(
+    lab: &Lab,
+    before: u32,
+    script: &str,
+) -> (tempfile::TempDir, std::ffi::OsString, PathBuf) {
+    jj_that_acts_at_import(lab, (before, false), script)
+}
+
+/// The shim of [`jj_that_acts_after_imports`] and
+/// [`jj_that_acts_before_import`]: `script` runs at the `nth` `jj git
+/// import`, after it where `after`, else before it.
+fn jj_that_acts_at_import(
+    lab: &Lab,
+    (nth, after): (u32, bool),
+    script: &str,
+) -> (tempfile::TempDir, std::ffi::OsString, PathBuf) {
+    let path = std::env::var_os("PATH").expect("PATH is set");
+    let real = std::env::split_paths(&path)
+        .map(|directory| directory.join("jj"))
+        .find(|candidate| candidate.is_file())
+        .expect("jj on PATH");
+    let shim = tempfile::tempdir().expect("create the jj shim directory");
+    let count = shim.path().join("imports");
+    let marker = shim.path().join("acted");
+    let act = format!(
+        "( cd '{work}' && {script} ) || exit 1\n  touch '{marker}'\n",
+        work = lab.work_path().display(),
+        marker = marker.display(),
+    );
+    let body = if after {
+        format!(
+            "#!/bin/sh\n\"{real}\" \"$@\"\nstatus=$?\nif [ $status -eq 0 ]; then\n  case \" $* \" \\
+             in\n    *\" git import \"*)\n      n=$(cat '{count}' 2>/dev/null || echo 0)\n      \\
+             n=$((n + 1))\n      echo \"$n\" > '{count}'\n      if [ \"$n\" -eq {nth} ]; then\n  \\
+             {act}      fi\n      ;;\n  esac\nfi\nexit $status\n",
+            real = real.display(),
+            count = count.display(),
+        )
+    } else {
+        format!(
+            "#!/bin/sh\ncase \" $* \" in\n  *\" git import \"*)\n    n=$(cat '{count}' \\
+             2>/dev/null || echo 0)\n    n=$((n + 1))\n    echo \"$n\" > '{count}'\n    if [ \\
+             \"$n\" -eq {nth} ]; then\n  {act}    fi\n    ;;\nesac\nexec \"{real}\" \"$@\"\n",
+            real = real.display(),
+            count = count.display(),
+        )
+    };
+    let jj = shim.path().join("jj");
+    std::fs::write(&jj, body).expect("write the jj shim");
+    let mut permissions = std::fs::metadata(&jj).expect("read the shim").permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(&jj, permissions).expect("make the shim executable");
+    let path = std::env::join_paths(
+        std::iter::once(shim.path().to_path_buf()).chain(std::env::split_paths(&path)),
+    )
+    .expect("join PATH");
+    (shim, path, marker)
 }

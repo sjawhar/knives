@@ -477,6 +477,248 @@ fn release_carries_answers_conflicted_for_outside_work_whose_replay_conflicts() 
     );
 }
 
+/// [`release_with_stacked_members`] with refs packed, as a repository that
+/// has run `git gc` holds them, and `feat/stranger`, a branch the release
+/// does not reach that adds a file of its own: carries replays it onto the
+/// release.
+fn release_and_outside_work() -> (Lab, tempfile::TempDir) {
+    let (lab, home) = release_with_stacked_members();
+    lab.branch("feat/stranger", "stranger.txt", "stranger\n");
+    lab::git_output(&lab.work, ["pack-refs", "--all"]);
+    (lab, home)
+}
+
+/// `knives release members release/2026-08-04 --carries feat/stranger`.
+fn carries_stranger(lab: &Lab, home: &tempfile::TempDir) -> (Option<i32>, String) {
+    let output = knives_release(
+        lab,
+        home,
+        &[
+            "members",
+            "release/2026-08-04",
+            "--carries",
+            "feat/stranger",
+        ],
+    );
+    (output.status.code(), text(&output))
+}
+
+#[test]
+fn release_carries_replays_outside_work_and_leaves_the_repository_as_it_found_it() {
+    // A replay that a read drops records no operation, but a store that
+    // writes through to the repository keeps each replayed commit as a Git
+    // object, a `refs/jj/keep/*` ref and a commit-metadata file, and takes
+    // `.git/packed-refs.lock` for the ref (INFRA-10245, as `knives status`
+    // did). Given: a release, and outside work it does not reach.
+    let (lab, home) = release_and_outside_work();
+    let before = lab::repository(&lab.work);
+
+    // When: carries asks the release about the outside work.
+    let (code, said) = carries_stranger(&lab, &home);
+
+    // Then: the replay ran and answered NOT carried, a finding, and the
+    // repository holds every ref, object, metadata file and lock it held
+    // before, and no other.
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("NOT carried"), "{said}");
+    assert_eq!(
+        lab::repository(&lab.work),
+        before,
+        "carries changed the repository it read: {said}"
+    );
+}
+
+#[test]
+fn release_carries_answers_while_a_stale_packed_refs_lock_stands() {
+    // A writer killed while it holds `.git/packed-refs.lock` leaves it
+    // behind. A read takes no ref lock, so it answers while one stands.
+    // Given: a release, outside work it does not reach, and that lock.
+    let (lab, home) = release_and_outside_work();
+    let lock = lab.work.join(".git/packed-refs.lock");
+    std::fs::write(&lock, "").expect("leave a stale packed-refs lock");
+
+    // When: carries asks the release about the outside work.
+    let (code, said) = carries_stranger(&lab, &home);
+
+    // Then: it answered NOT carried, and the lock is the one it found.
+    assert_eq!(code, Some(1), "carries needed the packed-refs lock: {said}");
+    assert!(said.contains("NOT carried"), "{said}");
+    assert!(lock.exists(), "carries removed a lock it did not take");
+}
+
+/// [`release_and_outside_work`], then a branch pushed to origin with Git
+/// alone, which jj has not imported, and a stale `packed-refs.lock`, whose
+/// path this returns. The import of that branch keeps its commit under a
+/// `refs/jj/keep/` ref, which the lock refuses.
+fn outside_work_a_git_only_ref_and_a_stale_lock() -> (Lab, tempfile::TempDir, std::path::PathBuf) {
+    let (lab, home) = release_and_outside_work();
+    let tree = lab::git_output(
+        &lab.work,
+        ["log", "-1", "--format=%T", "refs/remotes/origin/main"],
+    );
+    let git_only = lab::git_output(
+        &lab.work,
+        [
+            "commit-tree",
+            &tree,
+            "-p",
+            "refs/remotes/origin/main",
+            "-m",
+            "git only",
+        ],
+    );
+    lab::git_output(
+        &lab.work,
+        ["push", "origin", &format!("{git_only}:refs/heads/git-only")],
+    );
+    let lock = lab.work.join(".git/packed-refs.lock");
+    std::fs::write(&lock, "").expect("leave a stale packed-refs lock");
+    (lab, home, lock)
+}
+
+#[test]
+fn release_carries_answers_while_a_stale_lock_refuses_the_import_and_names_that_as_a_problem() {
+    // Every release verb first imports Git's refs into jj's view, and a
+    // stale lock refused the import of a ref jj had not seen: the read then
+    // failed before it read anything (INFRA-10245). An answer from the view
+    // jj last imported can be stale, so it is no clean answer either.
+    // Given: a release, outside work it does not reach, a branch pushed to
+    // origin with Git alone, and that lock.
+    let (lab, home, lock) = outside_work_a_git_only_ref_and_a_stale_lock();
+
+    // When: carries asks the release about the outside work, as text and as
+    // JSON.
+    let (code, said) = carries_stranger(&lab, &home);
+    let json = knives_release_json(
+        &lab,
+        &home,
+        &[
+            "members",
+            "release/2026-08-04",
+            "--carries",
+            "feat/stranger",
+        ],
+    );
+
+    // Then: each answered NOT carried, named the failed import as a problem
+    // with what it leaves the answer, and exited incomplete; and the lock is
+    // the one it found.
+    assert_eq!(code, Some(3), "{said}");
+    assert!(said.contains("NOT carried"), "{said}");
+    assert!(
+        said.lines().any(|line| line
+            .trim_start()
+            .starts_with("unanswered: importing Git's refs failed")
+            && line.contains("jj's view as jj last imported it")),
+        "{said}"
+    );
+    assert_eq!(json.status.code(), Some(3), "{}", text(&json));
+    let report: serde_json::Value =
+        serde_json::from_slice(&json.stdout).expect("parse carries JSON");
+    assert_eq!(report["checks"][0]["verdict"], "not-carried", "{report}");
+    assert!(
+        report["problems"][0]
+            .as_str()
+            .is_some_and(|problem| problem.starts_with("importing Git's refs failed")),
+        "{report}"
+    );
+    assert!(lock.exists(), "carries removed a lock it did not take");
+}
+
+#[test]
+fn a_plan_members_and_census_answer_while_a_stale_lock_refuses_the_import_and_name_that_as_a_problem()
+ {
+    // The plan and every `members` mode share the import's fallback.
+    // Given: the same release, Git-only branch and stale lock.
+    let (lab, home, lock) = outside_work_a_git_only_ref_and_a_stale_lock();
+
+    // When: the plan, bare `members` and the census run, the census as JSON.
+    let plan = knives_release(&lab, &home, &[]);
+    let members = knives_release(&lab, &home, &["members", "release/2026-08-04"]);
+    let census = knives_release_json(&lab, &home, &["members", "--census", "--no-github"]);
+
+    // Then: each answered, exited incomplete and named the failed import.
+    for (verb, output) in [("plan", &plan), ("members", &members)] {
+        let said = text(output);
+        assert_eq!(output.status.code(), Some(3), "{verb}: {said}");
+        assert!(
+            said.lines()
+                .any(|line| line.starts_with("!! importing Git's refs failed")),
+            "{verb}: {said}"
+        );
+    }
+    assert!(
+        stdout(&plan).contains("release/2026-08-04"),
+        "{}",
+        text(&plan)
+    );
+    assert!(
+        stdout(&members).contains("release/2026-08-04 @"),
+        "{}",
+        text(&members)
+    );
+    assert_eq!(census.status.code(), Some(3), "{}", text(&census));
+    let report: serde_json::Value =
+        serde_json::from_slice(&census.stdout).expect("parse census JSON");
+    assert!(
+        report["rows"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()),
+        "{report}"
+    );
+    assert!(
+        report["problems"][0]
+            .as_str()
+            .is_some_and(|problem| problem.starts_with("importing Git's refs failed")),
+        "{report}"
+    );
+    assert!(lock.exists(), "a read removed a lock it did not take");
+}
+
+#[test]
+fn release_carries_without_the_lock_imports_and_names_no_problem() {
+    // A control for the two above: without the lock, the import takes the
+    // Git-only branch and the same carries question is a clean answer.
+    let (lab, home, lock) = outside_work_a_git_only_ref_and_a_stale_lock();
+    std::fs::remove_file(&lock).expect("remove the stale lock");
+
+    let (code, said) = carries_stranger(&lab, &home);
+
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("NOT carried"), "{said}");
+    assert!(!said.contains("importing Git's refs failed"), "{said}");
+}
+
+#[test]
+fn release_carries_asked_of_the_trunk_leaves_the_repository_as_it_found_it() {
+    // Against the upstream trunk, carries merges the outside work's change
+    // into the trunk's tree in one three-way merge; a store that writes
+    // through to the repository keeps each tree that merge writes as a Git
+    // object (INFRA-10245). Given: a release, outside work neither it nor
+    // the trunk reaches, and a trunk that moved on since that work's base, so
+    // the merge makes a tree the repository does not hold.
+    let (lab, home) = release_and_outside_work();
+    lab.advance_upstream("advance\n");
+    let before = lab::repository(&lab.work);
+
+    // When: carries asks every target, the upstream trunk among them.
+    let output = knives_release(&lab, &home, &["members", "--carries", "feat/stranger"]);
+    let said = text(&output);
+
+    // Then: the trunk answered NOT carried, and the repository holds every
+    // ref, object, metadata file and lock it held before, and no other.
+    assert!(
+        said.lines()
+            .any(|line| line.contains("NOT carried") && line.contains("main@upstream")),
+        "{said}"
+    );
+    assert_eq!(
+        lab::repository(&lab.work),
+        before,
+        "carries asked of the trunk changed the repository it read: {said}"
+    );
+}
+
 #[test]
 fn release_carries_answers_merged_then_edited_for_an_ancestor_a_hand_resolution_dropped() {
     // Given: the same release, edited by hand to drop the file `feat/pr`
@@ -491,6 +733,61 @@ fn release_carries_answers_merged_then_edited_for_an_ancestor_a_hand_resolution_
     for name in ["feat/pr", "feat/later"] {
         assert_carried_in(&lab, &home, name, false);
     }
+}
+
+#[test]
+fn release_carries_answers_merged_then_edited_and_leaves_the_repository_as_it_found_it() {
+    // A merged-then-edited verdict reads each commit since the branch by its
+    // own change: its tree against the automatic merge of its parents, a
+    // merge that a store that writes through to the repository keeps as Git
+    // objects (INFRA-10245). Given: two branches, and a merge of them made
+    // with Git that keeps only the first's tree, so no tool ever wrote their
+    // automatic merge.
+    let lab = Lab::new();
+    lab.branch("feat/a", "a.txt", "a\n");
+    lab.branch("feat/b", "b.txt", "b\n");
+    let (home, _consumer) = release_test_home(&lab);
+    let (a, b) = (commit_at(&lab, "feat/a"), commit_at(&lab, "feat/b"));
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&lab.work)
+            .output()
+            .expect("run git");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    let tree = git(&["rev-parse", &format!("{}^{{tree}}", a.as_str())]);
+    let merge = git(&[
+        "-c",
+        "user.name=Lab",
+        "-c",
+        "user.email=lab@example.com",
+        "commit-tree",
+        &tree,
+        "-p",
+        a.as_str(),
+        "-p",
+        b.as_str(),
+        "-m",
+        "merge, b dropped",
+    ]);
+    git(&["branch", "merged", &merge]);
+    lab.jj_work(["git", "import"]);
+    let before = lab::repository(&lab.work);
+
+    // When: carries asks the merge about `feat/b`.
+    let output = knives_release(&lab, &home, &["members", &merge, "--carries", "feat/b"]);
+    let said = text(&output);
+
+    // Then: it answered merged-then-edited, and the repository holds every
+    // ref, object, metadata file and lock it held before, and no other.
+    assert!(said.contains("merged-then-edited "), "{said}");
+    assert_eq!(
+        lab::repository(&lab.work),
+        before,
+        "a merged-then-edited reading changed the repository: {said}"
+    );
 }
 
 /// The branch the release-resolution tests ask about.

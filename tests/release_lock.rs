@@ -412,7 +412,7 @@ fn an_include_that_cannot_take_the_forks_lock_again_after_its_push_fails_with_th
     assert!(
         stdout.contains(&format!(
             "demo: include wrote nothing: it stopped on an error after {} was pushed to origin \
-             as {reference}; this command moved no bookmark and appended no event, and origin \
+             as {reference}; its write moved no bookmark and appended no event, and origin \
              keeps {reference}; whether an event records this write could not be checked under \
              the fork's lock",
             written.short()

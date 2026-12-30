@@ -13,16 +13,21 @@ fn orphaned_commits_past_the_argument_limit() {
     let lab = Lab::new();
     lab.branch("feat/kept", "kept.txt", "kept\n");
     lab.branch("feat/orphan", "orphan.txt", "orphan\n");
+    // A working copy holds its ancestors as a bookmark does, so step it off
+    // the orphan's branch.
+    lab.jj_work(["new", "main@origin"]);
     let previous = commit_at(&lab, "main@upstream");
     let kept = commit_at(&lab, "feat/kept");
     let orphan = commit_at(&lab, "feat/orphan");
     let tips = BTreeMap::new();
     let entry = knives::config::RepoEntry::new("u", "o");
+    let repo = knives::jj::Repo::open(&lab.work).expect("open the work checkout");
     let query = |keep: &[_]| {
         orphaned_commits(OrphanedCommitInput {
-            repo_path: &lab.work,
+            repo: &repo,
             previous: &previous,
             keep,
+            moved: &[],
             tips: &tips,
             entry: &entry,
         })

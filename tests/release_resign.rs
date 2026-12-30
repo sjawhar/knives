@@ -354,6 +354,67 @@ fn an_adopt_records_a_re_described_release_tagged_before_its_push() {
 }
 
 #[test]
+fn a_push_of_the_release_after_the_confirming_pass_read_refuses_an_adopt_that_rewrites_nothing() {
+    // An adopt whose commit's parent block needs no rewrite stages no write,
+    // so it had no landing, and no last read of Git's refs before it
+    // recorded. A fast-forward of the release pushed with Git after the
+    // confirming pass's import went unseen: the adopt recorded B while the
+    // publish remote held C (INFRA-10245 review). It reads Git's refs once
+    // more just before it records, and refuses where the remote ref of the
+    // release moved.
+    // Given: a first cut re-described as B and pushed as the release; C, a
+    // commit on B that no ref names; and a `jj` that, right after the third
+    // `jj git import`, pushes C as the release with Git: knives imports once
+    // before the verb and once under the lock before each pass.
+    let lab = two_branches();
+    let (home, _consumer) = home_after_first_cut(&lab);
+    let described = re_describe(&lab, RELEASE);
+    lab.push_branch(RELEASE);
+    let later = lab::git_output(
+        &lab.work,
+        [
+            "commit-tree",
+            &format!("{}^{{tree}}", described.as_str()),
+            "-p",
+            described.as_str(),
+            "-m",
+            "the release, pushed by hand later",
+        ],
+    );
+    let before = ledger_entries(home.path(), LOCAL_FORK);
+    let (_shim, path, pushed) = lab::jj_that_acts_after_imports(
+        &lab,
+        3,
+        &format!("git push -q origin {later}:refs/heads/{RELEASE}"),
+    );
+
+    // When: B is adopted.
+    let output = lab::release_command(&lab, &home, lab::ReleaseOutput::Text, &["adopt", RELEASE])
+        .env("PATH", path)
+        .output()
+        .expect("run knives release adopt");
+
+    // Then: the push ran and the publish remote holds C; the adopt refused,
+    // naming the remote ref that moved, and appended no event.
+    let out = text(&output);
+    assert!(pushed.exists(), "the push did not run: {out}");
+    assert_eq!(
+        lab::git_output(
+            &lab.temp_origin(),
+            ["rev-parse", "--verify", &format!("refs/heads/{RELEASE}")]
+        ),
+        later
+    );
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains(&format!("{RELEASE}@origin names {}", &later[..12])),
+        "{out}"
+    );
+    assert!(out.contains("the fork changed while"), "{out}");
+    assert_eq!(ledger_entries(home.path(), LOCAL_FORK), before, "{out}");
+}
+
+#[test]
 fn an_adopt_records_a_re_signed_write_that_holds_a_conflict() {
     // Given: a first cut, whose event bears no `; unchecked:` mark, that
     // left shared.txt conflicted; then re-described with `jj describe`: its

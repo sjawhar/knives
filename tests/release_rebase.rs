@@ -1165,7 +1165,7 @@ fn a_rebase_whose_check_after_its_push_fails_fails_with_that_error_and_names_the
     assert!(
         stdout.contains(&format!(
             "demo: rebase wrote nothing: it stopped on an error after {} was pushed to origin as \
-             refs/knives/edits/{written}; this command moved no bookmark and appended no event, \
+             refs/knives/edits/{written}; its write moved no bookmark and appended no event, \
              and origin keeps refs/knives/edits/{written} as a write that no event records",
             written.short()
         )),
@@ -1246,7 +1246,7 @@ fn a_rebase_whose_release_another_writer_rebases_onto_its_target_during_its_push
             out.contains(&format!(
                 "demo: rebase wrote nothing: the fork changed while {} was pushed to origin as \
                  refs/knives/edits/{written}: the first pass rebased {release} onto \
-                 main@upstream, and now {release} already contains it; this command moved no \
+                 main@upstream, and now {release} already contains it; its write moved no \
                  bookmark and appended no event",
                 written.short()
             )),
@@ -1257,6 +1257,54 @@ fn a_rebase_whose_release_another_writer_rebases_onto_its_target_during_its_push
             "{extra:?}: {out}"
         );
     }
+}
+
+#[test]
+fn a_rebase_that_refuses_a_child_made_during_its_push_leaves_no_keep_ref_of_its_preview() {
+    // The landing merges the stage on the head and rebases what rests on
+    // the commits it moves, then refuses a new descendant of a commit the
+    // rebase hides, and drops that merge. Through the repository's own store
+    // the tentative copy of the new child stayed there under a
+    // `refs/jj/keep/` ref (INFRA-10245).
+    // Given: a recorded cut of alpha and beta, an advanced upstream, and a
+    // publish remote whose hook, before it takes the rebase's write, makes
+    // an anonymous child of alpha, as another writer would.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = lab::home_after_first_cut(&lab);
+    lab.advance_upstream("upstream advance\n");
+    lab.jj_work(["new", "main@origin"]);
+    let alpha = commit_at(&lab, "feat/alpha");
+    let marker = lab.temp_path().join("hook-made-a-child");
+    let _hook = lab::take_knives_refs_after(
+        &lab.temp_origin(),
+        &lab::jj_once_from_hook(
+            lab.work_path(),
+            &marker,
+            &format!("new --no-edit {} -m concurrent-child", alpha.as_str()),
+        ),
+    );
+
+    // When: the release is rebased onto the advanced upstream.
+    let output = knives_release(&lab, &home, &["rebase", "main@upstream", "--no-drop"]);
+
+    // Then: the hook ran, the rebase refused, and no keep ref names a copy
+    // of the new child that nothing holds. The stage's own writes stay, as
+    // a refused write's do: the write it published, and the draft of the
+    // release its move rebased before the write rewrote its message.
+    let out = both(&output);
+    assert!(marker.exists(), "the hook did not run: {out}");
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    let copies: Vec<(String, String)> = lab::keep_refs_of_dropped_commits(&lab.work)
+        .into_iter()
+        .filter(|(_, subject)| subject == "concurrent-child")
+        .collect();
+    assert_eq!(
+        copies,
+        Vec::<(String, String)>::new(),
+        "keep refs of dropped copies of the new child: {out}"
+    );
 }
 
 /// A release of alpha and beta whose first parent is the trunk, a stale base
@@ -1838,7 +1886,7 @@ fn a_drop_alone_whose_landed_branch_another_writer_deletes_during_its_push_names
         out.contains(&format!(
             "demo: rebase wrote nothing: the fork changed while {} was pushed to origin as \
              refs/knives/edits/{written}: the first pass dropped landed members from {release}, \
-             and now it finds none to drop; this command moved no bookmark and appended no event",
+             and now it finds none to drop; its write moved no bookmark and appended no event",
             written.short()
         )),
         "{out}"
@@ -1938,7 +1986,7 @@ fn a_drop_alone_whose_release_another_writer_restores_to_its_cut_during_its_push
         out.contains(&format!(
             "demo: rebase wrote nothing: the fork changed while {} was pushed to origin as \
              refs/knives/edits/{written}: the first pass dropped landed members from {release}, \
-             which already contained {}, and now {release} does not contain it; this command \
+             which already contained {}, and now {release} does not contain it; its write \
              moved no bookmark and appended no event",
             written.short(),
             merged_at.short()
@@ -2834,4 +2882,90 @@ fn a_rebase_refuses_a_published_release() {
         "{stdout}"
     );
     assert_eq!(commit_at(&lab, "release/2026-08-04"), cut);
+}
+
+#[test]
+fn a_rebase_whose_commit_store_takes_no_write_fails_before_it_reads_the_repository() {
+    // Given (INFRA-10245): release/2026-08-04, a cut of alpha and beta, a
+    // trunk that moved on, and an empty `packed-refs.lock` that no process
+    // holds in the colocated checkout's Git directory. jj's Git backend
+    // writes a `refs/jj/keep/` ref for each commit it writes, and Git's ref
+    // store takes `packed-refs.lock` for that write while the file exists, so
+    // the commit store takes no write. Every recording verb writes its first
+    // commit only after its pass has read the plan and the repository.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = lab::home_after_first_cut(&lab);
+    lab.advance_upstream("upstream advance\n");
+    let release = commit_at(&lab, "release/2026-08-04");
+    let lock = lab.work.join(".git/packed-refs.lock");
+    std::fs::write(&lock, b"").expect("plant a stale packed-refs lock");
+
+    // When: the release is rebased onto the upstream trunk, held at the
+    // pass's first jj read of the repository: the checkout's rule, its
+    // snapshot, or a revset query.
+    let holding = lab::Holding::new(
+        &lab::on_path("jj"),
+        "*revset-aliases*|*util?snapshot*|*knives_internal_query*",
+    );
+    let mut rebase = release_command(
+        &lab,
+        &home,
+        ReleaseOutput::Text,
+        &["rebase", "main@upstream"],
+    );
+    let started = std::time::Instant::now();
+    let failed = match holding.hold(&mut rebase) {
+        Ok(child) => panic!(
+            "the rebase read the repository through jj before it found that the commit store \
+             takes no write: {}",
+            lab::text(&holding.release(child))
+        ),
+        Err(output) => output,
+    };
+    let took = started.elapsed();
+
+    // Then: it fails within seconds, having said nothing of the fork, with
+    // the error its first commit write gives: the lock, and that the command
+    // can be run again once it is gone. The lock is left as it was, and the
+    // release has not moved.
+    let out = lab::text(&failed);
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    let stdout = String::from_utf8_lossy(&failed.stdout);
+    assert!(!failed.status.success(), "{out}");
+    assert!(
+        stderr.contains("could not open jj repository at commit store: Could not lock packed refs"),
+        "{out}"
+    );
+    let shown = format!("Git ref lock: {lock:?}");
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.contains(&shown) && line.contains("Retry the command.")),
+        "{out}"
+    );
+    assert!(
+        !stdout.lines().any(|line| line.starts_with("demo:")),
+        "the rebase read the fork before it failed: {out}"
+    );
+    assert!(
+        took < std::time::Duration::from_secs(30),
+        "the rebase took {took:?} to fail: {out}"
+    );
+    assert_eq!(
+        std::fs::read(&lock).expect("the lock is left in place"),
+        b"",
+        "{out}"
+    );
+    assert_eq!(commit_at(&lab, "release/2026-08-04"), release, "{out}");
+
+    // When: the lock is gone, and the rebase runs again.
+    std::fs::remove_file(&lock).expect("remove the test's lock");
+    let rebased = knives_release(&lab, &home, &["rebase", "main@upstream"]);
+
+    // Then: the commit store takes its writes, and the release moves.
+    let out = lab::text(&rebased);
+    assert!(rebased.status.success(), "{out}");
+    assert_ne!(commit_at(&lab, "release/2026-08-04"), release, "{out}");
 }

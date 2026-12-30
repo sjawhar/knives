@@ -31,17 +31,13 @@ use super::parallelism;
 /// the report's problems. The plan's other problems (a consumer whose pins
 /// could not be read) are not: they are about the next cut, not about which
 /// release this is. A named release labels its carriers from the ledger this
-/// machine has.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the fork, the registry its ledger is pulled through, the reference, the replay request and the output format are independent inputs"
-)]
+/// machine has. `stale`, a failed import of Git's refs before the read, is
+/// the report's first problem.
 pub(crate) fn run_release_members(
     fork: &Fork<'_>,
     registry: &knives::config::Registry,
-    reference: Option<&str>,
-    verify: bool,
-    output: Output,
+    (reference, verify): (Option<&str>, bool),
+    (output, stale): (Output, Option<&str>),
 ) -> anyhow::Result<Exit> {
     let repo = &fork.name;
     let entry = fork.entry;
@@ -74,7 +70,11 @@ pub(crate) fn run_release_members(
         let plan = release::plan(fork, &consumers, &entries)?;
         let Some(reference) = plan.release else {
             println!("{repo}: no release to inspect; cut one first");
-            for problem in &pull_problems {
+            for problem in stale
+                .iter()
+                .copied()
+                .chain(pull_problems.iter().map(String::as_str))
+            {
                 println!("!! {}", knives::ledger::problem_human_text(problem));
             }
             return Ok(Exit::Incomplete);
@@ -83,6 +83,7 @@ pub(crate) fn run_release_members(
     };
     let mut report = release::gather_members(&opened, fork, &reference, (&entries, verify))?;
     report.problems.extend(pull_problems);
+    report.problems.splice(0..0, stale.map(str::to_owned));
     let exit = members_exit(&report, verify);
     print_members(&report, output)?;
     Ok(exit)
@@ -117,16 +118,18 @@ fn print_members(report: &release::MembersReport, output: Output) -> anyhow::Res
     Ok(())
 }
 
-/// Census every maintained branch against the live releases and upstream trunk.
+/// Census every maintained branch against the live releases and upstream
+/// trunk. `stale`, a failed import of Git's refs before the read, is the
+/// report's first problem.
 pub(crate) fn run_release_census(
     fork: &Fork<'_>,
     no_github: bool,
-    output: Output,
+    (output, stale): (Output, Option<&str>),
 ) -> anyhow::Result<Exit> {
     let forge = CliForge;
     let forge: Option<&dyn Forge> = (!no_github).then_some(&forge);
     let cache_root = knives::forge_cache::cache_root();
-    let report = carriage::census(
+    let mut report = carriage::census(
         fork,
         forge,
         CensusOptions {
@@ -134,19 +137,38 @@ pub(crate) fn run_release_census(
             workers: parallelism(),
         },
     )?;
+    report.problems.splice(0..0, stale.map(str::to_owned));
     let exit = census_exit(&report);
     print_census(&report, output)?;
     Ok(exit)
 }
 
 /// Answer one revision's carriage: against `target` alone when given,
-/// otherwise against every live release and the upstream trunk.
+/// otherwise against every live release and the upstream trunk. `stale`, a
+/// failed import of Git's refs before the read, is the report's first
+/// problem, and the answer exits incomplete.
 pub(crate) fn run_revision_carries(
     fork: &Fork<'_>,
     registry: &knives::config::Registry,
     (revision, target): (&str, Option<&str>),
-    output: Output,
+    (output, stale): (Output, Option<&str>),
 ) -> anyhow::Result<Exit> {
+    let (mut report, mut exit) = revision_carries(fork, registry, (revision, target))?;
+    if let Some(stale) = stale {
+        report.problems.insert(0, stale.to_owned());
+        exit = Exit::Incomplete;
+    }
+    print_carries(&report, output)?;
+    Ok(exit)
+}
+
+/// [`run_revision_carries`]'s report and exit, before any problem of the
+/// import ahead of it.
+fn revision_carries(
+    fork: &Fork<'_>,
+    registry: &knives::config::Registry,
+    (revision, target): (&str, Option<&str>),
+) -> anyhow::Result<(CarriesReport, Exit)> {
     let repo = &fork.name;
     let entry = fork.entry;
     let opened = Repo::open(&fork.checkout.path)?;
@@ -158,8 +180,7 @@ pub(crate) fn run_revision_carries(
                 revision.to_owned(),
                 format!("cannot resolve revision {revision}: {error}"),
             );
-            print_carries(&report, output)?;
-            return Ok(Exit::Incomplete);
+            return Ok((report, Exit::Incomplete));
         }
     };
     let trunk_name = entry.trunk_ref();
@@ -171,8 +192,7 @@ pub(crate) fn run_revision_carries(
                 carries_revision(revision, &tip),
                 format!("cannot resolve upstream trunk {trunk_name}: {error}"),
             );
-            print_carries(&report, output)?;
-            return Ok(Exit::Incomplete);
+            return Ok((report, Exit::Incomplete));
         }
     };
     let tips = opened.bookmark_tips()?;
@@ -191,8 +211,7 @@ pub(crate) fn run_revision_carries(
                     carries_revision(revision, &tip),
                     format!("cannot resolve target {target}: {error}"),
                 );
-                print_carries(&report, output)?;
-                return Ok(Exit::Incomplete);
+                return Ok((report, Exit::Incomplete));
             }
         },
         None => all_targets
@@ -226,8 +245,7 @@ pub(crate) fn run_revision_carries(
             .notes
             .extend(recorded_base_note(fork, registry, revision));
     }
-    print_carries(&report, output)?;
-    Ok(exit)
+    Ok((report, exit))
 }
 
 /// For a merged-then-edited answer about the branch `revision` names, what

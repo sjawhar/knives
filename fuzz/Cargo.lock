@@ -1848,8 +1848,11 @@ name = "knives"
 version = "7.7.1"
 dependencies = [
  "anyhow",
+ "async-trait",
  "clap",
+ "futures",
  "futures-core",
+ "gix-quote",
  "jiff 0.2.35",
  "jj-lib",
  "rustix",

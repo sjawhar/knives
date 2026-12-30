@@ -149,7 +149,7 @@ pub fn gather(input: &AuditInput<'_>) -> Report {
     add_fork_release_drifts(&mut report, (input, &opened), (&local, &live));
     add_misplaced_release_refs(&mut report, &live, entry);
     add_unfit_branches(&mut report, &opened, entry, &carried);
-    add_orphan_commits(&mut report, &opened, path);
+    add_orphan_commits(&mut report, &opened);
     let template = template_for_pulls(&mut report, input);
     add_branch_facts(
         &mut report,
@@ -704,8 +704,13 @@ fn same_commit(recorded: &str, current: &str) -> bool {
     current.starts_with(recorded)
 }
 
-fn add_orphan_commits(report: &mut Report, opened: &Repo, path: &Path) {
-    let commits = match jj::commits_matching(path, ORPHAN_REVSET) {
+/// Each anonymous head of `opened`, as a finding. The revset runs at the
+/// operation `opened` was read at ([`Repo::commits_matching`]), as every
+/// head is then read from `opened`: run at the live operation, it listed a
+/// head made since the audit opened the repository, which `opened` cannot
+/// read, as a problem.
+fn add_orphan_commits(report: &mut Report, opened: &Repo) {
+    let commits = match opened.commits_matching(ORPHAN_REVSET) {
         Ok(commits) => commits,
         Err(error) => {
             report

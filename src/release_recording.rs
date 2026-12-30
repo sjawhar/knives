@@ -89,7 +89,7 @@ pub(crate) enum Pass<'p, T> {
 pub(crate) struct Confirmed<T> {
     pub(crate) carried: T,
     pub(crate) report: Vec<Line>,
-    pub(crate) landed: Option<Landed>,
+    pub(crate) landed: Landed,
 }
 
 /// One execution of a command body, owned by the shared driver.
@@ -185,18 +185,24 @@ impl<'f, T> Recording<'f, T> {
         if !self.changed.is_empty() {
             return Ok(None);
         }
-        let landed = match &prepared.staged {
-            Some(staged) => match staged.land(description)? {
-                Ok(landed) => Some(landed),
-                Err(moved) => {
-                    self.changed = moved.iter().map(knives::jj::Moved::line).collect();
-                    if let Some(hold) = self.hold.take() {
-                        hold.discard();
-                    }
-                    return Ok(None);
+        // Every write lands, if only to read Git's refs once more and check
+        // what it watches ([`knives::jj::Stage::watch`]): a first pass that
+        // staged nothing and watched nothing would record without that read.
+        let Some(staged) = &prepared.staged else {
+            anyhow::bail!(
+                "a prepared write has no landing: its first pass staged nothing and watched no \
+                 name"
+            );
+        };
+        let landed = match staged.land(description)? {
+            Ok(landed) => landed,
+            Err(moved) => {
+                self.changed = moved.iter().map(knives::jj::Moved::line).collect();
+                if let Some(hold) = self.hold.take() {
+                    hold.discard();
                 }
-            },
-            None => None,
+                return Ok(None);
+            }
         };
         if let Some(hold) = self.hold.take() {
             hold.discard();
@@ -226,6 +232,23 @@ impl<'f, T> Recording<'f, T> {
 /// path that the fork's change made it take as a changed fork
 /// ([`Recording::changed_path`]), never as an error.
 ///
+/// Each pass imports Git's refs under its lock, before the body opens the
+/// repository ([`knives::jj::import_git_refs`]), so the view it judges
+/// holds a plain `git push` made before that lock, the one made while the
+/// lock was let go for the push among them: a confirming pass that reads
+/// another commit than the first pass read names a changed fork. An import
+/// that fails after the push is told as a confirming pass's error is. The
+/// lock does not fence Git, so the landing imports once more, just before the
+/// write is recorded, and refuses when a remote ref of a branch the write
+/// moves, makes, writes or watches, a branch its checks read (a member, a
+/// keeper, the trunk, a dated cut of any series), a workspace's working copy
+/// on a commit it records or on work it alone kept, or a tag on the history
+/// it records, moved since the confirming pass read it ([`knives::jj::Staged::land`]); a
+/// write that moves no bookmark watches its branch
+/// ([`knives::jj::Stage::watch`]), and every write lands. A plain push made
+/// between that import and the record, or one of a branch the write neither
+/// moves nor writes, is judged by the next verb.
+///
 /// Either note calls a pushed ref unrecorded only if the ledger read under
 /// the second lock holds no event whose first evidence is that commit.
 /// Otherwise it identifies the event. If that locked read is unavailable, the
@@ -236,6 +259,7 @@ pub(crate) fn record_in_two_passes<T>(
     body: impl Fn(&mut Recording<'_, T>) -> anyhow::Result<Exit>,
 ) -> anyhow::Result<Exit> {
     let lock = ForkHold::of(ForkLock::acquire(&fork.upstream)?);
+    knives::jj::import_git_refs(&fork.checkout.path)?;
     let mut recording = Recording {
         lock: &lock,
         building: true,
@@ -244,10 +268,19 @@ pub(crate) fn record_in_two_passes<T>(
         completed: false,
         changed: Vec::new(),
     };
+    probe_commit_store(fork)?;
     let first = body(&mut recording)?;
-    let Some(prepared) = recording.prepared.take() else {
+    let Some(mut prepared) = recording.prepared.take() else {
         return Ok(first);
     };
+    // A write's checks read the member branches, the keepers of the commits
+    // it judges and the releases of the series, so its landing reads each of
+    // them again ([`knives::jj::Staged::watch_refs`]).
+    if let Some(staged) = prepared.staged.as_mut() {
+        staged.watch_refs(std::sync::Arc::new(
+            knives::commands::release::ForkRefs::of(fork.entry),
+        ));
+    }
     for (namespace, commit) in &prepared.writes {
         Publication::of(fork, *namespace).root(commit)?;
     }
@@ -270,6 +303,18 @@ pub(crate) fn record_in_two_passes<T>(
     // Capture this under the second lock: a refusing body may release the
     // lock before looking up a fetch remedy on the network.
     let ledger = Ledger::for_fork(fork).read();
+    if let Err(error) = knives::jj::import_git_refs(&fork.checkout.path) {
+        stopped_on_error(
+            fork,
+            verb,
+            &prepared.writes,
+            ledger.as_ref().ok().map(|read| read.entries.as_slice()),
+        );
+        return Err(anyhow::Error::new(error).context(format!(
+            "{}: {verb} could not import Git's refs again after the push",
+            fork.name
+        )));
+    }
     let mut recording = Recording {
         lock: &lock,
         building: false,
@@ -278,7 +323,7 @@ pub(crate) fn record_in_two_passes<T>(
         completed: false,
         changed: Vec::new(),
     };
-    let result = body(&mut recording);
+    let result = probe_commit_store(fork).and_then(|()| body(&mut recording));
     if recording.completed {
         drop(recording.hold.take());
         return result;
@@ -307,6 +352,20 @@ pub(crate) fn record_in_two_passes<T>(
     Ok(Exit::Incomplete)
 }
 
+/// Write one commit to the fork's commit store, under its lock, before a
+/// pass's body reads anything ([`knives::jj::Repo::probe_commit_write`]).
+///
+/// Each recording verb writes its first commit only after its pass has read
+/// the plan, the ledger and the repository, which takes minutes on a large
+/// fork. Where the commit store takes no write, as where a Git process left
+/// `packed-refs.lock` behind, the pass fails here instead, with the error
+/// that write would give. In the second pass that error is a confirming
+/// pass's error ([`record_in_two_passes`]).
+fn probe_commit_store(fork: &Fork<'_>) -> anyhow::Result<()> {
+    knives::jj::Repo::open(&fork.checkout.path)?.probe_commit_write()?;
+    Ok(())
+}
+
 /// Explain the pushed refs and the unchanged bookmarks and ledger.
 #[allow(
     clippy::too_many_arguments,
@@ -321,8 +380,8 @@ fn changed_fork(
 ) {
     let remote = inline_human_text(fork.entry.publish_remote());
     knives::say!(
-        "{}: {verb} wrote nothing: the fork changed while {}: {}; this command moved no bookmark \
-         and appended no event, and {remote} keeps {}; the same command can run again",
+        "{}: {verb} wrote nothing: the fork changed while {}: {}; its write moved no bookmark and \
+         appended no event, and {remote} keeps {}; the same command can run again",
         fork.name,
         pushed_as(fork, writes),
         changes.join("; "),
@@ -342,7 +401,7 @@ fn stopped_on_error(
 ) {
     let remote = inline_human_text(fork.entry.publish_remote());
     knives::say!(
-        "{}: {verb} wrote nothing: it stopped on an error after {}; this command moved no \
+        "{}: {verb} wrote nothing: it stopped on an error after {}; its write moved no \
          bookmark and appended no event, and {remote} keeps {}",
         fork.name,
         pushed_as(fork, writes),

@@ -1274,11 +1274,13 @@ fn assert_large_orphan_sets(
     let orphan = commit_at(lab, "orphan-descendant");
     let no_dates = std::collections::BTreeMap::new();
     let entry = knives::config::RepoEntry::new("u", "o");
+    let repo = knives::jj::Repo::open(lab.work_path()).expect("open the work checkout");
     let query_keepers = |keepers: &[_]| {
         orphaned_commits(OrphanedCommitInput {
-            repo_path: lab.work_path(),
+            repo: &repo,
             previous: &alpha,
             keep: keepers,
+            moved: &[],
             tips: &no_dates,
             entry: &entry,
         })
@@ -1309,9 +1311,10 @@ fn assert_large_orphan_sets(
     let published_ref = BookmarkRef::Local(BranchName::new("release/2026-08-04.99999"));
     let query = |tips: &_| {
         orphaned_commits(OrphanedCommitInput {
-            repo_path: lab.work_path(),
+            repo: &repo,
             previous: &alpha,
             keep: &one_keeper,
+            moved: &[],
             tips,
             entry: &entry,
         })
@@ -1372,8 +1375,10 @@ fn a_fixed_cut_of_a_published_commit_edited_by_hand_records_it_unchecked_and_mak
     let output = knives_release(&lab, &home, &["cut"]);
 
     // Then: it records the published commit, says knives could not check
-    // it against its recorded writes (the event carries the unchecked mark),
-    // writes one event, makes no commit, and leaves the bookmark on it.
+    // it against its recorded writes and that the cut records it as it is
+    // (the event carries the unchecked mark), never that the maintainer
+    // must edit the composition first; writes one event, makes no commit,
+    // and leaves the bookmark on it.
     let out = both_streams(&output);
     assert_ne!(output.status.code(), Some(3), "{out}");
     assert!(
@@ -1383,7 +1388,15 @@ fn a_fixed_cut_of_a_published_commit_edited_by_hand_records_it_unchecked_and_mak
         )),
         "{out}"
     );
-    assert!(out.contains("knives could not check integration"), "{out}");
+    assert!(
+        out.contains(&format!(
+            "demo: knives could not check integration at {} against its recorded writes: its \
+             members match no recorded write, so they changed outside knives; knives did not \
+             fetch; a cut records its composition as it is, the cut's event marked unchecked\n",
+            published.short()
+        )) && !out.contains("make the change with"),
+        "{out}"
+    );
     assert_eq!(ledger(), before + 1, "{out}");
     assert_eq!(commit_at(&lab, "integration"), published, "{out}");
 }
@@ -6076,4 +6089,143 @@ fn a_dated_cut_records_lost_lines_of_a_member_another_member_holds_as_a_loss_ref
     assert!(!event.text.contains("dropped"), "{event:?}");
     assert_eq!(event.loss_references, [old.as_str()], "{event:?}");
     assert!(!records_member(&event, &old), "{event:?}");
+}
+
+#[test]
+fn a_cut_whose_commit_store_takes_no_write_fails_before_it_reads_a_member() {
+    // Given (INFRA-10245): release/2026-08-04, a cut of alpha and beta, and
+    // an empty `packed-refs.lock` that no process holds in the colocated
+    // checkout's Git directory, as one stood in oh-my-pi's checkout when its
+    // cut failed after eight minutes of reading members. jj's Git backend
+    // writes a `refs/jj/keep/` ref for each commit it writes, and Git's ref
+    // store takes `packed-refs.lock` for that write while the file exists, so
+    // the commit store takes no write.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = lab::home_after_first_cut(&lab);
+    let lock = lab.work.join(".git/packed-refs.lock");
+    std::fs::write(&lock, b"").expect("plant a stale packed-refs lock");
+
+    // When: the next release is cut, held at the orphan gate's revset query,
+    // the cut's first jj query, which it makes after its plan read every
+    // member.
+    let holding = lab::Holding::new(&lab::on_path("jj"), "*knives_internal_query*");
+    let mut cut = release_command(
+        &lab,
+        &home,
+        ReleaseOutput::Text,
+        &["cut", "release/2026-08-05"],
+    );
+    let started = std::time::Instant::now();
+    let failed = match holding.hold(&mut cut) {
+        Ok(child) => panic!(
+            "the cut read its members and reached the orphan gate's revset query before it \
+             found that the commit store takes no write: {}",
+            lab::text(&holding.release(child))
+        ),
+        Err(output) => output,
+    };
+    let took = started.elapsed();
+
+    // Then: it fails within seconds, naming neither member, with the error
+    // its first commit write gives: the lock, and that the command can be run
+    // again once it is gone. The lock is left as it was, and nothing is cut.
+    let out = both_streams(&failed);
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    let stdout = String::from_utf8_lossy(&failed.stdout);
+    assert!(!failed.status.success(), "{out}");
+    assert!(
+        stderr.contains("could not open jj repository at commit store: Could not lock packed refs"),
+        "{out}"
+    );
+    let shown = format!("Git ref lock: {lock:?}");
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.contains(&shown) && line.contains("Retry the command.")),
+        "{out}"
+    );
+    assert!(
+        !stdout.contains("feat/alpha") && !stdout.contains("feat/beta"),
+        "the cut read a member before it failed: {out}"
+    );
+    assert!(
+        took < std::time::Duration::from_secs(30),
+        "the cut took {took:?} to fail: {out}"
+    );
+    assert_eq!(
+        std::fs::read(&lock).expect("the lock is left in place"),
+        b"",
+        "{out}"
+    );
+    assert!(not_cut(&lab), "{out}");
+
+    // When: the lock is gone, and the cut runs again.
+    std::fs::remove_file(&lock).expect("remove the test's lock");
+    let cut = knives_release(&lab, &home, &["cut", "release/2026-08-05"]);
+
+    // Then: the commit store takes its writes, and the release is cut.
+    let out = both_streams(&cut);
+    assert!(cut.status.success(), "{out}");
+    assert!(!not_cut(&lab), "{out}");
+}
+
+#[test]
+fn a_cut_and_an_edit_leave_no_keep_ref_of_a_candidate_they_dropped() {
+    // A cut audits a candidate built in a transaction it drops, and an edit
+    // does the same; each then writes the release again in a transaction it
+    // commits. jj's Git backend keeps a `refs/jj/keep/` ref for every commit
+    // written through it, so each dropped candidate stayed in the repository
+    // under a ref no operation names (INFRA-10245).
+    // Given: two branches.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = release_test_home(&lab);
+
+    // When: the first release is cut, then a third branch is included.
+    let cut = knives_release(&lab, &home, &["cut", "release/2026-08-04"]);
+    let after_cut = lab::keep_refs_of_dropped_commits(&lab.work);
+    lab.branch("feat/gamma", "gamma.txt", "gamma\n");
+    let include = knives_release(&lab, &home, &["include", "feat/gamma"]);
+    let after_include = lab::keep_refs_of_dropped_commits(&lab.work);
+
+    // Then: both wrote, and every keep ref names a commit jj holds, or the
+    // commit-store probe.
+    assert!(cut.status.success(), "{}", both_streams(&cut));
+    assert!(include.status.success(), "{}", both_streams(&include));
+    assert!(
+        after_cut.is_empty() && after_include.is_empty(),
+        "keep refs of dropped commits: after the cut {after_cut:?}, after the include \
+         {after_include:?}"
+    );
+}
+
+#[test]
+fn checks_of_a_fix_by_hand_leave_no_keep_ref_of_a_commit_they_dropped() {
+    // An adopt measures a fix by hand against a fresh merge of the release's
+    // parents, and each later edit and cut checks that what it writes still
+    // holds the fix: each builds that merge, and replays the fix onto what it
+    // checks, in a transaction it drops (INFRA-10245).
+    // Given: a release whose conflict in `f` was resolved by hand and adopted.
+    let (lab, home) = lab::adopted_release(lab::Resolution::DVersion);
+    let after_adopt = lab::keep_refs_of_dropped_commits(&lab.work);
+
+    // When: another branch is included, and the next release is cut.
+    lab.branch("feat/z", "z.txt", "z\n");
+    let include = knives_release(&lab, &home, &["include", "feat/z"]);
+    let after_include = lab::keep_refs_of_dropped_commits(&lab.work);
+    let cut = knives_release(&lab, &home, &["cut", "release/2026-08-05"]);
+    let after_cut = lab::keep_refs_of_dropped_commits(&lab.work);
+
+    // Then: both wrote, and every keep ref names a commit jj holds, or the
+    // commit-store probe.
+    assert!(include.status.success(), "{}", both_streams(&include));
+    assert!(cut.status.success(), "{}", both_streams(&cut));
+    assert!(
+        after_adopt.is_empty() && after_include.is_empty() && after_cut.is_empty(),
+        "keep refs of dropped commits: after the adopt {after_adopt:?}, after the include \
+         {after_include:?}, after the cut {after_cut:?}"
+    );
 }

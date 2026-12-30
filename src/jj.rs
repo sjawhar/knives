@@ -2,6 +2,7 @@ mod edit;
 #[path = "jj_placement.rs"]
 mod placement;
 mod process_limit;
+mod scratch;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -10,7 +11,7 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
@@ -91,6 +92,15 @@ pub struct Stage {
     /// readings of the repository its landing makes again at the head
     /// ([`Staged::land`]).
     branch_move: Option<BranchMove>,
+    /// Names whose refs the landing compares with those of the stage's base
+    /// although the stage may move none of them ([`Self::watch`]).
+    watched: Vec<String>,
+    /// References [`Self::watch_ref`] was given: each compared where it
+    /// names, here or on the one remote, and on no other.
+    watched_refs: Vec<crate::ids::BookmarkRef>,
+    /// The reading [`Self::watch`] was given: the base of a stage that
+    /// writes nothing.
+    watch_base: Option<OperationId>,
 }
 
 impl Stage {
@@ -101,6 +111,35 @@ impl Stage {
             chain: None,
             releases: Vec::new(),
             branch_move: None,
+            watched: Vec::new(),
+            watched_refs: Vec::new(),
+            watch_base: None,
+        }
+    }
+
+    /// Have the landing compare the local bookmark `name` and its remote
+    /// refs with those of `from`, the reading the write's checks used, as it
+    /// compares each name the stage moves ([`Staged::land`]). A stage that
+    /// writes nothing still lands then: it reads Git's refs once more just
+    /// before its write is recorded, and moves and commits nothing. Where
+    /// the stage writes, its base is the reading its first write started at.
+    pub fn watch(&mut self, from: &Repo, name: &str) {
+        self.watched.push(name.to_owned());
+        if self.watch_base.is_none() {
+            self.watch_base = Some(from.repo.op_id().clone());
+        }
+    }
+
+    /// Have the landing compare what `reference` names, and nothing else of
+    /// that name: a verb that reads one branch on one remote, as a rebase
+    /// reads the branch it moves the release onto, is answered by that ref
+    /// alone. A branch of the same name on another remote is another
+    /// branch, and the same name here is another branch again. The
+    /// comparison asks no [`ReadRefs`]: the verb named this one itself.
+    pub fn watch_ref(&mut self, from: &Repo, reference: crate::ids::BookmarkRef) {
+        self.watched_refs.push(reference);
+        if self.watch_base.is_none() {
+            self.watch_base = Some(from.repo.op_id().clone());
         }
     }
 
@@ -249,14 +288,22 @@ impl Stage {
         Ok(())
     }
 
-    /// Finish the chain, or return no landing when nothing was staged.
+    /// Finish the chain, or return no landing when nothing was staged and
+    /// nothing watched ([`Self::watch`]). A stage that only watches lands at
+    /// the reading it watched from, with nothing to write.
     pub fn finish(self) -> Option<Staged> {
-        self.chain.map(|(base, tip)| Staged {
+        let (base, tip) = self
+            .chain
+            .or_else(|| self.watch_base.map(|base| (base.clone(), base)))?;
+        Some(Staged {
             path: self.path,
             base,
             tip,
             releases: self.releases,
             branch_move: self.branch_move,
+            watched: self.watched,
+            watched_refs: self.watched_refs,
+            reads: None,
         })
     }
 }
@@ -425,6 +472,13 @@ pub struct Staged {
     tip: OperationId,
     releases: Vec<ReleaseRetention>,
     branch_move: Option<BranchMove>,
+    /// Names [`Stage::watch`] was given.
+    watched: Vec<String>,
+    /// References [`Stage::watch_ref`] was given.
+    watched_refs: Vec<crate::ids::BookmarkRef>,
+    /// What [`Self::watch_refs`] was given: which bookmarks and remote refs
+    /// the write's checks read.
+    reads: Option<Arc<dyn ReadRefs>>,
 }
 
 /// What a successful landing moved in the invoking workspace.
@@ -460,6 +514,23 @@ pub enum Moved {
         commit: CommitId,
         rule: String,
     },
+    /// A remote ref of a bookmark the landing moves, or of a release it
+    /// writes, names another commit than at the stage's base
+    /// ([`remote_moves`]).
+    Remote {
+        name: String,
+        remote: String,
+        then: String,
+        now: String,
+    },
+    /// A tag, local or on a remote, set, moved or deleted since the stage's
+    /// base, on a commit the base holds ([`tag_moves`]).
+    Tag {
+        name: String,
+        remote: Option<String>,
+        then: String,
+        now: String,
+    },
 }
 
 impl Moved {
@@ -491,6 +562,29 @@ impl Moved {
                  holds it",
                 commit.short()
             ),
+            Self::Remote {
+                name,
+                remote,
+                then,
+                now,
+            } => format!(
+                "{}@{} names {now} now, where it named {then} when this write was checked",
+                inline_human_text(name),
+                inline_human_text(remote)
+            ),
+            Self::Tag {
+                name,
+                remote,
+                then,
+                now,
+            } => format!(
+                "tag {}{} names {now} now, where it named {then} when this write was checked",
+                inline_human_text(name),
+                remote.as_ref().map_or_else(String::new, |remote| format!(
+                    "@{}",
+                    inline_human_text(remote)
+                ))
+            ),
         }
     }
 }
@@ -510,6 +604,16 @@ struct ReleaseRetention {
 }
 
 impl Staged {
+    /// Have the landing compare every bookmark and remote ref `reads` names
+    /// as one the write's checks read with those of the stage's base
+    /// ([`read_ref_moves`]): a member branch, a commit's keeper and a
+    /// release of the series each decide what the write records, and a
+    /// plain `git push` or another jj command moves them under no lock of
+    /// ours.
+    pub fn watch_refs(&mut self, reads: Arc<dyn ReadRefs>) {
+        self.reads = Some(reads);
+    }
+
     /// Read the unpublished tip, including writes absent from the head's index.
     pub fn opened(&self) -> Result<Repo, JjError> {
         self.load(&self.tip, Signing::Off)
@@ -522,31 +626,89 @@ impl Staged {
 
     /// Tentatively merge the stage on the current head, check every location
     /// that landing would move against its base value, then export and commit.
+    ///
+    /// It imports Git's refs first ([`import_git_refs`]): a plain `git push`
+    /// made since the confirming pass read the repository moves only Git's
+    /// remote-tracking ref, which jj's view does not hold until an import.
+    /// Each remote ref of a name the write touches must still name what it
+    /// named at the stage's base ([`remote_moves`]): the write was judged
+    /// against what its publish remote held then. It reads again what else
+    /// the write's checks read and an import or another jj command can change
+    /// ([`Self::read_again`]): each release of the series it watches, a
+    /// workspace's working copy on a commit the write records, and the tags
+    /// that publish the history it records. What is left is the moment
+    /// between this import and the commit below. A stage that writes nothing
+    /// and only watches names ([`Stage::watch`]) checks those names and these
+    /// so, and moves and commits nothing.
+    ///
+    /// Where the tentative merge fails because jj-lib refuses to write as new
+    /// a commit it holds ([`wrote_an_existing_commit`]), while another writer
+    /// moved a bookmark the stage itself moves ([`stage_moves`]), the landing
+    /// refuses, naming that bookmark, as [`landing_moves`] would had the merge
+    /// succeeded. That writer's move explains the failure: where it rewrote a
+    /// commit the stage also moved, keeping all but its committer time, the
+    /// merge rebases the rewrite as the stage rebased the original, and within
+    /// the same second that is the very commit the stage wrote. Every other
+    /// failure of the merge is returned as it is.
+    ///
+    /// The tentative merge and every check run in the reading that replays
+    /// ([`Repo::replaying`]) of the head: the copies the merge's rebase
+    /// writes, and those a retention preview writes ([`Self::check_retention`]),
+    /// go to the scratch store, so a refusal leaves nothing in the repository.
+    /// A landing that passes merges again in the head reading, at the same
+    /// operation, and commits that merge.
     pub fn land(&self, description: &str) -> Result<Result<Landed, Vec<Moved>>, JjError> {
+        import_git_refs(&self.path)?;
         let head = Repo::open_to_write(&self.path)?;
         let base = self.load(&self.base, Signing::AsUser)?;
-        let staged = self.load(&self.tip, Signing::AsUser)?;
-        let mut tx = head.repo.start_transaction();
-        if self.keeps_history(&base, &staged)? {
-            block_on(tx.merge_operation(base.repo.operation(), staged.repo.operation()))
-                .map_err(|error| staging_error(&error))?;
-        } else {
-            block_on(tx.repo_mut().merge(&base.repo, &staged.repo))
-                .map_err(|error| staging_error(&error))?;
+        if self.base == self.tip {
+            let mut moved = self.watched_moves(&base, &head);
+            self.read_again((&base, &head, &base), &mut moved)?;
+            return Ok(if moved.is_empty() {
+                Ok(Landed {
+                    own_working_copy_moved: false,
+                })
+            } else {
+                Err(unique(moved))
+            });
         }
-        block_on(tx.repo_mut().rebase_descendants())
-            .map_err(|error| native_store_error(&error, head.repo.store()))?;
-        let mut moved = landing_moves(&base, &head, tx.repo());
+        let staged = self.load(&self.tip, Signing::AsUser)?;
+        let keeps_history = self.keeps_history(&base, &staged)?;
+        let preview = head.replaying()?;
+        let tentative = match Self::merged(preview, (&base, &staged), keeps_history) {
+            Ok(tentative) => tentative,
+            Err(error) => {
+                let moved = if wrote_an_existing_commit(&error) {
+                    stage_moves(&base, &head, &staged)
+                } else {
+                    Vec::new()
+                };
+                return if moved.is_empty() {
+                    Err(error)
+                } else {
+                    Ok(Err(moved))
+                };
+            }
+        };
+        let mut moved = landing_moves(&base, &head, tentative.repo());
+        moved.extend(remote_moves(
+            (&base, &head, &staged, tentative.repo()),
+            (&self.releases, &self.watched, self.reads.as_deref()),
+        ));
+        moved.extend(self.watched_ref_moves(&base, &head));
+        self.read_again((&base, &head, &staged), &mut moved)?;
         Self::check_visibility(&base, &head, &staged, &mut moved)?;
         if let Some(branch_move) = &self.branch_move {
             branch_move.check((&base, &head, &staged), &mut moved)?;
         }
         if moved.is_empty() {
-            self.check_retention(&base, &head, &mut moved)?;
+            self.check_retention(&base, preview, &mut moved)?;
         }
+        drop(tentative);
         if !moved.is_empty() {
-            return Ok(Err(moved));
+            return Ok(Err(unique(moved)));
         }
+        let tx = Self::merged(&head, (&base, &staged), keeps_history)?;
         let workspace = load_workspace(&self.path, &repo_settings(&self.path, Signing::Off)?)
             .map_err(|error| staging_error(&error))?;
         let name = workspace.workspace_name();
@@ -556,6 +718,192 @@ impl Staged {
         Ok(Ok(Landed {
             own_working_copy_moved,
         }))
+    }
+
+    /// For a stage that writes nothing: each watched local bookmark
+    /// ([`Stage::watch`]) the head names otherwise than the base, and each of
+    /// their remote refs that moved ([`remote_ref_moves`]).
+    fn watched_moves(&self, base: &Repo, head: &Repo) -> Vec<Moved> {
+        let names: BTreeSet<String> = self.watched.iter().cloned().collect();
+        let mut moved: Vec<Moved> = names
+            .iter()
+            .filter_map(|name| {
+                let name = JjRefName::new(name);
+                let then = base.repo.view().get_local_bookmark(name);
+                let now = head.repo.view().get_local_bookmark(name);
+                (then != now).then(|| Moved::Bookmark {
+                    name: name.as_str().to_owned(),
+                    then: shown_target(then),
+                    now: shown_target(now),
+                })
+            })
+            .collect();
+        moved.extend(remote_ref_moves(base, head, &names, self.reads.as_deref()));
+        moved.extend(self.watched_ref_moves(base, head));
+        moved
+    }
+
+    /// Each reference [`Stage::watch_ref`] was given that the head names
+    /// otherwise than the base: the one branch the verb read, here or on the
+    /// one remote it named.
+    fn watched_ref_moves(&self, base: &Repo, head: &Repo) -> Vec<Moved> {
+        use crate::ids::BookmarkRef;
+        let mut moved = Vec::new();
+        for reference in &self.watched_refs {
+            let name = JjRefName::new(reference.branch().as_str());
+            match reference {
+                BookmarkRef::Local(_) => {
+                    let (then, now) = (
+                        base.repo.view().get_local_bookmark(name),
+                        head.repo.view().get_local_bookmark(name),
+                    );
+                    if then != now {
+                        moved.push(Moved::Bookmark {
+                            name: name.as_str().to_owned(),
+                            then: shown_target(then),
+                            now: shown_target(now),
+                        });
+                    }
+                }
+                BookmarkRef::Remote { remote, .. } => {
+                    let symbol = jj_lib::ref_name::RemoteRefSymbol {
+                        name,
+                        remote: jj_lib::ref_name::RemoteName::new(remote.as_str()),
+                    };
+                    let (then, now) = (
+                        &base.repo.view().get_remote_bookmark(symbol).target,
+                        &head.repo.view().get_remote_bookmark(symbol).target,
+                    );
+                    if then != now {
+                        moved.push(Moved::Remote {
+                            name: name.as_str().to_owned(),
+                            remote: remote.as_str().to_owned(),
+                            then: shown_target(then),
+                            now: shown_target(now),
+                        });
+                    }
+                }
+            }
+        }
+        moved
+    }
+
+    /// What the write's checks read that a plain `git push` or `git tag`,
+    /// imported at the landing, or another jj command can change, read again
+    /// at `head` and compared with `base`: each bookmark and remote ref the
+    /// write's checks read ([`read_ref_moves`]); each workspace whose
+    /// working copy moved to a
+    /// commit of a change the write records ([`checked_out_moves`]), which a
+    /// record refuses, as an edit there would change it; and each tag that
+    /// publishes, or published, the history the write records
+    /// ([`tag_moves`]). `staged` is the stage's tip, `base` itself where it
+    /// writes nothing.
+    fn read_again(
+        &self,
+        (base, head, staged): (&Repo, &Repo, &Repo),
+        moved: &mut Vec<Moved>,
+    ) -> Result<(), JjError> {
+        if let Some(reads) = &self.reads {
+            moved.extend(read_ref_moves(base, head, staged, reads.as_ref()));
+        }
+        let scope = self.recorded(base, staged);
+        moved.extend(checked_out_moves(
+            base,
+            head,
+            staged,
+            (&scope, &self.judged()),
+        )?);
+        moved.extend(tag_moves(base, head, staged, &scope)?);
+        Ok(())
+    }
+
+    /// The history the write's own gate judges: the release each staged
+    /// write replaces and the earlier ones it reaps, whose descendants the
+    /// orphan check reads. Work outside it is none of the write's business.
+    fn judged(&self) -> Vec<JjCommitId> {
+        self.releases
+            .iter()
+            .flat_map(|release| {
+                release
+                    .source
+                    .iter()
+                    .chain(&release.earlier)
+                    .chain(&release.parents)
+            })
+            .filter_map(|commit| JjCommitId::try_from_hex(commit.as_str()))
+            .collect()
+    }
+
+    /// The commits the write records or replaces: what each watched name and
+    /// its remote refs name at `base`, what each local bookmark the stage
+    /// moves names at `base` and at `staged`, and what each release the stage
+    /// writes names at `base`.
+    fn recorded(&self, base: &Repo, staged: &Repo) -> Vec<JjCommitId> {
+        let (then, ours) = (base.repo.view(), staged.repo.view());
+        let mut commits: Vec<JjCommitId> = Vec::new();
+        let mut add = |target: &RefTarget| {
+            for id in target.adds().flatten() {
+                if !commits.contains(id) {
+                    commits.push(id.clone());
+                }
+            }
+        };
+        for name in &self.watched {
+            let name = JjRefName::new(name);
+            add(then.get_local_bookmark(name));
+            for (symbol, remote_ref) in then.all_remote_bookmarks() {
+                if symbol.name == name
+                    && symbol.remote != jj_lib::git::REMOTE_NAME_FOR_LOCAL_GIT_REPO
+                {
+                    add(&remote_ref.target);
+                }
+            }
+        }
+        for reference in &self.watched_refs {
+            let name = JjRefName::new(reference.branch().as_str());
+            match reference {
+                crate::ids::BookmarkRef::Local(_) => add(then.get_local_bookmark(name)),
+                crate::ids::BookmarkRef::Remote { remote, .. } => add(&then
+                    .get_remote_bookmark(jj_lib::ref_name::RemoteRefSymbol {
+                        name,
+                        remote: jj_lib::ref_name::RemoteName::new(remote.as_str()),
+                    })
+                    .target),
+            }
+        }
+        for (_, (before, after)) in
+            jj_lib::refs::diff_named_ref_targets(then.local_bookmarks(), ours.local_bookmarks())
+        {
+            add(before);
+            add(after);
+        }
+        for release in &self.releases {
+            if let Some(bookmark) = &release.bookmark {
+                add(then.get_local_bookmark(JjRefName::new(bookmark)));
+            }
+        }
+        commits
+    }
+
+    /// The stage, from `base` to `staged`, merged on `onto`, with what rests
+    /// on the commits it moves rebased, in a transaction the caller commits
+    /// or drops. `keeps_history` is [`Self::keeps_history`]'s answer.
+    fn merged(
+        onto: &Repo,
+        (base, staged): (&Repo, &Repo),
+        keeps_history: bool,
+    ) -> Result<Transaction, JjError> {
+        let mut tx = onto.repo.start_transaction();
+        if keeps_history {
+            block_on(tx.merge_operation(base.repo.operation(), staged.repo.operation()))
+                .map_err(|error| staging_error(&error))?;
+        } else {
+            block_on(tx.repo_mut().merge(&base.repo, &staged.repo))
+                .map_err(|error| staging_error(&error))?;
+        }
+        block_on(tx.repo_mut().rebase_descendants())
+            .map_err(|error| native_store_error(&error, onto.repo.store()))?;
+        Ok(tx)
     }
 
     /// Preserve operation predecessors for rewrites of existing changes, not
@@ -656,6 +1004,9 @@ impl Staged {
     }
 
     /// Re-run the release finishing code, not merely the original B→P delta.
+    /// `head` is the reading the previews start from: [`Self::land`] passes
+    /// the one that replays, so each preview's copies go to the scratch
+    /// store and the transactions it drops leave nothing in the repository.
     fn check_retention(
         &self,
         base: &Repo,
@@ -711,6 +1062,9 @@ impl Staged {
 
     /// Replay the prefix on H for retention checks, preserving rewrite history.
     /// A first write needs no preview operation: H is already its loaded base.
+    /// From the reading that replays, the preview's operation, view and index
+    /// go to its scratch stores ([`scratch::ScratchOpStore`],
+    /// [`scratch::ScratchIndexStore`]): no operation log lists it.
     fn retention_base(&self, base: &Repo, head: &Repo, at: &OperationId) -> Result<Repo, JjError> {
         let repo = if at == &self.base {
             Arc::clone(&head.repo)
@@ -729,6 +1083,7 @@ impl Staged {
             repo,
             path: self.path.clone(),
             concealed: None,
+            replaying: OnceLock::new(),
         })
     }
 }
@@ -774,6 +1129,39 @@ fn shown_target(target: &RefTarget) -> String {
     }
 }
 
+/// Whether `error` is jj-lib's refusal to write as new a commit its index
+/// already holds (`CommitBuilder::write`: "Newly-created commit {id} already
+/// exists"), which jj-lib raises as a plain `BackendError::Other` and knives
+/// reads as a store error ([`native_store_error`]). The same-second landing
+/// test locks the text: `a_landing_refuses_a_branch_another_writer_rewrote_in_the_second_the_stage_moved_it`.
+fn wrote_an_existing_commit(error: &JjError) -> bool {
+    matches!(error, JjError::Open { detail, .. }
+        if detail.starts_with("Newly-created commit ") && detail.ends_with(" already exists"))
+}
+
+/// Each local bookmark the stage itself moves (from `base` to `staged`)
+/// that another writer moved too: the head holds neither its base target
+/// nor the stage's. Merging the stage's move over the other then gives a
+/// conflict, or the stage's target over the head's, so the landing would
+/// move it and [`landing_moves`] would name it; unless the head's target
+/// already descends from the stage's, which this does not read. Read
+/// without a merge, for a merge that failed.
+fn stage_moves(base: &Repo, head: &Repo, staged: &Repo) -> Vec<Moved> {
+    jj_lib::refs::diff_named_ref_targets(
+        base.repo.view().local_bookmarks(),
+        staged.repo.view().local_bookmarks(),
+    )
+    .filter_map(|(name, (then, ours))| {
+        let now = head.repo.view().get_local_bookmark(name);
+        (now != then && now != ours).then(|| Moved::Bookmark {
+            name: name.as_str().to_owned(),
+            then: shown_target(then),
+            now: shown_target(now),
+        })
+    })
+    .collect()
+}
+
 /// Every local bookmark and workspace the tentative landing, not just the
 /// original staged delta, would move must still hold its base preimage.
 fn landing_moves(base: &Repo, head: &Repo, landed: &MutableRepo) -> Vec<Moved> {
@@ -805,6 +1193,384 @@ fn landing_moves(base: &Repo, head: &Repo, landed: &MutableRepo) -> Vec<Moved> {
         }
     }
     moved
+}
+
+/// Each remote ref, on any remote but jj's own `git`, of a name the write
+/// touches, that names another commit at the head than at the stage's base
+/// ([`remote_ref_moves`]). The names: each local bookmark the stage itself
+/// moves (from `base` to `staged`), even one the head already names as the
+/// stage does; each the tentative landing moves (from `head` to `landed`);
+/// each release the stage writes (`releases`); and each the stage watches
+/// (`watched`, [`Stage::watch`]). A plain `git push` of such a branch, or a
+/// fetch, made since the confirming pass read the repository moves one: the
+/// write was judged against what the remote held at the base, as a fixed
+/// release's edit judges whether its publish remote holds the commit it
+/// replaces.
+fn remote_moves(
+    (base, head, staged, landed): (&Repo, &Repo, &Repo, &MutableRepo),
+    (releases, watched, reads): (&[ReleaseRetention], &[String], Option<&dyn ReadRefs>),
+) -> Vec<Moved> {
+    let mut names: BTreeSet<String> = jj_lib::refs::diff_named_ref_targets(
+        base.repo.view().local_bookmarks(),
+        staged.repo.view().local_bookmarks(),
+    )
+    .chain(jj_lib::refs::diff_named_ref_targets(
+        head.repo.view().local_bookmarks(),
+        landed.view().local_bookmarks(),
+    ))
+    .map(|(name, _)| name.as_str().to_owned())
+    .collect();
+    names.extend(
+        releases
+            .iter()
+            .filter_map(|release| release.bookmark.clone()),
+    );
+    names.extend(watched.iter().cloned());
+    remote_ref_moves(base, head, &names, reads)
+}
+
+/// Each remote ref of one of `names`, on any remote but jj's own `git` and
+/// but one `reads` says no check reads, that names another commit at `head`
+/// than at `base`. A change of tracking alone is no move. jj's `git` remote
+/// mirrors Git's local branches, which knives' own exports move, and a
+/// branch of a release's name on a remote that does not publish it is no
+/// release of the fork.
+fn remote_ref_moves(
+    base: &Repo,
+    head: &Repo,
+    names: &BTreeSet<String>,
+    reads: Option<&dyn ReadRefs>,
+) -> Vec<Moved> {
+    jj_lib::refs::diff_named_remote_refs(
+        base.repo.view().all_remote_bookmarks(),
+        head.repo.view().all_remote_bookmarks(),
+    )
+    .filter(|(symbol, (then, now))| {
+        symbol.remote != jj_lib::git::REMOTE_NAME_FOR_LOCAL_GIT_REPO
+            && names.contains(symbol.name.as_str())
+            && then.target != now.target
+            && reads.is_none_or(|reads| {
+                reads.reads(&crate::ids::BookmarkRef::Remote {
+                    branch: crate::ids::BranchName::new(symbol.name.as_str()),
+                    remote: crate::ids::RemoteName::new(symbol.remote.as_str()),
+                })
+            })
+    })
+    .map(|(symbol, (then, now))| Moved::Remote {
+        name: symbol.name.as_str().to_owned(),
+        remote: symbol.remote.as_str().to_owned(),
+        then: shown_target(&then.target),
+        now: shown_target(&now.target),
+    })
+    .collect()
+}
+
+/// Whether a fork's release verbs read what a bookmark or a remote ref names.
+///
+/// A member branch, a commit's keeper and a release of a series each decide
+/// what a write records, and no lock of ours fences the plain `git push` or
+/// the jj command that moves one, so the landing compares each of them again
+/// ([`Staged::watch_refs`]).
+pub trait ReadRefs: std::fmt::Debug + Send + Sync {
+    /// Whether a write's checks read what `reference` names.
+    fn reads(&self, reference: &crate::ids::BookmarkRef) -> bool;
+
+    /// Whether a `reference` that names a commit where it named none before
+    /// changes an answer: a release of a series does, as a record takes a
+    /// name that sorts after every other release. A keeper made since keeps
+    /// one commit more, which strands nothing, so its appearance alone
+    /// refuses nothing.
+    fn ordered(&self, reference: &crate::ids::BookmarkRef) -> bool;
+}
+
+/// Each bookmark and each remote ref, on any remote but jj's own `git`,
+/// that `reads` names as one the write's checks read and that names another
+/// commit at `head` than at `base`, unless `staged` names there what `head`
+/// does: the stage's own write, which another writer may have made too.
+///
+/// A name that named no commit at `base` is left out unless `reads` orders
+/// it ([`ReadRefs::ordered`]): a keeper made while the write ran keeps one
+/// commit more, and strands none.
+fn read_ref_moves(base: &Repo, head: &Repo, staged: &Repo, reads: &dyn ReadRefs) -> Vec<Moved> {
+    use crate::ids::{BookmarkRef, BranchName, RemoteName};
+    let mut moved: Vec<Moved> = jj_lib::refs::diff_named_ref_targets(
+        base.repo.view().local_bookmarks(),
+        head.repo.view().local_bookmarks(),
+    )
+    .filter(|(name, (then, now))| {
+        let reference = BookmarkRef::Local(BranchName::new(name.as_str()));
+        *now != staged.repo.view().get_local_bookmark(name)
+            && reads.reads(&reference)
+            && (!then.is_absent() || reads.ordered(&reference))
+    })
+    .map(|(name, (then, now))| Moved::Bookmark {
+        name: name.as_str().to_owned(),
+        then: shown_target(then),
+        now: shown_target(now),
+    })
+    .collect();
+    moved.extend(
+        jj_lib::refs::diff_named_remote_refs(
+            base.repo.view().all_remote_bookmarks(),
+            head.repo.view().all_remote_bookmarks(),
+        )
+        .filter(|(symbol, (then, now))| {
+            let reference = BookmarkRef::Remote {
+                branch: BranchName::new(symbol.name.as_str()),
+                remote: RemoteName::new(symbol.remote.as_str()),
+            };
+            symbol.remote != jj_lib::git::REMOTE_NAME_FOR_LOCAL_GIT_REPO
+                && then.target != now.target
+                && reads.reads(&reference)
+                && (!then.target.is_absent() || reads.ordered(&reference))
+        })
+        .map(|(symbol, (then, now))| Moved::Remote {
+            name: symbol.name.as_str().to_owned(),
+            remote: symbol.remote.as_str().to_owned(),
+            then: shown_target(&then.target),
+            now: shown_target(&now.target),
+        }),
+    );
+    moved
+}
+
+/// Each workspace whose working copy is another commit at `head` than at
+/// `base` and either now holds a commit of the change of one of `recorded`,
+/// the commits the write records ([`Staged::recorded`]), or has left the
+/// commit it held to no other workspace: a record refuses a commit a
+/// workspace has checked out, as an edit there would change it once it is
+/// recorded, and a working copy keeps its commit from being an orphan, so
+/// one that moves away can strand it: the work it kept and no longer keeps
+/// ([`kept_work`]), which is empty where the gate's history does not reach
+/// it or something else holds it. `staged` holds every commit of
+/// `recorded`.
+fn checked_out_moves(
+    base: &Repo,
+    head: &Repo,
+    staged: &Repo,
+    (recorded, judged): (&[JjCommitId], &[JjCommitId]),
+) -> Result<Vec<Moved>, JjError> {
+    let mut changes = HashSet::new();
+    for id in recorded {
+        let commit = staged
+            .repo
+            .store()
+            .get_commit(id)
+            .map_err(|error| native_store_error(&error, staged.repo.store()))?;
+        changes.insert(commit.change_id().clone());
+    }
+    let kept: HashSet<&JjCommitId> = head.repo.view().wc_commit_ids().values().collect();
+    let mut moved = Vec::new();
+    for (workspace, before) in base.repo.view().wc_commit_ids() {
+        let now = head.repo.view().get_wc_commit_id(workspace);
+        if now == Some(before) || kept.contains(before) {
+            continue;
+        }
+        if kept_work(base, head, judged, before)?.is_empty() {
+            continue;
+        }
+        moved.push(Moved::WorkingCopy {
+            workspace: workspace.as_str().to_owned(),
+        });
+    }
+    for (workspace, now) in head.repo.view().wc_commit_ids() {
+        if base.repo.view().get_wc_commit_id(workspace) == Some(now)
+            || moved
+                .iter()
+                .any(|change| matches!(change, Moved::WorkingCopy { workspace: named } if named == workspace.as_str()))
+        {
+            continue;
+        }
+        let commit = head
+            .repo
+            .store()
+            .get_commit(now)
+            .map_err(|error| native_store_error(&error, head.repo.store()))?;
+        if changes.contains(commit.change_id()) {
+            moved.push(Moved::WorkingCopy {
+                workspace: workspace.as_str().to_owned(),
+            });
+        }
+    }
+    Ok(moved)
+}
+
+/// The work a working copy on `before` kept from being an orphan and no
+/// longer keeps: the commits at or below `before` that descend from one of
+/// `judged`, the history a write's own gate reads, that nothing
+/// at `head` holds — no bookmark here or on a remote, and no workspace's
+/// working copy — and that are not empty without a description, as the
+/// gate leaves those out. Work outside the gate's history is none of the
+/// write's business, and an idle working copy keeps nothing, so each
+/// answers with no commit and refuses nothing.
+fn kept_work(
+    base: &Repo,
+    head: &Repo,
+    judged: &[JjCommitId],
+    before: &JjCommitId,
+) -> Result<Vec<JjCommitId>, JjError> {
+    let indexed = |id: &JjCommitId| -> Result<bool, JjError> {
+        block_on(base.repo.index().has_id(id)).map_err(|error| staging_error(&error))
+    };
+    if !indexed(before)? {
+        return Ok(Vec::new());
+    }
+    let mut scope = Vec::new();
+    for id in judged {
+        if indexed(id)? {
+            scope.push(id.clone());
+        }
+    }
+    if scope.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut holders: Vec<JjCommitId> = Vec::new();
+    let view = head.repo.view();
+    let targets = view
+        .local_bookmarks()
+        .map(|(_, target)| target)
+        .chain(
+            view.all_remote_bookmarks()
+                .map(|(_, remote_ref)| &remote_ref.target),
+        )
+        .flat_map(|target: &RefTarget| target.adds().flatten())
+        .chain(view.wc_commit_ids().values());
+    for id in targets {
+        if !holders.contains(id) && indexed(id)? {
+            holders.push(id.clone());
+        }
+    }
+    let unheld = ResolvedRevsetExpression::commits(scope)
+        .descendants()
+        .intersection(&ResolvedRevsetExpression::commit(before.clone()).ancestors())
+        .minus(&ResolvedRevsetExpression::commits(holders).ancestors());
+    let mut kept = Vec::new();
+    for id in base.revset_ids(unheld, "the work a working copy keeps")? {
+        let commit = base
+            .repo
+            .store()
+            .get_commit(&id)
+            .map_err(|error| native_store_error(&error, base.repo.store()))?;
+        if commit.description().is_empty()
+            && block_on(commit.is_empty(base.repo.index()))
+                .map_err(|error| staging_error(&error))?
+        {
+            continue;
+        }
+        kept.push(id);
+    }
+    Ok(kept)
+}
+
+/// Each tag, local or on any remote but jj's own `git`, whose target differs
+/// at `head` from `base` and that changed which tags publish a commit of the
+/// history the write records: a commit `base` indexes, at or below one of
+/// `recorded` ([`Staged::recorded`]), whose tag names, local and remote
+/// alike ([`tag_names_in`]), differ at `head` from `base`. A tag publishes
+/// the commit it names, and the checks of a write read that of the commits
+/// they judge ([`Repo::tags_on`]): a `git tag` on the commit a `cut NAME
+/// --at` records makes the record wait for the push of the name. A tag on a
+/// commit outside that history changes none of those checks, nor does one on
+/// a commit `base` does not index, as a fetch brings with its commit, nor
+/// the deletion of a local tag whose fetched copy still names the commit.
+/// `staged` indexes every commit of `recorded`. jj's `git` remote mirrors the
+/// local tags.
+fn tag_moves(
+    base: &Repo,
+    head: &Repo,
+    staged: &Repo,
+    recorded: &[JjCommitId],
+) -> Result<Vec<Moved>, JjError> {
+    let (then_view, now_view) = (base.repo.view(), head.repo.view());
+    let publishes_recorded_history = |target: &RefTarget| -> Result<bool, JjError> {
+        for id in target.adds().flatten() {
+            if !block_on(base.repo.index().has_id(id)).map_err(|error| staging_error(&error))?
+                || tag_names_in(then_view, id) == tag_names_in(now_view, id)
+            {
+                continue;
+            }
+            for commit in recorded {
+                if staged.backend_is_ancestor(id, commit)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    };
+    let mut moved = Vec::new();
+    for (name, (then, now)) in
+        jj_lib::refs::diff_named_ref_targets(then_view.local_tags(), now_view.local_tags())
+    {
+        if publishes_recorded_history(then)? || publishes_recorded_history(now)? {
+            moved.push(Moved::Tag {
+                name: name.as_str().to_owned(),
+                remote: None,
+                then: shown_target(then),
+                now: shown_target(now),
+            });
+        }
+    }
+    for (symbol, (then, now)) in jj_lib::refs::diff_named_remote_refs(
+        then_view.all_remote_tags(),
+        now_view.all_remote_tags(),
+    ) {
+        if symbol.remote == jj_lib::git::REMOTE_NAME_FOR_LOCAL_GIT_REPO || then.target == now.target
+        {
+            continue;
+        }
+        if publishes_recorded_history(&then.target)? || publishes_recorded_history(&now.target)? {
+            moved.push(Moved::Tag {
+                name: symbol.name.as_str().to_owned(),
+                remote: Some(symbol.remote.as_str().to_owned()),
+                then: shown_target(&then.target),
+                now: shown_target(&now.target),
+            });
+        }
+    }
+    Ok(moved)
+}
+
+/// The names of the tags whose targets in `view` name `id`, local or on any
+/// remote but jj's own `git`, sorted and each once: the one reading of
+/// [`Repo::tags_on`], [`Repo::tags_naming`] and [`tag_moves`].
+fn tag_names_in(view: &jj_lib::view::View, id: &JjCommitId) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for (name, targets) in view.tags() {
+        let on_remote = targets
+            .remote_refs
+            .iter()
+            .filter(|(remote, _)| *remote != jj_lib::git::REMOTE_NAME_FOR_LOCAL_GIT_REPO)
+            .any(|(_, remote_ref)| {
+                remote_ref
+                    .target
+                    .adds()
+                    .flatten()
+                    .any(|target| target == id)
+            });
+        if on_remote
+            || targets
+                .local_target
+                .adds()
+                .flatten()
+                .any(|target| target == id)
+        {
+            names.insert(name.as_str().to_owned());
+        }
+    }
+    names
+}
+
+/// `moved` with each repeated change kept once, in first order: two checks
+/// can name the same move, as the series' and the landing's of the release
+/// it moves.
+fn unique(moved: Vec<Moved>) -> Vec<Moved> {
+    let mut kept: Vec<Moved> = Vec::with_capacity(moved.len());
+    for change in moved {
+        if !kept.contains(&change) {
+            kept.push(change);
+        }
+    }
+    kept
 }
 
 /// Commits visible below `wanted` but not `unwanted`, using the staged index.
@@ -935,6 +1701,9 @@ pub struct Repo {
     /// The hidden commit this reading takes for one the repository does not
     /// hold ([`Self::concealing`]); `None` for every other reading.
     concealed: Option<JjCommitId>,
+    /// This reading's operation, read again with a scratch store for a
+    /// replay that is dropped ([`Self::replaying`]), made on first use.
+    replaying: OnceLock<Box<Self>>,
 }
 
 /// Working-copy moves for the requested workspaces and the walk's coverage.
@@ -1596,6 +2365,47 @@ impl Repo {
         &self.path
     }
 
+    /// Write one commit to the commit store and keep nothing of it, so that a
+    /// command whose first commit write comes after long reads fails before
+    /// them, with the error that write would give ([`native_store_error`]).
+    ///
+    /// jj's Git backend writes a `refs/jj/keep/` ref for each commit it
+    /// writes, and Git's ref store takes `packed-refs.lock` for that ref
+    /// while the file exists, so a lock that a Git process left behind fails
+    /// every commit write. The probe is the same commit each time: the root's
+    /// child with the empty tree, a fixed change id, author, committer and
+    /// message, and no signature. However often it is written, it is one
+    /// object with one keep ref, and it is written hidden: no view or
+    /// operation holds it.
+    pub fn probe_commit_write(&self) -> Result<(), JjError> {
+        let store = self.repo.store();
+        let mut change_id = b"knives: commit write probe".to_vec();
+        change_id.resize(store.change_id_length(), 0);
+        let knives = jj_lib::backend::Signature {
+            name: "knives".to_owned(),
+            email: String::new(),
+            timestamp: jj_lib::backend::Timestamp {
+                timestamp: jj_lib::backend::MillisSinceEpoch(0),
+                tz_offset: 0,
+            },
+        };
+        let mut tx = self.repo.start_transaction();
+        let mut probe = tx
+            .repo_mut()
+            .new_commit(
+                vec![store.root_commit_id().clone()],
+                store.empty_merged_tree(),
+            )
+            .set_change_id(jj_lib::backend::ChangeId::new(change_id))
+            .set_author(knives.clone())
+            .set_committer(knives)
+            .set_description("knives: check that the commit store takes a write\n")
+            .detach();
+        probe.set_sign_behavior(jj_lib::settings::SignBehavior::Drop);
+        block_on(probe.write_hidden()).map_err(|error| native_store_error(&error, store))?;
+        Ok(())
+    }
+
     /// This reading, which takes `commit`, a hidden commit, for one the
     /// repository does not hold: every lookup of it, by its id or by a prefix
     /// of it, fails as the lookup of a commit the repository does not hold
@@ -1607,6 +2417,9 @@ impl Repo {
         let concealed = self.commit(commit.as_str())?.id().clone();
         Ok(Self {
             concealed: Some(concealed),
+            // The reading that replays takes what this one conceals, so it
+            // is made again for the new concealment.
+            replaying: OnceLock::new(),
             ..self
         })
     }
@@ -1671,15 +2484,71 @@ impl Repo {
         Self::load(path, Signing::AsUser, None)
     }
 
+    /// Open the repository at its head operation to replay commits that are
+    /// dropped: [`Self::open`], except that every object a replay writes goes
+    /// to a scratch store of its own ([`scratch::ScratchBackend`]), removed
+    /// with the reading, so that the repository gains no ref, object,
+    /// commit-metadata file or ref lock from it.
+    fn open_to_replay(path: &Path) -> Result<Self, JjError> {
+        Self::load_from(path, &Self::replay_loader(path)?, None)
+    }
+
+    /// This reading's operation, read again as [`Self::open_to_replay`]
+    /// reads the head: every object a replay writes in it goes to a scratch
+    /// store of its own ([`scratch::ScratchBackend`]), so the repository
+    /// gains no ref, object, commit-metadata file or ref lock from it. It
+    /// conceals what this reading conceals ([`Self::concealing`]). Made once
+    /// per reading, the first time a replay needs it, and removed with the
+    /// reading. A reading that already replays is its own.
+    fn replaying(&self) -> Result<&Self, JjError> {
+        if self
+            .repo
+            .store()
+            .backend_impl::<scratch::ScratchBackend>()
+            .is_some()
+        {
+            return Ok(self);
+        }
+        if let Some(replaying) = self.replaying.get() {
+            return Ok(replaying);
+        }
+        let mut opened = Self::load_from(
+            &self.path,
+            &Self::replay_loader(&self.path)?,
+            Some(self.repo.operation()),
+        )?;
+        opened.concealed.clone_from(&self.concealed);
+        Ok(self.replaying.get_or_init(|| Box::new(opened)))
+    }
+
+    /// `commit`, a commit this reading resolves, as the reading that
+    /// replays reads it ([`Self::replaying`]): the trees a replay merges from
+    /// it are written to the scratch store too.
+    fn to_replay(&self, commit: &CommitId) -> Result<jj_lib::commit::Commit, JjError> {
+        let id = self.commit(commit.as_str())?.id().clone();
+        self.replaying()?
+            .repo
+            .store()
+            .get_commit(&id)
+            .map_err(|error| store_error(&error))
+    }
+
     fn load(path: &Path, signing: Signing, at: Option<&Operation>) -> Result<Self, JjError> {
+        Self::load_from(path, &Self::loader(path, signing)?, at)
+    }
+
+    fn load_from(
+        path: &Path,
+        loader: &RepoLoader,
+        at: Option<&Operation>,
+    ) -> Result<Self, JjError> {
         let open_error = |detail: String| JjError::Open {
             path: path.display().to_string(),
             detail,
         };
-        let loader = Self::loader(path, signing)?;
         let operation = at
             .cloned()
-            .map_or_else(|| Self::head_operation(path, &loader), Ok)
+            .map_or_else(|| Self::head_operation(path, loader), Ok)
             .map_err(|error| native_open_error(&path.display(), &error, loader.store()))?;
         let repo =
             block_on(loader.load_at(&operation)).map_err(|error| open_error(error.to_string()))?;
@@ -1687,6 +2556,7 @@ impl Repo {
             repo,
             path: path.to_owned(),
             concealed: None,
+            replaying: OnceLock::new(),
         })
     }
 
@@ -1700,6 +2570,7 @@ impl Repo {
             repo,
             path: path.to_owned(),
             concealed: None,
+            replaying: OnceLock::new(),
         })
     }
 
@@ -1723,8 +2594,48 @@ impl Repo {
     }
 
     fn loader(path: &Path, signing: Signing) -> Result<RepoLoader, JjError> {
+        Self::loader_with(path, signing, &default_backend_factories())
+    }
+
+    /// [`Self::loader`] for a reading that replays: its commit store is a
+    /// [`scratch::ScratchBackend`], its operation store a
+    /// [`scratch::ScratchOpStore`] and its index store a
+    /// [`scratch::ScratchIndexStore`], and nothing it writes is signed. An
+    /// operation it writes is never published: no operation log lists it.
+    fn replay_loader(path: &Path) -> Result<RepoLoader, JjError> {
+        let mut factories = default_backend_factories();
+        factories.add_backend(
+            GitBackend::NAME,
+            Box::new(|settings, store_path| {
+                Ok(Box::new(scratch::ScratchBackend::load(
+                    settings, store_path,
+                )?))
+            }),
+        );
+        factories.add_op_store(
+            jj_lib::simple_op_store::SimpleOpStore::NAME,
+            Box::new(|_settings, store_path, root_data| {
+                Ok(Box::new(scratch::ScratchOpStore::load(
+                    store_path, &root_data,
+                )?))
+            }),
+        );
+        factories.add_index_store(
+            jj_lib::default_index::DefaultIndexStore::NAME,
+            Box::new(|_settings, store_path| {
+                Ok(Box::new(scratch::ScratchIndexStore::load(store_path)?))
+            }),
+        );
+        Self::loader_with(path, Signing::Off, &factories)
+    }
+
+    fn loader_with(
+        path: &Path,
+        signing: Signing,
+        factories: &jj_lib::store_factories::StoreFactories,
+    ) -> Result<RepoLoader, JjError> {
         let settings = repo_settings(path, signing)?;
-        default_backend_factories()
+        factories
             .load_repo(&settings, &path.join(".jj/repo"))
             .map_err(|error| JjError::Open {
                 path: path.display().to_string(),
@@ -2391,7 +3302,9 @@ impl Repo {
     /// series and a branch whose additions are later reverted.
     ///
     /// `--carries` and `--census` read a revision the target does not reach
-    /// this way ([`crate::carriage::check`]).
+    /// this way ([`crate::carriage::check`]). The merge reads the trees in
+    /// the reading that replays ([`Self::replaying`]), so each tree it
+    /// writes goes to the scratch store, not the repository.
     pub fn tree_replay_outcome(
         &self,
         revision: &CommitId,
@@ -2403,9 +3316,9 @@ impl Repo {
                 revision: revision.as_str().to_owned(),
                 detail: format!("no unique common ancestor with {}", target.as_str()),
             })?;
-        let base = self.commit(base.as_str())?;
-        let target = self.commit(target.as_str())?;
-        let revision = self.commit(revision.as_str())?;
+        let base = self.to_replay(&base)?;
+        let target = self.to_replay(target)?;
+        let revision = self.to_replay(revision)?;
         let merged = block_on(MergedTree::merge(Merge::from_vec(vec![
             (target.tree(), "target".to_owned()),
             (base.tree(), "base".to_owned()),
@@ -2437,21 +3350,24 @@ impl Repo {
     /// counts only at a path of the revision's change: one the target holds
     /// elsewhere is not the revision's, and the replay carries it along
     /// unchanged.
+    ///
+    /// The replay runs in the reading that replays ([`Self::replaying`]), so
+    /// the repository gains no commit, ref, object or ref lock from it.
     pub fn base_replay_outcome(
         &self,
         revision: &CommitId,
         base: &CommitId,
         target: &CommitId,
     ) -> Result<RebaseOutcome, JjError> {
-        let base = self.commit(base.as_str())?;
-        let revision = self.commit(revision.as_str())?;
-        let target = self.commit(target.as_str())?;
+        let base = self.to_replay(base)?;
+        let revision = self.to_replay(revision)?;
+        let target = self.to_replay(target)?;
         let mut changed = Vec::new();
         for entry in collect_stream(base.tree().diff(&revision.tree(), &EverythingMatcher)) {
             entry.values.map_err(|error| store_error(&error))?;
             changed.push(entry.path.as_internal_file_string().to_owned());
         }
-        let mut tx = self.repo.start_transaction();
+        let mut tx = self.replaying()?.repo.start_transaction();
         let tree = replayed_tree(&base.tree(), revision.tree(), &target.tree())?;
         let replayed = replayed_commit(&mut tx, (base.id(), tree), target.id())?;
         let conflicted = conflicted_paths(&replayed.tree())?
@@ -2476,7 +3392,9 @@ impl Repo {
     /// changed what `revision` brought after it was merged, the evidence of
     /// a merged-then-edited verdict. A commit's change is its tree against
     /// the automatic merge of its parents, so a merge is read by its own
-    /// resolution, as `jj diff` shows it.
+    /// resolution, as `jj diff` shows it. The merges are made in the reading
+    /// that replays ([`Self::replaying`]), so a tree one writes goes to the
+    /// scratch store, not the repository.
     pub fn edited_since(
         &self,
         revision: &CommitId,
@@ -2496,7 +3414,8 @@ impl Repo {
         let matcher = jj_lib::matchers::FilesMatcher::new(&paths);
         let target = self.commit(target.as_str())?;
         let since = self.range_newest_first(std::slice::from_ref(tip.id()), target.id())?;
-        let store = self.repo.store();
+        let replaying = self.replaying()?;
+        let store = replaying.repo.store();
         let mut edited = Vec::new();
         for id in &since {
             let commit = store.get_commit(id).map_err(|error| store_error(&error))?;
@@ -2509,7 +3428,7 @@ impl Repo {
                         .map_err(|error| store_error(&error))
                 })
                 .collect::<Result<_, _>>()?;
-            let merged = block_on(merge_commit_trees(self.repo.as_ref(), &parents))
+            let merged = block_on(merge_commit_trees(replaying.repo.as_ref(), &parents))
                 .map_err(|error| store_error(&error))?;
             let mut diff = merged.diff(&commit.tree(), &matcher);
             let mut changed = false;
@@ -2876,19 +3795,22 @@ impl Repo {
 
     /// The paths of the change `resolution` holds against `baseline` that
     /// `onto`, a commit, does not carry ([`uncarried_change`]), in a scratch
-    /// transaction that is dropped unwritten.
+    /// transaction that is dropped unwritten. The baseline and the replay are
+    /// built in the reading that replays ([`Self::replaying`]), so the
+    /// repository gains no commit, ref, object or ref lock from them.
     pub fn uncarried_resolution_paths(
         &self,
         baseline: ResolutionBaseline<'_>,
         resolution: &CommitId,
         onto: &CommitId,
     ) -> Result<Vec<String>, JjError> {
+        let replaying = self.replaying()?;
         let (resolution, onto) = (
-            self.commit(resolution.as_str())?,
-            self.commit(onto.as_str())?,
+            replaying.commit(resolution.as_str())?,
+            replaying.commit(onto.as_str())?,
         );
-        let base = baseline_tree(self, baseline)?;
-        let mut tx = self.repo.start_transaction();
+        let base = baseline_tree(replaying, baseline)?;
+        let mut tx = replaying.repo.start_transaction();
         let uncarried = uncarried_change(&mut tx, (base, &resolution), &onto);
         // Dropped, never committed: the probe leaves no trace in the op log.
         drop(tx);
@@ -3320,7 +4242,9 @@ impl Repo {
     /// whose reference is `reference`, a recorded write, read with
     /// `members`, the members of the release being checked, each with its
     /// name, and `adopt`, the adopt's commit with the baseline its fix is
-    /// measured against ([`Self::hold_of`]).
+    /// measured against ([`Self::hold_of`]). The hold is read in the reading
+    /// that replays ([`Self::replaying`]): the baseline it builds and the
+    /// file merges it resolves go to the scratch store, not the repository.
     pub fn reference_hold(
         &self,
         subject: &CommitId,
@@ -3328,11 +4252,13 @@ impl Repo {
         (path, adopt): (&str, (&CommitId, ResolutionBaseline<'_>)),
     ) -> Result<ReferenceHold, JjError> {
         let path = internal_path(path)?;
-        let held = path_value_at(&self.commit(subject.as_str())?.tree(), path)?;
-        self.hold_of(&held, (reference, members), (path, adopt))
+        let replaying = self.replaying()?;
+        let held = path_value_at(&replaying.commit(subject.as_str())?.tree(), path)?;
+        replaying.hold_of(&held, (reference, members), (path, adopt))
     }
 
-    /// Read the same hold for a cut, with the cut-only unique-result proof.
+    /// Read the same hold for a cut, with the cut-only unique-result proof,
+    /// in the reading that replays, as [`Self::reference_hold`] reads it.
     pub fn cut_reference_hold(
         &self,
         subject: &CommitId,
@@ -3340,8 +4266,9 @@ impl Repo {
         (path, adopt): (&str, (&CommitId, ResolutionBaseline<'_>)),
     ) -> Result<ReferenceHold, JjError> {
         let path = internal_path(path)?;
-        let held = path_value_at(&self.commit(subject.as_str())?.tree(), path)?;
-        self.cut_hold(&held, (reference, members), (path, adopt))
+        let replaying = self.replaying()?;
+        let held = path_value_at(&replaying.commit(subject.as_str())?.tree(), path)?;
+        replaying.cut_hold(&held, (reference, members), (path, adopt))
     }
 
     /// A cut may prove an otherwise undecided fix only by constructing the
@@ -4007,6 +4934,50 @@ impl Repo {
         })
     }
 
+    /// Where `commit` is hidden here, its visible successors by rewrite
+    /// history: the visible commits of its change whose predecessors, as this
+    /// clone's operation log records them, include `commit`, transitively
+    /// ([`jj_lib::evolution::walk_predecessors`]). They are the copies a
+    /// rewrite in this clone made of it, as when `jj git fetch` rebases a
+    /// branch onto a parent that another clone rewrote, while a remote branch
+    /// still names the original. A visible commit that only shares the change
+    /// id, such as a divergent version that a concurrent rewrite of an earlier
+    /// commit made, is no rewrite of `commit` and is left out. Empty where
+    /// `commit` is visible, and where no visible commit has its change (it
+    /// was abandoned).
+    ///
+    /// Only a hidden `commit` whose change has a visible commit is walked:
+    /// each such visible commit's rewrite history, back through the operation
+    /// log until it reaches `commit`, the start of that history, or the
+    /// oldest operation that records rewrites.
+    pub fn visible_copies_if_hidden(&self, commit: &CommitId) -> Result<Vec<CommitId>, JjError> {
+        let found = self.commit(commit.as_str())?;
+        let resolved =
+            block_on(self.repo.resolve_change_id(found.change_id())).map_err(|error| {
+                JjError::Revision {
+                    revision: commit.as_str().to_owned(),
+                    detail: error.to_string(),
+                }
+            })?;
+        let Some(targets) = resolved.filter(|targets| !targets.has_visible(found.id())) else {
+            return Ok(Vec::new());
+        };
+        let mut successors = Vec::new();
+        for (_, candidate) in targets.visible_with_offsets() {
+            let rewritten =
+                is_predecessor(&self.repo, found.id(), candidate).map_err(|detail| {
+                    JjError::Revision {
+                        revision: candidate.to_string(),
+                        detail,
+                    }
+                })?;
+            if rewritten {
+                successors.push(commit_id(candidate));
+            }
+        }
+        Ok(successors)
+    }
+
     /// Whether `release`'s tree is exactly `write`'s own change rebased onto
     /// `members` ([`Self::rebased_write`]); `composed` is what `write`
     /// composes.
@@ -4015,15 +4986,19 @@ impl Repo {
     /// changed it since the write: jj's own rebase of the write over a
     /// rewritten member, and a knives write onto the same members, which also
     /// writes the release-log union ([`union_release_logs`]), so either tree
-    /// counts. A tree with conflicts compares by its ids like any other.
+    /// counts. A tree with conflicts compares by its ids like any other. The
+    /// rebase is built in the reading that replays ([`Self::replaying`]), so
+    /// the repository gains no commit, ref, object or ref lock from it.
     pub fn holds_rebased_write(
         &self,
         (write, composed): (&CommitId, &[CommitId]),
         members: &[CommitId],
         release: &CommitId,
     ) -> Result<bool, JjError> {
-        let release = self.commit(release.as_str())?;
-        let (rebased, member_trees, written) = self.rebased_write((write, composed), members)?;
+        let replaying = self.replaying()?;
+        let release = replaying.commit(release.as_str())?;
+        let (rebased, member_trees, written) =
+            replaying.rebased_write((write, composed), members)?;
         if rebased.tree_ids() == release.tree_ids() {
             return Ok(true);
         }
@@ -4297,6 +5272,42 @@ impl Repo {
         )
     }
 
+    /// This checkout's working copy where it is `commit` or an empty commit
+    /// whose only parent is `commit`, described or not: the one that `jj new
+    /// 'trunk()'`, run here as the published remedy says, moves off before
+    /// the remedy's cut. `None` where it is neither, where this checkout's
+    /// workspace cannot be read, and where another workspace has the same
+    /// commit checked out, which still keeps it after the move.
+    pub fn working_copy_moved_off(&self, commit: &CommitId) -> Result<Option<CommitId>, JjError> {
+        let Ok(here) = workspace_name_at(&self.path) else {
+            return Ok(None);
+        };
+        let view = self.repo.view();
+        let Some(working) =
+            view.get_wc_commit_id(jj_lib::ref_name::WorkspaceName::new(here.as_str()))
+        else {
+            return Ok(None);
+        };
+        if checked_out_by(self, working)
+            .iter()
+            .any(|workspace| workspace != here.as_str())
+        {
+            return Ok(None);
+        }
+        let id = self.commit(commit.as_str())?.id().clone();
+        let on = working == &id || {
+            let working = self
+                .repo
+                .store()
+                .get_commit(working)
+                .map_err(|error| store_error(&error))?;
+            matches!(working.parent_ids(), [parent] if *parent == id)
+                && block_on(working.is_empty(self.repo.index()))
+                    .map_err(|error| store_error(&error))?
+        };
+        Ok(on.then(|| CommitId::new(working.hex())))
+    }
+
     /// The visible descendants of `id`, itself excluded.
     fn descendants_of(&self, id: &JjCommitId) -> Result<Vec<JjCommitId>, JjError> {
         let revision_error = |error: &dyn std::fmt::Display| JjError::Revision {
@@ -4449,30 +5460,7 @@ impl Repo {
     /// view, sorted and each once: the one comparison of [`Self::tags_on`]
     /// and [`Self::tags_naming`].
     fn tag_names_at(&self, id: &JjCommitId) -> Vec<String> {
-        let mut names = BTreeSet::new();
-        for (name, targets) in self.repo.view().tags() {
-            let on_remote = targets
-                .remote_refs
-                .iter()
-                .filter(|(remote, _)| *remote != jj_lib::git::REMOTE_NAME_FOR_LOCAL_GIT_REPO)
-                .any(|(_, remote_ref)| {
-                    remote_ref
-                        .target
-                        .adds()
-                        .flatten()
-                        .any(|target| target == id)
-                });
-            if on_remote
-                || targets
-                    .local_target
-                    .adds()
-                    .flatten()
-                    .any(|target| target == id)
-            {
-                names.insert(name.as_str().to_owned());
-            }
-        }
-        names.into_iter().collect()
+        tag_names_in(self.repo.view(), id).into_iter().collect()
     }
 
     /// Whether `id` is a full hex commit id of this repository's store: how
@@ -4782,7 +5770,18 @@ pub fn fetch_all<'a>(
     Ok(notes)
 }
 
-/// Fetch every configured remote with `jj git fetch --all-remotes`.
+/// Fetch every configured remote with `jj git fetch --all-remotes`, with
+/// jj's automatic abandonment off.
+///
+/// jj's default fetch abandons each commit that a remote branch the remote
+/// deleted or force-moved no longer reaches and no bookmark or working copy
+/// keeps, and rebases what rests on it onto the remote's rewrite. A commit
+/// whose only branch the remote deleted would then be hidden before any
+/// knives gate judged it, and the orphan gate of the next cut could no longer
+/// refuse a cut that strands it. So the fetch runs with
+/// `git.abandon-unreachable-commits=false`, as the import of Git's refs does
+/// ([`import_git_refs`]): it moves remote bookmarks and adds the commits they
+/// name, and abandons and rewrites nothing.
 fn fetch_remotes(repo: &Path) -> Result<(), JjError> {
     let repo = path(repo);
     // `--ignore-working-copy` is not an optimisation here, it is what makes the
@@ -4797,9 +5796,69 @@ fn fetch_remotes(repo: &Path) -> Result<(), JjError> {
             "--repository",
             &repo,
             "--ignore-working-copy",
+            "--config",
+            NO_ABANDONING_IMPORT,
             "git",
             "fetch",
             "--all-remotes",
+        ],
+    )?;
+    Ok(())
+}
+
+/// The `--config` value under which the import of Git's refs that a jj
+/// command makes abandons nothing: every jj command knives runs that can
+/// import passes it ([`import_git_refs`], [`fetch_remotes`],
+/// [`snapshot_checkout`], [`snapshot_workspace`], [`update_stale_checkout`],
+/// [`add_workspace`]). A jj command run in a colocated checkout without
+/// `--ignore-working-copy` imports first, and jj's default import abandons
+/// each commit that a ref Git deleted or moved no longer reaches.
+const NO_ABANDONING_IMPORT: &str = "git.abandon-unreachable-commits=false";
+
+/// Import Git's refs into jj's view of the colocated checkout at `repo`
+/// (`jj git import`), with jj's automatic abandonment off.
+///
+/// A jj command run there without `--ignore-working-copy` imports so before
+/// anything else, with abandonment on unless configured off.
+///
+/// knives reads a checkout in process or with `--ignore-working-copy`, and
+/// neither imports. A plain `git push` of a branch moves Git's
+/// remote-tracking ref, and jj's view keeps the remote bookmark, and the
+/// local bookmark that tracks it, at the old commit until some jj command
+/// imports; a reader of that view judges the old commit. The import touches
+/// no working copy, and records an operation only where Git's refs differ
+/// from jj's view, or where jj reconciles divergent operations first, as
+/// any jj command does.
+///
+/// jj's default import abandons each commit that a ref Git moved or
+/// deleted no longer reaches and no bookmark keeps, and rebases what rests
+/// on it, a workspace's working copy among them. A plain `git push` that
+/// deletes or force-moves a remote branch would then hide work only that
+/// branch named, which the orphan gate of the next cut must still see, and
+/// leave the workspace whose working copy moved stale. So the import runs
+/// with `git.abandon-unreachable-commits=false`: it moves refs and adds the
+/// commits they name, and abandons and rewrites nothing.
+///
+/// A jj command also starts a new empty commit on top of its workspace's
+/// working copy when its write leaves that commit immutable (jj-cli,
+/// `finish_transaction_locked`), as an imported tag on it does under jj's
+/// default `immutable_heads()`, which holds every tag. So the import runs
+/// with `--ignore-immutable`, under which only the root commit is
+/// immutable; it rewrites nothing, so the flag changes nothing else. The
+/// user's next jj command that snapshots still starts that commit, as jj
+/// does for every immutable working copy.
+pub fn import_git_refs(repo: &Path) -> Result<(), JjError> {
+    let _ = command(
+        "jj",
+        [
+            "--repository",
+            &path(repo),
+            "--ignore-working-copy",
+            "--ignore-immutable",
+            "--config",
+            NO_ABANDONING_IMPORT,
+            "git",
+            "import",
         ],
     )?;
     Ok(())
@@ -4944,9 +6003,10 @@ fn ls_remote_args<'a>(remote_url: &'a str, patterns: &[&'a str]) -> Vec<&'a str>
 
 /// Replays a branch onto `onto` as a dropped-transaction read.
 ///
-/// No operation records it and no bookmark of the repository's own moves. Each
-/// replay does stay in the commit store, under the internal ref jj gives every
-/// commit it writes, until a `jj util gc` collects what no head reaches.
+/// No operation records it and no bookmark of the repository's own moves.
+/// The replay writes its commits, trees and files to a scratch store
+/// ([`Repo::open_to_replay`]), so the repository gains no ref, object,
+/// commit-metadata file or ref lock from it.
 pub fn probe_landed(
     repo: &Path,
     branch: &BranchName,
@@ -5527,17 +6587,17 @@ fn tree_holds(tree: &MergedTree, path: &str) -> Result<bool, JjError> {
 
 /// Replays `base..revision` onto a target and classifies the resulting content.
 ///
-/// A read, not a mutation, in the same dropped-transaction style as
-/// [`Repo::uncarried_resolution_paths`]. Each commit is placed where `jj
-/// duplicate -r <range> -d <onto>` puts it, by the rewrite that command runs
-/// (see [`replay_range`]).
+/// A read, not a mutation: the replay runs in a transaction that is dropped,
+/// on a reading whose writes go to a scratch store ([`Repo::open_to_replay`]).
+/// Each commit is placed where `jj duplicate -r <range> -d <onto>` puts it,
+/// by the rewrite that command runs (see [`replay_range`]).
 pub fn probe_revision(
     repo: &Path,
     base: &str,
     revision: &str,
     onto: &str,
 ) -> Result<RebaseOutcome, JjError> {
-    let repo = Repo::open(repo)?;
+    let repo = Repo::open_to_replay(repo)?;
     let base = repo.commit(base)?;
     let revision = repo.commit(revision)?;
     let onto = repo.commit(onto)?;
@@ -5796,6 +6856,8 @@ pub fn add_workspace(
         [
             "--repository",
             &repo,
+            "--config",
+            NO_ABANDONING_IMPORT,
             "workspace",
             "add",
             "--name",
@@ -6285,6 +7347,8 @@ fn diagnose_fetch_failure(
                     "--repository",
                     repo,
                     "--ignore-working-copy",
+                    "--config",
+                    "git.abandon-unreachable-commits=false",
                     "git",
                     "fetch",
                     "--all-remotes",
@@ -7645,10 +8709,13 @@ pub struct ResolutionChanges {
 /// parents with the release-log union ([`merged_release`]).
 ///
 /// A rebuilt write and the automerge are built in scratch transactions that
-/// are dropped unwritten, so reading a baseline writes nothing an operation
-/// names; the trees they wrote stay readable from the store. Their union is
-/// the one every release write makes.
+/// are dropped unwritten, in the reading that replays ([`Repo::replaying`]),
+/// so reading a baseline writes nothing an operation names and nothing to
+/// the repository; the trees they wrote stay readable from the scratch store
+/// until the reading is dropped. Every caller reads the baseline in a reading
+/// that replays. Their union is the one every release write makes.
 fn baseline_tree(repo: &Repo, baseline: ResolutionBaseline<'_>) -> Result<MergedTree, JjError> {
+    let repo = repo.replaying()?;
     Ok(match baseline {
         ResolutionBaseline::Written(commit) => repo.commit(commit.as_str())?.tree(),
         ResolutionBaseline::Rebuilt {
@@ -7670,15 +8737,17 @@ fn baseline_tree(repo: &Repo, baseline: ResolutionBaseline<'_>) -> Result<Merged
 /// and `resolution`, sorted by whether the baseline held a conflict there,
 /// with the content the baseline held at each.
 ///
-/// Measuring a resolution writes nothing an operation names. The baseline's
-/// union is the one every release write makes, so a release log the union
-/// resolves is no conflict of the baseline, and a log a person changed past
-/// it is a change beyond the conflicts.
+/// Measuring a resolution writes nothing an operation names, and nothing to
+/// the repository: it reads in the reading that replays ([`Repo::replaying`]).
+/// The baseline's union is the one every release write makes, so a release
+/// log the union resolves is no conflict of the baseline, and a log a person
+/// changed past it is a change beyond the conflicts.
 pub fn resolution_changes(
     repo: &Repo,
     baseline: ResolutionBaseline<'_>,
     resolution: &CommitId,
 ) -> Result<ResolutionChanges, JjError> {
+    let repo = repo.replaying()?;
     let resolution = repo.commit(resolution.as_str())?.tree();
     let baseline = baseline_tree(repo, baseline)?;
     let store = repo.repo.store();
@@ -7751,9 +8820,13 @@ impl std::fmt::Debug for Candidate {
 }
 
 /// Build `spec`'s release commit in a scratch transaction, for auditing.
+///
+/// The reading replays ([`Repo::open_to_replay`]): the candidate and every
+/// commit and tree its audit builds go to the scratch store, so the
+/// repository gains none of them and no `refs/jj/keep/` ref for them.
 pub fn candidate_release(repo: &Path, spec: CutSpec) -> Result<Candidate, JjError> {
     validate_parents(spec.source.as_ref(), &spec.parents)?;
-    let repo = Repo::open(repo)?;
+    let repo = Repo::open_to_replay(repo)?;
     let mut tx = repo.repo.start_transaction();
     let (commit, unions) = spec_commit(&repo, &mut tx, &spec)?;
     Ok(Candidate {
@@ -8792,11 +9865,32 @@ fn guard_bookmark_motion(
 /// The revset reaches jj as an alias in a temporary config file
 /// (`--config-file`), never in argv.
 pub fn commits_matching(repo: &Path, revset: &str) -> Result<Vec<CommitId>, JjError> {
-    Ok(log_commit_ids(repo, &[], revset)?
+    Ok(listed_commit_ids(&log_commit_ids(repo, &[], revset)?))
+}
+
+/// Each commit id `jj log` listed in `output`, one per line.
+fn listed_commit_ids(output: &str) -> Vec<CommitId> {
+    output
         .lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| CommitId::new(line.trim()))
-        .collect())
+        .collect()
+}
+
+impl Repo {
+    /// [`commits_matching`], read at the operation this reading is at
+    /// (`--at-operation`), as [`Self::carries_work_past`] reads: a revset
+    /// built from what this reading holds, its bookmarks among them, is
+    /// judged against the same state, not against the operations other
+    /// processes recorded since it was loaded.
+    pub fn commits_matching(&self, revset: &str) -> Result<Vec<CommitId>, JjError> {
+        let operation = self.repo.op_id().hex();
+        Ok(listed_commit_ids(&log_commit_ids(
+            &self.path,
+            &["--at-operation", operation.as_str()],
+            revset,
+        )?))
+    }
 }
 
 /// Names reaped and names whose abandon was refused, from one operation.
@@ -9372,16 +10466,7 @@ pub fn fetch_pull_ref(repo: &Path, remote_url: &str, number: u64) -> Result<Comm
         "git",
         &["--git-dir", &git_dir_arg, "fetch", remote_url, &refspec],
     )?;
-    let _ = command(
-        "jj",
-        [
-            "--repository",
-            &path(repo),
-            "--ignore-working-copy",
-            "git",
-            "import",
-        ],
-    )?;
+    import_git_refs(repo)?;
     let found = command(
         "jj",
         [
@@ -9582,9 +10667,20 @@ impl std::fmt::Display for WorkingCopySnapshot {
 /// before it lands the move, so the move rewrites what the working copy holds
 /// and the landing's compare-and-swap reads an edit made during the push
 /// ([`Staged::land`]). What jj warns of while it snapshots is jj's own to
-/// say, and is not read here.
+/// say, and is not read here. The import of Git's refs that the snapshot
+/// makes first abandons nothing ([`NO_ABANDONING_IMPORT`]).
 pub fn snapshot_checkout(repo: &Path) -> Result<(), JjError> {
-    let _ = command_output("jj", &["--repository", &path(repo), "util", "snapshot"])?;
+    let _ = command_output(
+        "jj",
+        &[
+            "--repository",
+            &path(repo),
+            "--config",
+            NO_ABANDONING_IMPORT,
+            "util",
+            "snapshot",
+        ],
+    )?;
     Ok(())
 }
 
@@ -9593,11 +10689,20 @@ pub fn snapshot_checkout(repo: &Path) -> Result<(), JjError> {
 ///
 /// It also resets a colocated git `HEAD`, as jj does for a working copy its
 /// own command moved. A landing commits in process and leaves the files on
-/// disk as they were ([`Landed::own_working_copy_moved`]).
+/// disk as they were ([`Landed::own_working_copy_moved`]). The import of
+/// Git's refs that the command makes first abandons nothing
+/// ([`NO_ABANDONING_IMPORT`]).
 pub fn update_stale_checkout(repo: &Path) -> Result<(), JjError> {
     let _ = command_output(
         "jj",
-        &["--repository", &path(repo), "workspace", "update-stale"],
+        &[
+            "--repository",
+            &path(repo),
+            "--config",
+            NO_ABANDONING_IMPORT,
+            "workspace",
+            "update-stale",
+        ],
     )?;
     Ok(())
 }
@@ -9615,10 +10720,22 @@ pub fn update_stale_checkout(repo: &Path) -> Result<(), JjError> {
 /// name that is not UTF-8) as a warning and still exits 0, and removing the
 /// directory would then lose what it left out. Any warning counts, not one
 /// spelling: a warning this code does not know is no proof the snapshot is
-/// whole. What jj did snapshot stays in its commit either way.
+/// whole. What jj did snapshot stays in its commit either way. The import of
+/// Git's refs that the snapshot makes first abandons nothing
+/// ([`NO_ABANDONING_IMPORT`]).
 pub fn snapshot_workspace(directory: &Path) -> Result<WorkingCopySnapshot, JjError> {
     let shown = path(directory);
-    let (_, warnings) = command_output("jj", &["--repository", &shown, "util", "snapshot"])?;
+    let (_, warnings) = command_output(
+        "jj",
+        &[
+            "--repository",
+            &shown,
+            "--config",
+            NO_ABANDONING_IMPORT,
+            "util",
+            "snapshot",
+        ],
+    )?;
     if warnings
         .lines()
         .any(|line| line.trim_start().starts_with("Warning:"))
@@ -11380,6 +12497,146 @@ esac
             super::uncarried_change(&mut tx, (base, &resolution), &target)
                 .expect("compare the nested resolution with the target")
                 .contains(&"d/child".to_owned())
+        );
+    }
+
+    /// A colocated repository whose trunk `main` and branch `side` fork from
+    /// one commit: `main` gains a commit holding the `trunk` files, and
+    /// `side` gains one commit for each of the `branch` files, in order. The
+    /// directory, `main`'s commit and `side`'s tip.
+    fn replay_fixture(
+        trunk: &[(&str, &str)],
+        branch: &[(&str, &str)],
+    ) -> (tempfile::TempDir, String, String) {
+        let directory = tempfile::tempdir().expect("create repository");
+        let (main, side) = replay_fixture_in(directory.path(), trunk, branch);
+        (directory, main, side)
+    }
+
+    /// [`replay_fixture`] at `root`, an empty directory: `main`'s commit and
+    /// `side`'s tip.
+    fn replay_fixture_in(
+        root: &Path,
+        trunk: &[(&str, &str)],
+        branch: &[(&str, &str)],
+    ) -> (String, String) {
+        let git = |args: &[&str]| graph_fixture_git(root, args);
+        let write = |file: &str, text: &str| {
+            fs::write(root.join(file), text).expect("write fixture file");
+            git(&["add", file]);
+        };
+        git(&["init", "-q", "--initial-branch=main"]);
+        git(&["config", "user.name", "Proof"]);
+        git(&["config", "user.email", "proof@example.test"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        write("README.md", "seed\n");
+        git(&["commit", "-qm", "seed"]);
+        git(&["branch", "side"]);
+        for (file, text) in trunk {
+            write(file, text);
+        }
+        git(&["commit", "-qm", "trunk"]);
+        let main = git(&["rev-parse", "HEAD"]);
+        git(&["checkout", "-q", "side"]);
+        for (file, text) in branch {
+            write(file, text);
+            git(&["commit", "-qm", file]);
+        }
+        let side = git(&["rev-parse", "HEAD"]);
+        let init = std::process::Command::new("jj")
+            .args(["git", "init", "--colocate"])
+            .current_dir(root)
+            .output()
+            .expect("initialize jj");
+        assert!(init.status.success(), "{init:?}");
+        (main, side)
+    }
+
+    #[test]
+    fn a_replay_reads_a_checkout_whose_path_holds_a_newline() {
+        // The scratch store borrows the repository's objects through a Git
+        // alternate, a file of one path per line (INFRA-10245). Written raw,
+        // a checkout path holding a newline split that line in two, and the
+        // replay could read no object of the repository.
+        let parent = tempfile::tempdir().expect("create a parent directory");
+        let root = parent.path().join("checkout\nwith a newline");
+        fs::create_dir(&root).expect("create the checkout directory");
+        let (main, side) = replay_fixture_in(
+            &root,
+            &[("trunk.txt", "trunk\n")],
+            &[("side.txt", "side\n")],
+        );
+
+        assert_eq!(
+            replayed(&root, &main, &side),
+            (super::RebaseOutcome::CleanNonEmpty, 1)
+        );
+    }
+
+    /// What replaying `side`'s commits onto `main` gives, and how many
+    /// commits the replay wrote, as its scratch store counts them.
+    fn replayed(directory: &Path, main: &str, side: &str) -> (super::RebaseOutcome, usize) {
+        use jj_lib::repo::Repo as _;
+
+        let repo = super::Repo::open_to_replay(directory).expect("open to replay");
+        let main = repo.commit(main).expect("read main");
+        let side = repo.commit(side).expect("read side");
+        let targets = repo
+            .range_newest_first(std::slice::from_ref(main.id()), side.id())
+            .expect("read the range");
+        let mut tx = repo.repo.start_transaction();
+        let outcome = super::replay_range(tx.repo_mut(), &targets, main.id()).expect("replay");
+        let written = tx
+            .repo()
+            .store()
+            .backend_impl::<super::scratch::ScratchBackend>()
+            .expect("a replay's store")
+            .written_commits();
+        (outcome, written)
+    }
+
+    #[test]
+    fn a_replay_that_conflicts_at_its_first_commit_writes_no_other() {
+        // Replaying a commit onto a conflicted parent carries the parent's
+        // conflict forward with this commit's change added to it, so down a
+        // long branch whose first replay conflicts the unresolved conflict can
+        // grow, and the later replays then cost far more than the first: on a
+        // 1,328-commit branch forked 31,332 commits behind the trunk, a
+        // `knives status` that replayed the whole range was still running
+        // when it was killed at 900 s. The first conflict already decides the
+        // verdict, so nothing past it is replayed.
+        let branch: Vec<(&str, String)> = (0..12)
+            .map(|index| ("shared.txt", format!("ours {index}\n")))
+            .collect();
+        let branch: Vec<(&str, &str)> = branch
+            .iter()
+            .map(|(file, text)| (*file, text.as_str()))
+            .collect();
+        let (directory, main, side) = replay_fixture(&[("shared.txt", "upstream\n")], &branch);
+
+        assert_eq!(
+            replayed(directory.path(), &main, &side),
+            (super::RebaseOutcome::Conflicted, 1),
+            "the replay went past the first conflict"
+        );
+    }
+
+    #[test]
+    fn a_replay_stops_at_a_conflict_after_clean_commits() {
+        let (directory, main, side) = replay_fixture(
+            &[("shared.txt", "upstream\n")],
+            &[
+                ("first.txt", "first\n"),
+                ("second.txt", "second\n"),
+                ("shared.txt", "ours\n"),
+                ("fourth.txt", "fourth\n"),
+            ],
+        );
+
+        assert_eq!(
+            replayed(directory.path(), &main, &side),
+            (super::RebaseOutcome::Conflicted, 3),
+            "the replay went past the conflicting third commit"
         );
     }
 

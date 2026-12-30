@@ -971,6 +971,46 @@ fn a_staged_rebase_names_the_packed_refs_lock_that_blocks_its_commit_write() {
 }
 
 #[test]
+fn the_commit_write_probe_records_nothing_and_leaves_one_commit_however_often_it_runs() {
+    // Given: a checkout with a branch, and the keep refs, operations and
+    // visible commits it holds.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.jj_work(["new", "main@origin"]);
+    let keep_refs = || {
+        lab::git_output(
+            &lab.work,
+            ["for-each-ref", "--format=%(refname)", "refs/jj/keep/"],
+        )
+    };
+    let before = keep_refs();
+    let operations = operation_ids(&lab.work);
+    let visible = knives::jj::commits_matching(&lab.work, "all()").expect("list visible commits");
+
+    // When: the commit store is probed three times, from three openings.
+    for _ in 0..3 {
+        Repo::open(&lab.work)
+            .expect("open")
+            .probe_commit_write()
+            .expect("the commit store takes a write");
+    }
+
+    // Then: one commit was written, kept by one new keep ref; no operation
+    // records it, and no commit became visible.
+    let after = keep_refs();
+    let added: Vec<&str> = after
+        .lines()
+        .filter(|kept| !before.lines().any(|known| known == *kept))
+        .collect();
+    assert_eq!(added.len(), 1, "{added:?}");
+    assert_eq!(operation_ids(&lab.work), operations);
+    assert_eq!(
+        knives::jj::commits_matching(&lab.work, "all()").expect("list visible commits"),
+        visible
+    );
+}
+
+#[test]
 fn describing_a_commit_rewrites_its_message_and_nothing_else() {
     // Given: a merge of alpha and beta, each inserting a section above the
     // trunk's `CHANGELOG.md`, which jj leaves conflicted in the shape a
@@ -1238,4 +1278,623 @@ fn a_staged_release_can_expose_a_parent_that_was_already_hidden_at_its_base() {
         .expect("valid hidden parent");
     assert_eq!(lab::commit_at(&lab, "release/staged"), written.commit);
     assert!(lab::is_visible(&lab, &alpha));
+}
+
+#[test]
+fn measuring_a_resolution_writes_nothing_to_the_repository() {
+    // A cut or an edit measures a fix by hand against a fresh merge of its
+    // parents, then replays the fix's change onto the cut, each in a
+    // transaction it drops. Through the repository's own store, each commit
+    // those transactions wrote stayed there under a `refs/jj/keep/` ref
+    // (INFRA-10245).
+    // Given: two branches, and a merge of them made by hand that adds a file
+    // of its own.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let alpha = lab::commit_at(&lab, "feat/alpha");
+    let beta = lab::commit_at(&lab, "feat/beta");
+    lab.jj_work(["new", alpha.as_str(), beta.as_str(), "-m", "resolution"]);
+    std::fs::write(lab.work.join("fix.txt"), "fixed by hand\n").expect("write the fix");
+    let resolution =
+        CommitId::new(lab.jj_work_output(["log", "--no-graph", "-r", "@", "-T", "commit_id"]));
+    lab.jj_work(["new", "main@origin"]);
+    let before = lab::repository(&lab.work);
+
+    // When: the fix is measured against the merge of both branches, onto
+    // alpha alone.
+    let repo = Repo::open(&lab.work).expect("open the lab");
+    let parents = [alpha.clone(), beta];
+    let uncarried = repo
+        .uncarried_resolution_paths(
+            knives::jj::ResolutionBaseline::Automerge(&parents),
+            &resolution,
+            &alpha,
+        )
+        .expect("measure the fix");
+    drop(repo);
+
+    // Then: alpha does not carry the fix, and the repository holds every
+    // ref, object, metadata file and lock it held before, and no other.
+    assert!(uncarried.contains(&"fix.txt".to_owned()), "{uncarried:?}");
+    assert_eq!(
+        lab::repository(&lab.work),
+        before,
+        "measuring a resolution changed the repository"
+    );
+}
+
+/// A checkout holding `C`, a commit jj knows only as `scratch-gone@origin`,
+/// after the remote deleted that branch and a plain `git fetch --prune`
+/// removed its remote-tracking ref, which jj has not imported yet.
+fn work_only_a_pruned_remote_ref_named() -> (Lab, CommitId) {
+    let lab = Lab::new();
+    lab.foreign_origin_branch("main@origin", "scratch-gone", "gone\n");
+    lab.jj_work(["git", "fetch", "--remote", "origin"]);
+    let c = lab::commit_at(&lab, "scratch-gone@origin");
+    lab::git_output(
+        &lab.work,
+        ["update-ref", "-d", "refs/remotes/origin/scratch-gone"],
+    );
+    (lab, c)
+}
+
+#[test]
+fn importing_git_refs_keeps_a_working_copy_a_new_tag_makes_immutable() {
+    // jj's default `immutable_heads()` holds every tag. A jj command that
+    // finds its workspace's working copy immutable after a write starts a new
+    // empty commit on top of it as the working copy, and `jj git import`
+    // does so after it imports a tag Git set on the working copy, even with
+    // `--ignore-working-copy` (INFRA-10245). knives imports before each
+    // release verb, and its import touches no working copy. Given: work in
+    // the working copy, and a tag set on it with Git alone.
+    let lab = Lab::new();
+    lab.jj_work(["new", "main@origin"]);
+    std::fs::write(lab.work.join("wip.txt"), "work in progress\n").expect("write the work");
+    lab.jj_work(["status"]);
+    let at = || {
+        lab.jj_work_output([
+            "--ignore-working-copy",
+            "log",
+            "--no-graph",
+            "-r",
+            "@",
+            "-T",
+            "commit_id",
+        ])
+    };
+    let before = at();
+    lab::git_output(&lab.work, ["tag", "wip", before.trim()]);
+
+    // When: knives imports Git's refs.
+    knives::jj::import_git_refs(&lab.work).expect("import Git's refs");
+
+    // Then: the tag is in jj's view, and the working copy is the commit it
+    // was.
+    let tagged = lab.jj_work_output([
+        "--ignore-working-copy",
+        "log",
+        "--no-graph",
+        "-r",
+        "wip",
+        "-T",
+        "commit_id",
+    ]);
+    assert_eq!(
+        tagged.trim(),
+        before.trim(),
+        "the import did not take the tag"
+    );
+    assert_eq!(
+        at().trim(),
+        before.trim(),
+        "the import moved the working copy"
+    );
+}
+
+#[test]
+fn a_jj_command_knives_runs_on_the_working_copy_hides_no_work() {
+    // A jj command run without `--ignore-working-copy` in a colocated
+    // checkout imports Git's refs first, and with jj's default
+    // `git.abandon-unreachable-commits` that import abandons a commit whose
+    // only ref Git deleted (INFRA-10245). `release rebase` snapshots so in
+    // each pass, `start` adds a workspace, a workspace's removal snapshots
+    // it, and a landing updates a stale working copy.
+    type Step = fn(&Lab) -> Result<(), knives::jj::JjError>;
+    let steps: [(&str, Step); 4] = [
+        ("snapshot_checkout", |lab| {
+            knives::jj::snapshot_checkout(&lab.work)
+        }),
+        ("snapshot_workspace", |lab| {
+            knives::jj::snapshot_workspace(&lab.work).map(drop)
+        }),
+        ("update_stale_checkout", |lab| {
+            knives::jj::update_stale_checkout(&lab.work)
+        }),
+        ("add_workspace", |lab| {
+            let added = lab.temp_path().join("added-by-knives");
+            knives::jj::add_workspace(&lab.work, "added-by-knives", &added, "main@origin")
+        }),
+    ];
+    let mut hid = Vec::new();
+    for (name, step) in steps {
+        // Given: work only a pruned remote-tracking ref named.
+        let (lab, c) = work_only_a_pruned_remote_ref_named();
+
+        // When: knives runs the jj command.
+        step(&lab).unwrap_or_else(|error| panic!("{name}: {error}"));
+
+        // Then: C is still visible.
+        let repo = Repo::open(&lab.work).expect("open the lab");
+        if !repo.is_visible(&c).expect("visibility answerable") {
+            hid.push(name);
+        }
+    }
+    assert!(
+        hid.is_empty(),
+        "these hid work whose only ref Git deleted: {hid:?}"
+    );
+}
+
+/// A lab with `outside` and an advanced upstream, and a stage that rebases
+/// `outside` onto it, writes a release on the rebased commit, then restores
+/// `outside` to its original commit; and, with `concurrent_child`, an
+/// anonymous child of the original made while the stage waits, which the
+/// landing's preview of the stage up to the release rebases.
+fn staged_release_then_restore(concurrent_child: bool) -> (Lab, knives::jj::Staged) {
+    let lab = Lab::new();
+    lab.branch("outside", "outside.txt", "outside\n");
+    lab.advance_upstream("upstream advance\n");
+    let repo = Repo::open(&lab.work).expect("open the lab");
+    let original = repo.resolve_commit("outside").expect("outside");
+    let trunk = repo
+        .resolve_commit("main@upstream")
+        .expect("the upstream trunk");
+    drop(repo);
+    let mut stage = knives::jj::Stage::new(&lab.work);
+    stage
+        .rebase_branch_onto((&original, &trunk), (None, "test: stage a rebase"))
+        .expect("stage the rebase");
+    let moved = stage
+        .opened()
+        .expect("read the stage")
+        .resolve_commit("outside")
+        .expect("the rebased outside");
+    assert_ne!(moved, original, "fixture: the stage rebased outside");
+    let parents = [moved];
+    knives::jj::write_release(
+        knives::jj::Writing::Staged(&mut stage),
+        &knives::jj::ReleaseWrite {
+            source: None,
+            parents: &parents,
+            measured: knives::jj::Measured::WithoutCarriers(&[]),
+            message: Some("release: staged on the rebased outside"),
+            bookmark: Some("release/staged"),
+            publish_remote: None,
+            earlier: &[],
+            operation: "test: stage a release",
+        },
+    )
+    .expect("stage the release");
+    knives::jj::restore_local_bookmarks(
+        knives::jj::Writing::Staged(&mut stage),
+        &[("outside".to_owned(), original.clone())],
+        "test: restore the original outside",
+    )
+    .expect("stage the restore");
+    let staged = stage.finish().expect("a staged operation");
+    if concurrent_child {
+        lab.jj_work(["new", original.as_str(), "-m", "concurrent anonymous child"]);
+        std::fs::write(lab.work.join("concurrent.txt"), "independent work\n")
+            .expect("write the child's file");
+        lab.jj_work(["new", "main@origin"]);
+    }
+    (lab, staged)
+}
+
+#[test]
+fn a_landing_leaves_no_keep_ref_of_a_preview_it_dropped() {
+    // A landing merges the stage on the current head and rebases what
+    // rests on what it moves, then previews each staged release's
+    // retention on that merge: tentative copies, built in transactions it
+    // drops. Through the repository's own store each stayed there under a
+    // `refs/jj/keep/` ref (INFRA-10245).
+    for concurrent_child in [false, true] {
+        // Given: the stage, and in the second run the concurrent child.
+        let (lab, staged) = staged_release_then_restore(concurrent_child);
+
+        // When: the stage lands.
+        let landed = staged.land("test: land");
+
+        // Then: it landed, and every keep ref names a commit something
+        // holds.
+        assert!(
+            matches!(landed, Ok(Ok(_))),
+            "concurrent child {concurrent_child}: {landed:?}"
+        );
+        assert_eq!(
+            lab::keep_refs_of_dropped_commits(&lab.work),
+            Vec::<(String, String)>::new(),
+            "concurrent child {concurrent_child}: keep refs of dropped commits"
+        );
+    }
+}
+
+/// A lab with `outside` and an advanced upstream, and a stage that rebases
+/// `outside` onto the upstream trunk, then, in a second operation, writes
+/// `release/staged` on the rebased commit, published to origin; with that
+/// trunk. The release's write starts at an operation the stage made, so its
+/// landing previews the stage up to that operation on the head.
+fn staged_rebase_then_release() -> (Lab, knives::jj::Staged, CommitId) {
+    let lab = Lab::new();
+    lab.branch("outside", "outside.txt", "outside\n");
+    lab.advance_upstream("upstream advance\n");
+    let repo = Repo::open(&lab.work).expect("open the lab");
+    let original = repo.resolve_commit("outside").expect("outside");
+    let trunk = repo
+        .resolve_commit("main@upstream")
+        .expect("the upstream trunk");
+    drop(repo);
+    let mut stage = knives::jj::Stage::new(&lab.work);
+    stage
+        .rebase_branch_onto((&original, &trunk), (None, "test: stage a rebase"))
+        .expect("stage the rebase");
+    let rebased = stage
+        .opened()
+        .expect("read the stage")
+        .resolve_commit("outside")
+        .expect("the rebased outside");
+    let parents = [rebased];
+    knives::jj::write_release(
+        knives::jj::Writing::Staged(&mut stage),
+        &knives::jj::ReleaseWrite {
+            source: None,
+            parents: &parents,
+            measured: knives::jj::Measured::WithoutCarriers(&[]),
+            message: Some("release: staged on the rebased outside"),
+            bookmark: Some("release/staged"),
+            publish_remote: Some("origin"),
+            earlier: &[],
+            operation: "test: stage a release",
+        },
+    )
+    .expect("stage the release");
+    let staged = stage.finish().expect("a staged operation");
+    (lab, staged, trunk)
+}
+
+#[test]
+fn a_landing_refuses_a_remote_ref_of_a_name_it_writes_that_moved_since_the_stage_read_it() {
+    // A recording verb's confirming pass checks its write against the
+    // repository as it read it. A plain `git push` of a branch the write
+    // moves, made after that read, moves only Git's remote-tracking ref,
+    // which jj's view does not hold until something imports it, so the
+    // landing committed the write against a publish remote it never saw
+    // (INFRA-10245). The landing imports Git's refs once more and refuses a
+    // remote ref of a name it moves or a release it writes that moved since
+    // the stage's base.
+    for moved in [None, Some("release/staged"), Some("outside")] {
+        // Given: the stage; then, but in the control, a push with Git alone
+        // of the trunk to that name on origin.
+        let (lab, staged, trunk) = staged_rebase_then_release();
+        if let Some(name) = moved {
+            lab::git_output(
+                &lab.work,
+                [
+                    "push",
+                    "-q",
+                    "origin",
+                    &format!("+{}:refs/heads/{name}", trunk.as_str()),
+                ],
+            );
+        }
+
+        // When: the stage lands.
+        let landed = staged.land("test: land");
+
+        // Then: the control landed; each push refused the landing, naming
+        // the remote ref that moved.
+        match moved {
+            None => assert!(matches!(landed, Ok(Ok(_))), "control: {landed:?}"),
+            Some(name) => assert!(
+                matches!(&landed, Ok(Err(changed)) if changed
+                    .iter()
+                    .any(|change| change.line().starts_with(&format!("{name}@origin ")))),
+                "{name}: {landed:?}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn a_landing_refuses_a_remote_ref_of_a_bookmark_the_stage_made_that_another_writer_made_too() {
+    // A `cut --at` stages the release's new local bookmark alone
+    // (`set_bookmark`), with no release write. Another writer made the same
+    // local bookmark on the same commit and pushed another commit to the
+    // publish remote under that name: the landing moved no bookmark, since
+    // the head named the stage's commit already, and no staged release named
+    // it, so its remote ref was never compared. The cut recorded B while the
+    // publish remote held C (INFRA-10245 review). Every bookmark the stage
+    // itself moves counts.
+    for pushed in [false, true] {
+        // Given: `outside`, a stage that makes `release/new` on it, and then
+        // another writer's `release/new` on the same commit, and in the
+        // second run its push of the trunk to origin as `release/new`.
+        let lab = Lab::new();
+        lab.branch("outside", "outside.txt", "outside\n");
+        let repo = Repo::open(&lab.work).expect("open the lab");
+        let held = repo.resolve_commit("outside").expect("outside");
+        let trunk = repo.resolve_commit("main@origin").expect("the trunk");
+        drop(repo);
+        let mut stage = knives::jj::Stage::new(&lab.work);
+        knives::jj::set_bookmark(
+            knives::jj::Writing::Staged(&mut stage),
+            "release/new",
+            held.as_str(),
+        )
+        .expect("stage the bookmark");
+        let staged = stage.finish().expect("a staged operation");
+        lab.jj_work(["bookmark", "create", "release/new", "-r", held.as_str()]);
+        if pushed {
+            lab::git_output(
+                &lab.work,
+                [
+                    "push",
+                    "-q",
+                    "origin",
+                    &format!("{}:refs/heads/release/new", trunk.as_str()),
+                ],
+            );
+        }
+
+        // When: the stage lands.
+        let landed = staged.land("test: land");
+
+        // Then: the control landed; the push refused the landing, naming
+        // the remote ref.
+        if pushed {
+            assert!(
+                matches!(&landed, Ok(Err(changed)) if changed
+                    .iter()
+                    .any(|change| change.line().starts_with("release/new@origin "))),
+                "{landed:?}"
+            );
+        } else {
+            assert!(matches!(landed, Ok(Ok(_))), "control: {landed:?}");
+        }
+    }
+}
+
+#[test]
+fn a_landing_whose_merge_fails_on_a_missing_object_says_so_though_a_bookmark_moved() {
+    // Where the landing's merge fails while another writer moved a bookmark
+    // the stage moves, the landing refuses as a changed fork, for the one
+    // failure that move explains: jj-lib's refusal to write as new a commit
+    // it holds. Any other failure, as a missing object, was hidden behind
+    // that refusal (INFRA-10245 review). It is returned as it is.
+    // Given: the stage; an anonymous child of the original `outside`, which
+    // the merge rebases; `outside` moved by another writer; then the
+    // child's tree removed from the object store.
+    let (lab, staged, _trunk) = staged_rebase_then_release();
+    let original = Repo::open(&lab.work)
+        .expect("open the lab")
+        .resolve_commit("outside")
+        .expect("outside");
+    lab.jj_work(["new", original.as_str(), "-m", "concurrent child"]);
+    std::fs::write(lab.work.join("concurrent.txt"), "independent work\n")
+        .expect("write the child's file");
+    lab.jj_work(["new", "main@origin"]);
+    lab.jj_work([
+        "bookmark",
+        "set",
+        "outside",
+        "-r",
+        "main@origin",
+        "--allow-backwards",
+    ]);
+    let child = lab::git_output(
+        &lab.work,
+        [
+            "log",
+            "--all",
+            "--format=%H",
+            "--grep=^concurrent child$",
+            "-n",
+            "1",
+        ],
+    );
+    let tree = lab::git_output(&lab.work, ["rev-parse", &format!("{child}^{{tree}}")]);
+    let object = lab
+        .work
+        .join(".git/objects")
+        .join(&tree[..2])
+        .join(&tree[2..]);
+    assert!(
+        object.is_file(),
+        "fixture: the child's tree {tree} is loose"
+    );
+    std::fs::remove_file(&object).expect("remove the child's tree");
+
+    // When: the stage lands.
+    let landed = staged.land("test: land");
+
+    // Then: it fails with the missing object, not a changed fork.
+    assert!(
+        matches!(&landed, Err(error) if error.to_string().contains("not found")),
+        "{landed:?}"
+    );
+}
+
+/// Sleep until just after the next whole second, so that what follows starts
+/// a second of its own.
+fn wait_for_a_new_second() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("a clock after 1970");
+    std::thread::sleep(
+        std::time::Duration::from_secs(1)
+            .saturating_sub(std::time::Duration::from_nanos(u64::from(
+                now.subsec_nanos(),
+            )))
+            .saturating_add(std::time::Duration::from_millis(10)),
+    );
+}
+
+#[test]
+fn a_landing_refuses_a_branch_another_writer_rewrote_in_the_second_the_stage_moved_it() {
+    // jj-lib refuses to write as new a commit its index already holds
+    // ("Newly-created commit ... already exists"). A landing merged the
+    // stage on the head before it compared any bookmark. Where another
+    // writer had rewritten a commit the stage also moved, keeping all but
+    // its committer time, the merge rebased that rewrite as the stage had
+    // rebased the original, and, within the same second, wrote the very
+    // commit the stage wrote: the landing failed with that error after the
+    // push, where it refuses a changed fork (INFRA-10245, seen as a flaky
+    // `a_rebase_whose_release_another_writer_moves_during_its_push_...`).
+    // Each bookmark the stage moves is compared with the head before any
+    // merge. A run that crosses a second boundary lands no collision, so
+    // the scenario runs three times.
+    for attempt in 0..3 {
+        // Given: a branch `outside` of two commits and an advanced
+        // upstream; then, at the start of a second, a stage that moves the
+        // branch onto the upstream trunk, and another writer's rewrite of
+        // the branch's tip that keeps all but its committer time.
+        let lab = Lab::new();
+        lab.branch("outside", "outside.txt", "outside\n");
+        lab::extend_branch(&lab, "outside", "follow.txt", "follow-up\n");
+        lab.advance_upstream("upstream advance\n");
+        let repo = Repo::open(&lab.work).expect("open the lab");
+        let tip = repo.resolve_commit("outside").expect("outside");
+        let trunk = repo
+            .resolve_commit("main@upstream")
+            .expect("the upstream trunk");
+        drop(repo);
+        wait_for_a_new_second();
+        let mut stage = knives::jj::Stage::new(&lab.work);
+        stage
+            .rebase_branch_onto((&tip, &trunk), (None, "test: stage a rebase"))
+            .expect("stage the rebase");
+        let staged = stage.finish().expect("a staged operation");
+        lab.jj_work([
+            "metaedit",
+            "--force-rewrite",
+            "--ignore-immutable",
+            "-r",
+            "outside",
+        ]);
+
+        // When: the stage lands.
+        let landed = staged.land("test: land");
+
+        // Then: it refuses, naming the branch the other writer moved.
+        assert!(
+            matches!(&landed, Ok(Err(changed)) if changed
+                .iter()
+                .any(|change| change.line().starts_with("outside names "))),
+            "attempt {attempt}: {landed:?}"
+        );
+    }
+}
+
+/// The names of the entries of `directory`.
+fn entries_of(directory: &std::path::Path) -> BTreeSet<String> {
+    std::fs::read_dir(directory)
+        .expect("list the directory")
+        .map(|entry| {
+            entry
+                .expect("read an entry")
+                .file_name()
+                .into_string()
+                .expect("a UTF-8 name")
+        })
+        .collect()
+}
+
+#[test]
+fn a_landing_records_no_operation_of_its_retention_preview() {
+    // A landing previews the stage up to each release write's operation on
+    // the head, to check what that write keeps and hides. The preview's
+    // commits go to a scratch store, but its operation, view and index link
+    // went to the repository's: an operation jj lists nowhere, and, when the
+    // preview rebased a commit, a view naming a commit no store holds, so
+    // `jj --at-operation` on it failed (INFRA-10245 review). The reading
+    // that replays writes operations, views and indexes to scratch stores
+    // too.
+    for concurrent_child in [true, false] {
+        // Given: a stage whose release is written at an operation it made,
+        // and in the second run a child the preview rebases.
+        let (lab, staged) = staged_release_then_restore(concurrent_child);
+        let store = lab.work.join(".jj/repo");
+        let operations = store.join("op_store/operations");
+        let views = store.join("op_store/views");
+        let links = store.join("index/op_links");
+        let before = (
+            entries_of(&operations),
+            entries_of(&views),
+            entries_of(&links),
+        );
+
+        // When: it lands.
+        let landed = staged.land("test: land");
+
+        // Then: it landed, and each operation and index link the
+        // repository gained loads, and is of an operation the operation log
+        // lists.
+        assert!(
+            matches!(landed, Ok(Ok(_))),
+            "concurrent child {concurrent_child}: {landed:?}"
+        );
+        let gained = |directory: &std::path::Path, then: &BTreeSet<String>| {
+            entries_of(directory)
+                .difference(then)
+                .filter(|name| !name.starts_with('.') && !name.contains(".tmp"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let new_operations = gained(&operations, &before.0);
+        let new_views = gained(&views, &before.1);
+        let new_links = gained(&links, &before.2);
+        for operation in &new_operations {
+            let at = Command::new("jj")
+                .args([
+                    "--ignore-working-copy",
+                    "--at-operation",
+                    operation,
+                    "log",
+                    "--no-graph",
+                    "-r",
+                    "heads(all())",
+                    "-T",
+                    "commit_id",
+                ])
+                .current_dir(&lab.work)
+                .output()
+                .expect("run jj log");
+            assert!(
+                at.status.success(),
+                "concurrent child {concurrent_child}: jj --at-operation {operation}: {}",
+                String::from_utf8_lossy(&at.stderr)
+            );
+        }
+        let listed: BTreeSet<String> = operation_ids(&lab.work).into_iter().collect();
+        for operation in &new_operations {
+            assert!(
+                listed.contains(operation),
+                "concurrent child {concurrent_child}: operation {operation} is in no operation \
+                 log: {new_operations:?}"
+            );
+        }
+        for link in &new_links {
+            assert!(
+                listed.contains(link),
+                "concurrent child {concurrent_child}: index link {link} is of no listed \
+                 operation: {new_links:?}"
+            );
+        }
+        assert!(
+            new_views.len() <= new_operations.len(),
+            "concurrent child {concurrent_child}: views {new_views:?} for operations \
+             {new_operations:?}"
+        );
+    }
 }

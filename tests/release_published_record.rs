@@ -420,6 +420,62 @@ fn published_over_the_first_cut(
 }
 
 #[test]
+fn a_push_of_the_branch_after_the_confirming_pass_read_refuses_the_record_of_its_published_composition()
+ {
+    // A fixed cut that records the composition its publish remote holds
+    // stages no write, so it had no landing, and no last read of Git's refs
+    // before it recorded. A fast-forward of the branch pushed with Git after
+    // the confirming pass's import went unseen: the cut recorded B as the
+    // published composition while the publish remote held C (INFRA-10245
+    // review). Such a write reads Git's refs once more just before it
+    // records, and refuses where the remote ref of its branch moved.
+    // Given: a published merge B over the first cut; C, a commit on B that
+    // no ref names; and a `jj` that, right after the third `jj git import`,
+    // pushes C as `integration` to origin with Git: knives imports once
+    // before the verb and once under the lock before each pass.
+    let (lab, home, published, _gamma) = published_over_the_first_cut(|_| {});
+    let later = lab::git_output(
+        lab.work_path(),
+        [
+            "commit-tree",
+            &format!("{}^{{tree}}", published.as_str()),
+            "-p",
+            published.as_str(),
+            "-m",
+            "integration, pushed by hand later",
+        ],
+    );
+    let events = entries(&home);
+    let (_shim, path, pushed) = lab::jj_that_acts_after_imports(
+        &lab,
+        3,
+        &format!("git push -q origin {later}:refs/heads/integration"),
+    );
+
+    // When: a plain cut runs.
+    let output = lab::release_command(&lab, &home, lab::ReleaseOutput::Text, &["cut"])
+        .env("PATH", path)
+        .output()
+        .expect("run knives release cut");
+
+    // Then: the push ran and the publish remote holds C; the cut refused,
+    // naming the remote ref that moved, and appended no event.
+    let out = both(&output);
+    assert!(pushed.exists(), "the push did not run: {out}");
+    assert_eq!(
+        lab::git_output(
+            &lab.temp_origin(),
+            ["rev-parse", "--verify", "refs/heads/integration"]
+        ),
+        later
+    );
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(out.contains("integration@origin"), "{out}");
+    assert!(out.contains("the fork changed while"), "{out}");
+    assert_eq!(entries(&home), events, "{out}");
+}
+
+#[test]
 fn a_published_merge_that_drops_a_new_members_line_is_refused_until_allow_loss_records_it() {
     // Given: [`published_over_the_first_cut`], whose merge keeps `gamma
     // one` and drops `gamma two`.
@@ -21657,7 +21713,10 @@ impl S14FilesystemFault {
 impl Drop for S14FilesystemFault {
     fn drop(&mut self) {
         if self.directory {
-            std::fs::remove_dir(&self.path).expect("remove empty replacement object store");
+            // A cut writes its commit-store probe before it reads anything,
+            // so the replacement store may hold it; the variant checks that
+            // it holds nothing else ([`s14_written_objects`]).
+            std::fs::remove_dir_all(&self.path).expect("remove replacement object store");
         } else {
             std::fs::remove_file(&self.path).expect("remove invalid fixture input");
         }
@@ -21682,6 +21741,37 @@ fn s14_objects_at(repo: &std::path::Path) -> std::path::PathBuf {
 
 fn s14_objects(fixture: &SupersessionLab) -> std::path::PathBuf {
     s14_objects_at(&fixture.reader)
+}
+
+/// Every object the object store at [`s14_objects`] holds, by its type and,
+/// for a commit, its message, else its id: with the fault's empty store in
+/// place, what the cut wrote there before its first read failed.
+fn s14_written_objects(fixture: &SupersessionLab) -> Vec<(String, String)> {
+    let listed = supersession_tool(
+        &fixture.reader,
+        "git",
+        &[
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check=%(objectname) %(objecttype)",
+        ],
+    );
+    assert!(listed.status.success(), "{}", both(&listed));
+    String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .map(|line| {
+            let (id, kind) = line.split_once(' ').expect("object id and type");
+            let message = if kind == "commit" {
+                let shown =
+                    supersession_tool(&fixture.reader, "git", &["log", "-1", "--format=%B", id]);
+                assert!(shown.status.success(), "{}", both(&shown));
+                String::from_utf8_lossy(&shown.stdout).trim().to_owned()
+            } else {
+                id.to_owned()
+            };
+            (kind.to_owned(), message)
+        })
+        .collect()
 }
 
 fn s14_cut(fixture: &SupersessionLab) -> std::process::Output {
@@ -21773,6 +21863,26 @@ fn s14_known_object_failure() {
         both(&output)
     );
     assert_eq!(s14_raw_ledger(&fixture), raw);
+    // A cut probes its commit store with one fixed commit of the empty tree
+    // before it reads anything; it writes exactly that, and nothing else,
+    // before the read that fails. An empty store would mean the probe never
+    // wrote, so it fails this too.
+    let mut written = s14_written_objects(&fixture);
+    written.sort();
+    assert_eq!(
+        written,
+        [
+            (
+                "commit".to_owned(),
+                "knives: check that the commit store takes a write".to_owned()
+            ),
+            (
+                "tree".to_owned(),
+                "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_owned()
+            ),
+        ],
+        "the cut wrote other than exactly its commit-store probe before it failed"
+    );
     drop(fault);
     s14_assert_unchanged(&fixture, &before, &names, &output);
 }
@@ -36512,4 +36622,287 @@ fn a_superseded_parent_loss_merged_with_a_fix_line_charge_keeps_its_loss_referen
         "{event:?}"
     );
     assert_eq!(event.loss_references, [gamma.to_string()], "{event:?}");
+}
+
+#[test]
+fn a_plain_git_push_of_the_release_branch_is_the_commit_the_cut_records() {
+    // Given: W0, a cut of `feat/alpha`, pushed and recorded; B, a merge of
+    // W0 and `feat/beta` made by hand with no bookmark on it, published by a
+    // plain `git push` of B to origin's `integration` from the colocated
+    // checkout, and no jj command run after the push. Git has moved
+    // `refs/remotes/origin/integration` to B; jj's view, which only a jj
+    // command that imports Git refs updates, still has `integration` and
+    // `integration@origin` at W0. That is how oh-my-pi's `sami` release
+    // c0944ab14ded was published on 2026-12-29 (INFRA-10245).
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "{}", both(&first));
+    let w0 = publish(&lab);
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    lab.jj_work([
+        "new",
+        "-r",
+        w0.as_str(),
+        "-r",
+        "feat/beta",
+        "-m",
+        "integration, composed by hand",
+    ]);
+    let b = CommitId::new(lab.revision(lab.work_path(), "@", "commit_id"));
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let refspec = format!("{}:refs/heads/integration", b.as_str());
+    lab::git_output(
+        lab.work_path(),
+        ["push", "--quiet", "origin", refspec.as_str()],
+    );
+    assert_eq!(
+        lab::git_output(
+            lab.work_path(),
+            ["rev-parse", "refs/remotes/origin/integration"]
+        )
+        .trim(),
+        b.as_str(),
+        "fixture: Git holds the push"
+    );
+    assert_eq!(
+        (
+            commit_at(&lab, "integration"),
+            commit_at(&lab, "integration@origin")
+        ),
+        (w0.clone(), w0.clone()),
+        "fixture: jj's view has not imported the push"
+    );
+    let before = entries(&home).len();
+
+    // When: the release is cut.
+    let cut = knives_release(&lab, &home, &["cut"]);
+    let out = both(&cut);
+
+    // Then: the cut judges B, the commit Git's release branch names, and
+    // records it: no orphan gate refusal naming B as dropped work.
+    assert!(!out.contains("would be dropped"), "{out}");
+    assert_ne!(cut.status.code(), Some(3), "{out}");
+    assert_eq!(entries(&home).len(), before + 1, "{out}");
+    let event = newest_event(&home);
+    assert!(event.text.starts_with("cut integration as "), "{event:?}");
+    assert_eq!(
+        event.evidence.first(),
+        Some(&b.as_str().to_owned()),
+        "{event:?}"
+    );
+    assert!(records_carrier(&event, &w0), "{event:?}");
+}
+
+#[test]
+fn a_plain_git_push_of_the_release_branch_during_the_cut_push_is_read_by_the_confirming_pass() {
+    // Given: W0, a cut of `feat/alpha`, pushed and recorded; B, a merge of
+    // W0 and `feat/beta` made by hand, pushed as `integration`; and the
+    // cut of `integration`, whose first pass judged B and whose push of B's
+    // retention ref origin holds. Meanwhile C, a commit on B made with plain
+    // git, is pushed to origin's `integration` by a plain `git push` from the
+    // colocated checkout: Git's `refs/remotes/origin/integration` moves to C,
+    // and no jj command imports it.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "{}", both(&first));
+    let w0 = publish(&lab);
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let b = compose(&lab, &[w0.as_str(), "feat/beta"], |_| {});
+    assert_eq!(publish(&lab), b, "fixture: B is published");
+    let before = entries(&home).len();
+    let holding = lab::Holding::push(&lab.temp_origin());
+    let mut cut = lab::release_command(&lab, &home, lab::ReleaseOutput::Text, &["cut"]);
+    let child = match holding.hold(&mut cut) {
+        Ok(child) => child,
+        Err(output) => panic!(
+            "the cut ended before it pushed its write: {}",
+            both(&output)
+        ),
+    };
+    let tree = format!("{}^{{tree}}", b.as_str());
+    let c = CommitId::new(lab::git_output(
+        lab.work_path(),
+        [
+            "commit-tree",
+            tree.as_str(),
+            "-p",
+            b.as_str(),
+            "-m",
+            "integration, moved on by hand",
+        ],
+    ));
+    let refspec = format!("{}:refs/heads/integration", c.as_str());
+    lab::git_output(
+        lab.work_path(),
+        ["push", "--quiet", "origin", refspec.as_str()],
+    );
+    assert_eq!(
+        (
+            lab::git_output(
+                lab.work_path(),
+                ["rev-parse", "refs/remotes/origin/integration"]
+            ),
+            commit_at(&lab, "integration@origin"),
+        ),
+        (c.as_str().to_owned(), b.clone()),
+        "fixture: Git holds the push, and jj's view has not imported it"
+    );
+
+    // When: the cut's push goes on.
+    let output = holding.release(child);
+    let out = both(&output);
+
+    // Then: the confirming pass, under the fork's lock, reads the branch at
+    // C, not B: the fork changed, so the cut records nothing and exits 3.
+    assert!(
+        output.status.code() == Some(3) && entries(&home).len() == before,
+        "the confirming pass must read Git's move of integration to C ({}) and refuse as a \
+         changed fork: exit {:?}, {} new event(s), newest event's commit {:?} (B is {})\n{out}",
+        c.short(),
+        output.status.code(),
+        entries(&home).len() - before,
+        newest_event(&home).evidence.first(),
+        b.short()
+    );
+    assert!(
+        out.contains("demo: cut wrote nothing: the fork changed while "),
+        "{out}"
+    );
+}
+
+/// A, a cut of `feat/alpha`, pushed and recorded; then
+/// `integration@origin` untracked, so a jj import or fetch moves it and
+/// leaves the local `integration` where it is; then B, a merge of A and
+/// `feat/beta` made by hand with no bookmark on it, published by a plain
+/// `git push` of B to origin's `integration`. The next knives command's
+/// import moves `integration@origin` to B, a fast-forward of A, and the
+/// local `integration` stays at A (INFRA-10245). Returns the lab, its home,
+/// A and B.
+fn local_release_behind_its_publish_remote() -> (Lab, tempfile::TempDir, CommitId, CommitId) {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "{}", both(&first));
+    let a = publish(&lab);
+    lab.jj_work(["bookmark", "untrack", "integration@origin"]);
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    lab.jj_work([
+        "new",
+        "-r",
+        a.as_str(),
+        "-r",
+        "feat/beta",
+        "-m",
+        "integration, composed by hand",
+    ]);
+    let b = CommitId::new(lab.revision(lab.work_path(), "@", "commit_id"));
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let refspec = format!("{}:refs/heads/integration", b.as_str());
+    lab::git_output(
+        lab.work_path(),
+        ["push", "--quiet", "origin", refspec.as_str()],
+    );
+    (lab, home, a, b)
+}
+
+#[test]
+fn a_cut_refuses_a_local_release_branch_behind_its_publish_remote_naming_the_move() {
+    // Given: [`local_release_behind_its_publish_remote`].
+    let (lab, home, a, b) = local_release_behind_its_publish_remote();
+    let before = entries(&home).len();
+
+    // When: the release is cut.
+    let cut = knives_release(&lab, &home, &["cut"]);
+    let out = both(&cut);
+
+    // Then: the cut does not call B dropped work; it refuses because the
+    // local branch is behind its publish remote, naming both positions and
+    // the move that fixes it, and writes and moves nothing.
+    assert!(
+        !out.contains("would be dropped"),
+        "the cut must not call B ({}), the publish remote's fast-forward of the local release, \
+         dropped work: {out}",
+        b.short()
+    );
+    assert!(
+        out.contains(&format!(
+            "demo: refusing to cut: local integration ({}) is behind integration@origin ({}); \
+             run `jj bookmark set integration -r {}` and cut again; nothing was written\n",
+            a.short(),
+            b.short(),
+            b.short()
+        )),
+        "{out}"
+    );
+    assert_eq!(cut.status.code(), Some(3), "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+    assert_eq!(
+        (
+            commit_at(&lab, "integration"),
+            commit_at(&lab, "integration@origin")
+        ),
+        (a.clone(), b.clone()),
+        "the refusal moves nothing: {out}"
+    );
+
+    // When: the printed command is run, then the release is cut again.
+    lab.jj_work(["bookmark", "set", "integration", "-r", b.short()]);
+    let again = knives_release(&lab, &home, &["cut"]);
+    let out = both(&again);
+
+    // Then: the cut records B, with A as its carrier.
+    assert_ne!(again.status.code(), Some(3), "{out}");
+    assert_eq!(entries(&home).len(), before + 1, "{out}");
+    let event = newest_event(&home);
+    assert!(event.text.starts_with("cut integration as "), "{event:?}");
+    assert_eq!(
+        event.evidence.first(),
+        Some(&b.as_str().to_owned()),
+        "{event:?}"
+    );
+    assert!(records_carrier(&event, &a), "{event:?}");
+}
+
+#[test]
+fn the_plan_names_the_move_of_a_local_release_branch_behind_its_publish_remote() {
+    // Given: [`local_release_behind_its_publish_remote`].
+    let (lab, home, a, b) = local_release_behind_its_publish_remote();
+    let note = format!(
+        "! local integration ({}) is behind integration@origin ({}); run `jj bookmark set \
+         integration -r {}` before a cut, which refuses until then\n",
+        a.short(),
+        b.short(),
+        b.short()
+    );
+
+    // When: the plan is read.
+    let plan = knives_release(&lab, &home, &[]);
+    let out = both(&plan);
+
+    // Then: it says what the cut refuses for, with the same move, as a note:
+    // its exit stays the one its finding that the name's two refs differ
+    // gives.
+    assert!(out.contains(&note), "{out}");
+    assert_eq!(plan.status.code(), Some(1), "{out}");
+
+    // When: the printed command is run, then the plan is read; then the
+    // local branch is moved ahead of its publish remote, and the plan is
+    // read again.
+    lab.jj_work(["bookmark", "set", "integration", "-r", b.short()]);
+    let moved = knives_release(&lab, &home, &[]);
+    lab.jj_work(["new", "-r", b.as_str(), "-m", "integration, edited here"]);
+    lab.jj_work(["bookmark", "set", "integration", "-r", "@"]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let ahead = knives_release(&lab, &home, &[]);
+
+    // Then: neither plan says the local branch is behind.
+    for output in [&moved, &ahead] {
+        let out = both(output);
+        assert!(!out.contains("is behind integration@origin"), "{out}");
+    }
 }

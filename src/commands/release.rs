@@ -781,9 +781,168 @@ pub fn members_base(
 /// Every commit a divergent such bookmark names (it has no single tip, but
 /// each target is still bookmarked work — a member whose bookmark also
 /// pointed at its merged pull request head read as dropped by the cut that
-/// carried it); the previous release's own parents (the cut carries them
-/// verbatim by commit id, so they are kept by construction whatever their
-/// bookmarks are doing); and the upstream trunk, `trunk`.
+/// carried it). Where such a bookmark names a commit this clone has hidden,
+/// that commit's visible successors by rewrite history
+/// ([`Repo::visible_copies_if_hidden`]): a local bookmark follows a rewrite
+/// and a remote branch does not, so a fetch that rebased a branch onto a
+/// parent another clone rewrote left the remote naming the hidden original
+/// and its visible copy held by nothing. A visible commit that only shares
+/// the hidden commit's change id, such as a divergent version that no rewrite
+/// of it made, is not kept. Only the hidden targets add commits, so the list
+/// does not grow with the remote's branches, and only their visible commits
+/// of the same change are walked back through the operation log. The
+/// previous release's own parents (the cut carries them verbatim by commit
+/// id, so they are kept by construction whatever their bookmarks are
+/// doing); and the upstream trunk, `trunk`.
+/// Whether a cut's keepers count what `reference` names ([`cut_keepers`]):
+/// any local bookmark that is no release name, and such a bookmark on
+/// `origin`, or on `release` where the fork publishes releases there.
+fn keeps_commits(reference: &BookmarkRef, scheme: &ReleaseScheme, split_release: bool) -> bool {
+    !is_release_name(reference.branch(), scheme)
+        && match reference {
+            BookmarkRef::Local(_) => true,
+            BookmarkRef::Remote { remote, .. } => {
+                remote.as_str() == "origin" || (split_release && remote.as_str() == "release")
+            }
+        }
+}
+
+/// What a fork's release verbs read of a bookmark or a remote ref.
+///
+/// For the landing's last reading of Git's refs
+/// ([`crate::jj::Staged::watch_refs`]): a commit a cut keeps from being an
+/// orphan ([`keeps_commits`]), which every member branch is; a dated cut
+/// of a series of the fork ([`crate::ids::is_our_dated_cut`]), which a
+/// record compares its name with and a cut leaves out of its orphans; and
+/// the trunk, which every member is measured from and a rebase moves onto.
+#[derive(Debug)]
+pub struct ForkRefs {
+    entry: RepoEntry,
+    scheme: ReleaseScheme,
+    split_release: bool,
+    trunk: BookmarkRef,
+}
+
+impl ForkRefs {
+    /// Whether `reference` names this fork's fixed release branch, here or
+    /// on the remote that publishes it: the name its writes record, which
+    /// no dated rule covers. Another remote's branch of that name is no
+    /// release of the fork, and no check reads it.
+    fn names_the_fixed_release(&self, reference: &BookmarkRef) -> bool {
+        let ReleaseScheme::Fixed(fixed) = &self.scheme else {
+            return false;
+        };
+        reference.branch() == fixed
+            && match reference {
+                BookmarkRef::Local(_) => true,
+                BookmarkRef::Remote { branch, remote } => {
+                    remote.as_str() == self.entry.publish_remote_for_release_name(branch.as_str())
+                }
+            }
+    }
+
+    /// [`ForkRefs`] of `entry`.
+    pub fn of(entry: &RepoEntry) -> Self {
+        Self {
+            entry: entry.clone(),
+            scheme: entry.release_scheme(),
+            split_release: entry.has_split_release(),
+            trunk: BookmarkRef::parse(&entry.trunk_ref()),
+        }
+    }
+}
+
+impl crate::jj::ReadRefs for ForkRefs {
+    fn reads(&self, reference: &BookmarkRef) -> bool {
+        *reference == self.trunk
+            || keeps_commits(reference, &self.scheme, self.split_release)
+            || self.ordered(reference)
+            || self.names_the_fixed_release(reference)
+    }
+
+    fn ordered(&self, reference: &BookmarkRef) -> bool {
+        self.entry.is_our_dated_cut(reference)
+    }
+}
+
+#[cfg(test)]
+mod fork_refs_tests {
+    use super::*;
+    use crate::config::{PublishRemote, SeriesEntry};
+    use crate::jj::ReadRefs as _;
+
+    /// A fork that publishes its default series to its own `release` remote
+    /// and its series `old` to `origin`, as a split fork does.
+    fn split_fork() -> RepoEntry {
+        let mut entry = RepoEntry::new(
+            "https://forge.invalid/up/tool",
+            "https://forge.invalid/me/tool",
+        );
+        entry.release = Some("https://forge.invalid/me/tool-releases".to_owned());
+        entry.series.insert(
+            "old".to_owned(),
+            SeriesEntry {
+                base: "main".to_owned(),
+                base_remote: crate::config::BaseRemote::default(),
+                publish_remote: Some(PublishRemote::Origin),
+            },
+        );
+        entry
+    }
+
+    #[test]
+    fn a_dated_cut_is_read_on_the_remote_that_publishes_its_own_series() {
+        let entry = split_fork();
+        let refs = ForkRefs::of(&entry);
+        let reference = |name: &str| BookmarkRef::parse(name);
+        // Each series' cut is read on the remote that publishes that series,
+        // as the orphan gate leaves out the releases of every series.
+        assert!(refs.reads(&reference("release/old/2026-08-04@origin")));
+        assert!(refs.reads(&reference("release/2026-08-04@release")));
+        assert!(refs.reads(&reference("release/2026-08-04")));
+        // Not on another remote: there it is no release of this fork.
+        assert!(!refs.reads(&reference("release/2026-08-04@origin")));
+        assert!(!refs.reads(&reference("release/old/2026-08-04@upstream")));
+        // A name under the prefix that no cut key reads is no release, and
+        // no keeper either.
+        assert!(!refs.reads(&reference("release/not-a-date@release")));
+        assert!(!refs.reads(&reference("release/not-a-date@origin")));
+        assert!(!refs.reads(&reference("release/not-a-date")));
+        // The trunk is read: every member is measured from it.
+        assert!(refs.reads(&reference("main@upstream")));
+        // A member branch is a keeper, here and on origin, not elsewhere.
+        assert!(refs.reads(&reference("feat/beta")));
+        assert!(refs.reads(&reference("feat/beta@origin")));
+        assert!(!refs.reads(&reference("feat/beta@upstream")));
+    }
+
+    #[test]
+    fn a_fixed_release_branch_is_read_here_and_on_the_remote_that_publishes_it() {
+        let mut entry = RepoEntry::new(
+            "https://forge.invalid/up/tool",
+            "https://forge.invalid/me/tool",
+        );
+        entry.release_branch = Some("integration".to_owned());
+        let refs = ForkRefs::of(&entry);
+        assert!(refs.reads(&BookmarkRef::parse("integration")));
+        assert!(refs.reads(&BookmarkRef::parse("integration@origin")));
+        assert!(!refs.reads(&BookmarkRef::parse("integration@upstream")));
+        // Its appearance alone orders nothing: there is one release name.
+        assert!(!refs.ordered(&BookmarkRef::parse("integration@origin")));
+    }
+
+    #[test]
+    fn only_a_dated_cut_counts_where_it_names_a_commit_it_did_not_name_before() {
+        let entry = split_fork();
+        let refs = ForkRefs::of(&entry);
+        // A release made while the write ran changes which name sorts last.
+        assert!(refs.ordered(&BookmarkRef::parse("release/2026-08-05@release")));
+        // A keeper made then keeps one commit more, and strands none.
+        assert!(!refs.ordered(&BookmarkRef::parse("feat/gamma@origin")));
+        assert!(!refs.ordered(&BookmarkRef::parse("main@upstream")));
+    }
+}
+
 pub fn cut_keepers(
     repo: &Repo,
     entry: &RepoEntry,
@@ -792,15 +951,7 @@ pub fn cut_keepers(
 ) -> Result<Vec<CommitId>, crate::jj::JjError> {
     let scheme = &entry.release_scheme();
     let split_release = entry.has_split_release();
-    let keeps = |reference: &BookmarkRef| {
-        !is_release_name(reference.branch(), scheme)
-            && match reference {
-                BookmarkRef::Local(_) => true,
-                BookmarkRef::Remote { remote, .. } => {
-                    remote.as_str() == "origin" || (split_release && remote.as_str() == "release")
-                }
-            }
-    };
+    let keeps = |reference: &BookmarkRef| keeps_commits(reference, scheme, split_release);
     let mut keep: Vec<CommitId> = tips
         .iter()
         .filter(|&(reference, _)| keeps(reference))
@@ -811,10 +962,17 @@ pub fn cut_keepers(
             keep.extend(commits);
         }
     }
-    keep.extend(repo.parent_commits(previous.as_str())?);
-    keep.push(repo.resolve_commit(&entry.trunk_ref())?);
     // A remote's tip is often the local bookmark's commit: the callers join
     // the list into one revset, which needs each commit once.
+    keep.sort();
+    keep.dedup();
+    let mut successors = Vec::new();
+    for commit in &keep {
+        successors.extend(repo.visible_copies_if_hidden(commit)?);
+    }
+    keep.extend(successors);
+    keep.extend(repo.parent_commits(previous.as_str())?);
+    keep.push(repo.resolve_commit(&entry.trunk_ref())?);
     keep.sort();
     keep.dedup();
     Ok(keep)
@@ -824,17 +982,29 @@ pub fn cut_keepers(
 /// from any of its visible descendants, and from no keeper.
 ///
 /// A descendant counts whatever holds it: a local bookmark, a remote branch,
-/// tracked or not, or nothing at all. Keepers are [`cut_keepers`]. The
-/// previous cut itself, empty undescribed working copies,
-/// and commits identified by our strict dated release bookmarks are excluded as
-/// release machinery, not work. A legacy commit that only *describes* itself
-/// like release machinery is deliberately reported: refusing it is safer than
-/// dropping real work.
+/// tracked or not, or nothing at all. Keepers are [`cut_keepers`] and the
+/// working copy of every workspace (`working_copies()`): jj keeps a working
+/// copy and its ancestors visible, and a live workspace's working copy on the
+/// release is a lane's work in progress, whether or not anything has
+/// described it. A working copy in `moved` keeps nothing: the caller's own
+/// steps move it off before the cut runs ([`published_remedy_text`]), though
+/// a keeper of `keep` still keeps it; the cut itself moves none. The previous
+/// cut itself, empty undescribed commits, and commits identified by our
+/// strict dated release bookmarks are excluded as release machinery, not
+/// work. A legacy commit that only *describes* itself like release machinery
+/// is deliberately reported: refusing it is safer than dropping real work.
+///
+/// The revset runs at the operation `repo` was read at, the one `keep` and
+/// `tips` were read from ([`Repo::commits_matching`]): run at the live
+/// operation, it judged commits another process made or imported after the
+/// cut opened the repository against keepers that predate them, and refused
+/// a branch imported on the release during the cut as dropped work.
 #[derive(Debug, Clone, Copy)]
 pub struct OrphanedCommitInput<'a> {
-    pub repo_path: &'a Path,
+    pub repo: &'a Repo,
     pub previous: &'a CommitId,
     pub keep: &'a [CommitId],
+    pub moved: &'a [CommitId],
     pub tips: &'a BookmarkTips,
     pub entry: &'a RepoEntry,
 }
@@ -843,9 +1013,10 @@ pub fn orphaned_commits(
     input: OrphanedCommitInput<'_>,
 ) -> Result<Vec<CommitId>, crate::jj::JjError> {
     let OrphanedCommitInput {
-        repo_path,
+        repo,
         previous,
         keep,
+        moved,
         tips,
         entry,
     } = input;
@@ -854,6 +1025,20 @@ pub fn orphaned_commits(
         .map(|commit| commit.as_str().to_owned())
         .collect::<Vec<_>>()
         .join("|");
+    // At most the one working copy the caller moves, so the revset does not
+    // grow with the workspaces.
+    let working_copies = if moved.is_empty() {
+        "working_copies()".to_owned()
+    } else {
+        format!(
+            "(working_copies() ~ ({}))",
+            moved
+                .iter()
+                .map(CommitId::as_str)
+                .collect::<Vec<_>>()
+                .join("|")
+        )
+    };
     let release_commits = our_dated_release_commits(tips, entry);
     let release_commits = if release_commits.is_empty() {
         "none()".to_owned()
@@ -865,12 +1050,12 @@ pub fn orphaned_commits(
             .join("|")
     };
     let revset = format!(
-        "::( {}:: ) ~ ::({}) ~ {} ~ ({release_commits}) ~ (empty() & description(exact:\"\"))",
+        "::( {}:: ) ~ ::({} | {working_copies}) ~ {} ~ ({release_commits}) ~ (empty() & description(exact:\"\"))",
         previous.as_str(),
         keepers,
         previous.as_str(),
     );
-    crate::jj::commits_matching(repo_path, &revset)
+    repo.commits_matching(&revset)
 }
 
 /// Commit identities currently named by our strict dated release references,
@@ -1535,6 +1720,25 @@ const NO_MATCH_REMEDY: &str = "make the change with `knives release include`, `d
                                `advance` (a member added by hand: drop it, then include it); \
                                that write records the new composition, marked unchecked";
 
+/// What a cut over a release whose members match no recorded write does: it
+/// records the composition in hand, a fixed branch's publish remote's commit
+/// itself where that is the composition, with the unchecked mark. It states
+/// a rule, true whether or not the cut then writes.
+const NO_MATCH_CUT: &str =
+    "a cut records its composition as it is, the cut's event marked unchecked";
+
+/// The write that prints [`unchecked_line`] before it writes: what records
+/// a release whose members match no recorded write differs between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UncheckedWrite {
+    /// A cut, which records the composition in hand as it is
+    /// ([`NO_MATCH_CUT`]).
+    Cut,
+    /// An edit, a rebase or its drop of landed members, which writes a new
+    /// composition ([`NO_MATCH_REMEDY`]).
+    Edit,
+}
+
 /// The refusal of a release whose members match no recorded write.
 ///
 /// It is one line after the repository's name ([`NoMatch`]): `adopt` refuses
@@ -1687,9 +1891,15 @@ const NO_RECORD_REMEDY: &str =
 /// prints before it writes ([`Unchecked`], [`InHandWrite::NoRecord`]).
 ///
 /// It says knives could not check it, why, that knives did not fetch, and
-/// what records it. `None` for a release knives checked, and for an
-/// unrecorded one, which every write refuses before it gets here.
-pub fn unchecked_line(name: &str, commit: &CommitId, standing: &InHandWrite) -> Option<String> {
+/// what records it, which for a release whose members match no recorded
+/// write depends on `writer`. `None` for a release knives checked, and for
+/// an unrecorded one, which every write refuses before it gets here.
+pub fn unchecked_line(
+    name: &str,
+    commit: &CommitId,
+    standing: &InHandWrite,
+    writer: UncheckedWrite,
+) -> Option<String> {
     // `None` is a name the ledger records no write of.
     let unchecked = match standing {
         InHandWrite::Unchecked(unchecked) => Some(unchecked),
@@ -1714,7 +1924,11 @@ pub fn unchecked_line(name: &str, commit: &CommitId, standing: &InHandWrite) -> 
         ),
         Some(Unchecked::NoMatch(_)) => (
             "its members match no recorded write, so they changed outside knives".to_owned(),
-            NO_MATCH_REMEDY.to_owned(),
+            match writer {
+                UncheckedWrite::Cut => NO_MATCH_CUT,
+                UncheckedWrite::Edit => NO_MATCH_REMEDY,
+            }
+            .to_owned(),
         ),
         Some(Unchecked::Inherited { write, reason }) => (
             format!(
@@ -1745,10 +1959,12 @@ pub fn unchecked_line(name: &str, commit: &CommitId, standing: &InHandWrite) -> 
 /// off R to the trunk, never onto the write, where the new cut's restore
 /// would land in it. Where R is a descendant of the move's target that the
 /// publish remote lacks, the cut leaves R behind. It then takes
-/// `--allow-drop`, names each commit the orphan gate would drop, R first,
-/// and must find them still visible. A bookmark keeps a commit off that
-/// list: a local one, or a branch of `origin` or of the publish remote,
-/// tracked or not, whose name is not a release name ([`cut_keepers`]). With
+/// `--allow-drop`, names each commit the orphan gate would drop once the name
+/// and this checkout's working copy have moved, R first, and must find them
+/// still visible. A bookmark keeps a commit off that list: a local one, or a
+/// branch of `origin` or of the publish remote, tracked or not, whose name is
+/// not a release name ([`cut_keepers`]). So does another workspace's working
+/// copy, which the steps, taken in this checkout, do not move. With
 /// nothing to drop, the cut takes no `--allow-drop`. Where the publish
 /// remote names another commit than the target, the cut reads the name as
 /// a double cut once. R is redone on the new name, and adopted; R itself,
@@ -1793,17 +2009,21 @@ pub fn published_remedy_text(
     ));
     let remote_holds = publish_remote_holds(repo, commit, published)?;
     let mut cut = vec!["cut a new dated name".to_owned()];
-    // What the cut's orphan gate will find once the name is moved: R and
-    // what rests on it, unless a bookmark keeps them.
+    // What the cut's orphan gate will find once the name is moved, and this
+    // checkout's working copy with it where it is on R or on an empty commit
+    // on R: R and what rests on it, unless a bookmark or another
+    // workspace's working copy keeps them.
     let dropped = match target {
         Some(target) => {
             let mut tips = repo.bookmark_tips()?;
             tips.insert(BookmarkRef::Local(BranchName::new(name)), target.clone());
             let keep = cut_keepers(repo, entry, &tips, target)?;
+            let moved = repo.working_copy_moved_off(commit)?;
             orphaned_commits(OrphanedCommitInput {
-                repo_path: repo.path(),
+                repo,
                 previous: target,
                 keep: &keep,
+                moved: moved.as_slice(),
                 tips: &tips,
                 entry,
             })?
@@ -2266,6 +2486,16 @@ fn plan_scanned(
             remote: RemoteName::new(publish_remote),
         })
         .cloned();
+    // A fixed branch's local bookmark behind its publish remote's ref, which
+    // the cut refuses to carry, is said here too, with the same move.
+    if let Some(behind) =
+        crate::release_model::local_release_behind(repo, entry, &tips, (&reference, &commit))?
+    {
+        plan.notes.push(format!(
+            "{} before a cut, which refuses until then",
+            behind.line()
+        ));
+    }
 
     let trunks = trunk_positions(repo, entry)?;
     let trunk_tip = repo.resolve_commit(&entry.trunk_ref()).ok();
@@ -3200,8 +3430,9 @@ pub fn render(plan: &Plan) -> String {
     });
     lines.push(
         "  planning by default. `knives release cut [name]` names a new cut of this \
-           composition verbatim; `include`, `drop` and `advance` edit it. Nothing here \
-           ever pushes."
+           composition verbatim; `include`, `drop` and `advance` edit it. A plan pushes \
+           nothing; a cut or an edit never pushes the release branch, and pushes the commit \
+           it writes to the publish remote as a `refs/knives/` ref."
             .to_owned(),
     );
     lines.join("\n")

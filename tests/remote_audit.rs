@@ -650,6 +650,60 @@ fn audit_reports_zombie_drift_and_anonymous_heads() {
 }
 
 #[test]
+fn audit_lists_anonymous_heads_from_the_state_it_read() {
+    // Given: a described anonymous head; the audit started and held at its
+    // first revset query, after it opened the repository; meanwhile a lane
+    // makes a second described anonymous head (INFRA-10245: the cut's drop
+    // check read one state for its keepers and another for its revset, and
+    // the audit's anonymous-head check pairs the same two readings).
+    let lab = Lab::new();
+    lab.jj_work(["new", "main@origin", "-m", "stranded"]);
+    lab.jj_work(["new", "main@origin"]);
+    let home = registry_home(&lab, "");
+    let holding = lab::Holding::new(&lab::on_path("jj"), "*knives_internal_query*");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_knives"));
+    command
+        .args(["--json", "audit", "demo", "--no-github"])
+        .current_dir(&lab.work)
+        .env("KNIVES_CONFIG_HOME", home.path())
+        .env("HOME", lab.temp_path())
+        .env("KNIVES_OWNER", "test-owner");
+    let child = holding.hold(&mut command).unwrap_or_else(|output| {
+        panic!(
+            "the audit ended before its first revset query: {}",
+            lab::text(&output)
+        )
+    });
+    lab.jj_work(["new", "main@origin", "-m", "stranded while the audit runs"]);
+    lab.jj_work(["new", "main@origin"]);
+
+    // When: the audit goes on.
+    let output = holding.release(child);
+
+    // Then: it judges the state it opened: one anonymous head, and no
+    // problem reading a head that state does not hold.
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("audit emits JSON ({error}): {}", lab::text(&output)));
+    let unread = report["problems"]
+        .as_array()
+        .expect("problems")
+        .iter()
+        .any(|problem| {
+            problem
+                .as_str()
+                .is_some_and(|problem| problem.contains("could not read anonymous head"))
+        });
+    assert!(!unread, "{report}");
+    let heads = report["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .filter(|finding| finding["kind"] == "orphan-commit")
+        .count();
+    assert_eq!(heads, 1, "{report}");
+}
+
+#[test]
 fn audit_does_not_treat_a_shared_release_url_as_a_separate_zombie_remote() {
     // Given: release is configured to the same remote as origin, where alpha
     // remains after its local bookmark is deleted.

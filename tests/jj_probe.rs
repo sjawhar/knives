@@ -1,10 +1,12 @@
 //! `probe_landed`: whether a branch's content reached the trunk, ancestry aside.
 //!
 //! A squash merge lands content ancestry cannot see. The probe replays the
-//! branch onto the trunk in scratch commits no operation ever records, writes nothing
-//! to the shared op log, never abandons a commit it did not create, forks and
-//! probes against the configured trunk, and answers the same from many threads
-//! as from one.
+//! branch onto the trunk in scratch commits no operation ever records and no
+//! store of the repository holds, writes nothing to the shared op log, never
+//! abandons a commit it did not create, forks and probes against the
+//! configured trunk, and answers the same from many threads as from one. How
+//! many commits a replay writes is read in its scratch store, by the unit
+//! tests of `replay_range` in `src/jj.rs`.
 
 #![allow(
     clippy::expect_used,
@@ -19,13 +21,12 @@ mod lab;
 use knives::detect::landed::RebaseOutcome;
 use knives::ids::{BookmarkRef, BranchName};
 use knives::jj::{Repo, probe_landed};
-use lab::{Lab, extend_branch, operation_ids};
+use lab::{Lab, extend_branch, operation_ids, repository};
 use std::path::Path;
 use std::process::Command;
 
-/// Every commit object in a colocated checkout's git store, reachable or not.
-/// A probe's replay runs in a transaction it drops, so no operation records
-/// the commits it wrote, but their objects stay: this counts what it replayed.
+/// Every commit object in a colocated checkout's git store, reachable or not:
+/// a probe's replay adds none of them.
 fn stored_commits(checkout: &Path) -> usize {
     let output = Command::new("git")
         .args([
@@ -337,14 +338,7 @@ fn the_probe_never_abandons_a_commit_it_did_not_create() {
 }
 
 #[test]
-fn a_branch_that_conflicts_at_its_first_commit_is_judged_without_replaying_the_rest() {
-    // Replaying a commit onto a conflicted parent carries the parent's conflict
-    // forward with this commit's change added to it, so down a long branch whose
-    // first replay conflicts the unresolved conflict can grow, and the later
-    // replays then cost far more than the first: on a 1,328-commit branch forked
-    // 31,332 commits behind the trunk, a `knives status` that replayed the whole
-    // range was still running when it was killed at 900 s. The first conflict
-    // already decides the verdict, so nothing past it is replayed.
+fn a_long_branch_that_conflicts_at_its_first_commit_reads_conflicted() {
     // Given: upstream adds a file, and a twelve-commit branch writes its own
     // version of it in every commit
     let lab = Lab::new();
@@ -359,12 +353,12 @@ fn a_branch_that_conflicts_at_its_first_commit_is_judged_without_replaying_the_r
     let outcome = probe_landed(&lab.work, &BranchName::new("feat/long"), "main@upstream")
         .expect("probe landed");
 
-    // Then: it conflicts, and only the commit that conflicted was replayed
+    // Then: it conflicts, and the repository's store holds no replay
     assert_eq!(outcome, RebaseOutcome::Conflicted);
     assert_eq!(
-        stored_commits(&lab.work) - before,
-        1,
-        "the probe replayed past the first conflict"
+        stored_commits(&lab.work),
+        before,
+        "the probe wrote its replays to the repository"
     );
 }
 
@@ -384,12 +378,13 @@ fn a_conflict_after_clean_commits_still_conflicts() {
     let outcome = probe_landed(&lab.work, &BranchName::new("feat/late"), "main@upstream")
         .expect("probe landed");
 
-    // Then: the late conflict decides it, and the replay stopped there
+    // Then: the late conflict decides it, and the repository's store holds
+    // no replay
     assert_eq!(outcome, RebaseOutcome::Conflicted);
     assert_eq!(
-        stored_commits(&lab.work) - before,
-        3,
-        "the probe replayed past the conflicting third commit"
+        stored_commits(&lab.work),
+        before,
+        "the probe wrote its replays to the repository"
     );
 }
 
@@ -453,4 +448,75 @@ fn an_empty_commit_at_the_tip_does_not_make_a_branch_read_as_landed() {
 
     // Then: the first replay's content decides it, not the empty last one
     assert_eq!(outcome, RebaseOutcome::CleanNonEmpty);
+}
+
+/// `knives --json status demo --no-github`, which runs the landed probe: the
+/// landed verdict it gives `branch`, if any, and all it said.
+fn status_landed(lab: &Lab, home: &tempfile::TempDir, branch: &str) -> (Option<String>, String) {
+    let output = lab::knives(lab, home, &["--json", "status", "demo", "--no-github"]);
+    let said = lab::text(&output);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("status JSON ({error}): {said}"));
+    let landed = report["branches"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["name"] == branch))
+        .and_then(|row| row["landed"].as_str())
+        .map(str::to_owned);
+    (landed, said)
+}
+
+#[test]
+fn the_landed_probe_of_status_leaves_the_repository_as_it_found_it() {
+    // On 2026-12-29 one `knives status` wrote 701 replayed commits into a
+    // fork's shared store in 88 seconds: a `refs/jj/keep/*` ref, a Git object
+    // and a commit-metadata table file for each, and no operation recorded
+    // any of it. A read writes nothing to the repository it reads.
+    // Given: an open branch, a trunk that moved on, and refs packed as a
+    // repository that has run `git gc` holds them.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.advance_upstream("advance\n");
+    lab::git_output(&lab.work, ["pack-refs", "--all"]);
+    let (home, _consumer) = lab::release_test_home(&lab);
+    let before = repository(&lab.work);
+
+    // When: status runs with the landed probe.
+    let (landed, said) = status_landed(&lab, &home, "feat/alpha");
+
+    // Then: the probe replayed the branch and answered, and the repository
+    // holds every ref, object, metadata file and lock it held before, and no
+    // other.
+    assert_eq!(landed.as_deref(), Some("not-in-trunk"), "{said}");
+    assert_eq!(
+        repository(&lab.work),
+        before,
+        "the landed probe of a status changed the repository it read"
+    );
+}
+
+#[test]
+fn the_landed_probe_of_status_answers_while_a_stale_packed_refs_lock_stands() {
+    // A writer killed while it holds `.git/packed-refs.lock` leaves the lock
+    // behind, as the process that wrote those 701 commits did. A read takes
+    // no ref lock, so it answers while one stands.
+    // Given: an open branch, a trunk that moved on, packed refs, and the
+    // lock a killed writer left.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.advance_upstream("advance\n");
+    lab::git_output(&lab.work, ["pack-refs", "--all"]);
+    let (home, _consumer) = lab::release_test_home(&lab);
+    let lock = lab.work.join(".git/packed-refs.lock");
+    std::fs::write(&lock, "").expect("leave a stale packed-refs lock");
+
+    // When: status runs with the landed probe.
+    let (landed, said) = status_landed(&lab, &home, "feat/alpha");
+
+    // Then: the probe answered, and the lock is the one it found.
+    assert_eq!(
+        landed.as_deref(),
+        Some("not-in-trunk"),
+        "the landed probe of a status needed the packed-refs lock: {said}"
+    );
+    assert!(lock.exists(), "status removed a lock it did not take");
 }

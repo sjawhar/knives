@@ -404,6 +404,29 @@ pub(crate) fn run_release(
         }
         let trunk_name = entry.trunk_ref();
         let trunk = opened.resolve_commit(&trunk_name)?;
+        let tips = opened.bookmark_tips()?;
+        // A fixed branch's local bookmark behind its publish remote's ref of
+        // the name, which a plain `git push` or a fetch moved alone, is a
+        // stale composition: the orphan gate would read the publish remote's
+        // newer commits as dropped work and name `--allow-drop` for them. The
+        // cut refuses before it, naming the move to the publish remote's
+        // commit ([`knives::release_model::local_release_behind`]). A record
+        // with `--at` reads the commit it names, not the bookmark.
+        if at.is_none()
+            && let Some(previous) = previous_release_for_cut(entry, &tips)
+            && let Some(behind) = knives::release_model::local_release_behind(
+                &opened,
+                entry,
+                &tips,
+                (&previous.0, &previous.1),
+            )?
+        {
+            println!(
+                "{repo}: refusing to cut: {} and cut again; nothing was written",
+                behind.line()
+            );
+            return Ok(Exit::Incomplete);
+        }
         // A record moves nothing, so `--at` strands nothing.
         let orphaned = match at {
             Some(_) => None,
@@ -414,7 +437,6 @@ pub(crate) fn run_release(
         {
             return Ok(exit);
         }
-        let tips = opened.bookmark_tips()?;
         // A fixed branch's newest recorded write that its publish remote's
         // commit does not hold, with how this clone's operation log holds
         // it ([`unpushed_newest`]). Where this clone holds it only as
@@ -612,9 +634,10 @@ pub(crate) fn run_release(
                 };
                 match &route {
                     FixedRoute::Historical(_) => (release::CarriedFrom::Recorded, String::new()),
-                    FixedRoute::Ordinary | FixedRoute::Plain(_) => {
-                        (from, announce_unchecked(repo, &in_hand, &standing))
-                    }
+                    FixedRoute::Ordinary | FixedRoute::Plain(_) => (
+                        from,
+                        announce_unchecked(repo, &in_hand, &standing, release::UncheckedWrite::Cut),
+                    ),
                 }
             }
             (None, _) => (release::CarriedFrom::Unledgered, String::new()),
@@ -1137,7 +1160,10 @@ pub(crate) fn run_release(
                 // commit, so it stages no operation: the second pass checks
                 // the commit and every answer again under the lock, and
                 // appends nothing where one changed while the commit's ref
-                // was pushed.
+                // was pushed. Its stage only watches the branch: just before
+                // the record, the landing reads Git's refs once more, and
+                // refuses where the branch or its remote ref moved since
+                // this pass read them ([`knives::jj::Stage::watch`]).
                 let withdrawal_events: Vec<EventDraft> = withdrawals
                     .iter()
                     .zip(&withdrawn)
@@ -1176,9 +1202,11 @@ pub(crate) fn run_release(
                     verdict
                 };
                 if matches!(recording.pass(), Pass::Build) {
+                    let mut stage = knives::jj::Stage::new(path);
+                    stage.watch(&opened, &name);
                     recording.prepare(Prepared {
                         writes: vec![(Namespace::Cuts, published.clone())],
-                        staged: None,
+                        staged: stage.finish(),
                         verdict,
                         report: Vec::new(),
                         carried: None,
@@ -6967,18 +6995,22 @@ fn record_hand_cut(
         .fact("the exit", &cut.exit());
     if matches!(recording.pass(), Pass::Build) {
         // The commit is visible already: the one operation is the name's
-        // local bookmark, where no ref of it exists.
-        let staged = if held.named {
-            None
+        // local bookmark, where no ref of it exists. Where the bookmark names
+        // the commit already, the stage only watches it: just before the
+        // record, the landing reads Git's refs once more, and refuses where
+        // the bookmark or its remote ref moved since this pass read them
+        // ([`knives::jj::Stage::watch`]).
+        let mut stage = knives::jj::Stage::new(&fork.checkout.path);
+        if held.named {
+            stage.watch(opened, name);
         } else {
-            let mut stage = knives::jj::Stage::new(&fork.checkout.path);
             knives::jj::set_bookmark(
                 knives::jj::Writing::Staged(&mut stage),
                 name,
                 commit.as_str(),
             )?;
-            stage.finish()
-        };
+        }
+        let staged = stage.finish();
         recording.prepare(Prepared {
             writes: vec![(Namespace::Cuts, commit.clone())],
             staged,
@@ -7669,9 +7701,10 @@ fn check_orphan_commits_before_cut(
     };
     let keep = release::cut_keepers(opened, entry, &tips, &previous.1)?;
     let orphans = release::orphaned_commits(release::OrphanedCommitInput {
-        repo_path: &fork.checkout.path,
+        repo: opened,
         previous: &previous.1,
         keep: &keep,
+        moved: &[],
         tips: &tips,
         entry,
     })?;

@@ -4,7 +4,7 @@ Read this when the publish remote refuses a write's push, when a release write r
 
 ## When a write's push is refused
 
-Every write a release command records — a cut, a `cut --at` record, a fixed branch's record, `include`, `drop`, `advance`, `rebase` and its drop of landed members, `adopt` — pushes its commit to the publish remote as `refs/knives/{cuts,edits,adopts}/<full commit id>` before it records it. Where the push is refused, the error names the commit, the remote, the ref and git's answer, no event is appended, and every bookmark is where it was before the command.
+Every write a release command records — a cut, a `cut --at` record, a fixed branch's record, `include`, `drop`, `advance`, `rebase` and its drop of landed members, `adopt` — pushes its commit to the publish remote as `refs/knives/{cuts,edits,adopts}/<full commit id>` before it records it. Where the push is refused, the error names the commit, the remote, the ref and git's answer, no event is appended, and the write moved no bookmark (an import of Git's refs before it may have moved a local bookmark that tracks a remote ref Git moved, as jj's own import does).
 
 - Make the remote take the push, then run the same command again; it makes and records the write. Never `adopt` such a write, and never force the ref.
 - A rebase and its drop of landed members are staged and pushed before either event is appended, and land together only after both pushes: a refused push of either moves no bookmark and leaves no commit of the rebase visible, so there is nothing to put back, and the same `knives release rebase` makes both again. A rebase whose step fails before its push (a move the `immutable_heads()` rule refuses, a read jj refuses) writes nothing either, and prints none of the report of the writes it staged.
@@ -20,14 +20,21 @@ Every write a release command records — a cut, a `cut --at` record, a fixed br
   that a tag made then holds under the checkout's `immutable_heads()`, a
   commit the rebase copies that a tag set or deleted then names, or a fixed
   branch's cut that recorded the publish remote's commit before the push and
-  builds a commit of its own after it. It moves no bookmark
-  and appends no event, a withdrawal's included; the other writer's changes
-  stay. The remote keeps that write's ref. The refusal names any event that
+  builds a commit of its own after it. Just before it records, it reads Git's
+  refs once more, and refuses so too where, since its second check, a plain
+  `git push` or a jj command moved a branch its checks read — the branch it
+  writes or records, a dated cut of any series, the trunk or a rebase's
+  target, a member branch, or any branch that keeps a commit from being an
+  orphan — a workspace checked out the commit it records or stepped off
+  work it alone kept, or a `git tag` set, moved or deleted a tag on the
+  history it records. Its write moves
+  no bookmark and appends no event, a withdrawal's included; the other
+  writer's changes stay. The remote keeps that write's ref. The refusal names any event that
   already records its commit; otherwise, after a locked ledger read, it says
   the write is unrecorded. No reader treats the ref alone as a recorded write.
   Run the same command again against the fork as it is now.
 - An error in that second check is no changed fork: the command names the
-  write it pushed, says it moved no bookmark and appended no event, and fails
+  write it pushed, says its write moved no bookmark and appended no event, and fails
   with that error. Read the error before you run the command again.
 - A `cut --at` whose second pass finds that another writer already recorded
   its same name at its same commit returns the normal already-recorded result,

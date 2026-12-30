@@ -855,6 +855,9 @@ fn a_cut_refuses_when_release_like_described_work_lives_only_in_the_release_line
     // The working copy now sits on the hotfix, so the hotfix is `@-`.
     let stacked = lab.revision(lab.work_path(), "@-", "commit_id");
     assert_eq!(stacked.len(), 40, "{stacked:?}");
+    // A workspace's working copy keeps its ancestors, so move it off the
+    // hotfix: no keeper reaches the hotfix.
+    lab.jj_work(["new", "main@origin"]);
     let (home, _consumer) = release_test_home(&lab);
 
     // When: a newer cut is attempted without acknowledgement.

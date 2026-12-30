@@ -570,7 +570,30 @@ fn run_audit(
 /// last write.
 /// `decide` records no write: it pulls the ledger, then takes the lock for
 /// the commit it reads and the one event it appends. A plan and `members`
-/// write nothing and take no lock.
+/// record no write and take no lock, though the import below may record a
+/// jj operation for them, as for every verb.
+///
+/// Every verb reads the release branch from jj's view of the checkout, and
+/// knives reads that view without the import of Git's refs that a plain jj
+/// command makes first: after a plain `git push` of the release branch, the
+/// view still names the old commit, and a cut judged it and refused the
+/// pushed commit as dropped work (INFRA-10245). So every verb first imports
+/// Git's refs ([`knives::jj::import_git_refs`]), before it opens the
+/// repository, with jj's automatic abandonment off, so the import moves
+/// bookmarks and abandons and rewrites no commit. It records an operation
+/// only where Git's refs differ from jj's view, or where jj merges
+/// divergent operations first, as any jj command does. A verb that records
+/// a write imports again under the lock before each of its passes
+/// ([`release_recording::record_in_two_passes`]), so a plain push made
+/// while the lock was let go is in the view its confirming pass judges.
+///
+/// The import of a ref jj has not seen keeps the commit it names under a
+/// `refs/jj/keep/` ref, so a stale `packed-refs.lock` fails it. A plan and
+/// `members` read and write nothing else, so for them a failed import is
+/// no error: they still answer, from the view as jj last imported it, and
+/// name the failed import as one of their problems, so they exit
+/// incomplete and a `--json` reader sees it ([`import_for_a_read`]). Every
+/// other verb writes, and fails there.
 #[allow(
     clippy::too_many_arguments,
     reason = "the fork, the action, the extra consumers, the output format and the cwd binding are independent inputs"
@@ -586,11 +609,24 @@ fn dispatch_release(
     output: Output,
     bound: Bound<'_>,
 ) -> anyhow::Result<Exit> {
+    let stale = if matches!(action, None | Some(ReleaseAction::Members { .. })) {
+        import_for_a_read(fork)
+    } else {
+        knives::jj::import_git_refs(&fork.checkout.path)?;
+        None
+    };
+    let stale = stale.as_deref();
     let _lock = matches!(action, Some(ReleaseAction::Reap))
         .then(|| ForkLock::acquire(&fork.upstream))
         .transpose()?;
     match action {
-        None => run_release(fork, extra_consumers, &ReleaseInvocation::Plan, bound),
+        None => {
+            let exit = run_release(fork, extra_consumers, &ReleaseInvocation::Plan, bound)?;
+            Ok(stale.map_or(exit, |problem| {
+                println!("!! {}", knives::ledger::problem_human_text(problem));
+                exit.worst(Exit::Incomplete)
+            }))
+        }
         Some(ReleaseAction::Cut {
             name,
             allow_drop,
@@ -644,16 +680,19 @@ fn dispatch_release(
             // The parser keeps `--census` apart from REF, `--carries` and
             // `--verify`, so a census request never has a target to lose here.
             match (census, carries.as_deref()) {
-                (true, _) => run_release_census(fork, no_github, output),
+                (true, _) => run_release_census(fork, no_github, (output, stale)),
                 (false, Some(revision)) => run_revision_carries(
                     fork,
                     bound.registry,
                     (revision, reference.as_deref()),
-                    output,
+                    (output, stale),
                 ),
-                (false, None) => {
-                    run_release_members(fork, bound.registry, reference.as_deref(), verify, output)
-                }
+                (false, None) => run_release_members(
+                    fork,
+                    bound.registry,
+                    (reference.as_deref(), verify),
+                    (output, stale),
+                ),
             }
         }
         Some(ReleaseAction::Reap) => run_reap(fork, output, bound),
@@ -712,6 +751,23 @@ fn dispatch_release(
             bound,
         ),
     }
+}
+
+/// Import Git's refs for a release verb that only reads, a plan or
+/// `members`, and return the problem a failed import leaves the read: the
+/// read goes on with jj's view as jj last imported it, since a stale
+/// `packed-refs.lock` refuses the keep ref the import of a new ref writes,
+/// and the read itself takes no ref lock. The problem is raw text; each
+/// report escapes its problems where it prints them.
+fn import_for_a_read(fork: &Fork<'_>) -> Option<String> {
+    knives::jj::import_git_refs(&fork.checkout.path)
+        .err()
+        .map(|error| {
+            format!(
+                "importing Git's refs failed, so this answer reads jj's view as jj last imported \
+                 it, without any ref a plain Git command changed since: {error}"
+            )
+        })
 }
 
 /// The ledger writer for a command acting on `fork`, from the fork the current

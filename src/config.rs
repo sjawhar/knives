@@ -633,6 +633,12 @@ impl RepoEntry {
         std::iter::once(default).chain(also_origin.then_some(PublishRemote::Origin))
     }
 
+    /// The name of the remote that publishes `release`, for a caller
+    /// outside this module ([`Self::publish_remote_for_release`]).
+    pub fn publish_remote_for_release_name(&self, release: &str) -> &'static str {
+        self.publish_remote_for_release(release).as_str()
+    }
+
     pub(crate) fn is_our_dated_cut(&self, reference: &BookmarkRef) -> bool {
         let remote = self.publish_remote_for_release(reference.branch().as_str());
         crate::ids::is_our_dated_cut(reference, remote.as_str())

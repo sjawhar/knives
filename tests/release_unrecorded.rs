@@ -3220,3 +3220,165 @@ fn a_resolution_never_pushed_a_divergent_bookmark_names_is_named_and_not_abandon
         "{out}"
     );
 }
+
+/// The commits the published remedy in `out` tells its cut to take with
+/// `--allow-drop`, in its order; none where it prints the cut without one.
+fn printed_drops(out: &str) -> Vec<String> {
+    let (_, cut) = out
+        .split_once("then cut a new dated name")
+        .unwrap_or_else(|| panic!("no cut step in the remedy: {out}"));
+    let Some(flags) = cut.strip_prefix(" with `") else {
+        return Vec::new();
+    };
+    let (flags, _) = flags
+        .split_once('`')
+        .unwrap_or_else(|| panic!("the cut's flags are not closed: {out}"));
+    flags
+        .split_whitespace()
+        .filter(|word| *word != "--allow-drop")
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The published remedy `adopt` prints in `clone`, taken as it prints it
+/// up to its cut: the name moved back to `written`, `jj new 'trunk()'`
+/// exactly when `on_resolution` (the clone's working copy is on R or on an
+/// empty commit on it), then the cut with the `--allow-drop` flags it
+/// printed. Returns the remedy, those flags' commits and the cut.
+fn remedy_followed_to_its_cut(
+    (lab, home, clone): (&Lab, &tempfile::TempDir, &Path),
+    (written, resolution): (&CommitId, &CommitId),
+    on_resolution: bool,
+) -> (String, Vec<String>, std::process::Output) {
+    let refused = release_in(lab, home, clone, &["adopt", DATED]);
+    let remedy = stdout(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{}", text(&refused));
+    let moved = format!(
+        "move {DATED} to {}, the recorded write the resolution sits on (`jj bookmark set {DATED} \
+         -r {} --allow-backwards`), then if the working copy is on {} or on an empty commit on \
+         it, `jj new 'trunk()'`, then cut a new dated name",
+        written.short(),
+        written.short(),
+        resolution.short()
+    );
+    assert!(remedy.contains(&moved), "{remedy}");
+    let drops = printed_drops(&remedy);
+    lab.jj_at(
+        clone,
+        [
+            "bookmark",
+            "set",
+            DATED,
+            "-r",
+            written.short(),
+            "--allow-backwards",
+        ],
+    );
+    if on_resolution {
+        lab.jj_at(clone, ["new", "trunk()"]);
+    }
+    let mut args = vec!["cut", NEXT];
+    for short in &drops {
+        args.extend(["--allow-drop", short.as_str()]);
+    }
+    let cut = release_in(lab, home, clone, &args);
+    (remedy, drops, cut)
+}
+
+/// (q12, F19) The resolution R made in a fresh clone on the published W,
+/// never pushed, and the clone's working copy then put on R by `jj <put>
+/// R`: `edit` makes R itself the working copy, `new` an empty commit on R.
+/// Adopt prints the published remedy, and its steps are taken as printed up
+/// to the cut, `jj new 'trunk()'` among them, as the working copy is on R or
+/// on an empty commit on it. Asserts that the cut goes through and prints
+/// `--allow-drop: nothing dropped` naming exactly the commits the remedy
+/// listed, which are R alone.
+fn assert_remedy_taken_from_a_working_copy_on_the_resolution(put: &str) {
+    let (lab, home, clone, written, resolution, _) =
+        resolution_never_pushed_in_a_fresh_clone(false);
+    lab.jj_at(&clone, [put, resolution.as_str()]);
+    let (remedy, drops, cut) =
+        remedy_followed_to_its_cut((&lab, &home, &clone), (&written, &resolution), true);
+    let out = stdout(&cut);
+    assert!(
+        matches!(cut.status.code(), Some(0 | 1)),
+        "the remedy's cut, with the `--allow-drop` flags it printed ({drops:?}), did not go \
+         through:\n{}\nthe remedy:\n{remedy}",
+        text(&cut)
+    );
+    assert!(out.contains(&format!("cut {NEXT} as")), "{out}");
+    let nothing = out
+        .lines()
+        .find(|line| line.contains("--allow-drop: nothing dropped"))
+        .unwrap_or_else(|| panic!("no nothing-dropped line: {out}"));
+    assert!(
+        nothing.contains(&format!("the {} commit(s)", drops.len())),
+        "{nothing}"
+    );
+    for short in &drops {
+        assert!(nothing.contains(short.as_str()), "{nothing}");
+    }
+    assert_eq!(drops, [resolution.short()], "{remedy}");
+}
+
+#[test]
+fn the_published_remedy_taken_from_an_empty_working_copy_on_the_resolution_cuts_as_it_promises() {
+    assert_remedy_taken_from_a_working_copy_on_the_resolution("new");
+}
+
+#[test]
+fn the_published_remedy_taken_from_the_resolution_as_the_working_copy_cuts_as_it_promises() {
+    assert_remedy_taken_from_a_working_copy_on_the_resolution("edit");
+}
+
+#[test]
+fn the_published_remedy_keeps_another_workspaces_empty_working_copy_on_the_resolution() {
+    // Given (q12, F19, control): the resolution R made in a fresh clone on
+    // the published W, never pushed; the clone's working copy on the trunk,
+    // and a second workspace of the clone whose working copy is an empty
+    // commit on R, which the remedy's steps in the clone do not move.
+    let (lab, home, clone, written, resolution, _) =
+        resolution_never_pushed_in_a_fresh_clone(false);
+    let other = lab.temp_path().join("two-other");
+    let other = other.to_str().expect("utf-8 path");
+    lab.jj_at(
+        &clone,
+        [
+            "workspace",
+            "add",
+            "--name",
+            "other",
+            "-r",
+            resolution.as_str(),
+            other,
+        ],
+    );
+
+    // When: adopt prints the published remedy in the clone, and its steps
+    // are taken there as printed up to the cut: the clone's working copy is
+    // not on R, so no `jj new 'trunk()'`.
+    let (remedy, drops, cut) =
+        remedy_followed_to_its_cut((&lab, &home, &clone), (&written, &resolution), false);
+
+    // Then: the other workspace's working copy keeps R, so the remedy
+    // names no drop and stops before any abandon of R, and the cut goes
+    // through without `--allow-drop`.
+    assert!(drops.is_empty(), "{remedy}");
+    assert!(
+        remedy.contains(&format!(
+            "{} is not to be abandoned, as",
+            resolution.short()
+        )),
+        "{remedy}"
+    );
+    assert!(
+        matches!(cut.status.code(), Some(0 | 1)),
+        "the remedy's cut did not go through:\n{}\nthe remedy:\n{remedy}",
+        text(&cut)
+    );
+    assert!(
+        stdout(&cut).contains(&format!("cut {NEXT} as")),
+        "{}",
+        text(&cut)
+    );
+}

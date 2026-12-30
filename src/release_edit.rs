@@ -673,13 +673,14 @@ fn refuse_unrecorded(
 /// against its recorded writes, a name the ledger records no write of
 /// included ([`release::unchecked_line`]), and give the mark the write's
 /// ledger event ends with ([`release::unchecked_suffix`]): nothing for any
-/// other release.
+/// other release. `writer` is the write that says so.
 pub(crate) fn announce_unchecked(
     repo: &RepoName,
     release: &release::InHand<'_>,
     standing: &release::InHandWrite,
+    writer: release::UncheckedWrite,
 ) -> String {
-    if let Some(line) = release::unchecked_line(release.name, release.commit, standing) {
+    if let Some(line) = release::unchecked_line(release.name, release.commit, standing, writer) {
         println!("{repo}: {line}");
     }
     release::unchecked_suffix(standing)
@@ -720,7 +721,12 @@ pub(crate) fn refuse_edit_in_hand(
         println!("{repo}: {refusal}");
         return Ok(Err(Exit::Incomplete));
     }
-    Ok(Ok(announce_unchecked(repo, in_hand, &standing)))
+    Ok(Ok(announce_unchecked(
+        repo,
+        in_hand,
+        &standing,
+        release::UncheckedWrite::Edit,
+    )))
 }
 
 /// Refuse, saying what the plan could not answer, a write from a plan with

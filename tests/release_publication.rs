@@ -227,7 +227,7 @@ fn a_cut_whose_push_is_refused_records_nothing_and_records_the_cut_once_the_push
         format!("the write {commit} was not published to origin"),
         format!("`git push origin refs/knives/cuts/{commit}:refs/knives/cuts/{commit}`"),
         REFUSED_BY_HOOK.to_owned(),
-        "no event was appended, and every bookmark is where it was before this command".to_owned(),
+        "no event was appended, and the write moved no bookmark".to_owned(),
     ] {
         assert!(out.contains(&expected), "{expected}\n{out}");
     }
@@ -276,7 +276,7 @@ fn knives_refs(repository: &Path) -> String {
 
 /// What a refusal of a publish remote that pushes to another repository
 /// says it left.
-const LEFT: &str = "no event was appended, and every bookmark is where it was before this command";
+const LEFT: &str = "no event was appended, and the write moved no bookmark";
 
 #[test]
 fn a_cut_whose_push_url_names_another_repository_is_refused_and_pushes_nothing() {
@@ -599,7 +599,7 @@ fn a_rebase_whose_push_is_refused_moves_no_bookmark_and_keeps_another_operation(
         "was not published to origin",
         "refs/knives/edits/",
         REFUSED_BY_HOOK,
-        "no event was appended, and every bookmark is where it was before this command",
+        "no event was appended, and the write moved no bookmark",
     ] {
         assert!(out.contains(expected), "{expected}\n{out}");
     }
@@ -707,7 +707,7 @@ fn a_rebase_whose_push_is_refused_past_a_merge_operation_moves_no_bookmark() {
     );
     assert_eq!(entries(&home).len(), recorded, "{out}");
     assert!(
-        out.contains("no event was appended, and every bookmark is where it was"),
+        out.contains("no event was appended, and the write moved no bookmark"),
         "{out}"
     );
     assert!(!out.contains("put back"), "{out}");
@@ -789,6 +789,247 @@ fn an_include_whose_release_another_writer_moves_during_its_push_moves_nothing_a
         Some(&written.to_string())
     );
     assert!(release_parents(&lab, RELEASE).contains(&commit_at(&lab, "feat/gamma")));
+}
+
+#[test]
+fn a_named_push_of_the_release_made_after_the_confirming_pass_read_refuses_the_include() {
+    // A verb reads Git's refs at the import that starts its confirming pass.
+    // A plain push of the release branch made after that import, by name,
+    // published the old commit while the include replaced it and recorded
+    // the new one: the edit's check of what its publish remote holds never
+    // saw the push (INFRA-10245). The landing reads Git's refs once more,
+    // just before it commits, and refuses a remote ref of a release it
+    // writes that moved since the pass read it.
+    // Given: a fork released on the fixed branch `integration`, whose
+    // recorded cut A the publish remote does not hold; a new branch beta;
+    // and a jj that, right after the third `jj git import`, pushes
+    // `integration` to origin by name: knives imports once before the verb
+    // and once under the lock before each pass, so the push lands after the
+    // confirming pass read the repository.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let home = lab::fixed_home(&lab, "integration");
+    let cut = knives_release(&lab, &home, &["cut"]);
+    assert!(cut.status.success(), "{}", text(&cut));
+    let a = commit_at(&lab, "integration");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let events = entries(&home);
+    let (_shim, path, pushed) =
+        lab::jj_that_acts_after_imports(&lab, 3, "git push -q origin integration");
+
+    // When: beta is included.
+    let output = lab::release_command(
+        &lab,
+        &home,
+        lab::ReleaseOutput::Text,
+        &["include", "feat/beta"],
+    )
+    .env("PATH", path)
+    .output()
+    .expect("run knives release include");
+
+    // Then: the push ran and published A; the include refused, naming the
+    // remote ref that moved; the branch is still A; and no event was
+    // appended.
+    let out = text(&output);
+    assert!(pushed.exists(), "the push did not run: {out}");
+    assert_eq!(
+        git_output(
+            &lab.temp_origin(),
+            ["rev-parse", "--verify", "refs/heads/integration"]
+        ),
+        a.as_str()
+    );
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(out.contains("integration@origin"), "{out}");
+    assert!(out.contains("the fork changed while"), "{out}");
+    assert_eq!(commit_at(&lab, "integration"), a, "{out}");
+    assert_eq!(entries(&home), events, "{out}");
+}
+
+#[test]
+fn a_member_advanced_after_the_confirming_pass_read_refuses_the_include() {
+    // An include reads each member branch where it is, and records the
+    // commit it includes as a parent. A plain `git push` of that branch made
+    // after the confirming pass's import went unseen: the include recorded
+    // the older commit and left the newer one's work out (INFRA-10245
+    // review). The landing compares each branch the write's checks read with
+    // what it named at the stage's base.
+    // Given: a recorded cut of alpha, a new branch beta, and a `jj` that,
+    // right after the third `jj git import`, adds a commit to beta and
+    // pushes it: knives imports once before the verb, once under the lock
+    // before each pass, and once as the write lands.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    let (home, _consumer) = home_after_first_cut(&lab);
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    lab.push_branch("feat/beta");
+    let beta = commit_at(&lab, "feat/beta");
+    let events = entries(&home);
+    let later = lab::git_output(
+        lab.work_path(),
+        [
+            "commit-tree",
+            &format!("{}^{{tree}}", beta.as_str()),
+            "-p",
+            beta.as_str(),
+            "-m",
+            "beta, advanced by hand later",
+        ],
+    );
+    let (_shim, path, pushed) = lab::jj_that_acts_after_imports(
+        &lab,
+        3,
+        &format!("git push -q origin {later}:refs/heads/feat/beta"),
+    );
+
+    // When: beta is included.
+    let output = lab::release_command(
+        &lab,
+        &home,
+        lab::ReleaseOutput::Text,
+        &["include", "feat/beta"],
+    )
+    .env("PATH", path)
+    .output()
+    .expect("run knives release include");
+
+    // Then: the push ran; the include refused, naming the member branch, and
+    // appended no event.
+    let out = text(&output);
+    assert!(pushed.exists(), "the push did not run: {out}");
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(out.contains("feat/beta"), "{out}");
+    assert!(out.contains("the fork changed while"), "{out}");
+    assert_eq!(entries(&home), events, "{out}");
+}
+
+#[test]
+fn a_target_on_a_remote_advanced_after_the_confirming_pass_read_refuses_the_rebase() {
+    // The target a rebase reads is one branch on one remote, which need not
+    // be the trunk. The landing compared the branch name through the fork's
+    // own rule, which reads the trunk and no other upstream branch, so a
+    // fast-forward of an explicit target went unseen and the rebase recorded
+    // a release built on the commit it had read (INFRA-10245 review).
+    // Given: a recorded cut of alpha and beta; upstream's own branch `next`;
+    // and a `jj` that, just before the fourth `jj git import`, fetches
+    // upstream, where `next` has moved on.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = home_after_first_cut(&lab);
+    lab.upstream_branch("next", "next.txt", "next\n");
+    let before = commit_at(&lab, "next@upstream");
+    let events = entries(&home);
+    let (_shim, path, fetched) =
+        lab::jj_that_acts_before_import(&lab, 4, "jj git fetch --remote upstream");
+    lab.advance_upstream_branch_unfetched("next", "a later branch advance\n");
+
+    // When: the release is rebased onto that branch.
+    let output = lab::release_command(
+        &lab,
+        &home,
+        lab::ReleaseOutput::Text,
+        &["rebase", "next@upstream", "--no-drop"],
+    )
+    .env("PATH", path)
+    .output()
+    .expect("run knives release rebase");
+
+    // Then: the fetch ran and the branch moved; the rebase refused, naming
+    // the target, and appended no event.
+    let out = text(&output);
+    assert!(fetched.exists(), "the fetch did not run: {out}");
+    assert_ne!(commit_at(&lab, "next@upstream"), before, "{out}");
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(out.contains("next@upstream"), "{out}");
+    assert!(out.contains("the fork changed while"), "{out}");
+    assert_eq!(entries(&home), events, "{out}");
+}
+
+#[test]
+fn a_branch_of_the_targets_name_made_on_another_remote_refuses_no_rebase() {
+    // The target is one branch on one remote. A branch of that name made on
+    // another remote is another branch, which the rebase never read, so it
+    // must refuse nothing (INFRA-10245 review).
+    // Given: a recorded cut of alpha and beta; upstream's own branch `next`;
+    // and a `jj` that, just before the fourth `jj git import`, makes a
+    // branch of that name on origin.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = home_after_first_cut(&lab);
+    lab.upstream_branch("next", "next.txt", "next\n");
+    // The target's own commit: one the rebase reads and never rewrites, so
+    // a branch naming it makes nothing the rebase moves immutable.
+    let unrelated = commit_at(&lab, "next@upstream");
+    let events = entries(&home).len();
+    let (_shim, path, pushed) = lab::jj_that_acts_before_import(
+        &lab,
+        4,
+        &format!(
+            "git push -q origin {}:refs/heads/next && jj git fetch --remote origin",
+            unrelated.as_str()
+        ),
+    );
+
+    // When: the release is rebased onto upstream's branch.
+    let output = lab::release_command(
+        &lab,
+        &home,
+        lab::ReleaseOutput::Text,
+        &["rebase", "next@upstream", "--no-drop"],
+    )
+    .env("PATH", path)
+    .output()
+    .expect("run knives release rebase");
+
+    // Then: the push ran, and the rebase went ahead with one event.
+    let out = text(&output);
+    assert!(pushed.exists(), "the push did not run: {out}");
+    assert_eq!(output.status.code(), Some(0), "{out}");
+    assert_eq!(entries(&home).len(), events + 1, "{out}");
+}
+
+#[test]
+fn a_target_advanced_after_the_confirming_pass_read_refuses_the_rebase() {
+    // A rebase moves the release onto the commit its target names. A plain
+    // `git push` of that target made after the confirming pass's import went
+    // unseen: the rebase moved the release onto the older commit and
+    // recorded it (INFRA-10245 review). The landing reads the target again.
+    // Given: a recorded cut of alpha and beta; and a `jj` that, right after
+    // the third `jj git import`, advances upstream's trunk and fetches it.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = home_after_first_cut(&lab);
+    lab.advance_upstream("upstream advance\n");
+    let before = commit_at(&lab, "main@upstream");
+    let events = entries(&home);
+    let (_shim, path, pushed) =
+        lab::jj_that_acts_before_import(&lab, 4, "jj git fetch --remote upstream");
+    lab.advance_upstream_unfetched("a later upstream advance\n");
+
+    // When: the release is rebased onto the trunk.
+    let output = lab::release_command(
+        &lab,
+        &home,
+        lab::ReleaseOutput::Text,
+        &["rebase", "main@upstream"],
+    )
+    .env("PATH", path)
+    .output()
+    .expect("run knives release rebase");
+
+    // Then: the fetch ran and the trunk moved; the rebase refused, naming
+    // the target, and appended no event.
+    let out = text(&output);
+    assert!(pushed.exists(), "the fetch did not run: {out}");
+    assert_ne!(commit_at(&lab, "main@upstream"), before, "{out}");
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(out.contains("main@upstream"), "{out}");
+    assert!(out.contains("the fork changed while"), "{out}");
+    assert_eq!(entries(&home), events, "{out}");
 }
 
 #[test]

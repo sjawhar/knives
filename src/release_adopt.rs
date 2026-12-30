@@ -1688,10 +1688,19 @@ fn adopt(
     // The first pass stages the rewrite, where there is one; the commit it
     // records, the held commit or the staged copy, is pushed between the
     // passes. The second reads that commit from the first and writes none.
+    // Either stage watches the release: just before the record, the landing
+    // reads Git's refs once more, and refuses where the release's bookmark
+    // or its remote ref moved since this pass read them, as where a stage
+    // that writes nothing lands ([`knives::jj::Stage::watch`]).
     let (recorded, staged) = match (recording.pass(), &rewrite) {
-        (Pass::Build, None) => (Cow::Borrowed(&held.commit), None),
+        (Pass::Build, None) => {
+            let mut stage = knives::jj::Stage::new(&fork.checkout.path);
+            stage.watch(&held.opened, &held.name);
+            (Cow::Borrowed(&held.commit), stage.finish())
+        }
         (Pass::Build, Some(lines)) => {
             let mut stage = knives::jj::Stage::new(&fork.checkout.path);
+            stage.watch(&held.opened, &held.name);
             match write_parent_lines(fork, held, (lines, &mut stage))? {
                 Some(written) => (Cow::Owned(written), stage.finish()),
                 None => return Ok(Exit::Incomplete),

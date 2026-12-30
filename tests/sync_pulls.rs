@@ -522,3 +522,43 @@ fn sync_records_each_consecutive_advance() {
         "was: {entries:?}"
     );
 }
+
+#[test]
+fn sync_keeps_work_whose_only_remote_branch_the_remote_deleted() {
+    // jj's fetch, with its default `git.abandon-unreachable-commits`,
+    // abandons a commit that only a remote branch named once the remote
+    // deletes that branch, before any knives gate can judge the work
+    // (INFRA-10245). Given: C, a commit another clone pushed as
+    // `scratch-gone`, which this checkout fetched and holds only as
+    // `scratch-gone@origin`; then the remote deletes the branch.
+    let lab = lab::Lab::new();
+    let (home, _consumer) = lab::release_test_home(&lab);
+    lab.foreign_origin_branch("main@origin", "scratch-gone", "gone\n");
+    lab.jj_work(["git", "fetch", "--remote", "origin"]);
+    let c = lab::commit_at(&lab, "scratch-gone@origin");
+    lab::git_output(
+        &lab.temp_origin(),
+        ["update-ref", "-d", "refs/heads/scratch-gone"],
+    );
+
+    // When: sync fetches every remote.
+    let output = lab::knives(&lab, &home, &["--text", "sync", "--no-github", "demo"]);
+    let said = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Then: the fetch took the deletion, and C is still visible.
+    assert!(output.status.success(), "{said}");
+    let repo = knives::jj::Repo::open(&lab.work).expect("open the work checkout");
+    assert!(
+        repo.resolve_commit("scratch-gone@origin").is_err(),
+        "fixture: the fetch takes the remote's deletion: {said}"
+    );
+    assert!(
+        repo.is_visible(&c).expect("visibility answerable"),
+        "the fetch of a sync hid {}, work whose only remote branch the remote deleted: {said}",
+        c.short()
+    );
+}

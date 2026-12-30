@@ -72,6 +72,24 @@ automatically: an active process can hold the lock with no open file descriptor.
 An interrupted packed-ref rewrite can also leave `packed-refs.new`. If a retry names that file,
 check that the repository is still idle before removing it. Do not remove `packed-refs` itself.
 
+A release verb that records a write writes one fixed commit to the repository's commit store under
+the fork's lock before each of its two passes reads anything. A store that takes no commit write,
+such as one where a killed Git or Jujutsu process left `packed-refs.lock`, fails the command there,
+with the error its first real write would give, not after minutes of reading. The replays of a
+read write nothing to the repository: the landed probe of `knives status`, and `knives release
+members --carries` and `--census`, replay commits in a scratch Git store under the system's
+temporary directory, which borrows the repository's objects and is removed when the command ends
+(a killed command leaves it there, named `knives-replay-*`). They add no ref, object,
+commit-metadata file or lock file, and they answer while a stale lock stands. (Before it reads,
+every `knives release` verb imports the Git refs jj has not seen; see
+[Release workflow](#release-workflow).) A cut or an edit builds the candidate it audits in such a
+store too, and so does each check of a fix by hand (the fresh merge it is measured against, and its
+replay onto what is checked), and so does a landing of staged writes, for the merge it checks
+first and each preview of a release's retention. Of the verb's commits, the repository gains only
+the store probe and the commits the verb writes to record. A write that a later check refuses
+keeps what it wrote: the write it published, under its `refs/knives/` ref, so the same command can
+run again, and its drafts, under jj's `refs/jj/keep/` refs.
+
 ## What it remembers
 
 Local state is computed on demand. Forge discovery uses
@@ -154,9 +172,9 @@ record, a fixed branch's record of its publish remote's commit, `include`,
 `adopt`; a withdrawal names no new commit and publishes nothing.
 A remote that already holds the ref at that commit is a success. A failed ref
 write or a refused push records nothing: the error names the commit, the
-remote, the ref and git's answer, and every bookmark is where it was before the
-command, as the commit is published before its bookmark moves, so the same
-command runs again once the remote takes the push. A publish remote whose push
+remote, the ref and git's answer, and the write moved no bookmark, as the commit
+is published before its bookmark moves, so the same command runs again once the
+remote takes the push. A publish remote whose push
 URL, as git expands it, names another repository than its fetch URL is refused
 the same way before anything is pushed, naming the remote, its fetch URL and
 each push URL, since no clone that fetches from it would find the write there.
@@ -170,7 +188,11 @@ during the push, it exits `3`, names what changed, moves no bookmark and
 appends no event, and the same command can run again. An error in taking the
 lock again or in that second check, which no change of the fork explains,
 fails the command with that error, after a line that names the write it pushed
-and says that it moved no bookmark and appended no event. A `cut --at` whose same
+and says that its write moved no bookmark and appended no event. Each of these
+speaks of the write: the import of Git's refs before each pass, and the
+landing's last one, move a local bookmark that tracks a remote ref a plain `git
+push` or a fetch moved, as jj's own import does, and Git's own branch follows
+at your next jj command, which exports. A `cut --at` whose same
 name and commit another writer already recorded returns its normal
 already-recorded result, without a duplicate event. An existing local ref at
 another commit or a symbolic ref, including a dangling one, is not replaced.
@@ -860,11 +882,64 @@ rewrite that stands for it (a successor in jj's operation log, or a commit with 
 ancestor and, against a release, the release holds every line of the rewrite's own change too, as
 above, else `conflicted` or `NOT carried`.
 
-Before cutting, the orphan gate looks for commits that only the previous release or its descendants reach. These keep a commit: a local bookmark, a bookmark of `origin` or of the publish remote (tracked or not), each target of such a bookmark that is conflicted, a parent of the previous release, and the upstream trunk. A bookmark with a release name keeps nothing. On a fork with a fixed release branch, a release name is that branch's name alone. On any other fork, it is a name that starts with `release/`. A bookmark of `upstream` other than the upstream trunk, or of any other remote, keeps nothing either, because its owner can delete it. When a commit that nothing keeps would be stranded, the cut refuses (exit `3`) and lists each such commit ID. Pass `--allow-drop <commit>` for each of them when dropping it is intentional. The published remedy lists the commits that a cut would drop through the same keepers.
+Before cutting, the orphan gate looks for commits that only the previous release or its descendants reach. These keep a commit: a local bookmark, a bookmark of `origin` or of the publish remote (tracked or not), each target of such a bookmark that is conflicted, a parent of the previous release, the upstream trunk, and the working copy of every workspace. A bookmark with a release name keeps nothing. On a fork with a fixed release branch, a release name is that branch's name alone. On any other fork, it is a name that starts with `release/`. A bookmark of `upstream` other than the upstream trunk, or of any other remote, keeps nothing either, because its owner can delete it. A remote branch does not follow a rewrite made in this clone, such as the rebase `jj git fetch` makes of a branch whose parent another clone rewrote: where a bookmark that keeps work names a commit this clone has hidden, each visible successor of that commit by rewrite history keeps it too: a visible commit of the same change whose rewrite history, as this clone's operation log records it, includes the hidden commit. A visible commit that only has the same change id, such as a divergent version that no rewrite of the hidden commit made, keeps nothing. When a commit that nothing keeps would be stranded, the cut refuses (exit `3`) and lists each such commit ID. Pass `--allow-drop <commit>` for each of them when dropping it is intentional. The published remedy lists the commits that a cut would drop through the same keepers.
 
 The orphan check gives jj its keeper and dated-release commit lists in a temporary jj config file,
 as a revset alias, never as a command-line argument: Linux refuses any one argument longer than
-131,072 bytes, and a list of a few thousand commit IDs is longer.
+131,072 bytes, and a list of a few thousand commit IDs is longer. jj evaluates that revset at the
+operation the cut read its keepers from (`--at-operation`), so a commit that another lane makes or
+imports while the cut runs is judged by the next cut, never against keepers that predate it.
+
+Every `knives release` verb first imports Git's refs into jj's view of the checkout (`jj git
+import`), and a verb that records a write imports them again under the fork's lock before each of
+its two passes reads the repository. knives reads jj's view without the import that a plain jj
+command makes first in a colocated checkout, so after a plain `git push` of the release branch the
+view still named the old commit, and a cut judged that commit; and a plain `git push` made while a
+cut pushed its write was not in the view its confirming pass judged. The fork's lock does not fence
+Git, so a write's landing imports once more, just before it is recorded, and refuses (exit `3`, its
+write moved and appended nothing) when a remote ref of a branch the write moves, makes or writes
+moved since the confirming pass read it: a plain `git push origin integration` made then could
+publish the commit the write replaces. It refuses so too when, since then, a release of the series
+moved or appeared, here or on a remote, as a record takes a name that sorts after every other
+release; when a workspace checked out a commit the write records, or stepped off a commit no other
+workspace holds, which its working copy kept from being an orphan; or when a tag that publishes the
+history the write records was set, moved or deleted, as a `git tag` on the commit a `cut NAME --at`
+records makes the record wait for the push of the name. It refuses so too when any branch the
+write's checks read moved: a member branch, which gives the commit a write records; any branch that
+keeps a commit from being an orphan, which is every branch but a release name here or on `origin`
+(and on the publish remote where the fork publishes releases to one of its own); the trunk, which
+every member is measured from and a rebase moves onto; and a dated cut of any series of the fork,
+on the remote that publishes that series. A tag on a commit outside the history the write records,
+the deletion of a local tag whose fetched copy still names the commit, a release name on a remote
+that does not publish it, a keeper that appeared while the write ran, and another writer who makes
+the very name and commit the write makes refuse nothing. A write that moves no
+bookmark, as a fixed branch's record of its publish remote's commit, a `cut --at` whose bookmark
+names the commit already, or an `adopt` that rewrites no parent line, checks its branch so too. A
+push made between that last import and the record, or one of a branch no check reads, is judged by
+the next verb. The import runs with jj's
+automatic abandonment off (`git.abandon-unreachable-commits=false`): it moves bookmarks to Git's
+refs and adds the commits those refs name, and it abandons and rewrites nothing. A commit whose
+only branch a plain `git push` deleted or force-moved stays visible, so the
+orphan gate still refuses a cut that would strand it. It also runs with `--ignore-immutable`, so a
+tag set with Git on a working copy does not make jj start a new empty commit on top of it (jj's
+default `immutable_heads()` holds every tag): no workspace's working copy is moved. Your next jj
+command that snapshots still does that, as jj does for every immutable working copy. The import
+records a jj operation where Git's refs and jj's view differ; jj may also record an operation that
+merges divergent operations, as any jj command does. The import of a ref jj has not seen keeps its
+commit under a `refs/jj/keep/` ref, so a stale `packed-refs.lock` fails it. A plan and `knives
+release members` (every mode) then still answer, from jj's view as jj last imported it, and name the
+failed import as a problem: they exit `3`; `members` with `--json` puts it in `problems`, and the
+plan, which prints text only, prints it as a `!!` line. Every other verb fails there. `knives
+status`, `knives repos` and `knives consumers` do not import: they are reports, and read jj's view
+as it is. `knives start` and `knives sync` fetch first.
+
+On a fork with a fixed release branch, a cut refuses (exit `3`, nothing written) before its orphan
+gate when the branch's local bookmark is behind the publish remote's ref of the same name, as after
+a plain `git push` or a `jj git fetch` moved that ref while it was not tracked: the cut would carry
+the old composition and read the publish remote's newer commits as dropped work. The refusal names
+both commits and the `jj bookmark set <branch> -r <commit>` that puts the bookmark on the publish
+remote's commit, and the plan says the same as a note. A local bookmark ahead of or beside its
+publish remote is the composition in hand, and a cut carries it.
 
 `--allow-drop DROP` lets a cut or record go without the one drop that DROP names, and only that one; repeat it for each. DROP is a commit, by at least its first 12 characters (a member the gate names as a drop, one that an edit left out and no member of the release being checked holds, or that the commit's history does not hold, a commit the orphan gate names, or the newest recorded write where this repository does not hold it, or, on a fixed release branch's plain cut, holds it only as another clone's write that it never kept visible and the publish remote does not hold, below), or a file of a fix by hand, by its path for every adopt that lacks it there or as `ADOPT:PATH` for one adopt. A drop that no DROP names still refuses, and a DROP that names no drop refuses the write (exit `3`, nothing written). Each refusal ends with `  name each drop: --allow-drop …`, giving the flag of every drop it lists.
 
