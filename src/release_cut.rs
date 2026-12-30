@@ -1510,6 +1510,49 @@ pub(crate) fn run_release(
             )?
         };
         release::append_supersession_losses(&mut loss_references, &check.lost);
+        // With `--expect`, what the cut found is compared with the approved
+        // packet, and a refusal's findings are reported, from the candidate
+        // this pass built ([`expected_packet`]): before the first pass
+        // stages it, as the stage stores objects and an operation, and in
+        // the second pass with the parents that pass reads. The candidate is
+        // the cut but for its message, which no comparison reads, and the
+        // commit, which a cut that builds it does not compare.
+        let probe = candidate.facts();
+        let probing = CompletedCut {
+            name: &name,
+            request: &request,
+            created: &probe.commit,
+            carriers: &[],
+            audit: &audit,
+            scheme: &scheme,
+            held: gate.held(),
+            check: &check,
+            stated_drop: orphaned.as_ref(),
+            lost: &[],
+            loss: allow_drop.loss(),
+            kept_members: &kept,
+            loss_references: &loss_references,
+            unions: &unions,
+            unchecked: &unchecked,
+            composition: None,
+            plain: None,
+            historical: None,
+            unread_drops: &[],
+            inherited_predecessor: in_hand_reading
+                .as_ref()
+                .and_then(|reading| reading.inherited_predecessor.as_ref()),
+            new_base: None,
+        };
+        let probe_event = cut_event(entry, &opened, &probing, &probe)?;
+        let expected = match expected_packet(
+            (fork, &opened, matches!(recording.pass(), Pass::Build)),
+            &allow_drop,
+            (&probing, &probe, &probe_event),
+            true,
+        )? {
+            Ok(expected) => expected,
+            Err(exit) => return Ok(exit),
+        };
         // The first pass stages the rebuilt cut and its name, which no head
         // shows; the second reads the staged write's facts and builds no
         // second write: its checks compare the content they read with the
@@ -1550,44 +1593,10 @@ pub(crate) fn run_release(
         };
         let created = written.commit.clone();
         let completed = CompletedCut {
-            name: &name,
-            request: &request,
             created: &created,
-            carriers: &[],
-            audit: &audit,
-            scheme: &scheme,
-            held: gate.held(),
-            check: &check,
-            stated_drop: orphaned.as_ref(),
-            lost: &[],
-            loss: allow_drop.loss(),
-            kept_members: &kept,
-            loss_references: &loss_references,
-            unions: &unions,
-            unchecked: &unchecked,
-            composition: None,
-            plain: None,
-            historical: None,
-            unread_drops: &[],
-            inherited_predecessor: in_hand_reading
-                .as_ref()
-                .and_then(|reading| reading.inherited_predecessor.as_ref()),
-            new_base: None,
+            ..probing
         };
         let event = cut_event(entry, &opened, &completed, &written)?;
-        // With `--expect`, what the cut found is compared with the approved
-        // packet before its root ref is made: the stage holds objects that
-        // no head, op head or ref shows ([`knives::jj::Stage`]), and again
-        // in the second pass ([`expected_packet`]).
-        let expected = match expected_packet(
-            (fork, &opened, matches!(recording.pass(), Pass::Build)),
-            &allow_drop,
-            (&completed, &written, &event),
-            true,
-        )? {
-            Ok(expected) => expected,
-            Err(exit) => return Ok(exit),
-        };
         let verdict = Verdict::default()
             .write(&checked)
             .fact("the previous release", &previous)
@@ -6501,8 +6510,9 @@ fn event_members<'c>(
 /// Read the approved packet at `file`, which `--expect` names, and bound
 /// `allow_drop`'s `--allow-loss` by it ([`AllowDrop::expecting`]); the
 /// cut is of `name`. A packet that is unreadable ([`ApprovedPacket::read`])
-/// refuses the cut: exit 3, before it reads anything else, so nothing is
-/// written.
+/// refuses the cut: exit 3, before the cut itself reads the fork, so nothing
+/// is written; only the checks every `release` command makes before it
+/// starts, such as that each release series' base resolves, come first.
 fn expecting(
     repo: &RepoName,
     name: &str,
@@ -6625,15 +6635,18 @@ fn with_expected(verdict: Verdict, expected: Option<&str>) -> Verdict {
 /// What `cut`, whose event is `event`, found, as the event records it, for
 /// the comparison with the approved packet ([`Found`]): its release and
 /// commit; every member the event records ([`EventDraft::evidence`] after
-/// the commit), each named as the event's text names its members
-/// ([`event_members`]), and each it keeps beyond them, a kept or an
-/// unverified member, by [`release::parent_sources`], or by its short id
-/// where this repository cannot read it, which the first pass (`building`)
-/// says on stderr, one line for each such member, so a reader knows that
-/// name is no recorded one; its carriers; the record it is
-/// read against, the first it was held against; and each line it records
-/// as lost, from every check that found one, in the event's order
-/// ([`lost_event_text`]).
+/// the commit), each once and by its full id, as an earlier record may
+/// hold one by a short id or twice, and each named as the event's text
+/// names its members ([`event_members`]), and each it keeps beyond them, a
+/// kept or an unverified member, by [`release::parent_sources`]; its
+/// carriers; the record it is read against, the first it was held
+/// against; and each line it records as lost, from every check that found
+/// one, in the event's order ([`lost_event_text`]), its member under the
+/// name the composition gives it, the member's recorded name, not the
+/// label a refusal prints. A member named by its short id, one this
+/// repository cannot read or one no branch or trunk holds, is said on
+/// stderr in the first pass (`building`), one line for each, so a reader
+/// knows that name is no recorded one.
 fn found_cut<'c>(
     (fork, opened, building): (&Fork<'_>, &knives::jj::Repo, bool),
     cut: &'c CompletedCut<'_>,
@@ -6642,15 +6655,44 @@ fn found_cut<'c>(
 ) -> anyhow::Result<Found<'c>> {
     let entry = fork.entry;
     let named = event_members(entry, opened, cut, written)?;
-    let mut members = Vec::with_capacity(event.evidence.len().saturating_sub(1));
+    let mut members: Vec<(String, CommitId)> =
+        Vec::with_capacity(event.evidence.len().saturating_sub(1));
     for sha in event.evidence.iter().skip(1) {
-        let commit = CommitId::new(sha.as_str());
-        let name = if let Some((name, _)) = named.iter().find(|(_, member)| *member == commit) {
+        let (name, commit) = if let Ok(commit) = opened.resolve_commit(sha) {
+            let name = if let Some((name, _)) = named.iter().find(|(_, member)| *member == commit) {
+                name.clone()
+            } else {
+                member_name(fork, opened, cut.scheme, &commit)?
+            };
+            (name, commit)
+        } else {
+            let commit = CommitId::new(sha.as_str());
+            (commit.short().to_owned(), commit)
+        };
+        if members.iter().any(|(_, known)| *known == commit) {
+            continue;
+        }
+        if building && name == commit.short() {
+            short_member_line(fork, opened, &commit);
+        }
+        members.push((name, commit));
+    }
+    let mut losses = Vec::new();
+    for member in cut.lost.iter().chain(&cut.check.lost) {
+        let commit = opened
+            .resolve_commit(member.member.commit.as_str())
+            .unwrap_or_else(|_| member.member.commit.clone());
+        let name = if let Some((name, _)) = members.iter().find(|(_, known)| *known == commit) {
             name.clone()
         } else {
-            kept_member_name((fork, opened, building), cut.scheme, &commit)
+            member_name(fork, opened, cut.scheme, &commit)?
         };
-        members.push((name, commit));
+        losses.extend(
+            member
+                .lines
+                .iter()
+                .map(|line| Loss::found(member, (name.clone(), commit.clone()), line)),
+        );
     }
     Ok(Found {
         release: cut.name,
@@ -6661,46 +6703,41 @@ fn found_cut<'c>(
         read_against: cut
             .held
             .map(|held| release::ListingReference::of(held.first.recorded())),
-        losses: cut
-            .lost
-            .iter()
-            .chain(&cut.check.lost)
-            .flat_map(|member| {
-                member
-                    .lines
-                    .iter()
-                    .map(move |line| Loss::found(member, line))
-            })
-            .collect(),
+        losses,
     })
 }
 
-/// The name of `commit`, a member a cut's event keeps beyond the members its
-/// text names ([`found_cut`]): by [`release::parent_sources`], or its short
-/// id where this repository cannot read it, which the first pass
-/// (`building`) says on stderr, so a reader knows that name is no recorded
-/// one.
-fn kept_member_name(
-    (fork, opened, building): (&Fork<'_>, &knives::jj::Repo, bool),
+/// The recorded name of `commit`, a member of a cut, as the event's text
+/// names a member ([`release::parent_sources`]): the branch or the trunk
+/// that holds it, else its short id.
+fn member_name(
+    fork: &Fork<'_>,
+    opened: &knives::jj::Repo,
     scheme: &ReleaseScheme,
     commit: &CommitId,
-) -> String {
-    let read = release::parent_sources(opened, fork.entry, scheme, std::slice::from_ref(commit))
-        .ok()
-        .and_then(|mut named| named.pop());
-    if let Some((name, _)) = read {
-        return name;
-    }
-    if building {
-        eprintln!(
-            "{}: the cut event records the member {}, which this repository cannot read, so its \
-             name here is its short id {}",
-            fork.name,
-            commit.as_str(),
-            commit.short()
-        );
-    }
-    commit.short().to_owned()
+) -> anyhow::Result<String> {
+    Ok(
+        release::parent_sources(opened, fork.entry, scheme, std::slice::from_ref(commit))?
+            .pop()
+            .map_or_else(|| commit.short().to_owned(), |(name, _)| name),
+    )
+}
+
+/// Say on stderr that `commit`, a member of a cut's findings ([`found_cut`]),
+/// is named by its short id, and why: this repository cannot read it, or no
+/// branch and no trunk holds it, so it has no recorded name.
+fn short_member_line(fork: &Fork<'_>, opened: &knives::jj::Repo, commit: &CommitId) {
+    let why = if opened.resolve_commit(commit.as_str()).is_ok() {
+        "which no branch and no trunk holds"
+    } else {
+        "which this repository cannot read"
+    };
+    eprintln!(
+        "{}: the cut event records the member {}, {why}, so its name here is its short id {}",
+        fork.name,
+        commit.as_str(),
+        commit.short()
+    );
 }
 
 /// The recorded members a fixed branch's cut or record keeps in its event

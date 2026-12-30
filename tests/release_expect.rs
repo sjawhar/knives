@@ -114,7 +114,7 @@ impl FixedLab {
             .iter()
             .map(|(line, text)| {
                 loss(
-                    &member_value(&format!("feat/alpha@{}", self.alpha.short()), &self.alpha),
+                    &member_value("feat/alpha", &self.alpha),
                     &w0,
                     ("alpha.txt", "added", Some(*line), Some(text)),
                     Some(&self.published),
@@ -793,7 +793,7 @@ impl NewBaseLab {
             .iter()
             .map(|(line, text)| {
                 loss(
-                    &member_value(&format!("feat/line@{}", self.line.short()), &self.line),
+                    &member_value("feat/line", &self.line),
                     &Value::Null,
                     ("line.txt", "added", Some(*line), Some(text)),
                     Some(&fixture.published),
@@ -1379,6 +1379,12 @@ fn a_refusal_for_losses_with_json_reports_them_as_a_packet_that_lacks_only_its_a
     expected["composition"]["members"] = members.clone();
     expected["approved_by"] = Value::Null;
     assert_eq!(report, expected, "{out}");
+    for loss in report["losses"].as_array().expect("the report's losses") {
+        assert_eq!(
+            loss["member"]["name"], "feat/alpha",
+            "a loss's member has its recorded name, not the label `name@short id`: {out}"
+        );
+    }
 
     // When: the raw report is the packet, from the same initial state.
     let raw = fixture.cut_expecting(&report);
@@ -1421,4 +1427,184 @@ fn a_refusal_for_losses_with_json_reports_them_as_a_packet_that_lacks_only_its_a
     evidence.sort();
     assert_eq!(member_commits(members), evidence, "{event:?}\n{out}");
     assert!(event.text.contains("unverified: "), "{event:?}");
+}
+
+/// `home`'s one ledger entry with its evidence changed by `change`.
+fn edit_evidence(home: &tempfile::TempDir, change: impl FnOnce(&mut Vec<String>)) {
+    let ledger = lab::ledger_path(home.path());
+    let entries: Vec<PathBuf> = std::fs::read_dir(&ledger)
+        .expect("read the ledger")
+        .map(|entry| entry.expect("a ledger entry").path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "md"))
+        .collect();
+    assert_eq!(entries.len(), 1, "fixture: one ledger entry: {entries:?}");
+    let text = std::fs::read_to_string(&entries[0]).expect("read the entry");
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("evidence = "))
+        .expect("the entry's evidence");
+    let mut evidence: Vec<String> =
+        serde_json::from_str(&line["evidence = ".len()..]).expect("the evidence, a list");
+    change(&mut evidence);
+    let changed = format!(
+        "evidence = {}",
+        serde_json::to_string(&evidence).expect("the evidence")
+    );
+    std::fs::write(&entries[0], text.replacen(line, &changed, 1)).expect("write the entry");
+}
+
+#[test]
+fn a_report_names_each_member_once_by_its_full_id_and_says_each_named_by_its_short_id() {
+    // Given: the record the cut is read against holds `feat/alpha`, which
+    // the cut keeps, by a short id and again by its full id; and no
+    // branch holds `feat/alpha` any more.
+    let fixture = two_lost_lines();
+    let alpha = fixture.alpha.as_str().to_owned();
+    edit_evidence(&fixture.home, |evidence| {
+        let full = evidence.pop().expect("the evidence's last member");
+        assert_eq!(full, alpha, "fixture: feat/alpha is W0's last member");
+        evidence.push(full[..12].to_owned());
+        evidence.push(full);
+    });
+    fixture.lab.jj_work(["bookmark", "delete", "feat/alpha"]);
+    let before = ledger_entries(&fixture.home).len();
+
+    // When: the cut runs with `--json` and no `--allow-loss`.
+    let refused = lab::release_command(
+        &fixture.lab,
+        &fixture.home,
+        lab::ReleaseOutput::Json,
+        &["cut"],
+    )
+    .output()
+    .expect("run knives --json release cut");
+
+    // Then: the report names `feat/alpha` once, by its full id and its
+    // short id as its name, in `members` and in each loss, and says on
+    // standard error, once, that no branch holds it.
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(fixture.wrote_nothing(before), "{out}");
+    let report: Value = serde_json::from_slice(&refused.stdout)
+        .unwrap_or_else(|error| panic!("one JSON object on standard output: {error}\n{out}"));
+    let short = fixture.alpha.short();
+    let mut want = vec![
+        member_value("feat/beta", &fixture.beta),
+        member_value(short, &fixture.alpha),
+    ];
+    want.sort_by_key(ToString::to_string);
+    let mut named = report["composition"]["members"]
+        .as_array()
+        .expect("the report's members")
+        .clone();
+    named.sort_by_key(ToString::to_string);
+    assert_eq!(named, want, "each member once, by its full id: {out}");
+    for loss in report["losses"].as_array().expect("the report's losses") {
+        assert_eq!(loss["member"], member_value(short, &fixture.alpha), "{out}");
+    }
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    let line = format!(
+        "demo: the cut event records the member {}, which no branch and no trunk holds, so its \
+         name here is its short id {short}",
+        fixture.alpha.as_str()
+    );
+    assert_eq!(stderr.matches(&line).count(), 1, "{out}");
+
+    // When: the report with only `approved_by` filled in is the packet.
+    let mut approved = report;
+    approved["approved_by"] = approval();
+    let recorded = fixture.cut_expecting(&approved);
+
+    // Then: it matches and records; with findings (exit 1), as the
+    // changed record leaves the composition unchecked.
+    let out = both(&recorded);
+    assert_eq!(recorded.status.code(), Some(1), "{out}");
+    assert!(
+        out.contains("--expect: what the cut found is exactly the approved packet"),
+        "{out}"
+    );
+    assert!(records(&fixture.home, &fixture.published), "{out}");
+}
+
+/// The Git objects and the stored jj operations of `lab`'s checkout.
+fn stored(lab: &Lab) -> (Vec<String>, Vec<String>) {
+    let objects = lab::git_output(
+        lab.work_path(),
+        [
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check=%(objectname)",
+        ],
+    );
+    let mut operations: Vec<String> =
+        std::fs::read_dir(lab.work_path().join(".jj/repo/op_store/operations"))
+            .expect("read the stored operations")
+            .map(|entry| {
+                entry
+                    .expect("a stored operation")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+    operations.sort();
+    (objects.lines().map(str::to_owned).collect(), operations)
+}
+
+#[test]
+fn a_refused_cut_that_builds_its_commit_stores_no_operation_and_stages_nothing() {
+    // Given: a cut that builds its commit and loses a line.
+    let fixture = dated_lab();
+    let (objects, operations) = stored(&fixture.lab);
+    assert!(!operations.is_empty(), "fixture: jj stores operations here");
+
+    // When: the cut refuses for the loss with neither `--allow-loss` nor
+    // `--json`, as it always did.
+    let plain = knives_release(&fixture.lab, &fixture.home, &["cut", "release/2026-08-05"]);
+    assert_eq!(plain.status.code(), Some(3), "{}", both(&plain));
+    let (after_plain, unchanged) = stored(&fixture.lab);
+    assert_eq!(unchanged, operations, "{}", both(&plain));
+    let plain_added = after_plain.len() - objects.len();
+
+    // When: it refuses for the loss with `--json`, which reports it; and
+    // with a packet whose composition is not the cut's.
+    let reported = lab::release_command(
+        &fixture.lab,
+        &fixture.home,
+        lab::ReleaseOutput::Json,
+        &["cut", "release/2026-08-05"],
+    )
+    .output()
+    .expect("run knives --json release cut");
+    let (after_report, after_report_operations) = stored(&fixture.lab);
+    let mismatch = fixture.cut(&fixture.packet(&fixture.old));
+    let (after_mismatch, after_mismatch_operations) = stored(&fixture.lab);
+
+    // Then: each refuses and stores no jj operation, and adds no more Git
+    // objects than the refusal that knives always made: the candidate its
+    // checks build, never a staged cut.
+    assert_eq!(reported.status.code(), Some(3), "{}", both(&reported));
+    serde_json::from_slice::<Value>(&reported.stdout)
+        .unwrap_or_else(|error| panic!("the report: {error}\n{}", both(&reported)));
+    assert_eq!(after_report_operations, operations, "{}", both(&reported));
+    assert!(
+        after_report.len() - after_plain.len() <= plain_added,
+        "the report run added {} objects, the plain refusal {plain_added}: {}",
+        after_report.len() - after_plain.len(),
+        both(&reported)
+    );
+    assert_eq!(mismatch.status.code(), Some(3), "{}", both(&mismatch));
+    assert!(
+        both(&mismatch).contains("what it found is not the approved packet"),
+        "{}",
+        both(&mismatch)
+    );
+    assert_eq!(after_mismatch_operations, operations, "{}", both(&mismatch));
+    assert!(
+        after_mismatch.len() - after_report.len() <= plain_added,
+        "the mismatch added {} objects, the plain refusal {plain_added}: {}",
+        after_mismatch.len() - after_report.len(),
+        both(&mismatch)
+    );
+    assert!(!fixture.cut_exists(), "{}", both(&mismatch));
 }

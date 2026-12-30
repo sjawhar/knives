@@ -150,10 +150,18 @@ pub(crate) struct Loss {
 }
 
 impl Loss {
-    /// The finding `line` of `member`, as knives holds it.
-    pub(crate) fn found(member: &LostMember, line: &LostLine) -> Self {
+    /// The finding `line` of `member`, as knives holds it, the member being
+    /// `(name, commit)`: its recorded name, the name the cut's composition
+    /// gives that commit ([`Found::members`]), never the label a refusal
+    /// prints it with (`name@short id`), and its full id, where a record
+    /// may hold it by a short one.
+    pub(crate) fn found(
+        member: &LostMember,
+        (name, commit): (String, CommitId),
+        line: &LostLine,
+    ) -> Self {
         Self {
-            member: (member.member.name.clone(), member.member.commit.clone()),
+            member: (name, commit),
             listing_write: member.reference.clone(),
             path: line.lost.path.clone(),
             kind: line.lost.kind,
@@ -426,6 +434,9 @@ impl ApprovedPacket {
         let bytes = std::fs::read(path).map_err(|error| problem_human_text(&error.to_string()))?;
         let text =
             std::str::from_utf8(&bytes).map_err(|error| format!("it is not UTF-8: {error}"))?;
+        let value: serde_json::Value =
+            serde_json::from_str(text).map_err(|error| problem_human_text(&error.to_string()))?;
+        objects_where_the_form_has_objects(&value, "", false)?;
         let form: PacketForm =
             serde_json::from_str(text).map_err(|error| problem_human_text(&error.to_string()))?;
         Self::checked(form, inline_human_text(&path.display().to_string()))
@@ -457,6 +468,13 @@ impl ApprovedPacket {
                     .to_owned(),
             );
         };
+        if approved_by.approver.trim().is_empty() || approved_by.approval.trim().is_empty() {
+            return Err(
+                "its approved_by names no approver or no approval: each must hold more \
+                 than whitespace"
+                    .to_owned(),
+            );
+        }
         let commit = form
             .release
             .commit
@@ -743,6 +761,57 @@ fn at_least_one(field: &str, value: u32) -> Result<u32, String> {
     }
 }
 
+/// Refuse `value`, the packet's JSON at `at` (empty at the top), where an
+/// array stands for an object: serde reads a struct from an array too, by
+/// position, so a packet of arrays would pass as a packet of objects. The
+/// top is an object; an array stands only where the form has a list
+/// (`lists`): `losses`, `composition.members` and `composition.carriers`,
+/// and each of their entries is an object. Any other value is left to the
+/// form ([`PacketForm`]).
+fn objects_where_the_form_has_objects(
+    value: &serde_json::Value,
+    at: &str,
+    lists: bool,
+) -> Result<(), String> {
+    use serde_json::Value;
+    match value {
+        Value::Array(entries) if lists => {
+            for (index, entry) in entries.iter().enumerate() {
+                let place = format!("{at}[{index}]");
+                if !entry.is_object() {
+                    return Err(format!(
+                        "a value of the wrong type: {place} is no JSON object"
+                    ));
+                }
+                objects_where_the_form_has_objects(entry, &place, false)?;
+            }
+            Ok(())
+        }
+        Value::Array(_) => Err(if at.is_empty() {
+            "it is not one JSON object: it is an array".to_owned()
+        } else {
+            format!("a value of the wrong type: {at} is a JSON array, where the form has an object")
+        }),
+        Value::Object(fields) => {
+            for (key, field) in fields {
+                let place = if at.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{at}.{key}")
+                };
+                let list = matches!(
+                    place.as_str(),
+                    "losses" | "composition.members" | "composition.carriers"
+                );
+                objects_where_the_form_has_objects(field, &place, list)?;
+            }
+            Ok(())
+        }
+        _ if at.is_empty() => Err("it is not one JSON object".to_owned()),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ApprovedPacket, Found, Loss, findings_report};
@@ -824,7 +893,10 @@ mod tests {
             losses: member
                 .lines
                 .iter()
-                .map(|line| Loss::found(member, line))
+                .map(|line| {
+                    let named = (member.member.name.clone(), member.member.commit.clone());
+                    Loss::found(member, named, line)
+                })
                 .collect(),
         }
     }
@@ -955,6 +1027,84 @@ mod tests {
             );
             std::fs::write(&path, text).expect("write the packet");
             assert!(ApprovedPacket::read(&path).is_err(), "{written} was read");
+        }
+    }
+
+    /// A valid packet's text, `approved_by` being `approval`.
+    fn packet_text(approval: &str) -> String {
+        format!(
+            r#"{{"release":{{"name":"r","commit":null}},
+            "composition":{{"members":[{{"name":"m","commit":"{MEMBER}"}}],
+            "carriers":[{{"commit":"{W0}"}}],"read_against":null}},
+            "losses":[{{"member":{{"name":"m","commit":"{MEMBER}"}},"listing_write":null,
+            "path":"p","kind":"file","line":null,"text":null,"lost_in":null,"fix":null,
+            "multiplicity":1}}],
+            "approved_by":{approval}}}"#
+        )
+    }
+
+    /// `text` read as a packet from a file.
+    fn read_text(text: &str) -> Result<ApprovedPacket, String> {
+        let dir = tempfile::tempdir().expect("a directory for the packet");
+        let path = dir.path().join("packet.json");
+        std::fs::write(&path, text).expect("write the packet");
+        ApprovedPacket::read(&path)
+    }
+
+    #[test]
+    fn an_array_where_the_form_has_an_object_is_unreadable() {
+        let valid = packet_text(r#"{"approver":"a","approval":"b"}"#);
+        assert!(read_text(&valid).is_ok(), "the control packet is read");
+        let arrays = [
+            (
+                "the top",
+                r#"[{"name":"r","commit":null},{},[],null]"#.to_owned(),
+            ),
+            (
+                "release",
+                valid.replace(r#"{"name":"r","commit":null}"#, r#"["r",null]"#),
+            ),
+            (
+                "approved_by",
+                valid.replace(r#"{"approver":"a","approval":"b"}"#, r#"["a","b"]"#),
+            ),
+            (
+                "a loss's member",
+                valid.replace(
+                    &format!(r#""member":{{"name":"m","commit":"{MEMBER}"}}"#),
+                    &format!(r#""member":["m","{MEMBER}"]"#),
+                ),
+            ),
+            (
+                "a carrier",
+                valid.replace(&format!(r#"{{"commit":"{W0}"}}"#), &format!(r#"["{W0}"]"#)),
+            ),
+        ];
+        for (place, text) in arrays {
+            assert_ne!(text, valid, "{place}: the array replaced an object");
+            let read = read_text(&text);
+            assert!(
+                read.as_ref().is_err_and(|reason| reason.contains("JSON")),
+                "{place}: an array for an object was read: {:?}",
+                read.map(|_| ())
+            );
+        }
+    }
+
+    #[test]
+    fn an_approval_with_no_approver_or_no_link_is_unreadable() {
+        for approval in [
+            r#"{"approver":"","approval":"b"}"#,
+            r#"{"approver":"a","approval":""}"#,
+            r#"{"approver":" ","approval":"\t"}"#,
+        ] {
+            let read = read_text(&packet_text(approval));
+            assert!(
+                read.as_ref()
+                    .is_err_and(|reason| reason.contains("no approver or no approval")),
+                "{approval} was read: {:?}",
+                read.map(|_| ())
+            );
         }
     }
 }
