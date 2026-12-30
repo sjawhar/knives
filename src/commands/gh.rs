@@ -16,6 +16,8 @@ use crate::ledger::{inline_human_text, problem_human_text};
 
 mod api_response;
 mod call_log;
+mod debug_trace;
+mod receipt_auth;
 mod receipt_text;
 
 const DEFAULT_HOST: &str = "github.com";
@@ -148,6 +150,9 @@ fn run_gh(args: &[String], call: &call_log::Call) -> anyhow::Result<i32> {
     };
     let renew = renew.as_deref();
     let capture = call.records().then(|| api_capture(args)).flatten();
+    if call.trace(capture.is_some()) == debug_trace::Mode::Strip {
+        gh.env("GH_DEBUG", "api");
+    }
     let Some((subcommand, _)) = capture.is_none().then(|| pr_subcommand(args)).flatten() else {
         if matches!(capture, Some(ApiCapture::AddInclude)) {
             gh.args(["api", "--include"]).args(args.iter().skip(1));
@@ -409,16 +414,18 @@ const STDERR_LINE_KEPT: usize = 8 * 1024;
 const STDERR_STATUS_KEPT: usize = 512;
 
 /// Copies gh's `stderr` through to ours, each piece as it arrives, so a prompt
-/// without a newline shows at once, and reads each line of it: `call`'s record
-/// keeps a rate refusal the line names. True when a line says GitHub found no
-/// node ([`is_unresolved_node`]). Reads to the end even when our own stderr is
+/// without a newline shows at once, and reads each line of gh's own output:
+/// `call`'s record keeps a rate refusal the line names. gh's trace, when
+/// knives asked for it, is held back and read for GitHub's answer
+/// ([`debug_trace`]). True when a line says GitHub found no node
+/// ([`is_unresolved_node`]). Reads to the end even when our own stderr is
 /// gone, so gh never blocks on a full pipe.
 fn relay_stderr(mut stderr: std::process::ChildStderr, call: &call_log::Call) -> bool {
     use std::io::Write as _;
     let mut buffer = [0_u8; 8192];
-    let mut line = Vec::new();
-    let mut suffix = Vec::new();
     let mut unresolved = false;
+    let mut trace = debug_trace::Filter::new(call.trace_mode());
+    let mut relayed = Vec::new();
     let mut read_line = |text: &[u8], end: &[u8]| {
         unresolved = unresolved || is_unresolved_node(text);
         call.saw_stderr_line(text, end);
@@ -430,25 +437,18 @@ fn relay_stderr(mut stderr: std::process::ChildStderr, call: &call_log::Call) ->
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         };
-        let chunk = buffer.get(..read).unwrap_or_default();
-        let _ = std::io::stderr().write_all(chunk);
-        for part in chunk.split_inclusive(|byte| *byte == b'\n') {
-            let complete = part.ends_with(b"\n");
-            let text = part.strip_suffix(b"\n").unwrap_or(part);
-            let kept = text.len().min(STDERR_LINE_KEPT - line.len());
-            line.extend_from_slice(text.get(..kept).unwrap_or_default());
-            suffix.extend_from_slice(text);
-            suffix.drain(..suffix.len().saturating_sub(STDERR_STATUS_KEPT));
-            if complete {
-                read_line(&line, &suffix);
-                line.clear();
-                suffix.clear();
-            }
-        }
+        trace.feed(
+            buffer.get(..read).unwrap_or_default(),
+            &mut relayed,
+            &mut read_line,
+        );
+        let _ = std::io::stderr().write_all(&relayed);
+        relayed.clear();
+        call.saw_trace(trace.take_traced());
     }
-    if !line.is_empty() {
-        read_line(&line, &suffix);
-    }
+    trace.finish(&mut relayed, &mut read_line);
+    let _ = std::io::stderr().write_all(&relayed);
+    call.saw_trace(trace.take_traced());
     unresolved
 }
 
@@ -854,8 +854,9 @@ pub(crate) fn has_positional_target(subcommand: &str, args: &[String]) -> bool {
 /// The first positional after the subcommand at index `at`, skipping flags and
 /// the values of the flags that take one, or the first word after `--`.
 fn positional_after(args: &[String], at: usize) -> Option<&str> {
-    let flags = before_terminator(args);
-    let subcommand = flags.get(at)?.as_str();
+    let value_flags = command_value_flags(args);
+    let flags = before_terminator_with_values(args, &value_flags);
+    flags.get(at)?;
     let mut previous_was_value_flag = false;
     for argument in flags.iter().skip(at + 1) {
         if std::mem::take(&mut previous_was_value_flag) {
@@ -864,14 +865,56 @@ fn positional_after(args: &[String], at: usize) -> Option<&str> {
         if !argument.starts_with('-') {
             return Some(argument);
         }
-        previous_was_value_flag = takes_value(argument)
-            || matches!(
-                (subcommand, argument.as_str()),
-                ("checks", "-i") | ("edit", "-m" | "-p") | (_, "--json" | "-t" | "--template")
-            );
+        previous_was_value_flag = flag_takes_next_value(&value_flags, argument);
     }
     // Words after `--` are positionals.
     args.get(flags.len() + 1).map(String::as_str)
+}
+
+const OUTPUT_VALUE_FLAGS: &[&str] = &["--json", "-t", "--template"];
+
+fn command_value_flags(args: &[String]) -> impl Iterator<Item = &'static str> + Clone {
+    let (group, _, subcommand) = command_words(args).unwrap_or_default();
+    let output_flags: &[&str] = match (group, subcommand) {
+        ("", _) | ("repo", "edit") => &[],
+        ("workflow", "run") => &["-t", "--template"],
+        ("auth", "status") => &["--json", "--template"],
+        _ => OUTPUT_VALUE_FLAGS,
+    };
+    let extra: &[&str] = match (group, subcommand) {
+        ("api", _) => API_VALUE_FLAGS,
+        ("search", _) => SEARCH_VALUE_FLAGS,
+        ("repo", name) => repo_value_flags(name).unwrap_or_default(),
+        ("pr", "checks") => &["-i"],
+        ("pr", "list" | "ls") => &["-a", "-l", "-s", "--app", "--state"],
+        ("issue", "list" | "ls") => &[
+            "-a",
+            "-l",
+            "-m",
+            "-s",
+            "--app",
+            "--mentions",
+            "--state",
+            "--type",
+        ],
+        ("issue", "develop") => &["-n", "--name", "--branch-repo"],
+        ("pr" | "issue", "create") => &["-a", "-l", "-m", "-p", "-r"],
+        ("pr" | "issue", "edit") => &[
+            "-m",
+            "--add-assignee",
+            "--remove-assignee",
+            "--add-label",
+            "--remove-label",
+            "--add-project",
+            "--remove-project",
+            "--add-reviewer",
+            "--remove-reviewer",
+        ],
+        ("pr" | "issue", "close" | "reopen") => &["-c", "-r", "--comment"],
+        ("pr", "diff") => &["-e", "--exclude"],
+        _ => &[],
+    };
+    VALUE_FLAGS.iter().chain(output_flags).chain(extra).copied()
 }
 
 /// The command group and subcommand a call names, with the subcommand's index:
@@ -881,12 +924,21 @@ fn positional_after(args: &[String], at: usize) -> Option<&str> {
 fn command_words(args: &[String]) -> Option<(&str, usize, &str)> {
     let mut group = None;
     let mut previous_was_value_flag = false;
-    for (index, argument) in before_terminator(args).iter().enumerate() {
+    // Discover the command using only flags whose value rules we already know.
+    for (index, argument) in args.iter().enumerate() {
         if std::mem::take(&mut previous_was_value_flag) {
             continue;
         }
+        if argument == "--" {
+            break;
+        }
         if argument.starts_with('-') {
-            previous_was_value_flag = takes_value(argument);
+            let output_flags: &[&str] = match group {
+                Some("pr" | "issue") => OUTPUT_VALUE_FLAGS,
+                _ => &[],
+            };
+            previous_was_value_flag =
+                flag_takes_next_value(&VALUE_FLAGS.iter().chain(output_flags).copied(), argument);
             continue;
         }
         let Some(group) = group else {
@@ -903,9 +955,22 @@ fn command_words(args: &[String]) -> Option<(&str, usize, &str)> {
 
 /// Whether the caller already supplied `--head` (shim lines 332-339).
 pub(crate) fn has_head_flag(args: &[String]) -> bool {
-    before_terminator(args)
-        .iter()
-        .any(|argument| argument == "--head" || argument.starts_with("--head="))
+    let value_flags = command_value_flags(args);
+    let mut arguments = args.iter();
+    while let Some(argument) = arguments.next() {
+        if argument == "--" {
+            break;
+        }
+        if let Some((flag, attached)) = value_flag(&value_flags, argument) {
+            if flag == "--head" {
+                return true;
+            }
+            if attached.is_none() {
+                arguments.next();
+            }
+        }
+    }
+    false
 }
 
 /// Inserts `bookmark` directly after the first `subcommand` (shim lines 388-403).
@@ -978,29 +1043,41 @@ pub(crate) struct ForgeReceipt {
 }
 
 impl ForgeReceipt {
-    pub(crate) fn start(args: &[&str]) -> Self {
+    pub(crate) fn start(repo: &Path, args: &[&str]) -> Self {
         let direct = call_log::agent_context()
             && first_executable_gh(|_| true).is_some_and(|gh| shim_marker(&gh) == Some(false));
         Self {
             api: matches!(args, ["api", ..]),
-            direct: direct.then(|| call_log::Call::start_direct(args)),
+            direct: direct.then(|| call_log::Call::start_direct(repo, args)),
         }
     }
 
+    /// Asks gh for its trace when this call keeps a record and reads one.
+    pub(crate) fn prepare(&self, gh: &mut Command) {
+        if self
+            .direct
+            .as_ref()
+            .is_some_and(|call| call.trace(self.api) == debug_trace::Mode::Strip)
+        {
+            gh.env("GH_DEBUG", "api");
+        }
+    }
+
+    /// Records the call from gh's output, and leaves `output.stderr` as gh
+    /// writes it without the trace [`ForgeReceipt::prepare`] asked for.
     pub(crate) fn finish(self, output: &mut std::process::Output) {
         let head = self
             .api
             .then(|| api_response::strip_head(&mut output.stdout))
             .flatten();
         if let Some(call) = self.direct {
-            for line in output.stderr.split(|byte| *byte == b'\n') {
-                let end = line.len().min(STDERR_LINE_KEPT);
-                let tail = line.len().saturating_sub(STDERR_STATUS_KEPT);
-                call.saw_stderr_line(
-                    line.get(..end).unwrap_or_default(),
-                    line.get(tail..).unwrap_or_default(),
-                );
-            }
+            let mut trace = debug_trace::Filter::new(call.trace_mode());
+            let mut stderr = Vec::with_capacity(output.stderr.len());
+            let mut read_line = |text: &[u8], end: &[u8]| call.saw_stderr_line(text, end);
+            trace.feed(&output.stderr, &mut stderr, &mut read_line);
+            trace.finish(&mut stderr, &mut read_line);
+            output.stderr = stderr;
+            call.saw_trace(trace.into_traced());
             if let Some(head) = head {
                 call.saw_response(head, &output.stdout, output.stdout.len());
             }
@@ -1508,10 +1585,8 @@ pub(crate) fn owner_from_api_args(args: &[String]) -> Option<Named> {
 /// Flags that take their value as the next argument when written without `=`,
 /// in every gh command that has them. gh (pflag) reads that next argument as the
 /// value even when it is `--`. Only flags that take a value in every gh command
-/// that has them are listed: a flag that is boolean somewhere (`-c`, `-r`, `-m`,
-/// `-p`, `-i`, `-l`, `-t`, `--json`, `--template`, `--status`, `--user`,
-/// `--comment`) would swallow a real terminator there. `has_positional_target`
-/// adds the PR subcommands' own readings of those.
+/// that has them are listed. `command_value_flags` adds flags whose value
+/// rules depend on the command, such as `-l` and `--json`.
 const VALUE_FLAGS: &[&str] = &[
     "-R",
     "--repo",
@@ -1575,12 +1650,23 @@ fn takes_value(flag: &str) -> bool {
 /// without `=` is that flag's value, not a terminator: `--body -- -R acme/x`
 /// still targets acme/x.
 fn before_terminator(args: &[String]) -> &[String] {
+    before_terminator_with_values(args, &command_value_flags(args))
+}
+
+fn before_terminator_with_values<'args>(
+    args: &'args [String],
+    value_flags: &(impl Iterator<Item = &'static str> + Clone),
+) -> &'args [String] {
     let mut index = 0;
     while let Some(argument) = args.get(index) {
         if argument == "--" {
             return args.get(..index).unwrap_or(args);
         }
-        index += if takes_value(argument) { 2 } else { 1 };
+        index += if flag_takes_next_value(value_flags, argument) {
+            2
+        } else {
+            1
+        };
     }
     args
 }
@@ -1831,55 +1917,64 @@ fn repo_subcommand_target(args: &[String], subcommand: &RepoSubcommand<'_>) -> O
 /// first value-taking letter is its last. A value letter inside the cluster
 /// takes the rest of it as its value (`-bmain`), as pflag reads it.
 fn leaves_value_to_next(value_flags: &[&str], argument: &str) -> bool {
-    if value_flags.contains(&argument) {
-        return true;
-    }
-    let Some(letters) = argument
-        .strip_prefix('-')
-        .filter(|letters| !letters.starts_with('-'))
-    else {
-        return false;
-    };
-    letters
-        .char_indices()
-        .map(|(index, letter)| {
-            (
-                index + letter.len_utf8(),
-                &letters[index..index + letter.len_utf8()],
-            )
-        })
-        .find(|(_, letter)| {
-            value_flags
-                .iter()
-                .any(|flag| flag.strip_prefix('-') == Some(*letter))
-        })
-        .is_some_and(|(end, _)| end == letters.len())
+    flag_takes_next_value(&value_flags.iter().copied(), argument)
 }
 
-/// The value of the first explicit repository flag (shim lines 137-150), as
-/// [`Named::repository`] reads it.
+fn flag_takes_next_value<'a>(
+    value_flags: &(impl Iterator<Item = &'a str> + Clone),
+    argument: &str,
+) -> bool {
+    value_flag(value_flags, argument).is_some_and(|(_, attached)| attached.is_none())
+}
+
+/// Identifies the flag that takes a value and the remainder attached to it.
+fn value_flag<'flag, 'arg>(
+    value_flags: &(impl Iterator<Item = &'flag str> + Clone),
+    argument: &'arg str,
+) -> Option<(&'flag str, Option<&'arg str>)> {
+    if argument.starts_with("--") {
+        let (name, value) = argument
+            .split_once('=')
+            .map_or((argument, None), |(name, value)| (name, Some(value)));
+        let flag = value_flags.clone().find(|flag| *flag == name)?;
+        return Some((flag, value));
+    }
+    let letters = argument.strip_prefix('-')?;
+    letters
+        .char_indices()
+        .take_while(|(_, letter)| *letter != '=')
+        .find_map(|(start, letter)| {
+            let end = start + letter.len_utf8();
+            let name = letters.get(start..end)?;
+            let flag = value_flags
+                .clone()
+                // A buried R can be part of an unrecognized shorthand's value.
+                .find(|flag| flag.strip_prefix('-') == Some(name) && (start == 0 || name != "R"))?;
+            let rest = letters.get(end..)?;
+            let attached = (!rest.is_empty()).then(|| rest.strip_prefix('=').unwrap_or(rest));
+            Some((flag, attached))
+        })
+}
+
+/// The explicit repository, using the last value of gh's scalar repository flag.
 pub(crate) fn repo_flag(args: &[String]) -> Option<Named> {
-    let args = before_terminator(args);
-    let mut index = 0;
-    while let Some(argument) = args.get(index) {
-        match argument.as_str() {
-            "-R" | "--repo" => {
-                // A missing value means this flag is necessarily last, so ending
-                // the scan is equivalent to the shim falling through.
-                return args.get(index + 1).cloned().map(Named::repository);
-            }
-            _ => {
-                if let Some(repo) = argument
-                    .strip_prefix("--repo=")
-                    .or_else(|| argument.strip_prefix("-R="))
-                {
-                    return Some(Named::repository(repo.to_owned()));
+    // Search can query several repositories. Keep its first routing target.
+    let search = matches!(command_words(args), Some(("search", _, _)));
+    let value_flags = command_value_flags(args);
+    let mut args = before_terminator_with_values(args, &value_flags).iter();
+    let mut repository = None;
+    while let Some(argument) = args.next() {
+        if let Some((flag, attached)) = value_flag(&value_flags, argument) {
+            let value = attached.or_else(|| args.next().map(String::as_str));
+            if matches!(flag, "-R" | "--repo") {
+                repository = value;
+                if search {
+                    break;
                 }
             }
         }
-        index += 1;
     }
-    None
+    repository.map(|value| Named::repository(value.to_owned()))
 }
 
 /// The `<owner>/<repo>` a `gh pr`, `gh issue` or `gh agent-task view` selector
@@ -1890,19 +1985,24 @@ pub(crate) fn repo_flag(args: &[String]) -> Option<Named> {
 /// URLs, so they have no such selector. A URL whose owner is no login is
 /// [`Named::Refused`].
 fn selector_url_target(args: &[String]) -> Option<Named> {
-    let (group, at, subcommand) = command_words(args)?;
-    let kinds: &[&str] = match (group, subcommand) {
-        ("pr", _) | ("agent-task", "view") => &["pull"],
-        ("issue", _) => &["issues", "pull"],
-        _ => return None,
-    };
-    let repository = github_selector_repo(positional_after(args, at)?, kinds)?;
+    let (selector, kinds) = selector_url(args)?;
+    let repository = github_selector_repo(selector, kinds)?;
     let owner = repository.split('/').next().unwrap_or_default();
     Some(if is_owner_shaped(owner) {
         Named::Target(repository)
     } else {
         Named::Refused
     })
+}
+
+fn selector_url(args: &[String]) -> Option<(&str, &'static [&'static str])> {
+    let (group, at, subcommand) = command_words(args)?;
+    let kinds: &[&str] = match (group, subcommand) {
+        ("pr", _) | ("agent-task", "view") => &["pull"],
+        ("issue", _) => &["issues", "pull"],
+        _ => return None,
+    };
+    Some((positional_after(args, at)?, kinds))
 }
 
 /// The `<owner>/<repo>` of an http(s) URL on the App's host whose path is
@@ -1912,6 +2012,14 @@ fn selector_url_target(args: &[String]) -> Option<Named> {
 /// number only a leading run of digits. Another host's URL routes nothing: the
 /// App's routes cover the default host alone.
 fn github_selector_repo(selector: &str, kinds: &[&str]) -> Option<String> {
+    let (host, owner, repo) = selector_repository(selector, kinds)?;
+    (host == DEFAULT_HOST).then(|| format!("{owner}/{repo}"))
+}
+
+fn selector_repository<'a>(
+    selector: &'a str,
+    kinds: &[&str],
+) -> Option<(String, &'a str, &'a str)> {
     let (scheme, rest) = selector.split_once("://")?;
     if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
         return None;
@@ -1923,7 +2031,8 @@ fn github_selector_repo(selector: &str, kinds: &[&str]) -> Option<String> {
         .map_or(authority, |(_, host)| host);
     let host = host.split_once(':').map_or(host, |(host, _)| host);
     let host = host.to_ascii_lowercase();
-    if host.strip_prefix("www.").unwrap_or(&host) != DEFAULT_HOST {
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    if host.is_empty() {
         return None;
     }
     let path = path.split(['?', '#']).next().unwrap_or_default();
@@ -1938,7 +2047,7 @@ fn github_selector_repo(selector: &str, kinds: &[&str]) -> Option<String> {
         && !repo.is_empty()
         && kinds.contains(&kind)
         && number.starts_with(|character: char| character.is_ascii_digit()))
-    .then(|| format!("{owner}/{repo}"))
+    .then(|| (host.to_owned(), owner, repo))
 }
 
 /// The https URL targeted by this invocation (shim lines 75-179), as
@@ -1969,7 +2078,9 @@ pub(crate) fn resolve_target_url(
         (None, None) => (None, None),
     };
     let needs_git_inputs = api_owner.is_none() && repo_spec.is_none();
-    let resolved_remote = needs_git_inputs.then(|| gh_resolved_remote(cwd)).flatten();
+    let resolved_remote = needs_git_inputs
+        .then(|| gh_resolved_remotes(cwd).into_iter().next())
+        .flatten();
     let registry = needs_git_inputs
         .then(|| crate::config::load(&crate::config::default_config_path()).ok())
         .flatten();
@@ -2070,27 +2181,37 @@ fn resolve_from_inputs(inputs: TargetInputs<'_>) -> Option<String> {
     preferred_remote_url(inputs.registered_entry, inputs.remotes)
 }
 
-/// The first `gh repo set-default` marker, if git reports one (shim lines 151-164).
-fn gh_resolved_remote(cwd: &Path) -> Option<OwnedResolvedRemote> {
-    // `bind::git` forbids discovery above the directory it is given, so it
-    // must be handed the repository root, not a subdirectory of it.
-    let root = crate::bind::checkout_root(cwd)?;
-    let output = crate::bind::git(&root)
-        .args(["config", "--get-regexp", "^remote\\..*\\.gh-resolved$"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let line = std::str::from_utf8(&output.stdout).ok()?.lines().next()?;
-    // Unlike the shim, a valueless marker remains terminal with an empty target, so it mints no token instead of passing a garbage URL onward.
-    let (key_with_value, value) = line.rsplit_once(char::is_whitespace).unwrap_or((line, ""));
-    let (key, _) = key_with_value.rsplit_once(".gh-resolved")?;
-    let name = key.strip_prefix("remote.")?;
-    Some(OwnedResolvedRemote {
-        name: name.to_owned(),
-        value: value.to_owned(),
-    })
+/// The `gh repo set-default` markers in the order git reports them.
+fn gh_resolved_remotes(cwd: &Path) -> Vec<OwnedResolvedRemote> {
+    // `bind::git` forbids discovery above its directory, so run it from the checkout root.
+    let Some(output) = crate::bind::checkout_root(cwd)
+        .and_then(|root| {
+            crate::bind::git(&root)
+                .args(["config", "--get-regexp", "^remote\\..*\\.gh-resolved$"])
+                .output()
+                .ok()
+        })
+        .filter(|output| output.status.success())
+    else {
+        return Vec::new();
+    };
+    let Ok(markers) = std::str::from_utf8(&output.stdout) else {
+        return Vec::new();
+    };
+    markers
+        .lines()
+        .filter_map(|line| {
+            // An empty marker remains terminal for the App target resolver.
+            let (key_with_value, value) =
+                line.rsplit_once(char::is_whitespace).unwrap_or((line, ""));
+            let (key, _) = key_with_value.rsplit_once(".gh-resolved")?;
+            let name = key.strip_prefix("remote.")?;
+            Some(OwnedResolvedRemote {
+                name: name.to_owned(),
+                value: value.to_owned(),
+            })
+        })
+        .collect()
 }
 
 /// Prefers configured fork roles before the shim's ordered remote fallback (shim lines 165-178).
@@ -2212,8 +2333,8 @@ pub mod fuzzing {
         super::is_owner_shaped(value)
     }
 
-    pub fn takes_value(flag: &str) -> bool {
-        super::takes_value(flag)
+    pub fn takes_value(args: &[String], flag: &str) -> bool {
+        super::flag_takes_next_value(&super::command_value_flags(args), flag)
     }
 }
 
@@ -3165,13 +3286,14 @@ mod tests {
     }
 
     #[test]
-    fn the_repo_flag_is_found_in_all_four_spellings() {
+    fn the_repo_flag_is_found_in_all_five_spellings() {
         let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         for argv in [
             vec!["pr", "list", "-R", "acme/work"],
             vec!["pr", "list", "--repo", "acme/work"],
             vec!["pr", "list", "--repo=acme/work"],
             vec!["pr", "list", "-R=acme/work"],
+            vec!["pr", "list", "-Racme/work"],
         ] {
             assert_eq!(
                 repo_flag(&args(&argv)),
@@ -3182,6 +3304,25 @@ mod tests {
         assert_eq!(repo_flag(&args(&["pr", "list"])), None);
         // A dangling -R with no value is not a target.
         assert_eq!(repo_flag(&args(&["pr", "list", "-R"])), None);
+        assert_eq!(
+            repo_flag(&args(&["pr", "comment", "1", "--body", "-Racme/work"])),
+            None
+        );
+        assert_eq!(
+            repo_flag(&args(&[
+                "pr",
+                "view",
+                "7",
+                "--template",
+                "-Rliteral/text",
+                "-Racme/work"
+            ])),
+            target("acme/work")
+        );
+        assert_eq!(
+            repo_flag(&args(&["pr", "view", "7", "-wt", "-Rliteral/text"])),
+            None
+        );
     }
 
     #[test]

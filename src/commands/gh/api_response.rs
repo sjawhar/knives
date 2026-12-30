@@ -3,7 +3,10 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, Read as _};
 
-const HEADER_MAX: u64 = 64 * 1024;
+// The protocol and status code precede the reason phrase in gh's first line.
+const STATUS_PREFIX_MAX: u64 = 16;
+pub(super) const HEADER_VALUE_MAX: usize = 1024;
+const HEADER_LINE_PREFIX_MAX: usize = HEADER_VALUE_MAX + 32;
 pub(super) const JSON_PARSE_MAX: usize = 64 * 1024;
 
 const RATE_LIMIT_HEADERS: &[&str] = &[
@@ -23,90 +26,99 @@ pub(super) struct ResponseHead {
     pub(super) truncated: bool,
 }
 
-/// Read up to the header capture limit and parse only complete lines.
-/// Return the prefix even when it must be relayed as ordinary stdout.
-fn read_head(input: &mut impl BufRead) -> (Vec<u8>, Option<ResponseHead>) {
-    let mut input = input.take(HEADER_MAX);
-    let mut raw = Vec::new();
-    let mut head = None;
-    loop {
-        let start = raw.len();
-        if !input
-            .read_until(b'\n', &mut raw)
-            .is_ok_and(|count| count != 0)
-        {
-            break;
-        }
-        let line = raw.get(start..).unwrap_or_default();
-        if !line.ends_with(b"\n") {
-            break;
-        }
-        if start == 0 {
-            head = response_status(line).map(|status| ResponseHead {
-                status,
-                rate_limit_headers: BTreeMap::new(),
-                truncated: false,
-            });
-            if head.is_none() {
-                break;
-            }
-        } else if matches!(line, b"\n" | b"\r\n") {
-            return (raw, head);
-        } else if let Some(head) = &mut head {
-            let text = String::from_utf8_lossy(line);
-            if let Some((name, value)) = text.split_once(':')
-                && let Some(&name) = RATE_LIMIT_HEADERS
-                    .iter()
-                    .find(|allowed| name.eq_ignore_ascii_case(allowed))
-            {
-                head.rate_limit_headers
-                    .insert(name, value.trim().to_owned());
-            }
-        }
-    }
-    let truncated = head.filter(|_| input.limit() == 0).map(|mut head| {
+/// Consume the prefix gh added. The callback receives each byte with whether
+/// it belongs to that prefix. The forwarded bytes never come from the receipt.
+fn read_head(
+    input: &mut impl BufRead,
+    mut observe: impl FnMut(&[u8], bool),
+) -> Option<ResponseHead> {
+    let mut line = Vec::new();
+    let _ = input.take(STATUS_PREFIX_MAX).read_until(b'\n', &mut line);
+    let status = response_status(&line);
+    observe(&line, status.is_some());
+    let mut head = ResponseHead {
+        status: status?,
+        rate_limit_headers: BTreeMap::new(),
+        truncated: false,
+    };
+    // gh only prints a status line after its transport parsed a complete
+    // HTTP head. A partial prefix after that point contains no body bytes.
+    if !line.ends_with(b"\n") && !scan_line(input, |chunk| observe(chunk, true)) {
         head.truncated = true;
-        head
-    });
-    (raw, truncated)
+        return Some(head);
+    }
+    loop {
+        line.clear();
+        let mut clipped = false;
+        let complete = scan_line(input, |chunk| {
+            observe(chunk, true);
+            let kept = (HEADER_LINE_PREFIX_MAX - line.len()).min(chunk.len());
+            line.extend_from_slice(chunk.get(..kept).unwrap_or_default());
+            clipped |= kept < chunk.len();
+        });
+        if !complete {
+            head.truncated = true;
+            return Some(head);
+        }
+        if matches!(line.as_slice(), b"\n" | b"\r\n") {
+            return Some(head);
+        }
+        keep_header(&mut head, &line, clipped);
+    }
 }
 
-/// Consume the rest of an oversized header block without buffering it.
-/// The blank line can straddle the capture limit or a buffer boundary.
-fn drain_head(input: &mut impl BufRead, prefix: &[u8], mut forward: impl FnMut(&[u8])) -> bool {
-    let mut line_start = prefix.ends_with(b"\n");
-    let mut after_cr = prefix.ends_with(b"\n\r");
+pub(super) fn keep_header(head: &mut ResponseHead, line: &[u8], clipped: bool) {
+    let text = String::from_utf8_lossy(line);
+    let Some((name, value)) = text.split_once(':') else {
+        return;
+    };
+    let Some(&name) = RATE_LIMIT_HEADERS
+        .iter()
+        .find(|allowed| name.eq_ignore_ascii_case(allowed))
+    else {
+        return;
+    };
+    let value = value.trim();
+    if clipped || value.len() > HEADER_VALUE_MAX {
+        head.rate_limit_headers.remove(name);
+        head.truncated = true;
+    } else {
+        head.rate_limit_headers.insert(name, value.to_owned());
+    }
+}
+
+/// Visit one whole line in chunks, including its newline if present.
+fn scan_line(input: &mut impl BufRead, mut visit: impl FnMut(&[u8])) -> bool {
     loop {
         let buffer = match input.fill_buf() {
             Ok(buffer) if !buffer.is_empty() => buffer,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             _ => return false,
         };
-        let blank = buffer.iter().position(|&byte| {
-            let blank = byte == b'\n' && (line_start || after_cr);
-            after_cr = line_start && byte == b'\r';
-            line_start = byte == b'\n';
-            blank
-        });
-        let length = blank.map_or(buffer.len(), |end| end + 1);
-        forward(buffer.get(..length).unwrap_or_default());
-        input.consume(length);
-        if blank.is_some() {
+        let newline = buffer.iter().position(|&byte| byte == b'\n');
+        let count = newline.map_or(buffer.len(), |at| at + 1);
+        visit(buffer.get(..count).unwrap_or_default());
+        input.consume(count);
+        if newline.is_some() {
             return true;
         }
     }
 }
 
-fn response_status(line: &[u8]) -> Option<u16> {
-    let text = std::str::from_utf8(line).ok()?;
-    let mut words = text.split_ascii_whitespace();
-    let protocol = words.next()?.strip_prefix("HTTP/")?;
+pub(super) fn response_status(prefix: &[u8]) -> Option<u16> {
+    let mut words = prefix
+        .split(u8::is_ascii_whitespace)
+        .filter(|word| !word.is_empty());
+    let protocol = words.next()?.strip_prefix(b"HTTP/")?;
     let code = words.next()?;
-    (matches!(protocol, "1.0" | "1.1" | "2" | "2.0" | "3" | "3.0")
+    if matches!(protocol, b"1.0" | b"1.1" | b"2" | b"2.0" | b"3" | b"3.0")
         && code.len() == 3
-        && code.bytes().all(|byte| byte.is_ascii_digit()))
-    .then(|| code.parse().ok())
-    .flatten()
+        && code.iter().all(u8::is_ascii_digit)
+    {
+        std::str::from_utf8(code).ok()?.parse().ok()
+    } else {
+        None
+    }
 }
 
 /// A caller that explicitly requested the headers needs them on stdout too.
@@ -119,20 +131,13 @@ pub(super) fn relay(
 ) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut input = std::io::BufReader::new(input);
-    let (raw, head) = read_head(&mut input);
     let mut output = std::io::stdout().lock();
-    let mut written = if include || head.is_none() {
-        output.write_all(&raw)
-    } else {
-        Ok(())
-    };
-    if head.as_ref().is_some_and(|head| head.truncated) {
-        drain_head(&mut input, &raw, |chunk| {
-            if include && written.is_ok() {
-                written = output.write_all(chunk);
-            }
-        });
-    }
+    let mut written = Ok(());
+    let head = read_head(&mut input, |chunk, in_head| {
+        if (include || !in_head) && written.is_ok() {
+            written = output.write_all(chunk);
+        }
+    });
     let mut body = Vec::new();
     let mut body_bytes = 0_usize;
     let mut buffer = [0_u8; 8192];
@@ -163,11 +168,7 @@ pub(super) fn relay(
 /// no response prefix can still supply the plain output.
 pub(super) fn strip_head(stdout: &mut Vec<u8>) -> Option<ResponseHead> {
     let mut input = stdout.as_slice();
-    let (raw, head) = read_head(&mut input);
-    let head = head?;
-    if head.truncated && !drain_head(&mut input, &raw, |_| {}) {
-        return None;
-    }
+    let head = read_head(&mut input, |_, _| {})?;
     let consumed = stdout.len() - input.len();
     stdout.drain(..consumed);
     Some(head)

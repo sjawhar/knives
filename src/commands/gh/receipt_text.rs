@@ -18,8 +18,8 @@ static CREDENTIALS: LazyLock<Option<Regex>> = LazyLock::new(|| {
         r#"(?ix)
         (?:gh[pousr]_|github_pat_)[a-z0-9_.~%-]*
         | (?:\b(?:basic|bearer|token|access_token)(?:["']?\s*[=:]\s*|\s+)
-           | \b(?:[a-z0-9_-]*[-_](?:secret|token)|password|passwd|private[-_]key
-                |authorization|cookie|api[-_]?key)["']?\s*[=:]\s*)+
+           | \b(?:[a-z0-9_.-]*(?:password|passwd|secret|token|api[-_]?key|private[_-]key|credential)
+                |authorization|cookie)["']?\s*[=:]\s*)+
           (?:"(?:\\[\s\S]|[^"\\])*(?:"|\\?\z)
            | '(?:\\[\s\S]|[^'\\])*(?:'|\\?\z)
            | [^\s"'<>`,;)\]}]+)
@@ -39,6 +39,15 @@ static LIMIT_EVIDENCE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     )).ok()
 });
 
+/// What gh may echo back that a receipt must not keep: the call's own
+/// request values, and the values of the credentials gh could send, which
+/// need no recognizable shape to be removed.
+#[derive(Clone, Copy)]
+pub(super) struct Echoes<'a> {
+    pub(super) args: &'a [String],
+    pub(super) credentials: &'a [String],
+}
+
 #[derive(Clone, Copy)]
 enum Visibility {
     Keep,
@@ -48,7 +57,7 @@ enum Visibility {
 
 /// Find all secrets in the original text so overlapping matches cannot
 /// hide the prefix used to identify a credential.
-pub(super) fn scrub(text: &str, args: &[String], truncated: bool) -> String {
+pub(super) fn scrub(text: &str, echoes: Echoes<'_>, truncated: bool) -> String {
     let (Some(urls), Some(credentials), Some(wrapped), Some(evidence)) = (
         URLS.as_ref(),
         CREDENTIALS.as_ref(),
@@ -58,7 +67,7 @@ pub(super) fn scrub(text: &str, args: &[String], truncated: bool) -> String {
         return String::new();
     };
     let mut visibility = vec![Visibility::Keep; text.len()];
-    mark_echoes(text, args, truncated, &mut visibility);
+    mark_echoes(text, echoes, truncated, &mut visibility);
     for found in evidence.find_iter(text) {
         mark(&mut visibility, found.range(), Visibility::Keep);
     }
@@ -235,8 +244,15 @@ fn request_values(args: &[String]) -> impl Iterator<Item = &str> {
     })
 }
 
-fn mark_echoes(text: &str, args: &[String], truncated: bool, visibility: &mut [Visibility]) {
-    for value in request_values(args) {
+fn mark_echoes(text: &str, echoes: Echoes<'_>, truncated: bool, visibility: &mut [Visibility]) {
+    let credentials = echoes
+        .credentials
+        .iter()
+        .map(String::as_str)
+        .filter(|value| !value.is_empty())
+        .map(|value| (value, true));
+    let arguments = request_values(echoes.args).map(|value| (value, false));
+    for (value, credential) in arguments.chain(credentials) {
         let clipped = if truncated {
             clipped_echo(text, value)
         } else {
@@ -246,7 +262,13 @@ fn mark_echoes(text: &str, args: &[String], truncated: bool, visibility: &mut [V
             .match_indices(value)
             .map(|(start, _)| start..start + value.len());
         for range in matches.chain(clipped.map(|start| start..text.len())) {
-            if value.len() >= 8 || Some(range.start) == clipped || !embedded_in_word(text, &range) {
+            // A short argument inside a longer word is likely that word; a
+            // credential is removed wherever it appears.
+            if credential
+                || value.len() >= 8
+                || Some(range.start) == clipped
+                || !embedded_in_word(text, &range)
+            {
                 mark(visibility, range, Visibility::Redact);
             }
         }
@@ -295,7 +317,7 @@ pub(super) fn body_fields(
     body: &Value,
     graphql: bool,
     preferred_error: Option<usize>,
-    args: &[String],
+    echoes: Echoes<'_>,
 ) -> Option<String> {
     let fields = if graphql {
         let errors = body.get("errors")?.as_array()?;
@@ -318,7 +340,7 @@ pub(super) fn body_fields(
             )
             .chain(remaining.filter(|error| !records_limit(error)))
             .take(4)
-            .map(|error| select_text(error, &[("type", 64), ("message", 768)], args))
+            .map(|error| select_text(error, &[("type", 64), ("message", 768)], echoes))
             .filter(|error| !error.is_empty())
             .collect();
         serde_json::json!({"errors": errors})
@@ -330,11 +352,11 @@ pub(super) fn body_fields(
                 ("documentation_url", 1024),
                 ("status", 64),
             ],
-            args,
+            echoes,
         );
         if let Some(status) = body.get("status").filter(|value| value.is_number()) {
             let original = status.to_string();
-            let clean = scrub(&original, args, false);
+            let clean = scrub(&original, echoes, false);
             let status = if clean == original {
                 status.clone()
             } else {
@@ -349,11 +371,11 @@ pub(super) fn body_fields(
         .filter(|text| text.len() <= DIAGNOSTIC_MAX)
 }
 
-fn select_text(body: &Value, fields: &[(&str, usize)], args: &[String]) -> Map<String, Value> {
+fn select_text(body: &Value, fields: &[(&str, usize)], echoes: Echoes<'_>) -> Map<String, Value> {
     fields
         .iter()
         .filter_map(|&(name, limit)| {
-            let text = scrub(body.get(name)?.as_str()?, args, false);
+            let text = scrub(body.get(name)?.as_str()?, echoes, false);
             let mut escaped = 0;
             let end = text
                 .char_indices()
@@ -369,4 +391,21 @@ fn select_text(body: &Value, fields: &[(&str, usize)], args: &[String]) -> Map<S
             Some((name.to_owned(), Value::String(text.get(..end)?.to_owned())))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_short_credential_is_removed_even_inside_a_word() {
+        let credentials = ["Zq7".to_owned()];
+        let echoes = Echoes {
+            args: &[],
+            credentials: &credentials,
+        };
+        let kept = scrub("API rate limit exceeded for IDZq7x.", echoes, false);
+        assert!(!kept.contains("Zq7"), "{kept}");
+        assert!(kept.contains("API rate limit exceeded"), "{kept}");
+    }
 }

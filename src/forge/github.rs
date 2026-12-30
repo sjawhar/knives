@@ -250,13 +250,14 @@ impl CliForge {
         // so releasing it after spawning would allow running processes to exceed
         // the global limit. Callers acquire it before their scoped threads join.
         let permit = GH_PROCESS_SEMAPHORE.acquire();
-        let receipt = crate::commands::gh::ForgeReceipt::start(args);
+        let receipt = crate::commands::gh::ForgeReceipt::start(repo, args);
         let mut gh = Command::new("gh");
         gh.args(args).current_dir(repo);
         let api = matches!(args, ["api", ..]);
         if api {
             gh.arg("--include");
         }
+        receipt.prepare(&mut gh);
         // Where the gh shim is on `PATH`, a `gh pr` call re-enters `knives gh`,
         // which reads the checkout's bookmark with `jj`, one at a time. Holding
         // a jj permit for the call counts that `jj` against this process's cap.
@@ -2632,6 +2633,130 @@ exit 1
             );
             assert_eq!(receipt.get("refusal"), Some(&serde_json::json!("graphql")));
         }
+    }
+
+    #[test]
+    fn direct_forge_uses_the_child_repository_for_credential_attribution() {
+        let _lock = environment_lock();
+        let environment = EnvironmentGuard::capture(&[
+            "PATH",
+            "OMP_SESSION_ID",
+            "KNIVES_GH_CALL_LOG_DIR",
+            "GH_CONFIG_DIR",
+            "GH_HOST",
+            "GH_REPO",
+            "GH_TOKEN",
+            "GH_ENTERPRISE_TOKEN",
+        ]);
+        let scratch = tempfile::tempdir().expect("scratch");
+        let repo = scratch.path();
+        let logs = repo.join("receipts");
+        fs::write(
+            repo.join("hosts.yml"),
+            "forge.example:\n    user: fixture\n",
+        )
+        .expect("write configured Enterprise host");
+        environment.set("OMP_SESSION_ID", "01234567-89ab-cdef-0123-456789abcdef");
+        environment.set("KNIVES_GH_CALL_LOG_DIR", logs.to_str().expect("logs path"));
+        environment.set("GH_CONFIG_DIR", repo.to_str().expect("config path"));
+        environment.remove("GH_HOST");
+        environment.remove("GH_REPO");
+        environment.set("GH_TOKEN", "SyntheticPublic");
+        environment.set("GH_ENTERPRISE_TOKEN", "SyntheticEnterprise");
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "remote",
+                "add",
+                "origin",
+                concat!("https://github", ".com/acme/widgets.git"),
+            ],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(repo)
+                    .status()
+                    .expect("start git")
+                    .success()
+            );
+        }
+        let _gh = replying_gh(&environment, "", "GraphQL: API rate limit exceeded.\n");
+        let output = CliForge::output(repo, &["pr", "list"]).expect("run direct forge child");
+        assert_eq!(output.status.code(), Some(1));
+        let rows: String = fs::read_dir(logs)
+            .expect("read logs")
+            .flat_map(|day| fs::read_dir(day.expect("read day").path()).expect("read day files"))
+            .map(|file| {
+                fs::read_to_string(file.expect("read file path").path()).expect("read file")
+            })
+            .collect();
+        let receipt: serde_json::Value = serde_json::from_str(&rows).expect("one JSON receipt");
+        assert_eq!(
+            receipt["token_source"], "GH_TOKEN",
+            "child checkout chooses the host"
+        );
+        assert!(!rows.contains("Synthetic"));
+    }
+
+    #[test]
+    fn a_direct_forge_typed_refusal_reads_gh_s_trace_and_returns_gh_s_own_stderr() {
+        let _lock = environment_lock();
+        let environment = EnvironmentGuard::capture(&[
+            "PATH",
+            "OMP_SESSION_ID",
+            "KNIVES_GH_CALL_LOG_DIR",
+            "GH_DEBUG",
+            "DEBUG",
+        ]);
+        let scratch = tempfile::tempdir().expect("scratch");
+        let repo = scratch.path();
+        let logs = repo.join("receipts");
+        environment.set("OMP_SESSION_ID", "01234567-89ab-cdef-0123-456789abcdef");
+        environment.set("KNIVES_GH_CALL_LOG_DIR", logs.to_str().expect("logs path"));
+        environment.remove("GH_DEBUG");
+        environment.remove("DEBUG");
+        let line = "GraphQL: API rate limit already exceeded for installation ID 170684165.\n";
+        // What gh writes under `GH_DEBUG=api`, which knives asks for here.
+        let trace = concat!(
+            "* Request at 2026-12-30 16:09:33.310425259 +0000 UTC m=+0.100225063\n",
+            "* Request to https://api.github.localhost/graphql\n",
+            "> POST /graphql HTTP/1.1\n",
+            "\n",
+            "< HTTP/1.1 200 OK\n",
+            "< X-Ratelimit-Remaining: 0\n",
+            "< X-Ratelimit-Resource: graphql\n",
+            "\n",
+            "{\n",
+            "  \"data\": null,\n",
+            "  \"errors\": [\n",
+            "    {\n",
+            "      \"type\": \"RATE_LIMITED\",\n",
+            "      \"message\": \"API rate limit already exceeded for installation ID 170684165.\"\n",
+            "    }\n",
+            "  ]\n",
+            "}\n",
+            "\n",
+            "* Request took 6.60813ms\n",
+        );
+        let _gh = replying_gh(&environment, "", &format!("{trace}{line}"));
+        let output = CliForge::output(repo, &["pr", "list"]).expect("run direct forge child");
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(String::from_utf8_lossy(&output.stderr), line);
+        let rows: String = fs::read_dir(logs)
+            .expect("read logs")
+            .flat_map(|day| fs::read_dir(day.expect("read day").path()).expect("read day files"))
+            .map(|file| {
+                fs::read_to_string(file.expect("read file path").path()).expect("read file")
+            })
+            .collect();
+        let receipt: serde_json::Value = serde_json::from_str(&rows).expect("one JSON receipt");
+        assert_eq!(receipt["refusal"], "graphql");
+        assert_eq!(receipt["http_status"], 200);
+        assert_eq!(
+            receipt["rate_limit_headers"],
+            serde_json::json!({"x-ratelimit-remaining": "0", "x-ratelimit-resource": "graphql"})
+        );
     }
 
     /// Gives `replying_gh`'s fake a REST answer for one pull request.

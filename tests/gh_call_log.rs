@@ -87,7 +87,11 @@ fn knives_gh_command(
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("KNIVES_GH_SHIM_DEPTH", "1")
         .env("KNIVES_REAL_GH", gh)
-        .env("PATH", path);
+        .env("PATH", path)
+        // gh's own debug switches, which decide whether knives asks for
+        // gh's trace; a test that needs one sets it.
+        .env_remove("GH_DEBUG")
+        .env_remove("DEBUG");
     for (name, value) in env {
         command.env(name, value);
     }
@@ -559,7 +563,8 @@ fn a_url_argument_keeps_no_user_or_password() {
 /// The lines gh 2.106.1 writes to stderr when GitHub refuses a call for rate
 /// reasons, each read from the real gh run against a server that answered
 /// with GitHub's refusal shapes: the call, the line, the class the record
-/// names and the HTTP status gh's line names.
+/// names and the HTTP status gh's line names. Here gh's line is all knives
+/// reads; a line with no status names no limit knives can trust.
 const REFUSALS: &[(&[&str], &str, &str, Option<u16>)] = &[
     (
         &["api", "repos/acme/widgets"],
@@ -594,13 +599,13 @@ const REFUSALS: &[(&[&str], &str, &str, Option<u16>)] = &[
     (
         &["pr", "create", "-R", "acme/widgets"],
         "error checking for existing pull request: GraphQL: API rate limit already exceeded for installation ID 170684165.\n",
-        "primary",
+        "unknown",
         None,
     ),
     (
         &["pr", "ready", "1", "-R", "acme/widgets"],
         "API call failed: GraphQL: API rate limit already exceeded for installation ID 170684165.\n",
-        "primary",
+        "unknown",
         None,
     ),
     (
@@ -623,13 +628,13 @@ const REFUSALS: &[(&[&str], &str, &str, Option<u16>)] = &[
             "query=query{repository(owner:\"acme\",name:\"widgets\"){id}}",
         ],
         "gh: API rate limit already exceeded for installation ID 170684165.\n",
-        "primary",
+        "unknown",
         None,
     ),
     (
         &["pr", "view", "1", "-R", "acme/widgets"],
         "GraphQL: API rate limit already exceeded for installation ID 170684165.\n",
-        "primary",
+        "unknown",
         None,
     ),
     (
@@ -700,12 +705,26 @@ struct ApiRefusal<'a> {
 
 fn api_refusal_receipt(
     args: &[&str],
+    response: ApiRefusal<'_>,
+    headers: &serde_json::Value,
+) -> serde_json::Value {
+    let reason = if response.status == 200 {
+        "OK"
+    } else {
+        "Forbidden"
+    };
+    api_refusal_receipt_with_reason(args, response, headers, reason)
+}
+
+fn api_refusal_receipt_with_reason(
+    args: &[&str],
     ApiRefusal {
         status,
         body,
         stderr,
     }: ApiRefusal<'_>,
     headers: &serde_json::Value,
+    reason: &str,
 ) -> serde_json::Value {
     let scratch = tempfile::tempdir().expect("scratch");
     let root = scratch.path();
@@ -717,8 +736,7 @@ fn api_refusal_receipt(
         &[("OMP_SESSION_ID", SESSION)],
     );
     let mut head = format!(
-        "HTTP/2 {status} {}\nContent-Type: application/json\r\nContent-Length: {}\r\nSet-Cookie: not-for-the-receipt\r\n",
-        if status == 200 { "OK" } else { "Forbidden" },
+        "HTTP/2 {status} {reason}\nContent-Type: application/json\r\nContent-Length: {}\r\nSet-Cookie: not-for-the-receipt\r\n",
         body.len(),
     );
     for (name, value) in headers.as_object().expect("header map") {
@@ -860,16 +878,21 @@ fn refused_responses_can_be_classified_after_reading_the_receipt() {
 }
 
 #[test]
-fn oversized_response_headers_keep_stdout_and_mark_the_receipt() {
+fn oversized_response_headers_keep_stdout_and_the_allowlisted_headers() {
     let body = format!(
         "{:113}",
         r#"{"message":"API rate limit exceeded for installation ID 170684165."}"#
     );
     assert_eq!(body.len(), 113);
     let headers = serde_json::json!({
+        "X-Aaa-Padding": "x".repeat(66_000),
         "X-GitHub-Request-Id": "ABCD:4321:6789",
-        "X-Padding": "x".repeat(66_000),
+        "X-RateLimit-Limit": "15000",
         "X-RateLimit-Remaining": "0",
+        "X-RateLimit-Reset": "1798592400",
+        "X-RateLimit-Resource": "core",
+        "X-RateLimit-Used": "15000",
+        "Retry-After": "120",
     });
     for args in [
         &["api", "repos/acme/widgets"][..],
@@ -884,13 +907,22 @@ fn oversized_response_headers_keep_stdout_and_mark_the_receipt() {
             },
             &headers,
         );
-        assert_eq!(receipt["response_headers_truncated"], true);
         assert_eq!(receipt["http_status"], 403);
         assert_eq!(receipt["refusal"], "primary");
         assert_eq!(
             receipt["rate_limit_headers"],
-            serde_json::json!({"x-github-request-id": "ABCD:4321:6789"})
+            serde_json::json!({
+                "x-github-request-id": "ABCD:4321:6789",
+                "x-ratelimit-limit": "15000",
+                "x-ratelimit-remaining": "0",
+                "x-ratelimit-reset": "1798592400",
+                "x-ratelimit-resource": "core",
+                "x-ratelimit-used": "15000",
+                "retry-after": "120",
+            }),
+            "late budget headers must survive padding"
         );
+        assert!(receipt.get("response_headers_truncated").is_none());
         let saved: serde_json::Value =
             serde_json::from_str(receipt["response_body"].as_str().expect("stored JSON"))
                 .expect("valid stored JSON");
@@ -899,6 +931,52 @@ fn oversized_response_headers_keep_stdout_and_mark_the_receipt() {
             "API rate limit exceeded for installation ID 170684165."
         );
     }
+}
+
+#[test]
+fn oversized_status_line_keeps_stdout_and_the_response_status() {
+    let reason = "x".repeat(66_000);
+    let body = r#"{"message":"API rate limit exceeded for installation ID 170684165."}"#;
+    for args in [
+        &["api", "repos/acme/widgets"][..],
+        &["api", "repos/acme/widgets", "--include"],
+    ] {
+        let receipt = api_refusal_receipt_with_reason(
+            args,
+            ApiRefusal {
+                status: 403,
+                body,
+                stderr: "gh: API rate limit exceeded (HTTP 403)\n",
+            },
+            &serde_json::json!({"X-RateLimit-Remaining": "0"}),
+            &reason,
+        );
+        assert_eq!(receipt["http_status"], 403);
+        assert_eq!(receipt["rate_limit_headers"]["x-ratelimit-remaining"], "0");
+        assert_eq!(receipt["refusal"], "primary");
+    }
+}
+
+#[test]
+fn oversized_allowed_value_reports_truncation_without_a_partial_counter() {
+    let receipt = api_refusal_receipt(
+        &["api", "repos/acme/widgets"],
+        ApiRefusal {
+            status: 403,
+            body: r#"{"message":"API rate limit exceeded."}"#,
+            stderr: "gh: API rate limit exceeded (HTTP 403)\n",
+        },
+        &serde_json::json!({
+            "X-RateLimit-Limit": "1".repeat(66_000),
+            "X-RateLimit-Remaining": "0",
+        }),
+    );
+    assert_eq!(
+        receipt["rate_limit_headers"],
+        serde_json::json!({"x-ratelimit-remaining": "0"}),
+        "only complete budget fields count"
+    );
+    assert_eq!(receipt["response_headers_truncated"], true);
 }
 
 #[test]
@@ -917,12 +995,18 @@ fn refusal_receipts_keep_no_secret_fields_or_encoded_url_userinfo() {
         ("cookie", "SyntheticCookie"),
         ("api_key", "SyntheticApiKey"),
         ("apikey", "SyntheticCompactApiKey"),
+        ("X-API-Key", "SyntheticHyphenApiKey"),
+        ("db_password", "SyntheticDatabaseValue"),
+        ("my.project.passwd", "SyntheticDotPassword"),
+        ("app-private_key", "SyntheticApplicationKey"),
+        ("servicecredential", "SyntheticServiceCredential"),
     ];
     let mut message = evidence.to_owned();
     for (key, value) in secrets {
         use std::fmt::Write as _;
         write!(message, r#" {{"{key}":"{value}"}}"#).expect("nested JSON fixture");
     }
+    message.push_str(" system_password=SyntheticEqualsValue db.credential: SyntheticColonValue");
     message.push_str(
         " https%3A%2F%2Ffixture%3ASyntheticEncodedUserInfo%40forge.example%2Flimit?signature%3DSyntheticEncodedQuery",
     );
@@ -953,6 +1037,14 @@ fn refusal_receipts_keep_no_secret_fields_or_encoded_url_userinfo() {
         if saved.contains("SyntheticEncodedQuery") {
             leaked.push((field, "encoded URL query"));
         }
+        for (label, value) in [
+            ("system_password=…", "SyntheticEqualsValue"),
+            ("db.credential: …", "SyntheticColonValue"),
+        ] {
+            if saved.contains(value) {
+                leaked.push((field, label));
+            }
+        }
     }
     assert!(
         leaked.is_empty(),
@@ -982,33 +1074,458 @@ fn a_percent_encoded_token_in_an_api_endpoint_is_never_recorded() {
 }
 
 #[test]
-fn statusless_graphql_refusals_keep_the_named_limit() {
-    let mut mismatches = Vec::new();
-    for (line, kind) in [
-        (
-            "GraphQL: You have exceeded a secondary rate limit.\n",
-            "secondary",
+fn an_opaque_inherited_credential_is_scrubbed_from_every_refusal_field() {
+    const CREDENTIAL: &str = "FixtureOpaqueCredential";
+    let scratch = tempfile::tempdir().expect("scratch");
+    let log = scratch.path().join("calls");
+    let mut command = knives_gh_command(
+        scratch.path(),
+        &["api", "repos/acme/widgets"],
+        &[("KNIVES_GH_CALL_LOG_DIR", &log)],
+        &[("OMP_SESSION_ID", SESSION), ("GH_TOKEN", CREDENTIAL)],
+    );
+    command.env_remove("GH_HOST");
+    fs::write(
+        scratch.path().join("gh"),
+        r#"#!/bin/sh
+printf 'HTTP/1.1 403 Forbidden\r\nX-GitHub-Request-Id: %s\r\n\r\n' "$GH_TOKEN"
+printf '{"message":"API rate limit exceeded for %s."}' "$GH_TOKEN"
+printf 'gh: API rate limit exceeded for %s. (HTTP 403)\n' "$GH_TOKEN" >&2
+exit 1
+"#,
+    )
+    .expect("write refusal fixture");
+    let output = command.output().expect("run knives gh");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains(CREDENTIAL));
+    let found = records(&log);
+    assert_eq!(found.len(), 1);
+    let (_, receipt) = &found[0];
+    assert_eq!(receipt["token_source"], "GH_TOKEN");
+    assert_eq!(receipt["refusal"], "primary");
+    assert_eq!(receipt["http_status"], 403);
+    assert!(
+        !receipt.to_string().contains(CREDENTIAL),
+        "receipt retained the synthetic credential"
+    );
+}
+
+#[test]
+fn an_ordinary_graphql_error_quoting_limit_wording_is_unknown() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let log = scratch.path().join("calls");
+    let line = "GraphQL: Invalid label, API rate limit exceeded, for this query\n";
+    let output = refused_call(
+        scratch.path(),
+        &["pr", "list", "-R", "acme/widgets"],
+        &log,
+        line,
+    );
+    assert_eq!(output.stderr, line.as_bytes());
+    assert_eq!(output.status.code(), Some(1));
+    let found = records(&log);
+    assert_eq!(found.len(), 1);
+    let (_, receipt) = &found[0];
+    assert_eq!(receipt["refusal"], "unknown");
+    assert_eq!(receipt["refusal_stderr"], line.trim_end());
+}
+
+/// What stock gh 2.98.0 writes to stderr under `GH_DEBUG=api` for one
+/// request to `url` that GitHub answered with `status` and `headers` and the
+/// JSON `body`, which gh prints indented. The request's own headers are cut
+/// to two; gh prints the `Authorization` value as blocks.
+fn gh_trace(url: &str, status: &str, headers: &[&str], body: &serde_json::Value) -> String {
+    use std::fmt::Write as _;
+    let mut trace = format!(
+        "* Request at 2026-12-30 16:09:33.310425259 +0000 UTC m=+0.100225063\n\
+         * Request to {url}\n\
+         > POST /graphql HTTP/1.1\n\
+         > Authorization: token \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\n\
+         \n\
+         < HTTP/1.1 {status}\n"
+    );
+    for header in headers {
+        writeln!(trace, "< {header}").expect("format header line");
+    }
+    writeln!(
+        trace,
+        "\n{}\n\n* Request took 6.60813ms",
+        serde_json::to_string_pretty(body).expect("format body")
+    )
+    .expect("format trace");
+    trace
+}
+
+/// `knives_gh_command`, recording under `root/calls`, whose gh writes
+/// `trace` to its stderr when its `GH_DEBUG` asks for the HTTP trace, then
+/// `stderr`, and exits 1. gh's `GH_DEBUG`, or `unset`, is left in
+/// `root/gh-debug`.
+fn traced_call(root: &Path, args: &[&str], trace: &str, stderr: &str) -> Command {
+    let command = knives_gh_command(
+        root,
+        args,
+        &[("KNIVES_GH_CALL_LOG_DIR", &root.join("calls"))],
+        &[("OMP_SESSION_ID", SESSION)],
+    );
+    fs::write(root.join("trace"), trace).expect("write trace");
+    fs::write(root.join("refusal"), stderr).expect("write refusal text");
+    fs::write(
+        root.join("gh"),
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"${{GH_DEBUG-unset}}\" > '{debug}'\nprintf 'gh output\\n'\ncase \"${{GH_DEBUG-}}\" in *api*) cat '{trace}' >&2 ;; esac\ncat '{refusal}' >&2\nexit 1\n",
+            debug = root.join("gh-debug").display(),
+            trace = root.join("trace").display(),
+            refusal = root.join("refusal").display(),
         ),
-        (
-            "GraphQL: API rate limit exceeded for installation ID 170684165.\n",
-            "primary",
+    )
+    .expect("write traced gh");
+    command
+}
+
+fn rate_limited_trace(errors: &serde_json::Value) -> String {
+    gh_trace(
+        "http://api.github.localhost/graphql",
+        "200 OK",
+        &[
+            "Content-Type: application/json; charset=utf-8",
+            "Set-Cookie: not-for-the-receipt",
+            "X-Ratelimit-Remaining: 0",
+            "X-Ratelimit-Resource: graphql",
+        ],
+        &serde_json::json!({"data": null, "errors": errors}),
+    )
+}
+
+#[test]
+fn a_typed_refusal_reads_github_s_answer_from_gh_s_trace_and_relays_only_gh_s_lines() {
+    // Given: an agent's `gh pr list` that GitHub refused with a GraphQL
+    // RATE_LIMITED error after an unrelated one, which gh joins into one line.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let log = scratch.path().join("calls");
+    let trace = rate_limited_trace(&serde_json::json!([
+        {"type": "NOT_FOUND", "message": "Invalid label"},
+        {"type": "RATE_LIMITED", "message": "API rate limit already exceeded for installation ID 170684165."},
+    ]));
+    let line =
+        "GraphQL: Invalid label, API rate limit already exceeded for installation ID 170684165.\n";
+
+    // When: knives runs it.
+    let output = traced_call(
+        scratch.path(),
+        &["pr", "list", "-R", "acme/widgets"],
+        &trace,
+        line,
+    )
+    .output()
+    .expect("run knives gh");
+
+    // Then: knives asked gh for its trace, and the caller gets gh's output
+    // as gh writes it without that trace.
+    assert_eq!(
+        fs::read_to_string(scratch.path().join("gh-debug")).expect("gh's GH_DEBUG"),
+        "api\n"
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, b"gh output\n");
+    assert_eq!(String::from_utf8_lossy(&output.stderr), line);
+
+    // And: the record holds GitHub's status, rate headers and body, and
+    // names the limit from the body's error type.
+    let found = records(&log);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let (_, receipt) = &found[0];
+    assert_eq!(receipt["refusal"], "graphql");
+    assert_eq!(receipt["http_status"], 200);
+    assert_eq!(
+        receipt["rate_limit_headers"],
+        serde_json::json!({"x-ratelimit-remaining": "0", "x-ratelimit-resource": "graphql"})
+    );
+    assert_eq!(
+        receipt["response_headers_unavailable_reason"],
+        serde_json::Value::Null
+    );
+    assert!(
+        receipt["response_body"]
+            .as_str()
+            .expect("stored body")
+            .contains("RATE_LIMITED"),
+        "{receipt}"
+    );
+    assert_eq!(receipt["refusal_stderr"], line.trim_end());
+    assert!(!receipt.to_string().contains("not-for-the-receipt"));
+    assert!(!receipt.to_string().contains(TOKEN));
+}
+
+#[test]
+fn a_traced_graphql_error_that_only_quotes_limit_wording_is_no_refusal() {
+    // Given: a typed call GitHub answered with an ordinary GraphQL error
+    // whose message quotes a limit's words after a comma.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let log = scratch.path().join("calls");
+    let trace = rate_limited_trace(&serde_json::json!([
+        {"type": "NOT_FOUND", "message": "Invalid label, API rate limit exceeded, for this query"},
+    ]));
+    let line = "GraphQL: Invalid label, API rate limit exceeded, for this query\n";
+
+    // When: knives runs it.
+    let output = traced_call(
+        scratch.path(),
+        &["pr", "list", "-R", "acme/widgets"],
+        &trace,
+        line,
+    )
+    .output()
+    .expect("run knives gh");
+
+    // Then: the error's type, not its words, decides: no refusal.
+    assert_eq!(String::from_utf8_lossy(&output.stderr), line);
+    let found = records(&log);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].1["refusal"], serde_json::Value::Null);
+    assert_eq!(found[0].1["http_status"], 200);
+}
+
+#[test]
+fn a_traced_rest_refusal_keeps_its_status_headers_and_class() {
+    // Given: an agent's `gh run list` that GitHub refused with HTTP 403 and
+    // its primary limit's headers.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let log = scratch.path().join("calls");
+    let url = "http://api.github.localhost/repos/acme/widgets/actions/runs?exclude_pull_requests=true&per_page=20";
+    let trace = gh_trace(
+        url,
+        "403 Forbidden",
+        &[
+            "Content-Type: application/json; charset=utf-8",
+            "X-Ratelimit-Remaining: 0",
+            "X-Ratelimit-Reset: 1798650000",
+            "X-Ratelimit-Resource: core",
+        ],
+        &serde_json::json!({
+            "message": "API rate limit exceeded for installation ID 170684165.",
+            "documentation_url": "https://docs.github.com/rest",
+        }),
+    );
+    let line = format!(
+        "failed to get runs: HTTP 403: API rate limit exceeded for installation ID 170684165. ({url})\n"
+    );
+
+    // When: knives runs it.
+    let output = traced_call(
+        scratch.path(),
+        &["run", "list", "-R", "acme/widgets"],
+        &trace,
+        &line,
+    )
+    .output()
+    .expect("run knives gh");
+
+    // Then: the caller gets gh's line alone, and the record GitHub's answer.
+    assert_eq!(String::from_utf8_lossy(&output.stderr), line);
+    let found = records(&log);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let (_, receipt) = &found[0];
+    assert_eq!(receipt["refusal"], "primary");
+    assert_eq!(receipt["http_status"], 403);
+    assert_eq!(
+        receipt["rate_limit_headers"],
+        serde_json::json!({
+            "x-ratelimit-remaining": "0",
+            "x-ratelimit-reset": "1798650000",
+            "x-ratelimit-resource": "core",
+        })
+    );
+    assert_eq!(receipt["rate_limit_resource"], serde_json::Value::Null);
+}
+
+#[test]
+fn an_opaque_credential_echoed_in_a_traced_response_is_scrubbed() {
+    // Given: an agent's typed call on an inherited opaque credential, whose
+    // refusal GitHub echoes in a header and in the body.
+    const CREDENTIAL: &str = "FixtureOpaqueTracedCredential";
+    let scratch = tempfile::tempdir().expect("scratch");
+    let log = scratch.path().join("calls");
+    let trace = gh_trace(
+        "http://api.github.localhost/repos/acme/widgets/actions/runs",
+        "403 Forbidden",
+        &[
+            &format!("X-Github-Request-Id: {CREDENTIAL}"),
+            "X-Ratelimit-Remaining: 0",
+        ],
+        &serde_json::json!({"message": format!("API rate limit exceeded for {CREDENTIAL}.")}),
+    );
+    let line = format!(
+        "failed to get runs: HTTP 403: API rate limit exceeded for {CREDENTIAL}. (http://api.github.localhost/repos/acme/widgets/actions/runs)\n"
+    );
+    let mut command = traced_call(
+        scratch.path(),
+        &["run", "list", "-R", "acme/widgets"],
+        &trace,
+        &line,
+    );
+    command.env("GH_TOKEN", CREDENTIAL);
+
+    // When: knives runs it.
+    let output = command.output().expect("run knives gh");
+
+    // Then: the record names the limit and holds no byte of the credential.
+    assert_eq!(output.status.code(), Some(1));
+    let found = records(&log);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let (_, receipt) = &found[0];
+    assert_eq!(receipt["token_source"], "GH_TOKEN");
+    assert_eq!(receipt["refusal"], "primary");
+    assert!(
+        !receipt.to_string().contains(CREDENTIAL),
+        "receipt retained the credential: {receipt}"
+    );
+}
+
+#[test]
+fn a_trace_the_caller_asked_for_reaches_the_caller_and_the_record() {
+    // Given: an agent's typed call whose caller set GH_DEBUG for gh's trace.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let log = scratch.path().join("calls");
+    let trace = rate_limited_trace(&serde_json::json!([
+        {"type": "RATE_LIMITED", "message": "API rate limit already exceeded for installation ID 170684165."},
+    ]));
+    let line = "GraphQL: API rate limit already exceeded for installation ID 170684165.\n";
+    let mut command = traced_call(
+        scratch.path(),
+        &["pr", "list", "-R", "acme/widgets"],
+        &trace,
+        line,
+    );
+    command.env("GH_DEBUG", "api,oauth");
+
+    // When: knives runs it.
+    let output = command.output().expect("run knives gh");
+
+    // Then: gh got the caller's value, the caller gets the trace, and the
+    // record still reads it.
+    assert_eq!(
+        fs::read_to_string(scratch.path().join("gh-debug")).expect("gh's GH_DEBUG"),
+        "api,oauth\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!("{trace}{line}")
+    );
+    let found = records(&log);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].1["refusal"], "graphql");
+    assert_eq!(found[0].1["http_status"], 200);
+}
+
+#[test]
+fn gh_s_trace_is_asked_for_only_by_an_agent_s_call_that_reads_it() {
+    let trace = rate_limited_trace(&serde_json::json!([
+        {"type": "RATE_LIMITED", "message": "API rate limit already exceeded for installation ID 170684165."},
+    ]));
+    let line = "GraphQL: API rate limit already exceeded for installation ID 170684165.\n";
+    for (args, agent, debug, expected) in [
+        // A caller's GH_DEBUG without the HTTP trace is left as it is.
+        (&["pr", "list"][..], true, Some("1"), "1"),
+        // A command whose debug output knives does not read.
+        (&["codespace", "list"][..], true, None, "unset"),
+        // A person's call keeps no record, so it needs no trace.
+        (&["pr", "list"][..], false, None, "unset"),
+    ] {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let log = scratch.path().join("calls");
+        let mut command = traced_call(scratch.path(), args, &trace, line);
+        // An inherited token: no App route, so knives writes no routing line.
+        command.env("GH_TOKEN", "FixtureTraceGate");
+        if !agent {
+            command.env_remove("OMP_SESSION_ID");
+        }
+        if let Some(debug) = debug {
+            command.env("GH_DEBUG", debug);
+        }
+        let output = command.output().expect("run knives gh");
+        assert_eq!(
+            fs::read_to_string(scratch.path().join("gh-debug")).expect("gh's GH_DEBUG"),
+            format!("{expected}\n"),
+            "{args:?} agent={agent} debug={debug:?}"
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stderr), line, "{args:?}");
+        let found = records(&log);
+        if agent {
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert_eq!(found[0].1["refusal"], "unknown", "{args:?}");
+            assert_eq!(
+                found[0].1["response_headers_unavailable_reason"],
+                "gh typed command exposes no response headers",
+                "{args:?}"
+            );
+        } else {
+            assert!(found.is_empty(), "{found:?}");
+        }
+    }
+}
+
+#[test]
+fn a_watch_stopped_by_sigterm_keeps_the_answer_gh_s_trace_showed() {
+    // Given: an agent's watch whose gh traces a refused request, reports it,
+    // then keeps running.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let log = scratch.path().join("calls");
+    let trace = gh_trace(
+        "http://api.github.localhost/repos/acme/widgets/actions/runs/9",
+        "403 Forbidden",
+        &["Retry-After: 60"],
+        &serde_json::json!({"message": "You have exceeded a secondary rate limit."}),
+    );
+    let line = "failed to get run: HTTP 403: You have exceeded a secondary rate limit. (http://api.github.localhost/repos/acme/widgets/actions/runs/9)\n";
+    let mut knives = traced_call(scratch.path(), WATCH, &trace, line);
+    let started = scratch.path().join("started");
+    let gh = scratch.path().join("gh");
+    let script = fs::read_to_string(&gh).expect("read traced gh");
+    fs::write(
+        &gh,
+        script.replace(
+            "exit 1\n",
+            &format!("sleep 0.5\n: > '{}'\nsleep 3\nexit 7\n", started.display()),
         ),
-        (
-            "GraphQL: You have exceeded your primary rate limit.\n",
-            "primary",
-        ),
-        (
-            "GraphQL: Unrelated field was unavailable., You have exceeded a secondary rate limit.\n",
-            "secondary",
-        ),
-        (
-            "GraphQL: Unrelated field was unavailable., API rate limit exceeded for installation ID 170684165.\n",
-            "primary",
-        ),
-        (
-            "could not list pull requests: GraphQL: API rate limit exceeded., You have exceeded a secondary rate limit.\n",
-            "secondary",
-        ),
+    )
+    .expect("write watching gh");
+    let mut child = knives
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("start knives gh");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !started.exists() {
+        assert!(std::time::Instant::now() < deadline, "gh never started");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // When: knives gets SIGTERM, as from a tool's timeout.
+    kill("-TERM", &child.id().to_string());
+    child.wait().expect("wait for knives");
+
+    // Then: the record the signal wrote holds GitHub's answer from the trace.
+    let found = records(&log);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let (_, receipt) = &found[0];
+    assert_eq!(receipt["exit_code"], 143);
+    assert_eq!(receipt["refusal"], "secondary");
+    assert_eq!(receipt["http_status"], 403);
+    assert_eq!(
+        receipt["rate_limit_headers"],
+        serde_json::json!({"retry-after": "60"})
+    );
+}
+
+#[test]
+fn statusless_graphql_refusals_without_a_response_are_unknown() {
+    for line in [
+        "GraphQL: You have exceeded a secondary rate limit.\n",
+        "GraphQL: API rate limit exceeded for installation ID 170684165.\n",
+        "GraphQL: You have exceeded your primary rate limit.\n",
+        "GraphQL: Unrelated field was unavailable., You have exceeded a secondary rate limit.\n",
+        "GraphQL: Unrelated field was unavailable., API rate limit exceeded for installation ID 170684165.\n",
+        "could not list pull requests: GraphQL: API rate limit exceeded., You have exceeded a secondary rate limit.\n",
     ] {
         let scratch = tempfile::tempdir().expect("scratch");
         let log = scratch.path().join("calls");
@@ -1022,13 +1539,7 @@ fn statusless_graphql_refusals_keep_the_named_limit() {
         let found = records(&log);
         assert_eq!(found.len(), 1);
         let (_, receipt) = &found[0];
-        if receipt["refusal"] != kind {
-            mismatches.push(format!(
-                "{line:?}: expected {kind}, got {}",
-                receipt["refusal"]
-            ));
-            continue;
-        }
+        assert_eq!(receipt["refusal"], "unknown", "{line}");
         assert_eq!(receipt["http_status"], serde_json::Value::Null);
         assert_eq!(receipt["refusal_stderr"], line.trim_end());
         assert_eq!(receipt["rate_limit_resource"], "graphql", "typed resource");
@@ -1038,17 +1549,525 @@ fn statusless_graphql_refusals_keep_the_named_limit() {
         );
         assert_eq!(
             receipt["response_headers_unavailable_reason"],
-            "gh typed command exposes no response headers"
+            "gh's trace shows no response to this call"
         );
         assert_eq!(receipt["profile"], "agent");
         assert_eq!(receipt["owner"], "acme");
         assert_eq!(receipt["token"], "installation");
         assert!(!receipt.to_string().contains(TOKEN));
     }
+}
+
+#[test]
+fn typed_graphql_refusal_with_http_status_keeps_the_budget() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let log = scratch.path().join("calls");
+    let stderr = "HTTP 403: API rate limit exceeded for installation ID 170684165. (https://forge.example/api/graphql)\n";
+    let output = refused_call(
+        scratch.path(),
+        &["pr", "list", "-R", "acme/widgets"],
+        &log,
+        stderr,
+    );
+    assert_eq!(output.stderr, stderr.as_bytes());
+    let found = records(&log);
+    assert_eq!(found.len(), 1);
+    let (_, receipt) = &found[0];
+    assert_eq!(receipt["http_status"], 403);
+    assert_eq!(receipt["refusal"], "primary");
+    assert_eq!(
+        receipt["rate_limit_resource"], "graphql",
+        "typed HTTP GraphQL resource"
+    );
+    assert_eq!(
+        receipt.get("rate_limit_headers"),
+        Some(&serde_json::Value::Null)
+    );
+    assert_eq!(
+        receipt["response_headers_unavailable_reason"],
+        "gh's trace shows no response to this call"
+    );
+}
+
+#[test]
+fn long_typed_http_refusal_reads_graphql_url_from_stderr_tail() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let log = scratch.path().join("calls");
+    let stderr = format!(
+        "HTTP 403: API rate limit exceeded for installation ID 170684165. {} (https://forge.example/api/graphql)\n",
+        "detail ".repeat(2_000),
+    );
+    let output = refused_call(
+        scratch.path(),
+        &["pr", "view", "7", "-R", "forge.example/acme/widgets"],
+        &log,
+        &stderr,
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stderr, stderr.as_bytes());
+    let found = records(&log);
+    assert_eq!(found.len(), 1);
+    let (_, receipt) = &found[0];
+    assert_eq!(receipt["http_status"], 403);
+    assert_eq!(receipt["refusal"], "primary");
+    assert_eq!(
+        receipt.get("rate_limit_headers"),
+        Some(&serde_json::Value::Null)
+    );
+    assert_eq!(
+        receipt["response_headers_unavailable_reason"],
+        "gh's trace shows no response to this call"
+    );
+    assert_eq!(
+        receipt["rate_limit_resource"], "graphql",
+        "GraphQL URL in stderr tail"
+    );
+}
+
+#[test]
+fn credential_source_follows_the_selected_hosts_precedence() {
+    let secrets = [
+        ("GH_TOKEN", "FixturePublicFirst"),
+        ("GITHUB_TOKEN", "FixturePublicFallback"),
+        ("GH_ENTERPRISE_TOKEN", "FixtureEnterpriseFirst"),
+        ("GITHUB_ENTERPRISE_TOKEN", "FixtureEnterpriseFallback"),
+    ];
+    let mut mismatches = Vec::new();
+    // With GH_TOKEN unset, knives exports the token the helper mints as
+    // GH_TOKEN, which outranks GITHUB_TOKEN; gh sends it to no enterprise host.
+    for (host, active, expected, token) in [
+        (
+            "forge.example",
+            &[2][..],
+            "GH_ENTERPRISE_TOKEN",
+            "inherited",
+        ),
+        (
+            "forge.example",
+            &[0, 1, 2, 3],
+            "GH_ENTERPRISE_TOKEN",
+            "inherited",
+        ),
+        (
+            "forge.example",
+            &[0, 1, 3],
+            "GITHUB_ENTERPRISE_TOKEN",
+            "inherited",
+        ),
+        ("github.localhost", &[0, 1, 2, 3], "GH_TOKEN", "inherited"),
+        ("example.ghe.com", &[0, 2, 3], "GH_TOKEN", "inherited"),
+        ("example.ghe.com", &[1, 2, 3], "GH_TOKEN", "installation"),
+        ("forge.example", &[], "gh_config", "gh_config"),
+    ] {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let root = scratch.path();
+        let log = root.join("calls");
+        let mut command = knives_gh_command(
+            root,
+            &["api", "--hostname", host, "rate_limit"],
+            &[("KNIVES_GH_CALL_LOG_DIR", &log)],
+            &[("OMP_SESSION_ID", SESSION)],
+        );
+        command.env("GH_REPO", format!("{host}/acme/widgets"));
+        for (index, (variable, value)) in secrets.iter().enumerate() {
+            if active.contains(&index) {
+                command.env(variable, value);
+            } else {
+                command.env_remove(variable);
+            }
+        }
+        fs::write(
+            root.join("gh"),
+            "#!/bin/sh\nprintf 'HTTP/1.1 403 Forbidden\\r\\nX-RateLimit-Remaining: 0\\r\\n\\r\\n{}'\nprintf 'gh: API rate limit exceeded (HTTP 403)\\n' >&2\nexit 1\n",
+        ).expect("write authenticated refusal fixture");
+        let output = command.output().expect("run knives gh");
+        assert_eq!(output.status.code(), Some(1));
+        let found = records(&log);
+        assert_eq!(found.len(), 1);
+        let (_, receipt) = &found[0];
+        assert_eq!(receipt["refusal"], "primary");
+        for (_, value) in secrets {
+            assert!(!receipt.to_string().contains(value));
+        }
+        if receipt["token_source"] != expected
+            || (token != "gh_config" && receipt["token"] != token)
+        {
+            mismatches.push(format!(
+                "{host} {active:?}: expected {expected}, got {} ({})",
+                receipt["token_source"], receipt["token"]
+            ));
+        }
+    }
     assert!(
         mismatches.is_empty(),
-        "misclassified GraphQL diagnostics: {mismatches:#?}"
+        "wrong credential source: {mismatches:?}"
     );
+}
+
+#[test]
+fn a_public_pull_request_url_keeps_its_host_over_the_enterprise_default() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let log = scratch.path().join("calls");
+    let mut command = knives_gh_command(
+        scratch.path(),
+        &[
+            "pr",
+            "view",
+            concat!("https://github", ".com/acme/widgets/pull/7"),
+        ],
+        &[("KNIVES_GH_CALL_LOG_DIR", &log)],
+        &[("OMP_SESSION_ID", SESSION), ("GH_HOST", "forge.example")],
+    );
+    command
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .env("GH_ENTERPRISE_TOKEN", "SyntheticWrongHost");
+    assert_eq!(
+        command.output().expect("run knives gh").status.code(),
+        Some(7)
+    );
+    let found = records(&log);
+    assert_eq!(found.len(), 1);
+    let (_, receipt) = &found[0];
+    assert_eq!(
+        receipt["profile"], "agent",
+        "public URL must route its App token"
+    );
+    assert_eq!(receipt["owner"], "acme");
+    assert_eq!(receipt["token"], "installation");
+    assert_eq!(receipt["token_source"], "GH_TOKEN");
+    assert!(!receipt.to_string().contains("SyntheticWrongHost"));
+}
+
+#[test]
+fn explicit_authorization_takes_precedence_over_environment_authentication() {
+    let mut incorrect = Vec::new();
+    for args in [
+        &[
+            "api",
+            "repos/acme/widgets",
+            "-H=Authorization: Basic SyntheticHeader",
+        ][..],
+        &[
+            "api",
+            "http://fixture:SyntheticUserInfo@forge.example/api/v3/rate_limit",
+        ],
+    ] {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let log = scratch.path().join("calls");
+        let mut command = knives_gh_command(
+            scratch.path(),
+            args,
+            &[("KNIVES_GH_CALL_LOG_DIR", &log)],
+            &[("OMP_SESSION_ID", SESSION)],
+        );
+        command
+            .env("GH_TOKEN", "SyntheticPublic")
+            .env("GH_ENTERPRISE_TOKEN", "SyntheticEnterprise");
+        assert_eq!(
+            command.output().expect("run knives gh").status.code(),
+            Some(7)
+        );
+        let found = records(&log);
+        assert_eq!(found.len(), 1);
+        let (_, receipt) = &found[0];
+        assert!(!receipt.to_string().contains("Synthetic"));
+        if receipt["token_source"] != "authorization_header" {
+            incorrect.push(receipt["token_source"].clone());
+        }
+    }
+    assert!(
+        incorrect.is_empty(),
+        "explicit auth precedence: {incorrect:?}"
+    );
+}
+
+#[test]
+fn an_explicitly_empty_gh_token_preserves_the_configuration_fallback() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let log = scratch.path().join("calls");
+    let mut command = knives_gh_command(
+        scratch.path(),
+        &["api", "repos/acme/widgets"],
+        &[("KNIVES_GH_CALL_LOG_DIR", &log)],
+        &[("OMP_SESSION_ID", SESSION), ("GH_TOKEN", "")],
+    );
+    command.env_remove("GITHUB_TOKEN");
+    assert_eq!(
+        command.output().expect("run knives gh").status.code(),
+        Some(7)
+    );
+    let found = records(&log);
+    assert_eq!(found.len(), 1);
+    let (_, receipt) = &found[0];
+    assert_eq!(
+        receipt["token_source"], "gh_config",
+        "empty GH_TOKEN must bypass App routing"
+    );
+    assert!(receipt["profile"].is_null());
+}
+
+#[test]
+fn an_empty_first_authorization_header_uses_the_environment_token() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let log = scratch.path().join("calls");
+    let output = knives_gh(
+        scratch.path(),
+        &[
+            "api",
+            "user",
+            "-H",
+            "Authorization:",
+            "--header=authorization: token SyntheticSecond",
+        ],
+        &[("KNIVES_GH_CALL_LOG_DIR", &log)],
+        &[
+            ("OMP_SESSION_ID", SESSION),
+            ("GH_HOST", "github.localhost"),
+            ("GH_TOKEN", "SyntheticEnvironment"),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(7));
+    let found = records(&log);
+    assert_eq!(found.len(), 1);
+    let (_, receipt) = &found[0];
+    assert_eq!(
+        receipt["token_source"], "GH_TOKEN",
+        "first Authorization header decides"
+    );
+    assert!(!receipt.to_string().contains("Synthetic"));
+}
+
+#[test]
+fn an_attached_repository_flag_uses_the_enterprise_token() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let root = scratch.path();
+    let log = root.join("calls");
+    let mut command = knives_gh_command(
+        root,
+        &["pr", "list", "-Rforge.example/acme/widgets"],
+        &[("KNIVES_GH_CALL_LOG_DIR", &log), ("GH_CONFIG_DIR", root)],
+        &[
+            ("OMP_SESSION_ID", SESSION),
+            ("GH_TOKEN", "SyntheticPublic"),
+            ("GH_ENTERPRISE_TOKEN", "SyntheticEnterprise"),
+        ],
+    );
+    command.env_remove("GH_HOST").env_remove("GH_REPO");
+    assert_eq!(
+        command.output().expect("run knives gh").status.code(),
+        Some(7)
+    );
+    let found = records(&log);
+    assert_eq!(found.len(), 1);
+    let (_, receipt) = &found[0];
+    assert_eq!(
+        receipt["token_source"], "GH_ENTERPRISE_TOKEN",
+        "attached -R chooses its host"
+    );
+    assert!(!receipt.to_string().contains("Synthetic"));
+}
+
+const APP_ROUTE_FLAG_CASES: &[(&str, &[&str], &str)] = &[
+    (
+        "literal template",
+        &[
+            "pr",
+            "view",
+            "7",
+            "--json",
+            "number",
+            "--template",
+            "-Rother-owner/widgets",
+        ],
+        "acme",
+    ),
+    (
+        "double dash as template value",
+        &[
+            "pr",
+            "view",
+            "7",
+            "--json",
+            "number",
+            "--template",
+            "--",
+            "-Rother-owner/widgets",
+        ],
+        "other-owner",
+    ),
+    (
+        "URL as grouped template value",
+        &[
+            "pr",
+            "list",
+            "-dt",
+            concat!("https://github", ".com/other-owner/widgets/pull/7"),
+            "--json",
+            "number",
+        ],
+        "acme",
+    ),
+    (
+        "repo spelling as label value",
+        &["pr", "list", "-l", "-Rother-owner/widgets"],
+        "acme",
+    ),
+    (
+        "last repository flag",
+        &[
+            "pr",
+            "list",
+            "-Rother-owner/widgets",
+            "-R",
+            "final-owner/widgets",
+        ],
+        "final-owner",
+    ),
+    (
+        "repo spelling in attached branch name",
+        &[
+            "issue",
+            "develop",
+            "7",
+            "-Racme/widgets",
+            "-nxRother-owner/widgets",
+        ],
+        "acme",
+    ),
+    (
+        "double dash as template value before subcommand",
+        &[
+            "pr",
+            "--template",
+            "--",
+            "view",
+            "7",
+            "--json",
+            "number",
+            "-Rother-owner/widgets",
+        ],
+        "other-owner",
+    ),
+];
+
+#[test]
+fn an_attached_repo_spelling_in_a_template_keeps_the_checkout_app_route() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let root = scratch.path();
+    let log = root.join("calls");
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "remote",
+            "add",
+            "origin",
+            concat!("https://github", ".com/acme/widgets.git"),
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .expect("start git")
+                .success(),
+            "{args:?}"
+        );
+    }
+    let mut wrong_owners = Vec::new();
+    for (index, &(name, args, owner)) in APP_ROUTE_FLAG_CASES.iter().enumerate() {
+        let log = log.join(index.to_string());
+        let mut command = knives_gh_command(
+            root,
+            args,
+            &[("KNIVES_GH_CALL_LOG_DIR", &log), ("GH_CONFIG_DIR", root)],
+            &[("OMP_SESSION_ID", SESSION)],
+        );
+        for name in ["GH_HOST", "GH_REPO", "GH_TOKEN", "GITHUB_TOKEN"] {
+            command.env_remove(name);
+        }
+        assert_eq!(
+            command.output().expect("run knives gh").status.code(),
+            Some(7)
+        );
+        let found = records(&log);
+        assert_eq!(found.len(), 1);
+        let (_, receipt) = &found[0];
+        assert_eq!(receipt["profile"], "agent");
+        assert_eq!(receipt["token"], "installation");
+        if receipt["owner"] != owner {
+            wrong_owners.push(format!(
+                "{name}: expected {owner}, got {}",
+                receipt["owner"]
+            ));
+        }
+    }
+    assert!(
+        wrong_owners.is_empty(),
+        "flag values changed App routes: {wrong_owners:?}"
+    );
+}
+
+#[test]
+fn an_enterprise_default_filters_out_a_public_remote_marker() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let root = scratch.path();
+    let log = root.join("calls");
+    fs::write(
+        root.join("hosts.yml"),
+        "forge.example:\n    user: fixture\n",
+    )
+    .expect("write sole Enterprise host");
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://forge.example/acme/widgets.git",
+        ],
+        &[
+            "remote",
+            "add",
+            "upstream",
+            concat!("https://github", ".com/acme/widgets.git"),
+        ],
+        &["config", "--local", "remote.upstream.gh-resolved", "base"],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .expect("start git")
+                .success(),
+            "{args:?}"
+        );
+    }
+    let mut command = knives_gh_command(
+        root,
+        &["pr", "list"],
+        &[("KNIVES_GH_CALL_LOG_DIR", &log), ("GH_CONFIG_DIR", root)],
+        &[
+            ("OMP_SESSION_ID", SESSION),
+            ("GH_TOKEN", "SyntheticPublic"),
+            ("GH_ENTERPRISE_TOKEN", "SyntheticEnterprise"),
+        ],
+    );
+    command.env_remove("GH_HOST").env_remove("GH_REPO");
+    assert_eq!(
+        command.output().expect("run knives gh").status.code(),
+        Some(7)
+    );
+    let found = records(&log);
+    assert_eq!(found.len(), 1);
+    let (_, receipt) = &found[0];
+    assert_eq!(
+        receipt["token_source"], "GH_ENTERPRISE_TOKEN",
+        "stock default-host filter excludes the public marker"
+    );
+    assert!(!receipt.to_string().contains("Synthetic"));
 }
 
 #[cfg(target_os = "linux")]

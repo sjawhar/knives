@@ -65,7 +65,7 @@ fn terminator_ends_the_flags(args: &[String]) {
             continue;
         }
         assert_ne!(word, "--", "a terminator among the flags of {args:?}");
-        value_next = takes_value(word);
+        value_next = takes_value(args, word);
     }
     if let Some(cut) = args.get(flags.len()) {
         assert!(
@@ -169,9 +169,10 @@ fn routing_names_one_owner(args: &[String]) {
             if word == "-R" || word == "--repo" {
                 flags.get(index + 1) == Some(&spec)
             } else {
-                word.strip_prefix("--repo=")
-                    .or_else(|| word.strip_prefix("-R="))
-                    == Some(spec.as_str())
+                word.strip_prefix("--repo=") == Some(spec.as_str())
+                    || word.strip_prefix("-R").is_some_and(|attached| {
+                        attached == spec || attached.strip_prefix('=') == Some(spec.as_str())
+                    })
             }
         });
         assert!(

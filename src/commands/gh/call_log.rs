@@ -28,14 +28,16 @@ use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 
 use serde::Serialize;
 use serde_json::Value;
 
-use super::api_response::{JSON_PARSE_MAX, ResponseHead};
+use super::api_response::{HEADER_VALUE_MAX, JSON_PARSE_MAX, ResponseHead};
+use super::debug_trace::{self, Mode, Traced};
+use super::receipt_auth::{Auth, url_host};
 use super::receipt_text::{
-    DIAGNOSTIC_MAX, body_fields, decode_ascii_escapes, graphql_rate_limited, scrub,
+    DIAGNOSTIC_MAX, Echoes, body_fields, decode_ascii_escapes, graphql_rate_limited, scrub,
 };
 
 /// The variable that names the directory the records go to, ahead of the
@@ -70,6 +72,14 @@ const ARGUMENT_MAX: usize = 200;
 /// method POST (gh 2.98 `gh api --help`).
 const API_PARAMETER_FLAGS: &[&str] = &["-f", "--raw-field", "-F", "--field", "--input"];
 
+/// The variables gh reads a credential from (gh 2.98 `gh help environment`).
+const CREDENTIAL_VARIABLES: &[&str] = &[
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+];
+
 /// How the token gh ran with came to it.
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -80,7 +90,7 @@ enum TokenSource {
     /// Another token that helper answered with: the profile's fallback secret
     /// for an owner the App is not installed on.
     Fallback,
-    /// The caller's own `GH_TOKEN`, which knives leaves as it is.
+    /// A token from the environment gh inherited.
     Inherited,
     /// None: gh ran on its own auth.
     None,
@@ -100,7 +110,8 @@ pub(super) enum Refusal {
     /// A GraphQL query refused with a `RATE_LIMITED` error, which GitHub
     /// answers with HTTP 200, so gh names no status.
     Graphql,
-    /// HTTP 429 confirms a rate refusal without identifying its limit.
+    /// A refusal whose limit the receipt cannot name: HTTP 429 without one,
+    /// or gh's stderr naming one with no response of GitHub's to confirm it.
     Unknown,
 }
 
@@ -118,6 +129,7 @@ struct Record<'a> {
     profile: Option<&'a str>,
     owner: Option<&'a str>,
     token: TokenSource,
+    token_source: &'static str,
     exit_code: i32,
     refusal: Option<Refusal>,
     /// The response status, or the status a diagnostic names without a response.
@@ -153,11 +165,52 @@ struct Pending {
     profile: Option<String>,
     owner: Option<String>,
     token: TokenSource,
+    token_source: &'static str,
+    /// Whether gh sends a token knives exports as `GH_TOKEN`.
+    reads_gh_token: bool,
+    credentials: Credentials,
     refusal: Option<Refusal>,
     http_status: Option<u16>,
     response: Option<Response>,
     refusal_stderr: Option<String>,
     refusal_is_graphql_diagnostic: bool,
+    trace: Mode,
+    /// Why gh's trace gave no response, when it gave none.
+    trace_gap: Option<&'static str>,
+}
+
+impl Pending {
+    fn echoes(&self) -> Echoes<'_> {
+        Echoes {
+            args: &self.args,
+            credentials: &self.credentials.0,
+        }
+    }
+}
+
+/// The values of the credentials gh could send this call: the variables gh
+/// reads and the token knives minted. A receipt removes each wherever it
+/// appears, whatever its shape; nothing writes or prints them.
+#[derive(Default)]
+struct Credentials(Vec<String>);
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "Credentials({} values)", self.0.len())
+    }
+}
+
+impl Credentials {
+    fn from_environment() -> Self {
+        Self(
+            CREDENTIAL_VARIABLES
+                .iter()
+                .filter_map(std::env::var_os)
+                .map(|value| value.to_string_lossy().into_owned())
+                .filter(|value| !value.is_empty())
+                .collect(),
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -165,22 +218,22 @@ struct Response {
     head: ResponseHead,
     body: Option<String>,
     body_bytes: usize,
+    /// The body parsed as JSON, so it says whether it names a limit.
+    body_read: bool,
     body_limit: Option<Refusal>,
 }
 
 impl Response {
+    /// The limit GitHub's answer names: in its body, else by its headers. A
+    /// body that names none outranks gh's stderr, which gh writes from that
+    /// same body; gh's stderr counts only when the body could not be read.
     fn refusal(&self, stderr: Option<Refusal>) -> Option<Refusal> {
-        let status = self.head.status;
-        if status == 200 {
-            return self.body_limit.or(stderr);
-        }
         let body = self.body_limit;
-        let known = |kind: &Refusal| *kind != Refusal::Unknown;
-        if let Some(kind) = body.filter(known).or_else(|| stderr.filter(known)) {
+        if let Some(kind) = body.filter(|kind| *kind != Refusal::Unknown) {
             return Some(kind);
         }
         let headers = &self.head.rate_limit_headers;
-        match status {
+        match self.head.status {
             403 | 429 if headers.contains_key("retry-after") => Some(Refusal::Secondary),
             403 | 429
                 if headers
@@ -189,9 +242,18 @@ impl Response {
             {
                 Some(Refusal::Primary)
             }
-            _ => body.or(stderr),
+            _ => body.or_else(|| stderr.filter(|_| !self.body_read)),
         }
     }
+}
+
+/// GitHub's answer to a call's request: its head, the body as far as knives
+/// read it, the body's full length, and whether it answered a GraphQL query.
+struct Answer<'a> {
+    head: ResponseHead,
+    body: &'a [u8],
+    body_bytes: usize,
+    graphql: bool,
 }
 
 struct BodyRefusal {
@@ -231,7 +293,7 @@ fn classify_response_body(body: &Value, status: u16, graphql: bool) -> Option<Bo
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    classify_limit(&message.to_ascii_lowercase(), Some(status)).map(|kind| BodyRefusal {
+    classify_limit(&message.to_ascii_lowercase(), status).map(|kind| BodyRefusal {
         kind,
         graphql_error: None,
     })
@@ -243,6 +305,8 @@ fn classify_response_body(body: &Value, status: u16, graphql: bool) -> Option<Bo
 pub(super) struct Call {
     /// None outside an agent context: nothing is written.
     pending: Option<Arc<Mutex<Option<Pending>>>>,
+    /// How gh's stderr carries its trace ([`Call::trace`]).
+    trace: OnceLock<Mode>,
     /// The signal delivered to knives, which the signal handler itself stores
     /// at delivery; 0 for none.
     signalled: Arc<AtomicUsize>,
@@ -252,50 +316,121 @@ impl Call {
     /// The record of a call with these arguments, started now; one that
     /// writes nothing outside an agent context ([`agent_context`]).
     pub(super) fn start(args: &[String]) -> Self {
-        Self::start_inner(args, true)
+        Self::start_inner(args, true, None)
     }
 
     /// The forge can use this inside a process running many gh children.
-    pub(super) fn start_direct(args: &[&str]) -> Self {
+    pub(super) fn start_direct(repo: &Path, args: &[&str]) -> Self {
         let args: Vec<_> = args.iter().map(|word| (*word).to_owned()).collect();
-        Self::start_inner(&args, false)
+        Self::start_inner(&args, false, Some(repo))
     }
 
-    fn start_inner(args: &[String], watch_signals: bool) -> Self {
+    fn start_inner(args: &[String], watch_signals: bool, cwd: Option<&Path>) -> Self {
         let signalled = Arc::new(AtomicUsize::new(0));
         if !agent_context() {
             return Self {
                 pending: None,
+                trace: OnceLock::new(),
                 signalled,
             };
         }
+        let auth = Auth::for_args(args, cwd);
         let pending = Arc::new(Mutex::new(Some(Pending {
             started: jiff::Timestamp::now(),
             args: args.to_vec(),
             profile: None,
             owner: None,
-            token: if std::env::var_os("GH_TOKEN").is_some() {
-                TokenSource::Inherited
-            } else {
-                TokenSource::None
-            },
+            token: token_kind(auth),
+            token_source: auth.source(),
+            reads_gh_token: auth.reads_gh_token(),
+            credentials: Credentials::from_environment(),
             refusal: None,
             http_status: None,
             response: None,
             refusal_stderr: None,
             refusal_is_graphql_diagnostic: false,
+            trace: Mode::Off,
+            trace_gap: None,
         })));
         if watch_signals {
             record_on_signal(Arc::clone(&pending), Arc::clone(&signalled));
         }
         Self {
             pending: Some(pending),
+            trace: OnceLock::new(),
             signalled,
         }
     }
 
+    /// Decides once how this call reads gh's trace ([`debug_trace::mode`]):
+    /// a call that keeps no record, or whose response gh's stdout shows
+    /// (`captured`), reads none.
+    pub(super) fn trace(&self, captured: bool) -> Mode {
+        *self.trace.get_or_init(|| {
+            let Some(pending) = self.pending.as_deref().filter(|_| !captured) else {
+                return Mode::Off;
+            };
+            pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_mut()
+                .map_or(Mode::Off, |pending| {
+                    let (_, command, _) = command_and_words(&pending.args);
+                    let mode = debug_trace::mode(command.as_deref(), &pending.args);
+                    pending.trace = mode;
+                    mode
+                })
+        })
+    }
+
+    /// The mode [`Call::trace`] decided, or [`Mode::Off`] before it.
+    pub(super) fn trace_mode(&self) -> Mode {
+        self.trace.get().copied().unwrap_or_default()
+    }
+
+    /// What gh's trace showed of this call's last request. Each run of a
+    /// watch replaces the last one's.
+    pub(super) fn saw_trace(&self, traced: Traced) {
+        match traced {
+            Traced::Nothing => {}
+            Traced::Response {
+                head,
+                body,
+                graphql,
+            } => {
+                let body = body.unwrap_or_default();
+                self.keep_response(Answer {
+                    head,
+                    body: &body,
+                    body_bytes: body.len(),
+                    graphql,
+                });
+            }
+            Traced::Unreadable(reason) => self.with_pending(|pending| {
+                pending.response = None;
+                pending.trace_gap = Some(reason);
+            }),
+        }
+    }
+
+    fn with_pending(&self, change: impl FnOnce(&mut Pending)) {
+        let Some(pending) = &self.pending else {
+            return;
+        };
+        if let Some(pending) = pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            change(pending);
+        }
+    }
+
     /// The call runs with `token`, which the `profile` helper minted for
-    /// `owner`. Only whether it is an installation token is kept.
+    /// `owner` and knives exports as `GH_TOKEN`. Only whether it is an
+    /// installation token is kept; the value is kept only to remove it from
+    /// the receipt. gh does not send that token with a header of the
+    /// caller's or to an enterprise host, so such a call keeps its source.
     pub(super) fn minted(&self, profile: &str, owner: Option<&str>, token: &str) {
         let Some(pending) = &self.pending else {
             return;
@@ -305,8 +440,13 @@ impl Call {
             .unwrap_or_else(PoisonError::into_inner)
             .as_mut()
         {
+            pending.credentials.0.push(token.to_owned());
+            if !pending.reads_gh_token {
+                return;
+            }
             pending.profile = Some(profile.to_owned());
             pending.owner = owner.map(str::to_owned);
+            pending.token_source = "GH_TOKEN";
             pending.token = if token.starts_with("ghs_") {
                 TokenSource::Installation
             } else {
@@ -336,10 +476,31 @@ impl Call {
             .as_mut()
         {
             let message = String::from_utf8_lossy(line);
+            let suffix = String::from_utf8_lossy(tail);
+            let request_url = status
+                .filter(|_| message.starts_with("HTTP ") || message.contains(": HTTP "))
+                .and_then(|_| diagnostic_url(&suffix).or_else(|| diagnostic_url(&message)));
+            if pending.token_source != "authorization_header"
+                && let Some(host) = request_url.and_then(url_host)
+            {
+                let auth = Auth::for_host(host);
+                if pending.profile.is_none()
+                    || matches!(
+                        auth,
+                        Auth::Config { enterprise: true }
+                            | Auth::Environment("GH_ENTERPRISE_TOKEN" | "GITHUB_ENTERPRISE_TOKEN")
+                    )
+                {
+                    pending.profile = None;
+                    pending.owner = None;
+                    pending.token = token_kind(auth);
+                    pending.token_source = auth.source();
+                }
+            }
             let diagnostic = is_diagnostic(&message).then(|| {
                 let clean = scrub(
                     &message,
-                    &pending.args,
+                    pending.echoes(),
                     line.len() == super::STDERR_LINE_KEPT,
                 );
                 clean
@@ -354,7 +515,13 @@ impl Call {
             {
                 pending.refusal = Some(refusal);
                 pending.refusal_is_graphql_diagnostic = diagnostic.is_some()
-                    && (message.starts_with("GraphQL: ") || message.contains(": GraphQL: "));
+                    && (message.starts_with("GraphQL: ")
+                        || message.contains(": GraphQL: ")
+                        || request_url.is_some_and(|url| {
+                            url.split(['?', '#'])
+                                .next()
+                                .is_some_and(|path| path.ends_with("/graphql"))
+                        }));
                 if let Some(diagnostic) = diagnostic {
                     pending.refusal_stderr = Some(diagnostic);
                 }
@@ -365,18 +532,38 @@ impl Call {
         }
     }
 
-    /// Keep the HTTP response separately from the diagnostic gh derives from it.
-    pub(super) fn saw_response(&self, mut head: ResponseHead, body: &[u8], body_bytes: usize) {
-        let Some(pending) = &self.pending else {
-            return;
-        };
-        if let Some(pending) = pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_mut()
-        {
-            let graphql = super::api_endpoint(&pending.args)
-                .is_some_and(|endpoint| endpoint.trim_start_matches('/') == "graphql");
+    /// Keep the `gh api` response separately from the diagnostic gh derives
+    /// from it.
+    pub(super) fn saw_response(&self, head: ResponseHead, body: &[u8], body_bytes: usize) {
+        let graphql = self.pending.as_deref().is_some_and(|pending| {
+            pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .and_then(|pending| super::api_endpoint(&pending.args))
+                .is_some_and(|endpoint| endpoint.trim_start_matches('/') == "graphql")
+        });
+        self.keep_response(Answer {
+            head,
+            body,
+            body_bytes,
+            graphql,
+        });
+    }
+
+    /// Keep a refused response: its status, the rate headers with their
+    /// values scrubbed, and the body's selected fields. The record holds the
+    /// last request's answer, so one that refused nothing clears an earlier.
+    fn keep_response(&self, answer: Answer<'_>) {
+        let Answer {
+            mut head,
+            body,
+            body_bytes,
+            graphql,
+        } = answer;
+        self.with_pending(|pending| {
+            pending.trace_gap = None;
+            pending.response = None;
             if head.status >= 400 || head.status == 200 && graphql {
                 let json = (body_bytes == body.len() && body_bytes <= JSON_PARSE_MAX)
                     .then(|| serde_json::from_slice::<Value>(body).ok())
@@ -386,9 +573,10 @@ impl Call {
                     .and_then(|json| classify_response_body(json, head.status, graphql));
                 let body = json.as_ref().and_then(|json| {
                     let preferred_error = body_limit.as_ref().and_then(|limit| limit.graphql_error);
-                    body_fields(json, graphql, preferred_error, &pending.args)
+                    body_fields(json, graphql, preferred_error, pending.echoes())
                 });
-                for (name, value) in &mut head.rate_limit_headers {
+                let mut truncated = head.truncated;
+                head.rate_limit_headers.retain(|name, value| {
                     // A valid count or standard resource name can also appear in argv.
                     let public_counter = if *name == "x-ratelimit-resource" {
                         matches!(
@@ -398,21 +586,25 @@ impl Call {
                     } else {
                         value.bytes().all(|byte| byte.is_ascii_digit())
                     };
-                    let args = if public_counter {
-                        &[]
-                    } else {
-                        pending.args.as_slice()
+                    let echoes = Echoes {
+                        args: if public_counter { &[] } else { &pending.args },
+                        credentials: &pending.credentials.0,
                     };
-                    *value = scrub(value, args, false);
-                }
+                    *value = scrub(value, echoes, false);
+                    let kept = value.len() <= HEADER_VALUE_MAX;
+                    truncated |= !kept;
+                    kept
+                });
+                head.truncated = truncated;
                 pending.response = Some(Response {
                     head,
                     body,
                     body_bytes,
+                    body_read: json.is_some(),
                     body_limit: body_limit.map(|limit| limit.kind),
                 });
             }
-        }
+        });
     }
 
     /// Append the call's one line, with the exit code knives exits with,
@@ -536,11 +728,14 @@ impl Pending {
         let api = command.as_deref() == Some("api");
         let failed = exit_code != 0;
         let response = self.response.as_ref().filter(|_| failed);
-        let typed_graphql = failed
-            && !api
-            && response.is_none()
-            && self.http_status.is_none()
-            && self.refusal_is_graphql_diagnostic;
+        // A refusal gh's stderr named, with no response of GitHub's to read.
+        let unconfirmed = failed && response.is_none() && self.refusal.is_some();
+        let typed_graphql = unconfirmed
+            && (self.refusal_is_graphql_diagnostic
+                || matches!(
+                    super::command_words(&self.args),
+                    Some(("pr", _, "list" | "ls"))
+                ));
         let record = Record {
             time: self.started.to_string(),
             session_id: session_id(),
@@ -556,6 +751,7 @@ impl Pending {
             profile: self.profile.as_deref(),
             owner: self.owner.as_deref(),
             token: self.token,
+            token_source: self.token_source,
             exit_code,
             // gh echoes text a person wrote, such as an issue title, to
             // stderr on success, so only a failed call is read as refused.
@@ -572,10 +768,9 @@ impl Pending {
                 .map(|response| response.body_bytes),
             rate_limit_headers: response
                 .map(|response| RateLimitHeaders::Captured(&response.head.rate_limit_headers))
-                .or_else(|| typed_graphql.then_some(RateLimitHeaders::Unavailable)),
+                .or_else(|| unconfirmed.then_some(RateLimitHeaders::Unavailable)),
             rate_limit_resource: typed_graphql.then_some("graphql"),
-            response_headers_unavailable_reason: typed_graphql
-                .then_some("gh typed command exposes no response headers"),
+            response_headers_unavailable_reason: unconfirmed.then(|| self.headers_gap(api)),
             response_headers_truncated: response
                 .and_then(|response| response.head.truncated.then_some(true)),
             refusal_stderr: self.refusal_stderr.as_deref().filter(|_| failed),
@@ -589,6 +784,31 @@ impl Pending {
             let _ = append(&dir.join(day), &format!("{box_name}.jsonl"), &line);
         }
     }
+}
+
+impl Pending {
+    /// Why a refusal's record holds no response of GitHub's.
+    const fn headers_gap(&self, api: bool) -> &'static str {
+        match (self.trace_gap, self.trace) {
+            (Some(reason), _) => reason,
+            (None, Mode::Strip | Mode::Observe) => "gh's trace shows no response to this call",
+            (None, Mode::Off) if api => "gh api printed no response knives could read",
+            (None, Mode::Off) => "gh typed command exposes no response headers",
+        }
+    }
+}
+
+const fn token_kind(auth: Auth) -> TokenSource {
+    match auth {
+        Auth::Environment(_) => TokenSource::Inherited,
+        Auth::Config { .. } | Auth::RequestHeader => TokenSource::None,
+    }
+}
+
+/// go-gh HTTP errors end with the request URL in parentheses.
+fn diagnostic_url(text: &str) -> Option<&str> {
+    let (_, url) = text.trim_end().strip_suffix(')')?.rsplit_once(" (")?;
+    (url.starts_with("https://") || url.starts_with("http://")).then_some(url)
 }
 
 /// gh writes plain diagnostics and diagnostics wrapped by a command.
@@ -613,30 +833,35 @@ fn is_diagnostic(text: &str) -> bool {
 /// triggered an abuse detection mechanism", or "API rate limit exceeded" /
 /// "API rate limit already exceeded for installation ID <n>" (for user ID, or
 /// address). A bare phrase in arbitrary output can be an echoed label.
+///
+/// A line with no status names no limit: go-gh joins the messages of all a
+/// response's GraphQL errors with ", ", and a message can hold ", " too, so
+/// the line cannot say which error, if any, a limit refused. Only GitHub's
+/// response names it ([`Response::refusal`]).
 fn read_stderr_line(line: &[u8], tail: &[u8]) -> (Option<Refusal>, Option<u16>) {
     let text = String::from_utf8_lossy(line).to_ascii_lowercase();
     let status = http_status(&text)
         .or_else(|| http_status(&String::from_utf8_lossy(tail).to_ascii_lowercase()));
-    let named =
-        if matches!(status, None | Some(200)) && is_diagnostic(&String::from_utf8_lossy(line)) {
-            let graphql = text
-                .strip_prefix("graphql: ")
-                .or_else(|| text.split_once(": graphql: ").map(|(_, message)| message));
-            graphql.map_or_else(
-                || text.strip_prefix("gh: ").and_then(named_graphql_limit),
-                |messages| {
-                    // go-gh joins the messages with a comma and a space.
-                    messages
-                        .split(", ")
-                        .filter_map(named_graphql_limit)
-                        .min_by_key(|kind| *kind != Refusal::Secondary)
-                },
-            )
-        } else {
-            None
-        };
-    (named.or_else(|| classify_limit(&text, status)), status)
+    let refusal = match status {
+        None | Some(200) => (is_diagnostic(&String::from_utf8_lossy(line))
+            && LIMIT_WORDS.iter().any(|words| text.contains(words)))
+        .then_some(Refusal::Unknown),
+        Some(status) => classify_limit(&text, status),
+    };
+    (refusal, status)
 }
+
+/// Words of GitHub's that name a rate limit, in lower case.
+const LIMIT_WORDS: [&str; 8] = [
+    "secondary rate limit",
+    "secondary rate-limit",
+    "abuse detection mechanism",
+    "api rate limit exceeded",
+    "api rate limit already exceeded",
+    "primary rate limit",
+    "exceeded the rate limit",
+    "exceeded your rate limit",
+];
 
 fn named_graphql_limit(message: &str) -> Option<Refusal> {
     if [
@@ -666,8 +891,8 @@ fn named_graphql_limit(message: &str) -> Option<Refusal> {
     }
 }
 
-fn classify_limit(text: &str, status: Option<u16>) -> Option<Refusal> {
-    if matches!(status, Some(403 | 429))
+fn classify_limit(text: &str, status: u16) -> Option<Refusal> {
+    if matches!(status, 403 | 429)
         && [
             "secondary rate limit",
             "secondary rate-limit",
@@ -680,12 +905,8 @@ fn classify_limit(text: &str, status: Option<u16>) -> Option<Refusal> {
     } else if text.contains("api rate limit exceeded")
         || text.contains("api rate limit already exceeded")
     {
-        match status {
-            Some(403 | 429) => Some(Refusal::Primary),
-            None | Some(200) => Some(Refusal::Graphql),
-            _ => None,
-        }
-    } else if status == Some(429) || status == Some(403) && text.contains("rate limit") {
+        matches!(status, 403 | 429).then_some(Refusal::Primary)
+    } else if status == 429 || status == 403 && text.contains("rate limit") {
         Some(Refusal::Unknown)
     } else {
         None
@@ -986,9 +1207,20 @@ mod tests {
             ),
             (
                 "GraphQL: API rate limit already exceeded for installation ID 2.",
-                Some(Refusal::Primary),
+                Some(Refusal::Unknown),
                 None,
             ),
+            (
+                "GraphQL: Invalid label, API rate limit exceeded, for this query",
+                Some(Refusal::Unknown),
+                None,
+            ),
+            (
+                "gh: You have exceeded a secondary rate limit.",
+                Some(Refusal::Unknown),
+                None,
+            ),
+            ("GraphQL: Could not resolve to a Repository.", None, None),
             ("gh: Not Found (HTTP 404)", None, Some(404)),
             ("gh: HTTP 429", Some(Refusal::Unknown), Some(429)),
             ("gh: HTTP 502", None, Some(502)),
