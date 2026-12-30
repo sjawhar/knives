@@ -62,6 +62,25 @@ fn publish(lab: &Lab) -> CommitId {
     published
 }
 
+/// A `record: published` note of `integration` that names `commit`.
+fn note_published(lab: &Lab, home: &tempfile::TempDir, commit: &CommitId) {
+    let noted = lab::knives(
+        lab,
+        home,
+        &[
+            "notch",
+            "integration",
+            "-m",
+            "record: published as v1.0.0-int.1",
+            "--evidence",
+            commit.as_str(),
+            "--repo",
+            "demo",
+        ],
+    );
+    assert!(noted.status.success(), "fixture: note: {}", both(&noted));
+}
+
 /// `integration` moved to a merge of `parents` made by hand, `edit` run on
 /// its working copy first; the working copy off it. Its commit.
 fn compose(lab: &Lab, parents: &[&str], edit: impl FnOnce(&std::path::Path)) -> CommitId {
@@ -839,18 +858,42 @@ struct TailLab {
     old_base: CommitId,
 }
 
-/// The tag that marks W1 a published release of `integration`.
+/// The tag on W1 in [`W1Published::Tag`].
 const W1_TAG: &str = "v1.0.0-int.1";
 
+/// What says that W1, the old chain's newest release, was published.
+#[derive(Clone, Copy)]
+enum W1Published {
+    /// Nothing does.
+    Nothing,
+    /// A tag, [`W1_TAG`], and nothing else.
+    Tag,
+    /// A `record: published` note of `integration` that names W1.
+    Note,
+}
+
 /// W0, the first cut of `feat/alpha`, published; then W1, a merge of W0 and
-/// `feat/beta` published by hand, which no event records, with the tag
-/// [`W1_TAG`] where `tagged`; then upstream moves on; `feat/line`, a branch
-/// on the upstream trunk's new commit; then `integration` published by hand
-/// as a merge of W1 and `feat/line` that leaves `feat/alpha` and
-/// `feat/beta` behind, with `edit` run on the merge. So the old chain's
-/// newest release is published and never recorded, and the release on the
-/// new base is a fast-forward of it.
-fn unrecorded_tail_lab(tagged: bool, edit: impl FnOnce(&std::path::Path)) -> TailLab {
+/// `feat/beta` published by hand, which no event records, and of which
+/// `published` says it was published; then upstream moves on; `feat/line`,
+/// a branch on the upstream trunk's new commit; then `integration`
+/// published by hand as a merge of W1 and `feat/line` that leaves
+/// `feat/alpha` and `feat/beta` behind, with `edit` run on the merge. So
+/// the old chain's newest release is published and never recorded, and the
+/// release on the new base is a fast-forward of it.
+fn unrecorded_tail_lab(published: W1Published, edit: impl FnOnce(&std::path::Path)) -> TailLab {
+    tail_lab(published, false, edit)
+}
+
+/// [`unrecorded_tail_lab`], where `rewrite_w0` rewrites W0 in its metadata
+/// alone after its cut and before its first push
+/// (`jj metaedit --update-author-timestamp`): the publish remote holds a
+/// standing rewrite of the recorded write, and W1 stands on that rewrite.
+/// [`TailLab::w0`] is the recorded write either way.
+fn tail_lab(
+    published: W1Published,
+    rewrite_w0: bool,
+    edit: impl FnOnce(&std::path::Path),
+) -> TailLab {
     let lab = Lab::new();
     lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
     let home = fixed_home(&lab);
@@ -861,13 +904,21 @@ fn unrecorded_tail_lab(tagged: bool, edit: impl FnOnce(&std::path::Path)) -> Tai
         both(&first)
     );
     let alpha = commit_at(&lab, "feat/alpha");
-    let w0 = publish(&lab);
+    let w0 = commit_at(&lab, "integration");
+    if rewrite_w0 {
+        lab.jj_work(["metaedit", "--update-author-timestamp", "-r", "integration"]);
+        assert_ne!(commit_at(&lab, "integration"), w0, "fixture: W0 rewritten");
+    }
+    let published_w0 = publish(&lab);
+    assert_eq!(published_w0 == w0, !rewrite_w0, "fixture: W0 published");
     lab.branch("feat/beta", "beta.txt", "beta one\n");
     let beta = commit_at(&lab, "feat/beta");
     let w1 = compose(&lab, &["integration", "feat/beta"], |_| {});
     assert_eq!(publish(&lab), w1, "fixture: W1 is published");
-    if tagged {
-        lab.jj_work(["tag", "set", W1_TAG, "-r", w1.as_str()]);
+    match published {
+        W1Published::Nothing => {}
+        W1Published::Tag => lab.jj_work(["tag", "set", W1_TAG, "-r", w1.as_str()]),
+        W1Published::Note => note_published(&lab, &home, &w1),
     }
     let old_base = commit_at(&lab, "main@upstream");
     lab.advance_upstream("upstream moved on\n");
@@ -896,10 +947,11 @@ fn unrecorded_tail_lab(tagged: bool, edit: impl FnOnce(&std::path::Path)) -> Tai
 
 #[test]
 fn a_new_base_record_ends_an_old_chain_whose_newest_release_was_never_recorded() {
-    // Given: the old chain's newest release W1 is published (a tag names
-    // it) and no event records it, and the release on the new base is a
-    // fast-forward of W1 that leaves every old member behind.
-    let fixture = unrecorded_tail_lab(true, |_| {});
+    // Given: the old chain's newest release W1 is published (a `record:
+    // published` note of `integration` names it) and no event records it,
+    // and the release on the new base is a fast-forward of W1 that leaves
+    // every old member behind.
+    let fixture = unrecorded_tail_lab(W1Published::Note, |_| {});
     let before = entries(&fixture.home);
 
     // When: the cut runs with `--new-base`.
@@ -914,7 +966,20 @@ fn a_new_base_record_ends_an_old_chain_whose_newest_release_was_never_recorded()
     // the record, knows no new base and no record of W1, so it names W1 as
     // a parent stacked on a merge, as it names the line of
     // `a_new_base_record_reads_the_base_of_a_line_that_merged_an_older_branch`.
-    let out = both(&recorded);
+    assert_records_the_end_at_w1(&fixture, &before, &recorded);
+}
+
+/// What a record on a new base over `fixture`'s W1 states, `before` the
+/// entries it found: exit 1, one event appended and every earlier entry as
+/// it was; the new base, the reason, the proof, W0 as the old chain's last
+/// record and W1 as its end; W1 a carrier and in no member evidence;
+/// `feat/line` a member; no old member a member or lost.
+fn assert_records_the_end_at_w1(
+    fixture: &TailLab,
+    before: &[knives::ledger::Entry],
+    recorded: &std::process::Output,
+) {
+    let out = both(recorded);
     assert_eq!(recorded.status.code(), Some(1), "{out}");
     let now = entries(&fixture.home);
     assert_eq!(now.len(), before.len() + 1, "{out}");
@@ -944,6 +1009,14 @@ fn a_new_base_record_ends_an_old_chain_whose_newest_release_was_never_recorded()
     );
     assert!(!text.contains("; lost:"), "{text}");
     assert!(records_carrier(&event, &fixture.w1), "{event:?}");
+    assert!(
+        !event
+            .evidence
+            .iter()
+            .skip(1)
+            .any(|member| member == fixture.w1.as_str()),
+        "W1 is in no member evidence: {event:?}"
+    );
     assert!(records_member(&event, &fixture.line), "{event:?}");
     for old in [&fixture.w1, &fixture.alpha, &fixture.beta] {
         assert!(!records_member(&event, old), "{old:?}: {event:?}");
@@ -960,32 +1033,78 @@ fn a_new_base_record_ends_an_old_chain_whose_newest_release_was_never_recorded()
 }
 
 #[test]
+fn a_new_base_record_ends_an_old_chain_on_a_metadata_rewrite_of_its_last_record() {
+    // Given: the lab where W0 was rewritten in its metadata alone after its
+    // cut and before its first push, so W1, published and noted, stands on
+    // the published rewrite of W0 and not on the recorded W0.
+    let fixture = tail_lab(W1Published::Note, true, |_| {});
+    let before = entries(&fixture.home);
+
+    // When: the cut runs with `--new-base`.
+    let recorded = cut_on_a_new_base(&fixture.lab, &fixture.home);
+
+    // Then: W1 still ends the old chain: the rewrite stands for W0.
+    assert_records_the_end_at_w1(&fixture, &before, &recorded);
+}
+
+#[test]
 fn a_new_base_record_over_an_old_release_nothing_publishes_is_refused() {
     // Given: the same lab, where nothing publishes W1: no tag names it and
     // no `record: published` note names it, so it is no release of the
     // old chain, only a merge on the old base.
-    let fixture = unrecorded_tail_lab(false, |_| {});
+    let fixture = unrecorded_tail_lab(W1Published::Nothing, |_| {});
     let before = entries(&fixture.home).len();
 
     // When: the cut runs with `--new-base`.
     let refused = cut_on_a_new_base(&fixture.lab, &fixture.home);
 
-    // Then: it is refused, naming W1, and writes nothing.
-    let out = both(&refused);
+    // Then: it is refused, naming W1 and the note that would publish it,
+    // and writes nothing.
+    assert_refused_naming_w1_unpublished(&fixture, before, &refused);
+}
+
+#[test]
+fn a_new_base_record_over_an_old_release_only_a_tag_names_is_refused() {
+    // Given: the same lab, where only a tag names W1. A tag is read in this
+    // clone and says nothing of the branch: a tag on a branch stacked on
+    // the release would read the same.
+    let fixture = unrecorded_tail_lab(W1Published::Tag, |_| {});
+    let before = entries(&fixture.home).len();
+
+    // When: the cut runs with `--new-base`.
+    let refused = cut_on_a_new_base(&fixture.lab, &fixture.home);
+
+    // Then: it is refused as where nothing publishes W1, and writes
+    // nothing.
+    assert_refused_naming_w1_unpublished(&fixture, before, &refused);
+}
+
+/// A `--new-base` refusal of `fixture`'s W1 as a parent that no `record:
+/// published` note publishes, `before` the number of entries found.
+fn assert_refused_naming_w1_unpublished(
+    fixture: &TailLab,
+    before: usize,
+    refused: &std::process::Output,
+) {
+    let out = both(refused);
     assert_eq!(refused.status.code(), Some(3), "{out}");
     assert!(
         out.contains("refusing to cut integration --new-base"),
         "{out}"
     );
     assert!(out.contains(fixture.w1.short()), "{out}");
-    assert!(out.contains("no tag names it"), "{out}");
+    assert!(
+        out.contains("no `record: published` note of integration names it"),
+        "{out}"
+    );
+    assert!(out.contains("knives notch integration"), "{out}");
     assert_eq!(entries(&fixture.home).len(), before, "{out}");
 }
 
 #[test]
 fn an_ordinary_cut_over_an_old_release_no_event_records_is_still_refused() {
     // Given: the published fast-forward of W1, which no event records.
-    let fixture = unrecorded_tail_lab(true, |_| {});
+    let fixture = unrecorded_tail_lab(W1Published::Note, |_| {});
     let before = entries(&fixture.home).len();
 
     // When: an ordinary cut runs, with no new-base flag.
@@ -1001,7 +1120,7 @@ fn an_ordinary_cut_over_an_old_release_no_event_records_is_still_refused() {
 #[test]
 fn a_new_base_record_over_an_unrecorded_old_release_needs_its_proof_link() {
     // Given: the published fast-forward of W1, which no event records.
-    let fixture = unrecorded_tail_lab(true, |_| {});
+    let fixture = unrecorded_tail_lab(W1Published::Note, |_| {});
     let before = entries(&fixture.home).len();
 
     // When and then: the reason without the proof link, the link without
@@ -1022,7 +1141,7 @@ fn a_new_base_record_over_an_unrecorded_old_release_needs_its_proof_link() {
 fn a_new_base_record_over_an_unrecorded_old_release_still_refuses_a_file_no_member_explains() {
     // Given: the published fast-forward of W1 holds a file that no parent
     // and no upstream commit has.
-    let fixture = unrecorded_tail_lab(true, |work| {
+    let fixture = unrecorded_tail_lab(W1Published::Note, |work| {
         std::fs::write(work.join("invented.txt"), "nobody wrote this\n")
             .expect("a file no parent holds");
     });
@@ -1056,7 +1175,7 @@ fn a_new_base_record_over_an_unrecorded_old_release_still_refuses_a_member_on_th
     lab.branch("feat/beta", "beta.txt", "beta one\n");
     let w1 = compose(&lab, &["integration", "feat/beta"], |_| {});
     assert_eq!(publish(&lab), w1, "fixture: W1 is published");
-    lab.jj_work(["tag", "set", W1_TAG, "-r", w1.as_str()]);
+    note_published(&lab, &home, &w1);
     lab.branch("feat/gamma", "gamma.txt", "gamma one\n");
     let gamma = commit_at(&lab, "feat/gamma");
     let old_base = commit_at(&lab, "main@upstream");
@@ -1091,7 +1210,7 @@ fn a_cut_after_a_record_that_ended_an_unrecorded_old_release_carries_the_new_mem
     // Given: the record of the new base over W1, which no event records;
     // then a published merge on it that adds `feat/next` and keeps every
     // line.
-    let fixture = unrecorded_tail_lab(true, |_| {});
+    let fixture = unrecorded_tail_lab(W1Published::Note, |_| {});
     let recorded = cut_on_a_new_base(&fixture.lab, &fixture.home);
     assert_eq!(
         recorded.status.code(),
@@ -1128,7 +1247,7 @@ fn a_cut_after_a_record_that_ended_an_unrecorded_old_release_carries_the_new_mem
 fn a_cut_after_a_record_that_ended_an_unrecorded_old_release_still_refuses_a_lost_line() {
     // Given: the same record, then a published merge on it that adds
     // `feat/next` and loses `line two`, a line of `feat/line`.
-    let fixture = unrecorded_tail_lab(true, |_| {});
+    let fixture = unrecorded_tail_lab(W1Published::Note, |_| {});
     let recorded = cut_on_a_new_base(&fixture.lab, &fixture.home);
     assert_eq!(
         recorded.status.code(),
