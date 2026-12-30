@@ -855,6 +855,7 @@ fn refused_responses_can_be_classified_after_reading_the_receipt() {
 
 #[test]
 fn statusless_graphql_refusals_keep_the_named_limit() {
+    let mut mismatches = Vec::new();
     for (line, kind) in [
         (
             "GraphQL: You have exceeded a secondary rate limit.\n",
@@ -867,6 +868,18 @@ fn statusless_graphql_refusals_keep_the_named_limit() {
         (
             "GraphQL: You have exceeded your primary rate limit.\n",
             "primary",
+        ),
+        (
+            "GraphQL: Unrelated field was unavailable., You have exceeded a secondary rate limit.\n",
+            "secondary",
+        ),
+        (
+            "GraphQL: Unrelated field was unavailable., API rate limit exceeded for installation ID 170684165.\n",
+            "primary",
+        ),
+        (
+            "could not list pull requests: GraphQL: API rate limit exceeded., You have exceeded a secondary rate limit.\n",
+            "secondary",
         ),
     ] {
         let scratch = tempfile::tempdir().expect("scratch");
@@ -881,14 +894,21 @@ fn statusless_graphql_refusals_keep_the_named_limit() {
         let found = records(&log);
         assert_eq!(found.len(), 1);
         let (_, receipt) = &found[0];
-        assert_eq!(
-            receipt["refusal"], kind,
-            "classify statusless GraphQL: {line}"
-        );
+        if receipt["refusal"] != kind {
+            mismatches.push(format!(
+                "{line:?}: expected {kind}, got {}",
+                receipt["refusal"]
+            ));
+            continue;
+        }
         assert_eq!(receipt["http_status"], serde_json::Value::Null);
         assert_eq!(receipt["refusal_stderr"], line.trim_end());
         assert!(receipt.get("rate_limit_headers").is_none());
     }
+    assert!(
+        mismatches.is_empty(),
+        "misclassified GraphQL diagnostics: {mismatches:#?}"
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -987,6 +1007,44 @@ fn refusal_receipts_keep_only_scrubbed_error_fields() {
         }
         assert!(saved.contains("https://api.example.test/help"));
     }
+}
+
+#[test]
+fn refusal_receipts_remove_encoded_and_multiline_credentials() {
+    let evidence = "API rate limit exceeded for installation ID 170684165.";
+    let message = format!(
+        "{evidence}\n{{\"access_token\":\"NestedFakeValue\"}}; ghp%5FFakeEncodedValue;\
+         %67%68%70%5fFullyEncodedFakeValue; Bearer\nFakeBearerOnNextLine;\
+         ghp_FAKEFIRST\nFakeTokenTail\nAnotherTokenTail\n{evidence}"
+    );
+    let body = serde_json::json!({"message": message}).to_string();
+    let receipt = api_refusal_receipt(
+        &["api", "repos/acme/widgets"],
+        ApiRefusal {
+            status: 403,
+            body: &body,
+            stderr: "gh: API rate limit exceeded (HTTP 403)\n",
+        },
+        &serde_json::json!({}),
+    );
+    let saved = receipt["response_body"].as_str().expect("stored JSON");
+    let leaked: Vec<_> = [
+        "NestedFakeValue",
+        "FakeEncodedValue",
+        "FullyEncodedFakeValue",
+        "FakeBearerOnNextLine",
+        "ghp_FAKEFIRST",
+        "FakeTokenTail",
+        "AnotherTokenTail",
+    ]
+    .into_iter()
+    .filter(|secret| saved.contains(secret))
+    .collect();
+    assert!(
+        leaked.is_empty(),
+        "receipt leaked decoded credentials: {leaked:?}"
+    );
+    assert_eq!(saved.matches(evidence).count(), 2, "{saved}");
 }
 
 #[test]
@@ -1158,6 +1216,46 @@ fn projected_graphql_errors_keep_the_rate_limit_after_unrelated_errors() {
             .expect("stored JSON")
             .contains(expected),
         "receipt lost the late GraphQL rate limit"
+    );
+}
+
+#[test]
+fn projected_graphql_errors_keep_the_late_secondary_limit_message() {
+    let expected = "You have exceeded a secondary rate limit for installation ID 170684165.";
+    let unrelated = serde_json::json!({
+        "type": "FORBIDDEN",
+        "message": "Invalid rate limit configuration."
+    });
+    let body = serde_json::json!({"errors": [
+        unrelated.clone(), unrelated.clone(), unrelated.clone(), unrelated,
+        {"message": expected},
+    ]})
+    .to_string();
+    let stderr = format!(
+        "gh: Invalid rate limit configuration.\n\
+         Invalid rate limit configuration.\n\
+         Invalid rate limit configuration.\n\
+         Invalid rate limit configuration.\n{expected}\n"
+    );
+    let receipt = api_refusal_receipt(
+        &[
+            "api",
+            "graphql",
+            "-f",
+            r#"query={repository(owner:"acme",name:"widgets"){id}}"#,
+        ],
+        ApiRefusal {
+            status: 200,
+            body: &body,
+            stderr: &stderr,
+        },
+        &serde_json::json!({}),
+    );
+    assert_eq!(receipt["refusal"], "secondary");
+    let saved = receipt["response_body"].as_str().expect("stored JSON");
+    assert!(
+        saved.contains(expected),
+        "receipt lost the late secondary limit: {saved}"
     );
 }
 

@@ -178,25 +178,47 @@ impl Response {
     }
 }
 
-fn classify_response_body(body: &Value, status: u16, graphql: bool) -> Option<Refusal> {
+struct BodyRefusal {
+    kind: Refusal,
+    graphql_error: Option<usize>,
+}
+
+fn classify_response_body(body: &Value, status: u16, graphql: bool) -> Option<BodyRefusal> {
     if graphql && status == 200 {
         let errors = body.get("errors")?.as_array()?;
-        let mut named = errors.iter().filter_map(|error| {
-            named_graphql_limit(&error.get("message")?.as_str()?.to_ascii_lowercase())
+        let (index, kind) = errors
+            .iter()
+            .enumerate()
+            .filter_map(|(index, error)| {
+                let named = error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .and_then(|message| named_graphql_limit(&message.to_ascii_lowercase()));
+                let kind = match named {
+                    Some(Refusal::Secondary) => Refusal::Secondary,
+                    _ if graphql_rate_limited(error) => Refusal::Graphql,
+                    _ => named?,
+                };
+                Some((index, kind))
+            })
+            .min_by_key(|(_, kind)| match kind {
+                Refusal::Secondary => 0,
+                Refusal::Graphql => 1,
+                _ => 2,
+            })?;
+        return Some(BodyRefusal {
+            kind,
+            graphql_error: Some(index),
         });
-        if named.clone().any(|limit| limit == Refusal::Secondary) {
-            return Some(Refusal::Secondary);
-        }
-        if errors.iter().any(graphql_rate_limited) {
-            return Some(Refusal::Graphql);
-        }
-        return named.next();
     }
     let message = body
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    classify_limit(&message.to_ascii_lowercase(), Some(status))
+    classify_limit(&message.to_ascii_lowercase(), Some(status)).map(|kind| BodyRefusal {
+        kind,
+        graphql_error: None,
+    })
 }
 
 /// The record of one call, written once: when knives ends the call, or when
@@ -343,9 +365,10 @@ impl Call {
                 let body_limit = json
                     .as_ref()
                     .and_then(|json| classify_response_body(json, head.status, graphql));
-                let body = json
-                    .as_ref()
-                    .and_then(|json| body_fields(json, graphql, &pending.args));
+                let body = json.as_ref().and_then(|json| {
+                    let preferred_error = body_limit.as_ref().and_then(|limit| limit.graphql_error);
+                    body_fields(json, graphql, preferred_error, &pending.args)
+                });
                 for (name, value) in &mut head.rate_limit_headers {
                     // A valid count or standard resource name can also appear in argv.
                     let public_counter = if *name == "x-ratelimit-resource" {
@@ -367,7 +390,7 @@ impl Call {
                     head,
                     body,
                     body_bytes,
-                    body_limit,
+                    body_limit: body_limit.map(|limit| limit.kind),
                 });
             }
         }
@@ -565,10 +588,19 @@ fn read_stderr_line(line: &[u8], tail: &[u8]) -> (Option<Refusal>, Option<u16>) 
         .or_else(|| http_status(&String::from_utf8_lossy(tail).to_ascii_lowercase()));
     let named =
         if matches!(status, None | Some(200)) && is_diagnostic(&String::from_utf8_lossy(line)) {
-            text.strip_prefix("graphql: ")
-                .or_else(|| text.split_once(": graphql: ").map(|(_, message)| message))
-                .or_else(|| text.strip_prefix("gh: "))
-                .and_then(named_graphql_limit)
+            let graphql = text
+                .strip_prefix("graphql: ")
+                .or_else(|| text.split_once(": graphql: ").map(|(_, message)| message));
+            graphql.map_or_else(
+                || text.strip_prefix("gh: ").and_then(named_graphql_limit),
+                |messages| {
+                    // go-gh joins the messages with a comma and a space.
+                    messages
+                        .split(", ")
+                        .filter_map(named_graphql_limit)
+                        .min_by_key(|kind| *kind != Refusal::Secondary)
+                },
+            )
         } else {
             None
         };

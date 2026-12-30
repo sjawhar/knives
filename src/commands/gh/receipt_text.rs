@@ -14,10 +14,16 @@ static URLS: LazyLock<Option<Regex>> = LazyLock::new(|| {
 });
 static CREDENTIALS: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
-        r#"(?ix)
-        (?:gh[pousr]_|github_pat_)[a-z0-9_.~-]*
-        | \b(?:bearer|token|access_token)(?:[\t\x20]*[=:][\t\x20]*|[\t\x20]+)
-          (?:"[^"\r\n]*(?:"|$)|'[^'\r\n]*(?:'|$)|[^\s"'<>`,;)\]}]+)
+        r#"(?imx)
+        (?:
+            (?:gh[pousr]_|github_pat_)[a-z0-9_.~%-]*
+          | \b(?:bearer|token|access_token)(?:["']?\s*[=:]\s*|\s+)
+            (?:"(?:\\[\s\S]|[^"\\])*(?:"|\\?\z)
+             | '(?:\\[\s\S]|[^'\\])*(?:'|\\?\z)
+             | [^\s"'<>`,;)\]}]+)
+        )
+        # A wrapped fragment shares the credential's run. Stop at lines of prose.
+        (?:[\t\x20]*\r?\n[\t\x20]*[a-z0-9_.~%-]+(?:[\t\x20]*\r?$|["'`,;)\]}]))*
         "#,
     )
     .ok()
@@ -53,6 +59,17 @@ pub(super) fn scrub(text: &str, args: &[String], truncated: bool) -> String {
     for found in credentials.find_iter(text) {
         mark(&mut visibility, found.range(), Visibility::Redact);
     }
+    if text.contains('%') {
+        let (decoded, original_offsets) = decode_ascii_escapes(text);
+        for found in credentials.find_iter(&decoded) {
+            if let Some((&start, &end)) = original_offsets
+                .get(found.start())
+                .zip(original_offsets.get(found.end()))
+            {
+                mark(&mut visibility, start..end, Visibility::Redact);
+            }
+        }
+    }
     for found in urls.find_iter(text) {
         mark_url(found, &mut visibility);
     }
@@ -74,6 +91,30 @@ pub(super) fn scrub(text: &str, args: &[String], truncated: bool) -> String {
         }
     }
     output
+}
+
+/// Match credentials after URL decoding while marking their bytes in the original text.
+fn decode_ascii_escapes(text: &str) -> (String, Vec<usize>) {
+    let mut decoded = String::with_capacity(text.len());
+    let mut original_offsets = Vec::with_capacity(text.len() + 1);
+    original_offsets.push(0);
+    let mut chars = text.char_indices();
+    while let Some((at, ch)) = chars.next() {
+        if ch == '%'
+            && let Some(hex) = text.get(at + 1..at + 3)
+            && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+            && byte.is_ascii()
+        {
+            decoded.push(char::from(byte));
+            original_offsets.push(at + 3);
+            let _ = chars.nth(1);
+        } else {
+            decoded.push(ch);
+            original_offsets.extend(at + 1..=at + ch.len_utf8());
+        }
+    }
+    (decoded, original_offsets)
 }
 
 fn mark(visibility: &mut [Visibility], range: std::ops::Range<usize>, state: Visibility) {
@@ -203,18 +244,32 @@ fn records_limit(error: &Value) -> bool {
             })
 }
 
-pub(super) fn body_fields(body: &Value, graphql: bool, args: &[String]) -> Option<String> {
+pub(super) fn body_fields(
+    body: &Value,
+    graphql: bool,
+    preferred_error: Option<usize>,
+    args: &[String],
+) -> Option<String> {
     let fields = if graphql {
         let errors = body.get("errors")?.as_array()?;
-        let errors: Vec<_> = errors
+        let preferred = preferred_error.and_then(|index| errors.get(index));
+        let remaining = errors
             .iter()
-            .filter(|error| graphql_rate_limited(error))
+            .enumerate()
+            .filter_map(|(index, error)| (Some(index) != preferred_error).then_some(error));
+        let errors: Vec<_> = preferred
+            .into_iter()
             .chain(
-                errors
-                    .iter()
+                remaining
+                    .clone()
+                    .filter(|error| graphql_rate_limited(error)),
+            )
+            .chain(
+                remaining
+                    .clone()
                     .filter(|error| !graphql_rate_limited(error) && records_limit(error)),
             )
-            .chain(errors.iter().filter(|error| !records_limit(error)))
+            .chain(remaining.filter(|error| !records_limit(error)))
             .take(4)
             .map(|error| select_text(error, &[("type", 64), ("message", 768)], args))
             .filter(|error| !error.is_empty())

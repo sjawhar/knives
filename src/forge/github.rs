@@ -2604,7 +2604,7 @@ exit 1
             );
 
             CliForge
-                .repo_identity(gh.path(), "https://github.com/acme/widgets", "")
+                .repo_identity(gh.path(), "https://forge.example/acme/widgets", "")
                 .expect_err("GitHub refused the identity lookup");
             let days = fs::read_dir(logs.path()).expect("read receipt directory");
             let rows = days
