@@ -6677,22 +6677,23 @@ fn found_cut<'c>(
         }
         members.push((name, commit));
     }
+    // A ledger event may give a write by a short id; a packet cannot.
+    let full = |commit: &CommitId| {
+        opened
+            .resolve_commit(commit.as_str())
+            .unwrap_or_else(|_| commit.clone())
+    };
     let mut losses = Vec::new();
     for member in cut.lost.iter().chain(&cut.check.lost) {
-        let commit = opened
-            .resolve_commit(member.member.commit.as_str())
-            .unwrap_or_else(|_| member.member.commit.clone());
+        let commit = full(&member.member.commit);
         let name = if let Some((name, _)) = members.iter().find(|(_, known)| *known == commit) {
             name.clone()
         } else {
             member_name(fork, opened, cut.scheme, &commit)?
         };
-        losses.extend(
-            member
-                .lines
-                .iter()
-                .map(|line| Loss::found(member, (name.clone(), commit.clone()), line)),
-        );
+        losses.extend(member.lines.iter().map(|line| {
+            Loss::found(member, (name.clone(), commit.clone()), line).with_full_ids(full)
+        }));
     }
     Ok(Found {
         release: cut.name,
@@ -6700,9 +6701,11 @@ fn found_cut<'c>(
         builds,
         members,
         carriers: cut.carriers,
-        read_against: cut
-            .held
-            .map(|held| release::ListingReference::of(held.first.recorded())),
+        read_against: cut.held.map(|held| {
+            let mut write = release::ListingReference::of(held.first.recorded());
+            write.write.commit = full(&write.write.commit);
+            write
+        }),
         losses,
     })
 }
@@ -7309,6 +7312,21 @@ fn record_hand_cut(
                 && recording.complete_if_recorded(name, &commit, &ledger)
             {
                 return Ok(Ok(exit));
+            }
+            // A name recorded already ends the first pass before anything
+            // is compared: with `--expect` that is no match. The second
+            // pass keeps its exit, as the first compared.
+            if exit == Exit::Ok
+                && matches!(recording.pass(), Pass::Build)
+                && let Some(packet) = allow_drop.expect()
+            {
+                println!(
+                    "{repo}: refusing to cut {}: it is recorded already, so nothing compared it \
+                     with the approved packet {}; nothing was written",
+                    inline_human_text(name),
+                    packet.shown()
+                );
+                return Ok(Err(Exit::Incomplete));
             }
             return Ok(Err(exit));
         }

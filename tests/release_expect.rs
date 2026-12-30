@@ -1608,3 +1608,441 @@ fn a_refused_cut_that_builds_its_commit_stores_no_operation_and_stages_nothing()
     );
     assert!(!fixture.cut_exists(), "{}", both(&mismatch));
 }
+
+// ---- independent review of pull request 286 ----
+
+fn json_cut(fixture: &FixedLab, args: &[&str]) -> std::process::Output {
+    lab::release_command(&fixture.lab, &fixture.home, lab::ReleaseOutput::Json, args)
+        .output()
+        .expect("run knives --json release")
+}
+
+/// The object at `pointer` of `packet`, given as an array of its values in
+/// the form's field order.
+fn as_array(packet: &Value, pointer: &str, fields: &[&str]) -> Value {
+    let mut changed = packet.clone();
+    let object = changed.pointer_mut(pointer).expect("an object");
+    let values = fields.iter().map(|field| object[*field].clone()).collect();
+    *object = Value::Array(values);
+    changed
+}
+
+#[test]
+fn review_an_object_given_as_an_array_is_unreadable() {
+    let fixture = two_lost_lines();
+    let packet = fixture.packet(&TWO_LINES);
+    let write = ["release", "kind", "commit"];
+    let record = [
+        "member",
+        "listing_write",
+        "path",
+        "kind",
+        "line",
+        "text",
+        "lost_in",
+        "fix",
+        "multiplicity",
+    ];
+    let cases: Vec<(&str, Vec<&str>)> = vec![
+        ("", vec!["release", "composition", "losses", "approved_by"]),
+        ("/release", vec!["name", "commit"]),
+        ("/composition", vec!["members", "carriers", "read_against"]),
+        ("/composition/members/0", vec!["name", "commit"]),
+        ("/composition/carriers/0", vec!["commit"]),
+        ("/composition/read_against", write.to_vec()),
+        ("/losses/0", record.to_vec()),
+        ("/losses/0/member", vec!["name", "commit"]),
+        ("/losses/0/listing_write", write.to_vec()),
+        ("/approved_by", vec!["approver", "approval"]),
+    ];
+    let mut accepted = Vec::new();
+    for (pointer, fields) in cases {
+        let fixture = two_lost_lines();
+        let packet = fixture.packet(&TWO_LINES);
+        let output = fixture.cut_expecting(&as_array(&packet, pointer, &fields));
+        if output.status.code() != Some(3) || !both(&output).contains("is unreadable") {
+            accepted.push((pointer.to_owned(), output.status.code()));
+        }
+    }
+    let _ = packet;
+    assert!(accepted.is_empty(), "read as a packet: {accepted:?}");
+}
+
+/// Every object of the packet: each field missing, twice, and beside an
+/// unknown one; every value of another type; every integer in another form.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one table of malformed packets, built and tried in one place"
+)]
+fn review_every_malformed_packet_is_unreadable() {
+    fn objects(value: &Value, at: &str, out: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                out.push(at.to_owned());
+                for (key, value) in map {
+                    objects(value, &format!("{at}/{key}"), out);
+                }
+            }
+            Value::Array(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    objects(item, &format!("{at}/{index}"), out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let fixture = two_lost_lines();
+    let before = ledger_entries(&fixture.home).len();
+    let mut packet = fixture.packet(&TWO_LINES[..1]);
+    packet["losses"][0]["fix"] = member_value("integration", &fixture.w0);
+    let mut found = Vec::new();
+    objects(&packet, "", &mut found);
+    let mut cases: Vec<(String, String)> = Vec::new();
+    for at in &found {
+        let object = packet
+            .pointer(at)
+            .expect("object")
+            .as_object()
+            .expect("object")
+            .clone();
+        for (key, value) in &object {
+            let mut edit = |what: &str, change: &dyn Fn(&mut serde_json::Map<String, Value>)| {
+                let mut changed = packet.clone();
+                change(
+                    changed
+                        .pointer_mut(at)
+                        .expect("object")
+                        .as_object_mut()
+                        .expect("object"),
+                );
+                let text = changed
+                    .to_string()
+                    .replace("__TWICE__", "")
+                    .replace("\"__F__\"", "1.0")
+                    .replace("\"__E__\"", "1e0")
+                    .replace("\"__MZ__\"", "-0")
+                    .replace("\"__HUGE__\"", "18446744073709551616");
+                cases.push((format!("{at}/{key}: {what}"), text));
+            };
+            edit("missing", &|map| {
+                map.remove(key);
+            });
+            edit("twice", &|map| {
+                map.insert(format!("__TWICE__{key}"), value.clone());
+            });
+            edit("unknown", &|map| {
+                map.insert("note".to_owned(), Value::Null);
+            });
+            edit("a bool", &|map| {
+                map.insert(key.clone(), json!(true));
+            });
+            if ![
+                "commit",
+                "read_against",
+                "listing_write",
+                "line",
+                "text",
+                "lost_in",
+                "fix",
+                "approved_by",
+            ]
+            .contains(&key.as_str())
+                || key == "approved_by"
+                || (key == "commit" && at != "/release")
+            {
+                edit("null", &|map| {
+                    map.insert(key.clone(), Value::Null);
+                });
+            }
+            if value.is_number() {
+                for form in ["__F__", "__E__", "__MZ__", "__HUGE__"] {
+                    edit(form, &|map| {
+                        map.insert(key.clone(), json!(form));
+                    });
+                }
+                for number in [0_i64, -1, 4_294_967_296] {
+                    edit(&number.to_string(), &|map| {
+                        map.insert(key.clone(), json!(number));
+                    });
+                }
+            }
+        }
+    }
+    let good = packet.to_string();
+    cases.push(("two objects".to_owned(), format!("{good}{good}")));
+    cases.push(("a byte order mark".to_owned(), format!("\u{feff}{good}")));
+    cases.push(("an array of one".to_owned(), format!("[{good}]")));
+    cases.push(("empty".to_owned(), String::new()));
+    let mut wrong = Vec::new();
+    for (what, text) in &cases {
+        let path = write_packet_text(&fixture.lab, text.as_bytes());
+        let output = fixture.cut(&["--allow-loss", REASON, "--expect", path_text(&path)]);
+        if output.status.code() != Some(3) || !both(&output).contains("is unreadable: ") {
+            wrong.push(format!(
+                "{what}: {:?} {}",
+                output.status.code(),
+                both(&output)
+            ));
+        }
+    }
+    std::println!("{} malformed packets tried", cases.len());
+    assert!(fixture.wrote_nothing(before));
+    assert!(
+        wrong.is_empty(),
+        "{} of {}: {wrong:#?}",
+        wrong.len(),
+        cases.len()
+    );
+}
+
+#[test]
+fn review_a_record_that_exists_already_compares_its_packet_before_it_exits_zero() {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let name = "release/2026-08-04";
+    lab.jj_work(["new", "-r", "feat/alpha", "-r", "feat/beta", "-m", name]);
+    lab.jj_work(["bookmark", "create", name, "-r", "@"]);
+    lab.jj_work(["new"]);
+    lab.push_branch(name);
+    let (home, _consumer) = lab::release_test_home(&lab);
+    let commit = commit_at(&lab, name);
+    let first = knives_release(&lab, &home, &["cut", name, "--at", commit.as_str()]);
+    assert_eq!(first.status.code(), Some(0), "{}", both(&first));
+    // A packet for another release and commit altogether.
+    let other = "1234567890123456789012345678901234567890";
+    let write = json!({ "release": "x", "kind": "cut", "commit": other });
+    let wrong = json!({
+        "release": { "name": "release/1999-01-01", "commit": other },
+        "composition": { "members": [], "carriers": [], "read_against": write },
+        "losses": [{ "member": { "name": "x", "commit": other }, "listing_write": null,
+            "path": "x", "kind": "file", "line": null, "text": null, "lost_in": null,
+            "fix": null, "multiplicity": 1 }],
+        "approved_by": approval(),
+    });
+    let path = write_packet(&lab, &wrong);
+    let again = knives_release(
+        &lab,
+        &home,
+        &[
+            "cut",
+            name,
+            "--at",
+            commit.as_str(),
+            "--allow-loss",
+            REASON,
+            "--expect",
+            path_text(&path),
+        ],
+    );
+    assert_eq!(again.status.code(), Some(3), "{}", both(&again));
+}
+
+#[test]
+fn review_a_report_of_a_listing_write_recorded_short_is_a_packet() {
+    let fixture = two_lost_lines();
+    // The ledger gives W0 by its short id, which knives reads elsewhere by
+    // the full id it resolves to.
+    let ledger = knives::ledger::Ledger::at(lab::ledger_path(fixture.home.path()));
+    let (path, entry) = ledger
+        .entry_reads()
+        .expect("read entry files")
+        .into_iter()
+        .find_map(|(path, entry)| {
+            let entry = entry.expect("entry");
+            (entry.evidence.first().map(String::as_str) == Some(fixture.w0.as_str()))
+                .then_some((path, entry))
+        })
+        .expect("W0's event");
+    let mut short = entry;
+    fixture.w0.short().clone_into(&mut short.evidence[0]);
+    std::fs::remove_file(path).expect("remove W0's event");
+    ledger
+        .append(&short)
+        .expect("append W0's event, its commit short");
+    let refused = json_cut(&fixture, &["cut"]);
+    let mut report: Value = serde_json::from_slice(&refused.stdout)
+        .unwrap_or_else(|error| panic!("a report: {error}\n{}", both(&refused)));
+    std::println!("{report:#}");
+    report["approved_by"] = approval();
+    // Control: the cut without a packet goes ahead.
+    let recorded = fixture.cut_expecting(&report);
+    records_cut(&recorded, &fixture.home, &fixture.published);
+}
+
+#[test]
+fn review_a_packet_replaced_between_the_passes_changes_nothing() {
+    let fixture = two_lost_lines();
+    let path = write_packet(&fixture.lab, &fixture.packet(&TWO_LINES));
+    let _hook = lab::take_knives_refs_after(
+        &fixture.lab.temp_origin(),
+        &format!("  echo garbage > '{}'", path.display()),
+    );
+    let recorded = fixture.cut(&["--allow-loss", REASON, "--expect", path_text(&path)]);
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), "garbage\n");
+    records_cut(&recorded, &fixture.home, &fixture.published);
+}
+
+/// The report of every loss kind and of awkward text, with its approval
+/// alone filled in, is the packet.
+#[test]
+fn review_the_report_of_every_kind_and_of_awkward_text_round_trips() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let lab = lab::trunk_with(&[
+        ("gone.txt", "gone\n"),
+        ("run.sh", "echo run\n"),
+        ("base.txt", "keep\nremove me\t\u{1b}[31m\nkeep two\n"),
+        ("big.txt", "old\n"),
+    ]);
+    let mut weird = b"first\n".to_vec();
+    weird.extend_from_slice(b"tab\there\n\xff\xfe not utf-8 \xc3\n");
+    weird.extend_from_slice(
+        "\u{1b}[2J\u{7f} quotes \" \\ / \u{fffd} \u{2028} \u{1f600}\r\n".as_bytes(),
+    );
+    weird.extend_from_slice(format!("{}END\n", "é".repeat(400)).as_bytes());
+    weird.extend_from_slice(b"same\nsame\n   trailing   \n");
+    let mut big = String::from("w0");
+    for word in 1..31_000 {
+        use std::fmt::Write as _;
+        let _ = write!(big, " w{word}");
+    }
+    big.push('\n');
+    lab.jj_work(["new", "-r", "main@origin", "-m", "feat/alpha"]);
+    let work = lab.work_path().to_path_buf();
+    std::fs::write(work.join("weird.txt"), &weird).expect("write");
+    std::fs::write(work.join("sp ace é\"q.txt"), "one\ntwo\n").expect("write");
+    std::fs::write(work.join("f.txt"), "a\nc\n").expect("write");
+    std::fs::write(work.join("b.bin"), b"\0member\n").expect("write");
+    std::fs::write(work.join("base.txt"), "keep\nkeep two\n").expect("write");
+    std::fs::write(work.join("big.txt"), &big).expect("write");
+    std::fs::remove_file(work.join("gone.txt")).expect("remove");
+    std::fs::set_permissions(work.join("run.sh"), std::fs::Permissions::from_mode(0o755))
+        .expect("mode");
+    lab.jj_work(["bookmark", "create", "feat/alpha", "-r", "@"]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let alpha = commit_at(&lab, "feat/alpha");
+    let home = lab::fixed_home(&lab, "integration");
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(first.status.success(), "{}", both(&first));
+    let w0 = publish(&lab);
+    lab.branch("feat/beta", "beta.txt", "beta one\n");
+    compose(&lab, &["integration", "feat/beta"], |work| {
+        std::fs::write(work.join("weird.txt"), "first\n").expect("write");
+        std::fs::write(work.join("sp ace é\"q.txt"), "one\n").expect("write");
+        std::fs::write(work.join("f.txt"), "a\nb\nc\n").expect("write");
+        std::fs::write(work.join("b.bin"), b"\0release\n").expect("write");
+        std::fs::write(
+            work.join("base.txt"),
+            "keep\nremove me\t\u{1b}[31m\nkeep two\n",
+        )
+        .expect("write");
+        std::fs::write(work.join("big.txt"), format!("changed {big}")).expect("write");
+        std::fs::write(work.join("gone.txt"), "gone\n").expect("write");
+        std::fs::set_permissions(work.join("run.sh"), std::fs::Permissions::from_mode(0o644))
+            .expect("mode");
+    });
+    let published = publish(&lab);
+    let fixture = FixedLab {
+        beta: commit_at(&lab, "feat/beta"),
+        lab,
+        home,
+        w0,
+        alpha,
+        published,
+    };
+    let before = ledger_entries(&fixture.home).len();
+    let refused = json_cut(&fixture, &["cut"]);
+    let mut report: Value = serde_json::from_slice(&refused.stdout)
+        .unwrap_or_else(|error| panic!("a report: {error}\n{}", both(&refused)));
+    assert!(fixture.wrote_nothing(before));
+    let kinds: std::collections::BTreeMap<String, usize> = report["losses"]
+        .as_array()
+        .expect("losses")
+        .iter()
+        .fold(std::collections::BTreeMap::new(), |mut all, loss| {
+            *all.entry(loss["kind"].as_str().expect("kind").to_owned())
+                .or_default() += 1;
+            all
+        });
+    std::println!("kinds {kinds:?}\n{report:#}");
+    report["approved_by"] = approval();
+    // Written with every character escaped, then as is.
+    let recorded = fixture.cut_expecting(&report);
+    assert!(
+        records(&fixture.home, &fixture.published),
+        "{}",
+        both(&recorded)
+    );
+}
+
+#[test]
+fn review_a_first_pass_report_of_a_built_cut_leaves_every_ref_and_operation() {
+    let fixture = dated_lab();
+    // jj keeps each commit it builds by a `refs/jj/keep/` ref, the
+    // candidate of a plain refusal too.
+    let refs = |lab: &Lab| {
+        (
+            lab::git_output(lab.work_path(), ["for-each-ref"])
+                .lines()
+                .filter(|line| !line.contains("refs/jj/keep/"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+            lab::git_output(&lab.temp_origin(), ["for-each-ref"]),
+            lab::operation_ids(lab.work_path()),
+        )
+    };
+    let entries = ledger_entries(&fixture.home);
+    let before = refs(&fixture.lab);
+    let refused = lab::release_command(
+        &fixture.lab,
+        &fixture.home,
+        lab::ReleaseOutput::Json,
+        &["cut", "release/2026-08-05"],
+    )
+    .output()
+    .expect("run");
+    let mut report: Value = serde_json::from_slice(&refused.stdout)
+        .unwrap_or_else(|error| panic!("a report: {error}\n{}", both(&refused)));
+    assert_eq!(refused.status.code(), Some(3));
+    assert_eq!(report["release"]["commit"], Value::Null);
+    let after = refs(&fixture.lab);
+    assert_eq!((&before.0, &before.1), (&after.0, &after.1));
+    assert_eq!(ledger_entries(&fixture.home), entries);
+    std::println!(
+        "operations before {} after {}",
+        before.2.len(),
+        after.2.len()
+    );
+    // A mismatch of the built cut writes nothing either.
+    report["approved_by"] = approval();
+    let mut wrong = report.clone();
+    wrong["losses"][0]["text"] = json!("alpha twO");
+    let mismatch = fixture.cut(&wrong);
+    assert_eq!(mismatch.status.code(), Some(3), "{}", both(&mismatch));
+    let last = refs(&fixture.lab);
+    assert_eq!((&before.0, &before.1), (&last.0, &last.1));
+    assert_eq!(ledger_entries(&fixture.home), entries);
+    let recorded = fixture.cut(&report);
+    assert_eq!(recorded.status.code(), Some(0), "{}", both(&recorded));
+}
+
+#[test]
+fn review_a_refusal_no_reason_lifts_prints_no_report_and_an_empty_stdout() {
+    let fixture = two_lost_lines();
+    let unused = json_cut(&fixture, &["cut", "--allow-drop", "123456789012"]);
+    assert_eq!(unused.status.code(), Some(3), "{}", both(&unused));
+    assert!(unused.stdout.is_empty(), "{}", both(&unused));
+    let merged = json_cut(&fixture, &["cut", "--allow-drop", fixture.alpha.as_str()]);
+    assert_eq!(merged.status.code(), Some(3), "{}", both(&merged));
+    assert!(merged.stdout.is_empty(), "{}", both(&merged));
+}
+
+#[test]
+fn review_a_packet_with_an_empty_approval_is_unreadable() {
+    let fixture = two_lost_lines();
+    let mut packet = fixture.packet(&TWO_LINES);
+    packet["approved_by"] = json!({ "approver": "", "approval": " " });
+    let output = fixture.cut_expecting(&packet);
+    assert_eq!(output.status.code(), Some(3), "{}", both(&output));
+}

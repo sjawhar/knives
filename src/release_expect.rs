@@ -172,6 +172,23 @@ impl Loss {
         }
     }
 
+    /// The same finding with each commit a ledger event gives, its listing
+    /// write's, the release's that lost it and its fix's, as `full` reads
+    /// it: an event may hold a commit by a short id, which no packet can
+    /// state.
+    pub(crate) fn with_full_ids(mut self, full: impl Fn(&CommitId) -> CommitId) -> Self {
+        if let Some(listing) = &mut self.listing_write {
+            listing.write.commit = full(&listing.write.commit);
+        }
+        if let Some(lost_in) = &mut self.lost_in {
+            *lost_in = full(lost_in);
+        }
+        if let Some(fix) = &mut self.fix {
+            fix.commit = full(&fix.commit);
+        }
+        self
+    }
+
     /// Every value of the finding, for a person: `PATH:LINE KIND ‹TEXT› of
     /// MEMBER COMMIT, listed by WRITE, lost in COMMIT, of FIX`. Each text
     /// that a packet or a repository gives is escaped.
