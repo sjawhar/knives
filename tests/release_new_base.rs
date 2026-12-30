@@ -815,3 +815,105 @@ fn a_new_base_record_still_refuses_a_file_that_no_member_explains() {
     assert!(out.contains("invented.txt"), "{out}");
     assert_eq!(entries(&home).len(), before, "{out}");
 }
+
+/// `cut --new-base WHY --new-base-proof PROOF` with `path` as PATH.
+fn cut_on_a_new_base_on_path(
+    lab: &Lab,
+    home: &tempfile::TempDir,
+    path: std::ffi::OsString,
+) -> std::process::Output {
+    lab::release_command(
+        lab,
+        home,
+        lab::ReleaseOutput::Text,
+        &["cut", "--new-base", WHY, "--new-base-proof", PROOF],
+    )
+    .env("PATH", path)
+    .output()
+    .expect("run knives release cut --new-base")
+}
+
+#[test]
+fn a_trunk_advanced_after_the_confirming_pass_read_refuses_a_new_base_record() {
+    // A new-base record reads the upstream trunk: the release must stand on
+    // a newer upstream commit than the old chain's last record. A plain
+    // fetch of a newer trunk made after the confirming pass read the
+    // repository is read by the landing's last import, and the record is
+    // refused as every other recording verb refuses it (INFRA-10245).
+    // Given: a published merge on a new upstream base; and a `jj` that,
+    // just before the fourth `jj git import`, fetches a later upstream
+    // trunk: knives imports once before the verb, once under the lock
+    // before each pass, and once as the write lands.
+    let fixture = new_base_lab_leaving_alpha();
+    let before = entries(&fixture.home);
+    let trunk = commit_at(&fixture.lab, "main@upstream");
+    let (_shim, path, fetched) =
+        lab::jj_that_acts_before_import(&fixture.lab, 4, "jj git fetch --remote upstream");
+    fixture
+        .lab
+        .advance_upstream_unfetched("a later upstream advance\n");
+
+    // When: the cut runs with `--new-base`.
+    let refused = cut_on_a_new_base_on_path(&fixture.lab, &fixture.home, path);
+
+    // Then: the fetch ran and the trunk moved; the record refused, naming
+    // the trunk, and appended no event.
+    let out = both(&refused);
+    assert!(fetched.exists(), "the fetch did not run: {out}");
+    assert_ne!(commit_at(&fixture.lab, "main@upstream"), trunk, "{out}");
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(out.contains("main@upstream"), "{out}");
+    assert!(out.contains("the fork changed while"), "{out}");
+    assert_eq!(entries(&fixture.home), before, "{out}");
+}
+
+#[test]
+fn a_new_base_record_refuses_a_local_release_branch_behind_its_publish_remote() {
+    // A new-base record is a record of the publish remote's commit, so it
+    // meets the refusal every fixed-branch cut meets first: where a plain
+    // `git push` moved `integration@origin` alone, the local bookmark is a
+    // stale composition (INFRA-10245).
+    // Given: a published merge on a new upstream base; the publish remote's
+    // ref untracked; and N, a newer commit on it, pushed to origin's
+    // `integration` with Git alone.
+    let fixture = new_base_lab_leaving_alpha();
+    let lab = &fixture.lab;
+    lab.jj_work(["bookmark", "untrack", "integration@origin"]);
+    let newer = CommitId::new(lab::git_output(
+        lab.work_path(),
+        [
+            "commit-tree",
+            &format!("{}^{{tree}}", fixture.published.as_str()),
+            "-p",
+            fixture.published.as_str(),
+            "-m",
+            "a newer integration, pushed by hand",
+        ],
+    ));
+    let refspec = format!("{}:refs/heads/integration", newer.as_str());
+    lab::git_output(
+        lab.work_path(),
+        ["push", "--quiet", "origin", refspec.as_str()],
+    );
+    let before = entries(&fixture.home);
+
+    // When: the cut runs with `--new-base`.
+    let refused = cut_on_a_new_base(lab, &fixture.home);
+
+    // Then: it refuses before any other check, naming both commits and the
+    // move that fixes it, and writes and moves nothing.
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains(&format!(
+            "refusing to cut: local integration ({}) is behind integration@origin ({}); run `jj \
+             bookmark set integration -r {}` and cut again; nothing was written",
+            fixture.published.short(),
+            newer.short(),
+            newer.short()
+        )),
+        "{out}"
+    );
+    assert_eq!(entries(&fixture.home), before, "{out}");
+    assert_eq!(commit_at(lab, "integration"), fixture.published, "{out}");
+}
