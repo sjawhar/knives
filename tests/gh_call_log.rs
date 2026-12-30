@@ -1048,6 +1048,165 @@ fn refusal_receipts_remove_encoded_and_multiline_credentials() {
 }
 
 #[test]
+fn refusal_receipts_scrub_authorization_and_wrapped_tokens_before_prose() {
+    let evidence = "API rate limit exceeded for installation ID 170684165.";
+    let mut leaked = Vec::new();
+    for (name, diagnostic, secrets, suffix) in [
+        (
+            "wrapped GitHub token before parentheses",
+            "ghp_FakeFirstFragment\nFakeMiddleFragment\nFakeFinalFragment (invalid credential)",
+            &[
+                "ghp_FakeFirstFragment",
+                "FakeMiddleFragment",
+                "FakeFinalFragment",
+            ][..],
+            "(invalid credential)",
+        ),
+        (
+            "wrapped fine-grained token before prose",
+            "github_pat_FakeHead\r\n\tFakeContinuation was rejected",
+            &["github_pat_FakeHead", "FakeContinuation"],
+            "was rejected",
+        ),
+        (
+            "Basic authorization",
+            "Authorization: bAsIc Zml4dHVyZTpmYWtl (invalid credential)",
+            &["Zml4dHVyZTpmYWtl"],
+            "(invalid credential)",
+        ),
+        (
+            "wrapped Basic authorization",
+            "Basic Zml4dHVyZTpm\nYWtlLQ== (invalid credential)",
+            &["Zml4dHVyZTpm", "YWtlLQ=="],
+            "(invalid credential)",
+        ),
+        (
+            "Bearer authorization",
+            "Authorization: bEaReR FakeOpaqueBearer+/= (invalid credential)",
+            &["FakeOpaqueBearer+/="],
+            "(invalid credential)",
+        ),
+        (
+            "Basic authorization after a credential label",
+            "Authorization token: Basic Zml4dHVyZTpmYWtl (invalid credential)",
+            &["Zml4dHVyZTpmYWtl"],
+            "(invalid credential)",
+        ),
+        (
+            "Bearer authorization after a credential label",
+            concat!(
+                "Authorization token: ",
+                "Bearer ",
+                "FakeBearerAfterLabel+/= (invalid credential)"
+            ),
+            &["FakeBearerAfterLabel+/="],
+            "(invalid credential)",
+        ),
+    ] {
+        let message = format!("{evidence}\n{diagnostic}\n{evidence}");
+        let body = serde_json::json!({"message": message}).to_string();
+        let receipt = api_refusal_receipt(
+            &["api", "repos/acme/widgets"],
+            ApiRefusal {
+                status: 403,
+                body: &body,
+                stderr: "gh: API rate limit exceeded (HTTP 403)\n",
+            },
+            &serde_json::json!({}),
+        );
+        let saved = receipt["response_body"].as_str().expect("stored JSON");
+        if secrets.iter().any(|secret| saved.contains(secret)) {
+            leaked.push(name);
+        }
+        assert!(
+            saved.contains(suffix),
+            "lost trailing diagnostic for {name}"
+        );
+        assert_eq!(
+            saved.matches(evidence).count(),
+            2,
+            "lost limit evidence for {name}"
+        );
+    }
+    assert!(
+        leaked.is_empty(),
+        "receipt leaked credentials in: {leaked:?}"
+    );
+}
+
+#[test]
+fn receipt_keeps_rate_evidence_at_a_wrapped_credential_boundary() {
+    let mut mismatches = Vec::new();
+    for (name, diagnostic, absent, retained) in [
+        (
+            "adjacent schemes",
+            concat!(
+                "Authorization: Basic\n",
+                "Bearer ",
+                "FakeNextScheme (invalid credential)"
+            ),
+            "FakeNextScheme",
+            "(invalid credential)",
+        ),
+        (
+            "comma between fragments",
+            "ghp_FakeHead\nFakeMiddle,\nFakeAfterComma",
+            "FakeAfterComma",
+            "[redacted]",
+        ),
+        (
+            "encoded newline",
+            "ghp_FakeHead\nFakeTail%0AAPI rate limit exceeded for user ID 271828.",
+            "FakeTail",
+            "API rate limit exceeded for user ID 271828.",
+        ),
+        (
+            "short secondary wording",
+            "ghp_FakeHead\nSecondary rate limit exceeded.",
+            "ghp_FakeHead",
+            "Secondary rate limit exceeded.",
+        ),
+        (
+            "phrase begins inside a fragment",
+            "ghp_FakeHead\nFakeTail+API rate limit exceeded for user ID 396.",
+            "API rate limit exceeded for user ID 396.",
+            "rate limit exceeded for user ID 396.",
+        ),
+        (
+            "Basic before a labeled value",
+            "Authorization: Basic token: FakeLabeledValue (invalid credential)",
+            "FakeLabeledValue",
+            "(invalid credential)",
+        ),
+        (
+            "encoded punctuation before a wrapped line",
+            "ghp_FakeHead%2C\nFakeTailAfterEncodedComma",
+            "FakeTailAfterEncodedComma",
+            "[redacted]",
+        ),
+    ] {
+        let body = serde_json::json!({"message": diagnostic}).to_string();
+        let receipt = api_refusal_receipt(
+            &["api", "repos/acme/widgets"],
+            ApiRefusal {
+                status: 403,
+                body: &body,
+                stderr: "gh: API rate limit exceeded (HTTP 403)\n",
+            },
+            &serde_json::json!({}),
+        );
+        let saved = receipt["response_body"].as_str().expect("stored JSON");
+        if saved.contains(absent) || !saved.contains(retained) {
+            mismatches.push(name);
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "incorrect credential spans: {mismatches:?}"
+    );
+}
+
+#[test]
 fn non_json_refusal_body_keeps_only_byte_length() {
     let body = "plaintext refusal with private text\n";
     let receipt = api_refusal_receipt(

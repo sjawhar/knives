@@ -14,25 +14,25 @@ static URLS: LazyLock<Option<Regex>> = LazyLock::new(|| {
 });
 static CREDENTIALS: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
-        r#"(?imx)
-        (?:
-            (?:gh[pousr]_|github_pat_)[a-z0-9_.~%-]*
-          | \b(?:bearer|token|access_token)(?:["']?\s*[=:]\s*|\s+)
-            (?:"(?:\\[\s\S]|[^"\\])*(?:"|\\?\z)
-             | '(?:\\[\s\S]|[^'\\])*(?:'|\\?\z)
-             | [^\s"'<>`,;)\]}]+)
-        )
-        # A wrapped fragment shares the credential's run. Stop at lines of prose.
-        (?:[\t\x20]*\r?\n[\t\x20]*[a-z0-9_.~%-]+(?:[\t\x20]*\r?$|["'`,;)\]}]))*
+        r#"(?ix)
+        (?:gh[pousr]_|github_pat_)[a-z0-9_.~%-]*
+        | (?:\b(?:basic|bearer|token|access_token)(?:["']?\s*[=:]\s*|\s+))+
+          (?:"(?:\\[\s\S]|[^"\\])*(?:"|\\?\z)
+           | '(?:\\[\s\S]|[^'\\])*(?:'|\\?\z)
+           | [^\s"'<>`,;)\]}]+)
         "#,
     )
     .ok()
 });
+// Leave percent escapes to the decoded pass, where they can delimit fragments.
+static WRAPPED_CREDENTIAL: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"(?i)\A[\t ]*\r?\n[\t ]*([a-z0-9_.~+/=-]+)["'`,;)\]}]?"#).ok());
 static LIMIT_EVIDENCE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)\b(?:api rate limit (?:already )?exceeded",
         r"|you have exceeded (?:a secondary|the secondary|your secondary|a primary|the primary|your primary|the|your) rate[- ]limit",
-        r"|you have triggered an abuse detection mechanism|installation id [0-9]{1,20})\b"
+        r"|you have triggered an abuse detection mechanism|(?:primary|secondary) rate[- ]limit",
+        r"|abuse detection mechanism|installation id [0-9]{1,20})\b"
     )).ok()
 });
 
@@ -46,9 +46,12 @@ enum Visibility {
 /// Find all secrets in the original text so overlapping matches cannot
 /// hide the prefix used to identify a credential.
 pub(super) fn scrub(text: &str, args: &[String], truncated: bool) -> String {
-    let (Some(urls), Some(credentials), Some(evidence)) =
-        (URLS.as_ref(), CREDENTIALS.as_ref(), LIMIT_EVIDENCE.as_ref())
-    else {
+    let (Some(urls), Some(credentials), Some(wrapped), Some(evidence)) = (
+        URLS.as_ref(),
+        CREDENTIALS.as_ref(),
+        WRAPPED_CREDENTIAL.as_ref(),
+        LIMIT_EVIDENCE.as_ref(),
+    ) else {
         return String::new();
     };
     let mut visibility = vec![Visibility::Keep; text.len()];
@@ -56,15 +59,15 @@ pub(super) fn scrub(text: &str, args: &[String], truncated: bool) -> String {
     for found in evidence.find_iter(text) {
         mark(&mut visibility, found.range(), Visibility::Keep);
     }
-    for found in credentials.find_iter(text) {
-        mark(&mut visibility, found.range(), Visibility::Redact);
+    for range in credential_runs(text, credentials, wrapped, evidence) {
+        mark(&mut visibility, range, Visibility::Redact);
     }
     if text.contains('%') {
         let (decoded, original_offsets) = decode_ascii_escapes(text);
-        for found in credentials.find_iter(&decoded) {
+        for range in credential_runs(&decoded, credentials, wrapped, evidence) {
             if let Some((&start, &end)) = original_offsets
-                .get(found.start())
-                .zip(original_offsets.get(found.end()))
+                .get(range.start)
+                .zip(original_offsets.get(range.end))
             {
                 mark(&mut visibility, start..end, Visibility::Redact);
             }
@@ -91,6 +94,46 @@ pub(super) fn scrub(text: &str, args: &[String], truncated: bool) -> String {
         }
     }
     output
+}
+
+fn credential_runs<'a>(
+    text: &'a str,
+    credentials: &'a Regex,
+    wrapped: &'a Regex,
+    evidence: &'a Regex,
+) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
+    let mut phrases = evidence.find_iter(text).peekable();
+    let mut covered_until = 0;
+    credentials.find_iter(text).filter_map(move |first| {
+        let first_end = first.end();
+        if first_end <= covered_until {
+            return None;
+        }
+        let mut end = first_end;
+        while let Some((fragment_start, fragment_end)) = text
+            .get(end..)
+            .and_then(|tail| wrapped.captures(tail))
+            .and_then(|matched| Some((matched.get(1)?.start(), matched.get(0)?.end())))
+        {
+            let fragment_start = end + fragment_start;
+            while phrases
+                .next_if(|phrase| phrase.start() < fragment_start)
+                .is_some()
+            {}
+            // A named limit can start on the line after the credential.
+            if phrases
+                .peek()
+                .is_some_and(|phrase| phrase.start() == fragment_start)
+            {
+                break;
+            }
+            end += fragment_end;
+        }
+        // Look for the next credential in the original input. Its label can
+        // overlap a wrapped run while its value extends past it.
+        covered_until = end;
+        Some(first.start()..end)
+    })
 }
 
 /// Match credentials after URL decoding while marking their bytes in the original text.
