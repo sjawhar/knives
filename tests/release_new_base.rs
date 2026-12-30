@@ -1722,6 +1722,144 @@ fn a_new_base_record_refuses_an_end_on_a_rewrite_another_clone_made_beside_the_l
     );
 }
 
+/// Which commit that the adopted last record replaced a test of
+/// [`adopted_lab`] builds on.
+#[derive(Clone, Copy)]
+enum Replaced {
+    /// W0, the first cut, a write the ledger records.
+    TheRecordedCut,
+    /// E1, the first fix by hand, which no event records.
+    AnEditNoEventRecords,
+}
+
+/// W0, the first cut of `feat/alpha`; then two fixes by hand on it, E1 and
+/// E2, and E2 adopted: the adopted commit, L, is the newest recorded write,
+/// and W0 and E1 are commits of its change that it replaced, each with
+/// another tree, which lacks L's fixes; L published; upstream moves on. The
+/// lab, its home, L, and the replaced commit `replaced` names.
+fn adopted_lab(replaced: Replaced) -> (Lab, tempfile::TempDir, CommitId, CommitId) {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        first.status.success(),
+        "fixture: first cut: {}",
+        both(&first)
+    );
+    let w0 = commit_at(&lab, "integration");
+    lab::edit_by_hand(&lab, "integration", &[("hand-one.txt", "by hand\n")]);
+    let e1 = commit_at(&lab, "integration");
+    lab::edit_by_hand(&lab, "integration", &[("hand-two.txt", "by hand\n")]);
+    lab::adopt(&lab, &home, "integration", "two fixes by hand");
+    let last = publish(&lab);
+    assert!(
+        w0 != e1 && e1 != last && w0 != last,
+        "fixture: three commits"
+    );
+    lab.advance_upstream("upstream moved on\n");
+    let replaced = match replaced {
+        Replaced::TheRecordedCut => w0,
+        Replaced::AnEditNoEventRecords => e1,
+    };
+    (lab, home, last, replaced)
+}
+
+/// A record on a new base over [`adopted_lab`], where upstream merged L
+/// into its trunk, and the release merges L and `feat/old`, a branch that
+/// merges that trunk and the commit `replaced` names: `feat/old` holds L
+/// through the trunk alone, and the replaced commit, an older version of L,
+/// is no hold on it.
+fn assert_reads_a_branch_merging_a_replaced_commit_as_a_member(replaced: Replaced) {
+    // Given: that lab.
+    let (lab, home, last, old) = adopted_lab(replaced);
+    upstream_merges(&lab, &last);
+    lab.jj_work([
+        "new",
+        "-r",
+        "main@upstream",
+        "-r",
+        old.as_str(),
+        "-m",
+        "feat/old",
+    ]);
+    std::fs::write(lab.work_path().join("old.txt"), "old one\n").expect("write old.txt");
+    lab.jj_work(["bookmark", "create", "feat/old", "-r", "@"]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let branch = commit_at(&lab, "feat/old");
+    compose(&lab, &["integration", "feat/old"], |_| {});
+    publish(&lab);
+    let before = entries(&home).len();
+
+    // When: the cut runs with `--new-base`.
+    let recorded = cut_on_a_new_base(&lab, &home);
+
+    // Then: it records the release with `feat/old` a member, L a carrier,
+    // and no end of the old chain named, as where `feat/old` stands on the
+    // trunk alone.
+    let out = both(&recorded);
+    assert_eq!(entries(&home).len(), before + 1, "{out}");
+    let event = newest_event(&home);
+    assert!(records_member(&event, &branch), "{event:?}");
+    assert!(records_carrier(&event, &last), "{event:?}");
+    assert!(
+        !event.text.contains("the old chain ends at"),
+        "{}",
+        event.text
+    );
+}
+
+#[test]
+fn a_new_base_record_reads_a_branch_merging_the_cut_an_adopt_replaced_as_a_member() {
+    assert_reads_a_branch_merging_a_replaced_commit_as_a_member(Replaced::TheRecordedCut);
+}
+
+#[test]
+fn a_new_base_record_reads_a_branch_merging_an_edit_an_adopt_replaced_as_a_member() {
+    assert_reads_a_branch_merging_a_replaced_commit_as_a_member(Replaced::AnEditNoEventRecords);
+}
+
+#[test]
+fn a_new_base_record_reads_a_noted_release_on_the_cut_an_adopt_replaced_as_no_end() {
+    // Given: the lab where W1, published by hand on W0, the cut the adopt
+    // replaced, is named by a full-id note; W1 lacks L's fixes; the release
+    // merges W1 and `feat/line`, on the new trunk.
+    let (lab, home, _, w0) = adopted_lab(Replaced::TheRecordedCut);
+    lab.jj_work(["new", "-r", w0.as_str(), "-m", "integration, on W0"]);
+    std::fs::write(lab.work_path().join("tail.txt"), "tail one\n").expect("write tail.txt");
+    lab.jj_work([
+        "bookmark",
+        "set",
+        "integration",
+        "-r",
+        "@",
+        "--allow-backwards",
+    ]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let w1 = publish(&lab);
+    note_published(&lab, &home, &w1);
+    commit_on(&lab, "feat/line", "main@upstream", "line.txt");
+    compose(&lab, &[w1.as_str(), "feat/line"], |_| {});
+    publish(&lab);
+    let before = entries(&home).len();
+
+    // When: the cut runs with `--new-base`.
+    let refused = cut_on_a_new_base(&lab, &home);
+
+    // Then: W1 holds no version of L that has its fixes, so it is no end of
+    // the old chain: it is read as a member, and the release then merges no
+    // earlier write to read it against, so it is refused; nothing is
+    // written.
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains("is an earlier recorded write of integration, or a release of it published"),
+        "{out}"
+    );
+    assert!(!out.contains("the old chain ends at"), "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+}
+
 /// W0, the first cut of `feat/alpha`, published; upstream moves on and
 /// merges W0 into its trunk at T; then W1, published by hand as a merge of
 /// T and `feat/x`, a branch made on W0 itself, so W1 holds W0 through the
