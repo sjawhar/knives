@@ -1417,6 +1417,157 @@ fn a_new_base_record_reads_a_branch_on_a_trunk_that_merged_the_last_record_as_a_
     );
 }
 
+/// W0, the first cut of `feat/alpha`, published; upstream moves on and
+/// merges W0 into its trunk at T; then W1, published by hand as a merge of
+/// T and `feat/x`, a branch made on W0 itself, so W1 holds W0 through the
+/// trunk and apart from it; `published` notes W1 or not; then
+/// `integration` published as a merge of W0, W1 and `feat/line`, a branch
+/// on T. The lab, its home, W0, W1 and `feat/line`.
+fn mixed_tail_lab(published: bool) -> (Lab, tempfile::TempDir, [CommitId; 3]) {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        first.status.success(),
+        "fixture: first cut: {}",
+        both(&first)
+    );
+    let w0 = publish(&lab);
+    lab.advance_upstream("upstream moved on\n");
+    upstream_merges(&lab, &w0);
+    commit_on(&lab, "feat/x", w0.as_str(), "x.txt");
+    let w1 = compose(&lab, &["main@upstream", "feat/x"], |_| {});
+    assert_eq!(publish(&lab), w1, "fixture: W1 is published");
+    if published {
+        note_published(&lab, &home, &w1);
+    }
+    let line = commit_on(&lab, "feat/line", "main@upstream", "line.txt");
+    compose(&lab, &[w0.as_str(), w1.as_str(), "feat/line"], |_| {});
+    publish(&lab);
+    (lab, home, [w0, w1, line])
+}
+
+#[test]
+fn a_new_base_record_refuses_an_unnoted_release_that_holds_the_last_record_apart_from_the_trunk() {
+    // Given: the lab where W1 holds W0 through the trunk and through
+    // `feat/x`, a branch of its own made on W0, and no note names W1: it
+    // is a release of the old chain or a branch stacked on it, whatever the
+    // trunk holds.
+    let (lab, home, [_, w1, _]) = mixed_tail_lab(false);
+    let before = entries(&home).len();
+
+    // When: the cut runs with `--new-base`.
+    let refused = cut_on_a_new_base(&lab, &home);
+
+    // Then: it is refused, naming W1 and the note with its full id, and
+    // writes nothing.
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(out.contains(w1.short()), "{out}");
+    assert!(
+        out.contains("no `record: published` note of integration names it by its full id"),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("--evidence {}", w1.as_str())),
+        "{out}"
+    );
+    assert_eq!(entries(&home).len(), before, "{out}");
+}
+
+#[test]
+fn a_new_base_record_ends_the_old_chain_at_a_noted_release_that_merged_the_trunk() {
+    // Given: the same lab, where a full-id note names W1.
+    let (lab, home, [w0, w1, line]) = mixed_tail_lab(true);
+    let before = entries(&home).len();
+
+    // When: the cut runs with `--new-base`.
+    let recorded = cut_on_a_new_base(&lab, &home);
+
+    // Then: it records W1 as the old chain's end, a carrier, W0 a carrier
+    // too, and `feat/line` its member.
+    let out = both(&recorded);
+    assert_eq!(entries(&home).len(), before + 1, "{out}");
+    let event = newest_event(&home);
+    assert!(
+        event.text.contains(&format!(
+            "the old chain ends at {}, which no event records",
+            w1.short()
+        )),
+        "{}",
+        event.text
+    );
+    assert!(records_carrier(&event, &w1), "{event:?}");
+    assert!(records_carrier(&event, &w0), "{event:?}");
+    assert!(records_member(&event, &line), "{event:?}");
+    assert!(!records_member(&event, &w1), "{event:?}");
+}
+
+#[test]
+fn a_cut_reads_drift_from_the_first_carrier_where_a_rewrite_holds_the_others() {
+    // Given: W0, the first cut of `feat/alpha`, and W1, the cut of W0 and
+    // `feat/beta`, both recorded and published; then W1' rewritten from W1
+    // (its change) to add `unrecorded-carrier.txt`, which no event records;
+    // then `integration` published as a merge of W0, W1', W1 and
+    // `feat/next`. W1' holds W0 by descent and W1 by its change, but its
+    // file is a change by hand nothing explains.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        first.status.success(),
+        "fixture: first cut: {}",
+        both(&first)
+    );
+    let w0 = publish(&lab);
+    lab.branch("feat/beta", "beta.txt", "beta one\n");
+    compose(&lab, &["integration", "feat/beta"], |_| {});
+    let w1 = publish(&lab);
+    let second = knives_release(&lab, &home, &["cut"]);
+    assert_eq!(
+        second.status.code(),
+        Some(0),
+        "fixture: W1's cut: {}",
+        both(&second)
+    );
+    lab.jj_work(["new", "-r", w1.as_str(), "-m", "a change by hand"]);
+    std::fs::write(
+        lab.work_path().join("unrecorded-carrier.txt"),
+        "nobody recorded this\n",
+    )
+    .expect("a file of the rewrite");
+    lab.jj_work([
+        "squash",
+        "--into",
+        w1.as_str(),
+        "--use-destination-message",
+        "--ignore-immutable",
+    ]);
+    let rewrite = commit_at(&lab, "integration");
+    assert_ne!(rewrite, w1, "fixture: W1 rewritten");
+    lab.jj_work(["new", "-r", "main@origin"]);
+    commit_on(&lab, "feat/next", "main@origin", "next.txt");
+    compose(
+        &lab,
+        &[w0.as_str(), rewrite.as_str(), w1.as_str(), "feat/next"],
+        |_| {},
+    );
+    publish(&lab);
+    let before = entries(&home).len();
+
+    // When: an ordinary cut runs.
+    let refused = knives_release(&lab, &home, &["cut"]);
+
+    // Then: it is refused, naming the file, and writes nothing: the drift
+    // is read from W0, the first carrier, as before.
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(out.contains("unrecorded-carrier.txt"), "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+}
+
 #[test]
 fn a_cut_after_a_record_that_ended_an_unrecorded_old_release_carries_the_new_members() {
     // Given: the record of the new base over W1, which no event records;
