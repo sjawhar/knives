@@ -62,8 +62,19 @@ fn publish(lab: &Lab) -> CommitId {
     published
 }
 
-/// A `record: published` note of `integration` that names `commit`.
+/// A `record: published` note of `integration` that names `commit` by its
+/// full id.
 fn note_published(lab: &Lab, home: &tempfile::TempDir, commit: &CommitId) {
+    note_on_integration(
+        lab,
+        home,
+        "record: published as v1.0.0-int.1",
+        commit.as_str(),
+    );
+}
+
+/// A note of `integration` with `text` and `evidence`.
+fn note_on_integration(lab: &Lab, home: &tempfile::TempDir, text: &str, evidence: &str) {
     let noted = lab::knives(
         lab,
         home,
@@ -71,9 +82,9 @@ fn note_published(lab: &Lab, home: &tempfile::TempDir, commit: &CommitId) {
             "notch",
             "integration",
             "-m",
-            "record: published as v1.0.0-int.1",
+            text,
             "--evidence",
-            commit.as_str(),
+            evidence,
             "--repo",
             "demo",
         ],
@@ -868,8 +879,31 @@ enum W1Published {
     Nothing,
     /// A tag, [`W1_TAG`], and nothing else.
     Tag,
-    /// A `record: published` note of `integration` that names W1.
+    /// A `record: published` note of `integration` that names W1 by its
+    /// full id.
     Note,
+    /// A note of `integration` that names W1 by its full id and denies that
+    /// it was published ([`DENYING_NOTE`]).
+    Denied,
+    /// A `record: published` note of `integration` that names W1 by the
+    /// first 12 digits of its id alone.
+    Prefix,
+}
+
+/// The text of [`W1Published::Denied`]: it asks whether W1 was published
+/// and says no.
+const DENYING_NOTE: &str = "record: published? no, this commit was only a candidate";
+
+/// A parent of the release on the new base that [`tail_lab_merging`]
+/// publishes.
+#[derive(Clone, Copy)]
+enum TailParent {
+    /// W0, the old chain's last record.
+    W0,
+    /// W1, the old chain's newest release.
+    W1,
+    /// `feat/line`, the member on the new base.
+    Line,
 }
 
 /// W0, the first cut of `feat/alpha`, published; then W1, a merge of W0 and
@@ -892,6 +926,22 @@ fn unrecorded_tail_lab(published: W1Published, edit: impl FnOnce(&std::path::Pat
 fn tail_lab(
     published: W1Published,
     rewrite_w0: bool,
+    edit: impl FnOnce(&std::path::Path),
+) -> TailLab {
+    tail_lab_merging(
+        published,
+        rewrite_w0,
+        &[TailParent::W1, TailParent::Line],
+        edit,
+    )
+}
+
+/// [`tail_lab`], where the release on the new base merges `parents`, in
+/// that order.
+fn tail_lab_merging(
+    published: W1Published,
+    rewrite_w0: bool,
+    parents: &[TailParent],
     edit: impl FnOnce(&std::path::Path),
 ) -> TailLab {
     let lab = Lab::new();
@@ -919,13 +969,25 @@ fn tail_lab(
         W1Published::Nothing => {}
         W1Published::Tag => lab.jj_work(["tag", "set", W1_TAG, "-r", w1.as_str()]),
         W1Published::Note => note_published(&lab, &home, &w1),
+        W1Published::Denied => note_on_integration(&lab, &home, DENYING_NOTE, w1.as_str()),
+        W1Published::Prefix => {
+            note_on_integration(&lab, &home, "record: published as v1.0.0-int.1", w1.short())
+        }
     }
     let old_base = commit_at(&lab, "main@upstream");
     lab.advance_upstream("upstream moved on\n");
     let new_base = commit_at(&lab, "main@upstream");
     assert_ne!(old_base, new_base, "fixture: upstream moved");
     let line = commit_on(&lab, "feat/line", "main@upstream", "line.txt");
-    compose(&lab, &["integration", "feat/line"], |work| {
+    let parents: Vec<&str> = parents
+        .iter()
+        .map(|parent| match parent {
+            TailParent::W0 => w0.as_str(),
+            TailParent::W1 => w1.as_str(),
+            TailParent::Line => "feat/line",
+        })
+        .collect();
+    compose(&lab, &parents, |work| {
         std::fs::remove_file(work.join("alpha.txt")).expect("leave alpha.txt behind");
         std::fs::remove_file(work.join("beta.txt")).expect("leave beta.txt behind");
         edit(work);
@@ -1047,6 +1109,38 @@ fn a_new_base_record_ends_an_old_chain_on_a_metadata_rewrite_of_its_last_record(
     assert_records_the_end_at_w1(&fixture, &before, &recorded);
 }
 
+/// A record on a new base over the lab where the release merges `order`,
+/// W0 among them, and keeps W1's `beta.txt`: W1 holds W0, so the release's
+/// change over W1 is the drift, and W1 is the old chain's end as where the
+/// release merges W1 alone.
+fn assert_reads_drift_from_the_end(order: &[TailParent]) {
+    // Given: that lab.
+    let fixture = tail_lab_merging(W1Published::Note, false, order, |work| {
+        std::fs::write(work.join("beta.txt"), "beta one\n").expect("keep W1's beta.txt");
+    });
+    let before = entries(&fixture.home);
+
+    // When: the cut runs with `--new-base`.
+    let recorded = cut_on_a_new_base(&fixture.lab, &fixture.home);
+
+    // Then: it records the end at W1, and W0 as a carrier too: `beta.txt`
+    // is W1's, no change by hand.
+    assert!(!both(&recorded).contains("beta.txt"), "{}", both(&recorded));
+    assert_records_the_end_at_w1(&fixture, &before, &recorded);
+    let event = newest_event(&fixture.home);
+    assert!(records_carrier(&event, &fixture.w0), "{event:?}");
+}
+
+#[test]
+fn a_new_base_record_over_the_last_record_then_the_end_reads_drift_from_the_end() {
+    assert_reads_drift_from_the_end(&[TailParent::W0, TailParent::W1, TailParent::Line]);
+}
+
+#[test]
+fn a_new_base_record_over_the_end_then_the_last_record_reads_drift_from_the_end() {
+    assert_reads_drift_from_the_end(&[TailParent::W1, TailParent::W0, TailParent::Line]);
+}
+
 #[test]
 fn a_new_base_record_over_an_old_release_nothing_publishes_is_refused() {
     // Given: the same lab, where nothing publishes W1: no tag names it and
@@ -1079,8 +1173,41 @@ fn a_new_base_record_over_an_old_release_only_a_tag_names_is_refused() {
     assert_refused_naming_w1_unpublished(&fixture, before, &refused);
 }
 
+#[test]
+fn a_new_base_record_over_an_old_release_a_note_denies_is_refused() {
+    // Given: the same lab, where the one note of `integration` that names
+    // W1 asks whether it was published and says no ([`DENYING_NOTE`]): it
+    // states no publication.
+    let fixture = unrecorded_tail_lab(W1Published::Denied, |_| {});
+    let before = entries(&fixture.home).len();
+
+    // When: the cut runs with `--new-base`.
+    let refused = cut_on_a_new_base(&fixture.lab, &fixture.home);
+
+    // Then: it is refused as where nothing publishes W1, and writes
+    // nothing.
+    assert_refused_naming_w1_unpublished(&fixture, before, &refused);
+}
+
+#[test]
+fn a_new_base_record_over_an_old_release_a_note_names_by_a_prefix_is_refused() {
+    // Given: the same lab, where the `record: published` note names W1 by
+    // the first 12 digits of its id alone: a shorter id may name another
+    // commit, one this repository may not even hold.
+    let fixture = unrecorded_tail_lab(W1Published::Prefix, |_| {});
+    let before = entries(&fixture.home).len();
+
+    // When: the cut runs with `--new-base`.
+    let refused = cut_on_a_new_base(&fixture.lab, &fixture.home);
+
+    // Then: it is refused as where nothing publishes W1, and writes
+    // nothing.
+    assert_refused_naming_w1_unpublished(&fixture, before, &refused);
+}
+
 /// A `--new-base` refusal of `fixture`'s W1 as a parent that no `record:
-/// published` note publishes, `before` the number of entries found.
+/// published` note names by its full id, `before` the number of entries
+/// found: it names W1, and the note to write with W1's full id.
 fn assert_refused_naming_w1_unpublished(
     fixture: &TailLab,
     before: usize,
@@ -1094,10 +1221,14 @@ fn assert_refused_naming_w1_unpublished(
     );
     assert!(out.contains(fixture.w1.short()), "{out}");
     assert!(
-        out.contains("no `record: published` note of integration names it"),
+        out.contains("no `record: published` note of integration names it by its full id"),
         "{out}"
     );
     assert!(out.contains("knives notch integration"), "{out}");
+    assert!(
+        out.contains(&format!("--evidence {}", fixture.w1.as_str())),
+        "{out}"
+    );
     assert_eq!(entries(&fixture.home).len(), before, "{out}");
 }
 
@@ -1203,6 +1334,87 @@ fn a_new_base_record_over_an_unrecorded_old_release_still_refuses_a_member_on_th
     assert!(out.contains(gamma.short()), "{out}");
     assert!(out.contains(old_base.short()), "{out}");
     assert_eq!(entries(&home).len(), before, "{out}");
+}
+
+/// Upstream merges `commit` into its trunk: a merge of `main@upstream` and
+/// `commit`, pushed to upstream's trunk and fetched back. Its commit.
+fn upstream_merges(lab: &Lab, commit: &CommitId) -> CommitId {
+    lab.jj_work([
+        "new",
+        "-r",
+        "main@upstream",
+        "-r",
+        commit.as_str(),
+        "-m",
+        "upstream merges the fork's release",
+    ]);
+    lab.jj_work(["bookmark", "create", "upstream-merge", "-r", "@"]);
+    let merge = commit_at(lab, "upstream-merge");
+    lab.jj_work(["bookmark", "delete", "upstream-merge"]);
+    lab.jj_work(["new", "-r", "main@origin"]);
+    let pushed = std::process::Command::new("git")
+        .current_dir(lab.work_path())
+        .args([
+            "push",
+            "upstream",
+            &format!("{}:refs/heads/main", merge.as_str()),
+        ])
+        .output()
+        .expect("run git push");
+    assert!(
+        pushed.status.success(),
+        "fixture: upstream merges: {}",
+        both(&pushed)
+    );
+    lab.jj_work(["git", "fetch", "--remote", "upstream"]);
+    assert_eq!(
+        commit_at(lab, "main@upstream"),
+        merge,
+        "fixture: upstream's trunk is the merge"
+    );
+    merge
+}
+
+#[test]
+fn a_new_base_record_reads_a_branch_on_a_trunk_that_merged_the_last_record_as_a_member() {
+    // Given: W0, the first cut of `feat/alpha`, published; upstream moves
+    // on and merges W0 into its trunk; `feat/line`, a branch on that trunk,
+    // so it holds W0 through the trunk alone; then `integration` published
+    // as a merge of W0 and `feat/line`.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        first.status.success(),
+        "fixture: first cut: {}",
+        both(&first)
+    );
+    let w0 = publish(&lab);
+    lab.advance_upstream("upstream moved on\n");
+    upstream_merges(&lab, &w0);
+    let line = commit_on(&lab, "feat/line", "main@upstream", "line.txt");
+    compose(&lab, &["integration", "feat/line"], |_| {});
+    publish(&lab);
+    let before = entries(&home).len();
+
+    // When: the cut runs with `--new-base`.
+    let recorded = cut_on_a_new_base(&lab, &home);
+
+    // Then: `feat/line` is no release of the old chain, nor a branch
+    // stacked on one: it records the release with `feat/line` a member, W0
+    // a carrier, and no end of the old chain named.
+    let out = both(&recorded);
+    assert_eq!(recorded.status.code(), Some(0), "{out}");
+    assert_eq!(entries(&home).len(), before + 1, "{out}");
+    let event = newest_event(&home);
+    assert!(records_member(&event, &line), "{event:?}");
+    assert!(records_carrier(&event, &w0), "{event:?}");
+    assert!(
+        !event.text.contains("the old chain ends at"),
+        "{}",
+        event.text
+    );
 }
 
 #[test]
