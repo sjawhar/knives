@@ -942,8 +942,9 @@ pub struct Repo {
     /// hold ([`Self::concealing`]); `None` for every other reading.
     concealed: Option<JjCommitId>,
     /// Whether jj-lib's git backend may read a commit of this reading with
-    /// other parents than the index holds for it, through shallow roots or
-    /// replace refs, as found when this reading loaded
+    /// other parents than the index holds for it, as far as a cheap check can
+    /// tell when this reading loads: git lists shallow roots, the backend
+    /// applies a replacement, or the repository holds any `refs/replace/` ref
     /// ([`backend_may_rewrite_parents`]). [`Self::change_ids_between`] then
     /// walks the commits rather than read the index.
     rewritten_parents: bool,
@@ -4724,10 +4725,14 @@ impl Repo {
         // parents. jj-lib's git backend can read a commit with other parents
         // than the index recorded for it: a shallow root with the root commit
         // as its only parent, after a `git fetch --depth` cut a history the
-        // index saw whole, and a commit a `refs/replace/` ref names with its
-        // replacement's parents. Where this reading's backend may do either
-        // (`Self::rewritten_parents`), the range is walked through its commits
-        // as before.
+        // index saw whole, and a commit a replace ref names, with parents that
+        // depend on whether that replacement was in effect when jj indexed the
+        // commit and is in effect now. Where this reading's backend lists
+        // shallow roots, applies a replacement, or the repository holds any
+        // `refs/replace/` ref (`Self::rewritten_parents`), the range is walked
+        // through its commits as before. A replace ref deleted after jj
+        // indexed through it leaves no trace to check: the index keeps the
+        // replacement's parents, and so this range, until `jj debug reindex`.
         let base = self.commit(base.as_str())?.id().clone();
         if self.rewritten_parents {
             return Ok(self
@@ -5745,9 +5750,9 @@ fn git_lists_shallow_roots(store: &jj_lib::store::Store) -> bool {
 
 /// Whether jj-lib's git backend for `repo` may read a commit with other
 /// parents than `repo`'s index recorded for it ([`Repo::change_ids_between`]),
-/// given whether git listed shallow roots before `repo`'s loader read any
-/// commit (`shallow_before`). A repository on another backend reads the
-/// parents its index holds.
+/// as far as a cheap check can tell, given whether git listed shallow roots
+/// before `repo`'s loader read any commit (`shallow_before`). A repository on
+/// another backend reads the parents its index holds.
 ///
 /// The backend applies the replace refs gix found when it opened the
 /// repository, and reads git's shallow roots once, at its first commit read,
@@ -5756,6 +5761,15 @@ fn git_lists_shallow_roots(store: &jj_lib::store::Store) -> bool {
 /// not, and takes the backend for one that lists shallow roots if git listed
 /// them before or after it. A backend that could not read a head, so that
 /// its list may still be read later, counts as one that rewrites parents.
+///
+/// Replace refs count in two ways: a replacement in effect for this reading,
+/// and any ref under `refs/replace/`, in effect or not. The index keeps the
+/// parents jj read when it indexed a commit, so a replacement in effect then
+/// and not now (`GIT_NO_REPLACE_OBJECTS=1` or `core.useReplaceRefs=false`
+/// for this process) also makes the two differ while its ref stays. A list
+/// that cannot be read counts as one with a ref. What no check here can see
+/// is a replace ref that was deleted after jj indexed through it: the index
+/// keeps the replacement's parents until `jj debug reindex`.
 fn backend_may_rewrite_parents(repo: &ReadonlyRepo, shallow_before: bool) -> bool {
     let store = repo.store();
     let Some(backend) = store.backend_impl::<GitBackend>() else {
@@ -5768,14 +5782,14 @@ fn backend_may_rewrite_parents(repo: &ReadonlyRepo, shallow_before: bool) -> boo
         .iter()
         .filter(|head| *head != root)
         .any(|head| block_on(backend.read_commit(head)).is_ok());
-    let replaced = backend
-        .git_repo()
-        .objects
-        .store_ref()
-        .replacements()
-        .next()
-        .is_some();
-    !read || shallow_before || git_lists_shallow_roots(store) || replaced
+    let git = backend.git_repo();
+    let replaced = git.objects.store_ref().replacements().next().is_some();
+    let listed = git.references().map_or(true, |platform| {
+        platform
+            .prefixed("refs/replace/")
+            .map_or(true, |mut refs| refs.next().is_some())
+    });
+    !read || shallow_before || git_lists_shallow_roots(store) || replaced || listed
 }
 
 fn native_open_error(
@@ -11630,6 +11644,92 @@ mod tests {
             held.change_ids_between(&from, &to)
                 .expect("range in the held reading"),
             walked
+        );
+    }
+
+    /// Whether `repo`'s index holds `ancestor` as an ancestor of `descendant`.
+    fn index_is_ancestor(repo: &super::Repo, ancestor: &str, descendant: &str) -> bool {
+        use jj_lib::repo::Repo as _;
+
+        let id = |hex: &str| super::JjCommitId::try_from_hex(hex).expect("hex commit id");
+        super::block_on(
+            repo.repo
+                .index()
+                .is_ancestor(&id(ancestor), &id(descendant)),
+        )
+        .expect("read the index's ancestry")
+    }
+
+    #[test]
+    fn a_range_with_replace_refs_turned_off_holds_what_the_commit_walk_reaches() {
+        // jj indexes `x`, a git commit on `b`, and `y` on `x` while `git
+        // replace --graft x c` is in effect, so the index records `x` on `c`.
+        // With replace refs then turned off for this process, by git's config
+        // or by its environment, jj-lib reads `x` on `b` again, while the
+        // graft's ref stays and the index keeps `x` on `c`. The walk over the
+        // commits reaches `y` and `x` only; the range must hold the same.
+        let _lock = environment_lock();
+        let mut differ = Vec::new();
+        for off in ["core.useReplaceRefs=false", "GIT_NO_REPLACE_OBJECTS=1"] {
+            let fixture = change_ranges_fixture();
+            let ChangeRanges {
+                checkout,
+                base,
+                b,
+                c,
+                elsewhere,
+                ..
+            } = &fixture;
+            let git = |args: &[&str]| {
+                let identity = ["-c", "user.name=knives tests"];
+                let email = ["-c", "user.email=tests@example.invalid"];
+                fixture_command("git", checkout, &[&identity[..], &email, args].concat())
+            };
+            let tree = git(&["show", "-s", "--format=%T", b]);
+            let x = git(&["commit-tree", &tree, "-p", b, "-m", "x"]);
+            let y = git(&["commit-tree", &tree, "-p", &x, "-m", "y"]);
+            git(&["replace", "--graft", &x, c]);
+            git(&["update-ref", "refs/heads/grafted", &y]);
+            fixture_command("jj", checkout, &["git", "import"]);
+
+            let environment = EnvironmentGuard::capture(&["GIT_NO_REPLACE_OBJECTS"]);
+            if off == "GIT_NO_REPLACE_OBJECTS=1" {
+                environment.set("GIT_NO_REPLACE_OBJECTS", "1");
+            } else {
+                git(&["config", "core.useReplaceRefs", "false"]);
+            }
+            assert_eq!(git(&["replace", "-l"]), x, "{off}: the graft's ref stays");
+            let reading = super::Repo::open(checkout).expect("open with replace refs off");
+            assert_eq!(
+                reading.commit(&x).expect("read x").parent_ids(),
+                [reading.commit(b).expect("read b").id().clone()],
+                "{off}: jj-lib must read x on b, or this test proves nothing"
+            );
+            assert!(
+                index_is_ancestor(&reading, c, &x) && !index_is_ancestor(&reading, b, &x),
+                "{off}: the index must still hold x on c, or this test proves nothing"
+            );
+            for from in [base, elsewhere] {
+                let (from, to) = (CommitId::new(from.as_str()), CommitId::new(y.as_str()));
+                let walked = walked_change_ids(&reading, &from, &to);
+                assert_eq!(
+                    walked.len(),
+                    2,
+                    "{off}: {from}..{to} walks y and x: {walked:?}"
+                );
+                let range = reading
+                    .change_ids_between(&from, &to)
+                    .expect("range with replace refs off");
+                if range != walked {
+                    differ.push(format!(
+                        "{off}: {from}..{to}: range {range:?}, walk {walked:?}"
+                    ));
+                }
+            }
+        }
+        assert!(
+            differ.is_empty(),
+            "the range differs from the walk: {differ:#?}"
         );
     }
 
