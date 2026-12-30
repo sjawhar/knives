@@ -860,6 +860,54 @@ fn a_new_base_cut_compares_the_losses_the_audit_of_its_own_parents_finds() {
 }
 
 #[test]
+fn a_new_base_refusal_with_json_reports_the_losses_the_audit_of_its_own_parents_finds() {
+    // Given: a published merge on a new upstream base that loses both
+    // lines of `feat/line`, its own member, which the audit of its parents
+    // finds, with no record held to read the release against.
+    let new_base = new_base_lab();
+    let fixture = &new_base.fixture;
+    let before = ledger_entries(&fixture.home).len();
+
+    // When: the new-base cut runs with `--json` and no `--allow-loss`.
+    let refused = lab::release_command(
+        &fixture.lab,
+        &fixture.home,
+        lab::ReleaseOutput::Json,
+        &[
+            "cut",
+            "--new-base",
+            "the fork moved to a new upstream base",
+            "--new-base-proof",
+            "dispatch://INFRA-10264/proof",
+        ],
+    )
+    .output()
+    .expect("run knives --json release cut --new-base");
+
+    // Then: the audit's refusal is on standard error, nothing is written,
+    // and standard output is the findings report: the packet of both lost
+    // lines, `approved_by` null.
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(fixture.wrote_nothing(before), "{out}");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("--allow-loss <reason>"), "{out}");
+    let report: Value = serde_json::from_slice(&refused.stdout)
+        .unwrap_or_else(|error| panic!("one JSON object on standard output: {error}\n{out}"));
+    let mut expected = new_base.packet(&[(1, "line one"), (2, "line two")]);
+    expected["approved_by"] = Value::Null;
+    assert_eq!(report, expected, "{out}");
+
+    // When: the report with only `approved_by` filled in is the packet.
+    let mut approved = report;
+    approved["approved_by"] = approval();
+    let recorded = new_base.cut(&approved);
+
+    // Then: it records the new base.
+    records_cut(&recorded, &fixture.home, &fixture.published);
+}
+
+#[test]
 fn a_record_of_multiplicity_two_refuses_a_run_that_finds_it_once() {
     // Given: a published merge that loses line 2 of `feat/alpha` once, and
     // a packet whose one record of that line has multiplicity 2.
