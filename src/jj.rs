@@ -40,7 +40,10 @@ use jj_lib::operation::Operation;
 use jj_lib::ref_name::{RefName as JjRefName, RemoteName as JjRemoteName};
 use jj_lib::repo::{MutableRepo, ReadonlyRepo, Repo as _, RepoLoader, RepoLoaderError};
 use jj_lib::repo_path::{RepoPath, RepoPathBuf};
-use jj_lib::revset::{ResolvedRevsetExpression, RevsetEvaluationError, SymbolResolver, walk_revs};
+use jj_lib::revset::{
+    ResolvedRevsetExpression, RevsetEvaluationError, RevsetResolutionError, SymbolResolver,
+    SymbolResolverExtension, format_symbol, walk_revs,
+};
 use jj_lib::rewrite::{
     CommitRewriter, MoveCommitsLocation, MoveCommitsTarget, RebaseOptions, compute_move_commits,
     duplicate_commits, find_duplicate_divergent_commits, merge_commit_trees, rebase_commit,
@@ -4725,14 +4728,11 @@ impl Repo {
                     });
             }
         }
-        let extensions: [Box<dyn jj_lib::revset::SymbolResolverExtension>; 0] = [];
-        let resolver = SymbolResolver::new(self.repo.as_ref(), &extensions);
-        let id =
-            block_on(resolver.resolve_symbol(self.repo.as_ref(), revision)).map_err(|error| {
-                JjError::Revision {
-                    revision: revision.to_owned(),
-                    detail: error.to_string(),
-                }
+        let id = self
+            .symbol_id(revision)
+            .map_err(|error| JjError::Revision {
+                revision: revision.to_owned(),
+                detail: error.to_string(),
             })?;
         self.unconcealed(revision, &id)?;
         self.repo
@@ -4742,6 +4742,57 @@ impl Repo {
                 revision: revision.to_owned(),
                 detail: error.to_string(),
             })
+    }
+
+    /// The commit jj-lib's symbol resolver reads `revision` as, with the
+    /// same answer and the same error, except that a hex commit id or
+    /// prefix the index does not hold fails without the resolver's "did you
+    /// mean" list.
+    ///
+    /// Before it fails a symbol that names nothing, the resolver compares it
+    /// with the view's tag and bookmark names for that list, and the list is
+    /// not in the error's text. A fork's view holds some 620,000 ref names:
+    /// in a profile of a release cut on one, 37% of the main thread's samples
+    /// were in that search, for commit ids knives only needed to know were
+    /// absent. So on this path `NoSuchRevision`'s `candidates` is empty
+    /// because nothing searched, not because no name is similar.
+    ///
+    /// The resolver tries a tag of that name, then a bookmark, then a commit
+    /// id prefix in the index, then a change id, which no hex string is
+    /// (change ids use `k` to `z`), then its extensions, of which knives
+    /// passes none. So a hex `revision` that names no tag or bookmark is the
+    /// index's answer. Every other `revision` goes to the resolver. Re-check
+    /// that order on every jj-lib bump (`DEFAULT_RESOLVERS` and
+    /// `SymbolResolver::partial_resolvers` in jj-lib's `revset.rs`): a step
+    /// added before the commit id prefix would be skipped here for a hex
+    /// `revision`.
+    fn symbol_id(&self, revision: &str) -> Result<JjCommitId, RevsetResolutionError> {
+        let repo = self.repo.as_ref();
+        let view = repo.view();
+        let named = |name: &str| {
+            view.get_local_tag(name.as_ref()).is_present()
+                || view.get_local_bookmark(name.as_ref()).is_present()
+        };
+        if let Some(prefix) = HexPrefix::try_from_hex(revision)
+            && !revision.is_empty()
+            && !named(revision)
+        {
+            return match block_on(repo.index().resolve_commit_id_prefix(&prefix))
+                .map_err(|error| RevsetResolutionError::Other(error.into()))?
+            {
+                PrefixResolution::SingleMatch(id) => Ok(id),
+                PrefixResolution::AmbiguousMatch => {
+                    Err(RevsetResolutionError::AmbiguousCommitIdPrefix(prefix.hex()))
+                }
+                PrefixResolution::NoMatch => Err(RevsetResolutionError::NoSuchRevision {
+                    name: format_symbol(revision),
+                    candidates: Vec::new(),
+                }),
+            };
+        }
+        let extensions: [Box<dyn SymbolResolverExtension>; 0] = [];
+        let resolver = SymbolResolver::new(repo, &extensions);
+        block_on(resolver.resolve_symbol(repo, revision))
     }
 
     /// `Ok` unless `id`, the commit `revision` names, is the one this
@@ -6433,8 +6484,11 @@ fn command_or_none(result: Result<String, JjError>) -> Result<Option<String>, Jj
 /// Sound only because every future polled here resolves without a wakeup:
 /// jj-lib's default store, index and working-copy implementations are
 /// synchronous behind async signatures (as of the sjawhar/jj 0.46.0 build
-/// pinned in Cargo.toml, `Index::is_ancestor` and `common_ancestors`
-/// included). The one that waits, a gitattributes filter driver's, waits on a
+/// pinned when this was written, `Index::is_ancestor` and `common_ancestors`
+/// included; for the 0.48.0 build pinned in Cargo.toml now, the git store's
+/// commit and tree reads and the default index's `resolve_commit_id_prefix`,
+/// `has_id`, `is_ancestor` and `common_ancestors` were re-read and still
+/// are). The one that waits, a gitattributes filter driver's, waits on a
 /// oneshot its worker thread fills, and the loop below polls it again until
 /// that thread is done. A future that waited for a wakeup an executor gives
 /// would spin here forever, since the noop waker never fires. Re-check this on
@@ -9818,13 +9872,11 @@ mod tests {
 
     const FAKE_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
-    fn workspace_forget_fixture() -> (
-        tempfile::TempDir,
-        std::path::PathBuf,
-        std::path::PathBuf,
-        EnvironmentGuard,
-    ) {
-        let directory = tempfile::tempdir().expect("create native workspace fixture");
+    /// A directory, the path of an empty checkout `repo` in it, and a guard
+    /// that points `JJ_CONFIG` at a user configuration file in the directory
+    /// until it drops.
+    fn isolated_jj_checkout() -> (tempfile::TempDir, std::path::PathBuf, EnvironmentGuard) {
+        let directory = tempfile::tempdir().expect("create jj fixture");
         let config = directory.path().join("jj.toml");
         fs::write(
             &config,
@@ -9835,6 +9887,16 @@ mod tests {
         environment.set("JJ_CONFIG", config.to_str().expect("config path"));
         let checkout = directory.path().join("repo");
         fs::create_dir(&checkout).expect("create checkout");
+        (directory, checkout, environment)
+    }
+
+    fn workspace_forget_fixture() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        EnvironmentGuard,
+    ) {
+        let (directory, checkout, environment) = isolated_jj_checkout();
         let commands: &[&[&str]] = &[
             &["init", "-q", "--initial-branch=main"],
             &["config", "user.name", "Native fixture"],
@@ -10110,14 +10172,19 @@ mod tests {
     }
 
     fn graph_fixture_git(directory: &Path, args: &[&str]) -> String {
-        let output = std::process::Command::new("git")
+        fixture_command("git", directory, args)
+    }
+
+    /// What `program args` prints in `directory`, trimmed, where it succeeds.
+    fn fixture_command(program: &str, directory: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new(program)
             .args(args)
             .current_dir(directory)
             .output()
-            .expect("run git");
-        assert!(output.status.success(), "{output:?}");
+            .unwrap_or_else(|error| panic!("run {program} {args:?}: {error}"));
+        assert!(output.status.success(), "{program} {args:?}: {output:?}");
         String::from_utf8(output.stdout)
-            .expect("UTF-8 git output")
+            .expect("UTF-8 output")
             .trim()
             .to_owned()
     }
@@ -10988,6 +11055,313 @@ mod tests {
                 .expect("immutable final root"),
             Some(CommitId::new("0000000000000000000000000000000000000000"))
         );
+    }
+
+    /// [`isolated_jj_checkout`] with a jj repository in the checkout.
+    fn resolution_fixture() -> (tempfile::TempDir, std::path::PathBuf, EnvironmentGuard) {
+        let (directory, checkout, environment) = isolated_jj_checkout();
+        fixture_command("jj", &checkout, &["git", "init"]);
+        (directory, checkout, environment)
+    }
+
+    /// The commit id of the working-copy commit in `checkout`.
+    fn working_copy_id(checkout: &Path) -> String {
+        fixture_command(
+            "jj",
+            checkout,
+            &["log", "--no-graph", "-r", "@", "-T", "commit_id"],
+        )
+    }
+
+    /// What jj-lib's symbol resolver reads `symbol` as in `repo`.
+    fn resolver_reading(
+        repo: &super::Repo,
+        symbol: &str,
+    ) -> Result<super::JjCommitId, super::RevsetResolutionError> {
+        let extensions: [Box<dyn super::SymbolResolverExtension>; 0] = [];
+        let resolver = super::SymbolResolver::new(repo.repo.as_ref(), &extensions);
+        super::block_on(resolver.resolve_symbol(repo.repo.as_ref(), symbol))
+    }
+
+    /// Sets each local bookmark of `bookmarks` in the repository at
+    /// `checkout`, in one operation.
+    fn set_bookmarks(
+        checkout: &Path,
+        bookmarks: impl IntoIterator<Item = (String, super::RefTarget)>,
+    ) {
+        let repo = super::Repo::open(checkout).expect("open fixture");
+        let mut transaction = repo.repo.start_transaction();
+        for (name, target) in bookmarks {
+            transaction
+                .repo_mut()
+                .set_local_bookmark_target(super::JjRefName::new(&name), target);
+        }
+        super::block_on(transaction.commit("knives test: set bookmarks"))
+            .expect("write the bookmarks");
+    }
+
+    #[test]
+    fn a_hex_id_the_index_does_not_hold_fails_without_the_similar_name_search() {
+        // Before it fails a symbol that names nothing, jj-lib's resolver
+        // compares it with the view's tag and bookmark names for a "did you
+        // mean" list. A fork's view holds some 620,000 ref names, and knives
+        // keeps only the failure. The bookmark here is a name that list takes.
+        let _lock = environment_lock();
+        let (_directory, checkout, _environment) = resolution_fixture();
+        let absent = "fedcba9876543210fedcba9876543210fedcba98";
+        let near = format!("{absent}-near");
+        fixture_command("jj", &checkout, &["bookmark", "create", &near, "-r", "@"]);
+        let repo = super::Repo::open(&checkout).expect("open fixture");
+        for symbol in [absent, &absent[..12]] {
+            match resolver_reading(&repo, symbol) {
+                Err(super::RevsetResolutionError::NoSuchRevision { candidates, .. }) => {
+                    assert!(!candidates.is_empty(), "{symbol}: the search finds no name");
+                }
+                other => panic!("{symbol}: jj-lib reads {other:?}"),
+            }
+            match repo.symbol_id(symbol) {
+                Err(super::RevsetResolutionError::NoSuchRevision { name, candidates }) => {
+                    assert_eq!(name, symbol);
+                    assert!(
+                        candidates.is_empty(),
+                        "{symbol} was compared with every ref name: {candidates:?}"
+                    );
+                }
+                other => panic!("{symbol}: {other:?}"),
+            }
+            match repo.resolve_commit(symbol) {
+                Err(JjError::Revision { revision, detail }) => {
+                    assert_eq!(revision, symbol);
+                    assert_eq!(detail, format!("Revision `{symbol}` doesn't exist"));
+                }
+                other => panic!("{symbol}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn an_absent_hex_id_fails_in_a_time_the_ref_names_do_not_lengthen() {
+        // The similar-name search takes time for each ref name and the index
+        // lookup does not. Under 20,000 bookmarks an absent name that is not
+        // hex still goes through the search, which shows the clock sees it;
+        // an absent hex id must not, through the path every caller takes.
+        let _lock = environment_lock();
+        let (_directory, checkout, _environment) = resolution_fixture();
+        let tip = super::JjCommitId::try_from_hex(working_copy_id(&checkout)).expect("hex id");
+        set_bookmarks(
+            &checkout,
+            (0..20_000).map(|n| {
+                (
+                    format!("feature/bookmark-{n:05}"),
+                    super::RefTarget::normal(tip.clone()),
+                )
+            }),
+        );
+        let repo = super::Repo::open(&checkout).expect("open fixture");
+        let fastest = |symbol: &str| {
+            (0..3)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    let failed = repo.resolve_commit(symbol);
+                    let took = started.elapsed();
+                    assert!(
+                        matches!(failed, Err(JjError::Revision { .. })),
+                        "{symbol}: {failed:?}"
+                    );
+                    took
+                })
+                .min()
+                .expect("three lookups")
+        };
+        let searched = fastest("feature/bookmark-absent");
+        for symbol in ["fedcba9876543210fedcba9876543210fedcba98", "fedcba987654"] {
+            let indexed = fastest(symbol);
+            assert!(
+                indexed * 20 < searched,
+                "{symbol} took {indexed:?}, an absent name {searched:?}"
+            );
+        }
+    }
+
+    /// The repository [`hex_names_fixture`] makes, and what it made there.
+    struct HexNames {
+        repo: super::Repo,
+        /// Every visible commit id, the root's among them.
+        ids: Vec<String>,
+        /// Every visible change id.
+        changes: Vec<String>,
+        /// A commit the index holds that is not visible.
+        hidden: String,
+        /// A letter two commit ids start with.
+        repeated: String,
+        _environment: EnvironmentGuard,
+        _directory: tempfile::TempDir,
+    }
+
+    /// Commits until two start with one letter, so that letter is an
+    /// ambiguous prefix in lower and in upper case; a hidden commit; and
+    /// refs each named by a prefix of one commit and pointing elsewhere, so
+    /// the index alone reads each name as another commit: a bookmark on
+    /// `ids[1]` named `ids[0][..7]`, a tag on `ids[0]` named `ids[1][..8]`,
+    /// and a conflicted bookmark named `ids[2][..9]`.
+    fn hex_names_fixture() -> HexNames {
+        let (directory, checkout, environment) = resolution_fixture();
+        // The first working-copy commit is abandoned, and so hidden, once
+        // the working copy moves off it: the index still holds it.
+        let hidden = working_copy_id(&checkout);
+        let mut letters = std::collections::HashSet::new();
+        let mut repeated = None;
+        for n in 0..64 {
+            fixture_command("jj", &checkout, &["new", "root()", "-m", &format!("c{n}")]);
+            let first = working_copy_id(&checkout)[..1].to_owned();
+            if first.chars().all(|digit| digit.is_ascii_alphabetic())
+                && !letters.insert(first.clone())
+            {
+                repeated = Some(first);
+                break;
+            }
+        }
+        let repeated = repeated.expect("two of 64 commits start with one letter");
+        let listed = fixture_command(
+            "jj",
+            &checkout,
+            &[
+                "log",
+                "--no-graph",
+                "-r",
+                "all()",
+                "-T",
+                r#"commit_id ++ " " ++ change_id ++ "\n""#,
+            ],
+        );
+        let (ids, changes): (Vec<String>, Vec<String>) = listed
+            .lines()
+            .map(|line| {
+                let (id, change) = line.split_once(' ').expect("commit and change id");
+                (id.to_owned(), change.to_owned())
+            })
+            .unzip();
+        assert!(!ids.contains(&hidden), "{hidden} is visible");
+        let (a, b, c) = (&ids[0], &ids[1], &ids[2]);
+        fixture_command("jj", &checkout, &["bookmark", "create", &a[..7], "-r", b]);
+        fixture_command("jj", &checkout, &["tag", "set", &b[..8], "-r", a]);
+        fixture_command("jj", &checkout, &["bookmark", "create", "main", "-r", a]);
+        let id = |hex: &str| super::JjCommitId::try_from_hex(hex).expect("hex commit id");
+        set_bookmarks(
+            &checkout,
+            [(
+                c[..9].to_owned(),
+                super::RefTarget::from_legacy_form([], [id(a), id(b)]),
+            )],
+        );
+        HexNames {
+            repo: super::Repo::open(&checkout).expect("open fixture"),
+            ids,
+            changes,
+            hidden,
+            repeated,
+            _environment: environment,
+            _directory: directory,
+        }
+    }
+
+    #[test]
+    fn a_hex_revision_resolves_as_jj_lib_resolves_it() {
+        let _lock = environment_lock();
+        let fixture = hex_names_fixture();
+        let HexNames {
+            repo,
+            ids,
+            changes,
+            hidden,
+            repeated,
+            ..
+        } = fixture;
+        let (a, b, c) = (&ids[0], &ids[1], &ids[2]);
+        assert_eq!(
+            repo.resolve_commit(&a[..7]).expect("bookmark"),
+            CommitId::new(b.as_str())
+        );
+        assert_eq!(
+            repo.resolve_commit(&b[..8]).expect("tag"),
+            CommitId::new(a.as_str())
+        );
+        match repo.resolve_commit(&c[..9]) {
+            Err(JjError::Revision { detail, .. }) => {
+                assert_eq!(detail, format!("Name `{}` is conflicted", &c[..9]));
+            }
+            other => panic!("{}: {other:?}", &c[..9]),
+        }
+
+        let absent = "fedcba9876543210fedcba9876543210fedcba98";
+        let mut symbols = vec![
+            String::new(),
+            "main".to_owned(),
+            a[..7].to_owned(),
+            b[..8].to_owned(),
+            c[..9].to_owned(),
+            absent.to_owned(),
+            absent[..12].to_owned(),
+            absent.to_uppercase(),
+            absent[..12].to_uppercase(),
+            format!("{a}0"),
+        ];
+        for commit in ids.iter().chain([&hidden]) {
+            symbols.extend([
+                commit.clone(),
+                commit[..7].to_owned(),
+                commit.to_uppercase(),
+            ]);
+        }
+        symbols.extend(changes);
+        let digits = "0123456789abcdef";
+        for first in digits.chars() {
+            let one = first.to_string();
+            symbols.extend([one.to_uppercase(), one]);
+            for second in digits.chars() {
+                let two = format!("{first}{second}");
+                symbols.extend([two.to_uppercase(), two]);
+            }
+        }
+        assert!(symbols.contains(&repeated.to_uppercase()));
+        let (mut ambiguous_upper_case, mut absent_symbols) = (0, 0);
+        for symbol in &symbols {
+            let expected = resolver_reading(&repo, symbol);
+            match &expected {
+                Err(super::RevsetResolutionError::AmbiguousCommitIdPrefix(_))
+                    if symbol.chars().any(|digit| digit.is_ascii_uppercase()) =>
+                {
+                    ambiguous_upper_case += 1;
+                }
+                Err(super::RevsetResolutionError::NoSuchRevision { .. }) => absent_symbols += 1,
+                _ => {}
+            }
+            assert_eq!(
+                repo.symbol_id(symbol).map_err(|error| error.to_string()),
+                expected.map_err(|error| error.to_string()),
+                "{symbol:?}"
+            );
+        }
+        assert!(
+            ambiguous_upper_case > 0,
+            "no upper-case symbol is ambiguous"
+        );
+        assert!(absent_symbols > 0, "every symbol names a commit");
+
+        // A hidden commit the index holds resolves, and the commit a reading
+        // conceals does not, by its full id or a prefix.
+        let held = CommitId::new(hidden.as_str());
+        assert_eq!(repo.resolve_commit(&hidden).expect("hidden commit"), held);
+        let concealing = repo.concealing(&held).expect("conceal the hidden commit");
+        for symbol in [hidden.as_str(), &hidden[..12]] {
+            match concealing.resolve_commit(symbol) {
+                Err(JjError::Revision { detail, .. }) => assert_eq!(
+                    detail,
+                    "this reading takes it for a commit the repository does not hold"
+                ),
+                other => panic!("{symbol}: {other:?}"),
+            }
+        }
     }
 
     /// Run one fetch through its normal command layer with fake `git` and `jj`
