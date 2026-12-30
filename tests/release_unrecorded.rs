@@ -3220,3 +3220,1198 @@ fn a_resolution_never_pushed_a_divergent_bookmark_names_is_named_and_not_abandon
         "{out}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Several published releases above the newest recorded write
+// ---------------------------------------------------------------------------
+
+/// What names a release published by hand: a tag, a `record: published`
+/// note of `integration`, or neither.
+#[derive(Clone, Copy)]
+enum Named {
+    Tag(&'static str),
+    Note,
+    Neither,
+}
+
+/// One release of `integration` published by hand: a merge of the one
+/// before it and a new member, or a plain commit on it; and what names it.
+struct ByHand {
+    merge: bool,
+    named: Named,
+}
+
+/// Six releases published by hand on the newest recorded write, oldest
+/// first, in the shape `sami` had on 2026-12-30: two merges, two plain
+/// commits, two merges, the second named by nothing. The fourth, tagged on
+/// `sami`, is named here by a note, so each mark is printed.
+const SIX: [ByHand; 6] = [
+    ByHand {
+        merge: true,
+        named: Named::Tag("v1.0.0-int.1"),
+    },
+    ByHand {
+        merge: true,
+        named: Named::Neither,
+    },
+    ByHand {
+        merge: false,
+        named: Named::Tag("v1.0.0-int.3"),
+    },
+    ByHand {
+        merge: false,
+        named: Named::Note,
+    },
+    ByHand {
+        merge: true,
+        named: Named::Tag("v1.0.0-int.5"),
+    },
+    ByHand {
+        merge: true,
+        named: Named::Tag("v1.0.0-int.6"),
+    },
+];
+
+/// W, the first cut of `integration` (`feat/alpha`), pushed and recorded.
+/// Returns the lab, its home and W.
+fn first_cut_pushed() -> (Lab, tempfile::TempDir, CommitId) {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    step_off_onto_trunk(&lab);
+    let home = fixed_home(&lab);
+    release_ran(&lab, &home, &["cut"]);
+    lab.push_branch(FIXED);
+    lab.fetch_work();
+    let write = commit_at(&lab, FIXED);
+    (lab, home, write)
+}
+
+/// W ([`first_cut_pushed`]); then `heads` published by hand, oldest first,
+/// the first on W and each other on the one before it, none recorded; the
+/// last pushed, then each tagged or noted as `heads` says. Returns the lab,
+/// its home, W and the heads' commits, oldest first.
+fn published_by_hand_on_the_first_cut(
+    heads: &[ByHand],
+) -> (Lab, tempfile::TempDir, CommitId, Vec<CommitId>) {
+    let (lab, home, write) = first_cut_pushed();
+    let mut commits: Vec<CommitId> = Vec::new();
+    for (index, head) in heads.iter().enumerate() {
+        let below = commits.last().unwrap_or(&write).clone();
+        let member = format!("feat/h{}", index + 1);
+        let mut args = vec!["new", "-r", below.as_str()];
+        if head.merge {
+            branch_in(&lab, &lab.work, &member);
+            args.extend(["-r", member.as_str()]);
+        }
+        args.extend(["-m", "integration, published by hand"]);
+        lab::jj_in(&lab.work, &args);
+        if !head.merge {
+            std::fs::write(lab.work.join(format!("h{}.txt", index + 1)), "by hand\n")
+                .expect("write a change by hand");
+        }
+        lab.jj_work(["bookmark", "set", FIXED, "-r", "@", "--allow-backwards"]);
+        step_off_onto_trunk(&lab);
+        commits.push(commit_at(&lab, FIXED));
+    }
+    lab.push_branch(FIXED);
+    lab.fetch_work();
+    assert_eq!(
+        Some(&commit_at(&lab, &format!("{FIXED}@origin"))),
+        commits.last(),
+        "fixture: the newest head is the published commit"
+    );
+    for (head, commit) in heads.iter().zip(&commits) {
+        match head.named {
+            Named::Tag(tag) => lab.jj_work(["tag", "set", tag, "-r", commit.as_str()]),
+            Named::Note => {
+                let noted = lab::knives(
+                    &lab,
+                    &home,
+                    &[
+                        "notch",
+                        FIXED,
+                        "-m",
+                        "record: published by hand",
+                        "--evidence",
+                        commit.as_str(),
+                        "--repo",
+                        "demo",
+                    ],
+                );
+                assert!(noted.status.success(), "fixture: {}", text(&noted));
+            }
+            Named::Neither => {}
+        }
+    }
+    (lab, home, write, commits)
+}
+
+/// What the refusal says names `commit`, as it marks a candidate.
+fn mark(named: Named) -> String {
+    match named {
+        Named::Tag(tag) => format!("tag {tag} names it"),
+        Named::Note => "a `record: published` note names it".to_owned(),
+        Named::Neither => UNNAMED.to_owned(),
+    }
+}
+
+/// The mark of a candidate that nothing names.
+const UNNAMED: &str = "no tag or `record: published` note names it";
+
+/// What the refusal adds over `tip`, which stands on `below` more commits no
+/// ledger event records, `write` the newest recorded write in its history,
+/// with `listed` its candidates, oldest first, `tip` last, each with what
+/// names it.
+fn candidates_named(
+    (tip, below, write): (&CommitId, &str, &CommitId),
+    listed: &[(&CommitId, String)],
+) -> String {
+    candidates_cut_short((tip, below, write), listed, None)
+}
+
+/// [`candidates_named`] where the list leaves out `left` commits, `named` of
+/// them named by a tag or a note, when `left` is `Some((left, named))`.
+fn candidates_cut_short(
+    (tip, below, write): (&CommitId, &str, &CommitId),
+    listed: &[(&CommitId, String)],
+    left: Option<(usize, usize)>,
+) -> String {
+    let listed: Vec<String> = listed
+        .iter()
+        .map(|(commit, how)| format!("{} ({how})", commit.short()))
+        .collect();
+    let t = tip.short();
+    let more = match left {
+        None => String::new(),
+        Some((left, 0)) => format!(
+            ", and {left} more not listed, none of them named by a tag or a `record: published` \
+             note; read those in {t}'s history before you start"
+        ),
+        Some((left, named)) => format!(
+            ", and {left} more not listed, {named} of them named by a tag or a `record: \
+             published` note; read those in {t}'s history before you start"
+        ),
+    };
+    let commits = if below == "1" { "commit" } else { "commits" };
+    format!(
+        "{t} stands on {below} more {commits} that no ledger event records, each built on an \
+         earlier write of integration ({} is the newest in {t}'s history). Candidates for the \
+         releases to record, oldest first, {t} last: {}{more}. Check how each one was published \
+         (its tags, its `record: published` notes, how the commit was made), and record only \
+         those that are releases of integration, oldest first, each with `knives release cut \
+         --at <commit>`; knives cannot tell a release from a member built on one, so it does not \
+         choose for you",
+        write.short(),
+        listed.join(", ")
+    )
+}
+
+/// [`candidates_named`] for `heads`, published by hand one on the other on
+/// `write`, the newest the tip.
+fn heads_named(heads: &[ByHand], (write, commits): (&CommitId, &[CommitId])) -> String {
+    let Some(newest) = commits.last() else {
+        panic!("no heads");
+    };
+    let listed: Vec<(&CommitId, String)> = commits
+        .iter()
+        .zip(heads)
+        .map(|(commit, head)| (commit, mark(head.named)))
+        .collect();
+    candidates_named((newest, &(commits.len() - 1).to_string(), write), &listed)
+}
+
+/// The start of an edit's or an `adopt`'s refusal over `published` where
+/// more unrecorded commits stand below it: the one-head refusal without its
+/// remedy.
+fn several_heads_refusal(published: &CommitId) -> String {
+    format!(
+        "integration@origin is {}, a published release that no ledger event records, and a \
+         write over it would leave it out of the ledger",
+        published.short()
+    )
+}
+
+/// The refusal an edit or an `adopt` printed before several heads were
+/// named, over `published`.
+fn one_head_refusal(published: &CommitId) -> String {
+    let p = published.short();
+    format!(
+        "integration@origin is {p}, a published release that no ledger event records, and a \
+         write over it would leave it out of the ledger: record it first with `knives release \
+         cut --at {p}`"
+    )
+}
+
+#[test]
+fn an_include_over_six_unrecorded_published_releases_names_each_as_a_candidate() {
+    // Given: six releases published by hand on the newest recorded write W,
+    // none recorded ([`SIX`]).
+    let (lab, home, write, heads) = published_by_hand_on_the_first_cut(&SIX);
+    lab.branch("feat/x", "x.txt", "x\n");
+    let before = ledger_entries(&home);
+
+    // When: a member is included.
+    let included = knives_release(&lab, &home, &["include", "feat/x"]);
+
+    // Then: it is refused and writes nothing; its one line names the newest
+    // head with no remedy of its own, then all six as candidates, oldest
+    // first, each marked by its tag, its note or neither, and asks for the
+    // releases among them to be checked and recorded, with no command for
+    // any one of them.
+    let out = text(&included);
+    assert_eq!(included.status.code(), Some(3), "{out}");
+    assert_eq!(ledger_entries(&home), before, "{out}");
+    let newest = heads.last().expect("six heads");
+    assert!(
+        stdout(&included).lines().any(|line| line
+            == format!(
+                "demo: include refused, nothing written: {}; {}",
+                several_heads_refusal(newest),
+                heads_named(&SIX, (&write, &heads))
+            )),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_cut_at_the_newest_of_six_unrecorded_published_releases_names_each_as_a_candidate() {
+    // Given: [`SIX`] on the newest recorded write W.
+    let (lab, home, write, heads) = published_by_hand_on_the_first_cut(&SIX);
+    let before = ledger_entries(&home);
+    let newest = heads.last().expect("six heads");
+
+    // When: the newest is cut with `--at`.
+    let cut = knives_release(&lab, &home, &["cut", "--at", newest.as_str()]);
+
+    // Then: it is refused and writes nothing; it names the parent below as
+    // before, then all six as candidates, oldest first, the newest last.
+    let out = text(&cut);
+    assert_eq!(cut.status.code(), Some(3), "{out}");
+    assert_eq!(ledger_entries(&home), before, "{out}");
+    assert!(
+        out.contains(&format!(
+            "demo: {}, a parent of {}, holds integration's earlier write {}",
+            heads[4].short(),
+            newest.short(),
+            write.short()
+        )),
+        "{out}"
+    );
+    assert!(
+        stdout(&cut)
+            .lines()
+            .any(|line| line == format!("demo: {}", heads_named(&SIX, (&write, &heads)))),
+        "{out}"
+    );
+}
+
+/// The line of `output` that lists candidates, which must be there.
+fn candidates_line(output: &std::process::Output) -> String {
+    stdout(output)
+        .lines()
+        .find(|line| line.contains("Candidates for the releases to record"))
+        .map_or_else(|| panic!("no candidates: {}", text(output)), str::to_owned)
+}
+
+#[test]
+fn a_member_placed_first_is_a_candidate_and_never_a_record_to_make() {
+    // Given: H1 published by hand on the newest recorded write W, tagged, and
+    // H2 on H1, named by nothing; a member built on H1; then the newest
+    // release published as a merge of that member, placed first, and H2.
+    let (lab, home, write, heads) = published_by_hand_on_the_first_cut(&SIX[..2]);
+    let (h1, h2) = (&heads[0], &heads[1]);
+    lab.jj_work([
+        "new",
+        "-r",
+        h1.as_str(),
+        "-m",
+        "feat/side, built on a release",
+    ]);
+    std::fs::write(lab.work.join("side.txt"), "side\n").expect("write the member");
+    lab.jj_work(["bookmark", "create", "feat/side", "-r", "@"]);
+    step_off_onto_trunk(&lab);
+    let member = commit_at(&lab, "feat/side");
+    lab.jj_work([
+        "new",
+        "-r",
+        member.as_str(),
+        "-r",
+        h2.as_str(),
+        "-m",
+        "integration, published by hand",
+    ]);
+    lab.jj_work(["bookmark", "set", FIXED, "-r", "@", "--allow-backwards"]);
+    step_off_onto_trunk(&lab);
+    let newest = commit_at(&lab, FIXED);
+    assert_eq!(
+        release_parents(&lab, FIXED),
+        [member.clone(), h2.clone()],
+        "fixture: the member is the first parent"
+    );
+    lab.push_branch(FIXED);
+    lab.fetch_work();
+    lab.jj_work(["tag", "set", "v1.0.0-int.3", "-r", newest.as_str()]);
+    lab.branch("feat/x", "x.txt", "x\n");
+    let before = ledger_entries(&home);
+
+    // When: a member is included, and the newest is cut with `--at`.
+    let included = knives_release(&lab, &home, &["include", "feat/x"]);
+    let cut = knives_release(&lab, &home, &["cut", "--at", newest.as_str()]);
+
+    // Then: both are refused and write nothing. Each lists H1, H2, the
+    // member and the newest as candidates, oldest first: H1, then its two
+    // children in the order they were made, H2 among them though it is no
+    // first parent, and the newest last. Neither gives a command that
+    // records any one of them, so neither tells the operator to record the
+    // member.
+    let listed = [
+        (h1, mark(Named::Tag("v1.0.0-int.1"))),
+        (h2, UNNAMED.to_owned()),
+        (&member, UNNAMED.to_owned()),
+        (&newest, mark(Named::Tag("v1.0.0-int.3"))),
+    ];
+    let expected = candidates_named((&newest, "3", &write), &listed);
+    for output in [&included, &cut] {
+        let out = text(output);
+        assert_eq!(output.status.code(), Some(3), "{out}");
+        let line = candidates_line(output);
+        assert!(line.ends_with(&expected), "{out}");
+        assert!(
+            !stdout(output).contains(&format!("cut --at {}", member.short())),
+            "{out}"
+        );
+    }
+    assert!(
+        stdout(&included).contains(&format!(
+            "demo: include refused, nothing written: {}; {expected}",
+            several_heads_refusal(&newest)
+        )),
+        "{}",
+        text(&included)
+    );
+    assert_eq!(ledger_entries(&home), before);
+}
+
+/// A runner of git in the work checkout's store, which commits as the lab
+/// and returns git's trimmed output.
+fn git_in_work(lab: &Lab) -> impl Fn(&[&str]) -> String {
+    let git_dir = lab.jj_work_output(["git", "root"]).trim().to_owned();
+    move |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("--git-dir")
+            .arg(&git_dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Knives Lab")
+            .env("GIT_AUTHOR_EMAIL", "knives-lab@example.test")
+            .env("GIT_COMMITTER_NAME", "Knives Lab")
+            .env("GIT_COMMITTER_EMAIL", "knives-lab@example.test")
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "fixture: git {args:?}: {}",
+            text(&output)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+}
+
+/// `count` commits made with git on `base`, each on the one before, each
+/// with `base`'s tree. Returns the newest.
+fn chain_on(git: &impl Fn(&[&str]) -> String, name: &str, base: &str, count: usize) -> String {
+    let tree = git(&["rev-parse", &format!("{base}^{{tree}}")]);
+    let mut tip = base.to_owned();
+    for index in 0..count {
+        tip = git(&[
+            "commit-tree",
+            &tree,
+            "-p",
+            &tip,
+            "-m",
+            &format!("{name} {index}"),
+        ]);
+    }
+    tip
+}
+
+/// `count` commits made with git in the work checkout's store, each on the
+/// one before and the first on `base`, each with `base`'s tree, imported as
+/// the bookmark `name`. Returns the newest.
+fn chain_made_with_git(lab: &Lab, name: &str, base: &CommitId, count: usize) -> CommitId {
+    let git = git_in_work(lab);
+    let tip = chain_on(&git, name, base.as_str(), count);
+    git(&["update-ref", &format!("refs/heads/{name}"), &tip]);
+    lab.jj_work(["git", "import"]);
+    CommitId::new(tip)
+}
+
+/// A commit made with git with `tree` and `parents`, in that order, titled
+/// `title`.
+fn commit_tree(
+    git: &impl Fn(&[&str]) -> String,
+    tree: &str,
+    parents: &[&str],
+    title: &str,
+) -> CommitId {
+    let mut args = vec!["commit-tree", tree];
+    for parent in parents {
+        args.extend(["-p", parent]);
+    }
+    args.extend(["-m", title]);
+    CommitId::new(git(&args))
+}
+
+/// `tip`, made with git in the work checkout's store, imported, set as
+/// `integration` and pushed; the work checkout fetched.
+fn publish_made_with_git(lab: &Lab, tip: &CommitId) {
+    git_in_work(lab)(&["update-ref", "refs/heads/published-by-hand", tip.as_str()]);
+    lab.jj_work(["git", "import"]);
+    lab.jj_work([
+        "bookmark",
+        "set",
+        FIXED,
+        "-r",
+        tip.as_str(),
+        "--allow-backwards",
+    ]);
+    lab.push_branch(FIXED);
+    lab.fetch_work();
+    assert_eq!(
+        commit_at(lab, &format!("{FIXED}@origin")),
+        *tip,
+        "fixture: the tip is the published commit"
+    );
+}
+
+#[test]
+fn many_member_commits_on_the_write_are_bounded_and_the_tagged_release_stays_listed() {
+    // Given: H1 published by hand on the newest recorded write W, tagged; a
+    // member of 300 commits built on W; then the newest release, tagged,
+    // published as a merge of that member, placed first, and H1.
+    let one = [ByHand {
+        merge: true,
+        named: Named::Tag("v1.0.0-int.1"),
+    }];
+    let (lab, home, write, heads) = published_by_hand_on_the_first_cut(&one);
+    let h1 = &heads[0];
+    let member = chain_made_with_git(&lab, "feat/many", &write, 300);
+    lab.jj_work([
+        "new",
+        "-r",
+        member.as_str(),
+        "-r",
+        h1.as_str(),
+        "-m",
+        "integration, published by hand",
+    ]);
+    lab.jj_work(["bookmark", "set", FIXED, "-r", "@", "--allow-backwards"]);
+    step_off_onto_trunk(&lab);
+    let newest = commit_at(&lab, FIXED);
+    lab.push_branch(FIXED);
+    lab.fetch_work();
+    lab.jj_work(["tag", "set", "v1.0.0-int.2", "-r", newest.as_str()]);
+    lab.branch("feat/x", "x.txt", "x\n");
+    let before = ledger_entries(&home);
+
+    // When: a member is included, and the newest is cut with `--at`.
+    let included = knives_release(&lab, &home, &["include", "feat/x"]);
+    let cut = knives_release(&lab, &home, &["cut", "--at", newest.as_str()]);
+
+    // Then: both are refused and write nothing. Each counts all 301
+    // commits, lists twenty candidates and the newest, the tagged H1 first,
+    // says how many it left out, asks for those to be read first, and gives
+    // no command for any one of them.
+    for output in [&included, &cut] {
+        let out = text(output);
+        assert_eq!(output.status.code(), Some(3), "{out}");
+        let line = candidates_line(output);
+        assert!(
+            line.contains(&format!(
+                "{} stands on 301 more commits that no ledger event records, each built on an \
+                 earlier write of integration ({} is the newest in {}'s history). Candidates for \
+                 the releases to record, oldest first, {} last: {} (tag v1.0.0-int.1 names it), ",
+                newest.short(),
+                write.short(),
+                newest.short(),
+                newest.short(),
+                h1.short()
+            )),
+            "{out}"
+        );
+        assert_eq!(line.matches(UNNAMED).count(), 19, "{out}");
+        assert!(
+            line.contains(&format!(
+                "{n} (tag v1.0.0-int.2 names it), and 281 more not listed, none of them named by \
+                 a tag or a `record: published` note; read those in {n}'s history before you \
+                 start. Check how each one was published",
+                n = newest.short()
+            )),
+            "{out}"
+        );
+        assert!(!line.contains("at least"), "{out}");
+        assert_eq!(line.matches("knives release cut --at").count(), 1, "{out}");
+    }
+    assert_eq!(ledger_entries(&home), before);
+}
+
+#[test]
+fn a_long_run_of_tagged_releases_lists_the_oldest_and_counts_the_rest() {
+    // Given: H1 published by hand on the newest recorded write W, tagged;
+    // then 23 more releases, each tagged, each a merge of the one before it,
+    // placed first, and a member of 20 commits built on that one; the newest
+    // pushed. More than 20 tagged releases and 460 member commits stand on W,
+    // none recorded.
+    let one = [ByHand {
+        merge: false,
+        named: Named::Tag("v1.0.0-int.1"),
+    }];
+    let (lab, home, write, mut releases) = published_by_hand_on_the_first_cut(&one);
+    let git = git_in_work(&lab);
+    for number in 2..=24 {
+        let below = releases.last().expect("a release").as_str().to_owned();
+        let member = chain_on(&git, &format!("feat/r{number}"), &below, 20);
+        let tree = git(&["rev-parse", &format!("{below}^{{tree}}")]);
+        let release = git(&[
+            "commit-tree",
+            &tree,
+            "-p",
+            &below,
+            "-p",
+            &member,
+            "-m",
+            "integration, published by hand",
+        ]);
+        git(&[
+            "update-ref",
+            &format!("refs/tags/v1.0.0-int.{number}"),
+            &release,
+        ]);
+        releases.push(CommitId::new(release));
+    }
+    lab.jj_work(["git", "import"]);
+    let newest = releases.last().expect("24 releases").clone();
+    lab.jj_work([
+        "bookmark",
+        "set",
+        FIXED,
+        "-r",
+        newest.as_str(),
+        "--allow-backwards",
+    ]);
+    lab.push_branch(FIXED);
+    lab.fetch_work();
+    lab.branch("feat/x", "x.txt", "x\n");
+    let before = ledger_entries(&home);
+
+    // When: a member is included, and the newest is cut with `--at`.
+    let included = knives_release(&lab, &home, &["include", "feat/x"]);
+    let cut = knives_release(&lab, &home, &["cut", "--at", newest.as_str()]);
+
+    // Then: both are refused and write nothing. Each counts the 23 tagged
+    // releases and the 460 member commits below the newest, lists the
+    // oldest, H1, then the oldest of the other tagged ones, 20 in all, then
+    // the newest; it counts the 3 tagged ones and the member commits it left
+    // out and asks for those to be read first.
+    let marks: Vec<String> = (1..=20)
+        .map(|number| format!("tag v1.0.0-int.{number} names it"))
+        .chain(std::iter::once("tag v1.0.0-int.24 names it".to_owned()))
+        .collect();
+    let listed: Vec<(&CommitId, String)> = releases
+        .iter()
+        .take(20)
+        .chain(std::iter::once(&newest))
+        .zip(marks)
+        .collect();
+    let expected = candidates_cut_short((&newest, "483", &write), &listed, Some((463, 3)));
+    for output in [&included, &cut] {
+        assert_eq!(output.status.code(), Some(3), "{}", text(output));
+        assert!(
+            candidates_line(output).ends_with(&expected),
+            "{}",
+            text(output)
+        );
+    }
+    assert!(
+        stdout(&included).lines().any(|line| line
+            == format!(
+                "demo: include refused, nothing written: {}; {expected}",
+                several_heads_refusal(&newest)
+            )),
+        "{}",
+        text(&included)
+    );
+    assert!(
+        stdout(&cut)
+            .lines()
+            .any(|line| line == format!("demo: {expected}")),
+        "{}",
+        text(&cut)
+    );
+    assert_eq!(ledger_entries(&home), before);
+}
+
+#[test]
+fn an_include_over_one_unrecorded_published_release_keeps_its_one_head_refusal() {
+    // Given: one release published by hand on the newest recorded write W.
+    let one = [ByHand {
+        merge: true,
+        named: Named::Tag("v1.0.0-int.1"),
+    }];
+    let (lab, home, _write, heads) = published_by_hand_on_the_first_cut(&one);
+    lab.branch("feat/x", "x.txt", "x\n");
+
+    // When: a member is included.
+    let included = knives_release(&lab, &home, &["include", "feat/x"]);
+
+    // Then: the refusal is the one line it was, naming that release alone.
+    let out = stdout(&included);
+    assert_eq!(included.status.code(), Some(3), "{}", text(&included));
+    let refused: Vec<&str> = out
+        .lines()
+        .filter(|line| line.contains("refused"))
+        .collect();
+    assert_eq!(
+        refused,
+        [format!(
+            "demo: include refused, nothing written: {}",
+            one_head_refusal(&heads[0])
+        )],
+        "{}",
+        text(&included)
+    );
+    assert!(!out.contains("Candidates for"), "{}", text(&included));
+}
+
+#[test]
+fn an_include_over_a_release_of_plain_commits_keeps_its_one_head_refusal() {
+    // Given: a release of plain commits published by hand on the newest
+    // recorded write W: H1, a commit named by nothing, then H2 on it, tagged.
+    // `knives release cut --at H2` records the two as one release.
+    let plain = [
+        ByHand {
+            merge: false,
+            named: Named::Neither,
+        },
+        ByHand {
+            merge: false,
+            named: Named::Tag("v1.0.0-int.1"),
+        },
+    ];
+    let (lab, home, _write, heads) = published_by_hand_on_the_first_cut(&plain);
+    lab.branch("feat/x", "x.txt", "x\n");
+
+    // When: a member is included.
+    let included = knives_release(&lab, &home, &["include", "feat/x"]);
+
+    // Then: the refusal is the one line it was, whose `cut --at H2` records
+    // that release, and it lists no candidates.
+    let out = stdout(&included);
+    assert_eq!(included.status.code(), Some(3), "{}", text(&included));
+    let refused: Vec<&str> = out
+        .lines()
+        .filter(|line| line.contains("refused"))
+        .collect();
+    assert_eq!(
+        refused,
+        [format!(
+            "demo: include refused, nothing written: {}",
+            one_head_refusal(&heads[1])
+        )],
+        "{}",
+        text(&included)
+    );
+    assert!(!out.contains("Candidates for"), "{}", text(&included));
+}
+
+#[test]
+fn a_cut_at_a_release_on_one_unrecorded_published_release_keeps_its_refusal() {
+    // Given: H1 published by hand on the newest recorded write W, and H2 on
+    // H1, neither recorded.
+    let two = [
+        ByHand {
+            merge: true,
+            named: Named::Tag("v1.0.0-int.1"),
+        },
+        ByHand {
+            merge: true,
+            named: Named::Tag("v1.0.0-int.2"),
+        },
+    ];
+    let (lab, home, write, heads) = published_by_hand_on_the_first_cut(&two);
+
+    // When: H2 is cut with `--at`.
+    let cut = knives_release(&lab, &home, &["cut", "--at", heads[1].as_str()]);
+
+    // Then: the refusal is the two lines it was, naming H1 as the one parent
+    // that holds W, and no list: no other line of the repository names H1.
+    let out = stdout(&cut);
+    assert_eq!(cut.status.code(), Some(3), "{}", text(&cut));
+    let (h1, h2) = (heads[0].short(), heads[1].short());
+    let named: Vec<&str> = out
+        .lines()
+        .filter(|line| {
+            line.starts_with("demo: ") && (line.contains(h1) || line.contains("refusing"))
+        })
+        .collect();
+    assert_eq!(
+        named,
+        [
+            format!(
+                "demo: {h1}, a parent of {h2}, holds integration's earlier write {} and is no \
+                 write the ledger records: a release of integration published on it and never \
+                 recorded, or a member built on it",
+                write.short()
+            ),
+            format!(
+                "demo: refusing to cut integration: no parent of {h2} is a write of integration \
+                 the ledger records, so knives cannot tell which parent is the release it was \
+                 made on; if a parent above is that release, record it first (`knives release \
+                 cut --at <commit>`), then cut again; if each is a member, {h2} does not merge \
+                 the release it was made on, and knives records only a release that does, or \
+                 one of plain commits on a recorded write that a tag or a `record: published` \
+                 note names; nothing was written"
+            ),
+        ],
+        "{}",
+        text(&cut)
+    );
+    assert!(!out.contains("Candidates for"), "{}", text(&cut));
+}
+
+/// The `include` refusal lines of `output`, which must have exited 3.
+fn include_refused(output: &std::process::Output) -> Vec<String> {
+    assert_eq!(output.status.code(), Some(3), "{}", text(output));
+    stdout(output)
+        .lines()
+        .filter(|line| line.contains("refused"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The commit the newest event about `integration` records as its write.
+fn newest_write(home: &tempfile::TempDir) -> CommitId {
+    knives::release_model::recorded_write(&newest_event(home, FIXED), FIXED)
+        .expect("the newest event records a write")
+        .commit
+}
+
+#[test]
+fn a_tagged_release_on_an_older_recorded_write_is_listed_before_the_tip() {
+    // Given: W1, the first cut, and W2 on it, both recorded; S, a commit on
+    // W1, tagged; M, a merge of W2 and S; T, a commit on M, tagged and
+    // published. No event records S, M or T, and S is not in W2's history.
+    let (lab, home, w1, heads) = published_by_hand_on_the_first_cut(&SIX[..1]);
+    let w2 = &heads[0];
+    let recorded = knives_release(&lab, &home, &["cut", "--at", w2.as_str()]);
+    assert!(
+        matches!(recorded.status.code(), Some(0 | 1)),
+        "fixture: {}",
+        text(&recorded)
+    );
+    assert_eq!(newest_write(&home), *w2, "fixture: W2 is recorded");
+    let git = git_in_work(&lab);
+    let tree = git(&["rev-parse", &format!("{}^{{tree}}", w2.as_str())]);
+    let s = commit_tree(&git, &tree, &[w1.as_str()], "integration, a release on W1");
+    let m = commit_tree(
+        &git,
+        &tree,
+        &[w2.as_str(), s.as_str()],
+        "integration, W2 and S",
+    );
+    let t = commit_tree(&git, &tree, &[m.as_str()], "integration, a release on M");
+    git(&["update-ref", "refs/tags/v1.0.0-int.2", s.as_str()]);
+    git(&["update-ref", "refs/tags/v1.0.0-int.3", t.as_str()]);
+    publish_made_with_git(&lab, &t);
+    lab.branch("feat/x", "x.txt", "x\n");
+    let before = ledger_entries(&home);
+
+    // When: a member is included.
+    let included = knives_release(&lab, &home, &["include", "feat/x"]);
+
+    // Then: it is refused and writes nothing, and it lists S, M and T as
+    // candidates in that order, S first: the release `cut --at T` asks to
+    // record first.
+    let listed = [
+        (&s, mark(Named::Tag("v1.0.0-int.2"))),
+        (&m, UNNAMED.to_owned()),
+        (&t, mark(Named::Tag("v1.0.0-int.3"))),
+    ];
+    let expected = candidates_named((&t, "2", w2), &listed);
+    assert_eq!(
+        include_refused(&included),
+        [format!(
+            "demo: include refused, nothing written: {}; {expected}",
+            several_heads_refusal(&t)
+        )],
+        "{}",
+        text(&included)
+    );
+    assert_eq!(ledger_entries(&home), before);
+
+    // When: S, the oldest listed, is recorded with `cut --at`, as the cut of
+    // T itself asks first.
+    let recorded_s = knives_release(&lab, &home, &["cut", "--at", s.as_str()]);
+
+    // Then: the cut records S.
+    assert!(
+        matches!(recorded_s.status.code(), Some(0 | 1)),
+        "{}",
+        text(&recorded_s)
+    );
+    assert_eq!(newest_write(&home), s, "{}", text(&recorded_s));
+    let after_s = ledger_entries(&home);
+
+    // When: a member is included again, and T is cut with `--at`.
+    let again = knives_release(&lab, &home, &["include", "feat/x"]);
+    let cut_t = knives_release(&lab, &home, &["cut", "--at", t.as_str()]);
+
+    // Then: the include lists M and T, the commits that no event records,
+    // S now the newest write in T's history. The cut of T is refused by the
+    // cut's own rule, which this change leaves as it was: W2 and S are
+    // recorded writes that neither holds, so no one write is the carrier.
+    // Neither writes anything.
+    let left = [
+        (&m, UNNAMED.to_owned()),
+        (&t, mark(Named::Tag("v1.0.0-int.3"))),
+    ];
+    assert_eq!(
+        include_refused(&again),
+        [format!(
+            "demo: include refused, nothing written: {}; {}",
+            several_heads_refusal(&t),
+            candidates_named((&t, "1", &s), &left)
+        )],
+        "{}",
+        text(&again)
+    );
+    assert_eq!(cut_t.status.code(), Some(3), "{}", text(&cut_t));
+    assert!(
+        stdout(&cut_t).contains(&format!(
+            "demo: refusing to cut integration: {t}'s history holds integration's recorded \
+             writes {s}, {w2}, none of which holds the others",
+            t = t.short(),
+            s = s.short(),
+            w2 = w2.short()
+        )),
+        "{}",
+        text(&cut_t)
+    );
+    assert_eq!(ledger_entries(&home), after_s);
+}
+
+#[test]
+fn a_tagged_member_on_the_oldest_release_leaves_the_oldest_listed_first() {
+    // Given: H1 published by hand on W, tagged; a member on H1, tagged; 21
+    // releases of one commit each on H1, one on the other, each tagged; and
+    // the newest, a merge of the member, placed first, and the last of them,
+    // published. 23 commits that no event records stand below the newest.
+    let (lab, home, write, heads) = published_by_hand_on_the_first_cut(&SIX[..1]);
+    let h1 = &heads[0];
+    let git = git_in_work(&lab);
+    let tree = git(&["rev-parse", &format!("{}^{{tree}}", h1.as_str())]);
+    let member = commit_tree(&git, &tree, &[h1.as_str()], "a member built on H1");
+    git(&["update-ref", "refs/tags/member-on-h1", member.as_str()]);
+    let mut last = h1.clone();
+    for number in 2..=22 {
+        last = commit_tree(&git, &tree, &[last.as_str()], "integration, by hand");
+        git(&[
+            "update-ref",
+            &format!("refs/tags/v1.0.0-int.{number}"),
+            last.as_str(),
+        ]);
+    }
+    let newest = commit_tree(
+        &git,
+        &tree,
+        &[member.as_str(), last.as_str()],
+        "integration, published by hand",
+    );
+    publish_made_with_git(&lab, &newest);
+    lab.branch("feat/x", "x.txt", "x\n");
+    let before = ledger_entries(&home);
+
+    // When: a member is included, and the newest is cut with `--at`.
+    let included = knives_release(&lab, &home, &["include", "feat/x"]);
+    let cut = knives_release(&lab, &home, &["cut", "--at", newest.as_str()]);
+
+    // Then: both are refused and write nothing. Each counts the 23 commits,
+    // lists H1 first, the oldest, though the member that a tag names leads
+    // to it, lists 20 in all and the newest, and says that 3 more, each
+    // named, are left out and must be read first.
+    let n = newest.short();
+    for output in [&included, &cut] {
+        let out = text(output);
+        assert_eq!(output.status.code(), Some(3), "{out}");
+        let line = candidates_line(output);
+        // The oldest is listed first, whatever else the line says.
+        assert!(
+            line.contains(&format!(
+                "{n} last: {} (tag v1.0.0-int.1 names it), ",
+                h1.short()
+            )),
+            "{out}"
+        );
+        assert!(
+            line.contains(&format!(
+                "{n} stands on 23 more commits that no ledger event records, each built on an \
+                 earlier write of integration ({} is the newest in {n}'s history). Candidates for \
+                 the releases to record, oldest first, {n} last: {} (tag v1.0.0-int.1 names it), ",
+                write.short(),
+                h1.short()
+            )),
+            "{out}"
+        );
+        assert!(
+            line.contains(&format!(
+                "{n} ({UNNAMED}), and 3 more not listed, 3 of them named by a tag or a `record: \
+                 published` note; read those in {n}'s history before you start. Check how"
+            )),
+            "{out}"
+        );
+        assert_eq!(line.matches(" names it)").count(), 21, "{out}");
+    }
+    assert_eq!(ledger_entries(&home), before);
+}
+
+#[test]
+fn an_untagged_oldest_release_is_listed_first_above_many_tagged_ones() {
+    // Given: H1 published by hand on W, named by nothing; then 22 releases,
+    // each a merge of the one before it and a new member forked from the
+    // trunk, each tagged; the newest published. 22 commits that no event
+    // records stand below the newest and on W, 21 of them tagged.
+    let one = [ByHand {
+        merge: true,
+        named: Named::Neither,
+    }];
+    let (lab, home, write, heads) = published_by_hand_on_the_first_cut(&one);
+    let h1 = &heads[0];
+    let git = git_in_work(&lab);
+    let trunk = commit_at(&lab, "main@upstream");
+    let tree = git(&["rev-parse", &format!("{}^{{tree}}", h1.as_str())]);
+    let mut releases = vec![h1.clone()];
+    for number in 2..=23 {
+        let member = commit_tree(&git, &tree, &[trunk.as_str()], "a member");
+        let below = releases.last().expect("a release").as_str().to_owned();
+        let release = commit_tree(
+            &git,
+            &tree,
+            &[below.as_str(), member.as_str()],
+            "integration, published by hand",
+        );
+        git(&[
+            "update-ref",
+            &format!("refs/tags/v1.0.0-int.{number}"),
+            release.as_str(),
+        ]);
+        releases.push(release);
+    }
+    let newest = releases.last().expect("23 releases").clone();
+    publish_made_with_git(&lab, &newest);
+    lab.branch("feat/x", "x.txt", "x\n");
+    let before = ledger_entries(&home);
+
+    // When: a member is included, and the newest is cut with `--at`.
+    let included = knives_release(&lab, &home, &["include", "feat/x"]);
+    let cut = knives_release(&lab, &home, &["cut", "--at", newest.as_str()]);
+
+    // Then: both are refused and write nothing. Each lists H1 first, though
+    // nothing names it, then the oldest 19 of the tagged ones, then the
+    // newest, and says that 2 more, each tagged, are left out and must be
+    // read first.
+    let listed: Vec<(&CommitId, String)> = std::iter::once((h1, UNNAMED.to_owned()))
+        .chain(
+            releases
+                .iter()
+                .zip(1..)
+                .skip(1)
+                .take(19)
+                .map(|(release, number)| (release, format!("tag v1.0.0-int.{number} names it"))),
+        )
+        .chain(std::iter::once((
+            &newest,
+            "tag v1.0.0-int.23 names it".to_owned(),
+        )))
+        .collect();
+    let expected = candidates_cut_short((&newest, "22", &write), &listed, Some((2, 2)));
+    for output in [&included, &cut] {
+        assert_eq!(output.status.code(), Some(3), "{}", text(output));
+        let line = candidates_line(output);
+        // The oldest is listed first, whatever else the line says.
+        assert!(
+            line.contains(&format!(
+                "{} last: {} ({UNNAMED}), ",
+                newest.short(),
+                h1.short()
+            )),
+            "{}",
+            text(output)
+        );
+        assert!(line.ends_with(&expected), "{}", text(output));
+    }
+    assert_eq!(ledger_entries(&home), before);
+}
+
+#[test]
+fn one_release_of_a_member_built_on_the_write_keeps_its_one_head_refusal() {
+    // Given: W, the first cut, recorded; a member built on W, named by
+    // nothing; and T, a merge of W and that member, tagged and published:
+    // the one release that no event records, which `cut --at T` records
+    // with W its carrier.
+    let (lab, home, write) = first_cut_pushed();
+    lab.jj_work(["new", "-r", write.as_str(), "-m", "feat/rooted"]);
+    std::fs::write(lab.work.join("rooted.txt"), "rooted\n").expect("write the member");
+    lab.jj_work(["bookmark", "create", "feat/rooted", "-r", "@"]);
+    step_off_onto_trunk(&lab);
+    let member = commit_at(&lab, "feat/rooted");
+    let git = git_in_work(&lab);
+    let tree = git(&["rev-parse", &format!("{}^{{tree}}", member.as_str())]);
+    let tip = commit_tree(
+        &git,
+        &tree,
+        &[write.as_str(), member.as_str()],
+        "integration, published by hand",
+    );
+    git(&["update-ref", "refs/tags/v1.0.0-int.1", tip.as_str()]);
+    publish_made_with_git(&lab, &tip);
+    lab.branch("feat/x", "x.txt", "x\n");
+    let before = ledger_entries(&home);
+
+    // When: a member is included.
+    let included = knives_release(&lab, &home, &["include", "feat/x"]);
+
+    // Then: the refusal is main's one line, naming T alone, and it lists no
+    // candidates.
+    assert_eq!(
+        include_refused(&included),
+        [format!(
+            "demo: include refused, nothing written: {}",
+            one_head_refusal(&tip)
+        )],
+        "{}",
+        text(&included)
+    );
+    assert!(
+        !stdout(&included).contains("Candidates for"),
+        "{}",
+        text(&included)
+    );
+    assert_eq!(ledger_entries(&home), before);
+
+    // When: T is cut with `--at`, as that line says.
+    let cut = knives_release(&lab, &home, &["cut", "--at", tip.as_str()]);
+
+    // Then: the cut records T.
+    assert!(matches!(cut.status.code(), Some(0 | 1)), "{}", text(&cut));
+    assert_eq!(newest_write(&home), tip, "{}", text(&cut));
+}
+
+#[test]
+fn a_release_merging_three_hundred_commits_on_the_write_counts_every_one() {
+    // Given: W, the first cut, recorded; 300 commits, each on W; and T, a
+    // merge of all 300, published.
+    let (lab, home, write) = first_cut_pushed();
+    let git = git_in_work(&lab);
+    let tree = git(&["rev-parse", &format!("{}^{{tree}}", write.as_str())]);
+    let members: Vec<CommitId> = (0..300)
+        .map(|number| commit_tree(&git, &tree, &[write.as_str()], &format!("member {number}")))
+        .collect();
+    let parents: Vec<&str> = members.iter().map(CommitId::as_str).collect();
+    let tip = commit_tree(&git, &tree, &parents, "integration, published by hand");
+    publish_made_with_git(&lab, &tip);
+    let unrecorded = format!("^{}", write.as_str());
+    let in_history: usize = git(&["rev-list", "--count", tip.as_str(), &unrecorded])
+        .parse()
+        .expect("a count");
+    assert_eq!(in_history, 301, "fixture: T and its 300 parents above W");
+    lab.branch("feat/x", "x.txt", "x\n");
+    let before = ledger_entries(&home);
+
+    // When: a member is included, and T is cut with `--at`.
+    let included = knives_release(&lab, &home, &["include", "feat/x"]);
+    let cut = knives_release(&lab, &home, &["cut", "--at", tip.as_str()]);
+
+    // Then: both are refused and write nothing. Each counts every one of the
+    // 300 commits below T, with no bound to state, lists 20 of them and T,
+    // and says that the other 280 are left out and must be read first.
+    let t = tip.short();
+    for output in [&included, &cut] {
+        let out = text(output);
+        assert_eq!(output.status.code(), Some(3), "{out}");
+        let line = candidates_line(output);
+        // The count is every commit below T, whatever else the line says.
+        assert!(
+            line.contains(&format!("{t} stands on {} more commits", in_history - 1)),
+            "{out}"
+        );
+        assert!(
+            line.contains(&format!(
+                "{t} stands on {} more commits that no ledger event records, each built on an \
+                 earlier write of integration ({} is the newest in {t}'s history). ",
+                in_history - 1,
+                write.short()
+            )),
+            "{out}"
+        );
+        assert!(
+            line.contains(&format!(
+                "{t} ({UNNAMED}), and 280 more not listed, none of them named by a tag or a \
+                 `record: published` note; read those in {t}'s history before you start. "
+            )),
+            "{out}"
+        );
+        assert_eq!(line.matches(UNNAMED).count(), 21, "{out}");
+        assert!(
+            !line.contains("at least") && !line.contains("stopped"),
+            "{out}"
+        );
+    }
+    assert_eq!(ledger_entries(&home), before);
+}
+
+#[test]
+fn an_include_over_a_release_forked_inside_a_recorded_write_keeps_its_one_head_refusal() {
+    // Given: W1, the first cut; x, a commit on W1 named by nothing; W2, a
+    // commit on x, tagged, published and recorded by `cut --at`; then T, a
+    // second commit on x, published in W2's place. No commit that no event
+    // records stands below T and on a write: x is in W2's history, and T's
+    // one parent, x, is no write.
+    let (lab, home, w1) = first_cut_pushed();
+    let git = git_in_work(&lab);
+    let tree = git(&["rev-parse", &format!("{}^{{tree}}", w1.as_str())]);
+    let x = commit_tree(&git, &tree, &[w1.as_str()], "integration, by hand");
+    let w2 = commit_tree(&git, &tree, &[x.as_str()], "integration, a release on x");
+    git(&["update-ref", "refs/tags/v1.0.0-int.1", w2.as_str()]);
+    publish_made_with_git(&lab, &w2);
+    let recorded = knives_release(&lab, &home, &["cut", "--at", w2.as_str()]);
+    assert!(
+        matches!(recorded.status.code(), Some(0 | 1)),
+        "fixture: {}",
+        text(&recorded)
+    );
+    assert_eq!(newest_write(&home), w2, "fixture: W2 is recorded");
+    let t = commit_tree(&git, &tree, &[x.as_str()], "integration, published on x");
+    publish_made_with_git(&lab, &t);
+    lab.branch("feat/x", "x.txt", "x\n");
+    let before = ledger_entries(&home);
+
+    // When: a member is included.
+    let included = knives_release(&lab, &home, &["include", "feat/x"]);
+
+    // Then: the refusal is the one line it was, naming T alone, and it lists
+    // no candidates.
+    assert_eq!(
+        include_refused(&included),
+        [format!(
+            "demo: include refused, nothing written: {}",
+            one_head_refusal(&t)
+        )],
+        "{}",
+        text(&included)
+    );
+    assert!(
+        !stdout(&included).contains("Candidates for"),
+        "{}",
+        text(&included)
+    );
+    assert_eq!(ledger_entries(&home), before);
+}

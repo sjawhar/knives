@@ -1951,11 +1951,15 @@ pub fn in_hand_refusal(
 /// A write over it records a parent set that leaves that release out, so the
 /// ledger would never hold the release, and its writes would no longer read
 /// in the order of their history. `knives release cut --at <commit>` records
-/// it first. A name the ledger records no write of is not refused, its
-/// publish remote's commit being an earlier write, so a fork whose ledger
-/// predates knives is not blocked ([`InHandWrite::NoRecord`]); and a dated or
-/// series release, whose every cut takes a new name, is not either. A commit
-/// of one parent made on top of the release, that parent an earlier write
+/// it first; where more commits that no event records stand below it, each
+/// holding an earlier write, the refusal names them as candidates instead,
+/// unless that cut records it with nothing to record first
+/// ([`unrecorded_releases_below`]). A name the ledger records no
+/// write of is not refused, its publish remote's commit being an earlier
+/// write, so a fork whose ledger predates knives is not blocked
+/// ([`InHandWrite::NoRecord`]); and a dated or series release, whose every
+/// cut takes a new name, is not either. A commit of one parent made on top
+/// of the release, that parent an earlier write
 /// ([`EarlierWrites::published_on_top`]), is refused too where a tag or a
 /// `record: published` note names it: it is a release of plain commits,
 /// which `knives release cut --at <commit>` records; with neither it stays
@@ -1989,11 +1993,294 @@ pub fn unrecorded_published_refusal(
     }
     // The release is a name read from the repository.
     let shown = crate::ledger::inline_human_text(name);
-    Ok(Some(format!(
+    let p = published.short();
+    let refusal = format!(
         "{shown}@{} is {p}, a published release that no ledger event records, and a write over \
-         it would leave it out of the ledger: record it first with `knives release cut --at {p}`",
-        entry.publish_remote(),
-        p = published.short()
+         it would leave it out of the ledger",
+        entry.publish_remote()
+    );
+    let below = unrecorded_releases_below((repo, ledger), (name, published), writes, 1)?;
+    Ok(Some(below.map_or_else(
+        || format!("{refusal}: record it first with `knives release cut --at {p}`"),
+        |below| format!("{refusal}; {below}"),
+    )))
+}
+
+/// What publishes a commit as a release of a fixed branch ([`published_by`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublishedBy {
+    /// A `record: published` note of the branch names it.
+    Note,
+    /// This tag names it, the first of its tags.
+    Tag(String),
+}
+
+/// What publishes `commit`, a full commit id, as a release of the fixed
+/// branch whose `record: published` notes are `notes`, or `None`.
+///
+/// A note names it, read first; or a tag names it and its history holds an
+/// earlier write of the branch (`holds_write`, asked only then), as a release
+/// of the branch is made on one. A tag on a commit that holds none, such as
+/// an upstream release that a member or a side line brings in, names no
+/// release of the branch. Its tags are read without its object
+/// ([`Repo::tags_naming`]). The one rule a cut's reading of plain commits
+/// ([`plain_reading`]) and a refusal's candidates
+/// ([`unrecorded_releases_below`]) share.
+pub fn published_by(
+    repo: &Repo,
+    notes: &PublishedNotes<'_>,
+    commit: &CommitId,
+    holds_write: impl FnOnce() -> Result<bool, jj::JjError>,
+) -> Result<Option<PublishedBy>, jj::JjError> {
+    if notes.note_publishes(commit) {
+        return Ok(Some(PublishedBy::Note));
+    }
+    let Some(tag) = repo.tags_naming(commit)?.into_iter().next() else {
+        return Ok(None);
+    };
+    Ok(holds_write()?.then_some(PublishedBy::Tag(tag)))
+}
+
+/// How a cut of a fixed branch reads a commit as a release of plain commits
+/// on a recorded write ([`plain_reading`]).
+#[derive(Debug)]
+pub enum PlainReading {
+    /// It is none: it has other than one parent, it is an earlier write not
+    /// made on top of the release, nothing publishes it, or its parent's
+    /// history holds no earlier write.
+    No,
+    /// Its parent's history holds earlier writes none of which holds every
+    /// other: these, the ones that no other one holds.
+    Apart(Vec<CommitId>),
+    /// It is one on `carrier`, the earlier write in its parent's history
+    /// whose own history holds every other; `unrecorded` the commits between
+    /// them, newest first, that are releases of the branch published and
+    /// never recorded, each with what publishes it ([`published_by`]).
+    On {
+        carrier: CommitId,
+        unrecorded: Vec<(CommitId, PublishedBy)>,
+    },
+}
+
+/// How a cut of the fixed branch whose earlier writes are `writes` and whose
+/// `record: published` notes are `notes` reads `commit` ([`PlainReading`]).
+///
+/// It is a release of plain commits on a recorded write where it is one
+/// commit on one parent, published by a tag or a note, and no earlier write
+/// unless made on top of the release ([`EarlierWrites::published_on_top`]).
+/// Its carrier is the earlier write in its parent's history that holds every
+/// other, and each commit between them that [`published_by`] names is a
+/// release published and never recorded.
+pub fn plain_reading(
+    repo: &Repo,
+    notes: &PublishedNotes<'_>,
+    commit: &CommitId,
+    writes: &EarlierWrites,
+) -> Result<PlainReading, jj::JjError> {
+    let parents = repo.parent_commits(commit.as_str())?;
+    let [first] = parents.as_slice() else {
+        return Ok(PlainReading::No);
+    };
+    // A commit made on top of the release reads as an earlier write only
+    // where nothing publishes it ([`EarlierWrites::published_on_top`]).
+    if (writes.contains(commit) && writes.published_on_top() != Some(commit))
+        || !notes.tag_or_note_publishes(repo, commit)?
+    {
+        return Ok(PlainReading::No);
+    }
+    // The earlier writes in the parent's history, read in one pass: a commit
+    // whose history holds none is on none.
+    let known: Vec<&CommitId> = writes.known().collect();
+    let reached: Vec<&CommitId> = known
+        .iter()
+        .zip(repo.in_history_of(&known, first)?)
+        .filter_map(|(write, held)| held.then_some(*write))
+        .collect();
+    if reached.is_empty() {
+        return Ok(PlainReading::No);
+    }
+    let carrier = match newest_of(repo, &reached)? {
+        Ok(carrier) => carrier.clone(),
+        Err(apart) => {
+            return Ok(PlainReading::Apart(apart.into_iter().cloned().collect()));
+        }
+    };
+    let mut unrecorded = Vec::new();
+    for below in repo.commit_ids_between(std::slice::from_ref(&carrier), commit)? {
+        if below == *commit {
+            continue;
+        }
+        let holds_write = || Ok(repo.in_history_of(&known, &below)?.contains(&true));
+        if let Some(how) = published_by(repo, notes, &below, holds_write)? {
+            unrecorded.push((below, how));
+        }
+    }
+    Ok(PlainReading::On {
+        carrier,
+        unrecorded,
+    })
+}
+
+/// The one of `writes`, the earlier writes in one commit's history, whose
+/// own history holds every other: `Ok` that write, or `Err` the writes that
+/// no other one holds, two or more, where none holds every other. A write
+/// that another holds holds no write that one does not, so it is never read
+/// again.
+fn newest_of<'w>(
+    repo: &Repo,
+    writes: &[&'w CommitId],
+) -> Result<Result<&'w CommitId, Vec<&'w CommitId>>, jj::JjError> {
+    let mut held_by_another = vec![false; writes.len()];
+    for (index, write) in writes.iter().enumerate() {
+        if held_by_another.get(index).copied().unwrap_or_default() {
+            continue;
+        }
+        let holds = repo.in_history_of(writes, write)?;
+        if holds.iter().all(|held| *held) {
+            return Ok(Ok(*write));
+        }
+        for (other, (held, slot)) in holds.into_iter().zip(&mut held_by_another).enumerate() {
+            if held && other != index {
+                *slot = true;
+            }
+        }
+    }
+    Ok(Err(writes
+        .iter()
+        .zip(held_by_another)
+        .filter_map(|(write, held)| (!held).then_some(*write))
+        .collect()))
+}
+
+/// How many of the commits below the refused one [`unrecorded_releases_below`]
+/// lists at most.
+const UNRECORDED_LISTED: usize = 20;
+
+/// `commit` as a refusal lists a candidate: its short id and what publishes
+/// it, or that nothing does.
+fn candidate_listed(commit: &CommitId, by: Option<&PublishedBy>) -> String {
+    // A tag is a name read from the repository.
+    let how = match by {
+        Some(PublishedBy::Tag(tag)) => format!("tag {} names it", inline_human_text(tag)),
+        Some(PublishedBy::Note) => "a `record: published` note names it".to_owned(),
+        None => "no tag or `record: published` note names it".to_owned(),
+    };
+    format!("{} ({how})", commit.short())
+}
+
+/// Which of `candidates`, oldest first, a refusal lists, as the indexes of
+/// at most [`UNRECORDED_LISTED`] of them in order: the oldest, where the
+/// records start; then those that a tag or a note names, oldest first; then
+/// the others, oldest first. Also how many of those it leaves out are named.
+fn listed_candidates(candidates: &[(Option<PublishedBy>, CommitId)]) -> (Vec<usize>, usize) {
+    let named = |index: &usize| candidates.get(*index).is_some_and(|(by, _)| by.is_some());
+    let total = candidates.len();
+    let mut chosen: Vec<usize> = (0..total)
+        .take(1)
+        .chain((1..total).filter(named))
+        .chain((1..total).filter(|index| !named(index)))
+        .take(UNRECORDED_LISTED)
+        .collect();
+    chosen.sort_unstable();
+    let left_named = (0..total)
+        .filter(|index| named(index) && chosen.binary_search(index).is_err())
+        .count();
+    (chosen, left_named)
+}
+
+/// What a refusal over `tip`, a commit of the fixed release branch `name`
+/// that no ledger event records, adds where more such commits stand below
+/// it, or `None`.
+///
+/// Its candidates are the commits of `tip`'s history, `tip` left out, that
+/// hold an earlier write of `name` (`writes`) and are in no history of one
+/// ([`Repo::commits_on_writes`]): each release published on a write and
+/// never recorded, and each member built on one, but no member forked from
+/// the trunk. Each is counted, and none is read but through the index.
+/// Where at least `below` stand below `tip`, it lists them as candidates,
+/// never as records to make ([`listed_candidates`]), oldest first and `tip`
+/// last, each marked with what publishes it ([`published_by`]) or that
+/// nothing does; it says how many it left out, how many of those are named,
+/// and that those must be read first. A release can have neither a tag nor
+/// a note, and a member can be built on a release and placed first in a
+/// merge, so knives cannot tell a release from a member: the text asks for
+/// each to be checked and only releases recorded, oldest first.
+///
+/// It is `None`, so the refusal says what it said before, where fewer stand
+/// below, where `tip`'s history holds no earlier write this repository
+/// holds, or where `knives release cut --at <tip>` records `tip` with
+/// nothing to record first: a release of plain commits among which no
+/// release stands published and never recorded ([`plain_reading`]); or a
+/// commit one of whose parents is an earlier write, with nothing that a tag
+/// or a note names among the candidates, as the cut then carries that write
+/// and reads the others as members.
+pub fn unrecorded_releases_below(
+    (repo, ledger): (&Repo, &[Entry]),
+    (name, tip): (&str, &CommitId),
+    writes: &EarlierWrites,
+    below: usize,
+) -> Result<Option<String>, jj::JjError> {
+    let tip = repo.resolve_commit(tip.as_str())?;
+    let notes = PublishedNotes::read(ledger, name);
+    let plain = plain_reading(repo, &notes, &tip, writes)?;
+    if matches!(&plain, PlainReading::On { unrecorded, .. } if unrecorded.is_empty()) {
+        return Ok(None);
+    }
+    let known: Vec<&CommitId> = writes.known().filter(|write| **write != tip).collect();
+    let candidates = repo
+        .commits_on_writes(&known, &tip)?
+        .into_iter()
+        .map(|commit| Ok((published_by(repo, &notes, &commit, || Ok(true))?, commit)))
+        .collect::<Result<Vec<_>, jj::JjError>>()?;
+    let carried = matches!(plain, PlainReading::No)
+        && candidates.iter().all(|(by, _)| by.is_none())
+        && !writes
+            .carriers(&repo.parent_commits(tip.as_str())?)
+            .is_empty();
+    if candidates.len() < below || carried {
+        return Ok(None);
+    }
+    let held: Vec<&CommitId> = writes.commits().iter().collect();
+    let Some(write) = held
+        .iter()
+        .zip(repo.in_history_of(&held, &tip)?)
+        .find_map(|(write, held)| held.then_some(*write))
+    else {
+        return Ok(None);
+    };
+    let total = candidates.len();
+    let (chosen, left_named) = listed_candidates(&candidates);
+    let left = total - chosen.len();
+    let mut listed: Vec<String> = chosen
+        .iter()
+        .filter_map(|index| candidates.get(*index))
+        .map(|(by, commit)| candidate_listed(commit, by.as_ref()))
+        .collect();
+    let by = published_by(repo, &notes, &tip, || Ok(true))?;
+    listed.push(candidate_listed(&tip, by.as_ref()));
+    let (shown, t) = (inline_human_text(name), tip.short());
+    let commits = if total == 1 { "commit" } else { "commits" };
+    let more = match (left, left_named) {
+        (0, _) => String::new(),
+        (_, 0) => format!(
+            ", and {left} more not listed, none of them named by a tag or a `record: published` \
+             note; read those in {t}'s history before you start"
+        ),
+        _ => format!(
+            ", and {left} more not listed, {left_named} of them named by a tag or a `record: \
+             published` note; read those in {t}'s history before you start"
+        ),
+    };
+    Ok(Some(format!(
+        "{t} stands on {total} more {commits} that no ledger event records, each built on an \
+         earlier write of {shown} ({} is the newest in {t}'s history). Candidates for the \
+         releases to record, oldest first, {t} last: {}{more}. Check how each one was published \
+         (its tags, its `record: published` notes, how the commit was made), and record only \
+         those that are releases of {shown}, oldest first, each with `knives release cut --at \
+         <commit>`; knives cannot tell a release from a member built on one, so it does not \
+         choose for you",
+        write.short(),
+        listed.join(", ")
     )))
 }
 

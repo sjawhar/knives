@@ -2323,6 +2323,45 @@ impl Repo {
             .collect())
     }
 
+    /// The commits of `tip`'s history, `tip` left out, that hold one of
+    /// `writes` and are in no history of one, oldest first: each after every
+    /// one of them in its own history, as jj-lib streams a revset children
+    /// before parents. A write this repository does not hold, or that this
+    /// reading conceals, is left out, and with none held there are none. One
+    /// revset evaluation over the index answers it: no commit object is read
+    /// but `tip`'s.
+    pub fn commits_on_writes(
+        &self,
+        writes: &[&CommitId],
+        tip: &CommitId,
+    ) -> Result<Vec<CommitId>, JjError> {
+        let mut held = Vec::new();
+        for write in writes {
+            if let Some(id) = self.history_commit_id(write.as_str())? {
+                held.push(id);
+            }
+        }
+        if held.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tip_only = ResolvedRevsetExpression::commit(self.commit(tip.as_str())?.id().clone());
+        let held = ResolvedRevsetExpression::commits(held);
+        let revision_error = revset_error(tip.as_str());
+        let revset = held
+            .dag_range_to(&tip_only)
+            .minus(&held.ancestors())
+            .minus(&tip_only)
+            .evaluate(self.repo.as_ref())
+            .map_err(revision_error)?;
+        let mut newest_first = collect_stream(revset.stream())
+            .into_iter()
+            .map(|id| id.map(|id| commit_id(&id)))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(revision_error)?;
+        newest_first.reverse();
+        Ok(newest_first)
+    }
+
     /// Resolve a recorded commit id or legacy hex prefix for
     /// [`Self::in_history_of`], returning `Ok(None)` only when the commit is
     /// absent from the index or concealed by this reading.
