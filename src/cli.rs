@@ -523,8 +523,10 @@ pub enum Command {
     ///
     /// On a fork whose `repos.toml` entry names a `ledger`, the claim `finish` hands
     /// back is the one on that ledger's remote, read before `finish` decides. When
-    /// it cannot read that claim or push its release, it leaves the state file and
-    /// the workspace as they were, and exits 3.
+    /// it cannot read that claim, it changes nothing and exits 3. It pushes the
+    /// release once the workspace is disposed of; when that push fails, the claim
+    /// and the state file stay as they were, it exits 3, and the next `finish`
+    /// releases the claim.
     ///
     /// The finish of a release name releases the release claim. Once jj holds
     /// no workspace of the claim (it forgot it, or there was none), `finish`

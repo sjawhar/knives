@@ -115,13 +115,17 @@ pub fn mounts_within(path: &Path) -> std::io::Result<Vec<PathBuf>> {
 /// be missing from `path` and still be on disk, out of this process's sight.
 ///
 /// `path` need not exist: the part of it that does is resolved through
-/// symbolic links. Empty where the table cannot be read or does not say
-/// which mount covers which.
-pub fn covered_mounts(path: &Path) -> Vec<PathBuf> {
-    let Ok(table) = std::fs::read_to_string("/proc/self/mountinfo") else {
-        return Vec::new();
-    };
-    covered(&resolved_as_far_as_exists(path), &table)
+/// symbolic links. Empty where the table does not say which mount covers
+/// which; `Err` where it cannot be read ([`mount_table`]), as then nothing
+/// says whether a mount covers the path.
+pub fn covered_mounts(path: &Path) -> std::io::Result<Vec<PathBuf>> {
+    Ok(covered(&resolved_as_far_as_exists(path), &mount_table()?))
+}
+
+/// This process's mount table, `/proc/self/mountinfo`; `Err` where it
+/// cannot be read, `/proc` absent or covered included.
+fn mount_table() -> std::io::Result<String> {
+    std::fs::read_to_string("/proc/self/mountinfo")
 }
 
 /// Where a path lies on the filesystem that holds it, as this process's
@@ -144,10 +148,10 @@ pub struct Placement {
 /// `path` need not exist: the symbolic links in as much of it as exists are
 /// resolved ([`resolved_as_far_as_exists`]), so a link that now stands where
 /// a mount stood, to the same place, leaves the placement as it was. `None`
-/// where the table cannot be read or holds no mount above `path`.
-pub fn placement(path: &Path) -> Option<(Placement, PathBuf)> {
-    let table = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-    placed(&resolved_as_far_as_exists(path), &table)
+/// where the table holds no mount above `path`; `Err` where it cannot be
+/// read ([`mount_table`]).
+pub fn placement(path: &Path) -> std::io::Result<Option<(Placement, PathBuf)>> {
+    Ok(placed(&resolved_as_far_as_exists(path), &mount_table()?))
 }
 
 /// [`placement`], read from `table`.

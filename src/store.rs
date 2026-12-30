@@ -164,7 +164,7 @@ impl WorkspaceStamp {
         let resolved = path.canonicalize().ok();
         let placement = resolved
             .as_deref()
-            .and_then(crate::spelling::placement)
+            .and_then(|resolved| crate::spelling::placement(resolved).ok().flatten())
             .map(|(placement, _)| placement);
         Some(Self {
             path: path.to_owned(),

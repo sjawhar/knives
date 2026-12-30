@@ -2923,6 +2923,72 @@ fn a_finish_whose_release_cannot_be_sent_releases_nothing() {
     }
 }
 
+#[test]
+fn a_finish_whose_release_may_not_have_landed_says_the_workspace_is_removed_and_the_claim_kept() {
+    // Given: owner one's claim of a branch on the ledger, taken on machine
+    // one, and a remote whose receive-pack is killed, once, before it
+    // applies a push.
+    let shared = Shared::new();
+    let one = &shared.one;
+    one.start("owner-one");
+    let workspace = one.workspace(BRANCH);
+    let before = (
+        shared.claim(BRANCH).map(|held| held.commit),
+        one.claim(BRANCH),
+    );
+    let hung_up = shared.hang_up("pre-receive", "");
+    let finish = [
+        "--text",
+        "finish",
+        BRANCH,
+        "--repo",
+        "demo",
+        "--why",
+        "the port landed",
+    ];
+
+    // When: owner one finishes it.
+    let unknown = one.tried("owner-one", &finish);
+
+    // Then: it exits 3. It says that the workspace was forgotten and
+    // removed, which it was, and that whether the release landed is unknown
+    // while this machine's state file, with its copy of the claim, is left
+    // as it was, which it is: the claim ref and machine one's copy are as
+    // they were. Nothing says the workspace is left.
+    assert!(hung_up.exists(), "the remote never hung up");
+    let (stdout, stderr) = (stdout_of(&unknown), stderr_of(&unknown));
+    assert_eq!(unknown.status.code(), Some(3), "{stderr}");
+    assert!(
+        stdout.contains(&format!("demo/{BRANCH}: workspace feat-gamma forgotten; "))
+            && stdout.contains(&format!("{} removed", workspace.display())),
+        "{stdout}"
+    );
+    assert!(std::fs::symlink_metadata(&workspace).is_err(), "{stdout}");
+    assert!(
+        stderr.contains(&format!(
+            "the release of the claim of {BRANCH} was pushed to the ledger {LEDGER} ({}), and \
+             whether it landed is unknown: ",
+            one.root().join(".git").display()
+        )) && stderr.contains(&format!(
+            "this machine's state file, with its copy of the claim, is left as it was, and \
+             `knives finish {BRANCH}` reads the claim again"
+        )) && !stderr.contains("workspace"),
+        "{stderr}"
+    );
+    let after = (
+        shared.claim(BRANCH).map(|held| held.commit),
+        one.claim(BRANCH),
+    );
+    assert_eq!(after, before);
+
+    // When: owner one finishes it again.
+    one.ran("owner-one", &finish);
+
+    // Then: the claim is released on the ledger and on machine one.
+    assert!(shared.claim(BRANCH).is_none());
+    assert_eq!(one.claim(BRANCH), Value::Null);
+}
+
 /// Hold machine `home`'s ledger lock (`ledger.lock`), naming this process
 /// as a `knives ledger sweep` in it, as a running sweep holds and names it,
 /// until the file is dropped.

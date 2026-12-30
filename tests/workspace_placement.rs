@@ -2656,6 +2656,183 @@ fn finish_forgets_a_gone_workspace_start_recorded_no_mount_for() {
     assert!(!claimed(&home, "feat/gamma"), "{finished:?}");
 }
 
+/// Asserts that feat/gamma's workspace `workspace`, its edit `notes.txt`,
+/// its registration, the record of the directory `start` opened, and the
+/// claim are all still there after `refused`.
+#[cfg(target_os = "linux")]
+fn assert_all_kept(
+    lab: &Lab,
+    home: &tempfile::TempDir,
+    workspace: &Path,
+    refused: &std::process::Output,
+) {
+    assert!(workspace.join("notes.txt").is_file(), "{refused:?}");
+    assert!(
+        claimed(home, "feat/gamma"),
+        "the claim was released: {refused:?}"
+    );
+    assert!(stamped(home), "the record was cleared: {refused:?}");
+    assert_eq!(
+        workspaces_of(&lab.work),
+        vec!["default".to_owned(), "feat-gamma".to_owned()]
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn finish_keeps_a_workspace_a_mount_hides_where_no_mount_table_can_be_read() {
+    // Given: feat/gamma started, with an edit no jj command has seen
+    let lab = Lab::new();
+    let (home, workspaces) = home_with_workspaces(&lab);
+    assert!(start_gamma(&lab, &home).status.success());
+    let workspace = workspaces.join("feat-gamma");
+    std::fs::write(workspace.join("notes.txt"), "draft\n").expect("write the edit");
+
+    // When: the owner forces the finish where an empty directory is mounted
+    // over the workspace's parent, and another over `/proc`, so that no
+    // mount table can be read
+    let cover = tempfile::tempdir().expect("create the covering directory");
+    let empty = tempfile::tempdir().expect("create the directory that covers /proc");
+    let refused = knives_under_mounts(
+        &lab,
+        &home,
+        &[
+            Mount {
+                source: cover.path(),
+                mount_point: &workspaces,
+            },
+            Mount {
+                source: empty.path(),
+                mount_point: Path::new("/proc"),
+            },
+        ],
+        &FORCE_FINISH_GAMMA,
+    );
+
+    // Then: nothing says whether a mount covers the workspace, so it is not
+    // forgotten, and finish says why: the edit, the registration, the
+    // record of the directory and the claim stay
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(3), "{refused:?}");
+    assert_all_kept(&lab, &home, &workspace, &refused);
+    assert!(
+        stderr.contains(&format!(
+            "nothing is at {}, and the mount table could not be read (",
+            workspace.display()
+        )) && stderr.contains("finish again where `/proc/self/mountinfo` can be read"),
+        "{stderr}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn finish_forgets_a_gone_workspace_where_the_mount_table_can_be_read() {
+    // Given: feat/gamma started, and its workspace then deleted
+    let lab = Lab::new();
+    let (home, workspaces) = home_with_workspaces(&lab);
+    assert!(start_gamma(&lab, &home).status.success());
+    std::fs::remove_dir_all(workspaces.join("feat-gamma")).expect("delete the workspace");
+
+    // When: the owner forces the finish, with the mount table readable
+    let finished = knives(&lab, &home, &FORCE_FINISH_GAMMA);
+
+    // Then: the workspace is gone: its registration is forgotten, the claim
+    // released, and the record of the directory cleared
+    assert!(finished.status.success(), "{finished:?}");
+    assert_eq!(workspaces_of(&lab.work), vec!["default".to_owned()]);
+    assert!(!claimed(&home, "feat/gamma"), "{finished:?}");
+    assert!(!stamped(&home), "{finished:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_start_between_two_finishes_keeps_the_record_of_a_workspace_a_mount_hides() {
+    // Given: feat/gamma started where no mount table could be read, with an
+    // edit no jj command has seen, and an empty directory to mount over the
+    // workspace's parent
+    let lab = Lab::new();
+    let (home, workspaces) = home_with_workspaces(&lab);
+    let workspace = gamma_started_with_no_mount_table(&lab, &home, &workspaces);
+    let empty = tempfile::tempdir().expect("create the covering directory");
+    let cover = [Mount {
+        source: empty.path(),
+        mount_point: &workspaces,
+    }];
+
+    // When: under that mount, the owner forces the finish, starts the
+    // branch, and forces the finish again
+    let first = knives_under_mounts(&lab, &home, &cover, &FORCE_FINISH_GAMMA);
+    let started = knives_under_mounts(&lab, &home, &cover, &START_GAMMA);
+    let second = knives_under_mounts(&lab, &home, &cover, &FORCE_FINISH_GAMMA);
+
+    // Then: the start finds no workspace at the path and leaves the record
+    // of the directory it opened before, so the second finish is refused as
+    // the first is: the edit, the registration, the record and the claim
+    // stay
+    assert_eq!(first.status.code(), Some(3), "{first:?}");
+    assert!(started.status.success(), "{started:?}");
+    assert_eq!(second.status.code(), Some(3), "{second:?}");
+    assert_all_kept(&lab, &home, &workspace, &second);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn finish_disposes_of_a_workspace_rebuilt_as_its_refusal_says_where_nothing_covers_it() {
+    // Given: feat/gamma started where no mount table could be read, its
+    // workspace then deleted, and the workspaces' parent bound over itself:
+    // a mount other than the checkout's that hides nothing
+    let lab = Lab::new();
+    let (home, workspaces) = home_with_workspaces(&lab);
+    let workspace = gamma_started_with_no_mount_table(&lab, &home, &workspaces);
+    std::fs::remove_dir_all(&workspace).expect("delete the workspace");
+    let itself = [Mount {
+        source: &workspaces,
+        mount_point: &workspaces,
+    }];
+
+    // When: the owner forces the finish there
+    let refused = knives_under_mounts(&lab, &home, &itself, &FORCE_FINISH_GAMMA);
+
+    // Then: it is refused, and names the command that rebuilds the
+    // workspace and records where it is
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(3), "{refused:?}");
+    assert!(
+        stderr.contains(
+            "where nothing covers it, `knives start feat/gamma --force --why \"…\"` rebuilds the \
+             workspace and records where it is, and finish then disposes of it"
+        ),
+        "{stderr}"
+    );
+
+    // When: the owner runs that command, then forces the finish again
+    let rebuilt = knives_under_mounts(
+        &lab,
+        &home,
+        &itself,
+        &[
+            "--text",
+            "start",
+            "feat/gamma",
+            "--repo",
+            "demo",
+            "--force",
+            "--why",
+            "its workspace is gone",
+        ],
+    );
+    let finished = knives_under_mounts(&lab, &home, &itself, &FORCE_FINISH_GAMMA);
+
+    // Then: the start rebuilt the workspace, and the finish disposed of it:
+    // its registration is forgotten, the claim released, and the record of
+    // the directory cleared
+    assert!(rebuilt.status.success(), "{rebuilt:?}");
+    assert!(finished.status.success(), "{finished:?}");
+    assert_eq!(workspaces_of(&lab.work), vec!["default".to_owned()]);
+    assert!(!claimed(&home, "feat/gamma"), "{finished:?}");
+    assert!(!stamped(&home), "{finished:?}");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn finish_forgets_a_deleted_workspace_whose_mount_was_replaced_by_a_link_to_the_same_place() {

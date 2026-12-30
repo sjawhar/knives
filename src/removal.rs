@@ -171,6 +171,10 @@ pub fn remove_entry(path: &Path, expected: FileId, entry: Entry) -> Result<(), U
         Entry::Directory => AtFlags::REMOVEDIR,
         Entry::SymbolicLink => AtFlags::empty(),
     };
+    // A window remains between the read above and this unlink: a process of
+    // the same user that watches this directory can swap its own entry in at
+    // the private name, and the unlink then removes that entry, so that
+    // process loses its file. No order of renames and unlinks by name closes it.
     if let Err(error) = rustix::fs::unlinkat(CWD, &aside, flags) {
         let at = put_back(&aside, path).map_or_else(|left| left, |()| path.to_owned());
         return Err(Unremoved::Refused(at, error.into()));

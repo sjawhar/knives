@@ -10,9 +10,10 @@
 //! the branch, on every machine that shares it. `finish` reads it under the
 //! branch's lock, decides from it as `start` does, and releases it with one
 //! push, leased on the claim commit it read, that carries the entry
-//! recording the release; the state file and the workspace are touched only
-//! once the ledger took that push, so a release the ledger did not take
-//! releases nothing here.
+//! recording the release. That push comes once the workspace is disposed
+//! of, and the state file is written only once the ledger took it, so a
+//! release the ledger did not take leaves the claim held, here and on the
+//! ledger, for the next `finish` to release.
 
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
@@ -167,8 +168,9 @@ struct Ledgered<'a> {
 /// nothing: that directory is the displaced owner's, and so is the work in
 /// it jj never tracked.
 /// On a fork that shares its ledger the claim is the ledger's, and it is
-/// released there first ([`release_on_ledger`]): a release the ledger did
-/// not take leaves the state file and the workspace as they were.
+/// released there once the workspace is disposed of ([`release_on_ledger`]):
+/// a release the ledger did not take leaves the claim and the state file as
+/// they were, and the next `finish` releases it.
 /// `bound` is the registry and the fork the current directory is inside, by
 /// the name its claims are kept under, which names a terminal user acting
 /// from a fork's workspace.
@@ -628,15 +630,16 @@ fn record_finish(
 /// Delete the ledger's claim of the branch, leased on `commit`, the claim
 /// commit the gate read, in one push with the entry `draft` that `scribe`
 /// writes; `Err` is the exit after saying why nothing was released, with
-/// nothing here changed.
+/// this machine's state file left as it was. What became of the workspace,
+/// which a `finish` disposes of before this, is the caller's to say.
 ///
 /// A claim another machine changed meanwhile is read again and named, as
 /// the gate names it, and one it released meanwhile is named as no claim
 /// with no read, since the push already found none (exit 1). A ledger that
 /// could not be written releases nothing (exit 3). A push whose outcome is
-/// unknown may have landed or not, so it leaves the state file and the
-/// workspace as they were, and the next `finish` reads the claim again
-/// (exit 3).
+/// unknown may have landed or not, so it leaves the state file, with its
+/// copy of the claim, as it was, and the next `finish` reads the claim
+/// again (exit 3).
 fn release_on_ledger(
     ledger: &Ledgered<'_>,
     commit: &CommitId,
@@ -670,8 +673,8 @@ fn release_on_ledger(
         ClaimOutcome::Unknown { failure } => {
             eprintln!(
                 "the release of the claim of {branch} was pushed to the ledger {} ({}), and \
-                 whether it landed is unknown: {}; this machine's state file and the workspace \
-                 are left as they were, and `knives finish {}` reads the claim again",
+                 whether it landed is unknown: {}; this machine's state file, with its copy of \
+                 the claim, is left as it was, and `knives finish {}` reads the claim again",
                 ledger.shared.ledger,
                 git_dir_of(&ledger.shared),
                 problem_human_text(&failure.cause),
@@ -683,7 +686,7 @@ fn release_on_ledger(
 }
 
 /// A lost lease: the ledger's claim changed between this `finish`'s read
-/// and its push, so nothing was released or removed. Where another claim
+/// and its push, so nothing was released. Where another claim
 /// holds the branch now (`held`), it is read again and named, as the gate
 /// names it; where none does, that is said with no read (exit 1).
 fn changed_meanwhile(ledger: &Ledgered<'_>, held: bool) -> Exit {
@@ -1506,12 +1509,26 @@ fn refuse_mounts_within(
 /// missing where the mount table lists a mount at, above or below it that a
 /// later mount covers ([`knives::spelling::covered_mounts`]): the directory
 /// may be on disk under the covered mount, out of this process's sight, and
-/// a forget would leave it there with no registration and no claim.
+/// a forget would leave it there with no registration and no claim. A
+/// mount table that cannot be read refuses too: nothing then says whether a
+/// mount covers it ([`table_unread`]).
 ///
 /// The paths are jj's record and the mount table's, so the refusal prints
 /// them escaped ([`inline_human_text`]).
 fn refuse_covered(fork: &Fork<'_>, branch: &BranchName, directory: &Path) -> Result<(), Exit> {
-    let covered = knives::spelling::covered_mounts(directory);
+    let shown = inline_human_text(&directory.display().to_string());
+    let covered = match knives::spelling::covered_mounts(directory) {
+        Ok(covered) => covered,
+        Err(error) => {
+            eprintln!(
+                "{}/{branch}: nothing is at {shown}, and {}; the workspace is not forgotten, and \
+                 nothing was changed\n{TABLE_HINT}",
+                fork.name,
+                table_unread("what holds it", &error)
+            );
+            return Err(Exit::Incomplete);
+        }
+    };
     if covered.is_empty() {
         return Ok(());
     }
@@ -1520,7 +1537,7 @@ fn refuse_covered(fork: &Fork<'_>, branch: &BranchName, directory: &Path) -> Res
          later mount and cannot be reached from here; the workspace is not forgotten, and \
          nothing was changed",
         fork.name,
-        inline_human_text(&directory.display().to_string()),
+        shown,
         covered
             .iter()
             .map(|mount| inline_human_text(&mount.display().to_string()))
@@ -1530,13 +1547,28 @@ fn refuse_covered(fork: &Fork<'_>, branch: &BranchName, directory: &Path) -> Res
     Err(Exit::Incomplete)
 }
 
+/// How a refusal goes on where the mount table could not be read.
+const TABLE_HINT: &str = "finish again where `/proc/self/mountinfo` can be read";
+
+/// Why a finish cannot tell whether a mount made since covers `place`: the
+/// mount table says that, and its read failed with `error`, the system's
+/// text, which goes out escaped ([`inline_human_text`]).
+fn table_unread(place: &str, error: &std::io::Error) -> String {
+    format!(
+        "the mount table could not be read ({}), so whether a mount made since covers {place} \
+         is not known",
+        inline_human_text(&error.to_string())
+    )
+}
+
 /// Refuses to forget this branch's workspace where nothing of it is at
 /// `directory`, the path jj's record leads to, while the directory `start`
 /// opened as the workspace (`stamp`) is not known to be gone: it is still
 /// where it was, which a link at the path no longer leads to, or a mount
 /// made at or above where it was may cover it, since that place now lies
-/// elsewhere on disk ([`knives::spelling::placement`]). A forget would leave
-/// it with no registration and no claim. Where the path leads to that
+/// elsewhere on disk ([`knives::spelling::placement`]), or the mount table
+/// that says where it lies cannot be read ([`table_unread`]). A forget would
+/// leave it with no registration and no claim. Where the path leads to that
 /// directory itself, it is judged there as before.
 ///
 /// The paths are jj's record, `start`'s and the mount table's, which other
@@ -1567,19 +1599,33 @@ fn refuse_unless_gone(
                 shown(directory)
             ),
         )
-    } else if let Some((now, point)) = knives::spelling::placement(opened)
-        && let Some((why, hint)) = covering(fork, branch, stamp, (&now, &point))
-    {
-        (
-            format!(
-                "nothing of its workspace is at {}, and {}, where `knives start` opened it, {why}",
-                shown(directory),
-                shown(opened),
-            ),
-            hint,
-        )
     } else {
-        return Ok(());
+        match knives::spelling::placement(opened) {
+            Err(error) => (
+                format!(
+                    "nothing of its workspace is at {}, and {}",
+                    shown(directory),
+                    table_unread(
+                        &format!("{}, where `knives start` opened it,", shown(opened)),
+                        &error
+                    )
+                ),
+                TABLE_HINT.to_owned(),
+            ),
+            Ok(Some((now, point))) => match covering(fork, branch, stamp, (&now, &point)) {
+                Some((why, hint)) => (
+                    format!(
+                        "nothing of its workspace is at {}, and {}, where `knives start` opened \
+                         it, {why}",
+                        shown(directory),
+                        shown(opened),
+                    ),
+                    hint,
+                ),
+                None => return Ok(()),
+            },
+            Ok(None) => return Ok(()),
+        }
     };
     eprintln!(
         "{}/{branch}: {reason}; the workspace is not forgotten, and nothing was changed\n{hint}",
@@ -1590,11 +1636,11 @@ fn refuse_unless_gone(
 
 /// Why the mount at `point`, which the directory `start` opened (`stamp`) is
 /// reached through now, at `now` on its filesystem, may cover that
-/// directory, and how to go on; `None` where nothing says it does. Where
-/// `start` recorded where the directory lay, a mount made at or above it
-/// since has moved that place. Where it recorded nothing (the mount table
-/// could not be read, or an older knives took the claim), the place is on a
-/// mount other than the checkout's, which may be one made since.
+/// directory, and how to go on ([`uncover_hint`]); `None` where nothing says
+/// it does. Where `start` recorded where the directory lay, a mount made at
+/// or above it since has moved that place. Where it recorded nothing (the
+/// mount table could not be read), the place is on a mount other than the
+/// checkout's, which may be one made since.
 ///
 /// The mount point and the checkout are the mount table's and the
 /// registry's, so they are escaped ([`inline_human_text`]).
@@ -1612,10 +1658,12 @@ fn covering(
                 "is reached through the mount at {} now, which may cover it",
                 shown(point)
             ),
-            "unmount what covers it, then finish again".to_owned(),
+            uncover_hint(branch),
         )),
         None => {
-            let checkout = knives::spelling::placement(&fork.checkout.path);
+            let checkout = knives::spelling::placement(&fork.checkout.path)
+                .ok()
+                .flatten();
             let beside = checkout
                 .is_some_and(|(there, served)| there.device == now.device && served == point);
             (!beside).then(|| {
@@ -1626,16 +1674,25 @@ fn covering(
                         shown(point),
                         shown(&fork.checkout.path)
                     ),
-                    format!(
-                        "unmount what covers it, then finish again; where nothing covers it, \
-                         `knives start {}` records where its workspace is, and finish then \
-                         disposes of it",
-                        knives::ledger::shell_word(branch.as_str())
-                    ),
+                    uncover_hint(branch),
                 )
             })
         }
     }
+}
+
+/// How a refusal goes on where a mount may cover the directory `start`
+/// opened: unmount what covers it; or, where nothing does and the directory
+/// is gone, rebuild the workspace, which `start` records with where it lies,
+/// so that `finish` disposes of that one. A plain `start` records nothing
+/// for a workspace that is not at its path, and leaves the record as it is.
+fn uncover_hint(branch: &BranchName) -> String {
+    format!(
+        "unmount what covers it, then finish again; where nothing covers it, `knives start {} \
+         --force --why \"…\"` rebuilds the workspace and records where it is, and finish then \
+         disposes of it",
+        knives::ledger::shell_word(branch.as_str())
+    )
 }
 
 /// Refuses to dispose of the workspace behind the symbolic link `link`,

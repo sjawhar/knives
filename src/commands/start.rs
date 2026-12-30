@@ -364,10 +364,12 @@ pub fn run(
 /// copy of it that jj's record reads as the workspace from another spelling
 /// of the checkout. A symbolic link at the path is read where it leads: the
 /// directory there is the workspace `start` took up, which `finish` removes
-/// with the link. A workspace that is not at its path any more clears what
-/// an earlier `start` recorded. A record that cannot be saved is said on
-/// stderr and changes no exit: the claim and the workspace are in place, and
-/// a `finish` with no record falls back to jj's alone.
+/// with the link. A workspace that is not at its path leaves what an earlier
+/// `start` recorded as it is: the directory it names may be out of sight
+/// under a mount made since, and `finish` judges whether it is gone. A
+/// record that cannot be saved is said on stderr and changes no exit: the
+/// claim and the workspace are in place, and a `finish` with no record
+/// falls back to jj's alone.
 fn stamp_if_opened(exit: Exit, store: &mut Store, fork: &Fork<'_>, branch: &BranchName) {
     if exit != Exit::Ok {
         return;
@@ -380,12 +382,15 @@ fn stamp_if_opened(exit: Exit, store: &mut Store, fork: &Fork<'_>, branch: &Bran
     } else {
         Some(directory.clone())
     };
-    let stamp = landed
+    let Some(stamp) = landed
         .filter(|landed| is_workspace_named(landed, &fork.checkout.path, &name))
-        .and_then(|_| WorkspaceStamp::of(&directory));
+        .and_then(|_| WorkspaceStamp::of(&directory))
+    else {
+        return;
+    };
     store.stamp_workspace(
         &BranchTarget::new(fork.upstream.clone(), branch.clone()),
-        stamp,
+        Some(stamp),
     );
     if let Err(error) = store.save() {
         eprintln!(
