@@ -1951,8 +1951,9 @@ fn finish_keeps_the_registration_while_the_workspace_directory_remains() {
         &FINISH_GAMMA,
     );
 
-    // Then: the directory is still there after its removal, so its
-    // registration is kept and the exit says the finish is not done
+    // Then: the directory is a mount point, which no removal takes, so
+    // nothing in it is removed, its registration is kept and the exit says
+    // the finish is not done
     let stdout = String::from_utf8_lossy(&finished.stdout);
     assert_eq!(finished.status.code(), Some(3), "{finished:?}");
     assert!(
@@ -1960,9 +1961,345 @@ fn finish_keeps_the_registration_while_the_workspace_directory_remains() {
             && stdout.contains("could not be removed"),
         "{stdout}"
     );
-    assert!(workspace.is_dir(), "{stdout}");
+    assert!(workspace.join(".jj").is_dir(), "{stdout}");
     assert_eq!(
         workspaces_of(&mounted.lab.work),
         vec!["default".to_owned(), "feat-gamma".to_owned()]
     );
+}
+
+/// `finish feat/gamma` by its owner where one empty directory is mounted at
+/// `covered`, a directory at or above its workspace.
+#[cfg(target_os = "linux")]
+fn finish_under_one_mount(mounted: &BindMounted, covered: &Path) -> std::process::Output {
+    let empty = tempfile::tempdir().expect("create the covering directory");
+    mounted.knives_through_mounts(
+        "ses_fff688",
+        (
+            &[],
+            &[Mount {
+                source: empty.path(),
+                mount_point: covered,
+            }],
+        ),
+        &FINISH_GAMMA,
+    )
+}
+
+/// Asserts that `refused` named the mount at `covered` and changed nothing:
+/// the edit at `edit`, the claim and the registration stay.
+#[cfg(target_os = "linux")]
+fn assert_refused_under_mount(
+    mounted: &BindMounted,
+    refused: &std::process::Output,
+    (covered, edit): (&Path, &Path),
+) {
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(3), "{refused:?}");
+    assert!(
+        stderr.contains(&format!("the mount at {} now", covered.display())),
+        "{stderr}"
+    );
+    assert!(edit.is_file(), "{stderr}");
+    assert!(
+        claimed(&mounted.home, "feat/gamma"),
+        "the claim was released: {stderr}"
+    );
+    assert_eq!(
+        workspaces_of(&mounted.lab.work),
+        vec!["default".to_owned(), "feat-gamma".to_owned()]
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn finish_keeps_the_registration_of_a_workspace_one_mount_over_its_parent_hides() {
+    // Given: feat/gamma started from the clone's own spelling, with an edit
+    // no jj command has seen
+    let mounted = BindMounted::new();
+    assert!(start_gamma(&mounted.lab, &mounted.home).status.success());
+    let workspace = mounted.workspaces.join("feat-gamma");
+    let edit = workspace.join("notes.txt");
+    std::fs::write(&edit, "draft\n").expect("write the edit");
+
+    // When: the owner finishes it where one empty directory is mounted over
+    // the workspace's parent
+    let refused = finish_under_one_mount(&mounted, &mounted.workspaces);
+
+    // Then: the workspace cannot be seen, and nothing says it is gone, so
+    // finish names the mount and changes nothing
+    assert_refused_under_mount(&mounted, &refused, (&mounted.workspaces, &edit));
+
+    // When: it is finished again, as the refusal says, with nothing mounted
+    let finished = knives(&mounted.lab, &mounted.home, &FINISH_GAMMA);
+
+    // Then: the workspace goes, then its registration
+    assert!(finished.status.success(), "{finished:?}");
+    assert!(
+        std::fs::symlink_metadata(&workspace).is_err(),
+        "{finished:?}"
+    );
+    assert_eq!(workspaces_of(&mounted.lab.work), vec!["default".to_owned()]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn finish_keeps_the_registration_of_a_workspace_one_mount_over_it_hides() {
+    // Given: feat/gamma started from the clone's own spelling, with an edit
+    // no jj command has seen
+    let mounted = BindMounted::new();
+    assert!(start_gamma(&mounted.lab, &mounted.home).status.success());
+    let workspace = mounted.workspaces.join("feat-gamma");
+    let edit = workspace.join("notes.txt");
+    std::fs::write(&edit, "draft\n").expect("write the edit");
+
+    // When: the owner finishes it where one empty directory is mounted over
+    // the workspace itself
+    let refused = finish_under_one_mount(&mounted, &workspace);
+
+    // Then: finish names the mount and changes nothing
+    assert_refused_under_mount(&mounted, &refused, (&workspace, &edit));
+}
+
+/// Whether the state file in `home` records which directory `start` opened
+/// as a workspace.
+#[cfg(target_os = "linux")]
+fn stamped(home: &tempfile::TempDir) -> bool {
+    let text =
+        std::fs::read_to_string(home.path().join("state.json")).expect("read the state file");
+    let state: serde_json::Value = serde_json::from_str(&text).expect("the state file is JSON");
+    state
+        .get("workspaces")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|recorded| !recorded.is_empty())
+}
+
+/// `finish feat/gamma` by its owner while `workspaces`, the directory its
+/// workspace is in, cannot be written, so the workspace cannot be removed;
+/// the directory is made writable again after.
+#[cfg(target_os = "linux")]
+fn finish_where_the_workspace_cannot_go(
+    lab: &Lab,
+    home: &tempfile::TempDir,
+    workspaces: &Path,
+) -> std::process::Output {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = |bits| std::fs::Permissions::from_mode(bits);
+    std::fs::set_permissions(workspaces, mode(0o555)).expect("make the directory read-only");
+    let finished = knives(lab, home, &FINISH_GAMMA);
+    std::fs::set_permissions(workspaces, mode(0o755)).expect("make the directory writable");
+    finished
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn finish_keeps_the_record_of_a_workspace_its_removal_left_and_leaves_a_copy_put_there() {
+    // Given: feat/gamma started, a separate copy of its workspace beside it,
+    // and a finish that could not remove the workspace: the directory it is
+    // in could not be written
+    let lab = Lab::new();
+    let (home, workspaces) = home_with_workspaces(&lab);
+    assert!(start_gamma(&lab, &home).status.success());
+    let workspace = workspaces.join("feat-gamma");
+    let opened = knives::spelling::FileId::of(&workspace).expect("read the workspace");
+    let copy = workspaces.join("copy");
+    let only = copy_workspace(&workspace, &copy, &lab.work);
+    let failed = finish_where_the_workspace_cannot_go(&lab, &home, &workspaces);
+    assert_eq!(failed.status.code(), Some(3), "{failed:?}");
+    assert_eq!(knives::spelling::FileId::of(&workspace), Some(opened));
+
+    // Then: the record of which directory `start` opened stays with the
+    // registration
+    assert!(stamped(&home), "the record was cleared: {failed:?}");
+    assert!(workspaces_of(&lab.work).contains(&"feat-gamma".to_owned()));
+
+    // When: the directory is moved aside, the copy put in its place, and
+    // the branch finished again
+    let aside = workspaces.join("moved-aside");
+    std::fs::rename(&workspace, &aside).expect("move the workspace aside");
+    std::fs::rename(&copy, &workspace).expect("put the copy in its place");
+    let refused = knives(&lab, &home, &FINISH_GAMMA);
+
+    // Then: the copy is refused and kept, and so is the registration
+    assert_eq!(refused.status.code(), Some(3), "{refused:?}");
+    let kept = workspace.join(only.file_name().expect("the copy's file"));
+    assert!(kept.is_file(), "the copy was removed: {refused:?}");
+    assert!(aside.join(".jj").is_dir());
+    assert!(workspaces_of(&lab.work).contains(&"feat-gamma".to_owned()));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_finish_after_a_removal_that_could_not_go_through_removes_the_workspace() {
+    // Given: feat/gamma started, and a finish that could not remove its
+    // workspace: the directory it is in could not be written
+    let lab = Lab::new();
+    let (home, workspaces) = home_with_workspaces(&lab);
+    assert!(start_gamma(&lab, &home).status.success());
+    let workspace = workspaces.join("feat-gamma");
+    let failed = finish_where_the_workspace_cannot_go(&lab, &home, &workspaces);
+    assert_eq!(failed.status.code(), Some(3), "{failed:?}");
+    assert!(workspace.join(".jj").is_dir(), "{failed:?}");
+
+    // When: the branch is finished again, the directory writable
+    let finished = knives(&lab, &home, &FINISH_GAMMA);
+
+    // Then: the workspace goes, then its registration and the record of it
+    assert!(finished.status.success(), "{finished:?}");
+    assert!(
+        std::fs::symlink_metadata(&workspace).is_err(),
+        "{finished:?}"
+    );
+    assert_eq!(workspaces_of(&lab.work), vec!["default".to_owned()]);
+    assert!(!stamped(&home), "{finished:?}");
+}
+
+/// knives run by its owner in the clone as its own spelling reads it, where
+/// the lab's directory is mounted at [`BindMounted::mount_point`] and an
+/// empty directory covers `/proc`, so no mount table can be read.
+#[cfg(target_os = "linux")]
+fn knives_with_no_mount_table(mounted: &BindMounted, args: &[&str]) -> std::process::Output {
+    let empty = tempfile::tempdir().expect("create the directory that covers /proc");
+    let knives = lab::knives_command(
+        &mounted.lab.work,
+        mounted.home.path(),
+        mounted.lab.temp_path(),
+        args,
+    );
+    bind_mount::run_mounted(
+        &[
+            mounted.mount(),
+            Mount {
+                source: empty.path(),
+                mount_point: Path::new("/proc"),
+            },
+        ],
+        &knives,
+        Through {
+            owner: Some("ses_fff688"),
+            directory: &mounted.lab.work,
+            sleeper: None,
+        },
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_workspace_named_through_a_bind_mount_is_finished_where_no_mount_table_can_be_read() {
+    // Given: feat-gamma's workspace added by jj run in the clone as the bind
+    // mount spells it, so its pointer names the store through the mount
+    let mounted = BindMounted::new();
+    let workspace = mounted.workspaces.join("feat-gamma");
+    mounted.add_gamma_through_mount(&workspace);
+
+    // When: the owner starts the branch, then finishes it, from the clone's
+    // own spelling, where the mount is made but no mount table can be read
+    // to join the two spellings
+    let started = knives_with_no_mount_table(&mounted, &START_GAMMA);
+    let finished = knives_with_no_mount_table(&mounted, &FINISH_GAMMA);
+
+    // Then: the store the pointer names and the clone's store are one
+    // directory, by device and inode, so the workspace is this checkout's:
+    // it is adopted, then removed with its registration
+    assert!(
+        started.status.success()
+            && String::from_utf8_lossy(&started.stdout).contains("adopted existing workspace"),
+        "{started:?}"
+    );
+    assert!(finished.status.success(), "{finished:?}");
+    assert!(
+        std::fs::symlink_metadata(&workspace).is_err(),
+        "finish left {}: {}",
+        workspace.display(),
+        String::from_utf8_lossy(&finished.stdout)
+    );
+    assert_eq!(workspaces_of(&mounted.lab.work), vec!["default".to_owned()]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn finish_removes_a_workspace_whose_pointer_names_the_clone_through_a_symbolic_link() {
+    // Given: a symbolic link to the lab's directory, as `~/src` links to
+    // `/data/src` on some machines, and feat-gamma's workspace with its
+    // pointer to the repository naming the store through the link
+    let lab = Lab::new();
+    let (home, workspaces) = home_with_workspaces(&lab);
+    let link = home.path().join("src");
+    std::os::unix::fs::symlink(lab.temp_path(), &link).expect("link the lab's directory");
+    let workspace = workspaces.join("feat-gamma");
+    std::fs::create_dir_all(&workspaces).expect("create workspaces root");
+    knives::jj::add_workspace(&lab.work, "feat-gamma", &workspace, "main@upstream")
+        .expect("add the workspace");
+    let store = link
+        .join(
+            lab.work
+                .strip_prefix(lab.temp_path())
+                .expect("the clone is in the lab"),
+        )
+        .join(".jj/repo");
+    std::fs::write(
+        workspace.join(".jj/repo"),
+        store.as_os_str().as_encoded_bytes(),
+    )
+    .expect("point the workspace at the store through the link");
+
+    // When: the owner starts the branch, then finishes it
+    let started = start_gamma(&lab, &home);
+    let finished = knives(&lab, &home, &FINISH_GAMMA);
+
+    // Then: the workspace is this checkout's whichever spelling its pointer
+    // used: it is adopted, then removed with its registration
+    assert!(
+        started.status.success()
+            && String::from_utf8_lossy(&started.stdout).contains("adopted existing workspace"),
+        "{started:?}"
+    );
+    assert!(finished.status.success(), "{finished:?}");
+    assert!(
+        std::fs::symlink_metadata(&workspace).is_err(),
+        "{finished:?}"
+    );
+    assert_eq!(workspaces_of(&lab.work), vec!["default".to_owned()]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn finish_through_a_bind_mount_clears_the_git_registration_made_through_it() {
+    // Given: workspaces rooted inside the lab's directory, which the mount
+    // shows too, and feat-gamma's workspace added by jj through the mount, so
+    // git registered its worktree as the mount spells it; then the branch
+    // started by its owner
+    let mounted = BindMounted::with_workspaces_under_the_mount();
+    let workspace = mounted.workspaces.join("feat-gamma");
+    std::fs::create_dir_all(&mounted.workspaces).expect("create workspaces root");
+    let spelled = mounted.through_mount(&workspace);
+    let added = mounted.jj_through_mount(
+        &mounted.through_mount(&mounted.lab.work),
+        &[
+            "workspace",
+            "add",
+            "--name",
+            "feat-gamma",
+            spelled.to_str().expect("utf-8 path"),
+        ],
+    );
+    assert!(added.status.success(), "{added:?}");
+    let registered = format!("worktree {}", spelled.display());
+    let before = lab::git_output(&mounted.lab.work, ["worktree", "list", "--porcelain"]);
+    assert!(before.contains(&registered), "fixture: {before}");
+    let started = mounted.knives_through_mount("ses_fff688", &START_GAMMA);
+    assert!(started.status.success(), "{started:?}");
+
+    // When: the owner finishes it through the mount
+    let finished = mounted.knives_through_mount("ses_fff688", &FINISH_GAMMA);
+
+    // Then: the workspace goes, and git keeps no registration of it under
+    // either spelling, so a later `start` there is not refused by a stale one
+    assert!(finished.status.success(), "{finished:?}");
+    assert!(
+        std::fs::symlink_metadata(&workspace).is_err(),
+        "{finished:?}"
+    );
+    let after = lab::git_output(&mounted.lab.work, ["worktree", "list", "--porcelain"]);
+    assert!(!after.contains("feat-gamma"), "{after}\n{finished:?}");
 }

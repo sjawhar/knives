@@ -18,6 +18,8 @@ use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 /// `path` resolved through symbolic links, then read through the mount that
 /// shows the most of its filesystem.
 ///
@@ -62,6 +64,13 @@ impl FileId {
             device: found.dev(),
             inode: found.ino(),
         })
+    }
+
+    /// Whether `one` and `other` name one directory: equal as written, or
+    /// the same device and inode. A spelling can miss where the mount table
+    /// cannot be read; the inode does not.
+    pub fn same(one: &Path, other: &Path) -> bool {
+        one == other || Self::of(one).is_some_and(|id| Self::of(other) == Some(id))
     }
 }
 
@@ -113,6 +122,50 @@ pub fn covered_mounts(path: &Path) -> Vec<PathBuf> {
         return Vec::new();
     };
     covered(&resolved_as_far_as_exists(path), &table)
+}
+
+/// Where a path lies on the filesystem that holds it, as this process's
+/// mount table maps it: the filesystem, and the path from its root.
+///
+/// Every spelling of a directory shares it, in another mount namespace too.
+/// A mount made since at or above the path changes it: the path then leads
+/// into what that mount shows, and what lay there before is covered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Placement {
+    /// The filesystem, as `major:minor`.
+    pub device: String,
+    /// The path from the filesystem's root.
+    pub path: PathBuf,
+}
+
+/// Where `path` lies on its filesystem ([`Placement`]), with the point of
+/// the mount it is reached through ([`holder_of`]).
+///
+/// `path` is read as written: it need not exist, and no symbolic link in it
+/// is resolved. `None` where the table cannot be read or holds no mount
+/// above `path`.
+pub fn placement(path: &Path) -> Option<(Placement, PathBuf)> {
+    let table = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    placed(path, &table)
+}
+
+/// [`placement`], read from `table`.
+fn placed(path: &Path, table: &str) -> Option<(Placement, PathBuf)> {
+    let mounts: Vec<Mount> = table.lines().filter_map(parse).collect();
+    let holder = holder_of(&mounts, path)?;
+    let below = path.strip_prefix(&holder.point).ok()?;
+    let within = if below.as_os_str().is_empty() {
+        holder.root.clone()
+    } else {
+        holder.root.join(below)
+    };
+    Some((
+        Placement {
+            device: holder.device.clone(),
+            path: within,
+        },
+        holder.point.clone(),
+    ))
 }
 
 /// `path` with its longest existing ancestor resolved through symbolic
@@ -464,6 +517,41 @@ mod tests {
                 PathBuf::from("/scratch/tool"),
                 PathBuf::from("/home/u/src/tool")
             ]
+        );
+    }
+
+    #[test]
+    fn a_mount_made_over_a_parent_moves_where_a_path_lies() {
+        // Given: a workspace on the work disk, and the same table with an
+        // empty directory of that disk then bound over the workspace's parent
+        let workspace = Path::new("/data/worktrees/tool/feat-a");
+        let covered =
+            format!("{CONTAINER}1300 1101 253:16 /empty /data/worktrees rw - ext4 /dev/sdb1 rw\n");
+        let lies = |device: &str, path: &str, point: &str| {
+            Some((
+                Placement {
+                    device: device.to_owned(),
+                    path: PathBuf::from(path),
+                },
+                PathBuf::from(point),
+            ))
+        };
+
+        // When: where it lies is read from each table
+        // Then: first at its own path on the disk, through `/data`; then in
+        // the empty directory, through the mount made over its parent
+        assert_eq!(
+            placed(workspace, CONTAINER),
+            lies("253:16", "/worktrees/tool/feat-a", "/data")
+        );
+        assert_eq!(
+            placed(workspace, &covered),
+            lies("253:16", "/empty/tool/feat-a", "/data/worktrees")
+        );
+        // ... and a clone lies at one place through either of its spellings
+        assert_eq!(
+            placed(Path::new("/home/u/src/tool"), CONTAINER).map(|(lies, _)| lies),
+            placed(Path::new("/data/src/tool"), CONTAINER).map(|(lies, _)| lies)
         );
     }
 

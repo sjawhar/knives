@@ -819,7 +819,10 @@ fn resume_workspace_notice(context: &StartContext<'_>) -> String {
 /// A registered name with another repository's directory at the path was adopted
 /// as ours, and the next `finish` removed it. With `workspaces` free to point
 /// anywhere, what sits at the path is not knives' to assume, registered name or
-/// not. The checkout itself and its ancestors never get this far:
+/// not. A symbolic link at the path is that workspace where the whole chain of
+/// links lands on it: `start` records the directory it lands on
+/// ([`stamp_if_opened`]), which `finish` then removes with the link. The
+/// checkout itself and its ancestors never get this far:
 /// [`collides_with_checkout`] refuses them before any claim work.
 ///
 /// Every value here is read off disk: the workspace name and the store path
@@ -855,9 +858,16 @@ fn adoption_refusal(destination: &Path, checkout: &Path, name: &WorkspaceName) -
             "cannot adopt {shown}: it is a repository in its own right, not a workspace of \
              {here}; choose a different branch"
         ),
+        WorkspaceIdentity::SymbolicLink(_)
+            if destination
+                .canonicalize()
+                .is_ok_and(|landed| is_workspace_named(&landed, checkout, name)) =>
+        {
+            return None;
+        }
         WorkspaceIdentity::SymbolicLink(target) => format!(
-            "cannot adopt {shown}: it is a symbolic link to {}; start from the real directory \
-             or choose a different branch",
+            "cannot adopt {shown}: it is a symbolic link to {}, which is not workspace {name} \
+             of {here}; remove the link or choose a different branch",
             crate::ledger::inline_human_text(&target.display().to_string())
         ),
         WorkspaceIdentity::NotAWorkspace => format!(

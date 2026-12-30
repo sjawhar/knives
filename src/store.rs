@@ -144,17 +144,35 @@ pub struct WorkspaceStamp {
     /// inode does not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot: Option<String>,
+    /// Where the directory itself was: [`Self::path`] with every symbolic
+    /// link on the way to it resolved. A `finish` that finds nothing of the
+    /// workspace at the path looks there. Absent where it could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<PathBuf>,
+    /// Where [`Self::resolved`] lay on its filesystem
+    /// ([`crate::spelling::Placement`]): a mount made at or above it since
+    /// changes that, and may cover the directory. Absent where the mount
+    /// table could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<crate::spelling::Placement>,
 }
 
 impl WorkspaceStamp {
     /// The directory at `path`, as it is now; `None` where it cannot be read.
     pub fn of(path: &Path) -> Option<Self> {
         let id = crate::spelling::FileId::of(path)?;
+        let resolved = path.canonicalize().ok();
+        let placement = resolved
+            .as_deref()
+            .and_then(crate::spelling::placement)
+            .map(|(placement, _)| placement);
         Some(Self {
             path: path.to_owned(),
             device: id.device,
             inode: id.inode,
             boot: crate::liveness::this_boot(),
+            resolved,
+            placement,
         })
     }
 
@@ -162,11 +180,26 @@ impl WorkspaceStamp {
     /// same device wherever the device number can be compared (recorded in
     /// this boot, or in a boot neither side knows).
     pub fn names(&self, id: crate::spelling::FileId) -> bool {
-        let same_boot = match (&self.boot, crate::liveness::this_boot()) {
+        id.inode == self.inode && (!self.in_this_boot() || id.device == self.device)
+    }
+
+    /// Whether `now` is where [`Self::resolved`] lay when this was recorded
+    /// ([`Self::placement`]): the same path on its filesystem, on the same
+    /// device wherever the device can be compared ([`Self::names`]). Where
+    /// nothing was recorded, nothing says it moved.
+    pub fn placed_as(&self, now: &crate::spelling::Placement) -> bool {
+        self.placement.as_ref().is_none_or(|then| {
+            then.path == now.path && (!self.in_this_boot() || then.device == now.device)
+        })
+    }
+
+    /// Whether this was recorded in this boot, or in a boot neither side
+    /// knows: where device numbers can be compared.
+    fn in_this_boot(&self) -> bool {
+        match (&self.boot, crate::liveness::this_boot()) {
             (Some(recorded), Some(now)) => *recorded == now,
             _ => true,
-        };
-        id.inode == self.inode && (!same_boot || id.device == self.device)
+        }
     }
 }
 

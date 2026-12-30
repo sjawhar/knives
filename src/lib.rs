@@ -56,6 +56,7 @@ mod ref_lock;
 pub mod release_model;
 pub mod release_pins;
 pub mod remote_url;
+pub mod removal;
 pub mod seen;
 pub mod snapshot;
 pub mod spelling;
