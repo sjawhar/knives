@@ -1870,6 +1870,7 @@ dependencies = [
  "insta",
  "jiff 0.2.35",
  "jj-lib",
+ "regex",
  "rustix",
  "serde",
  "serde_json",

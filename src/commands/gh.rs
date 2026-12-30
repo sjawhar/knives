@@ -16,6 +16,7 @@ use crate::ledger::{inline_human_text, problem_human_text};
 
 mod api_response;
 mod call_log;
+mod receipt_text;
 
 const DEFAULT_HOST: &str = "github.com";
 
@@ -404,7 +405,7 @@ fn is_unresolved_node(text: &[u8]) -> bool {
 
 /// Keep the beginning of the line for the message and the end for a status
 /// that gh appends after it.
-const STDERR_LINE_KEPT: usize = api_response::BODY_MAX;
+const STDERR_LINE_KEPT: usize = 8 * 1024;
 const STDERR_STATUS_KEPT: usize = 512;
 
 /// Copies gh's `stderr` through to ours, each piece as it arrives, so a prompt
@@ -501,19 +502,36 @@ fn run_with_stderr(
         return (gh_not_found(), false);
     };
     let stderr = child.stderr.take();
-    let unresolved = if let Some((stdout, capture)) = child.stdout.take().zip(capture) {
+    let (unresolved, stdout_result) = if let Some((stdout, capture)) =
+        child.stdout.take().zip(capture)
+    {
         std::thread::scope(|scope| {
-            let relay = stderr.map(|stream| scope.spawn(move || relay_stderr(stream, call)));
-            api_response::relay(stdout, matches!(capture, ApiCapture::KeepInclude), call);
-            relay.is_some_and(|relay| relay.join().unwrap_or(false))
+            let stderr_relay = stderr.map(|stream| scope.spawn(move || relay_stderr(stream, call)));
+            let stdout_result =
+                api_response::relay(stdout, matches!(capture, ApiCapture::KeepInclude), call);
+            (
+                stderr_relay.is_some_and(|relay| relay.join().unwrap_or(false)),
+                stdout_result,
+            )
         })
     } else {
-        stderr.is_some_and(|stream| relay_stderr(stream, call))
+        (
+            stderr.is_some_and(|stream| relay_stderr(stream, call)),
+            Ok(()),
+        )
     };
-    (
-        child.wait().map_or_else(|_| gh_not_found(), exit_code),
-        unresolved,
-    )
+    let mut code = child.wait().map_or_else(|_| gh_not_found(), exit_code);
+    if let Err(error) = stdout_result {
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "knives gh: could not relay stdout: {error}"
+        );
+        if code == 0 {
+            code = 1;
+        }
+    }
+    (code, unresolved)
 }
 
 /// What names a repository for this command when nothing routed it, or None for
@@ -984,8 +1002,7 @@ impl ForgeReceipt {
                 );
             }
             if let Some(head) = head {
-                let end = output.stdout.len().min(api_response::BODY_MAX);
-                call.saw_response(head, output.stdout.get(..end).unwrap_or_default());
+                call.saw_response(head, &output.stdout, output.stdout.len());
             }
             call.finish(exit_code(output.status));
         }

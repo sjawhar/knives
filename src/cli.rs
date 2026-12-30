@@ -724,8 +724,8 @@ pub enum Command {
     /// appends one JSON line naming the session, the box, the command, the
     /// token's profile, the exit code and any refusal evidence. For a failed
     /// single-response `gh api` call, Knives can retain the HTTP status,
-    /// up to 4 KiB of the response body and the rate-limit headers. Other
-    /// commands can retain gh's refusal diagnostic. In an agent context gh's
+    /// selected JSON error fields and the rate-limit headers. Other commands
+    /// can retain gh's scrubbed refusal diagnostic. In an agent context gh's
     /// stderr reaches ours through a pipe, so it is no terminal, can land after stdout gh
     /// wrote later, and holds knives until every process sharing it, such as
     /// a browser `--web` started, closes it. `gh auth` keeps our stderr, so

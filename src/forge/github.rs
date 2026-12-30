@@ -2587,12 +2587,9 @@ exit 1
             EnvironmentGuard::capture(&["PATH", "OMP_SESSION_ID", "KNIVES_GH_CALL_LOG_DIR"]);
         environment.set("OMP_SESSION_ID", "01234567-89ab-cdef-0123-456789abcdef");
         let errors = r#""errors":[{"type":"RATE_LIMITED","message":"Query refused"}]"#;
-        for (data, refusal) in [
-            ("null".to_owned(), serde_json::json!("graphql")),
-            (
-                format!("{{\"field\":\"{}\"}}", "x".repeat(5000)),
-                serde_json::Value::Null,
-            ),
+        for data in [
+            "null".to_owned(),
+            format!("{{\"field\":\"{}\"}}", "x".repeat(5000)),
         ] {
             let logs = tempfile::tempdir().expect("receipt directory");
             environment.set(
@@ -2619,16 +2616,21 @@ exit 1
             assert_eq!(rows.lines().count(), 1, "{rows}");
             let receipt: serde_json::Value = serde_json::from_str(&rows).expect("receipt JSON");
             assert_eq!(receipt.get("http_status"), Some(&serde_json::json!(200)));
-            let prefix = body.get(..body.len().min(4096)).expect("ASCII body");
+            let response_body = receipt
+                .get("response_body")
+                .and_then(serde_json::Value::as_str)
+                .expect("stored JSON response fields");
+            let saved: serde_json::Value =
+                serde_json::from_str(response_body).expect("body fields JSON");
             assert_eq!(
-                receipt.get("response_body"),
-                Some(&serde_json::json!(prefix))
+                saved,
+                serde_json::json!({"errors": [{"type":"RATE_LIMITED","message":"Query refused"}]})
             );
             assert_eq!(
                 receipt.get("rate_limit_headers"),
                 Some(&serde_json::json!({"x-ratelimit-resource":"graphql"}))
             );
-            assert_eq!(receipt.get("refusal"), Some(&refusal));
+            assert_eq!(receipt.get("refusal"), Some(&serde_json::json!("graphql")));
         }
     }
 

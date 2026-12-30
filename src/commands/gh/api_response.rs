@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, Read as _};
 
 const HEADER_MAX: u64 = 64 * 1024;
-pub(super) const BODY_MAX: usize = 4 * 1024;
+pub(super) const JSON_PARSE_MAX: usize = 64 * 1024;
 
 const RATE_LIMIT_HEADERS: &[&str] = &[
     "x-ratelimit-limit",
@@ -76,16 +76,24 @@ fn response_status(line: &[u8]) -> Option<u16> {
 }
 
 /// A caller that explicitly requested the headers needs them on stdout too.
-/// For an implicit `--include`, copy every body byte and retain its prefix.
-pub(super) fn relay(input: std::process::ChildStdout, include: bool, call: &super::call_log::Call) {
+/// For an implicit `--include`, send only the body to the caller. Keep
+/// draining the child after a write error so its diagnostic can be recorded.
+pub(super) fn relay(
+    input: std::process::ChildStdout,
+    include: bool,
+    call: &super::call_log::Call,
+) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut input = std::io::BufReader::new(input);
     let (raw, head) = read_head(&mut input);
     let mut output = std::io::stdout().lock();
-    if include || head.is_none() {
-        let _ = output.write_all(&raw);
-    }
+    let mut written = if include || head.is_none() {
+        output.write_all(&raw)
+    } else {
+        Ok(())
+    };
     let mut body = Vec::new();
+    let mut body_bytes = 0_usize;
     let mut buffer = [0_u8; 8192];
     loop {
         let read = match input.read(&mut buffer) {
@@ -95,15 +103,19 @@ pub(super) fn relay(input: std::process::ChildStdout, include: bool, call: &supe
             Err(_) => break,
         };
         let chunk = buffer.get(..read).unwrap_or_default();
-        let _ = output.write_all(chunk);
+        if written.is_ok() {
+            written = output.write_all(chunk);
+        }
         if head.is_some() {
-            let kept = read.min(BODY_MAX - body.len());
+            body_bytes = body_bytes.saturating_add(read);
+            let kept = read.min(JSON_PARSE_MAX - body.len());
             body.extend_from_slice(chunk.get(..kept).unwrap_or_default());
         }
     }
     if let Some(head) = head {
-        call.saw_response(head, &body);
+        call.saw_response(head, &body, body_bytes);
     }
+    written.and_then(|()| output.flush())
 }
 
 /// The body in the forge's captured stdout. A gh shim or test fixture with

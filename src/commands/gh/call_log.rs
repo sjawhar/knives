@@ -31,8 +31,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use serde::Serialize;
+use serde_json::Value;
 
-use super::api_response::{BODY_MAX, ResponseHead};
+use super::api_response::{JSON_PARSE_MAX, ResponseHead};
+use super::receipt_text::{DIAGNOSTIC_MAX, body_fields, graphql_rate_limited, scrub};
 
 /// The variable that names the directory the records go to, ahead of the
 /// default ([`log_dir`]).
@@ -121,6 +123,8 @@ struct Record<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     response_body: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    response_body_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     rate_limit_headers: Option<&'a std::collections::BTreeMap<&'static str, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     refusal_stderr: Option<&'a str>,
@@ -143,35 +147,18 @@ struct Pending {
 #[derive(Debug)]
 struct Response {
     head: ResponseHead,
-    body: String,
+    body: Option<String>,
+    body_bytes: usize,
+    body_limit: Option<Refusal>,
 }
 
 impl Response {
     fn refusal(&self, stderr: Option<Refusal>) -> Option<Refusal> {
         let status = self.head.status;
         if status == 200 {
-            let graphql_limited =
-                serde_json::from_str::<serde_json::Value>(&self.body).is_ok_and(|body| {
-                    body.get("errors")
-                        .and_then(serde_json::Value::as_array)
-                        .is_some_and(|errors| {
-                            errors.iter().any(|error| {
-                                ["/type", "/extensions/type", "/extensions/code"]
-                                    .iter()
-                                    .any(|path| {
-                                        error.pointer(path).and_then(serde_json::Value::as_str)
-                                            == Some("RATE_LIMITED")
-                                    })
-                            })
-                        })
-                });
-            return if graphql_limited {
-                Some(Refusal::Graphql)
-            } else {
-                stderr
-            };
+            return self.body_limit.or(stderr);
         }
-        let body = classify_limit(&self.body.to_ascii_lowercase(), Some(status));
+        let body = self.body_limit;
         let known = |kind: &Refusal| *kind != Refusal::Unknown;
         if let Some(kind) = body.filter(known).or_else(|| stderr.filter(known)) {
             return Some(kind);
@@ -191,11 +178,25 @@ impl Response {
     }
 }
 
-fn bounded_text(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
-    text.get(..text.floor_char_boundary(BODY_MAX))
-        .unwrap_or_default()
-        .to_owned()
+fn classify_response_body(body: &Value, status: u16, graphql: bool) -> Option<Refusal> {
+    if graphql && status == 200 {
+        let errors = body.get("errors")?.as_array()?;
+        let mut named = errors.iter().filter_map(|error| {
+            named_graphql_limit(&error.get("message")?.as_str()?.to_ascii_lowercase())
+        });
+        if named.clone().any(|limit| limit == Refusal::Secondary) {
+            return Some(Refusal::Secondary);
+        }
+        if errors.iter().any(graphql_rate_limited) {
+            return Some(Refusal::Graphql);
+        }
+        return named.next();
+    }
+    let message = body
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    classify_limit(&message.to_ascii_lowercase(), Some(status))
 }
 
 /// The record of one call, written once: when knives ends the call, or when
@@ -286,10 +287,7 @@ impl Call {
         let Some(pending) = &self.pending else {
             return;
         };
-        let diagnostic = diagnostic(line);
-        let tail = if line.len() == BODY_MAX { tail } else { b"" };
-        let text = diagnostic.as_deref().map_or(line, str::as_bytes);
-        let (refusal, status) = read_stderr_line(text, tail);
+        let (refusal, status) = read_stderr_line(line, tail);
         if refusal.is_none() && status.is_none() {
             return;
         }
@@ -298,10 +296,22 @@ impl Call {
             .unwrap_or_else(PoisonError::into_inner)
             .as_mut()
         {
+            let message = String::from_utf8_lossy(line);
+            let diagnostic = is_diagnostic(&message).then(|| {
+                let clean = scrub(
+                    &message,
+                    &pending.args,
+                    line.len() == super::STDERR_LINE_KEPT,
+                );
+                clean
+                    .get(..clean.floor_char_boundary(DIAGNOSTIC_MAX))
+                    .unwrap_or_default()
+                    .to_owned()
+            });
             if let Some(refusal) = refusal
                 && (pending.refusal.is_none()
                     || pending.refusal == Some(Refusal::Unknown) && refusal != Refusal::Unknown
-                    || pending.refusal == Some(Refusal::Graphql) && status.is_some())
+                    || pending.http_status.is_none() && status.is_some())
             {
                 pending.refusal = Some(refusal);
                 if let Some(diagnostic) = diagnostic {
@@ -315,7 +325,7 @@ impl Call {
     }
 
     /// Keep the HTTP response separately from the diagnostic gh derives from it.
-    pub(super) fn saw_response(&self, head: ResponseHead, body: &[u8]) {
+    pub(super) fn saw_response(&self, mut head: ResponseHead, body: &[u8], body_bytes: usize) {
         let Some(pending) = &self.pending else {
             return;
         };
@@ -323,13 +333,43 @@ impl Call {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_mut()
-            && (head.status >= 400
-                || (head.status == 200 && super::api_endpoint(&pending.args) == Some("graphql")))
         {
-            pending.response = Some(Response {
-                head,
-                body: bounded_text(body),
-            });
+            let graphql = super::api_endpoint(&pending.args)
+                .is_some_and(|endpoint| endpoint.trim_start_matches('/') == "graphql");
+            if head.status >= 400 || head.status == 200 && graphql {
+                let json = (body_bytes == body.len() && body_bytes <= JSON_PARSE_MAX)
+                    .then(|| serde_json::from_slice::<Value>(body).ok())
+                    .flatten();
+                let body_limit = json
+                    .as_ref()
+                    .and_then(|json| classify_response_body(json, head.status, graphql));
+                let body = json
+                    .as_ref()
+                    .and_then(|json| body_fields(json, graphql, &pending.args));
+                for (name, value) in &mut head.rate_limit_headers {
+                    // A valid count or standard resource name can also appear in argv.
+                    let public_counter = if *name == "x-ratelimit-resource" {
+                        matches!(
+                            value.as_str(),
+                            "core" | "graphql" | "search" | "code_search"
+                        )
+                    } else {
+                        value.bytes().all(|byte| byte.is_ascii_digit())
+                    };
+                    let args = if public_counter {
+                        &[]
+                    } else {
+                        pending.args.as_slice()
+                    };
+                    *value = scrub(value, args, false);
+                }
+                pending.response = Some(Response {
+                    head,
+                    body,
+                    body_bytes,
+                    body_limit,
+                });
+            }
         }
     }
 
@@ -479,7 +519,10 @@ impl Pending {
                 .map(|response| response.head.status)
                 .or(self.http_status)
                 .filter(|_| failed),
-            response_body: response.map(|response| response.body.as_str()),
+            response_body: response.and_then(|response| response.body.as_deref()),
+            response_body_bytes: response
+                .filter(|response| response.body.is_none())
+                .map(|response| response.body_bytes),
             rate_limit_headers: response.map(|response| &response.head.rate_limit_headers),
             refusal_stderr: self.refusal_stderr.as_deref().filter(|_| failed),
         };
@@ -494,28 +537,15 @@ impl Pending {
     }
 }
 
-/// Use gh's diagnostic and discard the query and credentials in its URL suffix.
-fn diagnostic(line: &[u8]) -> Option<String> {
-    let text = bounded_text(line);
-    let wrapped = [": HTTP ", ": GraphQL: "].into_iter().any(|marker| {
+/// gh writes plain diagnostics and diagnostics wrapped by a command.
+fn is_diagnostic(text: &str) -> bool {
+    [": HTTP ", ": GraphQL: "].into_iter().any(|marker| {
         text.split_once(marker).is_some_and(|(prefix, _)| {
             !prefix.is_empty() && prefix.len() <= 128 && !prefix.contains(['{', '"', '<', '>'])
         })
-    });
-    if !wrapped
-        && !["gh: ", "GraphQL: ", "HTTP "]
-            .iter()
-            .any(|prefix| text.starts_with(prefix))
-    {
-        return None;
-    }
-    let text = match text.rsplit_once(" (") {
-        Some((message, url)) if url.starts_with("https://") || url.starts_with("http://") => {
-            format!("{message} ({})", clean(url.trim_end_matches(')')))
-        }
-        _ => text,
-    };
-    (!TOKEN_PREFIXES.iter().any(|prefix| text.contains(prefix))).then_some(text)
+    }) || ["gh: ", "GraphQL: ", "HTTP "]
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
 }
 
 /// What one line gh wrote to its stderr says of GitHub's answer: the kind of
@@ -528,14 +558,49 @@ fn diagnostic(line: &[u8]) -> Option<String> {
 /// GitHub's own: "You have exceeded a secondary rate limit", "You have
 /// triggered an abuse detection mechanism", or "API rate limit exceeded" /
 /// "API rate limit already exceeded for installation ID <n>" (for user ID, or
-/// for an address). GitHub answers a secondary limit with 403 or 429, so a
-/// line with its words and no such status, as a label gh echoes back, is no
-/// refusal.
+/// address). A bare phrase in arbitrary output can be an echoed label.
 fn read_stderr_line(line: &[u8], tail: &[u8]) -> (Option<Refusal>, Option<u16>) {
     let text = String::from_utf8_lossy(line).to_ascii_lowercase();
     let status = http_status(&text)
         .or_else(|| http_status(&String::from_utf8_lossy(tail).to_ascii_lowercase()));
-    (classify_limit(&text, status), status)
+    let named =
+        if matches!(status, None | Some(200)) && is_diagnostic(&String::from_utf8_lossy(line)) {
+            text.strip_prefix("graphql: ")
+                .or_else(|| text.split_once(": graphql: ").map(|(_, message)| message))
+                .or_else(|| text.strip_prefix("gh: "))
+                .and_then(named_graphql_limit)
+        } else {
+            None
+        };
+    (named.or_else(|| classify_limit(&text, status)), status)
+}
+
+fn named_graphql_limit(message: &str) -> Option<Refusal> {
+    if [
+        "you have exceeded a secondary rate limit",
+        "you have exceeded a secondary rate-limit",
+        "you have triggered an abuse detection mechanism",
+    ]
+    .iter()
+    .any(|prefix| message.starts_with(prefix))
+    {
+        Some(Refusal::Secondary)
+    } else if [
+        "api rate limit exceeded",
+        "api rate limit already exceeded",
+        "you have exceeded a primary rate limit",
+        "you have exceeded the primary rate limit",
+        "you have exceeded your primary rate limit",
+        "you have exceeded the rate limit",
+        "you have exceeded your rate limit",
+    ]
+    .iter()
+    .any(|prefix| message.starts_with(prefix))
+    {
+        Some(Refusal::Primary)
+    } else {
+        None
+    }
 }
 
 fn classify_limit(text: &str, status: Option<u16>) -> Option<Refusal> {
@@ -855,7 +920,7 @@ mod tests {
             ),
             (
                 "GraphQL: API rate limit already exceeded for installation ID 2.",
-                Some(Refusal::Graphql),
+                Some(Refusal::Primary),
                 None,
             ),
             ("gh: Not Found (HTTP 404)", None, Some(404)),

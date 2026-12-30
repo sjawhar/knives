@@ -594,13 +594,13 @@ const REFUSALS: &[(&[&str], &str, &str, Option<u16>)] = &[
     (
         &["pr", "create", "-R", "acme/widgets"],
         "error checking for existing pull request: GraphQL: API rate limit already exceeded for installation ID 170684165.\n",
-        "graphql",
+        "primary",
         None,
     ),
     (
         &["pr", "ready", "1", "-R", "acme/widgets"],
         "API call failed: GraphQL: API rate limit already exceeded for installation ID 170684165.\n",
-        "graphql",
+        "primary",
         None,
     ),
     (
@@ -623,13 +623,13 @@ const REFUSALS: &[(&[&str], &str, &str, Option<u16>)] = &[
             "query=query{repository(owner:\"acme\",name:\"widgets\"){id}}",
         ],
         "gh: API rate limit already exceeded for installation ID 170684165.\n",
-        "graphql",
+        "primary",
         None,
     ),
     (
         &["pr", "view", "1", "-R", "acme/widgets"],
         "GraphQL: API rate limit already exceeded for installation ID 170684165.\n",
-        "graphql",
+        "primary",
         None,
     ),
     (
@@ -833,11 +833,15 @@ fn refused_responses_can_be_classified_after_reading_the_receipt() {
             continue;
         }
         assert_eq!(receipt["http_status"], status, "{class}");
-        assert_eq!(
-            receipt["response_body"],
-            &body[..body.len().min(4096)],
-            "{class}"
-        );
+        let saved: serde_json::Value =
+            serde_json::from_str(receipt["response_body"].as_str().expect("stored JSON"))
+                .expect("valid response fields");
+        let mut expected: serde_json::Value = serde_json::from_str(&body).expect("fixture JSON");
+        expected
+            .as_object_mut()
+            .expect("JSON object")
+            .remove("data");
+        assert_eq!(saved, expected, "{class}");
         assert_eq!(receipt["rate_limit_headers"], headers, "{class}");
         assert_eq!(receipt["refusal"], class);
         receipt
@@ -847,6 +851,314 @@ fn refused_responses_can_be_classified_after_reading_the_receipt() {
         assert_eq!(response_limit(&receipt), None, "headerless {class} control");
     }
     assert!(unknown.is_empty(), "unclassified refusals: {unknown:#?}");
+}
+
+#[test]
+fn statusless_graphql_refusals_keep_the_named_limit() {
+    for (line, kind) in [
+        (
+            "GraphQL: You have exceeded a secondary rate limit.\n",
+            "secondary",
+        ),
+        (
+            "GraphQL: API rate limit exceeded for installation ID 170684165.\n",
+            "primary",
+        ),
+        (
+            "GraphQL: You have exceeded your primary rate limit.\n",
+            "primary",
+        ),
+    ] {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let log = scratch.path().join("calls");
+        let output = refused_call(
+            scratch.path(),
+            &["pr", "list", "-R", "acme/widgets"],
+            &log,
+            line,
+        );
+        assert_eq!(output.stderr, line.as_bytes());
+        let found = records(&log);
+        assert_eq!(found.len(), 1);
+        let (_, receipt) = &found[0];
+        assert_eq!(
+            receipt["refusal"], kind,
+            "classify statusless GraphQL: {line}"
+        );
+        assert_eq!(receipt["http_status"], serde_json::Value::Null);
+        assert_eq!(receipt["refusal_stderr"], line.trim_end());
+        assert!(receipt.get("rate_limit_headers").is_none());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn captured_api_stdout_write_failure_exits_nonzero() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let root = scratch.path();
+    let log = root.join("calls");
+    let mut command = knives_gh_command(
+        root,
+        &["api", "repos/acme/widgets"],
+        &[("KNIVES_GH_CALL_LOG_DIR", &log)],
+        &[("OMP_SESSION_ID", SESSION)],
+    );
+    fs::write(root.join("gh"), "#!/bin/sh\nprintf 'HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\n\\r\\n{}\\n'\n").expect("write stdout fixture");
+    let full = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("open /dev/full");
+    let result = command.stdout(full).output().expect("run knives gh");
+    assert!(
+        !result.status.success(),
+        "stdout write failure reported success"
+    );
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("stdout"),
+        "{result:?}"
+    );
+    let found = records(&log);
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0].1["exit_code"],
+        result.status.code().expect("normal exit")
+    );
+}
+
+#[test]
+fn refusal_receipts_keep_only_scrubbed_error_fields() {
+    let message = "API rate limit exceeded for installation ID 170684165. See https://signed-user:fixture-password@api.example.test/help?signature=fixture-signature before retrying. ghp_fixture_token Bearer opaque-bearer token opaque-token access_token=opaque-query echo-request-fixture";
+    let rest = serde_json::json!({
+        "message": message,
+        "documentation_url": "https://docs.example.test/limits?signature=fixture-signature",
+        "status": "403",
+        "debug": "unlisted-echo-fixture",
+    })
+    .to_string();
+    let graphql = serde_json::json!({
+        "errors": [{"type":"RATE_LIMITED", "message":message, "extensions":{"details":"unlisted-echo-fixture"}}],
+        "data": {"secret":"unlisted-echo-fixture"},
+    }).to_string();
+    for (endpoint, status, body) in [
+        ("repos/acme/widgets", 403, rest.as_str()),
+        ("graphql", 200, graphql.as_str()),
+    ] {
+        let stderr = if status == 403 {
+            format!("gh: {message} (HTTP 403)\n")
+        } else {
+            format!("gh: {message}\n")
+        };
+        let receipt = api_refusal_receipt(
+            &[
+                "api",
+                endpoint,
+                "-f",
+                r#"query={repository(owner:"acme",name:"widgets"){id}}"#,
+                "-f",
+                "private=echo-request-fixture",
+            ],
+            ApiRefusal {
+                status,
+                body,
+                stderr: &stderr,
+            },
+            &serde_json::json!({"x-ratelimit-remaining":"0"}),
+        );
+        let saved = receipt.to_string();
+        for secret in [
+            "signed-user",
+            "fixture-password",
+            "fixture-signature",
+            "ghp_fixture_token",
+            "opaque-bearer",
+            "opaque-token",
+            "opaque-query",
+            "echo-request-fixture",
+            "unlisted-echo-fixture",
+        ] {
+            assert!(!saved.contains(secret), "receipt leaked planted {secret}");
+        }
+        for evidence in [&receipt["response_body"], &receipt["refusal_stderr"]] {
+            assert!(
+                evidence
+                    .to_string()
+                    .contains("API rate limit exceeded for installation ID 170684165")
+            );
+        }
+        assert!(saved.contains("https://api.example.test/help"));
+    }
+}
+
+#[test]
+fn non_json_refusal_body_keeps_only_byte_length() {
+    let body = "plaintext refusal with private text\n";
+    let receipt = api_refusal_receipt(
+        &["api", "repos/acme/widgets"],
+        ApiRefusal {
+            status: 429,
+            body,
+            stderr: "gh: HTTP 429\n",
+        },
+        &serde_json::json!({}),
+    );
+    assert!(
+        receipt.get("response_body").is_none(),
+        "non-JSON response body was recorded"
+    );
+    assert_eq!(receipt["response_body_bytes"], body.len());
+}
+
+#[test]
+fn receipt_scrubber_handles_alternate_secret_forms_and_preserves_limit_evidence() {
+    let expected = "API rate limit exceeded for installation ID 170684165.";
+    let long_value = "opaqueEchoFixture".repeat(600);
+    let long_arg = format!("long={long_value}");
+    let message = format!(
+        "{expected} token=fixture-token access_token: fixture-query x-private-header echoed-part ghp_echoed_token shared-prefix overlap-tail github_pat_fixture_suffix https://marker-user:marker-password@api.example.test?signature=marker-query"
+    );
+    let rest = serde_json::json!({
+        "message": message,
+        "documentation_url": "/limits?signature=relative-url-secret",
+        "status": 987_654_321,
+    })
+    .to_string();
+    let stderr = format!("gh: {message}. {long_value} (HTTP 403)\n");
+    let receipt = api_refusal_receipt(
+        &[
+            "api",
+            "repos/acme/widgets",
+            "--field=note=rate",
+            "-f",
+            "suffix=70684165",
+            "-f",
+            "mixed=echoed-part ghp_echoed_token",
+            "-f",
+            "prefix=shared-prefix",
+            "-f",
+            "complete=shared-prefix overlap-tail",
+            "-f",
+            "marker=github_pat_",
+            "-f",
+            "scheme=https://",
+            "-F",
+            "code=987654321",
+            "-F",
+            "count=11",
+            "-H",
+            "X-Secret:x-private-header",
+            "-f",
+            &long_arg,
+        ],
+        ApiRefusal {
+            status: 403,
+            body: &rest,
+            stderr: &stderr,
+        },
+        &serde_json::json!({
+            "x-ratelimit-resource":"987654321",
+            "x-ratelimit-used":"x-private-header",
+            "x-ratelimit-limit":"ghs_fixture_header",
+            "x-ratelimit-remaining":"11",
+        }),
+    );
+    assert_eq!(receipt["rate_limit_headers"]["x-ratelimit-remaining"], "11");
+    let saved = receipt.to_string();
+    let leaked = [
+        "fixture-token",
+        "fixture-query",
+        "relative-url-secret",
+        "987654321",
+        "x-private-header",
+        "echoed-part",
+        "ghp_echoed_token",
+        "shared-prefix",
+        "overlap-tail",
+        "opaqueEchoFixture",
+        "ghs_fixture_header",
+        "fixture_suffix",
+        "marker-user",
+        "marker-password",
+        "marker-query",
+    ]
+    .into_iter()
+    .filter(|secret| saved.contains(secret))
+    .collect::<Vec<_>>();
+    assert!(
+        leaked.is_empty(),
+        "receipt leaked alternate secrets: {leaked:?}"
+    );
+    for field in ["response_body", "refusal_stderr"] {
+        assert!(
+            receipt[field]
+                .as_str()
+                .expect("saved text")
+                .contains(expected)
+        );
+    }
+    assert!(saved.contains("/limits"));
+}
+
+#[test]
+fn typed_refusal_scrubs_argument_supplied_as_a_separate_value() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let log = scratch.path().join("calls");
+    let stderr = "GraphQL: API rate limit exceeded for installation ID 170684165. Rejected title fixture-private-title.\n";
+    refused_call(
+        scratch.path(),
+        &[
+            "pr",
+            "create",
+            "-R",
+            "acme/widgets",
+            "--title",
+            "fixture-private-title",
+        ],
+        &log,
+        stderr,
+    );
+    let found = records(&log);
+    assert_eq!(found.len(), 1);
+    let stored = found[0].1["refusal_stderr"]
+        .as_str()
+        .expect("stored diagnostic");
+    assert!(
+        !stored.contains("fixture-private-title"),
+        "receipt leaked separate argument value"
+    );
+    assert!(stored.contains("installation ID 170684165"));
+}
+
+#[test]
+fn projected_graphql_errors_keep_the_rate_limit_after_unrelated_errors() {
+    let expected = "API rate limit exceeded for installation ID 170684165.";
+    let body = serde_json::json!({"errors": [
+        {"message":"Invalid rate limit configuration"}, {"message":"Invalid rate limit configuration"},
+        {"message":"Invalid rate limit configuration"}, {"message":"Invalid rate limit configuration"},
+        {"type":"RATE_LIMITED", "message":expected}
+    ]})
+    .to_string();
+    let receipt = api_refusal_receipt(
+        &[
+            "api",
+            "graphql",
+            "-f",
+            r#"query={repository(owner:"acme",name:"widgets"){id}}"#,
+        ],
+        ApiRefusal {
+            status: 200,
+            body: &body,
+            stderr: "",
+        },
+        &serde_json::json!({}),
+    );
+    assert_eq!(receipt["refusal"], "graphql");
+    assert!(
+        receipt["response_body"]
+            .as_str()
+            .expect("stored JSON")
+            .contains(expected),
+        "receipt lost the late GraphQL rate limit"
+    );
 }
 
 #[test]

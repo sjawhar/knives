@@ -1,0 +1,270 @@
+//! Text kept in a receipt is separate from the streams returned to the caller.
+
+use std::sync::LazyLock;
+
+use regex::{Match, Regex};
+use serde_json::{Map, Value};
+
+pub(super) const DIAGNOSTIC_MAX: usize = 4 * 1024;
+const REDACTED: &str = "[redacted]";
+
+static URLS: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(?:[a-z][a-z0-9+.-]*:)?//[^\s<>"`]+|(?:\.\.?/|/)[^\s<>"`?]+\?[^\s<>"`]*"#)
+        .ok()
+});
+static CREDENTIALS: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?ix)
+        (?:gh[pousr]_|github_pat_)[a-z0-9_.~-]*
+        | \b(?:bearer|token|access_token)(?:[\t\x20]*[=:][\t\x20]*|[\t\x20]+)
+          (?:"[^"\r\n]*(?:"|$)|'[^'\r\n]*(?:'|$)|[^\s"'<>`,;)\]}]+)
+        "#,
+    )
+    .ok()
+});
+static LIMIT_EVIDENCE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\b(?:api rate limit (?:already )?exceeded",
+        r"|you have exceeded (?:a secondary|the secondary|your secondary|a primary|the primary|your primary|the|your) rate[- ]limit",
+        r"|you have triggered an abuse detection mechanism|installation id [0-9]{1,20})\b"
+    )).ok()
+});
+
+#[derive(Clone, Copy)]
+enum Visibility {
+    Keep,
+    Redact,
+    Remove,
+}
+
+/// Find all secrets in the original text so overlapping matches cannot
+/// hide the prefix used to identify a credential.
+pub(super) fn scrub(text: &str, args: &[String], truncated: bool) -> String {
+    let (Some(urls), Some(credentials), Some(evidence)) =
+        (URLS.as_ref(), CREDENTIALS.as_ref(), LIMIT_EVIDENCE.as_ref())
+    else {
+        return String::new();
+    };
+    let mut visibility = vec![Visibility::Keep; text.len()];
+    mark_echoes(text, args, truncated, &mut visibility);
+    for found in evidence.find_iter(text) {
+        mark(&mut visibility, found.range(), Visibility::Keep);
+    }
+    for found in credentials.find_iter(text) {
+        mark(&mut visibility, found.range(), Visibility::Redact);
+    }
+    for found in urls.find_iter(text) {
+        mark_url(found, &mut visibility);
+    }
+    let mut output = String::with_capacity(text.len());
+    let mut redacting = false;
+    for (at, ch) in text.char_indices() {
+        match visibility.get(at) {
+            Some(Visibility::Keep) => {
+                output.push(ch);
+                redacting = false;
+            }
+            Some(Visibility::Redact) => {
+                if !redacting {
+                    output.push_str(REDACTED);
+                }
+                redacting = true;
+            }
+            Some(Visibility::Remove) | None => {}
+        }
+    }
+    output
+}
+
+fn mark(visibility: &mut [Visibility], range: std::ops::Range<usize>, state: Visibility) {
+    if let Some(bytes) = visibility.get_mut(range) {
+        bytes.fill(state);
+    }
+}
+
+fn mark_url(url: Match<'_>, visibility: &mut [Visibility]) {
+    let raw = url
+        .as_str()
+        .trim_end_matches([')', ']', '}', ',', ';', '.', '\'']);
+    let address = raw.split(['?', '#']).next().unwrap_or_default();
+    mark(
+        visibility,
+        url.start() + address.len()..url.start() + raw.len(),
+        Visibility::Remove,
+    );
+    let Some((scheme, after_scheme)) = address.split_once("//") else {
+        return;
+    };
+    if after_scheme.contains("://") {
+        mark(
+            visibility,
+            url.start()..url.start() + address.len(),
+            Visibility::Redact,
+        );
+        return;
+    }
+    let authority = after_scheme.split('/').next().unwrap_or_default();
+    if let Some(at) = authority.rfind('@') {
+        let start = url.start() + scheme.len() + 2;
+        mark(visibility, start..start + at + 1, Visibility::Remove);
+    }
+}
+
+/// When gh echoes a request parameter, a header value, or a query value
+/// supplied in argv, remove it even if it has no credential prefix.
+fn request_values(args: &[String]) -> impl Iterator<Item = &str> {
+    args.iter().enumerate().flat_map(|(index, arg)| {
+        let previous = index
+            .checked_sub(1)
+            .and_then(|at| args.get(at))
+            .map(String::as_str);
+        let supplied_text = matches!(
+            previous,
+            Some("--title" | "-t" | "--body" | "-b" | "--label" | "-l" | "--comment")
+        )
+        .then_some(arg.as_str());
+        let word = ["--raw-field=", "--field=", "--header="]
+            .into_iter()
+            .find_map(|flag| arg.strip_prefix(flag))
+            .unwrap_or(arg);
+        let assignment = word.split_once('=').map(|(_, value)| value);
+        let header = arg
+            .strip_prefix("--header=")
+            .or_else(|| arg.strip_prefix("-H").filter(|value| !value.is_empty()))
+            .or_else(|| matches!(previous, Some("-H" | "--header")).then_some(word))
+            .and_then(|header| header.split_once(':').map(|(_, value)| value.trim()));
+        let query = word.split_once('?').into_iter().flat_map(|(_, query)| {
+            query
+                .split('&')
+                .filter_map(|pair| pair.split_once('=').map(|(_, value)| value))
+        });
+        assignment
+            .into_iter()
+            .chain(header)
+            .chain(query)
+            .chain(supplied_text)
+            .filter(|value| !value.is_empty())
+    })
+}
+
+fn mark_echoes(text: &str, args: &[String], truncated: bool, visibility: &mut [Visibility]) {
+    for value in request_values(args) {
+        let clipped = if truncated {
+            clipped_echo(text, value)
+        } else {
+            None
+        };
+        let matches = text
+            .match_indices(value)
+            .map(|(start, _)| start..start + value.len());
+        for range in matches.chain(clipped.map(|start| start..text.len())) {
+            if value.len() >= 8 || Some(range.start) == clipped || !embedded_in_word(text, &range) {
+                mark(visibility, range, Visibility::Redact);
+            }
+        }
+    }
+}
+
+fn embedded_in_word(text: &str, range: &std::ops::Range<usize>) -> bool {
+    text.get(..range.start)
+        .and_then(|before| before.chars().next_back())
+        .is_some_and(char::is_alphanumeric)
+        || text
+            .get(range.end..)
+            .and_then(|after| after.chars().next())
+            .is_some_and(char::is_alphanumeric)
+}
+
+fn clipped_echo(text: &str, value: &str) -> Option<usize> {
+    let start = text.ceil_char_boundary(text.len().saturating_sub(value.len().saturating_sub(1)));
+    text.get(start..)?.char_indices().find_map(|(offset, _)| {
+        let start = start + offset;
+        let suffix = text.get(start..)?;
+        value.starts_with(suffix).then_some(start)
+    })
+}
+
+pub(super) fn graphql_rate_limited(error: &Value) -> bool {
+    ["/type", "/extensions/type", "/extensions/code"]
+        .iter()
+        .any(|path| error.pointer(path).and_then(Value::as_str) == Some("RATE_LIMITED"))
+}
+
+fn records_limit(error: &Value) -> bool {
+    graphql_rate_limited(error)
+        || error
+            .get("message")
+            .and_then(Value::as_str)
+            .is_some_and(|message| {
+                let message = message.to_ascii_lowercase();
+                message.contains("rate limit")
+                    || message.contains("rate-limit")
+                    || message.contains("abuse detection mechanism")
+            })
+}
+
+pub(super) fn body_fields(body: &Value, graphql: bool, args: &[String]) -> Option<String> {
+    let fields = if graphql {
+        let errors = body.get("errors")?.as_array()?;
+        let errors: Vec<_> = errors
+            .iter()
+            .filter(|error| graphql_rate_limited(error))
+            .chain(
+                errors
+                    .iter()
+                    .filter(|error| !graphql_rate_limited(error) && records_limit(error)),
+            )
+            .chain(errors.iter().filter(|error| !records_limit(error)))
+            .take(4)
+            .map(|error| select_text(error, &[("type", 64), ("message", 768)], args))
+            .filter(|error| !error.is_empty())
+            .collect();
+        serde_json::json!({"errors": errors})
+    } else {
+        let mut fields = select_text(
+            body,
+            &[
+                ("message", 2048),
+                ("documentation_url", 1024),
+                ("status", 64),
+            ],
+            args,
+        );
+        if let Some(status) = body.get("status").filter(|value| value.is_number()) {
+            let original = status.to_string();
+            let clean = scrub(&original, args, false);
+            let status = if clean == original {
+                status.clone()
+            } else {
+                Value::String(clean)
+            };
+            fields.insert("status".to_owned(), status);
+        }
+        Value::Object(fields)
+    };
+    serde_json::to_string(&fields)
+        .ok()
+        .filter(|text| text.len() <= DIAGNOSTIC_MAX)
+}
+
+fn select_text(body: &Value, fields: &[(&str, usize)], args: &[String]) -> Map<String, Value> {
+    fields
+        .iter()
+        .filter_map(|&(name, limit)| {
+            let text = scrub(body.get(name)?.as_str()?, args, false);
+            let mut escaped = 0;
+            let end = text
+                .char_indices()
+                .find_map(|(at, ch)| {
+                    escaped += match ch {
+                        '"' | '\\' | '\r' | '\n' | '\t' | '\u{8}' | '\u{c}' => 2,
+                        '\0'..='\u{1f}' => 6,
+                        _ => ch.len_utf8(),
+                    };
+                    (escaped > limit).then_some(at)
+                })
+                .unwrap_or(text.len());
+            Some((name.to_owned(), Value::String(text.get(..end)?.to_owned())))
+        })
+        .collect()
+}
