@@ -46,6 +46,25 @@ pub fn every(path: &Path) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+/// A directory's identity on this machine: its device and inode, which every
+/// spelling of it shares and a copy of it does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileId {
+    pub device: u64,
+    pub inode: u64,
+}
+
+impl FileId {
+    /// What `path` names, through symbolic links; `None` where it cannot be
+    /// read.
+    pub fn of(path: &Path) -> Option<Self> {
+        std::fs::metadata(path).ok().map(|found| Self {
+            device: found.dev(),
+            inode: found.ino(),
+        })
+    }
+}
+
 /// The spellings of `physical`, a path with no symbolic link in it, from this
 /// process's mount table; `physical` alone where the table cannot be read.
 fn spellings_of(physical: &Path) -> Vec<PathBuf> {
@@ -61,10 +80,71 @@ fn spellings_of(physical: &Path) -> Vec<PathBuf> {
     })
 }
 
+/// The mount points this process's mount table lists at or below `path`,
+/// other than that of the mount `path` is reached through: what a recursive
+/// removal of `path` would descend into, and so delete the files of another
+/// filesystem or of another directory bound there. A mount that a later
+/// mount hides is listed too: the table alone does not say which files lie
+/// under it.
+///
+/// Empty where the system keeps no mount table (`/proc` absent); `Err`
+/// where `path` cannot be resolved or the table cannot be read.
+pub fn mounts_within(path: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let physical = path.canonicalize()?;
+    match std::fs::read_to_string("/proc/self/mountinfo") {
+        Ok(table) => Ok(within(&physical, &table)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
+/// The mount points this process's mount table lists at, above or below
+/// `path` whose mounts no path reaches any more: each is covered by a mount
+/// made later at the same point or above it. A directory recorded under
+/// such a mount can be missing from `path` and still be on disk, out of
+/// this process's sight.
+///
+/// `path` need not exist: the part of it that does is resolved through
+/// symbolic links. Empty where the table cannot be read or does not say
+/// which mount covers which.
+pub fn covered_mounts(path: &Path) -> Vec<PathBuf> {
+    let Ok(table) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return Vec::new();
+    };
+    covered(&resolved_as_far_as_exists(path), &table)
+}
+
+/// `path` with its longest existing ancestor resolved through symbolic
+/// links and the rest of it appended as written.
+fn resolved_as_far_as_exists(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut existing = path;
+    loop {
+        if let Ok(resolved) = existing.canonicalize() {
+            return rest
+                .iter()
+                .rev()
+                .fold(resolved, |resolved, name| resolved.join(name));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                existing = parent;
+            }
+            _ => return path.to_owned(),
+        }
+    }
+}
+
 /// One line of a mount table (`/proc/<pid>/mountinfo`, proc(5)), as far as a
 /// spelling needs it.
 #[derive(Debug)]
 struct Mount {
+    /// The mount's own ID, unique within the table.
+    id: u64,
+    /// The ID of the mount it was mounted on: the one it covers at
+    /// [`Self::point`], which a later mount at the same point covers in turn.
+    parent: u64,
     /// The filesystem, as `major:minor`.
     device: String,
     /// The directory of the filesystem the mount shows.
@@ -82,7 +162,9 @@ struct Mount {
 /// fields] - type source super-options`; `None` for a line of another shape.
 fn parse(line: &str) -> Option<Mount> {
     let mut fields = line.split(' ');
-    let device = fields.nth(2)?;
+    let id = fields.next()?.parse().ok()?;
+    let parent = fields.next()?.parse().ok()?;
+    let device = fields.next()?;
     let root = unescape(fields.next()?);
     let point = unescape(fields.next()?);
     let mut after = fields.skip_while(|field| *field != "-").skip(3);
@@ -93,11 +175,86 @@ fn parse(line: &str) -> Option<Mount> {
         .find_map(|option| option.strip_prefix("subvol="))
         .map(str::to_owned);
     Some(Mount {
+        id,
+        parent,
         device: device.to_owned(),
         root,
         point,
         subvolume,
     })
+}
+
+/// The mount `path` is reached through, read from the tree of mounts the
+/// table records: from the namespace's root mount, into each mount made on
+/// it at a point on the way to `path`. Of two such mounts on one mount, the
+/// one with the shorter point covers the other's; a mount made on a mount
+/// at its very point covers that mount whole. `None` where the table holds
+/// no root mount (a table cut short, or one written by hand).
+///
+/// The longest point above `path` is not the answer: a mount made later at
+/// a point above it hides it, and the table still lists the hidden one.
+fn serving<'m>(mounts: &'m [Mount], path: &Path) -> Option<&'m Mount> {
+    let root = Path::new("/");
+    let mut current = mounts.iter().find(|mount| {
+        mount.point == root
+            && (mount.parent == mount.id || !mounts.iter().any(|other| other.id == mount.parent))
+    })?;
+    // A tree has no cycle, but a table written by hand can: each step goes
+    // one mount deeper, so no walk is longer than the table.
+    for _ in 0..mounts.len() {
+        let next = mounts
+            .iter()
+            .rev()
+            .filter(|mount| {
+                mount.parent == current.id
+                    && mount.id != current.id
+                    && path.starts_with(&mount.point)
+            })
+            .min_by_key(|mount| mount.point.components().count());
+        match next {
+            Some(next) => current = next,
+            None => break,
+        }
+    }
+    Some(current)
+}
+
+/// [`serving`], else, for a table that records no tree, the mount with the
+/// deepest point above `path`, the latest where mounts are stacked.
+fn holder_of<'m>(mounts: &'m [Mount], path: &Path) -> Option<&'m Mount> {
+    serving(mounts, path).or_else(|| {
+        mounts
+            .iter()
+            .filter(|mount| path.starts_with(&mount.point))
+            .max_by_key(|mount| mount.point.components().count())
+    })
+}
+
+/// The points of the mounts in `table` at or below `physical`, other than
+/// the one that serves `physical` itself ([`holder_of`]).
+fn within(physical: &Path, table: &str) -> Vec<PathBuf> {
+    let mounts: Vec<Mount> = table.lines().filter_map(parse).collect();
+    let reached_through = holder_of(&mounts, physical).map(|mount| mount.id);
+    mounts
+        .iter()
+        .filter(|mount| mount.point.starts_with(physical) && Some(mount.id) != reached_through)
+        .map(|mount| mount.point.clone())
+        .collect()
+}
+
+/// The points of the mounts in `table` at, above or below `path` that do
+/// not serve their own point ([`serving`]): each is covered whole by a later
+/// mount. Empty for a table that records no tree.
+fn covered(path: &Path, table: &str) -> Vec<PathBuf> {
+    let mounts: Vec<Mount> = table.lines().filter_map(parse).collect();
+    mounts
+        .iter()
+        .filter(|mount| path.starts_with(&mount.point) || mount.point.starts_with(path))
+        .filter(|mount| {
+            serving(&mounts, &mount.point).is_some_and(|serving| serving.id != mount.id)
+        })
+        .map(|mount| mount.point.clone())
+        .collect()
 }
 
 /// A mount table field with its octal escapes decoded: the kernel writes a
@@ -131,19 +288,17 @@ fn unescape(field: &str) -> PathBuf {
 /// confirms name the directory `physical` names, the canonical one first,
 /// `physical` among them.
 ///
-/// The mount `physical` is on is the one with the deepest mount point above
-/// it, the latest where mounts are stacked. Every mount of the same filesystem
-/// (and subvolume) whose root holds the directory shows it too, at its own
-/// point. The canonical spelling is read through the mount whose root is
-/// nearest the filesystem's, then the one with the shortest point, then the
-/// first in byte order. `same` guards each spelling against a mount hidden by
-/// a later one, which the table still lists.
+/// The mount `physical` is on is the one it is reached through ([`holder_of`]).
+/// Every mount of the same filesystem (and subvolume) whose root holds the
+/// directory shows it too, at its own point. The canonical spelling is read
+/// through the mount whose root is nearest the filesystem's, then the one
+/// with the shortest point, then the first in byte order. `same` guards each
+/// spelling against a mount hidden by a later one, which the table still
+/// lists.
 fn spelled(physical: &Path, table: &str, same: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
     let mounts: Vec<Mount> = table.lines().filter_map(parse).collect();
-    let Some((holder, below)) = mounts
-        .iter()
-        .filter_map(|mount| Some((mount, physical.strip_prefix(&mount.point).ok()?)))
-        .max_by_key(|(mount, _)| mount.point.components().count())
+    let Some((holder, below)) = holder_of(&mounts, physical)
+        .and_then(|mount| Some((mount, physical.strip_prefix(&mount.point).ok()?)))
     else {
         return vec![physical.to_owned()];
     };
@@ -309,6 +464,102 @@ mod tests {
                 PathBuf::from("/scratch/tool"),
                 PathBuf::from("/home/u/src/tool")
             ]
+        );
+    }
+
+    #[test]
+    fn a_mount_a_later_mount_hides_does_not_hold_the_path() {
+        // Given: a directory mounted at `/home/u/src/work`, then covered by
+        // the bind mount of the work disk's `/src` at `/home/u/src`; the
+        // table still lists the hidden mount, at the longer point
+        let table = "\
+1078 1077 0:263 / / rw,relatime - overlay overlay rw
+1101 1078 253:16 / /data rw,relatime - ext4 /dev/sdb1 rw
+1104 1078 253:16 /decoy /home/u/src/work rw,relatime - ext4 /dev/sdb1 rw
+1102 1078 253:16 /src /home/u/src rw,relatime - ext4 /dev/sdb1 rw
+";
+        let clone = Path::new("/home/u/src/work");
+
+        // When: the clone, which the covering bind shows, is spelled
+        let spellings = spelled(clone, table, &|candidate| {
+            candidate == Path::new("/data/src/work") || candidate == clone
+        });
+
+        // Then: it is read through the bind that serves it, not through the
+        // hidden mount at the longer point
+        assert_eq!(
+            spellings,
+            vec![PathBuf::from("/data/src/work"), clone.to_owned()]
+        );
+    }
+
+    #[test]
+    fn the_mounts_within_a_directory_are_those_at_or_below_it() {
+        // Given: a workspace on the work disk, a directory of another owner
+        // bound at `nested` inside it, a mount beside it, and the workspace's
+        // own disk mounted above it
+        let table = format!(
+            "{CONTAINER}1300 1101 253:16 /other /data/ws/feat-a/nested rw - ext4 /dev/sdb1 rw\n\
+             1301 1101 0:99 / /data/ws/feat-b rw - tmpfs tmpfs rw\n"
+        );
+
+        // When: the mounts within the workspace are listed
+        // Then: the one bound inside it is, and neither the disk it is
+        // reached through nor the mount beside it
+        assert_eq!(
+            within(Path::new("/data/ws/feat-a"), &table),
+            vec![PathBuf::from("/data/ws/feat-a/nested")]
+        );
+        assert_eq!(
+            within(Path::new("/data/ws/feat-c"), &table),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    #[test]
+    fn a_directory_that_is_its_own_mount_point_has_no_mount_within_it() {
+        // Given: a workspace bind-mounted at its own path, and a second
+        // mount stacked under the first at that point
+        let table = format!(
+            "{CONTAINER}1300 1101 253:16 /ws/feat-a /data/ws/feat-a rw - ext4 /dev/sdb1 rw\n"
+        );
+        let stacked = format!("{table}1301 1300 0:99 / /data/ws/feat-a rw - tmpfs tmpfs rw\n");
+
+        // When: the mounts within it are listed
+        // Then: the mount it is reached through is not one of them, but the
+        // one that mount now covers is
+        assert_eq!(
+            within(Path::new("/data/ws/feat-a"), &table),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(
+            within(Path::new("/data/ws/feat-a"), &stacked),
+            vec![PathBuf::from("/data/ws/feat-a")]
+        );
+    }
+
+    #[test]
+    fn a_mount_covered_whole_by_a_later_one_is_named_for_a_path_under_it() {
+        // Given: the workspace root bound at `/data/ws`, then another
+        // directory bound at the same point, over it
+        let table = format!(
+            "{CONTAINER}1300 1101 253:16 /ws /data/ws rw - ext4 /dev/sdb1 rw\n\
+             1301 1300 253:16 /empty /data/ws rw - ext4 /dev/sdb1 rw\n"
+        );
+
+        // When: the mounts covering a workspace path under it are listed
+        // Then: the covered bind is named, and nothing in the plain table
+        assert_eq!(
+            covered(Path::new("/data/ws/feat-a"), &table),
+            vec![PathBuf::from("/data/ws")]
+        );
+        assert_eq!(
+            covered(Path::new("/data/ws/feat-a"), CONTAINER),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(
+            covered(Path::new("/home/u/src/tool"), CONTAINER),
+            Vec::<PathBuf>::new()
         );
     }
 

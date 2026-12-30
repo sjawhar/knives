@@ -509,11 +509,10 @@ fn finish_through_a_symlinked_workspaces_directory_releases_only_to_the_claims_o
 }
 
 #[test]
-fn finish_leaves_the_directory_when_the_registration_could_not_be_forgotten() {
+fn finish_removes_the_directory_before_the_forget_and_a_retry_forgets_what_jj_would_not() {
     // Given: a started branch, and a `jj` whose `workspace forget` fails (a lock
-    // held elsewhere, a broken store). Removing the directory anyway leaves a
-    // registration nothing can rebuild: every later `start` dies on jj's
-    // "Workspace named … already exists", `--force` included.
+    // held elsewhere, a broken store). The registration goes only once the
+    // directory is gone, so a directory that cannot be removed keeps it.
     let lab = Lab::new();
     let (home, workspaces) = home_with_workspaces(&lab);
     assert!(start_gamma(&lab, &home).status.success());
@@ -550,22 +549,35 @@ fn finish_leaves_the_directory_when_the_registration_could_not_be_forgotten() {
     .output()
     .expect("run finish with a failing jj");
 
-    // Then: the claim is released, the failure is reported, and the directory
-    // stays so a retry can finish the job
+    // Then: the claim is released, the directory is removed, and the failed
+    // forget is reported: the registration stays, with no directory
     assert!(finished.status.success(), "{finished:?}");
     let stdout = String::from_utf8_lossy(&finished.stdout);
     assert!(
-        stdout.contains("not forgotten") && stdout.contains("left on disk"),
-        "finish did not report the failed forget and the retained directory: {stdout}"
+        stdout.contains("workspace feat-gamma not forgotten (") && stdout.contains(" removed;"),
+        "finish did not report the removal and the failed forget: {stdout}"
     );
-    assert!(
-        workspace.join(".jj").is_dir(),
-        "finish removed the directory of a registration it could not forget"
-    );
+    assert!(!workspace.exists(), "{stdout}");
     assert_eq!(
         workspaces_of(&lab.work),
         vec!["default".to_owned(), "feat-gamma".to_owned()]
     );
+
+    // When: finish runs again, with jj whole
+    let retried = knives(
+        &lab,
+        &home,
+        &["--text", "finish", "feat/gamma", "--repo", "demo"],
+    );
+
+    // Then: it forgets the registration the first finish could not
+    let stdout = String::from_utf8_lossy(&retried.stdout);
+    assert!(retried.status.success(), "{retried:?}");
+    assert!(
+        stdout.contains("workspace feat-gamma forgotten; no directory at"),
+        "{stdout}"
+    );
+    assert_eq!(workspaces_of(&lab.work), vec!["default".to_owned()]);
 }
 
 fn which_jj() -> PathBuf {
@@ -1442,4 +1454,499 @@ fn a_root_spelled_through_a_bind_mount_into_the_checkout_refuses_new_workspaces(
         String::from_utf8_lossy(&refused.stderr)
     );
     assert!(!inside.join("feat-delta").exists());
+}
+
+/// `knives finish feat/gamma --repo demo`, as text.
+#[cfg(target_os = "linux")]
+const FINISH_GAMMA: [&str; 5] = ["--text", "finish", "feat/gamma", "--repo", "demo"];
+
+/// `knives start feat/gamma --repo demo --why "port it"`, as text.
+#[cfg(target_os = "linux")]
+const START_GAMMA: [&str; 7] = [
+    "--text",
+    "start",
+    "feat/gamma",
+    "--repo",
+    "demo",
+    "--why",
+    "port it",
+];
+
+#[cfg(target_os = "linux")]
+impl BindMounted {
+    /// Workspaces rooted beside the mount point, at `<root>/home/old-root`:
+    /// jj's record of one, written through the mount, reads
+    /// `<root>/old-root/<name>` against the clone's own spelling, a directory
+    /// beside the lab's that nothing made.
+    fn with_workspaces_beside_the_mount_point() -> Self {
+        Self::build(|root, _| root.join("home").join("old-root"))
+    }
+
+    /// Where jj's record of a workspace at `workspace`, written through the
+    /// mount, lands when read against the clone's own spelling: the lab's
+    /// directory sits one level above the clone, where the mount point sits
+    /// two, so the record's walk up lands one level higher.
+    fn misread(&self, workspace: &Path) -> PathBuf {
+        let root = self.scan_home.parent().expect("root");
+        root.join(
+            workspace
+                .strip_prefix(&self.scan_home)
+                .expect("a workspace under the scan root"),
+        )
+    }
+
+    /// feat-gamma's workspace added at `workspace` by jj run in the clone as
+    /// the mount spells it, as a person or an older knives working through
+    /// `~/src` left one.
+    fn add_gamma_through_mount(&self, workspace: &Path) {
+        std::fs::create_dir_all(workspace.parent().expect("workspace parent"))
+            .expect("create workspaces root");
+        let added = self.jj_through_mount(
+            &self.through_mount(&self.lab.work),
+            &[
+                "workspace",
+                "add",
+                "--name",
+                "feat-gamma",
+                workspace.to_str().expect("utf-8 path"),
+            ],
+        );
+        assert!(added.status.success(), "{added:?}");
+    }
+
+    /// knives run by `owner` from the scan root, where `before` are mounted,
+    /// then the lab's directory at [`Self::mount_point`], then `after`.
+    fn knives_through_mounts(
+        &self,
+        owner: &str,
+        (before, after): (&[Mount<'_>], &[Mount<'_>]),
+        args: &[&str],
+    ) -> std::process::Output {
+        let knives = lab::knives_command(&self.scan_home, self.home.path(), &self.scan_home, args);
+        let mounts: Vec<Mount<'_>> = before
+            .iter()
+            .copied()
+            .chain([self.mount()])
+            .chain(after.iter().copied())
+            .collect();
+        bind_mount::run_mounted(
+            &mounts,
+            &knives,
+            Through {
+                owner: Some(owner),
+                directory: &self.scan_home,
+                sleeper: None,
+            },
+        )
+    }
+}
+
+/// Whether the state file in `home` holds a claim of `branch`.
+#[cfg(target_os = "linux")]
+fn claimed(home: &tempfile::TempDir, branch: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(home.path().join("state.json")) else {
+        return false;
+    };
+    let state: serde_json::Value = serde_json::from_str(&text).expect("the state file is JSON");
+    state["claims"]
+        .as_object()
+        .is_some_and(|claims| claims.values().any(|claim| claim["branch"] == branch))
+}
+
+/// The state file in `home` without what `start` recorded of its
+/// workspaces, as an older knives that recorded none left it.
+#[cfg(target_os = "linux")]
+fn drop_workspace_records(home: &tempfile::TempDir) {
+    let path = home.path().join("state.json");
+    let mut state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("read the state file"))
+            .expect("the state file is JSON");
+    state
+        .as_object_mut()
+        .expect("the state file is an object")
+        .remove("workspaces");
+    std::fs::write(&path, state.to_string()).expect("write the state file");
+}
+
+/// A separate copy of the workspace at `from`, put at `to`, that reads as
+/// `checkout`'s workspace of the same name wherever it sits: its pointer to
+/// the repository names the store by its absolute path. Returns a file only
+/// the copy holds.
+#[cfg(target_os = "linux")]
+fn copy_workspace(from: &Path, to: &Path, checkout: &Path) -> PathBuf {
+    std::fs::create_dir_all(to.parent().expect("copy parent")).expect("create the copy's parent");
+    let copied = std::process::Command::new("cp")
+        .arg("-a")
+        .arg(from)
+        .arg(to)
+        .status()
+        .expect("run cp");
+    assert!(copied.success(), "fixture: cp -a {} failed", from.display());
+    let store = checkout
+        .join(".jj/repo")
+        .canonicalize()
+        .expect("the checkout's store");
+    std::fs::write(to.join(".jj/repo"), store.as_os_str().as_encoded_bytes())
+        .expect("point the copy at the store");
+    let only = to.join("copy-only.txt");
+    std::fs::write(&only, "the copy's own\n").expect("mark the copy");
+    only
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn finish_through_a_bind_mount_removes_a_workspace_jj_recorded_through_it_under_an_earlier_root() {
+    // Given: feat-gamma's workspace added by jj through the bind mount under
+    // `<root>/home/old-root`, adopted by `start`, and the registry then moved
+    // to another root, so that only jj's record says where the workspace is
+    let mounted = BindMounted::with_workspaces_beside_the_mount_point();
+    let workspace = mounted.workspaces.join("feat-gamma");
+    mounted.add_gamma_through_mount(&workspace);
+    let started = mounted.knives_through_mount("ses_fff688", &START_GAMMA);
+    assert!(
+        String::from_utf8_lossy(&started.stdout).contains("adopted existing workspace"),
+        "{started:?}"
+    );
+    mounted.root_workspaces_at(&mounted.scan_home.join("new-root"));
+
+    // When: the owner finishes it through the mount
+    let finished = mounted.knives_through_mount("ses_fff688", &FINISH_GAMMA);
+
+    // Then: jj's record is read against the spelling that wrote it, and the
+    // workspace is removed, not looked for beside the lab's directory
+    let out = format!("{finished:?}");
+    assert!(finished.status.success(), "{out}");
+    assert!(
+        !workspace.exists(),
+        "finish left {}: {out}",
+        workspace.display()
+    );
+    assert_eq!(workspaces_of(&mounted.lab.work), vec!["default".to_owned()]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn finish_through_a_bind_mount_removes_the_workspace_start_opened_and_not_a_copy_of_it() {
+    // Given: the workspace of the case above, and a separate copy of it
+    // where jj's record lands when read against the clone's own spelling
+    let mounted = BindMounted::with_workspaces_beside_the_mount_point();
+    let workspace = mounted.workspaces.join("feat-gamma");
+    mounted.add_gamma_through_mount(&workspace);
+    let started = mounted.knives_through_mount("ses_fff688", &START_GAMMA);
+    assert!(started.status.success(), "{started:?}");
+    mounted.root_workspaces_at(&mounted.scan_home.join("new-root"));
+    let copy = mounted.misread(&workspace);
+    let copy_only = copy_workspace(&workspace, &copy, &mounted.lab.work);
+
+    // When: the owner finishes it through the mount
+    let finished = mounted.knives_through_mount("ses_fff688", &FINISH_GAMMA);
+
+    // Then: the directory start opened is the one removed; the copy and the
+    // file only it holds stay
+    let out = format!("{finished:?}");
+    assert!(finished.status.success(), "{out}");
+    assert!(
+        !workspace.exists(),
+        "finish left {}: {out}",
+        workspace.display()
+    );
+    assert!(copy_only.is_file(), "finish removed the copy: {out}");
+    assert_eq!(workspaces_of(&mounted.lab.work), vec!["default".to_owned()]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn finish_refuses_two_directories_jj_records_for_a_claim_that_names_neither() {
+    // Given: the workspace and its copy of the case above, under a claim
+    // whose state records no directory, as an older knives took it
+    let mounted = BindMounted::with_workspaces_beside_the_mount_point();
+    let workspace = mounted.workspaces.join("feat-gamma");
+    mounted.add_gamma_through_mount(&workspace);
+    let started = mounted.knives_through_mount("ses_fff688", &START_GAMMA);
+    assert!(started.status.success(), "{started:?}");
+    mounted.root_workspaces_at(&mounted.scan_home.join("new-root"));
+    let copy = mounted.misread(&workspace);
+    let copy_only = copy_workspace(&workspace, &copy, &mounted.lab.work);
+    drop_workspace_records(&mounted.home);
+
+    // When: the owner finishes it through the mount
+    let refused = mounted.knives_through_mount("ses_fff688", &FINISH_GAMMA);
+
+    // Then: nothing says which directory is the claim's: finish names both
+    // and changes nothing, the claim and the registration included
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(3), "{refused:?}");
+    for directory in [&workspace, &copy] {
+        assert!(
+            stderr.contains(&directory.display().to_string()),
+            "the refusal does not name {}: {stderr}",
+            directory.display()
+        );
+        assert!(
+            directory.join(".jj").is_dir(),
+            "{} was removed",
+            directory.display()
+        );
+    }
+    assert!(copy_only.is_file(), "{stderr}");
+    assert!(
+        claimed(&mounted.home, "feat/gamma"),
+        "the claim was released"
+    );
+    assert_eq!(
+        workspaces_of(&mounted.lab.work),
+        vec!["default".to_owned(), "feat-gamma".to_owned()]
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn finish_refuses_a_copy_put_in_place_of_the_workspace_start_opened() {
+    // Given: feat/gamma started, then its directory replaced by a copy of
+    // it at the same path
+    let lab = Lab::new();
+    let (home, workspaces) = home_with_workspaces(&lab);
+    assert!(start_gamma(&lab, &home).status.success());
+    let workspace = workspaces.join("feat-gamma");
+    let aside = workspaces.join("feat-gamma.copy");
+    let copy_only = copy_workspace(&workspace, &aside, &lab.work);
+    std::fs::remove_dir_all(&workspace).expect("remove the workspace start opened");
+    std::fs::rename(&aside, &workspace).expect("put the copy in its place");
+    let copy_only = workspace.join(copy_only.file_name().expect("file name"));
+
+    // When: the owner finishes the branch
+    let refused = knives(&lab, &home, &FINISH_GAMMA);
+
+    // Then: the copy is not the directory start opened: finish says so,
+    // names the path, and changes nothing
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(3), "{refused:?}");
+    assert!(
+        stderr.contains("a copy of it, or one made since")
+            && stderr.contains(&workspace.display().to_string()),
+        "{stderr}"
+    );
+    assert!(copy_only.is_file(), "{stderr}");
+    assert!(claimed(&home, "feat/gamma"), "the claim was released");
+    assert_eq!(
+        workspaces_of(&lab.work),
+        vec!["default".to_owned(), "feat-gamma".to_owned()]
+    );
+
+    // When: the owner takes the copy as the workspace with `start`, then
+    // finishes again
+    assert!(start_gamma(&lab, &home).status.success());
+    let finished = knives(&lab, &home, &FINISH_GAMMA);
+
+    // Then: the copy is the workspace now, and finish removes it
+    assert!(finished.status.success(), "{finished:?}");
+    assert!(!workspace.exists(), "{finished:?}");
+    assert_eq!(workspaces_of(&lab.work), vec!["default".to_owned()]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn finish_refuses_to_remove_a_workspace_that_holds_another_owners_workspace_bound_in_it() {
+    // Given: feat/gamma and feat/delta started by two owners, and feat/delta's
+    // workspace bound at an ignored `nested` directory inside feat-gamma's,
+    // in the namespace where the lab's directory is mounted
+    let mounted = BindMounted::new();
+    assert!(start_gamma(&mounted.lab, &mounted.home).status.success());
+    let delta_started = lab::knives_command(
+        &mounted.lab.work,
+        mounted.home.path(),
+        mounted.lab.temp_path(),
+        &[
+            "--text",
+            "start",
+            "feat/delta",
+            "--repo",
+            "demo",
+            "--why",
+            "theirs",
+        ],
+    )
+    .env("KNIVES_OWNER", "ses_aaa111")
+    .output()
+    .expect("start feat/delta");
+    assert!(delta_started.status.success(), "{delta_started:?}");
+    let gamma = mounted.workspaces.join("feat-gamma");
+    let delta = mounted.workspaces.join("feat-delta");
+    let theirs = delta.join("theirs.txt");
+    std::fs::write(&theirs, "feat/delta's work\n").expect("write feat/delta's work");
+    let nested = gamma.join("nested");
+    std::fs::create_dir(&nested).expect("create the mount point");
+    std::fs::write(gamma.join(".gitignore"), "nested/\n").expect("ignore the mount point");
+
+    // When: feat/gamma's owner finishes it through the mounts
+    let refused = mounted.knives_through_mounts(
+        "ses_fff688",
+        (
+            &[],
+            &[Mount {
+                source: &delta,
+                mount_point: &nested,
+            }],
+        ),
+        &FINISH_GAMMA,
+    );
+
+    // Then: finish names the mount and removes nothing: feat/delta's files,
+    // feat-gamma's directory, both registrations and the claim stay
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(3), "{refused:?}");
+    assert!(
+        stderr.contains("holds a mount at") && stderr.contains(&nested.display().to_string()),
+        "{stderr}"
+    );
+    assert!(theirs.is_file(), "feat/delta's work was deleted: {stderr}");
+    assert!(delta.join(".jj/repo").is_file(), "{stderr}");
+    assert!(gamma.join(".jj").is_dir(), "{stderr}");
+    assert!(
+        claimed(&mounted.home, "feat/gamma"),
+        "the claim was released"
+    );
+    assert_eq!(
+        workspaces_of(&mounted.lab.work),
+        vec![
+            "default".to_owned(),
+            "feat-delta".to_owned(),
+            "feat-gamma".to_owned()
+        ]
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn finish_through_a_bind_mount_over_a_mount_at_the_clone_removes_the_workspace() {
+    // Given: feat/gamma started from the clone's own spelling, the registry
+    // then moved to another root, and, in the namespace, a directory mounted
+    // at `<root>/home/src/work` before the lab's directory is mounted over
+    // `<root>/home/src`: the mount table still lists the hidden mount, at
+    // the longer point
+    let mounted = BindMounted::new();
+    assert!(start_gamma(&mounted.lab, &mounted.home).status.success());
+    let workspace = mounted.workspaces.join("feat-gamma");
+    let hidden_point = mounted.mount_point.join("work");
+    std::fs::create_dir(&hidden_point).expect("create the hidden mount point");
+    let hidden = tempfile::tempdir().expect("create the hidden directory");
+    mounted.root_workspaces_at(&mounted.scan_home.join("new-root"));
+
+    // When: the owner finishes it through the mounts
+    let finished = mounted.knives_through_mounts(
+        "ses_fff688",
+        (
+            &[Mount {
+                source: hidden.path(),
+                mount_point: &hidden_point,
+            }],
+            &[],
+        ),
+        &FINISH_GAMMA,
+    );
+
+    // Then: the clone is read through the mount that serves it, and the
+    // workspace is removed
+    let out = format!("{finished:?}");
+    assert!(finished.status.success(), "{out}");
+    assert!(
+        !workspace.exists(),
+        "finish left {}: {out}",
+        workspace.display()
+    );
+    assert_eq!(workspaces_of(&mounted.lab.work), vec!["default".to_owned()]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn finish_keeps_the_registration_of_a_workspace_a_covering_mount_hides() {
+    // Given: feat/gamma started from the clone's own spelling, and, in the
+    // namespace, the workspaces' parent mounted on itself and then covered
+    // by an empty directory mounted at the same point
+    let mounted = BindMounted::new();
+    assert!(start_gamma(&mounted.lab, &mounted.home).status.success());
+    let workspace = mounted.workspaces.join("feat-gamma");
+    let parent = mounted
+        .workspaces
+        .parent()
+        .expect("workspaces parent")
+        .to_owned();
+    let empty = tempfile::tempdir().expect("create the covering directory");
+
+    // When: the owner finishes it through the mounts
+    let refused = mounted.knives_through_mounts(
+        "ses_fff688",
+        (
+            &[],
+            &[
+                Mount {
+                    source: &parent,
+                    mount_point: &parent,
+                },
+                Mount {
+                    source: empty.path(),
+                    mount_point: &parent,
+                },
+            ],
+        ),
+        &FINISH_GAMMA,
+    );
+
+    // Then: the workspace cannot be reached, so it is not forgotten: finish
+    // names the covered mount and changes nothing
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(3), "{refused:?}");
+    assert!(
+        stderr.contains("covered by a later mount")
+            && stderr.contains(&parent.display().to_string()),
+        "{stderr}"
+    );
+    assert!(workspace.join(".jj").is_dir(), "{stderr}");
+    assert!(
+        claimed(&mounted.home, "feat/gamma"),
+        "the claim was released"
+    );
+    assert_eq!(
+        workspaces_of(&mounted.lab.work),
+        vec!["default".to_owned(), "feat-gamma".to_owned()]
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn finish_keeps_the_registration_while_the_workspace_directory_remains() {
+    // Given: feat/gamma started from the clone's own spelling, and, in the
+    // namespace, its workspace mounted on itself: the directory is the mount
+    // it is reached through, and the kernel refuses to remove a mount point
+    let mounted = BindMounted::new();
+    assert!(start_gamma(&mounted.lab, &mounted.home).status.success());
+    let workspace = mounted.workspaces.join("feat-gamma");
+
+    // When: the owner finishes it through the mounts
+    let finished = mounted.knives_through_mounts(
+        "ses_fff688",
+        (
+            &[],
+            &[Mount {
+                source: &workspace,
+                mount_point: &workspace,
+            }],
+        ),
+        &FINISH_GAMMA,
+    );
+
+    // Then: the directory is still there after its removal, so its
+    // registration is kept and the exit says the finish is not done
+    let stdout = String::from_utf8_lossy(&finished.stdout);
+    assert_eq!(finished.status.code(), Some(3), "{finished:?}");
+    assert!(
+        stdout.contains("not forgotten (its directory is still there")
+            && stdout.contains("could not be removed"),
+        "{stdout}"
+    );
+    assert!(workspace.is_dir(), "{stdout}");
+    assert_eq!(
+        workspaces_of(&mounted.lab.work),
+        vec!["default".to_owned(), "feat-gamma".to_owned()]
+    );
 }

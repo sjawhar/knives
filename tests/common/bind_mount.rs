@@ -56,14 +56,30 @@ impl Mount<'_> {
     /// in a user and mount namespace of its own where [`Self::source`] is
     /// mounted at [`Self::mount_point`].
     pub fn run(&self, command: &Command, through: Through<'_>) -> Output {
-        const SCRIPT: &str = r#"
-mount --bind "$1" "$2" || exit 125
-shift 2
+        run_mounted(&[*self], command, through)
+    }
+}
+
+/// `command`'s program, arguments and environment, run as `through` says in
+/// a user and mount namespace of its own where each of `mounts` is made, in
+/// order: a later mount at or above an earlier one's point covers it, as a
+/// container's mounts stack.
+pub fn run_mounted(mounts: &[Mount<'_>], command: &Command, through: Through<'_>) -> Output {
+    const SCRIPT: &str = r#"
+while [ "$1" != -- ]; do
+    mount --bind "$1" "$2" || exit 125
+    shift 2
+done
+shift
 sleeper=
 if [ -n "$KNIVES_TEST_SLEEP_IN" ]; then
     (cd "$KNIVES_TEST_SLEEP_IN" && exec sleep 120) &
     sleeper=$!
-    until [ "$(cat "/proc/$sleeper/comm" 2>/dev/null)" = sleep ]; do :; done
+    until [ "$(cat "/proc/$sleeper/comm" 2>/dev/null)" = sleep ]; do
+        case "$(cut -d' ' -f3 "/proc/$sleeper/stat" 2>/dev/null)" in
+            Z | '') exit 125 ;;
+        esac
+    done
 fi
 cd "$KNIVES_TEST_RUN_IN" || exit 125
 if [ -n "$KNIVES_TEST_OWNER" ]; then
@@ -75,39 +91,41 @@ status=$?
 [ -z "$sleeper" ] || kill "$sleeper"
 exit "$status"
 "#;
-        let mut outer = Command::new("unshare");
-        outer
-            .args([
-                "--user",
-                "--map-root-user",
-                "--mount",
-                "--",
-                "sh",
-                "-c",
-                SCRIPT,
-            ])
-            .arg("sh")
-            .arg(self.source)
-            .arg(self.mount_point)
-            .arg(command.get_program())
-            .args(command.get_args())
-            .env("KNIVES_TEST_RUN_IN", through.directory)
-            .env(
-                "KNIVES_TEST_SLEEP_IN",
-                through.sleeper.unwrap_or_else(|| Path::new("")),
-            )
-            .env("KNIVES_TEST_OWNER", through.owner.unwrap_or_default());
-        if let Some(directory) = command.get_current_dir() {
-            outer.current_dir(directory);
-        }
-        for (name, value) in command.get_envs() {
-            match value {
-                Some(value) => outer.env(name, value),
-                None => outer.env_remove(name),
-            };
-        }
-        outer.output().expect("run through the mount")
+    let mut outer = Command::new("unshare");
+    outer
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--",
+            "sh",
+            "-c",
+            SCRIPT,
+        ])
+        .arg("sh");
+    for mount in mounts {
+        outer.arg(mount.source).arg(mount.mount_point);
     }
+    outer
+        .arg("--")
+        .arg(command.get_program())
+        .args(command.get_args())
+        .env("KNIVES_TEST_RUN_IN", through.directory)
+        .env(
+            "KNIVES_TEST_SLEEP_IN",
+            through.sleeper.unwrap_or_else(|| Path::new("")),
+        )
+        .env("KNIVES_TEST_OWNER", through.owner.unwrap_or_default());
+    if let Some(directory) = command.get_current_dir() {
+        outer.current_dir(directory);
+    }
+    for (name, value) in command.get_envs() {
+        match value {
+            Some(value) => outer.env(name, value),
+            None => outer.env_remove(name),
+        };
+    }
+    outer.output().expect("run through the mounts")
 }
 
 /// Refuses to run a bind-mount test where this machine cannot make the mount,

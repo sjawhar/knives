@@ -9866,8 +9866,50 @@ pub fn registered_workspace_path(repo: &Path, name: &str) -> Result<Option<PathB
     recorded_workspace_path(repo, name)
 }
 
+/// Every directory jj's record of workspace `name` of `repo` names, while
+/// the repository still has a workspace of that name: the record read
+/// against each path the mount table shows the checkout at
+/// ([`crate::spelling::every`]), `repo` as given first among them where the
+/// table shows no other. Empty when it has none, or recorded no path for it.
+///
+/// jj stores the path relative to `.jj/repo` as spelled by the process that
+/// added the workspace, and a bind mount gives the checkout two spellings
+/// whose `..` are different directories: a record written through
+/// `~/src/x`, a bind mount of `/data/src/x`, names `~/worktrees/a` read from
+/// the first and `/data/worktrees/a` read from the second. Only the
+/// directory that is there says which spelling wrote it.
+pub fn registered_workspace_paths(repo: &Path, name: &str) -> Result<Vec<PathBuf>, JjError> {
+    let registered = Repo::open(repo)?
+        .workspaces()?
+        .iter()
+        .any(|(workspace, _)| workspace.as_str() == name);
+    if !registered {
+        return Ok(Vec::new());
+    }
+    recorded_workspace_paths(repo, name)
+}
+
+/// [`recorded_workspace_path`] read against each spelling of `repo`
+/// ([`registered_workspace_paths`]), each directory once.
+fn recorded_workspace_paths(repo: &Path, name: &str) -> Result<Vec<PathBuf>, JjError> {
+    let mut spellings = crate::spelling::every(repo);
+    if !spellings.iter().any(|spelling| spelling == repo) {
+        spellings.push(repo.to_owned());
+    }
+    let mut recorded = Vec::new();
+    for spelling in spellings {
+        if let Some(path) = recorded_workspace_path(&spelling, name)?
+            && !recorded.contains(&path)
+        {
+            recorded.push(path);
+        }
+    }
+    Ok(recorded)
+}
+
 /// Where jj recorded workspace `name` of `repo`, or `None` when that is
-/// `destination` itself.
+/// `destination` itself, read against any spelling of `repo`
+/// ([`registered_workspace_paths`]).
 ///
 /// Paths compare through symbolic links above them. Errs when jj recorded no
 /// path for the name (a workspace made before jj recorded them).
@@ -9880,11 +9922,18 @@ pub fn workspace_recorded_elsewhere(
     name: &str,
     destination: &Path,
 ) -> Result<Option<PathBuf>, JjError> {
-    let recorded = recorded_workspace_path(repo, name)?.ok_or_else(|| JjError::Open {
-        path: repo.join(".jj/repo").display().to_string(),
-        detail: format!("Workspace has no recorded path: {name}"),
-    })?;
-    Ok((comparable_path(&recorded) != comparable_path(destination)).then_some(recorded))
+    let recorded = recorded_workspace_paths(repo, name)?;
+    let Some(first) = recorded.first() else {
+        return Err(JjError::Open {
+            path: repo.join(".jj/repo").display().to_string(),
+            detail: format!("Workspace has no recorded path: {name}"),
+        });
+    };
+    let destination = comparable_path(destination);
+    Ok((!recorded
+        .iter()
+        .any(|path| comparable_path(path) == destination))
+    .then(|| first.clone()))
 }
 
 /// `path` with `.` and `..` components resolved as written, without touching

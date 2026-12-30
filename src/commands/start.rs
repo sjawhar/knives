@@ -33,8 +33,8 @@ use crate::ids::{
 use crate::jj::{
     MAX_ACTIVITY_OPS, Repo, StaleRegistration, WorkspaceIdentity, add_workspace, fetch_all,
     forget_workspace, is_workspace_named, path_occupant, registered_workspace_path,
-    remove_finished_worktree, remove_prunable_worktree, repo_immutable_heads,
-    set_repo_immutable_heads, user_immutable_heads, workspace_identity,
+    registered_workspace_paths, remove_finished_worktree, remove_prunable_worktree,
+    repo_immutable_heads, set_repo_immutable_heads, user_immutable_heads, workspace_identity,
     workspace_recorded_elsewhere,
 };
 use crate::ledger::{
@@ -46,7 +46,7 @@ use crate::ledger_sweep::{self, ClaimOutcome, LedgerFailure, NotApplied, SharedF
 use crate::liveness::Taken;
 use crate::release_model::newest_release;
 use crate::seen;
-use crate::store::{BranchLock, Claim, ForkLock, Store, default_state_path};
+use crate::store::{BranchLock, Claim, ForkLock, Store, WorkspaceStamp, default_state_path};
 
 /// Where `start` creates a new workspace for a branch: under the entry's
 /// workspace root, named for the branch with slashes flattened.
@@ -77,22 +77,57 @@ pub fn workspace_path(fork: &Fork<'_>, branch: &BranchName) -> PathBuf {
 }
 
 /// The recorded path of `checkout`'s registered workspace `workspace`, else
-/// `fallback`. One exception: with nothing at the recorded path and this very
-/// workspace at `fallback`, it was moved there by hand, and `fallback` is where
-/// it is. A symbolic link at the recorded path counts as something there: what
-/// it is gets judged there.
+/// `fallback`. jj's record names one directory read through each spelling
+/// of the checkout ([`registered_workspace_paths`]), and the one that holds
+/// this workspace is where it is; where none does, the first that holds
+/// anything is judged there. One exception: with nothing at any recorded path
+/// and this very workspace at `fallback`, it was moved there by hand, and
+/// `fallback` is where it is. A symbolic link at the recorded path counts as
+/// something there: what it is gets judged there.
 fn locate_workspace(checkout: &Path, workspace: &str, fallback: PathBuf) -> PathBuf {
-    let Some(recorded) = registered_workspace_path(checkout, workspace)
-        .ok()
-        .flatten()
-    else {
+    let recorded = registered_workspace_paths(checkout, workspace).unwrap_or_default();
+    let Some(first) = recorded.first() else {
         return fallback;
     };
-    let vanished = std::fs::symlink_metadata(&recorded).is_err();
-    if vanished && is_workspace_named(&fallback, checkout, &WorkspaceName::new(workspace)) {
+    let name = WorkspaceName::new(workspace);
+    if let Some(found) = recorded
+        .iter()
+        .find(|path| is_workspace_named(path, checkout, &name))
+        .or_else(|| {
+            recorded
+                .iter()
+                .find(|path| std::fs::symlink_metadata(path).is_ok())
+        })
+    {
+        return found.clone();
+    }
+    if is_workspace_named(&fallback, checkout, &name) {
         return fallback;
     }
-    recorded
+    first.clone()
+}
+
+/// The distinct directories jj's record of this branch's workspace names
+/// through the checkout's spellings ([`registered_workspace_paths`]) that
+/// hold this checkout's workspace of that name: one where the record is
+/// whole, two where a separate copy of the workspace sits where one
+/// spelling reads the record. Directories are told apart by device and
+/// inode, so one directory reached through two spellings counts once.
+pub fn recorded_workspaces(fork: &Fork<'_>, branch: &BranchName) -> Vec<PathBuf> {
+    let checkout = &fork.checkout.path;
+    let name = WorkspaceName::new(workspace_for(branch.as_str()));
+    let mut seen = Vec::new();
+    let mut found = Vec::new();
+    for path in registered_workspace_paths(checkout, name.as_str()).unwrap_or_default() {
+        let Some(id) = crate::spelling::FileId::of(&path) else {
+            continue;
+        };
+        if !seen.contains(&id) && is_workspace_named(&path, checkout, &name) {
+            seen.push(id);
+            found.push(path);
+        }
+    }
+    found
 }
 
 /// Whether the current directory is inside this branch's workspace.
@@ -240,6 +275,7 @@ pub fn run(
         bound,
     };
     if let Some(exit) = start_on_ledger(&request, &mut store)? {
+        stamp_if_opened(exit, &mut store, fork, branch);
         return Ok(exit);
     }
     let cwd = std::env::current_dir()?;
@@ -299,20 +335,54 @@ pub fn run(
         .as_ref()
         .map(|claim| seen::last_seen(claim, &activity, &observations));
 
-    if forced {
+    let exit = if forced {
         let (previous, last_seen) = claim_context(held.as_ref(), claim_seen)?;
-        return force_claim(&mut context, previous, last_seen);
-    }
-
-    match decision {
-        ClaimDecision::Resume { possession } => {
-            resume_claim(&mut context, held.as_ref(), claim_seen, possession)
+        force_claim(&mut context, previous, last_seen)?
+    } else {
+        match decision {
+            ClaimDecision::Resume { possession } => {
+                resume_claim(&mut context, held.as_ref(), claim_seen, possession)?
+            }
+            ClaimDecision::Take => take_claim(&mut context)?,
+            // Both returned above, before the repository was opened.
+            ClaimDecision::RefuseAnonymous | ClaimDecision::RefuseHeld => {
+                return Err(anyhow::anyhow!(
+                    "a refused claim reached the paths that open the repository"
+                ));
+            }
         }
-        ClaimDecision::Take => take_claim(&mut context),
-        // Both returned above, before the repository was opened.
-        ClaimDecision::RefuseAnonymous | ClaimDecision::RefuseHeld => Err(anyhow::anyhow!(
-            "a refused claim reached the paths that open the repository"
-        )),
+    };
+    stamp_if_opened(exit, &mut store, fork, branch);
+    Ok(exit)
+}
+
+/// Records, once `start` has opened this branch's workspace (`exit` is
+/// [`Exit::Ok`]), which directory that is, by device and inode
+/// ([`WorkspaceStamp`]): `finish` removes that directory and no other, not a
+/// copy of it that jj's record reads as the workspace from another spelling
+/// of the checkout. A workspace that is not at its path any more clears what
+/// an earlier `start` recorded. A record that cannot be saved is said on
+/// stderr and changes no exit: the claim and the workspace are in place, and
+/// a `finish` with no record falls back to jj's alone.
+fn stamp_if_opened(exit: Exit, store: &mut Store, fork: &Fork<'_>, branch: &BranchName) {
+    if exit != Exit::Ok {
+        return;
+    }
+    let directory = workspace_path(fork, branch);
+    let name = WorkspaceName::new(workspace_for(branch.as_str()));
+    let stamp = is_workspace_named(&directory, &fork.checkout.path, &name)
+        .then(|| WorkspaceStamp::of(&directory))
+        .flatten();
+    store.stamp_workspace(
+        &BranchTarget::new(fork.upstream.clone(), branch.clone()),
+        stamp,
+    );
+    if let Err(error) = store.save() {
+        eprintln!(
+            "{}/{branch}: could not record which directory its workspace is: {}",
+            fork.name,
+            problem_human_text(&error.to_string())
+        );
     }
 }
 
