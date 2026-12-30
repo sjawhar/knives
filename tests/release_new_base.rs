@@ -815,3 +815,342 @@ fn a_new_base_record_still_refuses_a_file_that_no_member_explains() {
     assert!(out.contains("invented.txt"), "{out}");
     assert_eq!(entries(&home).len(), before, "{out}");
 }
+
+/// What [`unrecorded_tail_lab`] built.
+struct TailLab {
+    lab: Lab,
+    home: tempfile::TempDir,
+    /// The first cut, the old chain's one record, published.
+    w0: CommitId,
+    /// `feat/alpha`, W0's member, on the old upstream base.
+    alpha: CommitId,
+    /// `feat/beta`, on the old upstream base, which W1 merges.
+    beta: CommitId,
+    /// The release published by hand on W0 that merges `feat/beta`, which
+    /// no event records: the old chain's newest release.
+    w1: CommitId,
+    /// `feat/line`, the member on the new upstream base.
+    line: CommitId,
+    /// The published merge of W1 and `feat/line`.
+    published: CommitId,
+    /// The upstream commit the published merge stands on.
+    new_base: CommitId,
+    /// The upstream commit W0 and W1 stand on.
+    old_base: CommitId,
+}
+
+/// The tag that marks W1 a published release of `integration`.
+const W1_TAG: &str = "v1.0.0-int.1";
+
+/// W0, the first cut of `feat/alpha`, published; then W1, a merge of W0 and
+/// `feat/beta` published by hand, which no event records, with the tag
+/// [`W1_TAG`] where `tagged`; then upstream moves on; `feat/line`, a branch
+/// on the upstream trunk's new commit; then `integration` published by hand
+/// as a merge of W1 and `feat/line` that leaves `feat/alpha` and
+/// `feat/beta` behind, with `edit` run on the merge. So the old chain's
+/// newest release is published and never recorded, and the release on the
+/// new base is a fast-forward of it.
+fn unrecorded_tail_lab(tagged: bool, edit: impl FnOnce(&std::path::Path)) -> TailLab {
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        first.status.success(),
+        "fixture: first cut: {}",
+        both(&first)
+    );
+    let alpha = commit_at(&lab, "feat/alpha");
+    let w0 = publish(&lab);
+    lab.branch("feat/beta", "beta.txt", "beta one\n");
+    let beta = commit_at(&lab, "feat/beta");
+    let w1 = compose(&lab, &["integration", "feat/beta"], |_| {});
+    assert_eq!(publish(&lab), w1, "fixture: W1 is published");
+    if tagged {
+        lab.jj_work(["tag", "set", W1_TAG, "-r", w1.as_str()]);
+    }
+    let old_base = commit_at(&lab, "main@upstream");
+    lab.advance_upstream("upstream moved on\n");
+    let new_base = commit_at(&lab, "main@upstream");
+    assert_ne!(old_base, new_base, "fixture: upstream moved");
+    let line = commit_on(&lab, "feat/line", "main@upstream", "line.txt");
+    compose(&lab, &["integration", "feat/line"], |work| {
+        std::fs::remove_file(work.join("alpha.txt")).expect("leave alpha.txt behind");
+        std::fs::remove_file(work.join("beta.txt")).expect("leave beta.txt behind");
+        edit(work);
+    });
+    let published = publish(&lab);
+    TailLab {
+        lab,
+        home,
+        w0,
+        alpha,
+        beta,
+        w1,
+        line,
+        published,
+        new_base,
+        old_base,
+    }
+}
+
+#[test]
+fn a_new_base_record_ends_an_old_chain_whose_newest_release_was_never_recorded() {
+    // Given: the old chain's newest release W1 is published (a tag names
+    // it) and no event records it, and the release on the new base is a
+    // fast-forward of W1 that leaves every old member behind.
+    let fixture = unrecorded_tail_lab(true, |_| {});
+    let before = entries(&fixture.home);
+
+    // When: the cut runs with `--new-base`.
+    let recorded = cut_on_a_new_base(&fixture.lab, &fixture.home);
+
+    // Then: it records the published commit. The event names the new base,
+    // the reason, the proof, the old chain's last record W0, and W1 as the
+    // release the old chain ends at, which no event records. W1 is the
+    // release's carrier, `feat/line` its one member, and no old member is a
+    // member of it or named lost. Every earlier entry stands as it was. The
+    // exit is the one any cut has beside a finding: the plan, read before
+    // the record, knows no new base and no record of W1, so it names W1 as
+    // a parent stacked on a merge, as it names the line of
+    // `a_new_base_record_reads_the_base_of_a_line_that_merged_an_older_branch`.
+    let out = both(&recorded);
+    assert_eq!(recorded.status.code(), Some(1), "{out}");
+    let now = entries(&fixture.home);
+    assert_eq!(now.len(), before.len() + 1, "{out}");
+    assert_eq!(now[..before.len()], before[..], "the old chain stands");
+    let event = newest_event(&fixture.home);
+    let text = &event.text;
+    assert!(
+        text.contains(&format!(
+            "starts a new upstream base at {}",
+            fixture.new_base.as_str()
+        )),
+        "{text}"
+    );
+    assert!(text.contains(WHY) && text.contains(PROOF), "{text}");
+    assert!(
+        text.contains("the old chain's last record is integration")
+            && text.contains(fixture.w0.short())
+            && text.contains(fixture.old_base.short()),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "the old chain ends at {}, which no event records",
+            fixture.w1.short()
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("; lost:"), "{text}");
+    assert!(records_carrier(&event, &fixture.w1), "{event:?}");
+    assert!(records_member(&event, &fixture.line), "{event:?}");
+    for old in [&fixture.w1, &fixture.alpha, &fixture.beta] {
+        assert!(!records_member(&event, old), "{old:?}: {event:?}");
+    }
+    assert_eq!(
+        event.evidence.first().map(String::as_str),
+        Some(fixture.published.as_str()),
+        "{event:?}"
+    );
+    assert!(
+        out.contains(&format!("the old chain ends at {}", fixture.w1.short())),
+        "the line names the end too: {out}"
+    );
+}
+
+#[test]
+fn a_new_base_record_over_an_old_release_nothing_publishes_is_refused() {
+    // Given: the same lab, where nothing publishes W1: no tag names it and
+    // no `record: published` note names it, so it is no release of the
+    // old chain, only a merge on the old base.
+    let fixture = unrecorded_tail_lab(false, |_| {});
+    let before = entries(&fixture.home).len();
+
+    // When: the cut runs with `--new-base`.
+    let refused = cut_on_a_new_base(&fixture.lab, &fixture.home);
+
+    // Then: it is refused, naming W1, and writes nothing.
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains("refusing to cut integration --new-base"),
+        "{out}"
+    );
+    assert!(out.contains(fixture.w1.short()), "{out}");
+    assert!(out.contains("no tag names it"), "{out}");
+    assert_eq!(entries(&fixture.home).len(), before, "{out}");
+}
+
+#[test]
+fn an_ordinary_cut_over_an_old_release_no_event_records_is_still_refused() {
+    // Given: the published fast-forward of W1, which no event records.
+    let fixture = unrecorded_tail_lab(true, |_| {});
+    let before = entries(&fixture.home).len();
+
+    // When: an ordinary cut runs, with no new-base flag.
+    let refused = knives_release(&fixture.lab, &fixture.home, &["cut"]);
+
+    // Then: it is refused and writes nothing: only the record of a new
+    // base ends the old chain without its records.
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert_eq!(entries(&fixture.home).len(), before, "{out}");
+}
+
+#[test]
+fn a_new_base_record_over_an_unrecorded_old_release_needs_its_proof_link() {
+    // Given: the published fast-forward of W1, which no event records.
+    let fixture = unrecorded_tail_lab(true, |_| {});
+    let before = entries(&fixture.home).len();
+
+    // When and then: the reason without the proof link, the link without
+    // the reason, and an empty link are usage errors that write nothing.
+    for args in [
+        vec!["cut", "--new-base", WHY],
+        vec!["cut", "--new-base-proof", PROOF],
+        vec!["cut", "--new-base", WHY, "--new-base-proof", ""],
+    ] {
+        let refused = knives_release(&fixture.lab, &fixture.home, &args);
+        let out = both(&refused);
+        assert_eq!(refused.status.code(), Some(2), "{args:?}: {out}");
+        assert_eq!(entries(&fixture.home).len(), before, "{args:?}: {out}");
+    }
+}
+
+#[test]
+fn a_new_base_record_over_an_unrecorded_old_release_still_refuses_a_file_no_member_explains() {
+    // Given: the published fast-forward of W1 holds a file that no parent
+    // and no upstream commit has.
+    let fixture = unrecorded_tail_lab(true, |work| {
+        std::fs::write(work.join("invented.txt"), "nobody wrote this\n")
+            .expect("a file no parent holds");
+    });
+    let before = entries(&fixture.home).len();
+
+    // When: the cut runs with `--new-base`.
+    let refused = cut_on_a_new_base(&fixture.lab, &fixture.home);
+
+    // Then: it is refused, naming the file, and writes nothing.
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(out.contains("invented.txt"), "{out}");
+    assert_eq!(entries(&fixture.home).len(), before, "{out}");
+}
+
+#[test]
+fn a_new_base_record_over_an_unrecorded_old_release_still_refuses_a_member_on_the_old_base() {
+    // Given: W1, published and unrecorded; then a release that merges W1,
+    // `feat/line` on the new base and `feat/gamma`, a branch still on the
+    // old base, and leaves every old member behind.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha one\nalpha two\n");
+    let home = fixed_home(&lab);
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        first.status.success(),
+        "fixture: first cut: {}",
+        both(&first)
+    );
+    publish(&lab);
+    lab.branch("feat/beta", "beta.txt", "beta one\n");
+    let w1 = compose(&lab, &["integration", "feat/beta"], |_| {});
+    assert_eq!(publish(&lab), w1, "fixture: W1 is published");
+    lab.jj_work(["tag", "set", W1_TAG, "-r", w1.as_str()]);
+    lab.branch("feat/gamma", "gamma.txt", "gamma one\n");
+    let gamma = commit_at(&lab, "feat/gamma");
+    let old_base = commit_at(&lab, "main@upstream");
+    lab.advance_upstream("upstream moved on\n");
+    commit_on(&lab, "feat/line", "main@upstream", "line.txt");
+    compose(&lab, &["integration", "feat/line", "feat/gamma"], |work| {
+        std::fs::remove_file(work.join("alpha.txt")).expect("leave alpha.txt behind");
+        std::fs::remove_file(work.join("beta.txt")).expect("leave beta.txt behind");
+    });
+    publish(&lab);
+    let before = entries(&home).len();
+
+    // When: the cut runs with `--new-base`.
+    let refused = cut_on_a_new_base(&lab, &home);
+
+    // Then: it is refused, naming `feat/gamma` and the old base, and
+    // writes nothing: ending the old chain moves no member onto the new
+    // base.
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains("member(s) no higher than the old base"),
+        "{out}"
+    );
+    assert!(out.contains(gamma.short()), "{out}");
+    assert!(out.contains(old_base.short()), "{out}");
+    assert_eq!(entries(&home).len(), before, "{out}");
+}
+
+#[test]
+fn a_cut_after_a_record_that_ended_an_unrecorded_old_release_carries_the_new_members() {
+    // Given: the record of the new base over W1, which no event records;
+    // then a published merge on it that adds `feat/next` and keeps every
+    // line.
+    let fixture = unrecorded_tail_lab(true, |_| {});
+    let recorded = cut_on_a_new_base(&fixture.lab, &fixture.home);
+    assert_eq!(
+        recorded.status.code(),
+        Some(1),
+        "fixture: the new-base record: {}",
+        both(&recorded)
+    );
+    let next = commit_on(&fixture.lab, "feat/next", "main@upstream", "next.txt");
+    compose(&fixture.lab, &["integration", "feat/next"], |_| {});
+    publish(&fixture.lab);
+    let before = entries(&fixture.home).len();
+
+    // When: an ordinary cut runs.
+    let cut = knives_release(&fixture.lab, &fixture.home, &["cut"]);
+
+    // Then: it records the release, with `feat/next` as its member and
+    // `feat/line` still held; neither W1 nor an old member returns.
+    let out = both(&cut);
+    assert_eq!(cut.status.code(), Some(0), "{out}");
+    assert_eq!(entries(&fixture.home).len(), before + 1, "{out}");
+    let event = newest_event(&fixture.home);
+    assert!(records_member(&event, &next), "{event:?}");
+    assert!(
+        event.text.contains(fixture.line.short()),
+        "the new chain's first member is still held: {}",
+        event.text
+    );
+    for old in [&fixture.w1, &fixture.alpha, &fixture.beta] {
+        assert!(!records_member(&event, old), "{old:?}: {event:?}");
+    }
+}
+
+#[test]
+fn a_cut_after_a_record_that_ended_an_unrecorded_old_release_still_refuses_a_lost_line() {
+    // Given: the same record, then a published merge on it that adds
+    // `feat/next` and loses `line two`, a line of `feat/line`.
+    let fixture = unrecorded_tail_lab(true, |_| {});
+    let recorded = cut_on_a_new_base(&fixture.lab, &fixture.home);
+    assert_eq!(
+        recorded.status.code(),
+        Some(1),
+        "fixture: the new-base record: {}",
+        both(&recorded)
+    );
+    commit_on(&fixture.lab, "feat/next", "main@upstream", "next.txt");
+    compose(&fixture.lab, &["integration", "feat/next"], |work| {
+        std::fs::write(work.join("line.txt"), "feat/line one\n").expect("lose line two");
+    });
+    publish(&fixture.lab);
+    let before = entries(&fixture.home).len();
+
+    // When: an ordinary cut runs.
+    let refused = knives_release(&fixture.lab, &fixture.home, &["cut"]);
+
+    // Then: it is refused, naming the new member's lost line, and writes
+    // nothing.
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(out.contains("line.txt"), "{out}");
+    assert!(out.contains(fixture.line.short()), "{out}");
+    assert_eq!(entries(&fixture.home).len(), before, "{out}");
+}
