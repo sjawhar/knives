@@ -1118,22 +1118,28 @@ pub enum ReleaseAction {
         /// against. That write is an earlier recorded write, or a release
         /// of the old chain published after the newest one that no event
         /// records: a parent that holds the newest recorded write (a
-        /// descendant, the same change, or a descendant of a standing
-        /// rewrite of it), that the upstream trunk does not hold, and that a
+        /// descendant, the same change, a descendant of a standing rewrite
+        /// of it, or a descendant of a commit of its change apart from the
+        /// upstream trunk, as a release made on a rewrite of it in another
+        /// clone is), that the upstream trunk does not hold, and that a
         /// `record: published` note of the branch names by its full commit
         /// id (`knives notch <branch> -m "record: published ..." --evidence
         /// <full commit id>`). A tag is not enough: it names no branch. Nor
         /// is a prefix of the id, which may name another commit, or a note
         /// whose word after `record:` is not `published` (`record:
-        /// published?` states nothing). The record reads such a parent as
-        /// the old chain's end, a carrier and no member, and names it, so
-        /// no release published after the last record needs a record of
-        /// its own first; where the release merges the last record too,
-        /// the drift is read from the end. A parent that holds the newest
-        /// recorded write and that no such note names is refused, naming
-        /// it, unless it holds that write only through the upstream
+        /// published?` and `record: published ? no` state nothing). The
+        /// record reads such a parent as the old chain's end, a carrier and
+        /// no member, and names it, so no release published after the last
+        /// record needs a record of its own first. Where the release merges
+        /// other earlier writes too, the drift is read from the end that
+        /// holds every one of them: each is a Git ancestor of that end, or
+        /// a rewrite of it that changed only its metadata is. Where no end
+        /// holds them all, the record is refused, naming the ends and the
+        /// earlier writes. A parent that holds the newest recorded write
+        /// apart from the upstream trunk's history and that no such note
+        /// names is refused, naming it; one that holds it only through the
         /// trunk's history, as a branch made on a trunk that merged the
-        /// release does: that is a member, as on every cut. A
+        /// release does, is a member, as on every cut. A
         /// carrier is no member, so a release whose own members all stand
         /// on the new base, merged onto the old record, passes: knives
         /// cannot tell that from a line rebuilt on the new base, and the

@@ -311,21 +311,27 @@ pub fn published_release(
 pub struct PublishedNotes<'l>(Vec<&'l Entry>);
 
 /// Whether a note's text states a publication: `record:`, then the word
-/// `published`, ended by the end of the text or by a character that is no
-/// letter, digit, `_`, `-` or `?`, as in `record: published v1.2 at …`,
-/// `record: published. Cut …` or `record: published! Release …`.
-/// `record: published? no, …` asks and states nothing, and neither does
-/// `record: publishedx` or `record: published-candidate`, another word; the
-/// words after `published` are the writer's.
+/// `published`, as in `record: published v1.2 at …`,
+/// `record: published. Cut …`, `record: published! Release …` or
+/// `record: published- Release …`. The word ends at the end of the text or
+/// at a character that joins no word to it: one that is no letter, digit or
+/// `_`, and no `-` that a letter, digit or `_` follows. So
+/// `record: publishedx` and `record: published-candidate` are other words,
+/// and state nothing. A question states nothing either, asked at once or
+/// after a space: `record: published? no, …`,
+/// `record: published ? No, …`. The words after `published` are the
+/// writer's.
 fn states_publication(text: &str) -> bool {
+    let joins = |next: Option<char>| next.is_some_and(|next| next.is_alphanumeric() || next == '_');
     text.trim_start()
         .strip_prefix("record:")
         .and_then(|rest| rest.trim_start().strip_prefix("published"))
         .is_some_and(|after| {
-            after
-                .chars()
-                .next()
-                .is_none_or(|next| !(next.is_alphanumeric() || matches!(next, '_' | '-' | '?')))
+            let mut chars = after.chars();
+            let next = chars.next();
+            let joined = joins(next) || (next == Some('-') && joins(chars.next()));
+            let asks = after.trim_start().starts_with('?');
+            !(joined || asks)
         })
 }
 
