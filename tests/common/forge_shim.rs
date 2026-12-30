@@ -173,7 +173,7 @@ struct ShimAnswers<'a> {
 fn snapshot_gh_script(answers: &ShimAnswers<'_>) -> String {
     format!(
         "#!/bin/sh\ncase \" $* \" in\n\
-         *\" repo view \"*) cat \"{}\" ;;\n\
+         *\" --jq .data.repository --include \"*) printf 'HTTP/2 200 OK\\nContent-Type: application/json\\r\\n\\r\\n'; cat \"{}\" ;;\n\
          *\" pr list \"*) cat \"{}\" ;;\n\
          *\" api graphql \"*)\n\
            case \"$*\" in\n\
@@ -344,7 +344,6 @@ pub fn install_repository_requiring_gh(shim: &Path, pulls: &str, log: &Path) {
              named=\n\
              previous=\n\
              case \"$1 $2\" in\n\
-             \"repo view\") case \"$3\" in ''|-*) ;; *) named=yes ;; esac ;;\n\
              \"api graphql\")\n\
                for argument in \"$@\"; do\n\
                  case \"$previous $argument\" in \"-f owner=\"?*|\"-F owner=\"?*) named=yes ;; esac\n\
@@ -391,12 +390,11 @@ pub struct Repository<'a> {
 
 /// Install a fake `gh` that answers each of `repositories` apart, as a forge
 /// does, matching a repository's name whatever its letter case, as GitHub
-/// does: `repo view <owner>/<name>` gives that repository's identity, `pr
-/// list -R <owner>/<name>` its pull requests, and a by-number facts query
-/// (`api graphql -f owner=… -f name=…`) the pull requests it asks about of
-/// the repository its `owner` and `name` fields name, a number that
-/// repository does not have, or the query does not ask about, being absent
-/// from the reply. The head owner is read over REST, as src/forge/github.rs
+/// does: the GraphQL query for `nameWithOwner id` gives that repository's
+/// identity, `pr list -R <owner>/<name>` gives its pull requests, and a
+/// by-number GraphQL query gives the pull requests it asks about, leaving
+/// missing pull requests absent from the reply.
+/// The head owner is read over REST, as src/forge/github.rs
 /// reads it: `api repos/<owner>/<name>/pulls?…&page=1` gives every pull
 /// request's head owner, a later page is empty, and `api
 /// repos/<owner>/<name>/pulls/<n>` gives one, or the forge's 404 for a
@@ -473,18 +471,19 @@ pub fn install_repository_gh_failing(
                previous=$argument\n\
              done\n\
              case \"$1 $2\" in\n\
-             \"repo view\")\n\
-               case \"$(printf '%s' \"$3\" | tr 'A-Z' 'a-z')\" in\n\
-             {views}\
-               esac\n\
-               echo \"GraphQL: Could not resolve to a Repository with the name '$3'.\" >&2\n\
-               exit 1 ;;\n\
              \"pr list\")\n\
                case \"$(printf '%s' \"$4\" | tr 'A-Z' 'a-z')\" in\n\
              {lists}\
                esac\n\
                echo '[]'; exit 0 ;;\n\
              \"api graphql\")\n\
+               case \" $* \" in *\" --jq .data.repository --include \"*)\n\
+                 case \"$(printf '%s/%s' \"$owner\" \"$name\" | tr 'A-Z' 'a-z')\" in\n\
+                   {views}\
+                 esac\n\
+                 echo \"GraphQL: Could not resolve to a Repository with the name '$owner/$name'.\" >&2\n\
+                 exit 1 ;;\n\
+               esac\n\
                case \"$(printf '%s %s' \"$owner\" \"$name\" | tr 'A-Z' 'a-z')\" in\n\
              {facts}\
                esac\n\

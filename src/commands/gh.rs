@@ -14,6 +14,7 @@ use std::process::{Command, Stdio};
 
 use crate::ledger::{inline_human_text, problem_human_text};
 
+mod api_response;
 mod call_log;
 
 const DEFAULT_HOST: &str = "github.com";
@@ -145,11 +146,18 @@ fn run_gh(args: &[String], call: &call_log::Call) -> anyhow::Result<i32> {
         None
     };
     let renew = renew.as_deref();
-
-    let Some((subcommand, _)) = pr_subcommand(args) else {
-        gh.args(args);
+    let capture = call.records().then(|| api_capture(args)).flatten();
+    let Some((subcommand, _)) = capture.is_none().then(|| pr_subcommand(args)).flatten() else {
+        if matches!(capture, Some(ApiCapture::AddInclude)) {
+            gh.args(["api", "--include"]).args(args.iter().skip(1));
+        } else {
+            gh.args(args);
+        }
         return Ok(match checkout_guess {
-            Some(target) => gh_exit_code_naming_a_guessed_route(&mut gh, &target, &cwd, call),
+            Some(target) => {
+                gh_exit_code_naming_a_guessed_route(&mut gh, (&target, &cwd), call, capture)
+            }
+            None if capture.is_some() => run_with_stderr(&mut gh, call, capture).0,
             None => gh_exit_code(&mut gh, renew, Some(call)),
         });
     };
@@ -331,6 +339,62 @@ fn api_endpoint(args: &[String]) -> Option<&str> {
     None
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ApiCapture {
+    AddInclude,
+    KeepInclude,
+}
+
+/// Adding `--include` to a single, noninteractive API call leaves its body
+/// format alone. It changes REST pagination and piped output changes gh's
+/// terminal behaviour, so those calls keep their original streams.
+fn api_capture(args: &[String]) -> Option<ApiCapture> {
+    use std::io::IsTerminal as _;
+    if api_endpoint(args).is_none()
+        || std::io::stdout().is_terminal()
+        || ["GH_FORCE_TTY", "CLICOLOR_FORCE"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+    {
+        return None;
+    }
+    let mut capture = ApiCapture::AddInclude;
+    let mut flags = before_terminator(args).iter().skip(1);
+    while let Some(argument) = flags.next() {
+        if argument.starts_with("-i=") {
+            return None;
+        }
+        // `-i` can precede a shorthand that takes a value, as in `-iq .`.
+        if argument.starts_with("-i") {
+            capture = ApiCapture::KeepInclude;
+        }
+        if leaves_value_to_next(API_VALUE_FLAGS, argument) {
+            flags.next();
+            continue;
+        }
+        match argument.as_str() {
+            "-i" | "--include" | "--include=true" => capture = ApiCapture::KeepInclude,
+            "--paginate=false" | "--slurp=false" | "--silent=false" | "--verbose=false" => {}
+            flag => {
+                let name = flag.split_once('=').map_or(flag, |(name, _)| name);
+                if matches!(
+                    name,
+                    "--include"
+                        | "--paginate"
+                        | "--slurp"
+                        | "--silent"
+                        | "--verbose"
+                        | "-h"
+                        | "--help"
+                ) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(capture)
+}
+
 /// What gh writes when GitHub finds no node for a GraphQL node id, as
 /// `gh: Could not resolve to a node with the global id of '<id>'.`
 fn is_unresolved_node(text: &[u8]) -> bool {
@@ -338,10 +402,10 @@ fn is_unresolved_node(text: &[u8]) -> bool {
     text.contains("Could not resolve to ") && text.contains("with the global id")
 }
 
-/// The most of one stderr line kept to read it ([`is_unresolved_node`],
-/// [`call_log::Call::saw_stderr_line`]): gh's lines are short, and a longer
-/// line is neither answer.
-const STDERR_LINE_KEPT: usize = 4096;
+/// Keep the beginning of the line for the message and the end for a status
+/// that gh appends after it.
+const STDERR_LINE_KEPT: usize = api_response::BODY_MAX;
+const STDERR_STATUS_KEPT: usize = 512;
 
 /// Copies gh's `stderr` through to ours, each piece as it arrives, so a prompt
 /// without a newline shows at once, and reads each line of it: `call`'s record
@@ -352,10 +416,11 @@ fn relay_stderr(mut stderr: std::process::ChildStderr, call: &call_log::Call) ->
     use std::io::Write as _;
     let mut buffer = [0_u8; 8192];
     let mut line = Vec::new();
+    let mut suffix = Vec::new();
     let mut unresolved = false;
-    let mut read_line = |text: &[u8]| {
+    let mut read_line = |text: &[u8], end: &[u8]| {
         unresolved = unresolved || is_unresolved_node(text);
-        call.saw_stderr_line(text);
+        call.saw_stderr_line(text, end);
     };
     loop {
         let read = match stderr.read(&mut buffer) {
@@ -366,15 +431,22 @@ fn relay_stderr(mut stderr: std::process::ChildStderr, call: &call_log::Call) ->
         };
         let chunk = buffer.get(..read).unwrap_or_default();
         let _ = std::io::stderr().write_all(chunk);
-        line.extend_from_slice(chunk);
-        while let Some(end) = line.iter().position(|byte| *byte == b'\n') {
-            read_line(line.get(..end).unwrap_or_default());
-            line.drain(..=end);
+        for part in chunk.split_inclusive(|byte| *byte == b'\n') {
+            let complete = part.ends_with(b"\n");
+            let text = part.strip_suffix(b"\n").unwrap_or(part);
+            let kept = text.len().min(STDERR_LINE_KEPT - line.len());
+            line.extend_from_slice(text.get(..kept).unwrap_or_default());
+            suffix.extend_from_slice(text);
+            suffix.drain(..suffix.len().saturating_sub(STDERR_STATUS_KEPT));
+            if complete {
+                read_line(&line, &suffix);
+                line.clear();
+                suffix.clear();
+            }
         }
-        line.drain(..line.len().saturating_sub(STDERR_LINE_KEPT));
     }
     if !line.is_empty() {
-        read_line(&line);
+        read_line(&line, &suffix);
     }
     unresolved
 }
@@ -395,22 +467,12 @@ fn relay_stderr(mut stderr: std::process::ChildStderr, call: &call_log::Call) ->
 /// wrote it, and knives rewrites none of it; its stdout is the caller's own.
 fn gh_exit_code_naming_a_guessed_route(
     gh: &mut Command,
-    target: &str,
-    cwd: &Path,
+    (target, cwd): (&str, &Path),
     call: &call_log::Call,
+    capture: Option<ApiCapture>,
 ) -> i32 {
     use std::io::Write as _;
-    gh.stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::piped());
-    let Ok(mut child) = gh.spawn() else {
-        return gh_not_found();
-    };
-    let unresolved = child
-        .stderr
-        .take()
-        .is_some_and(|stderr| relay_stderr(stderr, call));
-    let code = child.wait().map_or_else(|_| gh_not_found(), exit_code);
+    let (code, unresolved) = run_with_stderr(gh, call, capture);
     if code != 0 && unresolved {
         let owner = credential_path(target)
             .and_then(|path| path.split('/').next())
@@ -424,6 +486,34 @@ fn gh_exit_code_naming_a_guessed_route(
         );
     }
     code
+}
+
+fn run_with_stderr(
+    gh: &mut Command,
+    call: &call_log::Call,
+    capture: Option<ApiCapture>,
+) -> (i32, bool) {
+    gh.stdin(Stdio::inherit()).stderr(Stdio::piped());
+    if capture.is_some() {
+        gh.stdout(Stdio::piped());
+    }
+    let Ok(mut child) = gh.spawn() else {
+        return (gh_not_found(), false);
+    };
+    let stderr = child.stderr.take();
+    let unresolved = if let Some((stdout, capture)) = child.stdout.take().zip(capture) {
+        std::thread::scope(|scope| {
+            let relay = stderr.map(|stream| scope.spawn(move || relay_stderr(stream, call)));
+            api_response::relay(stdout, matches!(capture, ApiCapture::KeepInclude), call);
+            relay.is_some_and(|relay| relay.join().unwrap_or(false))
+        })
+    } else {
+        stderr.is_some_and(|stream| relay_stderr(stream, call))
+    };
+    (
+        child.wait().map_or_else(|_| gh_not_found(), exit_code),
+        unresolved,
+    )
 }
 
 /// What names a repository for this command when nothing routed it, or None for
@@ -859,6 +949,47 @@ pub(crate) fn reentry_shim() -> Option<PathBuf> {
     }
     let first = first_executable_gh(|_| true)?;
     (shim_marker(&first) == Some(true)).then_some(first)
+}
+
+/// The shim owns the receipt when configured. Otherwise the forge already
+/// has both streams and can record the response itself.
+#[derive(Debug)]
+pub(crate) struct ForgeReceipt {
+    api: bool,
+    direct: Option<call_log::Call>,
+}
+
+impl ForgeReceipt {
+    pub(crate) fn start(args: &[&str]) -> Self {
+        let direct = call_log::agent_context()
+            && first_executable_gh(|_| true).is_some_and(|gh| shim_marker(&gh) == Some(false));
+        Self {
+            api: matches!(args, ["api", ..]),
+            direct: direct.then(|| call_log::Call::start_direct(args)),
+        }
+    }
+
+    pub(crate) fn finish(self, output: &mut std::process::Output) {
+        let head = self
+            .api
+            .then(|| api_response::strip_head(&mut output.stdout))
+            .flatten();
+        if let Some(call) = self.direct {
+            for line in output.stderr.split(|byte| *byte == b'\n') {
+                let end = line.len().min(STDERR_LINE_KEPT);
+                let tail = line.len().saturating_sub(STDERR_STATUS_KEPT);
+                call.saw_stderr_line(
+                    line.get(..end).unwrap_or_default(),
+                    line.get(tail..).unwrap_or_default(),
+                );
+            }
+            if let Some(head) = head {
+                let end = output.stdout.len().min(api_response::BODY_MAX);
+                call.saw_response(head, output.stdout.get(..end).unwrap_or_default());
+            }
+            call.finish(exit_code(output.status));
+        }
+    }
 }
 
 /// The first executable regular file named `gh` on PATH that `accept` takes.

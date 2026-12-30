@@ -574,6 +574,36 @@ const REFUSALS: &[(&[&str], &str, &str, Option<u16>)] = &[
         Some(403),
     ),
     (
+        &["run", "list", "-R", "acme/widgets"],
+        "could not get workflows: HTTP 403: You have exceeded a secondary rate limit. (https://api.github.com/repos/acme/widgets/actions/workflows)\n",
+        "secondary",
+        Some(403),
+    ),
+    (
+        &["pr", "create", "-R", "acme/widgets"],
+        "pull request create failed: HTTP 403: You have exceeded a secondary rate limit. (https://api.github.com/graphql)\n",
+        "secondary",
+        Some(403),
+    ),
+    (
+        &["pr", "ready", "1", "-R", "acme/widgets"],
+        "API call failed: HTTP 403: API rate limit exceeded for installation ID 170684165. (https://api.github.com/graphql)\n",
+        "primary",
+        Some(403),
+    ),
+    (
+        &["pr", "create", "-R", "acme/widgets"],
+        "error checking for existing pull request: GraphQL: API rate limit already exceeded for installation ID 170684165.\n",
+        "graphql",
+        None,
+    ),
+    (
+        &["pr", "ready", "1", "-R", "acme/widgets"],
+        "API call failed: GraphQL: API rate limit already exceeded for installation ID 170684165.\n",
+        "graphql",
+        None,
+    ),
+    (
         &["api", "repos/acme/widgets"],
         "gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. If you reach out to GitHub Support for help, please include the request ID 0000:1111:2222:3333:4444. (HTTP 403)\n",
         "secondary",
@@ -636,6 +666,189 @@ fn refused_call(root: &Path, args: &[&str], log: &Path, stderr: &str) -> Output 
     command.output().expect("run knives gh")
 }
 
+/// Classify from the stored response alone. An old stderr-based marker cannot
+/// establish which budget refused the command.
+fn response_limit(receipt: &serde_json::Value) -> Option<&'static str> {
+    let headers = receipt["rate_limit_headers"].as_object()?;
+    let status = receipt["http_status"].as_u64()?;
+    let body: serde_json::Value = serde_json::from_str(receipt["response_body"].as_str()?).ok()?;
+    match status {
+        403 if headers.contains_key("retry-after") => Some("secondary"),
+        403 if !headers.is_empty()
+            && body["message"].as_str()?.contains("secondary rate limit") =>
+        {
+            Some("secondary")
+        }
+        403 if headers.get("x-ratelimit-remaining")?.as_str()? == "0" => Some("primary"),
+        200 if headers.get("x-ratelimit-resource")?.as_str()? == "graphql"
+            && body["errors"]
+                .as_array()?
+                .iter()
+                .any(|error| error["type"] == "RATE_LIMITED") =>
+        {
+            Some("graphql")
+        }
+        _ => None,
+    }
+}
+
+struct ApiRefusal<'a> {
+    status: u16,
+    body: &'a str,
+    stderr: &'a str,
+}
+
+fn api_refusal_receipt(
+    args: &[&str],
+    ApiRefusal {
+        status,
+        body,
+        stderr,
+    }: ApiRefusal<'_>,
+    headers: &serde_json::Value,
+) -> serde_json::Value {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let root = scratch.path();
+    let log = root.join("calls");
+    let mut command = knives_gh_command(
+        root,
+        args,
+        &[("KNIVES_GH_CALL_LOG_DIR", &log)],
+        &[("OMP_SESSION_ID", SESSION)],
+    );
+    let mut head = format!(
+        "HTTP/2 {status} {}\nContent-Type: application/json\r\nContent-Length: {}\r\nSet-Cookie: not-for-the-receipt\r\n",
+        if status == 200 { "OK" } else { "Forbidden" },
+        body.len(),
+    );
+    for (name, value) in headers.as_object().expect("header map") {
+        use std::fmt::Write as _;
+        write!(
+            head,
+            "{name}: {}\r\n",
+            value.as_str().expect("header value")
+        )
+        .expect("format header line");
+    }
+    head.push_str("\r\n");
+    fs::write(root.join("head"), &head).expect("write HTTP response head");
+    fs::write(root.join("body"), body).expect("write HTTP response body");
+    fs::write(root.join("refusal"), stderr).expect("write gh error");
+    fs::write(
+        root.join("gh"),
+        "#!/bin/sh\nfor arg do\n  case \"$arg\" in --include|-iq) cat head ;; esac\ndone\ncat body\ncat refusal >&2\nexit 1\n",
+    )
+    .expect("write gh response fixture");
+
+    let output = command.output().expect("run knives gh");
+    assert_eq!(output.status.code(), Some(1), "{args:?}");
+    assert_eq!(output.stderr, stderr.as_bytes(), "{args:?}");
+    let expected_stdout = if args.contains(&"--include") || args.contains(&"-iq") {
+        format!("{head}{body}")
+    } else {
+        body.to_owned()
+    };
+    assert_eq!(output.stdout, expected_stdout.as_bytes(), "{args:?}");
+    let mut found = records(&log);
+    assert_eq!(found.len(), 1, "{found:?}");
+    found.pop().expect("one stored receipt").1
+}
+
+#[test]
+fn refused_responses_can_be_classified_after_reading_the_receipt() {
+    let mut unknown = Vec::new();
+    for (args, class, status, stderr, body, resource, remaining, retry) in [
+        (
+            &["api", "repos/acme/widgets"][..],
+            "primary",
+            403,
+            "gh: API rate limit exceeded for installation ID 170684165. (HTTP 403)\n",
+            r#"{"message":"API rate limit exceeded for installation ID 170684165."}"#,
+            "core",
+            "0",
+            None,
+        ),
+        (
+            &["api", "repos/acme/widgets", "--include", "--paginate=false"][..],
+            "secondary",
+            403,
+            "gh: You have exceeded a secondary rate limit. (HTTP 403)\n",
+            r#"{"message":"You have exceeded a secondary rate limit."}"#,
+            "core",
+            "9271",
+            Some("60"),
+        ),
+        (
+            &["api", "-iq", ".", "repos/acme/widgets"][..],
+            "secondary",
+            403,
+            "gh: You have exceeded a secondary rate limit. (HTTP 403)\n",
+            r#"{"message":"You have exceeded a secondary rate limit."}"#,
+            "core",
+            "0",
+            None,
+        ),
+        (
+            &[
+                "api",
+                "graphql",
+                "-f",
+                "query={repository(owner:\"acme\",name:\"widgets\"){id}}",
+            ][..],
+            "graphql",
+            200,
+            "gh: API rate limit already exceeded for installation ID 170684165.\n",
+            r#"{"data":null,"errors":[{"type":"RATE_LIMITED","message":"API rate limit already exceeded for installation ID 170684165."}]}"#,
+            "graphql",
+            "0",
+            None,
+        ),
+    ] {
+        let body = if class == "secondary" {
+            format!("{body}{}", " ".repeat(5000))
+        } else {
+            body.to_owned()
+        };
+        let mut headers = serde_json::json!({
+            "x-ratelimit-limit": "15000",
+            "x-ratelimit-remaining": remaining,
+            "x-ratelimit-used": if remaining == "0" { "15000" } else { "5729" },
+            "x-ratelimit-reset": "1798592400",
+            "x-ratelimit-resource": resource,
+        });
+        if let Some(retry) = retry {
+            headers["retry-after"] = retry.into();
+        }
+        let mut receipt = api_refusal_receipt(
+            args,
+            ApiRefusal {
+                status,
+                body: &body,
+                stderr,
+            },
+            &headers,
+        );
+        if response_limit(&receipt) != Some(class) {
+            unknown.push(format!("{class}: {receipt}"));
+            continue;
+        }
+        assert_eq!(receipt["http_status"], status, "{class}");
+        assert_eq!(
+            receipt["response_body"],
+            &body[..body.len().min(4096)],
+            "{class}"
+        );
+        assert_eq!(receipt["rate_limit_headers"], headers, "{class}");
+        assert_eq!(receipt["refusal"], class);
+        receipt
+            .as_object_mut()
+            .expect("receipt is an object")
+            .remove("rate_limit_headers");
+        assert_eq!(response_limit(&receipt), None, "headerless {class} control");
+    }
+    assert!(unknown.is_empty(), "unclassified refusals: {unknown:#?}");
+}
+
 #[test]
 fn a_call_github_refused_for_rate_records_the_class_and_status_and_relays_stderr_unchanged() {
     for (args, line, class, status) in REFUSALS {
@@ -656,10 +869,45 @@ fn a_call_github_refused_for_rate_records_the_class_and_status_and_relays_stderr
         assert_eq!(found.len(), 1, "{args:?} {found:?}");
         assert_eq!(found[0].1["refusal"], *class, "{args:?} {line}");
         assert_eq!(
+            found[0].1["refusal_stderr"],
+            if args.starts_with(&["run", "view"]) {
+                "failed to get run: HTTP 403: API rate limit exceeded for installation ID 170684165. (https://api.github.com/repos/acme/widgets/actions/runs/5)"
+            } else {
+                line.lines().last().expect("one diagnostic")
+            }
+        );
+        assert_eq!(
             found[0].1["http_status"],
             status.map_or(serde_json::Value::Null, |s| serde_json::json!(s)),
             "{args:?} {line}"
         );
+    }
+}
+
+#[test]
+fn a_long_typed_diagnostic_keeps_its_prefix_and_leaves_stderr_intact() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let log = scratch.path().join("calls");
+    let prefix = "gh: You have exceeded a secondary rate limit.";
+    for (index, padding) in [25000, 4091 - prefix.len(), 4107 - prefix.len()]
+        .into_iter()
+        .enumerate()
+    {
+        let diagnostic = format!("{prefix}{} (HTTP 403)\n", " ".repeat(padding));
+        let output = refused_call(
+            scratch.path(),
+            &["pr", "list", "-R", "acme/widgets"],
+            &log,
+            &diagnostic,
+        );
+        assert_eq!(output.stderr, diagnostic.as_bytes());
+        let found = records(&log);
+        assert_eq!(found.len(), index + 1, "{found:?}");
+        let (_, record) = found.last().expect("one receipt per call");
+        assert_eq!(record["http_status"], 403, "status after {padding} spaces");
+        assert_eq!(record["refusal"], "secondary");
+
+        assert_eq!(record["refusal_stderr"], &diagnostic[..4096]);
     }
 }
 

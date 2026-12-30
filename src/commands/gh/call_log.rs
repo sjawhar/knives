@@ -5,9 +5,9 @@
 //! On 2026-12-19 from about 22:59 to 23:29Z the agent App's installation had
 //! no REST calls left, and nothing said which session had spent them. Every
 //! agent session's `gh` runs this command, so this is where each call is
-//! counted. A record never holds a token, a request body, a field value or a
-//! query string: the subcommand, at most two words after it, and for `gh api`
-//! the method and the path alone.
+//! counted. The saved arguments are limited to the subcommand, at most two
+//! words after it, and for `gh api` the method and path. A failed call can
+//! also hold a response body or gh's refusal diagnostic.
 //!
 //! Where it goes: `KNIVES_GH_CALL_LOG_DIR`, else an agent box's durable host
 //! disk (`$AGENTBOX_DURABLE/knives/gh-calls`, which every box on the host
@@ -31,6 +31,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use serde::Serialize;
+
+use super::api_response::{BODY_MAX, ResponseHead};
 
 /// The variable that names the directory the records go to, ahead of the
 /// default ([`log_dir`]).
@@ -89,11 +91,13 @@ pub(super) enum Refusal {
     /// 403 or 429 whose message says "API rate limit exceeded".
     Primary,
     /// A secondary limit or the abuse detection mechanism, which a budget
-    /// with calls left can answer too; also a 429 that names neither.
+    /// with calls left can answer too.
     Secondary,
     /// A GraphQL query refused with a `RATE_LIMITED` error, which GitHub
     /// answers with HTTP 200, so gh names no status.
     Graphql,
+    /// HTTP 429 confirms a rate refusal without identifying its limit.
+    Unknown,
 }
 
 /// One call's record, as it is written.
@@ -112,8 +116,14 @@ struct Record<'a> {
     token: TokenSource,
     exit_code: i32,
     refusal: Option<Refusal>,
-    /// The HTTP status of the error gh reported, None when it reported none.
+    /// The response status, or the status a diagnostic names without a response.
     http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_body: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rate_limit_headers: Option<&'a std::collections::BTreeMap<&'static str, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refusal_stderr: Option<&'a str>,
 }
 
 /// What a call's record holds until it is written.
@@ -126,6 +136,66 @@ struct Pending {
     token: TokenSource,
     refusal: Option<Refusal>,
     http_status: Option<u16>,
+    response: Option<Response>,
+    refusal_stderr: Option<String>,
+}
+
+#[derive(Debug)]
+struct Response {
+    head: ResponseHead,
+    body: String,
+}
+
+impl Response {
+    fn refusal(&self, stderr: Option<Refusal>) -> Option<Refusal> {
+        let status = self.head.status;
+        if status == 200 {
+            let graphql_limited =
+                serde_json::from_str::<serde_json::Value>(&self.body).is_ok_and(|body| {
+                    body.get("errors")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|errors| {
+                            errors.iter().any(|error| {
+                                ["/type", "/extensions/type", "/extensions/code"]
+                                    .iter()
+                                    .any(|path| {
+                                        error.pointer(path).and_then(serde_json::Value::as_str)
+                                            == Some("RATE_LIMITED")
+                                    })
+                            })
+                        })
+                });
+            return if graphql_limited {
+                Some(Refusal::Graphql)
+            } else {
+                stderr
+            };
+        }
+        let body = classify_limit(&self.body.to_ascii_lowercase(), Some(status));
+        let known = |kind: &Refusal| *kind != Refusal::Unknown;
+        if let Some(kind) = body.filter(known).or_else(|| stderr.filter(known)) {
+            return Some(kind);
+        }
+        let headers = &self.head.rate_limit_headers;
+        match status {
+            403 | 429 if headers.contains_key("retry-after") => Some(Refusal::Secondary),
+            403 | 429
+                if headers
+                    .get("x-ratelimit-remaining")
+                    .is_some_and(|value| value == "0") =>
+            {
+                Some(Refusal::Primary)
+            }
+            _ => body.or(stderr),
+        }
+    }
+}
+
+fn bounded_text(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    text.get(..text.floor_char_boundary(BODY_MAX))
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// The record of one call, written once: when knives ends the call, or when
@@ -143,6 +213,16 @@ impl Call {
     /// The record of a call with these arguments, started now; one that
     /// writes nothing outside an agent context ([`agent_context`]).
     pub(super) fn start(args: &[String]) -> Self {
+        Self::start_inner(args, true)
+    }
+
+    /// The forge can use this inside a process running many gh children.
+    pub(super) fn start_direct(args: &[&str]) -> Self {
+        let args: Vec<_> = args.iter().map(|word| (*word).to_owned()).collect();
+        Self::start_inner(&args, false)
+    }
+
+    fn start_inner(args: &[String], watch_signals: bool) -> Self {
         let signalled = Arc::new(AtomicUsize::new(0));
         if !agent_context() {
             return Self {
@@ -162,8 +242,12 @@ impl Call {
             },
             refusal: None,
             http_status: None,
+            response: None,
+            refusal_stderr: None,
         })));
-        record_on_signal(Arc::clone(&pending), Arc::clone(&signalled));
+        if watch_signals {
+            record_on_signal(Arc::clone(&pending), Arc::clone(&signalled));
+        }
         Self {
             pending: Some(pending),
             signalled,
@@ -196,17 +280,16 @@ impl Call {
         self.pending.is_some()
     }
 
-    /// gh wrote `line` to its stderr: the record keeps the first HTTP status
-    /// a line names and the first refusal, where a refusal with a status
-    /// outranks a `graphql` one read before it: `GH_DEBUG=api` logs a REST
-    /// refusal's body, which names no status, above gh's own error line
-    /// ([`read_stderr_line`]). Kept at once, so a signal that ends the call
-    /// later still writes them.
-    pub(super) fn saw_stderr_line(&self, line: &[u8]) {
+    /// Keep the first refusal diagnostic. A status can disambiguate a
+    /// preceding diagnostic that could only be read as a GraphQL refusal.
+    pub(super) fn saw_stderr_line(&self, line: &[u8], tail: &[u8]) {
         let Some(pending) = &self.pending else {
             return;
         };
-        let (refusal, status) = read_stderr_line(line);
+        let diagnostic = diagnostic(line);
+        let tail = if line.len() == BODY_MAX { tail } else { b"" };
+        let text = diagnostic.as_deref().map_or(line, str::as_bytes);
+        let (refusal, status) = read_stderr_line(text, tail);
         if refusal.is_none() && status.is_none() {
             return;
         }
@@ -215,10 +298,38 @@ impl Call {
             .unwrap_or_else(PoisonError::into_inner)
             .as_mut()
         {
-            if matches!(pending.refusal, None | Some(Refusal::Graphql)) {
-                pending.refusal = refusal.or(pending.refusal);
+            if let Some(refusal) = refusal
+                && (pending.refusal.is_none()
+                    || pending.refusal == Some(Refusal::Unknown) && refusal != Refusal::Unknown
+                    || pending.refusal == Some(Refusal::Graphql) && status.is_some())
+            {
+                pending.refusal = Some(refusal);
+                if let Some(diagnostic) = diagnostic {
+                    pending.refusal_stderr = Some(diagnostic);
+                }
+            } else if pending.refusal_stderr.is_none() {
+                pending.refusal_stderr = diagnostic;
             }
             pending.http_status = pending.http_status.or(status);
+        }
+    }
+
+    /// Keep the HTTP response separately from the diagnostic gh derives from it.
+    pub(super) fn saw_response(&self, head: ResponseHead, body: &[u8]) {
+        let Some(pending) = &self.pending else {
+            return;
+        };
+        if let Some(pending) = pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+            && (head.status >= 400
+                || (head.status == 200 && super::api_endpoint(&pending.args) == Some("graphql")))
+        {
+            pending.response = Some(Response {
+                head,
+                body: bounded_text(body),
+            });
         }
     }
 
@@ -341,6 +452,8 @@ impl Pending {
         // From the subcommand on, as the `gh api` readers read a call.
         let call = self.args.get(at..).unwrap_or_default();
         let api = command.as_deref() == Some("api");
+        let failed = exit_code != 0;
+        let response = self.response.as_ref().filter(|_| failed);
         let record = Record {
             time: self.started.to_string(),
             session_id: session_id(),
@@ -359,8 +472,16 @@ impl Pending {
             exit_code,
             // gh echoes text a person wrote, such as an issue title, to
             // stderr on success, so only a failed call is read as refused.
-            refusal: self.refusal.filter(|_| exit_code != 0),
-            http_status: self.http_status.filter(|_| exit_code != 0),
+            refusal: response
+                .map_or(self.refusal, |response| response.refusal(self.refusal))
+                .filter(|_| failed),
+            http_status: response
+                .map(|response| response.head.status)
+                .or(self.http_status)
+                .filter(|_| failed),
+            response_body: response.map(|response| response.body.as_str()),
+            rate_limit_headers: response.map(|response| &response.head.rate_limit_headers),
+            refusal_stderr: self.refusal_stderr.as_deref().filter(|_| failed),
         };
         let Ok(mut line) = serde_json::to_vec(&record) else {
             return;
@@ -371,6 +492,30 @@ impl Pending {
             let _ = append(&dir.join(day), &format!("{box_name}.jsonl"), &line);
         }
     }
+}
+
+/// Use gh's diagnostic and discard the query and credentials in its URL suffix.
+fn diagnostic(line: &[u8]) -> Option<String> {
+    let text = bounded_text(line);
+    let wrapped = [": HTTP ", ": GraphQL: "].into_iter().any(|marker| {
+        text.split_once(marker).is_some_and(|(prefix, _)| {
+            !prefix.is_empty() && prefix.len() <= 128 && !prefix.contains(['{', '"', '<', '>'])
+        })
+    });
+    if !wrapped
+        && !["gh: ", "GraphQL: ", "HTTP "]
+            .iter()
+            .any(|prefix| text.starts_with(prefix))
+    {
+        return None;
+    }
+    let text = match text.rsplit_once(" (") {
+        Some((message, url)) if url.starts_with("https://") || url.starts_with("http://") => {
+            format!("{message} ({})", clean(url.trim_end_matches(')')))
+        }
+        _ => text,
+    };
+    (!TOKEN_PREFIXES.iter().any(|prefix| text.contains(prefix))).then_some(text)
 }
 
 /// What one line gh wrote to its stderr says of GitHub's answer: the kind of
@@ -386,10 +531,15 @@ impl Pending {
 /// for an address). GitHub answers a secondary limit with 403 or 429, so a
 /// line with its words and no such status, as a label gh echoes back, is no
 /// refusal.
-pub(super) fn read_stderr_line(line: &[u8]) -> (Option<Refusal>, Option<u16>) {
+fn read_stderr_line(line: &[u8], tail: &[u8]) -> (Option<Refusal>, Option<u16>) {
     let text = String::from_utf8_lossy(line).to_ascii_lowercase();
-    let status = http_status(&text);
-    let refusal = if matches!(status, Some(403 | 429))
+    let status = http_status(&text)
+        .or_else(|| http_status(&String::from_utf8_lossy(tail).to_ascii_lowercase()));
+    (classify_limit(&text, status), status)
+}
+
+fn classify_limit(text: &str, status: Option<u16>) -> Option<Refusal> {
+    if matches!(status, Some(403 | 429))
         && [
             "secondary rate limit",
             "secondary rate-limit",
@@ -402,18 +552,16 @@ pub(super) fn read_stderr_line(line: &[u8]) -> (Option<Refusal>, Option<u16>) {
     } else if text.contains("api rate limit exceeded")
         || text.contains("api rate limit already exceeded")
     {
-        Some(if status.is_some() {
-            Refusal::Primary
-        } else {
-            Refusal::Graphql
-        })
-    } else if status == Some(429) {
-        // GitHub documents a 429 as a rate limit's answer, whatever it says.
-        Some(Refusal::Secondary)
+        match status {
+            Some(403 | 429) => Some(Refusal::Primary),
+            None | Some(200) => Some(Refusal::Graphql),
+            _ => None,
+        }
+    } else if status == Some(429) || status == Some(403) && text.contains("rate limit") {
+        Some(Refusal::Unknown)
     } else {
         None
-    };
-    (refusal, status)
+    }
 }
 
 /// The first HTTP status `text` names as gh writes one: `HTTP <nnn>` followed
@@ -433,7 +581,7 @@ fn http_status(text: &str) -> Option<u16> {
 
 /// Whether this call is an agent's: a marker of [`AGENT_MARKERS`] is set, or
 /// git's config carries the gh-app routing include ([`ROUTING_INCLUDE`]).
-fn agent_context() -> bool {
+pub(super) fn agent_context() -> bool {
     if AGENT_MARKERS
         .iter()
         .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
@@ -702,7 +850,7 @@ mod tests {
             ),
             (
                 "HTTP 429: Too Many Requests (https://x)",
-                Some(Refusal::Secondary),
+                Some(Refusal::Unknown),
                 Some(429),
             ),
             (
@@ -711,7 +859,7 @@ mod tests {
                 None,
             ),
             ("gh: Not Found (HTTP 404)", None, Some(404)),
-            ("gh: HTTP 429", Some(Refusal::Secondary), Some(429)),
+            ("gh: HTTP 429", Some(Refusal::Unknown), Some(429)),
             ("gh: HTTP 502", None, Some(502)),
             (
                 "could not add label: 'HTTP 429 retry' not found",
@@ -720,7 +868,7 @@ mod tests {
             ),
             (
                 "HTTP 429 (https://forge.example/repos/a/b)",
-                Some(Refusal::Secondary),
+                Some(Refusal::Unknown),
                 Some(429),
             ),
             (
@@ -733,7 +881,7 @@ mod tests {
             ("", None, None),
         ] {
             assert_eq!(
-                read_stderr_line(line.as_bytes()),
+                read_stderr_line(line.as_bytes(), b""),
                 (refusal, status),
                 "{line}"
             );

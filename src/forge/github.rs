@@ -250,16 +250,22 @@ impl CliForge {
         // so releasing it after spawning would allow running processes to exceed
         // the global limit. Callers acquire it before their scoped threads join.
         let permit = GH_PROCESS_SEMAPHORE.acquire();
+        let receipt = crate::commands::gh::ForgeReceipt::start(args);
         let mut gh = Command::new("gh");
         gh.args(args).current_dir(repo);
+        let api = matches!(args, ["api", ..]);
+        if api {
+            gh.arg("--include");
+        }
         // Where the gh shim is on `PATH`, a `gh pr` call re-enters `knives gh`,
         // which reads the checkout's bookmark with `jj`, one at a time. Holding
         // a jj permit for the call counts that `jj` against this process's cap.
-        let output = if matches!(args, ["pr", ..]) {
+        let mut output = if matches!(args, ["pr", ..]) {
             crate::jj::output_under_jj_permit(&mut gh)
         } else {
             gh.output()
         }?;
+        receipt.finish(&mut output);
         drop(permit);
         if crate::timing::enabled() {
             eprintln!(
@@ -480,9 +486,27 @@ impl Forge for CliForge {
         origin: &str,
     ) -> Result<RepoIdentity, ForgeError> {
         let repository = super::pull_repository(upstream, origin)?;
+        let (owner, name) = repository
+            .split_once('/')
+            .ok_or_else(|| ForgeError::Target {
+                named: repository.to_owned(),
+            })?;
+        let owner = format!("owner={owner}");
+        let name = format!("name={name}");
         let payload = Self::run(
             repo,
-            &["repo", "view", repository, "--json", "nameWithOwner,id"],
+            &[
+                "api",
+                "graphql",
+                "-f",
+                &owner,
+                "-f",
+                &name,
+                "-f",
+                "query=query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { nameWithOwner id } }",
+                "--jq",
+                ".data.repository",
+            ],
         )?;
         parse_identity(&payload)
     }
@@ -2556,6 +2580,58 @@ exit 1
         directory
     }
 
+    #[test]
+    fn a_direct_forge_identity_refusal_writes_one_receipt() {
+        let _lock = environment_lock();
+        let environment =
+            EnvironmentGuard::capture(&["PATH", "OMP_SESSION_ID", "KNIVES_GH_CALL_LOG_DIR"]);
+        environment.set("OMP_SESSION_ID", "01234567-89ab-cdef-0123-456789abcdef");
+        let errors = r#""errors":[{"type":"RATE_LIMITED","message":"Query refused"}]"#;
+        for (data, refusal) in [
+            ("null".to_owned(), serde_json::json!("graphql")),
+            (
+                format!("{{\"field\":\"{}\"}}", "x".repeat(5000)),
+                serde_json::Value::Null,
+            ),
+        ] {
+            let logs = tempfile::tempdir().expect("receipt directory");
+            environment.set(
+                "KNIVES_GH_CALL_LOG_DIR",
+                logs.path().to_str().expect("fixture path"),
+            );
+            let body = format!("{{\"data\":{data},{errors}}}");
+            let gh = replying_gh(
+                &environment,
+                &format!("HTTP/2 200 OK\nX-Ratelimit-Resource: graphql\r\n\r\n{body}"),
+                "gh: Query refused\n",
+            );
+
+            CliForge
+                .repo_identity(gh.path(), "https://github.com/acme/widgets", "")
+                .expect_err("GitHub refused the identity lookup");
+            let days = fs::read_dir(logs.path()).expect("read receipt directory");
+            let rows = days
+                .flat_map(|day| fs::read_dir(day.expect("day").path()).expect("read day"))
+                .map(|file| {
+                    fs::read_to_string(file.expect("receipt file").path()).expect("receipt")
+                })
+                .collect::<String>();
+            assert_eq!(rows.lines().count(), 1, "{rows}");
+            let receipt: serde_json::Value = serde_json::from_str(&rows).expect("receipt JSON");
+            assert_eq!(receipt.get("http_status"), Some(&serde_json::json!(200)));
+            let prefix = body.get(..body.len().min(4096)).expect("ASCII body");
+            assert_eq!(
+                receipt.get("response_body"),
+                Some(&serde_json::json!(prefix))
+            );
+            assert_eq!(
+                receipt.get("rate_limit_headers"),
+                Some(&serde_json::json!({"x-ratelimit-resource":"graphql"}))
+            );
+            assert_eq!(receipt.get("refusal"), Some(&refusal));
+        }
+    }
+
     /// Gives `replying_gh`'s fake a REST answer for one pull request.
     fn rest_pull(gh: &tempfile::TempDir, number: u64, login: &str) {
         fs::write(
@@ -3057,10 +3133,13 @@ esac
         assert_eq!(owner(900), Some("me"), "the call for the row no page holds");
         // One call for #900, and none for a row a page answered.
         let calls = fs::read_to_string(gh.path().join("calls.log")).expect("read the calls");
-        let asked = |path: &str| calls.lines().filter(|line| *line == path).count();
-        assert_eq!(asked("api repos/up-org/up/pulls/900"), 1, "{calls}");
-        assert_eq!(asked("api repos/up-org/up/pulls/7"), 0, "{calls}");
-        assert_eq!(asked("api repos/up-org/up/pulls/8"), 0, "{calls}");
+        let asked = |path: &str| {
+            let expected = format!("api {path} --include");
+            calls.lines().filter(|line| *line == expected).count()
+        };
+        assert_eq!(asked("repos/up-org/up/pulls/900"), 1, "{calls}");
+        assert_eq!(asked("repos/up-org/up/pulls/7"), 0, "{calls}");
+        assert_eq!(asked("repos/up-org/up/pulls/8"), 0, "{calls}");
     }
 
     #[test]
