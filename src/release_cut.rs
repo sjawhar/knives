@@ -40,7 +40,7 @@ use knives::store::BranchLock;
 use knives::{say as println, say_err as eprintln};
 
 use super::release_edit::{announce_unchecked, recorded_parents, report_hidden, union_event_text};
-use super::release_expect::{ApprovedPacket, Found, Loss};
+use super::release_expect::{ApprovedPacket, Found, Loss, findings_report};
 use super::release_recording::{
     ForkHold, Pass, Prepared, Recording, Verdict, record_in_two_passes,
 };
@@ -72,6 +72,10 @@ pub(crate) enum ReleaseInvocation {
         /// grammar asks for together ([`NewBaseArgs`]). Behind a pointer,
         /// so a cut of any other shape carries one word, not two strings.
         new_base: Option<Box<NewBaseArgs>>,
+        /// Whether the global `--json` was given: a first-pass refusal over
+        /// lost lines that `--allow-loss` alone would let through then prints
+        /// the findings report ([`AllowDrop::report`]).
+        json: bool,
     },
 }
 
@@ -112,7 +116,10 @@ pub(crate) struct AllowLossArgs {
 /// With `--expect`, the approved packet bounds `--allow-loss`: a cut goes
 /// ahead only where what it found is exactly the packet's
 /// ([`expected_packet`]), and in the first pass those lines wait for that
-/// comparison too ([`Self::deferred`]).
+/// comparison too ([`Self::deferred`]). With `--json` and no `--allow-loss`,
+/// a first-pass refusal over lost lines that a reason alone would let
+/// through goes on to the findings report instead of ending the pass
+/// ([`Self::report`], [`Self::defer_refusal`], [`reported_findings`]).
 pub(crate) struct AllowDrop {
     named: Vec<String>,
     /// What each value of `named` was found to name, in its order.
@@ -131,6 +138,15 @@ pub(crate) struct AllowDrop {
     /// of a cut with `--expect`, which refuses where what it found is not
     /// the packet's, so no such refusal follows them.
     deferred: bool,
+    /// Whether a first-pass refusal over lost lines that `--allow-loss`
+    /// alone would let through prints the findings report: with the global
+    /// `--json` and no `--allow-loss`, in the first pass only
+    /// ([`Self::defer_refusal`]).
+    report: bool,
+    /// The exit of such a refusal, already told, which the pass returns once
+    /// it has printed the findings report ([`reported_findings`]); `None`
+    /// while no refusal waits for it.
+    refused: std::cell::Cell<Option<Exit>>,
 }
 
 /// What one value of `--allow-drop` was found to name ([`AllowDrop`]).
@@ -154,7 +170,16 @@ impl AllowDrop {
             stated: std::cell::RefCell::default(),
             expect: None,
             deferred: false,
+            report: false,
+            refused: std::cell::Cell::new(None),
         }
+    }
+
+    /// The same values and reason, which print the findings report where
+    /// `report` ([`Self::report`]): the global `--json` without
+    /// `--allow-loss`.
+    fn reporting(self, report: bool) -> Self {
+        Self { report, ..self }
     }
 
     /// The same values and reason, bounded by `packet`, the approved packet
@@ -171,13 +196,33 @@ impl AllowDrop {
     /// values it asks and [`Self::settle`] prints and drains what it stated
     /// ([`super::release_recording::record_in_two_passes`]). `building` is
     /// whether the pass is the first, which, with a packet, holds the
-    /// stated lines for the comparison with it ([`Self::deferred`]).
+    /// stated lines for the comparison with it ([`Self::deferred`]), and
+    /// alone prints the findings report ([`Self::report`]).
     fn afresh(&self, building: bool) -> Self {
         Self {
             expect: self.expect.clone(),
             deferred: building && self.expect.is_some(),
+            report: building && self.report,
             ..Self::new(self.named.clone(), self.loss.clone())
         }
+    }
+
+    /// Hold `exit`, a refusal already told, for the findings report, where
+    /// this pass prints one ([`Self::report`]): the pass then goes on,
+    /// writing nothing, to where the cut event is built, prints the report
+    /// there and returns `exit` ([`reported_findings`]). Whether it holds
+    /// it; else the caller returns `exit` as ever. The caller asks only for
+    /// a refusal that `--allow-loss` alone would lift.
+    fn defer_refusal(&self, exit: Exit) -> bool {
+        if self.report {
+            self.refused.set(Some(exit));
+        }
+        self.report
+    }
+
+    /// The refusal held for the findings report ([`Self::defer_refusal`]).
+    const fn refused(&self) -> Option<Exit> {
+        self.refused.get()
     }
 
     /// The approved packet `--expect` names, which what the cut finds must
@@ -249,6 +294,19 @@ impl AllowDrop {
     /// marked ([`Self::mark_merged`]), and the write goes ahead over it only
     /// where `--allow-loss` gives the reason.
     fn names_every(&self, held: HeldRecords<'_>, check: &release::CompositionCheck) -> bool {
+        let every = self.names_every_but_loss(held, check);
+        every && (check.lost.is_empty() || self.loss.is_some())
+    }
+
+    /// Whether a value names every drop of `check` as [`Self::names_every`]
+    /// asks, the reason for lost lines aside: whether `--allow-loss` alone
+    /// would let through a write that loses lines, for the findings report
+    /// ([`Self::defer_refusal`]).
+    fn names_every_but_loss(
+        &self,
+        held: HeldRecords<'_>,
+        check: &release::CompositionCheck,
+    ) -> bool {
         let mut every = check.unread.is_empty()
             && check.unproven.is_empty()
             && check.undecided_fixes.is_empty();
@@ -258,7 +316,6 @@ impl AllowDrop {
         for lost in &check.lost {
             self.mark_merged(&lost.member.commit);
         }
-        every &= check.lost.is_empty() || self.loss.is_some();
         for fix in &check.dropped_fixes {
             for file in &fix.files {
                 every &= self.file(&fix.commit, &file.path);
@@ -281,7 +338,11 @@ impl AllowDrop {
     /// no stated drop printed, naming `--allow-loss` where such a value names
     /// a member whose lines the write lost; otherwise each stated line
     /// ([`Self::state`]), printed now, or held for the comparison with the
-    /// approved packet where [`Self::deferred`], and `None`.
+    /// approved packet where [`Self::deferred`], and `None`. While a refusal
+    /// waits for the findings report ([`Self::refused`]), no stated line is
+    /// printed: the write does not go ahead. A value that names nothing
+    /// then means `--allow-loss` alone would not lift that refusal: it is
+    /// the exit, already told, with no report, as without `--json`.
     fn settle(&self, repo: &RepoName) -> Option<Exit> {
         let unused: Vec<(String, bool)> = self
             .named
@@ -291,10 +352,13 @@ impl AllowDrop {
             .map(|(value, mark)| (shell_word(value), mark.merged))
             .collect();
         if unused.is_empty() {
-            if !self.deferred {
+            if !self.deferred && self.refused().is_none() {
                 self.emit_stated();
             }
             return None;
+        }
+        if let Some(exit) = self.refused.take() {
+            return Some(exit);
         }
         let lost: Vec<&str> = unused
             .iter()
@@ -414,6 +478,7 @@ pub(crate) fn run_release(
         corrects,
         historical,
         new_base: new_base_input,
+        json,
     } = match requested_cut(invocation, &scheme, entry) {
         Ok(request) => request,
         Err(exit) => return Ok(exit),
@@ -428,6 +493,13 @@ pub(crate) fn run_release(
         },
         _ => allow_drop,
     };
+    // With `--json` and no `--allow-loss`, a first-pass refusal over lost
+    // lines that a reason alone would lift prints the findings report, the
+    // one object on standard output; every line the cut says goes to
+    // standard error ([`reported_findings`]).
+    let report = json && cut_name.is_some() && allow_drop.loss().is_none();
+    let _human_to_stderr = report.then(knives::output::human_to_stderr);
+    let allow_drop = allow_drop.reporting(report);
     let consumers = release::ConsumerInputs {
         slugs: &entry.consumers,
         locals: &locals,
@@ -2105,6 +2177,9 @@ struct RequestedCut<'a> {
     historical: Option<HistoricalInput<'a>>,
     /// What `--new-base` and `--new-base-proof` state ([`NewBaseInput`]).
     new_base: Option<NewBaseInput<'a>>,
+    /// Whether the global `--json` asks for the findings report of a
+    /// refusal over lost lines ([`AllowDrop::report`]).
+    json: bool,
 }
 
 /// What `--new-base REASON --new-base-proof LINK` states: why the chain of
@@ -2143,6 +2218,7 @@ fn requested_cut<'a>(
             corrects: None,
             historical: None,
             new_base: None,
+            json: false,
         }),
         ReleaseInvocation::Cut {
             name,
@@ -2154,6 +2230,7 @@ fn requested_cut<'a>(
             member,
             tree,
             new_base,
+            json,
         } => {
             let historical = match (predecessor.as_deref(), member.as_slice(), tree.as_deref()) {
                 (None, [], None) => None,
@@ -2220,6 +2297,7 @@ fn requested_cut<'a>(
                     corrects: corrects.as_deref(),
                     historical,
                     new_base,
+                    json: *json,
                 }),
                 Err(message) => {
                     eprintln!("{message}");
@@ -4482,6 +4560,13 @@ fn recorded_composition_check(
         ..held
     };
     if let Some(exit) = report_uncarried_cut(repo, held, &check, (on_drop, &remotes)) {
+        // A refusal that `--allow-loss` alone would lift waits for the
+        // findings report, where the pass prints one: it goes on, writing
+        // nothing, to where the cut event is built ([`reported_findings`]).
+        let waivable = !check.lost.is_empty() && allow_drop.names_every_but_loss(held, &check);
+        if waivable && allow_drop.defer_refusal(exit) {
+            return Ok(Ok(check));
+        }
         return Ok(Err(exit));
     }
     Ok(Ok(check))
@@ -6454,16 +6539,24 @@ fn expecting(
 /// outcome, so the verdict differs from the first pass's and
 /// [`Recording::confirm`] refuses as it refuses any change of the fork,
 /// after the push the first pass made, which its note reports.
+///
+/// Where a refusal waits for the findings report ([`AllowDrop::refused`]),
+/// this prints the report and the refusal is the exit, before any packet
+/// is asked ([`reported_findings`]).
 fn expected_packet(
     (fork, opened, building): (&Fork<'_>, &knives::jj::Repo, bool),
     allow_drop: &AllowDrop,
     (cut, written, event): (&CompletedCut<'_>, &knives::jj::WriteFacts, &EventDraft),
     builds: bool,
 ) -> anyhow::Result<Result<Option<String>, Exit>> {
+    if let Some(exit) = allow_drop.refused() {
+        reported_findings((fork, opened), cut, (written, event), builds)?;
+        return Ok(Err(exit));
+    }
     let Some(packet) = allow_drop.expect() else {
         return Ok(Ok(None));
     };
-    let found = found_cut((fork.entry, opened), cut, (written, event), builds)?;
+    let found = found_cut((fork, opened, building), cut, (written, event), builds)?;
     let repo = &fork.name;
     Ok(match packet.difference(&found) {
         None => {
@@ -6498,6 +6591,26 @@ fn expected_packet(
     })
 }
 
+/// Print the findings report of `cut`, a first-pass cut refused over lost
+/// lines that `--allow-loss` alone would let through, with the global
+/// `--json` and no `--allow-loss` ([`AllowDrop::report`]): what it found,
+/// read as the comparison with an approved packet reads it ([`found_cut`]),
+/// as one JSON object in the packet's form with `approved_by` null
+/// ([`findings_report`]). It is the one object on standard output: every
+/// line the cut says goes to standard error while the report can come
+/// ([`knives::output::human_to_stderr`]). The refusal itself was told where
+/// it was found, which wrote nothing; nor does this.
+fn reported_findings(
+    (fork, opened): (&Fork<'_>, &knives::jj::Repo),
+    cut: &CompletedCut<'_>,
+    (written, event): (&knives::jj::WriteFacts, &EventDraft),
+    builds: bool,
+) -> anyhow::Result<()> {
+    let found = found_cut((fork, opened, true), cut, (written, event), builds)?;
+    std::println!("{}", findings_report(&found)?);
+    Ok(())
+}
+
 /// `verdict` with `expected`, the outcome of the comparison with the
 /// approved packet ([`expected_packet`]), where `--expect` names one; the
 /// same verdict without it, so a cut without `--expect` compares between
@@ -6515,28 +6628,27 @@ fn with_expected(verdict: Verdict, expected: Option<&str>) -> Verdict {
 /// the commit), each named as the event's text names its members
 /// ([`event_members`]), and each it keeps beyond them, a kept or an
 /// unverified member, by [`release::parent_sources`], or by its short id
-/// where this repository cannot read it; its carriers; the record it is
+/// where this repository cannot read it, which the first pass (`building`)
+/// says on stderr, one line for each such member, so a reader knows that
+/// name is no recorded one; its carriers; the record it is
 /// read against, the first it was held against; and each line it records
 /// as lost, from every check that found one, in the event's order
 /// ([`lost_event_text`]).
 fn found_cut<'c>(
-    (entry, opened): (&knives::config::RepoEntry, &knives::jj::Repo),
+    (fork, opened, building): (&Fork<'_>, &knives::jj::Repo, bool),
     cut: &'c CompletedCut<'_>,
     (written, event): (&knives::jj::WriteFacts, &EventDraft),
     builds: bool,
 ) -> anyhow::Result<Found<'c>> {
+    let entry = fork.entry;
     let named = event_members(entry, opened, cut, written)?;
     let mut members = Vec::with_capacity(event.evidence.len().saturating_sub(1));
     for sha in event.evidence.iter().skip(1) {
         let commit = CommitId::new(sha.as_str());
-        let name = match named.iter().find(|(_, member)| *member == commit) {
-            Some((name, _)) => name.clone(),
-            None => {
-                release::parent_sources(opened, entry, cut.scheme, std::slice::from_ref(&commit))
-                    .ok()
-                    .and_then(|mut named| named.pop())
-                    .map_or_else(|| commit.short().to_owned(), |(name, _)| name)
-            }
+        let name = if let Some((name, _)) = named.iter().find(|(_, member)| *member == commit) {
+            name.clone()
+        } else {
+            kept_member_name((fork, opened, building), cut.scheme, &commit)
         };
         members.push((name, commit));
     }
@@ -6561,6 +6673,34 @@ fn found_cut<'c>(
             })
             .collect(),
     })
+}
+
+/// The name of `commit`, a member a cut's event keeps beyond the members its
+/// text names ([`found_cut`]): by [`release::parent_sources`], or its short
+/// id where this repository cannot read it, which the first pass
+/// (`building`) says on stderr, so a reader knows that name is no recorded
+/// one.
+fn kept_member_name(
+    (fork, opened, building): (&Fork<'_>, &knives::jj::Repo, bool),
+    scheme: &ReleaseScheme,
+    commit: &CommitId,
+) -> String {
+    let read = release::parent_sources(opened, fork.entry, scheme, std::slice::from_ref(commit))
+        .ok()
+        .and_then(|mut named| named.pop());
+    if let Some((name, _)) = read {
+        return name;
+    }
+    if building {
+        eprintln!(
+            "{}: the cut event records the member {}, which this repository cannot read, so its \
+             name here is its short id {}",
+            fork.name,
+            commit.as_str(),
+            commit.short()
+        );
+    }
+    commit.short().to_owned()
 }
 
 /// The recorded members a fixed branch's cut or record keeps in its event
@@ -6956,7 +7096,15 @@ fn checked_committed_cut(
         (cut.carried_from, cut.context.drift_from),
         &lost,
     ) {
-        return Ok(Err(exit));
+        // `lost` holds lines only where the gate holds no record and the
+        // audit's every finding is such a parent ([`lost_parents`]), so
+        // `--allow-loss` alone would lift this refusal: it waits for the
+        // findings report, where the pass prints one, and the audit goes on
+        // as `--allow-loss` would leave it ([`reported_findings`]).
+        if lost.is_empty() || !allow_drop.defer_refusal(exit) {
+            return Ok(Err(exit));
+        }
+        audit.missing.clear();
     }
     let merged_count = merged.len();
     let mut subject = release::CutSubject::Committed(cut.commit);

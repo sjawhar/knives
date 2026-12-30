@@ -625,6 +625,7 @@ fn dispatch_release(
                 new_base: new_base
                     .zip(new_base_proof)
                     .map(|(reason, proof)| Box::new(NewBaseArgs { reason, proof })),
+                json: output == Output::Json,
             },
             bound,
         ),

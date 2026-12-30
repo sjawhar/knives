@@ -1202,3 +1202,175 @@ fn a_fixed_cut_of_the_published_commit_needs_that_commit_named() {
     // Then: it records.
     records_cut(&recorded, &fixture.home, &fixture.published);
 }
+
+/// The approval a reviewer puts in a findings report's `approved_by`.
+fn approval() -> Value {
+    json!({
+        "approver": "the release owner",
+        "approval": "dispatch://INFRA-10264/approval",
+    })
+}
+
+/// [`two_lost_lines`] with a third member in W0, `feat/gamma`, which adds
+/// `gamma.txt`; the merge grows that file by hand and keeps each line of
+/// it, so the cut cannot read the member there: it records `feat/gamma`
+/// unverified, its carry check inconclusive. Its commit.
+fn two_lost_lines_and_an_unverified_member() -> (FixedLab, CommitId) {
+    let lab = Lab::new();
+    lab.branch(
+        "feat/alpha",
+        "alpha.txt",
+        "alpha one\nalpha two\nalpha three\n",
+    );
+    lab.branch("feat/gamma", "gamma.txt", "gamma one\n");
+    let home = lab::fixed_home(&lab, "integration");
+    let first = knives_release(&lab, &home, &["cut"]);
+    assert!(
+        first.status.success(),
+        "fixture: first cut: {}",
+        both(&first)
+    );
+    let w0 = publish(&lab);
+    lab.branch("feat/beta", "beta.txt", "beta one\n");
+    compose(&lab, &["integration", "feat/beta"], |work| {
+        std::fs::write(work.join("alpha.txt"), "alpha one\n").expect("lose two lines");
+        std::fs::write(work.join("gamma.txt"), "gamma one\ngamma grown\n")
+            .expect("grow gamma's file");
+    });
+    let published = publish(&lab);
+    let gamma = commit_at(&lab, "feat/gamma");
+    let fixture = FixedLab {
+        alpha: commit_at(&lab, "feat/alpha"),
+        beta: commit_at(&lab, "feat/beta"),
+        lab,
+        home,
+        w0,
+        published,
+    };
+    (fixture, gamma)
+}
+
+/// The commits of `members`, a JSON array of `{name, commit}`, sorted.
+fn member_commits(members: &Value) -> Vec<String> {
+    let mut commits: Vec<String> = members
+        .as_array()
+        .expect("an array of members")
+        .iter()
+        .map(|member| member["commit"].as_str().expect("a commit").to_owned())
+        .collect();
+    commits.sort();
+    commits
+}
+
+#[test]
+fn a_refusal_for_losses_with_json_reports_them_as_a_packet_that_lacks_only_its_approval() {
+    // Given: a published merge of W0 and `feat/beta` that loses lines 2 and
+    // 3 of `feat/alpha`, a member the cut keeps though it is no parent of
+    // the merge, and grows the file of `feat/gamma`, which the cut records
+    // unverified.
+    let (fixture, gamma) = two_lost_lines_and_an_unverified_member();
+    let before = ledger_entries(&fixture.home).len();
+    let parents = lab::git_output(
+        fixture.lab.work_path(),
+        [
+            "rev-list",
+            "--parents",
+            "-n",
+            "1",
+            fixture.published.as_str(),
+        ],
+    );
+    for member in [&fixture.alpha, &gamma] {
+        assert!(
+            !parents.contains(member.as_str()),
+            "fixture: {member} is no parent of the merge: {parents}"
+        );
+    }
+    assert!(
+        parents.contains(fixture.beta.as_str()),
+        "fixture: feat/beta is a parent of the merge: {parents}"
+    );
+
+    // When: the cut runs with `--json` and no `--allow-loss`.
+    let refused = lab::release_command(
+        &fixture.lab,
+        &fixture.home,
+        lab::ReleaseOutput::Json,
+        &["cut"],
+    )
+    .output()
+    .expect("run knives --json release cut");
+
+    // Then: it refuses in its first pass and writes nothing; the refusal's
+    // own words are on standard error; standard output is one JSON object,
+    // the packet form with each loss once with its count, the direct, the
+    // unverified and the kept member, and `approved_by` null: the packet
+    // that approves exactly these findings, unapproved.
+    let out = both(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(fixture.wrote_nothing(before), "{out}");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("--allow-loss <reason>"), "{out}");
+    assert!(stderr.contains("carry check inconclusive"), "{out}");
+    let report: Value = serde_json::from_slice(&refused.stdout)
+        .unwrap_or_else(|error| panic!("one JSON object on standard output: {error}\n{out}"));
+    let members = &report["composition"]["members"];
+    let mut named = members.as_array().expect("the report's members").clone();
+    named.sort_by_key(ToString::to_string);
+    let mut want = vec![
+        member_value("feat/beta", &fixture.beta),
+        member_value("feat/gamma", &gamma),
+        member_value("feat/alpha", &fixture.alpha),
+    ];
+    want.sort_by_key(ToString::to_string);
+    assert_eq!(
+        named, want,
+        "the direct, unverified and kept members: {out}"
+    );
+    let mut expected = fixture.packet(&TWO_LINES);
+    expected["composition"]["members"] = members.clone();
+    expected["approved_by"] = Value::Null;
+    assert_eq!(report, expected, "{out}");
+
+    // When: the raw report is the packet, from the same initial state.
+    let raw = fixture.cut_expecting(&report);
+
+    // Then: it refuses, as its `approved_by` is null, and writes nothing.
+    let out = both(&raw);
+    assert_eq!(raw.status.code(), Some(3), "{out}");
+    assert!(out.contains("is unreadable: "), "{out}");
+    assert!(out.contains("approved_by is null"), "{out}");
+    assert!(fixture.wrote_nothing(before), "{out}");
+
+    // When: the report with `approved_by` filled in and one of the two
+    // losses taken out.
+    let mut fewer = report.clone();
+    fewer["approved_by"] = approval();
+    fewer["losses"]
+        .as_array_mut()
+        .expect("the report's losses")
+        .remove(1);
+    let refused = fixture.cut_expecting(&fewer);
+
+    // Then: it refuses, naming the loss the packet does not hold, and
+    // writes nothing.
+    refused_naming(&refused, "it finds a loss the packet does not hold");
+    assert!(both(&refused).contains("alpha.txt:3"), "{}", both(&refused));
+    assert!(fixture.wrote_nothing(before), "{}", both(&refused));
+
+    // When: the report with only `approved_by` filled in.
+    let mut approved = report.clone();
+    approved["approved_by"] = approval();
+    let recorded = fixture.cut_expecting(&approved);
+
+    // Then: it records, with findings (exit 1) for the unverified member;
+    // the event's members, its evidence after the commit, are exactly the
+    // report's, and it records `feat/gamma` unverified.
+    let out = both(&recorded);
+    assert_eq!(recorded.status.code(), Some(1), "{out}");
+    let event = event_recording(&fixture.home, &fixture.published);
+    let mut evidence: Vec<String> = event.evidence.iter().skip(1).cloned().collect();
+    evidence.sort();
+    assert_eq!(member_commits(members), evidence, "{event:?}\n{out}");
+    assert!(event.text.contains("unverified: "), "{event:?}");
+}

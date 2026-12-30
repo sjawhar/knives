@@ -19,8 +19,12 @@
 //! file that the release changed holds knives' digest of that file's
 //! non-blank lines, never a hash of its bytes.
 //!
-//! The packet comes from the review, never from the run it checks: nothing
-//! here writes one.
+//! The packet comes from the review, never from the run it checks. A
+//! first-pass refusal over lost lines with the global `--json` prints what
+//! the cut found in the packet's form, with `approved_by` null
+//! ([`findings_report`]): that report is no packet until the reviewer who
+//! approves its losses fills in `approved_by`, and nothing here fills it in
+//! or writes a packet file.
 
 use std::path::Path;
 
@@ -29,18 +33,21 @@ use knives::ids::CommitId;
 use knives::ledger::{inline_human_text, problem_human_text};
 use knives::own_lines::LostKind;
 use knives::release_model::{RecordedWrite, RecordedWriteKind};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// The packet as its JSON gives it. Each object refuses a field it does
 /// not name, and a field given twice, at every depth; each field is
-/// required, a nullable one too ([`nullable`]).
+/// required, a nullable one too ([`nullable`]). `approved_by` is null in
+/// a findings report ([`findings_report`]), which no cut reads as a packet
+/// ([`ApprovedPacket::checked`]).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PacketForm {
     release: ReleaseForm,
     composition: CompositionForm,
     losses: Vec<LossForm>,
-    approved_by: ApprovalForm,
+    #[serde(deserialize_with = "nullable")]
+    approved_by: Option<ApprovalForm>,
 }
 
 #[derive(Deserialize)]
@@ -203,22 +210,163 @@ const fn kind_name(kind: LostKind) -> &'static str {
     }
 }
 
+/// A write's `kind` as the packet names it.
+const fn write_kind(kind: RecordedWriteKind) -> &'static str {
+    match kind {
+        RecordedWriteKind::Cut => "cut",
+        RecordedWriteKind::Edit => "edit",
+    }
+}
+
 /// A write for a person: `RELEASE's cut COMMIT`, or `no write`.
 fn write_shown(write: Option<&ListingReference>) -> String {
     write.map_or_else(
         || "no write".to_owned(),
         |write| {
-            let kind = match write.write.kind {
-                RecordedWriteKind::Cut => "cut",
-                RecordedWriteKind::Edit => "edit",
-            };
             format!(
-                "{}'s {kind} {}",
+                "{}'s {} {}",
                 inline_human_text(&write.release),
+                write_kind(write.write.kind),
                 write.write.commit.as_str()
             )
         },
     )
+}
+
+/// What a refused cut found, in the packet's form ([`PacketForm`]), with
+/// `approved_by` null: the findings report ([`findings_report`]). Each
+/// struct here gives its fields in the packet's order.
+#[derive(Serialize)]
+struct ReportForm<'a> {
+    release: ReleaseReport<'a>,
+    composition: CompositionReport<'a>,
+    losses: Vec<LossReport<'a>>,
+    /// Always null: a reviewer fills it in, never knives.
+    approved_by: (),
+}
+
+#[derive(Serialize)]
+struct ReleaseReport<'a> {
+    name: &'a str,
+    commit: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct CompositionReport<'a> {
+    members: Vec<MemberReport<'a>>,
+    carriers: Vec<CarrierReport<'a>>,
+    read_against: Option<WriteReport<'a>>,
+}
+
+#[derive(Serialize)]
+struct MemberReport<'a> {
+    name: &'a str,
+    commit: &'a str,
+}
+
+#[derive(Serialize)]
+struct CarrierReport<'a> {
+    commit: &'a str,
+}
+
+#[derive(Serialize)]
+struct WriteReport<'a> {
+    release: &'a str,
+    kind: &'static str,
+    commit: &'a str,
+}
+
+impl<'a> WriteReport<'a> {
+    fn of(write: &'a ListingReference) -> Self {
+        Self {
+            release: &write.release,
+            kind: write_kind(write.write.kind),
+            commit: write.write.commit.as_str(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct LossReport<'a> {
+    member: MemberReport<'a>,
+    listing_write: Option<WriteReport<'a>>,
+    path: &'a str,
+    kind: &'static str,
+    line: Option<u32>,
+    text: Option<&'a str>,
+    lost_in: Option<&'a str>,
+    fix: Option<FixReport<'a>>,
+    multiplicity: u32,
+}
+
+#[derive(Serialize)]
+struct FixReport<'a> {
+    name: &'a str,
+    commit: &'a str,
+}
+
+/// What `found` holds, as one JSON object in the packet's form: the
+/// release, its commit null where the cut builds it; every member the
+/// event records and each carrier, in its order; the write the release is
+/// read against; each loss once, in the order it was first found, with
+/// the number of findings of it as its multiplicity; and `approved_by`
+/// null. With `approved_by` filled in, and nothing else changed, it is the
+/// packet that approves exactly `found` ([`ApprovedPacket::difference`]).
+pub(crate) fn findings_report(found: &Found<'_>) -> serde_json::Result<String> {
+    let mut grouped: Vec<(&Loss, u32)> = Vec::new();
+    for loss in &found.losses {
+        if let Some((_, count)) = grouped.iter_mut().find(|(known, _)| *known == loss) {
+            *count = count.saturating_add(1);
+        } else {
+            grouped.push((loss, 1));
+        }
+    }
+    let report = ReportForm {
+        release: ReleaseReport {
+            name: found.release,
+            commit: (!found.builds).then(|| found.commit.as_str()),
+        },
+        composition: CompositionReport {
+            members: found
+                .members
+                .iter()
+                .map(|(name, commit)| MemberReport {
+                    name,
+                    commit: commit.as_str(),
+                })
+                .collect(),
+            carriers: found
+                .carriers
+                .iter()
+                .map(|commit| CarrierReport {
+                    commit: commit.as_str(),
+                })
+                .collect(),
+            read_against: found.read_against.as_ref().map(WriteReport::of),
+        },
+        losses: grouped
+            .into_iter()
+            .map(|(loss, multiplicity)| LossReport {
+                member: MemberReport {
+                    name: &loss.member.0,
+                    commit: loss.member.1.as_str(),
+                },
+                listing_write: loss.listing_write.as_ref().map(WriteReport::of),
+                path: &loss.path,
+                kind: kind_name(loss.kind),
+                line: loss.line,
+                text: loss.text.as_deref(),
+                lost_in: loss.lost_in.as_ref().map(CommitId::as_str),
+                fix: loss.fix.as_ref().map(|fix| FixReport {
+                    name: &fix.name,
+                    commit: fix.commit.as_str(),
+                }),
+                multiplicity,
+            })
+            .collect(),
+        approved_by: (),
+    };
+    serde_json::to_string_pretty(&report)
 }
 
 /// One loss record of a packet: a loss, and how many findings of it the
@@ -299,7 +447,16 @@ impl ApprovedPacket {
     }
 
     /// The packet `form` holds, each value checked and in knives' own types.
+    /// A form whose `approved_by` is null is a findings report
+    /// ([`findings_report`]), which no review has approved: no packet.
     fn checked(form: PacketForm, shown: String) -> Result<Self, String> {
+        let Some(approved_by) = form.approved_by else {
+            return Err(
+                "its approved_by is null: a findings report is no packet until the \
+                        reviewer who approves its losses fills in approved_by"
+                    .to_owned(),
+            );
+        };
         let commit = form
             .release
             .commit
@@ -344,8 +501,8 @@ impl ApprovedPacket {
             carriers,
             read_against,
             losses,
-            approver: form.approved_by.approver,
-            approval: form.approved_by.approval,
+            approver: approved_by.approver,
+            approval: approved_by.approval,
         })
     }
 
@@ -588,7 +745,7 @@ fn at_least_one(field: &str, value: u32) -> Result<u32, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ApprovedPacket, Found, Loss};
+    use super::{ApprovedPacket, Found, Loss, findings_report};
     use knives::commands::release::{ListingReference, LostLine, LostMember, RecordedMember};
     use knives::ids::CommitId;
     use knives::own_lines::{Lost, LostKind};
@@ -654,11 +811,12 @@ mod tests {
         }
     }
 
-    fn difference(packet: &ApprovedPacket, member: &LostMember) -> Option<String> {
-        let commit = CommitId::new(P2);
-        let found = Found {
+    /// What a cut that records P2 and finds `member`'s lines found: no
+    /// member, no carrier, read against nothing.
+    fn found<'a>(commit: &'a CommitId, member: &LostMember) -> Found<'a> {
+        Found {
             release: "integration",
-            commit: &commit,
+            commit,
             builds: false,
             members: Vec::new(),
             carriers: &[],
@@ -668,8 +826,80 @@ mod tests {
                 .iter()
                 .map(|line| Loss::found(member, line))
                 .collect(),
-        };
-        packet.difference(&found)
+        }
+    }
+
+    fn difference(packet: &ApprovedPacket, member: &LostMember) -> Option<String> {
+        let commit = CommitId::new(P2);
+        packet.difference(&found(&commit, member))
+    }
+
+    /// The findings report of `found`, parsed.
+    fn report(found: &Found<'_>) -> serde_json::Value {
+        let text = findings_report(found).expect("serialize the findings report");
+        serde_json::from_str(&text).expect("the findings report is JSON")
+    }
+
+    #[test]
+    fn a_findings_report_counts_identical_findings_in_one_record() {
+        // Given: a cut that finds `alpha.txt:2` lost in P1 twice, then in P2:
+        // two findings equal in every field, and one that differs in the
+        // release that lost it.
+        let commit = CommitId::new(P2);
+        let member = member(&[P1, P1, P2]);
+
+        // When: its findings report is built.
+        let report = report(&found(&commit, &member));
+
+        // Then: two records, in the order first found: P1's of multiplicity
+        // 2, P2's of 1; the release commit is the one it records, and
+        // `approved_by` is null.
+        let at = |pointer: &str| report.pointer(pointer).cloned();
+        let losses = report.get("losses").and_then(serde_json::Value::as_array);
+        assert_eq!(losses.map(Vec::len), Some(2), "{report}");
+        assert_eq!(at("/losses/0/lost_in"), Some(P1.into()), "{report}");
+        assert_eq!(at("/losses/0/multiplicity"), Some(2.into()), "{report}");
+        assert_eq!(at("/losses/1/lost_in"), Some(P2.into()), "{report}");
+        assert_eq!(at("/losses/1/multiplicity"), Some(1.into()), "{report}");
+        assert_eq!(at("/release/commit"), Some(P2.into()), "{report}");
+        assert_eq!(
+            at("/approved_by"),
+            Some(serde_json::Value::Null),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn a_findings_report_is_the_packet_of_its_findings_once_approved_by_is_filled_in() {
+        // Given: the findings report of a cut that finds a loss twice and
+        // another once.
+        let commit = CommitId::new(P2);
+        let member = member(&[P1, P1, P2]);
+        let found = found(&commit, &member);
+        let mut report = report(&found);
+        let dir = tempfile::tempdir().expect("a directory for the report");
+        let path = dir.path().join("report.json");
+
+        // When: the raw report is read as a packet.
+        std::fs::write(&path, report.to_string()).expect("write the report");
+        let raw = ApprovedPacket::read(&path).expect_err("a raw report is no packet");
+
+        // Then: it is unreadable, as its approved_by is null.
+        assert!(raw.contains("approved_by is null"), "{raw}");
+
+        // When: only its approved_by is filled in.
+        report
+            .as_object_mut()
+            .expect("the report is an object")
+            .insert(
+                "approved_by".to_owned(),
+                serde_json::json!({ "approver": "the owner", "approval": "a link" }),
+            );
+        std::fs::write(&path, report.to_string()).expect("write the approved report");
+        let packet = ApprovedPacket::read(&path).expect("an approved report is a packet");
+
+        // Then: it is exactly what the cut found.
+        assert_eq!(packet.difference(&found), None);
     }
 
     #[test]

@@ -1034,7 +1034,11 @@ pub enum ReleaseAction {
         /// two records of one identity (every field but `multiplicity`),
         /// makes FILE unreadable, which refuses the cut. Members and
         /// carriers compare as sets; a record matches `multiplicity`
-        /// findings equal in every field.
+        /// findings equal in every field. A FILE whose `approved_by` is null
+        /// is a findings report, not a packet, and is unreadable: with the
+        /// global `--json` and no `--allow-loss`, a cut refused over lost
+        /// lines prints that report as the only object on stdout, for the
+        /// reviewer to approve and fill in.
         #[arg(long, value_name = "FILE", requires = "allow_loss")]
         expect: Option<PathBuf>,
         /// Record a release cut outside knives: the commit becomes NAME's
