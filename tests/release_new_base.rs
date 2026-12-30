@@ -971,7 +971,7 @@ fn tail_lab_merging(
         W1Published::Note => note_published(&lab, &home, &w1),
         W1Published::Denied => note_on_integration(&lab, &home, DENYING_NOTE, w1.as_str()),
         W1Published::Prefix => {
-            note_on_integration(&lab, &home, "record: published as v1.0.0-int.1", w1.short())
+            note_on_integration(&lab, &home, "record: published as v1.0.0-int.1", w1.short());
         }
     }
     let old_base = commit_at(&lab, "main@upstream");

@@ -303,11 +303,55 @@ pub fn published_release(
 /// half of [`published_release`].
 ///
 /// They are read from the ledger once for every commit a caller asks about.
-/// Other `record:` rows do not count. A note names a commit by its id as a
-/// string, at least 7 hex digits of it in its evidence, so this reads only
-/// the ledger.
+/// Other `record:` rows do not count, and nor does a note whose word after
+/// `record:` only starts with `published` ([`states_publication`]). A note
+/// names a commit by its id as a string, at least 7 hex digits of it in its
+/// evidence, so this reads only the ledger.
 #[derive(Debug)]
 pub struct PublishedNotes<'l>(Vec<&'l Entry>);
+
+/// Whether a note's text states a publication: `record:`, then the word
+/// `published` ended by a space, `.`, `:`, `;`, `,` or the end of the text,
+/// as in `record: published v1.2 at …` or `record: published. Cut …`.
+/// `record: published? no, …` asks and states nothing, and neither does
+/// `record: publishedx`; the words after `published` are the writer's.
+fn states_publication(text: &str) -> bool {
+    text.trim_start()
+        .strip_prefix("record:")
+        .and_then(|rest| rest.trim_start().strip_prefix("published"))
+        .is_some_and(|after| {
+            after
+                .chars()
+                .next()
+                .is_none_or(|next| next.is_whitespace() || matches!(next, '.' | ':' | ';' | ','))
+        })
+}
+
+#[cfg(test)]
+mod published_note_tests {
+    use super::states_publication;
+
+    #[test]
+    fn a_note_states_a_publication_only_with_the_word_published() {
+        for stated in [
+            "record: published v18.18.6-sami at c1db6c5ade36 on sami",
+            "record: published. Cut sami 9ec901e99dca",
+            "record:published: v1",
+            "  record:  published",
+        ] {
+            assert!(states_publication(stated), "{stated}");
+        }
+        for unstated in [
+            "record: published? no, this commit was only a candidate",
+            "record: publishedx",
+            "record: unpublished",
+            "record: candidate, published later",
+            "published v1",
+        ] {
+            assert!(!states_publication(unstated), "{unstated}");
+        }
+    }
+}
 
 impl<'l> PublishedNotes<'l> {
     /// Every `record: published …` note on `release` that `ledger` holds.
@@ -319,11 +363,7 @@ impl<'l> PublishedNotes<'l> {
                 .filter(|entry| {
                     entry.kind == Kind::Note
                         && entry.subject.as_deref() == Some(release)
-                        && entry
-                            .text
-                            .trim_start()
-                            .strip_prefix("record:")
-                            .is_some_and(|rest| rest.trim_start().starts_with("published"))
+                        && states_publication(&entry.text)
                 })
                 .collect(),
         )
@@ -370,6 +410,19 @@ impl<'l> PublishedNotes<'l> {
     /// Whether one of these notes names this commit.
     pub fn note_publishes(&self, commit: &CommitId) -> bool {
         self.naming(&[commit]).is_some()
+    }
+
+    /// Whether one of these notes names this commit by its full id, never
+    /// by a prefix alone: a shorter id may name another commit, one this
+    /// repository may not hold, so where a note is all that tells one
+    /// commit from another, as a release from a branch stacked on it
+    /// (`release_cut::old_chain_ends`), only the full id answers.
+    pub fn note_names_in_full(&self, commit: &CommitId) -> bool {
+        self.0.iter().any(|note| {
+            note.evidence
+                .iter()
+                .any(|evidence| evidence.trim().eq_ignore_ascii_case(commit.as_str()))
+        })
     }
 
     /// Whether `commit` is published, read on that commit itself and under

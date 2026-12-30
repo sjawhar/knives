@@ -2998,6 +2998,24 @@ impl Repo {
         }
     }
 
+    /// The newest commits that both `commit` and `tip` reach: their fork
+    /// point, or each of them where the histories criss-cross.
+    /// [`Self::common_ancestor`] answers only where there is one.
+    pub fn fork_points(&self, commit: &CommitId, tip: &CommitId) -> Result<Vec<CommitId>, JjError> {
+        let commit = self.commit(commit.as_str())?.id().clone();
+        let tip = self.commit(tip.as_str())?.id().clone();
+        let common = block_on(
+            self.repo
+                .index()
+                .common_ancestors(std::slice::from_ref(&commit), std::slice::from_ref(&tip)),
+        )
+        .map_err(|error| JjError::Revision {
+            revision: commit.to_string(),
+            detail: error.to_string(),
+        })?;
+        Ok(common.iter().map(commit_id).collect())
+    }
+
     /// Whether `commit` and `tip` share history: some commit other than the
     /// root commit, which every commit descends from, is an ancestor of both.
     /// The root commit shares none with any commit, and neither does a

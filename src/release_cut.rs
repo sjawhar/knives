@@ -1034,6 +1034,7 @@ pub(crate) fn run_release(
                 // members of the write they are on, and its whole change over
                 // that write is the fix by hand its record holds, so no drift
                 // is read.
+                let drift_carrier = newest_carrier(&opened, &carriers)?;
                 let committed = CommittedCut {
                     commit: published,
                     parents: &parents,
@@ -1047,14 +1048,16 @@ pub(crate) fn run_release(
                         forward_members: Some(&gate.baseline),
                         // The drift is the published commit's own change
                         // over the release it was made on, never over
-                        // itself: a file no member explains is named. A
-                        // record on a new upstream base reads it too: its
-                        // own members, which stand on that base, explain
-                        // every file upstream changed between the two
-                        // bases, and a file none of them explains is a
-                        // change by hand there as anywhere else.
-                        drift_from: carriers
-                            .first()
+                        // itself: a file no member explains is named. That
+                        // release is the carrier that holds every other,
+                        // whatever the order of the parents
+                        // ([`newest_carrier`]). A record on a new upstream
+                        // base reads it too: its own members, which stand
+                        // on that base, explain every file upstream changed
+                        // between the two bases, and a file none of them
+                        // explains is a change by hand there as anywhere
+                        // else.
+                        drift_from: drift_carrier
                             .or_else(|| followed.map(|write| &write.commit))
                             .filter(|_| !matches!(route, FixedRoute::Plain(_)))
                             .map(|from| (from, release::DriftBase::PreviousRelease)),
@@ -2162,8 +2165,9 @@ struct NewBaseRecord {
     last_base: CommitId,
     /// The old chain's ends that no event records: each parent of the
     /// recorded release that holds `last` and that a `record: published`
-    /// note of the branch names ([`old_chain_ends`]). Empty where
-    /// the release merges `last` itself, or a write the ledger records. The
+    /// note of the branch names by its full id ([`old_chain_ends`]). Empty
+    /// where no parent is one, as where the release merges `last` itself,
+    /// or a write the ledger records, and nothing published above it. The
     /// event names each, so a reader of the record knows that the proof
     /// answers for the releases published after `last` too.
     ends: Vec<CommitId>,
@@ -2251,21 +2255,27 @@ fn new_base_parents_refused(
         return Ok(true);
     }
     // A parent above the newest recorded write that no `record: published`
-    // note of the branch names may be a stacked member as well as a release
-    // nobody recorded, and nothing here tells the two apart: read as a
-    // member it stands on the old base, read as the old chain's end it
-    // would take a branch out of the member audit.
+    // note of the branch names by its full id may be a stacked member as
+    // well as a release nobody recorded, and nothing here tells the two
+    // apart: read as a member it stands on the old base, read as the old
+    // chain's end it would take a branch out of the member audit.
     if !unpublished.is_empty() {
         let shorts: Vec<&str> = unpublished.iter().map(CommitId::short).collect();
+        let evidence: Vec<String> = unpublished
+            .iter()
+            .map(|parent| format!("--evidence {}", parent.as_str()))
+            .collect();
         println!(
             "{refusing}: {} of {recorded}'s parents ({}) hold {last}, {name}'s newest recorded \
-             write, and no `record: published` note of {name} names it, so nothing tells it \
-             from a branch stacked on the release, and it is no release of the old chain for \
-             this record to end (a tag names no branch, so it is not enough); where {name} was \
-             published there, record it with `knives notch {name} -m \"record: published ...\" \
-             --evidence <commit>`, then cut again; nothing was written",
+             write, and no `record: published` note of {name} names it by its full id, so \
+             nothing tells it from a branch stacked on the release, and it is no release of the \
+             old chain for this record to end (a tag names no branch, and a shorter id may name \
+             another commit, so neither is enough); where {name} was published there, record \
+             it with `knives notch {name} -m \"record: published ...\"` and its full id ({}), \
+             then cut again; nothing was written",
             shorts.len(),
             shorts.join(", "),
+            evidence.join("; "),
         );
         return Ok(true);
     }
@@ -2452,14 +2462,15 @@ fn checked_new_base(
 /// the old chain's ends though no event records them ([`old_chain_ends`]).
 #[derive(Debug, Default)]
 struct OldChainEnds {
-    /// Each parent that descends from the branch's newest recorded write and
-    /// that a `record: published` note of the branch names: a release of
-    /// the old chain published after its last record. The record holds it
-    /// as an earlier write, a carrier and no member, and names it
-    /// ([`NewBaseRecord::ends`]).
+    /// Each parent that holds the branch's newest recorded write and that a
+    /// `record: published` note of the branch names by its full id: a
+    /// release of the old chain published after its last record. The
+    /// record holds it as an earlier write, a carrier and no member, and
+    /// names it ([`NewBaseRecord::ends`]).
     ends: Vec<CommitId>,
-    /// Each parent that descends from that write and that no such note
-    /// names, which [`new_base_parents_refused`] refuses, naming it.
+    /// Each parent that holds that write other than through the upstream
+    /// trunk and that no such note names, which
+    /// [`new_base_parents_refused`] refuses, naming it.
     unpublished: Vec<CommitId>,
 }
 
@@ -2474,13 +2485,18 @@ struct OldChainEnds {
 /// copy re-signed before its first push
 /// ([`knives::release_model::published_holds`]). That is a release of the
 /// old chain made on it and never recorded, or a branch stacked on it, and
-/// only a `record: published` note of `name` that names it tells the two
-/// apart ([`release::PublishedNotes::note_publishes`]). A tag does not: it
-/// is read in this clone, any clone may set one, and it names no branch,
-/// so a tag on a branch stacked on the release would take that branch out
-/// of the member audit. Where the ledger records no write of `name`, or
-/// this repository does not hold the newest one, nothing counts, and
-/// [`checked_new_base`] refuses the record for that reason.
+/// only a `record: published` note of `name` that names it by its full id
+/// tells the two apart ([`release::PublishedNotes::note_names_in_full`]).
+/// A tag does not: it is read in this clone, any clone may set one, and it
+/// names no branch, so a tag on a branch stacked on the release would take
+/// that branch out of the member audit. Nor does a prefix of its id, which
+/// may name another commit. A parent with no such note is `unpublished`,
+/// unless it holds the write through the trunk alone
+/// ([`holds_through_trunk`]): a branch made on a trunk that merged the
+/// release, which is a member as on every other cut. Where the ledger
+/// records no write of `name`, or this repository does not hold the newest
+/// one, nothing counts, and [`checked_new_base`] refuses the record for
+/// that reason.
 fn old_chain_ends(
     opened: &knives::jj::Repo,
     (ledger, name, entry): (&[knives::ledger::Entry], &str, &knives::config::RepoEntry),
@@ -2503,13 +2519,58 @@ fn old_chain_ends(
         {
             continue;
         }
-        if notes.note_publishes(&parent) {
+        if notes.note_names_in_full(&parent) {
             found.ends.push(parent);
-        } else {
+        } else if !holds_through_trunk(opened, &last, (&parent, trunk))? {
             found.unpublished.push(parent);
         }
     }
     Ok(found)
+}
+
+/// Whether `parent` holds `last`, the branch's newest recorded write,
+/// through the upstream `trunk`: a fork point of the two holds `last`
+/// ([`knives::release_model::published_holds`]) and is no commit of
+/// `last`'s own change, as where upstream merged the release and `parent`
+/// is a branch made on the trunk since. A release of the old chain made on
+/// `last` forks from the trunk at `last` itself, or below it.
+fn holds_through_trunk(
+    opened: &knives::jj::Repo,
+    last: &CommitId,
+    (parent, trunk): (&CommitId, &CommitId),
+) -> anyhow::Result<bool> {
+    let own_change = opened.change_id_of(last.as_str())?;
+    for fork in opened.fork_points(parent, trunk)? {
+        if opened.change_id_of(fork.as_str())? != own_change
+            && knives::release_model::published_holds(opened, last, &fork)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The carrier of a release that holds every other carrier of it
+/// ([`knives::release_model::published_holds`]): the release it was made
+/// on, such as the old chain's end where a record on a new upstream base
+/// merges the last record too. The first carrier where none holds all the
+/// others, and `None` where there is none. The order of the parents does
+/// not change the answer where one holds all.
+fn newest_carrier<'c>(
+    opened: &knives::jj::Repo,
+    carriers: &'c [CommitId],
+) -> anyhow::Result<Option<&'c CommitId>> {
+    'candidates: for candidate in carriers {
+        for other in carriers {
+            if other != candidate
+                && !knives::release_model::published_holds(opened, other, candidate)?
+            {
+                continue 'candidates;
+            }
+        }
+        return Ok(Some(candidate));
+    }
+    Ok(carriers.first())
 }
 
 /// A correction's ordinary withdrawals and the transient qualification

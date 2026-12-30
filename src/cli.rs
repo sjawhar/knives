@@ -1120,13 +1120,20 @@ pub enum ReleaseAction {
         /// records: a parent that holds the newest recorded write (a
         /// descendant, the same change, or a descendant of a standing
         /// rewrite of it), that the upstream trunk does not hold, and that a
-        /// `record: published` note of the branch names (`knives notch
-        /// <branch> -m "record: published ..." --evidence <commit>`). A tag
-        /// is not enough: it names no branch. The record reads such a
-        /// parent as the old chain's end, a carrier and no member, and
+        /// `record: published` note of the branch names by its full commit
+        /// id (`knives notch <branch> -m "record: published ..." --evidence
+        /// <full commit id>`). A tag is not enough: it names no branch. Nor
+        /// is a prefix of the id, which may name another commit, or a note
+        /// whose word after `record:` is not `published` ended by a space,
+        /// `.`, `:`, `;`, `,` or the end of the text. The record reads such
+        /// a parent as the old chain's end, a carrier and no member, and
         /// names it, so no release published after the last record needs a
-        /// record of its own first. A parent that holds the newest recorded
-        /// write and that no such note names is refused, naming it. A
+        /// record of its own first; where the release merges the last
+        /// record too, the drift is read from the end. A parent that holds
+        /// the newest recorded write and that no such note names is
+        /// refused, naming it, unless it holds that write through the
+        /// upstream trunk alone, as a branch made on a trunk that merged
+        /// the release does: that is a member, as on every cut. A
         /// carrier is no member, so a release whose own members all stand
         /// on the new base, merged onto the old record, passes: knives
         /// cannot tell that from a line rebuilt on the new base, and the
