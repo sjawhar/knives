@@ -5,7 +5,11 @@
 //! write's commit with a plain fetch of those refs, right after the write is
 //! recorded. A push the remote refuses appends no event and leaves every
 //! bookmark where it was before the command, and the same command records
-//! the write once the remote takes the push. A publish remote that pushes
+//! the write once the remote takes the push. A push that another writer's
+//! push of the same ref at the same commit beat publishes the write all the
+//! same; one at another commit is refused. A cut killed after the remote
+//! took its cut ref, and before its event, records once when run again. A
+//! publish remote that pushes
 //! to another repository than the one it fetches from is refused before the
 //! push, as a refused push is. A write whose fork another writer changed
 //! during its push moves nothing and appends nothing, and says the same
@@ -252,6 +256,210 @@ fn a_cut_whose_push_is_refused_records_nothing_and_records_the_cut_once_the_push
     assert_eq!(
         event.evidence.first().map(String::as_str),
         Some(created.as_str())
+    );
+    let reference = format!("refs/knives/cuts/{}", created.as_str());
+    assert_eq!(
+        git_output(&lab.temp_origin(), ["rev-parse", "--verify", &reference]),
+        created.as_str()
+    );
+}
+
+/// Make the bare remote at `remote` create each `refs/knives/cuts/*` ref a
+/// push names at `at`, a shell word read in the hook where `$new` is the
+/// commit the push names, before the remote takes the push: as another
+/// writer's push of the same ref would, landing first. The remote then
+/// refuses the push's own creation of the ref, which it holds already.
+fn another_writer_pushes_cut_refs_first(remote: &Path, at: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let hook = remote.join("hooks").join("pre-receive");
+    std::fs::create_dir_all(hook.parent().expect("a hook has a directory"))
+        .expect("create the remote's hooks directory");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nwhile read old new ref; do\n  case \"$ref\" in\n    refs/knives/cuts/*)\n      \
+             ( unset GIT_QUARANTINE_PATH; git update-ref \"$ref\" {at} '' ) || exit 1 ;;\n  esac\n\
+             done\nexit 0\n"
+        ),
+    )
+    .expect("write the pre-receive hook");
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
+        .expect("make the hook executable");
+    hook
+}
+
+#[test]
+fn a_cut_whose_ref_another_writer_pushed_at_the_same_commit_during_its_push_records_the_cut() {
+    // Given: two branches, and a publish remote where another writer's push
+    // of each cut ref, at the commit the cut's own push names, lands while
+    // that push is in flight, as two records of one release at once push
+    // the same ref.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = release_test_home(&lab);
+    another_writer_pushes_cut_refs_first(&lab.temp_origin(), "\"$new\"");
+
+    // When: the cut runs.
+    let recorded = knives_release(&lab, &home, &["cut", RELEASE]);
+
+    // Then: the remote holds the cut's ref at the cut's commit, as the
+    // cut's own push would have left it, so the cut is published and
+    // recorded: one event, of the cut.
+    let out = text(&recorded);
+    assert_eq!(recorded.status.code(), Some(0), "{out}");
+    let created = commit_at(&lab, RELEASE);
+    let reference = format!("refs/knives/cuts/{}", created.as_str());
+    assert_eq!(
+        git_output(&lab.temp_origin(), ["rev-parse", "--verify", &reference]),
+        created.as_str()
+    );
+    let events = entries(&home);
+    assert_eq!(events.len(), 1, "{out}");
+    assert_eq!(
+        events[0].evidence.first().map(String::as_str),
+        Some(created.as_str()),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_cut_whose_ref_another_writer_pushed_at_another_commit_during_its_push_records_nothing() {
+    // Given: two branches, and a publish remote where another writer's push
+    // of each cut ref, at another commit than the cut's (the remote's
+    // `main`), lands while the cut's own push is in flight.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = release_test_home(&lab);
+    let main = git_output(
+        &lab.temp_origin(),
+        ["rev-parse", "--verify", "refs/heads/main"],
+    );
+    another_writer_pushes_cut_refs_first(&lab.temp_origin(), &main);
+    let bookmarks = local_bookmarks(&lab);
+
+    // When: the cut runs.
+    let refused = knives_release(&lab, &home, &["cut", RELEASE]);
+
+    // Then: the write is not published, so it exits 3, appends no event and
+    // moves no bookmark, and the remote's ref stays at the other commit.
+    let out = text(&refused);
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(entries(&home).is_empty(), "{out}");
+    assert_eq!(local_bookmarks(&lab), bookmarks, "{out}");
+    assert!(out.contains("was not published to origin"), "{out}");
+    let listed = git_output(
+        &lab.temp_origin(),
+        [
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/knives/cuts/",
+        ],
+    );
+    assert_eq!(listed.trim(), main.trim(), "{out}");
+}
+
+#[test]
+fn a_cut_killed_after_the_remote_took_its_cut_ref_records_once_when_run_again() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::process::CommandExt as _;
+
+    // Given: two branches, and a publish remote whose post-receive hook,
+    // which runs after the remote took the refs a push names, marks each
+    // push of a cut ref and waits for a gate.
+    let lab = Lab::new();
+    lab.branch("feat/alpha", "alpha.txt", "alpha\n");
+    lab.branch("feat/beta", "beta.txt", "beta\n");
+    let (home, _consumer) = release_test_home(&lab);
+    let bookmarks = local_bookmarks(&lab);
+    let gates = tempfile::tempdir().expect("gate directory");
+    let (marker, gate) = (gates.path().join("pushed"), gates.path().join("gate"));
+    let hook = lab.temp_origin().join("hooks").join("post-receive");
+    std::fs::create_dir_all(hook.parent().expect("a hook has a directory"))
+        .expect("create the remote's hooks directory");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nwhile read old new ref; do\n  case \"$ref\" in\n  refs/knives/cuts/*)\n    \
+             : > '{marker}'\n    n=0\n    while [ ! -e '{gate}' ] && [ \"$n\" -lt 12000 ]; do \
+             sleep 0.02; n=$((n + 1)); done;;\n  esac\ndone\n",
+            marker = marker.display(),
+            gate = gate.display(),
+        ),
+    )
+    .expect("write the post-receive hook");
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
+        .expect("make the hook executable");
+
+    // When: the cut runs in a process group of its own, and is killed with
+    // SIGKILL once the remote holds its cut ref, before it returns from
+    // that push, so before it moves a bookmark or appends its event.
+    let mut command =
+        lab::release_command(&lab, &home, lab::ReleaseOutput::Text, &["cut", RELEASE]);
+    command
+        .process_group(0)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().expect("spawn the cut");
+    let mut reached = false;
+    for _ in 0..12_000 {
+        if marker.exists() {
+            reached = true;
+            break;
+        }
+        if child.try_wait().expect("poll the cut").is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if !reached {
+        let _ = child.kill();
+        let output = child.wait_with_output().expect("collect the cut");
+        panic!("the cut never pushed its cut ref: {}", text(&output));
+    }
+    let group = rustix::process::Pid::from_child(&child);
+    rustix::process::kill_process_group(group, rustix::process::Signal::KILL)
+        .expect("kill the cut's process group");
+    let killed = child.wait_with_output().expect("collect the killed cut");
+    std::fs::write(&gate, "").expect("open the gate");
+    std::fs::remove_file(&hook).expect("remove the post-receive hook");
+
+    // Then: the cut died by the signal; the remote holds a cut ref no event
+    // records; no event was appended and no bookmark made or moved.
+    assert_eq!(killed.status.code(), None, "{}", text(&killed));
+    let mut orphan = String::new();
+    for _ in 0..12_000 {
+        orphan = git_output(
+            &lab.temp_origin(),
+            ["for-each-ref", "--format=%(refname)", "refs/knives/cuts/"],
+        );
+        if !orphan.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(orphan.starts_with("refs/knives/cuts/"), "{orphan}");
+    assert!(entries(&home).is_empty(), "the killed cut appended nothing");
+    assert_eq!(
+        local_bookmarks(&lab),
+        bookmarks,
+        "the killed cut moved nothing"
+    );
+
+    // When: the same command runs again.
+    let recorded = knives_release(&lab, &home, &["cut", RELEASE]);
+
+    // Then: it makes and records the cut once, published under its cut ref.
+    let out = text(&recorded);
+    assert_eq!(recorded.status.code(), Some(0), "{out}");
+    let created = commit_at(&lab, RELEASE);
+    let events = entries(&home);
+    assert_eq!(events.len(), 1, "{out}");
+    assert_eq!(
+        events[0].evidence.first().map(String::as_str),
+        Some(created.as_str()),
+        "{out}"
     );
     let reference = format!("refs/knives/cuts/{}", created.as_str());
     assert_eq!(
