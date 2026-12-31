@@ -14,6 +14,9 @@
 #[path = "common/lab.rs"]
 mod lab;
 
+#[path = "common/race.rs"]
+mod race;
+
 use lab::{Lab, another_place_on_this_host, ended_boot, release_test_home, this_boot};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -545,8 +548,9 @@ fn behind_two_links(workspace: &Path) -> PathBuf {
 }
 
 #[test]
-fn finish_keeps_the_edit_of_a_workspace_behind_a_chain_of_links() {
-    // Given: the workspace, with an edit, reached through two symbolic links
+fn finish_keeps_the_edit_of_a_workspace_behind_a_chain_of_links_and_removes_it() {
+    // Given: the workspace `start` opened, with an edit, moved and reached
+    // through two symbolic links
     let lab = Lab::new();
     let (home, _consumer) = release_test_home(&lab);
     let workspace = start(&lab, &home);
@@ -556,7 +560,8 @@ fn finish_keeps_the_edit_of_a_workspace_behind_a_chain_of_links() {
     // When: the branch is finished
     let finished = finish(&lab, &home, &[]);
 
-    // Then: the edit is in a commit, and the links and the directory stay
+    // Then: the edit is in a commit; the directory and the link at the path
+    // are removed, and only then the registration
     assert!(finished.status.success(), "{}", shown(&finished));
     let carrying = jj(
         &lab.work,
@@ -570,7 +575,80 @@ fn finish_keeps_the_edit_of_a_workspace_behind_a_chain_of_links() {
         ],
     );
     assert!(!carrying.trim().is_empty(), "{}", shown(&finished));
-    assert!(real.join("notes.txt").is_file());
+    assert!(
+        std::fs::symlink_metadata(&real).is_err(),
+        "the directory behind the links survived: {}",
+        shown(&finished)
+    );
+    assert!(
+        std::fs::symlink_metadata(&workspace).is_err(),
+        "the link at the path survived: {}",
+        shown(&finished)
+    );
+    let names = jj(&lab.work, &["workspace", "list", "-T", r#"name ++ "\n""#]);
+    assert!(!names.contains("feat-gamma"), "{names}");
+}
+
+#[test]
+fn finish_refuses_a_link_to_a_workspace_start_recorded_no_directory_for() {
+    // Given: the workspace reached through two symbolic links, under a claim
+    // an older knives took, which recorded no directory
+    let lab = Lab::new();
+    let (home, _consumer) = release_test_home(&lab);
+    let workspace = start(&lab, &home);
+    let real = behind_two_links(&workspace);
+    let path = home.path().join("state.json");
+    let mut state: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("read state"))
+            .expect("parse state");
+    state
+        .as_object_mut()
+        .expect("state object")
+        .remove("workspaces");
+    std::fs::write(&path, state.to_string()).expect("write state");
+
+    // When: the branch is finished
+    let refused = finish(&lab, &home, &[]);
+
+    // Then: it refuses, naming the link and the directory it leads to; the
+    // directory, the link, the registration and the claim stay
+    assert_eq!(refused.status.code(), Some(3), "{}", shown(&refused));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    let target = real.canonicalize().expect("resolve the directory");
+    assert!(
+        stderr.contains(&format!(
+            "{} is a symbolic link to {}",
+            workspace.display(),
+            target.display()
+        )),
+        "{}",
+        shown(&refused)
+    );
+    assert!(real.join(".jj").is_dir());
+    assert!(std::fs::symlink_metadata(&workspace).is_ok());
+    let names = jj(&lab.work, &["workspace", "list", "-T", r#"name ++ "\n""#]);
+    assert!(names.contains("feat-gamma"), "{names}");
+    assert!(claim_held(&home));
+
+    // When: `start` takes the directory as the workspace, as the refusal
+    // says, and the branch is finished again
+    start(&lab, &home);
+    let finished = finish(&lab, &home, &[]);
+
+    // Then: the directory and the link go, then the registration
+    assert!(finished.status.success(), "{}", shown(&finished));
+    assert!(
+        std::fs::symlink_metadata(&real).is_err(),
+        "{}",
+        shown(&finished)
+    );
+    assert!(
+        std::fs::symlink_metadata(&workspace).is_err(),
+        "{}",
+        shown(&finished)
+    );
+    let names = jj(&lab.work, &["workspace", "list", "-T", r#"name ++ "\n""#]);
+    assert!(!names.contains("feat-gamma"), "{names}");
 }
 
 #[test]
@@ -591,6 +669,799 @@ fn finish_does_not_forget_an_unreadable_workspace_behind_a_link() {
     let names = jj(&lab.work, &["workspace", "list", "-T", r#"name ++ "\n""#]);
     assert!(names.contains("feat-gamma"), "{names}");
     assert!(claim_held(&home));
+}
+
+/// The names of the workspaces the checkout's repository lists, one a line.
+fn workspace_names(checkout: &Path) -> String {
+    jj(checkout, &["workspace", "list", "-T", r#"name ++ "\n""#])
+}
+
+/// The C source of a library that, loaded into a process, moves the
+/// directory `KNIVES_TEST_CHECKED` names to `KNIVES_TEST_MOVE_TO` and puts
+/// the one at `KNIVES_TEST_SUBSTITUTE` in its place, once, right before the
+/// first open of that path that follows no symbolic link at its end: a
+/// removal's open, after every check of the directory. It says so on stderr.
+const REPLACE_BEFORE_OPEN: &str = r#"
+#undef _FORTIFY_SOURCE
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+typedef int (*open_fn)(const char *, int, ...);
+typedef int (*openat_fn)(int, const char *, int, ...);
+
+static int fired;
+
+/* Whether `path`, opened relative to `fd`, names `checked`. */
+static int names_checked(int fd, const char *path, const char *checked)
+{
+    if (strcmp(path, checked) == 0) {
+        return 1;
+    }
+    const char *slash = strrchr(checked, '/');
+    if (slash == NULL || fd == AT_FDCWD || strcmp(path, slash + 1) != 0) {
+        return 0;
+    }
+    char link[64];
+    char parent[4096];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    ssize_t length = readlink(link, parent, sizeof parent);
+    return length == slash - checked && memcmp(parent, checked, (size_t)length) == 0;
+}
+
+static void replace_before(int fd, const char *path, int flags)
+{
+    const char *checked = getenv("KNIVES_TEST_CHECKED");
+    if (fired || checked == NULL || (flags & O_NOFOLLOW) == 0 ||
+        !names_checked(fd, path, checked)) {
+        return;
+    }
+    fired = 1;
+    const char *aside = getenv("KNIVES_TEST_MOVE_TO");
+    const char *substitute = getenv("KNIVES_TEST_SUBSTITUTE");
+    if (aside == NULL || substitute == NULL || rename(checked, aside) != 0 ||
+        rename(substitute, checked) != 0) {
+        perror("replacement fixture");
+        _exit(78);
+    }
+    fputs("replacement fixture: put another directory at the checked path before its open\n",
+          stderr);
+}
+
+static mode_t mode_of(int flags, va_list args)
+{
+    return ((flags & O_CREAT) != 0 || (flags & O_TMPFILE) == O_TMPFILE) ? va_arg(args, mode_t) : 0;
+}
+
+#define OPEN_AT(name)                                                                    \
+    int name(int fd, const char *path, int flags, ...)                                   \
+    {                                                                                    \
+        va_list args;                                                                    \
+        va_start(args, flags);                                                           \
+        mode_t mode = mode_of(flags, args);                                              \
+        va_end(args);                                                                    \
+        replace_before(fd, path, flags);                                                 \
+        openat_fn real = (openat_fn)dlsym(RTLD_NEXT, #name);                             \
+        return real(fd, path, flags, mode);                                              \
+    }
+
+#define OPEN(name)                                                                       \
+    int name(const char *path, int flags, ...)                                           \
+    {                                                                                    \
+        va_list args;                                                                    \
+        va_start(args, flags);                                                           \
+        mode_t mode = mode_of(flags, args);                                              \
+        va_end(args);                                                                    \
+        replace_before(AT_FDCWD, path, flags);                                           \
+        open_fn real = (open_fn)dlsym(RTLD_NEXT, #name);                                 \
+        return real(path, flags, mode);                                                  \
+    }
+
+OPEN_AT(openat)
+OPEN_AT(openat64)
+OPEN(open)
+OPEN(open64)
+"#;
+
+/// [`REPLACE_BEFORE_OPEN`], built in `scratch`.
+fn replacement_fixture(scratch: &Path) -> PathBuf {
+    let source = scratch.join("replace_before_open.c");
+    let library = scratch.join("replace_before_open.so");
+    std::fs::write(&source, REPLACE_BEFORE_OPEN).expect("write the fixture's source");
+    let built = Command::new("cc")
+        .args([
+            "-Wall", "-Wextra", "-Werror", "-O2", "-shared", "-fPIC", "-o",
+        ])
+        .arg(&library)
+        .arg(&source)
+        .arg("-ldl")
+        .output()
+        .expect("run cc");
+    assert!(
+        built.status.success(),
+        "fixture: cc failed: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    library
+}
+
+/// [`finish`] with `library` ([`REPLACE_BEFORE_OPEN`]) loaded, to put the
+/// directory at `substitute` in place of the one at `checked`, which goes to
+/// `aside`.
+fn finish_replacing(
+    lab: &Lab,
+    home: &tempfile::TempDir,
+    library: &Path,
+    [checked, aside, substitute]: [&Path; 3],
+) -> Output {
+    lab::knives_command(
+        &lab.work,
+        home.path(),
+        lab.temp_path(),
+        &["--text", "finish", "feat/gamma", "--repo", "demo"],
+    )
+    .env("KNIVES_OWNER", OWNER)
+    .env("LD_PRELOAD", library)
+    .env("KNIVES_TEST_CHECKED", checked)
+    .env("KNIVES_TEST_MOVE_TO", aside)
+    .env("KNIVES_TEST_SUBSTITUTE", substitute)
+    .output()
+    .expect("finish")
+}
+
+/// The workspace `start` opened, reached through two symbolic links, where
+/// it now is, and another directory beside it with a file of its own.
+fn linked_workspace_beside_another(lab: &Lab, home: &tempfile::TempDir) -> (PathBuf, PathBuf) {
+    let workspace = start(lab, home);
+    let real = behind_two_links(&workspace)
+        .canonicalize()
+        .expect("resolve the workspace");
+    let other = real.with_file_name("unrelated");
+    std::fs::create_dir(&other).expect("create the other directory");
+    std::fs::write(other.join("sentinel.txt"), "not a workspace\n").expect("write its file");
+    (real, other)
+}
+
+#[test]
+fn finish_removes_nothing_of_a_directory_put_in_place_of_the_workspace_after_its_check() {
+    // Given: the workspace `start` opened, reached through two symbolic
+    // links, and a fixture that puts another directory at the workspace's
+    // path once every check is done, right before the removal opens it
+    let lab = Lab::new();
+    let (home, _consumer) = release_test_home(&lab);
+    let (real, other) = linked_workspace_beside_another(&lab, &home);
+    let workspace = lab.work.parent().expect("parent").join("feat-gamma");
+    let aside = real.with_file_name("feat-gamma-aside");
+    let fixture = tempfile::tempdir().expect("fixture directory");
+
+    // When: the branch is finished with the fixture loaded
+    let refused = finish_replacing(
+        &lab,
+        &home,
+        &replacement_fixture(fixture.path()),
+        [&real, &aside, &other],
+    );
+
+    // Then: the directory was replaced, and finish removed nothing of the
+    // one it found: it names the path and says the finish is not done; the
+    // directory moved aside, the link and the registration stay
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("replacement fixture: put another directory"),
+        "the fixture did not fire: {}",
+        shown(&refused)
+    );
+    assert_eq!(refused.status.code(), Some(3), "{}", shown(&refused));
+    assert!(
+        real.join("sentinel.txt").is_file(),
+        "the directory put in place was removed: {}",
+        shown(&refused)
+    );
+    let stdout = String::from_utf8_lossy(&refused.stdout);
+    assert!(
+        stdout.contains(&format!("{}, which the symbolic link", real.display()))
+            && stdout.contains("another was put in its place"),
+        "{}",
+        shown(&refused)
+    );
+    assert!(aside.join(".jj").is_dir(), "{}", shown(&refused));
+    assert!(
+        std::fs::symlink_metadata(&workspace).is_ok_and(|found| found.is_symlink()),
+        "{}",
+        shown(&refused)
+    );
+    assert!(workspace_names(&lab.work).contains("feat-gamma"));
+    assert!(
+        claim_held(&home),
+        "the claim was released: {}",
+        shown(&refused)
+    );
+}
+
+#[test]
+fn finish_with_the_replacement_fixture_loaded_and_nothing_replaced_removes_the_workspace() {
+    // Given: the case above, with the fixture watching a path nothing opens
+    let lab = Lab::new();
+    let (home, _consumer) = release_test_home(&lab);
+    let (real, other) = linked_workspace_beside_another(&lab, &home);
+    let workspace = lab.work.parent().expect("parent").join("feat-gamma");
+    let unopened = real.with_file_name("never-opened");
+    let fixture = tempfile::tempdir().expect("fixture directory");
+
+    // When: the branch is finished with the fixture loaded
+    let finished = finish_replacing(
+        &lab,
+        &home,
+        &replacement_fixture(fixture.path()),
+        [&unopened, &real.with_file_name("aside"), &other],
+    );
+
+    // Then: nothing was replaced; the directory and the link go, then the
+    // registration, and the other directory stays
+    assert!(finished.status.success(), "{}", shown(&finished));
+    assert!(
+        !String::from_utf8_lossy(&finished.stderr).contains("replacement fixture"),
+        "{}",
+        shown(&finished)
+    );
+    assert!(
+        std::fs::symlink_metadata(&real).is_err(),
+        "{}",
+        shown(&finished)
+    );
+    assert!(
+        std::fs::symlink_metadata(&workspace).is_err(),
+        "{}",
+        shown(&finished)
+    );
+    assert!(other.join("sentinel.txt").is_file());
+    assert!(!workspace_names(&lab.work).contains("feat-gamma"));
+}
+
+/// `finish feat/gamma` by its owner with the race fixture at `library`
+/// loaded, set as `settings` say ([`race::with_race`]). With
+/// `KNIVES_TEST_RACE_TRACE` set, the fixture names each `statx` it counts,
+/// and the output is printed: how a `stat:N` row finds its `N`.
+fn finish_racing(
+    lab: &Lab,
+    home: &tempfile::TempDir,
+    library: &Path,
+    settings: &[(&str, &Path)],
+) -> Output {
+    let mut command = lab::knives_command(
+        &lab.work,
+        home.path(),
+        lab.temp_path(),
+        &["--text", "finish", "feat/gamma", "--repo", "demo"],
+    );
+    command.env("KNIVES_OWNER", OWNER);
+    race::with_race(&mut command, library, settings);
+    let trace = std::env::var_os("KNIVES_TEST_RACE_TRACE").is_some();
+    if trace {
+        command.env("KNIVES_RACE_TRACE", "1");
+    }
+    let output = command.output().expect("finish");
+    if trace {
+        eprintln!("{}", shown(&output));
+    }
+    output
+}
+
+/// Whether the race fixture acted in `output`'s run, at `at` ("open",
+/// "removal" or "stat").
+fn raced(output: &Output, at: &str) -> bool {
+    String::from_utf8_lossy(&output.stderr).contains(&format!("race fixture: acted at the {at}"))
+}
+
+/// A copy of the workspace at `workspace`, made at `copy` with every file
+/// and jj's state in it, plus a file of its own, which is returned.
+fn copy_of_workspace(workspace: &Path, copy: &Path) -> PathBuf {
+    let copied = Command::new("cp")
+        .arg("-a")
+        .arg(workspace)
+        .arg(copy)
+        .output()
+        .expect("run cp");
+    assert!(copied.status.success(), "{copied:?}");
+    let only = copy.join("copy-only.txt");
+    std::fs::write(&only, "the copy's own\n").expect("write the copy's file");
+    only
+}
+
+/// The workspace `start` opened, a copy of it beside it, and where the race
+/// fixture moves the workspace when it puts the copy in its place: the
+/// workspace, the copy, the copy's own file and that place.
+fn workspace_and_copy(lab: &Lab, home: &tempfile::TempDir) -> [PathBuf; 4] {
+    let workspace = start(lab, home);
+    let copy = workspace.with_file_name("feat-gamma-copy");
+    let only = copy_of_workspace(&workspace, &copy);
+    let aside = workspace.with_file_name("feat-gamma-aside");
+    [workspace, copy, only, aside]
+}
+
+/// Finishes feat/gamma where the race fixture puts the copy
+/// ([`workspace_and_copy`]) in place of the workspace right after the
+/// `count`th `statx` of the workspace's path.
+fn finish_swapping_after_stat(
+    lab: &Lab,
+    home: &tempfile::TempDir,
+    [workspace, copy, _, aside]: &[PathBuf; 4],
+    count: &str,
+) -> Output {
+    let fixture = tempfile::tempdir().expect("fixture directory");
+    finish_racing(
+        lab,
+        home,
+        &race::race_fixture(fixture.path()),
+        &[
+            ("AT", Path::new(count)),
+            ("CHECKED", workspace),
+            ("MOVE_FROM", workspace),
+            ("MOVE_TO", aside),
+            ("SUBSTITUTE", copy),
+            ("PUT_AT", workspace),
+        ],
+    )
+}
+
+#[test]
+fn finish_refuses_a_copy_put_in_place_of_the_workspace_after_its_record_matched() {
+    // Given: the workspace `start` opened, and a copy of it with a file of
+    // its own, which the race fixture puts at the workspace's path right
+    // after the read that matched the path to the directory `start` opened
+    // (the third `statx` of the path: the first two read jj's record of
+    // it), before the directory there is read for the disposal
+    let lab = Lab::new();
+    let (home, _consumer) = release_test_home(&lab);
+    let paths = workspace_and_copy(&lab, &home);
+    let [workspace, _, only, aside] = &paths;
+
+    // When: the branch is finished
+    let refused = finish_swapping_after_stat(&lab, &home, &paths, "stat:3");
+
+    // Then: the copy is not the directory `start` opened, so it is refused
+    // and nothing changed: the copy and its file, the workspace moved aside,
+    // the registration and the claim all stay
+    assert!(
+        raced(&refused, "stat"),
+        "the fixture did not act: {}",
+        shown(&refused)
+    );
+    assert_eq!(refused.status.code(), Some(3), "{}", shown(&refused));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains(&format!(
+            "{} is not the directory `knives start` opened as its workspace",
+            workspace.display()
+        )),
+        "{}",
+        shown(&refused)
+    );
+    assert!(
+        workspace
+            .join(only.file_name().expect("file name"))
+            .is_file(),
+        "the copy was removed: {}",
+        shown(&refused)
+    );
+    assert!(aside.join(".jj").is_dir(), "{}", shown(&refused));
+    assert!(workspace_names(&lab.work).contains("feat-gamma"));
+    assert!(claim_held(&home), "{}", shown(&refused));
+}
+
+#[test]
+fn finish_refuses_a_copy_put_in_place_of_the_workspace_before_its_record_matched() {
+    // Given: the case above, with the copy put in place one read earlier,
+    // before the read that matches the path to the directory `start` opened
+    let lab = Lab::new();
+    let (home, _consumer) = release_test_home(&lab);
+    let paths = workspace_and_copy(&lab, &home);
+    let [workspace, _, only, aside] = &paths;
+
+    // When: the branch is finished
+    let refused = finish_swapping_after_stat(&lab, &home, &paths, "stat:2");
+
+    // Then: the copy is refused as a copy, and nothing changed
+    assert!(
+        raced(&refused, "stat"),
+        "the fixture did not act: {}",
+        shown(&refused)
+    );
+    assert_eq!(refused.status.code(), Some(3), "{}", shown(&refused));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("it is a copy of it, or one made since"),
+        "{}",
+        shown(&refused)
+    );
+    assert!(
+        workspace
+            .join(only.file_name().expect("file name"))
+            .is_file()
+    );
+    assert!(aside.join(".jj").is_dir());
+    assert!(workspace_names(&lab.work).contains("feat-gamma"));
+    assert!(claim_held(&home));
+}
+
+#[test]
+fn finish_leaves_a_directory_put_in_place_of_the_emptied_workspace_before_it_goes() {
+    // Given: the workspace `start` opened, and an empty directory of no
+    // workspace, which the race fixture puts at the workspace's path once
+    // the workspace is emptied, right before the step that removes the
+    // directory itself by its name
+    let lab = Lab::new();
+    let (home, _consumer) = release_test_home(&lab);
+    let workspace = start(&lab, &home);
+    let aside = workspace.with_file_name("feat-gamma-aside");
+    let theirs = workspace.with_file_name("theirs");
+    std::fs::create_dir(&theirs).expect("create the other directory");
+    let fixture = tempfile::tempdir().expect("fixture directory");
+
+    // When: the branch is finished
+    let refused = finish_racing(
+        &lab,
+        &home,
+        &race::race_fixture(fixture.path()),
+        &[
+            ("AT", Path::new("remove")),
+            ("CHECKED", &workspace),
+            ("MOVE_FROM", &workspace),
+            ("MOVE_TO", &aside),
+            ("SUBSTITUTE", &theirs),
+            ("PUT_AT", &workspace),
+        ],
+    );
+
+    // Then: the other directory is left at the path, and the finish is not
+    // done: the registration and the claim stay
+    assert!(
+        raced(&refused, "removal"),
+        "the fixture did not act: {}",
+        shown(&refused)
+    );
+    assert_eq!(refused.status.code(), Some(3), "{}", shown(&refused));
+    assert!(
+        workspace.is_dir(),
+        "the directory put in place was removed: {}",
+        shown(&refused)
+    );
+    assert!(
+        String::from_utf8_lossy(&refused.stdout).contains("another entry was put at its path"),
+        "{}",
+        shown(&refused)
+    );
+    assert!(aside.is_dir(), "{}", shown(&refused));
+    assert!(workspace_names(&lab.work).contains("feat-gamma"));
+    assert!(claim_held(&home), "{}", shown(&refused));
+}
+
+#[test]
+fn finish_with_the_race_fixture_watching_a_path_nothing_removes_removes_the_workspace() {
+    // Given: the workspace `start` opened, and the race fixture watching for
+    // the removal of a path nothing removes
+    let lab = Lab::new();
+    let (home, _consumer) = release_test_home(&lab);
+    let workspace = start(&lab, &home);
+    let theirs = workspace.with_file_name("theirs");
+    std::fs::create_dir(&theirs).expect("create the other directory");
+    let fixture = tempfile::tempdir().expect("fixture directory");
+
+    // When: the branch is finished
+    let finished = finish_racing(
+        &lab,
+        &home,
+        &race::race_fixture(fixture.path()),
+        &[
+            ("AT", Path::new("remove")),
+            ("CHECKED", &workspace.with_file_name("never-removed")),
+            ("MOVE_FROM", &workspace),
+            ("MOVE_TO", &workspace.with_file_name("aside")),
+            ("SUBSTITUTE", &theirs),
+            ("PUT_AT", &workspace),
+        ],
+    );
+
+    // Then: the fixture did nothing; the workspace goes, then its
+    // registration and the claim, and the other directory stays
+    assert!(!raced(&finished, "removal"), "{}", shown(&finished));
+    assert!(finished.status.success(), "{}", shown(&finished));
+    assert!(
+        std::fs::symlink_metadata(&workspace).is_err(),
+        "{}",
+        shown(&finished)
+    );
+    assert!(theirs.is_dir());
+    assert!(!workspace_names(&lab.work).contains("feat-gamma"));
+    assert!(!claim_held(&home), "{}", shown(&finished));
+}
+
+/// Finishes feat/gamma, taken up behind two symbolic links
+/// ([`started_behind_two_links`]), where the race fixture, at the call `at`
+/// on `checked`, moves the link at the workspace's path aside and writes a
+/// regular file there; the directory the links led to and the path.
+fn finish_putting_a_file_at_the_link(
+    at: &str,
+    checked: Option<&str>,
+) -> (Output, Lab, tempfile::TempDir, PathBuf, PathBuf) {
+    let lab = Lab::new();
+    let (home, _consumer) = release_test_home(&lab);
+    let real = started_behind_two_links(&lab, &home)
+        .canonicalize()
+        .expect("resolve the workspace");
+    let workspace = lab.work.parent().expect("parent").join("feat-gamma");
+    let fixture = tempfile::tempdir().expect("fixture directory");
+    let checked = checked.map_or_else(
+        || {
+            if at == "open" {
+                real.clone()
+            } else {
+                workspace.clone()
+            }
+        },
+        |name| workspace.with_file_name(name),
+    );
+    let output = finish_racing(
+        &lab,
+        &home,
+        &race::race_fixture(fixture.path()),
+        &[
+            ("AT", Path::new(at)),
+            ("CHECKED", &checked),
+            ("MOVE_FROM", &workspace),
+            (
+                "MOVE_TO",
+                &workspace.with_file_name("feat-gamma-link-aside"),
+            ),
+            ("WRITE_AT", &workspace),
+        ],
+    );
+    (output, lab, home, real, workspace)
+}
+
+/// Asserts that `refused` removed the directory the links led to, `real`,
+/// and left the regular file the race fixture put at the link's path,
+/// `workspace`, with the registration and the claim.
+fn assert_file_at_the_link_kept(
+    refused: &Output,
+    (lab, home): (&Lab, &tempfile::TempDir),
+    (real, workspace): (&Path, &Path),
+) {
+    assert_eq!(refused.status.code(), Some(3), "{}", shown(refused));
+    assert_eq!(
+        std::fs::read_to_string(workspace).ok().as_deref(),
+        Some("theirs\n"),
+        "the file put at the link's path was removed: {}",
+        shown(refused)
+    );
+    assert!(
+        String::from_utf8_lossy(&refused.stdout).contains("is no longer the symbolic link to it"),
+        "{}",
+        shown(refused)
+    );
+    assert!(
+        std::fs::symlink_metadata(real).is_err(),
+        "{}",
+        shown(refused)
+    );
+    assert!(workspace_names(&lab.work).contains("feat-gamma"));
+    assert!(claim_held(home), "{}", shown(refused));
+}
+
+#[test]
+fn finish_leaves_a_file_put_at_the_link_while_the_workspace_behind_it_is_removed() {
+    // Given: the workspace taken up behind two symbolic links, and the race
+    // fixture, at the removal's open of the directory they lead to, moves the
+    // link at the workspace's path aside and writes a file there
+    // When: the branch is finished
+    let (refused, lab, home, real, workspace) = finish_putting_a_file_at_the_link("open", None);
+
+    // Then: the directory goes, but what is at the path is no longer the
+    // link: it is left, and the finish is not done
+    assert!(
+        raced(&refused, "open"),
+        "the fixture did not act: {}",
+        shown(&refused)
+    );
+    assert_file_at_the_link_kept(&refused, (&lab, &home), (&real, &workspace));
+}
+
+#[test]
+fn finish_leaves_a_file_put_at_the_link_right_before_the_link_goes() {
+    // Given: the case above, with the file put at the link's path right
+    // before the step that removes the link by its name
+    // When: the branch is finished
+    let (refused, lab, home, real, workspace) = finish_putting_a_file_at_the_link("remove", None);
+
+    // Then: the file is left, and the finish is not done
+    assert!(
+        raced(&refused, "removal"),
+        "the fixture did not act: {}",
+        shown(&refused)
+    );
+    assert_file_at_the_link_kept(&refused, (&lab, &home), (&real, &workspace));
+}
+
+#[test]
+fn finish_with_the_race_fixture_watching_a_path_nothing_removes_removes_the_link_and_workspace() {
+    // Given: the case above, with the fixture watching a path nothing
+    // removes
+    // When: the branch is finished
+    let (finished, lab, home, real, workspace) =
+        finish_putting_a_file_at_the_link("remove", Some("never-removed"));
+
+    // Then: the fixture did nothing; the directory and the link go, then the
+    // registration and the claim
+    assert!(!raced(&finished, "removal"), "{}", shown(&finished));
+    assert!(finished.status.success(), "{}", shown(&finished));
+    assert!(
+        std::fs::symlink_metadata(&real).is_err(),
+        "{}",
+        shown(&finished)
+    );
+    assert!(
+        std::fs::symlink_metadata(&workspace).is_err(),
+        "{}",
+        shown(&finished)
+    );
+    assert!(!workspace_names(&lab.work).contains("feat-gamma"));
+    assert!(!claim_held(&home), "{}", shown(&finished));
+}
+
+/// The workspace `start` opened, reached through two symbolic links and
+/// taken up again through them, so that `start` recorded the directory they
+/// lead to; where it now is.
+fn started_behind_two_links(lab: &Lab, home: &tempfile::TempDir) -> PathBuf {
+    let workspace = start(lab, home);
+    let real = behind_two_links(&workspace);
+    start(lab, home);
+    real
+}
+
+#[test]
+fn finish_keeps_a_workspace_the_links_at_its_path_no_longer_lead_to() {
+    // Given: the workspace taken up through two symbolic links, with an edit
+    // no jj command has seen, then the middle link pointed at nothing
+    let lab = Lab::new();
+    let (home, _consumer) = release_test_home(&lab);
+    let real = started_behind_two_links(&lab, &home);
+    let workspace = lab.work.parent().expect("parent").join("feat-gamma");
+    let edit = real.join("notes.txt");
+    std::fs::write(&edit, "draft\n").expect("write the edit");
+    let middle = workspace.with_file_name("feat-gamma-middle");
+    std::fs::remove_file(&middle).expect("remove the middle link");
+    std::os::unix::fs::symlink("absent", &middle).expect("point the middle link at nothing");
+
+    // When: the branch is finished
+    let refused = finish(&lab, &home, &[]);
+
+    // Then: it refuses, naming the path and the directory still there; the
+    // directory, its edit, the registration and the claim stay
+    assert_eq!(refused.status.code(), Some(3), "{}", shown(&refused));
+    let target = real.canonicalize().expect("resolve the directory");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains(&format!(
+            "{} does not lead to {}",
+            workspace.display(),
+            target.display()
+        )),
+        "{}",
+        shown(&refused)
+    );
+    assert!(edit.is_file(), "{}", shown(&refused));
+    assert!(workspace_names(&lab.work).contains("feat-gamma"));
+    assert!(claim_held(&home), "{}", shown(&refused));
+
+    // When: the path is linked to the directory again, as the refusal says,
+    // and the branch is finished again
+    std::fs::remove_file(&workspace).expect("remove the link at the path");
+    std::os::unix::fs::symlink(&target, &workspace).expect("link the path to the directory");
+    let finished = finish(&lab, &home, &[]);
+
+    // Then: the edit is in a commit; the directory and the link go, then the
+    // registration
+    assert!(finished.status.success(), "{}", shown(&finished));
+    let carrying = jj(
+        &lab.work,
+        &[
+            "log",
+            "--no-graph",
+            "-r",
+            r#"files("notes.txt")"#,
+            "-T",
+            r#"commit_id.short(12) ++ "\n""#,
+        ],
+    );
+    assert!(!carrying.trim().is_empty(), "{}", shown(&finished));
+    assert!(
+        std::fs::symlink_metadata(&target).is_err(),
+        "{}",
+        shown(&finished)
+    );
+    assert!(
+        std::fs::symlink_metadata(&workspace).is_err(),
+        "{}",
+        shown(&finished)
+    );
+    assert!(!workspace_names(&lab.work).contains("feat-gamma"));
+}
+
+#[test]
+fn finish_forgets_a_workspace_whose_directory_is_gone_from_behind_its_links() {
+    // Given: the workspace taken up through two symbolic links, then its
+    // directory removed, so the links lead to nothing
+    let lab = Lab::new();
+    let (home, _consumer) = release_test_home(&lab);
+    let real = started_behind_two_links(&lab, &home);
+    std::fs::remove_dir_all(&real).expect("remove the directory");
+
+    // When: the branch is finished
+    let finished = finish(&lab, &home, &[]);
+
+    // Then: nothing of it survives, so its registration is forgotten and the
+    // claim released
+    assert!(finished.status.success(), "{}", shown(&finished));
+    assert!(!workspace_names(&lab.work).contains("feat-gamma"));
+    assert!(!claim_recorded(&home), "{}", shown(&finished));
+}
+
+#[test]
+fn the_start_finish_names_for_a_workspace_jj_added_behind_links_takes_it_up_for_removal() {
+    // Given: feat-gamma's workspace added by jj, which no knives claim holds,
+    // then moved and reached through two symbolic links
+    let lab = Lab::new();
+    let (home, _consumer) = release_test_home(&lab);
+    let workspace = lab.work.parent().expect("parent").join("feat-gamma");
+    let added = Command::new("jj")
+        .args(["workspace", "add", "--name", "feat-gamma"])
+        .arg(&workspace)
+        .current_dir(&lab.work)
+        .output()
+        .expect("run jj");
+    assert!(added.status.success(), "{added:?}");
+    let real = behind_two_links(&workspace);
+
+    // When: the branch is finished
+    let refused = finish(&lab, &home, &[]);
+
+    // Then: it refuses, keeps the directory and the registration, and names
+    // a `knives start` to take the directory up
+    assert_eq!(refused.status.code(), Some(3), "{}", shown(&refused));
+    assert!(real.join(".jj").is_dir());
+    assert!(workspace_names(&lab.work).contains("feat-gamma"));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    let printed = stderr
+        .split('`')
+        .find(|part| part.starts_with("knives start "))
+        .unwrap_or_else(|| panic!("no `knives start` printed: {}", shown(&refused)));
+
+    // When: that command is run as printed, from the checkout
+    let words: Vec<&str> = printed.split_whitespace().skip(1).collect();
+    let started = lab::knives_command(&lab.work, home.path(), lab.temp_path(), &words)
+        .env("KNIVES_OWNER", OWNER)
+        .output()
+        .expect("start");
+
+    // Then: it takes the directory up, and the next finish removes the
+    // directory and the link, then the registration
+    assert!(started.status.success(), "`{printed}`: {}", shown(&started));
+    let finished = finish(&lab, &home, &[]);
+    assert!(finished.status.success(), "{}", shown(&finished));
+    assert!(
+        std::fs::symlink_metadata(&real).is_err(),
+        "{}",
+        shown(&finished)
+    );
+    assert!(
+        std::fs::symlink_metadata(&workspace).is_err(),
+        "{}",
+        shown(&finished)
+    );
+    assert!(!workspace_names(&lab.work).contains("feat-gamma"));
 }
 
 #[test]
@@ -906,12 +1777,25 @@ fn the_kept_commit_is_named_even_when_removal_fails() {
     std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 
     // Then: whatever the removal did, the output names the commit that keeps
-    // the edit
+    // the edit; the directory is still there, so the finish is not done and
+    // keeps the claim and the registration
     assert!(
         String::from_utf8_lossy(&finished.stdout).contains("its working copy is kept as change "),
         "{}",
         shown(&finished)
     );
+    assert_eq!(finished.status.code(), Some(3), "{}", shown(&finished));
+    assert!(
+        String::from_utf8_lossy(&finished.stdout).contains("claim kept;"),
+        "{}",
+        shown(&finished)
+    );
+    assert!(
+        claim_held(&home),
+        "the claim was released: {}",
+        shown(&finished)
+    );
+    assert!(workspace_names(&lab.work).contains("feat-gamma"));
 }
 
 #[test]

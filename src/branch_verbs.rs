@@ -10,10 +10,12 @@
 //! the branch, on every machine that shares it. `finish` reads it under the
 //! branch's lock, decides from it as `start` does, and releases it with one
 //! push, leased on the claim commit it read, that carries the entry
-//! recording the release; the state file and the workspace are touched only
-//! once the ledger took that push, so a release the ledger did not take
-//! releases nothing here.
+//! recording the release. That push comes once the workspace is disposed
+//! of, and the state file is written only once the ledger took it, so a
+//! release the ledger did not take leaves the claim held, here and on the
+//! ledger, for the next `finish` to release.
 
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use knives::bind::Fork;
@@ -39,8 +41,9 @@ use knives::ledger_git::{ClaimError, ClaimRef, HeldClaim};
 use knives::ledger_sweep::{self, ClaimOutcome, NotApplied, SharedFork};
 use knives::liveness::Taken;
 use knives::seen::LastSeen;
+use knives::spelling::FileId;
 use knives::statement::{Statement, StatementKind};
-use knives::store::{BranchLock, Claim, ForkLock, Store, default_state_path};
+use knives::store::{BranchLock, Claim, ForkLock, Store, WorkspaceStamp, default_state_path};
 
 use super::release_edit::{release_writes, report_abandoned_earlier, report_hidden};
 use super::scribe_for;
@@ -165,8 +168,9 @@ struct Ledgered<'a> {
 /// nothing: that directory is the displaced owner's, and so is the work in
 /// it jj never tracked.
 /// On a fork that shares its ledger the claim is the ledger's, and it is
-/// released there first ([`release_on_ledger`]): a release the ledger did
-/// not take leaves the state file and the workspace as they were.
+/// released there once the workspace is disposed of ([`release_on_ledger`]):
+/// a release the ledger did not take leaves the claim and the state file as
+/// they were, and the next `finish` releases it.
 /// `bound` is the registry and the fork the current directory is inside, by
 /// the name its claims are kept under, which names a terminal user acting
 /// from a fork's workspace.
@@ -184,12 +188,6 @@ pub(crate) fn run_finish(
         return Ok(Exit::Usage);
     }
     let workspace = knives::commands::wip::workspace_for(branch.as_str());
-    let directory = workspace_path(fork, branch);
-    let place = Place {
-        checkout: &fork.checkout.path,
-        workspace: &workspace,
-        directory: &directory,
-    };
     // The branch's lock is taken first and held to the end: between the
     // snapshot and the removal, a `start` of this branch would otherwise
     // adopt the workspace and write in it, and this removal would take that
@@ -243,14 +241,17 @@ pub(crate) fn run_finish(
     // with the one line naming it, before the workspace is read or the claim
     // touched.
     let mut store = store.all_read()?;
-    // Read-only checks before the claim is touched: a refusal leaves everything
-    // as it was. A release over another owner's claim reads their workspace
-    // too: `knives start` refuses to adopt a workspace whose state jj cannot
-    // read, so releasing the claim over one would leave the branch closed to
-    // everybody.
-    let cleared = match clear_workspace(fork, branch, &directory, options) {
-        Ok(cleared) => cleared,
+    // A release that displaced another owner disposes of nothing: the
+    // directory and its registration stay theirs.
+    let disposes = released.displaced.is_none();
+    let (directory, cleared) = match read_workspace(&finishing, &store, disposes) {
+        Ok(read) => read,
         Err(exit) => return Ok(exit),
+    };
+    let place = Place {
+        checkout: &fork.checkout.path,
+        workspace: &workspace,
+        directory: &directory,
     };
     // What that release does not do is write in the directory: the displaced
     // owner's working copy is theirs to snapshot, as the disposal below is
@@ -263,62 +264,112 @@ pub(crate) fn run_finish(
     // The live-process gate is the one force the claim gate does not see, so
     // its prose joins the gate's.
     let released = Released {
-        text: joined(released.text, cleared.over_live_users),
+        text: joined(released.text, cleared.over_live_users.clone()),
         ..released
     };
+    let empty = match kept {
+        Ok(empty) => empty,
+        Err(refused) => {
+            return release_unsnapshotted(&finishing, &mut store, (&released, lost), &refused);
+        }
+    };
+    let done = released.displaced.as_ref().map_or_else(
+        || ordinary_disposal(&place, &cleared, options.cleanup),
+        |displaced| Disposal {
+            line: left_to_its_owner(&place, &displaced.owner),
+            unregistered: false,
+            remains: false,
+            gone: false,
+        },
+    );
+    // An empty, undescribed working copy is named only now, and only where jj
+    // still keeps it.
+    if let Some(empty) = empty {
+        name_if_still_visible(fork, branch, &empty);
+    }
+    // A directory still there after its removal keeps its registration, the
+    // record of which directory `start` opened, and the claim: the finish is
+    // not done, nothing of it is written, and the exit says so. The next
+    // finish removes that directory and no other.
+    if done.remains {
+        let claim = if lost { "was not held" } else { "kept" };
+        println!("{}/{branch}: claim {claim}; {}", fork.name, done.line);
+        return Ok(Exit::Incomplete);
+    }
     let had = match record_finish(&finishing, &mut store, &released, lost)? {
+        Ok(had) => had,
+        Err(exit) => {
+            println!("{}/{branch}: {}", fork.name, done.line);
+            return Ok(exit);
+        }
+    };
+    store.save()?;
+    let claim = if had { "released" } else { "was not held" };
+    // What `start` recorded of the directory is done with once the directory
+    // is gone.
+    if disposes && done.gone {
+        forget_stamp(&mut store, fork, target);
+    }
+    println!("{}/{branch}: claim {claim}; {}", fork.name, done.line);
+    // With no workspace of a release claim left in jj, nothing of it holds a
+    // release commit any more: sweep as the next release write would.
+    if done.unregistered && is_release_name(branch, &fork.entry.release_scheme()) {
+        sweep_earlier_writes(fork, branch.as_str());
+    }
+    Ok(if lost { Exit::Findings } else { Exit::Ok })
+}
+
+/// Releases the claim over a working copy jj could not snapshot, and keeps
+/// the workspace exactly as it is. The release does not wait on the working
+/// copy: a snapshot jj refuses would otherwise keep the claim, and the
+/// branch with it, with a session that has already walked away; the next
+/// `start` of this branch adopts the directory untouched.
+///
+/// The path is the one jj recorded for the workspace and the refusal is
+/// jj's own text, which prints more than one line, so they reach the
+/// terminal escaped ([`inline_human_text`] and
+/// [`knives::ledger::problem_human_text`]).
+fn release_unsnapshotted(
+    finishing: &Finishing<'_>,
+    store: &mut Store,
+    (released, lost): (&Released, bool),
+    refused: &NotSnapshotted,
+) -> anyhow::Result<Exit> {
+    let (fork, branch) = (finishing.fork, &finishing.target.branch);
+    let had = match record_finish(finishing, store, released, lost)? {
         Ok(had) => had,
         Err(exit) => return Ok(exit),
     };
     store.save()?;
-
     let claim = if had { "released" } else { "was not held" };
-    // The release does not wait on the working copy. A snapshot jj refuses
-    // would otherwise keep the claim, and the branch with it, with a session
-    // that has already walked away; the directory is instead left exactly as
-    // it is, and the next `start` of this branch adopts it untouched.
-    //
-    // The path is the one jj recorded for the workspace and the refusal is
-    // jj's own text, which prints more than one line, so they reach the
-    // terminal escaped ([`inline_human_text`] and
-    // [`knives::ledger::problem_human_text`]).
-    let empty = match kept {
-        Ok(empty) => empty,
-        Err(refused) => {
-            eprintln!(
-                "{}/{branch}: claim {claim}; jj could not snapshot all of the working copy at \
-                 {}, so the workspace is kept exactly as it is and the next `knives start {}` \
-                 adopts that directory without touching what is in it\n{}",
-                fork.name,
-                inline_human_text(&refused.at.display().to_string()),
-                knives::ledger::shell_word(branch.as_str()),
-                knives::ledger::problem_human_text(&refused.refused.to_string()),
-            );
-            return Ok(Exit::Incomplete);
-        }
-    };
-    let (disposal, unregistered) = if let Some(displaced) = released.displaced.as_ref() {
-        (left_to_its_owner(&place, &displaced.owner), false)
-    } else {
-        ordinary_disposal(
-            &place,
-            cleared.identity.as_ref(),
-            cleared.present,
-            options.cleanup,
-        )?
-    };
-    // An empty, undescribed working copy is named only now, and only where jj
-    // kept it when it forgot the workspace.
-    if let Some(empty) = empty {
-        name_if_still_visible(fork, branch, &empty);
+    eprintln!(
+        "{}/{branch}: claim {claim}; jj could not snapshot all of the working copy at {}, so \
+         the workspace is kept exactly as it is and the next `knives start {}` adopts that \
+         directory without touching what is in it\n{}",
+        fork.name,
+        inline_human_text(&refused.at.display().to_string()),
+        knives::ledger::shell_word(branch.as_str()),
+        knives::ledger::problem_human_text(&refused.refused.to_string()),
+    );
+    Ok(Exit::Incomplete)
+}
+
+/// Clears what `start` recorded of `target`'s workspace directory, once that
+/// directory is gone. A record that cannot be saved is said on stderr and
+/// changes no exit: the directory is gone, a finish that finds the record
+/// finds nothing it names, and the next `start` records the directory it
+/// opens. The error is the system's, which prints more than one line, so it
+/// goes out escaped ([`problem_human_text`]).
+fn forget_stamp(store: &mut Store, fork: &Fork<'_>, target: &BranchTarget) {
+    store.stamp_workspace(target, None);
+    if let Err(error) = store.save() {
+        eprintln!(
+            "{}/{}: could not clear the record of which directory its workspace was: {}",
+            fork.name,
+            target.branch,
+            problem_human_text(&error.to_string())
+        );
     }
-    println!("{}/{branch}: claim {claim}; {disposal}", fork.name);
-    // With no workspace of a release claim left in jj, nothing of it holds a
-    // release commit any more: sweep as the next release write would.
-    if unregistered && is_release_name(branch, &fork.entry.release_scheme()) {
-        sweep_earlier_writes(fork, branch.as_str());
-    }
-    Ok(if lost { Exit::Findings } else { Exit::Ok })
 }
 
 /// Sweep the earlier writes of release `name` once `finish` has left jj no
@@ -579,15 +630,16 @@ fn record_finish(
 /// Delete the ledger's claim of the branch, leased on `commit`, the claim
 /// commit the gate read, in one push with the entry `draft` that `scribe`
 /// writes; `Err` is the exit after saying why nothing was released, with
-/// nothing here changed.
+/// this machine's state file left as it was. What became of the workspace,
+/// which a `finish` disposes of before this, is the caller's to say.
 ///
 /// A claim another machine changed meanwhile is read again and named, as
 /// the gate names it, and one it released meanwhile is named as no claim
 /// with no read, since the push already found none (exit 1). A ledger that
 /// could not be written releases nothing (exit 3). A push whose outcome is
-/// unknown may have landed or not, so it leaves the state file and the
-/// workspace as they were, and the next `finish` reads the claim again
-/// (exit 3).
+/// unknown may have landed or not, so it leaves the state file, with its
+/// copy of the claim, as it was, and the next `finish` reads the claim
+/// again (exit 3).
 fn release_on_ledger(
     ledger: &Ledgered<'_>,
     commit: &CommitId,
@@ -621,8 +673,8 @@ fn release_on_ledger(
         ClaimOutcome::Unknown { failure } => {
             eprintln!(
                 "the release of the claim of {branch} was pushed to the ledger {} ({}), and \
-                 whether it landed is unknown: {}; this machine's state file and the workspace \
-                 are left as they were, and `knives finish {}` reads the claim again",
+                 whether it landed is unknown: {}; this machine's state file, with its copy of \
+                 the claim, is left as it was, and `knives finish {}` reads the claim again",
                 ledger.shared.ledger,
                 git_dir_of(&ledger.shared),
                 problem_human_text(&failure.cause),
@@ -634,7 +686,7 @@ fn release_on_ledger(
 }
 
 /// A lost lease: the ledger's claim changed between this `finish`'s read
-/// and its push, so nothing was released or removed. Where another claim
+/// and its push, so nothing was released. Where another claim
 /// holds the branch now (`held`), it is read again and named, as the gate
 /// names it; where none does, that is said with no read (exit 1).
 fn changed_meanwhile(ledger: &Ledgered<'_>, held: bool) -> Exit {
@@ -713,26 +765,63 @@ fn copy_superseded(branch: &BranchName, holder: &str) -> String {
     )
 }
 
-/// Forgets this branch's workspace and removes its directory, and says what
-/// became of each; and whether jj now holds no workspace of the name: it
-/// forgot it, or never had it.
-fn ordinary_disposal(
-    place: &Place<'_>,
-    identity: Option<&WorkspaceIdentity>,
-    present: bool,
-    cleanup: bool,
-) -> anyhow::Result<(String, bool)> {
-    let registration =
-        release_registration(place.checkout, place.workspace, place.directory, present);
-    let removal = removal_note(place, identity, &registration, cleanup)?;
+/// What [`ordinary_disposal`] did: the line a terminal reads, whether jj now
+/// holds no workspace of the name (it forgot it, or never had it), whether
+/// the directory it set out to remove is still there, and whether the
+/// directory is gone: removed, or nothing was there.
+struct Disposal {
+    line: String,
+    unregistered: bool,
+    remains: bool,
+    gone: bool,
+}
+
+/// Removes this branch's workspace directory, then forgets its registration,
+/// and says what became of each.
+///
+/// The registration goes only once the directory is gone: a directory that
+/// is still there after its removal (a mount point, a file it may not
+/// delete) keeps its registration, so that jj and the next `finish` still
+/// know where it is, and the finish keeps the claim and says it is not done
+/// ([`run_finish`]). A forget that fails
+/// once the directory is gone leaves a registration with no directory,
+/// which a later `finish` forgets and a later `start` clears before it adds
+/// the workspace again (`clear_vanished_workspace`, `src/commands/start.rs`).
+fn ordinary_disposal(place: &Place<'_>, cleared: &Cleared, cleanup: bool) -> Disposal {
+    let plan = plan_registration(
+        place.checkout,
+        place.workspace,
+        place.directory,
+        cleared.present,
+    );
+    let removal = remove_workspace(place, cleared, &plan, cleanup);
+    let remains = matches!(removal, Removal::Remains(_));
+    let gone = matches!(
+        removal,
+        Removal::Absent | Removal::Removed | Removal::LinkRemoved(_)
+    );
+    let registration = match plan {
+        _ if remains => Registration::Kept,
+        Planned::Forget => match knives::jj::forget_workspace(place.checkout, place.workspace) {
+            Ok(()) => Registration::Forgotten,
+            Err(error) => Registration::Failed(error.to_string()),
+        },
+        Planned::Settled(registration) => registration,
+    };
     let unregistered = matches!(
         registration,
         Registration::Forgotten | Registration::NotRegistered
     );
-    Ok((
-        format!("workspace {} {registration}; {removal}", place.workspace),
+    Disposal {
+        line: format!(
+            "workspace {} {registration}; {}",
+            place.workspace,
+            removal.note(place)
+        ),
         unregistered,
-    ))
+        remains,
+        gone,
+    }
 }
 
 /// Why a release that displaced another owner leaves their workspace exactly
@@ -767,8 +856,53 @@ struct Place<'a> {
     directory: &'a Path,
 }
 
+/// What became of the directory at the branch's workspace path.
+enum Removal {
+    /// Nothing was there.
+    Absent,
+    /// This branch's workspace was there, was removed, and is gone.
+    Removed,
+    /// A symbolic link was there, to this branch's workspace at the path
+    /// held here; both were removed and are gone.
+    LinkRemoved(PathBuf),
+    /// What is there stays, as it should; the text says why.
+    Left(String),
+    /// This branch's workspace was to be removed and is still there, whole
+    /// or in part; the text says why.
+    Remains(String),
+}
+
+impl Removal {
+    /// The disposal line's account of the directory, read once its
+    /// registration was dealt with: the Git side of a directory that is now
+    /// gone is cleared only then ([`stale_worktree_note`]).
+    fn note(&self, place: &Place<'_>) -> String {
+        let shown = inline_human_text(&place.directory.display().to_string());
+        match self {
+            Self::Absent => format!(
+                "no directory at {shown}{}",
+                stale_worktree_note(place.checkout, place.directory)
+            ),
+            Self::Removed => format!(
+                "{shown} removed; its commits remain in the repository{}",
+                stale_worktree_note(place.checkout, place.directory)
+            ),
+            Self::LinkRemoved(target) => format!(
+                "{shown} and {}, the directory it links to, removed; its commits remain in the \
+                 repository{}",
+                inline_human_text(&target.display().to_string()),
+                stale_worktree_note(place.checkout, place.directory)
+            ),
+            Self::Left(text) | Self::Remains(text) => text.clone(),
+        }
+    }
+}
+
 /// Removes the directory, when this branch's own workspace is what sits there
-/// and its registration was cleared, and says what became of it either way.
+/// and its registration is to be cleared, and says what became of it either
+/// way. Only the directory read as the workspace before the claim was
+/// touched is removed ([`Cleared::checked`], [`remove_tree`]), and a removal
+/// is done only once the directory is gone, which is read again after it.
 ///
 /// Every value here is read off disk: the path jj recorded for the workspace
 /// when it has one (`workspace_path`, `src/commands/start.rs`), the checkout
@@ -776,73 +910,198 @@ struct Place<'a> {
 /// for what sits at the path, a link's target, and jj's own detail for a
 /// working copy it cannot read. All of them reach the terminal escaped
 /// ([`inline_human_text`], and [`knives::ledger::problem_human_text`] for
-/// jj's detail, which prints more than one line); the branch's own workspace
-/// name is this process's.
-fn removal_note(
+/// jj's detail and the system's error, which print more than one line); the
+/// branch's own workspace name is this process's.
+fn remove_workspace(
     place: &Place<'_>,
-    identity: Option<&WorkspaceIdentity>,
-    registration: &Registration,
+    cleared: &Cleared,
+    plan: &Planned,
     cleanup: bool,
-) -> anyhow::Result<String> {
+) -> Removal {
+    let (identity, checked) = (cleared.identity.as_ref(), cleared.checked);
     let shown = inline_human_text(&place.directory.display().to_string());
     let checkout = inline_human_text(&place.checkout.display().to_string());
     let workspace = place.workspace;
-    Ok(match identity {
-        None => format!(
-            "no directory at {shown}{}",
-            stale_worktree_note(place.checkout, place.directory)
-        ),
+    // A registration that will not be forgotten keeps its directory: the
+    // name is live elsewhere, or jj could not be asked.
+    let removable = cleanup
+        && matches!(
+            plan,
+            Planned::Forget | Planned::Settled(Registration::NotRegistered)
+        );
+    if let (Some(WorkspaceIdentity::SymbolicLink(_)), Some(target)) = (identity, &cleared.linked) {
+        return remove_linked(place, (target, checked, cleared.link), removable);
+    }
+    match identity {
+        None => Removal::Absent,
         Some(WorkspaceIdentity::Ours(name)) if name.as_str() == workspace => {
-            // A registration that could not be forgotten keeps its directory: with
-            // the directory gone, every later `start` dies on jj's "already exists",
-            // `--force` included, where a retried `finish` would have cleaned up.
-            let removable = cleanup
-                && !matches!(
-                    registration,
-                    Registration::Failed(_) | Registration::Elsewhere(_)
-                );
-            if removable {
-                // Safe because jj already snapshotted the working copy into a commit:
-                // the work is in the repository and reachable by change id. Untracked
-                // files are the exception, which is what --no-cleanup is for.
-                leave_before_removal(place.directory, place.checkout);
-                std::fs::remove_dir_all(place.directory)?;
-                format!(
-                    "{shown} removed; its commits remain in the repository{}",
-                    stale_worktree_note(place.checkout, place.directory)
-                )
-            } else {
-                format!("{shown} left on disk")
+            if !removable {
+                return Removal::Left(format!("{shown} left on disk"));
+            }
+            // Safe because jj already snapshotted the working copy into a commit:
+            // the work is in the repository and reachable by change id. Untracked
+            // files are the exception, which is what --no-cleanup is for.
+            leave_before_removal(place.directory, place.checkout);
+            match remove_tree(place.directory, checked) {
+                Ok(()) => Removal::Removed,
+                Err(why) => Removal::Remains(format!("{shown} {why}")),
             }
         }
-        // What sits at the path is not this branch's workspace, and the forget above
-        // proved nothing about it: `jj workspace forget` exits 0 for a name it does
-        // not know.
-        Some(WorkspaceIdentity::Ours(name)) => {
-            format!(
-                "{shown} is workspace {} of {checkout}, not {workspace}, left alone",
-                inline_human_text(name.as_str())
-            )
-        }
-        Some(WorkspaceIdentity::Unreadable(detail)) => format!(
+        // What sits at the path is not this branch's workspace, and the forget
+        // proves nothing about it: `jj workspace forget` exits 0 for a name it
+        // does not know.
+        Some(WorkspaceIdentity::Ours(name)) => Removal::Left(format!(
+            "{shown} is workspace {} of {checkout}, not {workspace}, left alone",
+            inline_human_text(name.as_str())
+        )),
+        Some(WorkspaceIdentity::Unreadable(detail)) => Removal::Left(format!(
             "{shown} is a workspace of {checkout} whose working-copy state could not be read \
              ({}), left alone",
             knives::ledger::problem_human_text(detail)
-        ),
-        Some(WorkspaceIdentity::Foreign(store)) => format!(
+        )),
+        Some(WorkspaceIdentity::Foreign(store)) => Removal::Left(format!(
             "{shown} belongs to repository {}, not {checkout}, left alone",
             inline_human_text(&store.display().to_string())
-        ),
-        Some(WorkspaceIdentity::Repository) => {
-            format!("{shown} is a repository in its own right, not a workspace, left alone")
-        }
-        Some(WorkspaceIdentity::SymbolicLink(target_path)) => format!(
+        )),
+        Some(WorkspaceIdentity::Repository) => Removal::Left(format!(
+            "{shown} is a repository in its own right, not a workspace, left alone"
+        )),
+        Some(WorkspaceIdentity::SymbolicLink(target_path)) => Removal::Left(format!(
             "{shown} is a symbolic link to {}, left alone",
             inline_human_text(&target_path.display().to_string())
-        ),
-        Some(WorkspaceIdentity::NotAWorkspace) => {
-            format!("{shown} is not a workspace of {checkout}, left alone")
+        )),
+        Some(WorkspaceIdentity::NotAWorkspace) => Removal::Left(format!(
+            "{shown} is not a workspace of {checkout}, left alone"
+        )),
+    }
+}
+
+/// Removes `target`, the directory `start` opened as this branch's
+/// workspace, which a symbolic link at the branch's path leads to, and then
+/// the link: the link first would leave the directory with nothing to find
+/// it by. Only the directory read there before the claim was touched
+/// (`checked`) is removed ([`remove_tree`]), and only the link read at the
+/// path then (`link`), while it is still that link
+/// ([`knives::removal::remove_entry`]): anything put at the path since is
+/// left there, whole. Each is done only once it is read again as gone. Other
+/// links on the way from the path to `target` are not this branch's and
+/// stay.
+///
+/// Both paths are read off disk, so they reach the terminal escaped
+/// ([`inline_human_text`], and [`knives::ledger::problem_human_text`] for
+/// the system's error).
+fn remove_linked(
+    place: &Place<'_>,
+    (target, checked, link_id): (&Path, Option<FileId>, Option<FileId>),
+    removable: bool,
+) -> Removal {
+    use knives::removal::{Entry, Unremoved};
+    let link = inline_human_text(&place.directory.display().to_string());
+    let shown = inline_human_text(&target.display().to_string());
+    if !removable {
+        return Removal::Left(format!(
+            "{link}, a symbolic link to {shown}, and that directory left on disk"
+        ));
+    }
+    // Safe for the reason the directory at the path is: jj already
+    // snapshotted the working copy into a commit.
+    leave_before_removal(target, place.checkout);
+    if let Err(why) = remove_tree(target, checked) {
+        return Removal::Remains(format!(
+            "{shown}, which the symbolic link {link} leads to, {why}"
+        ));
+    }
+    let Some(link_id) = link_id else {
+        return Removal::Remains(format!(
+            "{shown} removed, but the symbolic link {link} to it could not be read before the \
+             claim was touched, so it is left"
+        ));
+    };
+    match knives::removal::remove_entry(place.directory, link_id, Entry::SymbolicLink) {
+        Ok(()) => Removal::LinkRemoved(target.to_owned()),
+        Err(Unremoved::PutBack(left)) => Removal::Remains(format!(
+            "{shown} removed, but {link} is no longer the symbolic link to it: what was put \
+             there since is left whole{}",
+            left.map_or_else(String::new, |at| format!(
+                ", at {}",
+                inline_human_text(&at.display().to_string())
+            ))
+        )),
+        Err(Unremoved::MovedAway) => Removal::Remains(format!(
+            "{shown} removed, but the symbolic link {link} to it is no longer there to remove"
+        )),
+        Err(Unremoved::Refused(_, error)) => Removal::Remains(format!(
+            "{shown} removed, but the symbolic link {link} to it could not be removed ({})",
+            knives::ledger::problem_human_text(&error.to_string())
+        )),
+        Err(_) => Removal::Remains(format!(
+            "{shown} removed, but {link} is still there after the link's removal"
+        )),
+    }
+}
+
+/// Removes the directory at `path` where it is still `checked`, the
+/// directory read there as this branch's workspace before the claim was
+/// touched, through a descriptor held on it
+/// ([`knives::removal::remove_checked`]): another directory put at the path
+/// since is left whole, before the removal or at its last step, no mount
+/// inside is entered, nor a directory whose mount the system does not name,
+/// and nothing is removed where the directory itself could not go. `Err`
+/// says, after the path, why it is still there; the paths and the system's
+/// error go out escaped ([`inline_human_text`],
+/// [`knives::ledger::problem_human_text`]).
+fn remove_tree(path: &Path, checked: Option<FileId>) -> Result<(), String> {
+    use knives::removal::Unremoved;
+    let Some(checked) = checked else {
+        return Err(
+            "could not be read before the claim was touched, so nothing in it was removed"
+                .to_owned(),
+        );
+    };
+    knives::removal::remove_checked(path, checked).map_err(|unremoved| match unremoved {
+        Unremoved::Replaced => "is not the directory checked as the workspace: another was put \
+                                in its place since, and nothing in it was removed"
+            .to_owned(),
+        Unremoved::MountPoint => {
+            "could not be removed: it is a mount point; nothing in it was removed".to_owned()
         }
+        Unremoved::Held(parent, error) => format!(
+            "could not be removed: {} does not let it go ({}); nothing in it was removed",
+            inline_human_text(&parent.display().to_string()),
+            knives::ledger::problem_human_text(&error.to_string())
+        ),
+        Unremoved::MovedAway => "was emptied, but its path no longer leads to it, so the \
+                                 directory is left where it is now"
+            .to_owned(),
+        Unremoved::PutBack(left) => format!(
+            "was emptied, but another entry was put at its path before the directory itself \
+             went: that entry is left whole{}, and the emptied directory is left where it was \
+             moved",
+            left.map_or_else(String::new, |at| format!(
+                ", at {}",
+                inline_human_text(&at.display().to_string())
+            ))
+        ),
+        Unremoved::UnknownMount(at) if at == path => format!(
+            "could not be removed: the system does not say which mount {} is on, so nothing in \
+             it was removed",
+            inline_human_text(&at.display().to_string())
+        ),
+        Unremoved::UnknownMount(at) => format!(
+            "holds {}, which the system does not say the mount of, so it is not entered; what is \
+             left of it stays",
+            inline_human_text(&at.display().to_string())
+        ),
+        Unremoved::Mount(at) => format!(
+            "holds a mount at {}, which is not entered; what is left of it stays",
+            inline_human_text(&at.display().to_string())
+        ),
+        Unremoved::Refused(at, error) => format!(
+            "could not be removed ({}, at {}); what is left of it stays",
+            knives::ledger::problem_human_text(&error.to_string()),
+            inline_human_text(&at.display().to_string())
+        ),
+        Unremoved::StillThere => "is still there after its removal".to_owned(),
     })
 }
 
@@ -882,26 +1141,172 @@ fn finish_provenance(
 struct Cleared {
     /// What sits at the path, when anything does.
     identity: Option<WorkspaceIdentity>,
-    /// Whether that is this branch's own workspace.
+    /// Whether that is this branch's own workspace, at the path or behind a
+    /// symbolic link there ([`Self::linked`]).
     present: bool,
     /// Where this branch's working copy is, when `finish` will forget it: the
     /// path itself, or the directory a symbolic link there points at.
     working_copy: Option<PathBuf>,
+    /// The directory a symbolic link at the path leads to, where that is the
+    /// one `start` opened as this branch's workspace: the disposal removes it,
+    /// then the link.
+    linked: Option<PathBuf>,
+    /// The device and inode of the directory read at the path, through any
+    /// symbolic link there: the one directory the disposal may remove
+    /// ([`remove_tree`]).
+    checked: Option<FileId>,
+    /// The device and inode of the symbolic link itself at the path, where
+    /// one is there: the one link the disposal may remove ([`remove_linked`]).
+    link: Option<FileId>,
     /// The forced finish's provenance, when `--force` went over a live process.
     over_live_users: Option<String>,
+}
+
+/// The directory this finish reads as the branch's workspace, and what the
+/// read-only checks found there, before the claim is touched: a refusal
+/// leaves everything as it was. Where it `disposes` of the workspace, the
+/// directory is the one jj's record names, held to the one `start` opened
+/// where it recorded that ([`finish_directory`]). A release over another
+/// owner's claim reads their workspace at its path too: `knives start`
+/// refuses to adopt a workspace whose state jj cannot read, so releasing
+/// the claim over one would leave the branch closed to everybody.
+fn read_workspace(
+    finishing: &Finishing<'_>,
+    store: &Store,
+    disposes: bool,
+) -> Result<(PathBuf, Cleared), Exit> {
+    let (fork, target) = (finishing.fork, finishing.target);
+    let stamp = store.workspace_stamp(target);
+    let directory = if disposes {
+        finish_directory(fork, &target.branch, stamp)?
+    } else {
+        workspace_path(fork, &target.branch)
+    };
+    let cleared = clear_workspace(finishing, &directory, (disposes, stamp))?;
+    Ok((directory, cleared))
+}
+
+/// Which directory this finish disposes of: the one jj's record leads to
+/// (`workspace_path`, `src/commands/start.rs`), held to the one `start`
+/// opened as the branch's workspace where it recorded that (`stamp`). `Err`
+/// carries the exit after the refusal is printed, before anything changed.
+///
+/// jj's record names one directory read through each spelling of the
+/// checkout (`recorded_workspaces`, `src/commands/start.rs`). Where `start`
+/// recorded its directory, that directory is the workspace wherever the
+/// record finds it, and a directory the record leads to in its place is not:
+/// a copy, or one made since, is refused, as a record that leads away from
+/// the directory `start` opened while that directory is still there. Where
+/// `start` recorded nothing (a claim an older knives took), two directories
+/// the record leads to are refused, since nothing says which is the claim's.
+///
+/// The paths are jj's record and `start`'s, which whichever session made the
+/// workspace chose, so the refusals print them escaped
+/// ([`inline_human_text`]).
+fn finish_directory(
+    fork: &Fork<'_>,
+    branch: &BranchName,
+    stamp: Option<&WorkspaceStamp>,
+) -> Result<PathBuf, Exit> {
+    let located = workspace_path(fork, branch);
+    let recorded = knives::commands::start::recorded_workspaces(fork, branch);
+    let shown = |path: &Path| inline_human_text(&path.display().to_string());
+    let Some(stamp) = stamp else {
+        if let [_, _, ..] = recorded.as_slice() {
+            let listed: Vec<String> = recorded.iter().map(|path| shown(path)).collect();
+            eprintln!(
+                "{}/{branch}: jj's record of its workspace, read through each path of the \
+                 checkout {}, leads to {} directories that are each this checkout's workspace \
+                 {}: {}; nothing says which is the claim's, so nothing was changed\nremove the \
+                 copies that are not, then finish again",
+                fork.name,
+                shown(&fork.checkout.path),
+                recorded.len(),
+                knives::commands::wip::workspace_for(branch.as_str()),
+                listed.join(", ")
+            );
+            return Err(Exit::Incomplete);
+        }
+        return Ok(located);
+    };
+    let is_stamped = |path: &Path| FileId::of(path).is_some_and(|id| stamp.names(id));
+    if let Some(stamped) = recorded.iter().find(|path| is_stamped(path)) {
+        return Ok(stamped.clone());
+    }
+    if is_stamped(&located) {
+        return Ok(located);
+    }
+    // A symbolic link at the path is judged where it is read, with the
+    // directory it leads to named ([`clear_workspace`]).
+    if std::fs::symlink_metadata(&located).is_ok_and(|found| found.file_type().is_symlink()) {
+        return Ok(located);
+    }
+    let refusal = if is_stamped(&stamp.path) {
+        Some(format!(
+            "jj's record of its workspace leads to {}, not to {}, the directory `knives start` \
+             opened as its workspace, which is still there",
+            shown(&located),
+            shown(&stamp.path)
+        ))
+    } else {
+        let name =
+            knives::ids::WorkspaceName::new(knives::commands::wip::workspace_for(branch.as_str()));
+        knives::jj::is_workspace_named(&located, &fork.checkout.path, &name)
+            .then(|| not_the_one_opened(&located, stamp))
+    };
+    let Some(refusal) = refusal else {
+        return Ok(located);
+    };
+    refuse_other_directory(fork, branch, &refusal);
+    Err(Exit::Incomplete)
+}
+
+/// Why `directory`, this branch's workspace by name, is not the one `start`
+/// opened as its workspace (`stamp`). The paths are jj's record and
+/// `start`'s, so they are escaped ([`inline_human_text`]).
+fn not_the_one_opened(directory: &Path, stamp: &WorkspaceStamp) -> String {
+    format!(
+        "{} is not the directory `knives start` opened as its workspace at {}: it is a copy of \
+         it, or one made since",
+        inline_human_text(&directory.display().to_string()),
+        inline_human_text(&stamp.path.display().to_string())
+    )
+}
+
+/// Prints the refusal of a directory other than the one `start` opened as
+/// this branch's workspace, which says why (`refusal`), and how to go on.
+fn refuse_other_directory(fork: &Fork<'_>, branch: &BranchName, refusal: &str) {
+    eprintln!(
+        "{}/{branch}: {refusal}; nothing was changed\n`knives start {}` from the directory to \
+         keep takes it as the workspace, and finish then disposes of that one",
+        fork.name,
+        knives::ledger::shell_word(branch.as_str())
+    );
 }
 
 /// Reads what is at `directory` and finds this branch's working copy there,
 /// then checks that no other process still works in it. A workspace of this
 /// repository whose state cannot be read is refused: it cannot be snapshotted,
-/// so it must not be forgotten. `Err` carries the exit after the refusal is
+/// so it must not be forgotten. Where this finish `disposes` of the workspace
+/// (it displaced no other owner), the mount table is read first: a directory
+/// that holds a mount is refused, as removing it would delete what is
+/// mounted there ([`refuse_mounts_within`]), and so is a missing one a
+/// covered mount may hide ([`refuse_covered`]), or one `start` recorded
+/// that is not known to be gone ([`refuse_unless_gone`]). The directory read
+/// here is the one the disposal removes ([`Cleared::checked`]), so where
+/// `start` recorded which directory it opened (`stamp`), any other at the
+/// path is refused, as [`finish_directory`] refuses one. A symbolic link
+/// there is followed only to the directory `start` opened as the workspace,
+/// which the disposal removes with the link; a link to any other directory
+/// is refused ([`refuse_link`]). `Err` carries the exit after the refusal is
 /// printed.
 fn clear_workspace(
-    fork: &Fork<'_>,
-    branch: &BranchName,
+    finishing: &Finishing<'_>,
     directory: &Path,
-    options: &FinishOptions<'_>,
+    (disposes, stamp): (bool, Option<&WorkspaceStamp>),
 ) -> Result<Cleared, Exit> {
+    let (fork, options) = (finishing.fork, finishing.options);
+    let branch = &finishing.target.branch;
     let checkout = &fork.checkout.path;
     let workspace =
         knives::ids::WorkspaceName::new(knives::commands::wip::workspace_for(branch.as_str()));
@@ -909,7 +1314,13 @@ fn clear_workspace(
     // that refused to load a forgotten workspace's state would otherwise leave
     // the directory forgotten and unremovable. A path this code cannot even
     // look at is not an empty one: something may be there with work in it.
-    let identity = match std::fs::metadata(directory) {
+    let read = std::fs::metadata(directory);
+    let checked = read.as_ref().ok().map(|found| FileId {
+        device: found.dev(),
+        inode: found.ino(),
+    });
+    let link = link_at(directory);
+    let identity = match read {
         Ok(_) => Some(knives::jj::workspace_identity(directory, checkout)),
         // Nothing there, or a link to nothing: neither holds work, and the
         // link is reported where the registration it leaves behind is.
@@ -920,6 +1331,21 @@ fn clear_workspace(
     // evidence: jj's record of where it lives can be missing (made before jj
     // recorded paths) or stale (moved by hand).
     let present = identity.as_ref() == Some(&WorkspaceIdentity::Ours(workspace.clone()));
+    // The directory read here is the one the disposal removes, so it is the
+    // one `start` opened ([`finish_directory`]), and not one put at the path
+    // since that was read.
+    if let Some(stamp) = stamp
+        && disposes
+        && present
+    {
+        refuse_unless_opened(fork, branch, directory, (stamp, checked))?;
+    }
+    if disposes && identity.is_none() {
+        refuse_covered(fork, branch, directory)?;
+    }
+    if disposes && present && options.cleanup {
+        refuse_mounts_within(fork, branch, directory)?;
+    }
     // A symbolic link is judged by where the whole chain of links lands: this
     // branch's workspace there is snapshotted there before its name is
     // forgotten, and one whose state cannot be read is refused as if it sat at
@@ -961,16 +1387,359 @@ fn clear_workspace(
         }
         _ => None,
     };
+    // With nothing of the workspace at the path, it is forgotten only where
+    // nothing says that the directory `start` opened survives.
+    if let Some(stamp) = stamp
+        && disposes
+        && !present
+        && !matches!(identity, Some(WorkspaceIdentity::SymbolicLink(_)))
+    {
+        refuse_unless_gone(fork, branch, directory, stamp)?;
+    }
+    // A link at the path leads to the workspace `start` opened, which goes
+    // with the link, or it is refused: no finish forgets a workspace and
+    // leaves its directory behind a link.
+    let linked = match (&identity, &landed) {
+        (Some(WorkspaceIdentity::SymbolicLink(_)), Some((_, target))) if disposes => {
+            let opened = working_copy.is_some()
+                && checked.is_some_and(|id| stamp.is_some_and(|stamp| stamp.names(id)));
+            if !opened {
+                refuse_link(
+                    fork,
+                    branch,
+                    (directory, target),
+                    (stamp, working_copy.is_some()),
+                );
+                return Err(Exit::Incomplete);
+            }
+            if options.cleanup {
+                refuse_mounts_within(fork, branch, target)?;
+            }
+            Some(target.clone())
+        }
+        _ => None,
+    };
     let over_live_users = match &working_copy {
         Some(working_copy) => live_users_gate(fork, branch, working_copy, options)?,
         None => None,
     };
     Ok(Cleared {
         identity,
-        present,
+        present: present || linked.is_some(),
         working_copy,
+        linked,
+        checked,
+        link,
         over_live_users,
     })
+}
+
+/// The device and inode of the symbolic link itself at `path`, where one is
+/// there.
+fn link_at(path: &Path) -> Option<FileId> {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|found| found.file_type().is_symlink())
+        .map(|found| FileId {
+            device: found.dev(),
+            inode: found.ino(),
+        })
+}
+
+/// Refuses `directory`, this branch's workspace by name, read there as
+/// `checked`, unless it is the directory `start` opened as the workspace
+/// (`stamp`). `Err` carries the exit after the refusal is printed.
+fn refuse_unless_opened(
+    fork: &Fork<'_>,
+    branch: &BranchName,
+    directory: &Path,
+    (stamp, checked): (&WorkspaceStamp, Option<FileId>),
+) -> Result<(), Exit> {
+    if checked.is_some_and(|id| stamp.names(id)) {
+        return Ok(());
+    }
+    refuse_other_directory(fork, branch, &not_the_one_opened(directory, stamp));
+    Err(Exit::Incomplete)
+}
+
+/// Refuses to remove `directory`, this branch's workspace, while the mount
+/// table lists a mount at or below it other than the one it is reached
+/// through ([`knives::spelling::mounts_within`]): a recursive removal would
+/// descend into it and delete the files of another filesystem, or of another
+/// owner's directory bound there, before the kernel refused the mount point
+/// itself. A table that cannot be read is refused too: nothing then says
+/// that no mount is there.
+///
+/// The paths are jj's record and the mount table's, which other sessions
+/// and the system wrote, so the refusal prints them escaped
+/// ([`inline_human_text`], and [`knives::ledger::problem_human_text`] for the
+/// system's error).
+fn refuse_mounts_within(
+    fork: &Fork<'_>,
+    branch: &BranchName,
+    directory: &Path,
+) -> Result<(), Exit> {
+    let shown = inline_human_text(&directory.display().to_string());
+    let reason = match knives::spelling::mounts_within(directory) {
+        Ok(mounts) if mounts.is_empty() => return Ok(()),
+        Ok(mounts) => format!(
+            "{shown} holds a mount at {}: removing the directory would delete what is mounted \
+             there",
+            mounts
+                .iter()
+                .map(|mount| inline_human_text(&mount.display().to_string()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Err(error) => format!(
+            "the mount table could not be read to see whether {shown} holds a mount ({})",
+            knives::ledger::problem_human_text(&error.to_string())
+        ),
+    };
+    eprintln!(
+        "{}/{branch}: {reason}; nothing was changed\nunmount it and finish again, or use \
+         `knives finish {} --no-cleanup` to keep the directory",
+        fork.name,
+        knives::ledger::shell_word(branch.as_str())
+    );
+    Err(Exit::Incomplete)
+}
+
+/// Refuses to forget this branch's workspace for a `directory` that is
+/// missing where the mount table lists a mount at, above or below it that a
+/// later mount covers ([`knives::spelling::covered_mounts`]): the directory
+/// may be on disk under the covered mount, out of this process's sight, and
+/// a forget would leave it there with no registration and no claim. A
+/// mount table that cannot be read refuses too: nothing then says whether a
+/// mount covers it ([`table_unread`]).
+///
+/// The paths are jj's record and the mount table's, so the refusal prints
+/// them escaped ([`inline_human_text`]).
+fn refuse_covered(fork: &Fork<'_>, branch: &BranchName, directory: &Path) -> Result<(), Exit> {
+    let shown = inline_human_text(&directory.display().to_string());
+    let covered = match knives::spelling::covered_mounts(directory) {
+        Ok(covered) => covered,
+        Err(error) => {
+            eprintln!(
+                "{}/{branch}: nothing is at {shown}, and {}; the workspace is not forgotten, and \
+                 nothing was changed\n{TABLE_HINT}",
+                fork.name,
+                table_unread("what holds it", &error)
+            );
+            return Err(Exit::Incomplete);
+        }
+    };
+    if covered.is_empty() {
+        return Ok(());
+    }
+    eprintln!(
+        "{}/{branch}: nothing is at {}, but the mount at {} that may hold it is covered by a \
+         later mount and cannot be reached from here; the workspace is not forgotten, and \
+         nothing was changed",
+        fork.name,
+        shown,
+        covered
+            .iter()
+            .map(|mount| inline_human_text(&mount.display().to_string()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Err(Exit::Incomplete)
+}
+
+/// How a refusal goes on where the mount table could not be read.
+const TABLE_HINT: &str = "finish again where `/proc/self/mountinfo` can be read";
+
+/// Why a finish cannot tell whether a mount made since covers `place`: the
+/// mount table says that, and its read failed with `error`, the system's
+/// text, which goes out escaped ([`inline_human_text`]).
+fn table_unread(place: &str, error: &std::io::Error) -> String {
+    format!(
+        "the mount table could not be read ({}), so whether a mount made since covers {place} \
+         is not known",
+        inline_human_text(&error.to_string())
+    )
+}
+
+/// Refuses to forget this branch's workspace where nothing of it is at
+/// `directory`, the path jj's record leads to, while the directory `start`
+/// opened as the workspace (`stamp`) is not known to be gone: it is still
+/// where it was, which a link at the path no longer leads to, or a mount
+/// made at or above where it was may cover it, since that place now lies
+/// elsewhere on disk ([`knives::spelling::placement`]), or the mount table
+/// that says where it lies cannot be read ([`table_unread`]). A forget would
+/// leave it with no registration and no claim. Where the path leads to that
+/// directory itself, it is judged there as before.
+///
+/// The paths are jj's record, `start`'s and the mount table's, which other
+/// sessions and the system wrote, so the refusal prints them escaped
+/// ([`inline_human_text`]).
+fn refuse_unless_gone(
+    fork: &Fork<'_>,
+    branch: &BranchName,
+    directory: &Path,
+    stamp: &WorkspaceStamp,
+) -> Result<(), Exit> {
+    let shown = |path: &Path| inline_human_text(&path.display().to_string());
+    let opened_at = |path: &Path| FileId::of(path).is_some_and(|id| stamp.names(id));
+    if opened_at(directory) {
+        return Ok(());
+    }
+    let opened = stamp.resolved.as_deref().unwrap_or(&stamp.path);
+    let (reason, hint) = if opened_at(opened) {
+        (
+            format!(
+                "{} does not lead to {}, the directory `knives start` opened as its workspace, \
+                 which is still there",
+                shown(directory),
+                shown(opened)
+            ),
+            format!(
+                "make {} lead to it again (link it there, or move it back), then finish again",
+                shown(directory)
+            ),
+        )
+    } else {
+        match knives::spelling::placement(opened) {
+            Err(error) => (
+                format!(
+                    "nothing of its workspace is at {}, and {}",
+                    shown(directory),
+                    table_unread(
+                        &format!("{}, where `knives start` opened it,", shown(opened)),
+                        &error
+                    )
+                ),
+                TABLE_HINT.to_owned(),
+            ),
+            Ok(Some((now, point))) => match covering(fork, branch, stamp, (&now, &point)) {
+                Some((why, hint)) => (
+                    format!(
+                        "nothing of its workspace is at {}, and {}, where `knives start` opened \
+                         it, {why}",
+                        shown(directory),
+                        shown(opened),
+                    ),
+                    hint,
+                ),
+                None => return Ok(()),
+            },
+            Ok(None) => return Ok(()),
+        }
+    };
+    eprintln!(
+        "{}/{branch}: {reason}; the workspace is not forgotten, and nothing was changed\n{hint}",
+        fork.name
+    );
+    Err(Exit::Incomplete)
+}
+
+/// Why the mount at `point`, which the directory `start` opened (`stamp`) is
+/// reached through now, at `now` on its filesystem, may cover that
+/// directory, and how to go on ([`uncover_hint`]); `None` where nothing says
+/// it does. Where `start` recorded where the directory lay, a mount made at
+/// or above it since has moved that place. Where it recorded nothing (the
+/// mount table could not be read), the place is on a mount other than the
+/// checkout's, which may be one made since.
+///
+/// The mount point and the checkout are the mount table's and the
+/// registry's, so they are escaped ([`inline_human_text`]).
+fn covering(
+    fork: &Fork<'_>,
+    branch: &BranchName,
+    stamp: &WorkspaceStamp,
+    (now, point): (&knives::spelling::Placement, &Path),
+) -> Option<(String, String)> {
+    let shown = |path: &Path| inline_human_text(&path.display().to_string());
+    match stamp.placed_as(now) {
+        Some(true) => None,
+        Some(false) => Some((
+            format!(
+                "is reached through the mount at {} now, which may cover it",
+                shown(point)
+            ),
+            uncover_hint(branch),
+        )),
+        None => {
+            let checkout = knives::spelling::placement(&fork.checkout.path)
+                .ok()
+                .flatten();
+            let beside = checkout
+                .is_some_and(|(there, served)| there.device == now.device && served == point);
+            (!beside).then(|| {
+                (
+                    format!(
+                        "is reached through the mount at {}, not the one the checkout {} is on, \
+                         and `knives start` recorded no mount for it, so that mount may cover it",
+                        shown(point),
+                        shown(&fork.checkout.path)
+                    ),
+                    uncover_hint(branch),
+                )
+            })
+        }
+    }
+}
+
+/// How a refusal goes on where a mount may cover the directory `start`
+/// opened: unmount what covers it; or, where nothing does and the directory
+/// is gone, rebuild the workspace, which `start` records with where it lies,
+/// so that `finish` disposes of that one. A plain `start` records nothing
+/// for a workspace that is not at its path, and leaves the record as it is.
+fn uncover_hint(branch: &BranchName) -> String {
+    format!(
+        "unmount what covers it, then finish again; where nothing covers it, `knives start {} \
+         --force --why \"…\"` rebuilds the workspace and records where it is, and finish then \
+         disposes of it",
+        knives::ledger::shell_word(branch.as_str())
+    )
+}
+
+/// Refuses to dispose of the workspace behind the symbolic link `link`,
+/// which leads to `target`, a directory other than the one `start` opened as
+/// this branch's workspace (`stamp`), or where `start` recorded none: what
+/// the link leads to is not known to be the claim's, and a finish that
+/// forgot the workspace would leave it on disk. `workspace` says whether
+/// `target` is this branch's workspace, which `knives start` can take.
+///
+/// The paths are jj's record, the link's target and `start`'s record, which
+/// whichever session made them chose, so the refusal prints them escaped
+/// ([`inline_human_text`]).
+fn refuse_link(
+    fork: &Fork<'_>,
+    branch: &BranchName,
+    (link, target): (&Path, &Path),
+    (stamp, workspace): (Option<&WorkspaceStamp>, bool),
+) {
+    let shown = |path: &Path| inline_human_text(&path.display().to_string());
+    let opened = stamp.map_or_else(
+        || {
+            "known to be its workspace: `knives start` recorded no directory for this claim"
+                .to_owned()
+        },
+        |stamp| {
+            format!(
+                "the directory `knives start` opened as its workspace at {}",
+                shown(&stamp.path)
+            )
+        },
+    );
+    let hint = if workspace {
+        format!(
+            "`knives start {}` takes the directory the link leads to as the workspace, and \
+             finish then removes it and the link",
+            knives::ledger::shell_word(branch.as_str())
+        )
+    } else {
+        "remove the link, then finish again".to_owned()
+    };
+    eprintln!(
+        "{}/{branch}: {} is a symbolic link to {}, which is not {opened}; the workspace is not \
+         forgotten, and nothing was changed\n{hint}",
+        fork.name,
+        shown(link),
+        shown(target)
+    );
 }
 
 /// A working copy jj would not snapshot whole, and where it sits.
@@ -1039,10 +1808,17 @@ fn name_if_still_visible(fork: &Fork<'_>, branch: &BranchName, empty: &WorkingCo
 /// directory that exists, as it does when `finish` runs from the checkout.
 /// As where the send of the ledger entries finds its directory gone
 /// (`src/main.rs`), a move that fails is no error of its own: a later step
-/// that then cannot open the repository says so.
+/// that then cannot open the repository says so. Both directories are spelled
+/// canonically ([`knives::spelling::canonical`]): the current one is spelled by
+/// whichever mount the caller entered through.
 fn leave_before_removal(directory: &Path, checkout: &Path) {
-    let inside = match (std::env::current_dir(), directory.canonicalize()) {
-        (Ok(current), Ok(directory)) => current.starts_with(directory),
+    let inside = match (
+        std::env::current_dir(),
+        knives::spelling::canonical(directory),
+    ) {
+        (Ok(current), Ok(directory)) => knives::spelling::canonical(&current)
+            .unwrap_or(current)
+            .starts_with(directory),
         _ => false,
     };
     if inside {
@@ -1141,6 +1917,9 @@ enum Registration {
     /// not an error: the claim is already released by the time this runs, and the
     /// ownership decision never needed the checkout.
     Failed(String),
+    /// Kept because the directory is still there after its removal: jj and
+    /// the next `finish` still need to know where it is.
+    Kept,
 }
 
 /// The disposal line a terminal reads. The path is the one jj recorded for
@@ -1162,24 +1941,31 @@ impl std::fmt::Display for Registration {
                 "not forgotten ({})",
                 knives::ledger::problem_human_text(detail)
             ),
+            Self::Kept => f.write_str(
+                "not forgotten (its directory is still there; finish again once it can be \
+                 removed)",
+            ),
         }
     }
 }
 
-/// Forgets `workspace` in jj. Unless `present` — this branch's workspace sits
-/// at `directory` — the name is forgotten only where jj recorded it at
-/// `directory`: elsewhere it is a live same-named workspace, and a record jj
-/// cannot give is not proof either way.
-fn release_registration(
-    checkout: &Path,
-    workspace: &str,
-    directory: &Path,
-    present: bool,
-) -> Registration {
+/// What `finish` is to do with the branch's workspace registration, read
+/// before anything is removed: forget it, or leave it as it is for the
+/// reason given.
+enum Planned {
+    Forget,
+    Settled(Registration),
+}
+
+/// Whether to forget `workspace` in jj. Unless `present` — this branch's
+/// workspace sits at `directory` — the name is forgotten only where jj
+/// recorded it at `directory`: elsewhere it is a live same-named workspace,
+/// and a record jj cannot give is not proof either way.
+fn plan_registration(checkout: &Path, workspace: &str, directory: &Path, present: bool) -> Planned {
     match Repo::open(checkout).and_then(|repo| repo.workspaces()) {
-        Err(error) => Registration::Failed(error.to_string()),
+        Err(error) => Planned::Settled(Registration::Failed(error.to_string())),
         Ok(names) if !names.iter().any(|(name, _)| name.as_str() == workspace) => {
-            Registration::NotRegistered
+            Planned::Settled(Registration::NotRegistered)
         }
         Ok(_) => {
             let elsewhere = if present {
@@ -1188,12 +1974,9 @@ fn release_registration(
                 knives::jj::workspace_recorded_elsewhere(checkout, workspace, directory)
             };
             match elsewhere {
-                Err(error) => Registration::Failed(error.to_string()),
-                Ok(Some(elsewhere)) => Registration::Elsewhere(elsewhere),
-                Ok(None) => match knives::jj::forget_workspace(checkout, workspace) {
-                    Ok(()) => Registration::Forgotten,
-                    Err(error) => Registration::Failed(error.to_string()),
-                },
+                Err(error) => Planned::Settled(Registration::Failed(error.to_string())),
+                Ok(Some(elsewhere)) => Planned::Settled(Registration::Elsewhere(elsewhere)),
+                Ok(None) => Planned::Forget,
             }
         }
     }
@@ -1893,8 +2676,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        Place, Registration, copy_superseded, finish_provenance, kept_lines, left_to_its_owner,
-        naming_failure, no_claim_now, removal_note, shared_holder, spoken,
+        Cleared, Place, Planned, Registration, copy_superseded, finish_provenance, kept_lines,
+        left_to_its_owner, naming_failure, no_claim_now, remove_workspace, shared_holder, spoken,
     };
     use knives::ids::BranchName;
     use knives::jj::WorkspaceIdentity;
@@ -1950,15 +2733,18 @@ mod tests {
             workspace: "feat-a",
             directory: &directory,
         };
-        let note = removal_note(
-            &place,
-            Some(&WorkspaceIdentity::Foreign(PathBuf::from(
+        let cleared = Cleared {
+            identity: Some(WorkspaceIdentity::Foreign(PathBuf::from(
                 "/other/re\u{7}po",
             ))),
-            &Registration::Forgotten,
-            true,
-        )
-        .expect("a removal note");
+            present: false,
+            working_copy: None,
+            linked: None,
+            checked: None,
+            link: None,
+            over_live_users: None,
+        };
+        let note = remove_workspace(&place, &cleared, &Planned::Forget, true).note(&place);
         assert!(!note.contains('\u{1b}'), "{note}");
         assert!(
             note.contains("/forks/work/feat-a\u{fffd}]0;held\u{fffd}7m"),

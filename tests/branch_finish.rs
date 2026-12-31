@@ -1132,7 +1132,8 @@ fn finishing_a_workspace_replaced_by_a_dangling_symlink_says_its_registration_st
 #[test]
 fn finishing_removes_the_workspace_where_jj_recorded_it() {
     // Given: nothing at the branch's derived path, and its workspace registered
-    // at another path Q (made under an earlier `workspaces` root)
+    // at another path Q (made under an earlier `workspaces` root) for a claim
+    // an older knives took
     let lab = lab::Lab::new();
     let (home, _consumer) = release_test_home(&lab);
     let workspace = start_claim_for_finish(&lab, &home, "ses_fff688", "feat/gamma");
@@ -1141,6 +1142,7 @@ fn finishing_removes_the_workspace_where_jj_recorded_it() {
     let elsewhere = lab.temp_path().join("other-root").join("feat-gamma");
     knives::jj::add_workspace(&lab.work, "feat-gamma", &elsewhere, "main@upstream")
         .expect("add the same name elsewhere");
+    as_claimed_by_an_older_knives(&home);
 
     let finished = knives_finish(&lab, &home, &["feat/gamma"]);
 
@@ -1217,8 +1219,31 @@ fn finishing_forgets_a_workspace_moved_by_hand_to_its_path() {
     knives::jj::add_workspace(&lab.work, "feat-gamma", &elsewhere, "main@upstream")
         .expect("add the workspace at Q");
     std::fs::rename(&elsewhere, &workspace).expect("move the workspace to P");
+    as_claimed_by_an_older_knives(&home);
 
     assert_finish_forgets_the_workspace_at_its_path(&lab, &home);
+}
+
+/// Drops what `start` recorded of the directory it opened, as a claim an
+/// older knives took records none. The directories these tests make by hand
+/// after `start` would otherwise be refused as made since
+/// (`finish_refuses_a_copy_put_in_place_of_the_workspace_start_opened`,
+/// `tests/workspace_placement.rs`); under such a claim, the directory jj's
+/// record or the branch's path leads to is the workspace.
+fn as_claimed_by_an_older_knives(home: &tempfile::TempDir) {
+    let state_path = home.path().join("state.json");
+    let mut state: Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).expect("read state"))
+            .expect("parse state");
+    assert!(
+        state
+            .as_object_mut()
+            .expect("state object")
+            .remove("workspaces")
+            .is_some(),
+        "fixture: start recorded no workspace"
+    );
+    std::fs::write(&state_path, state.to_string()).expect("write state");
 }
 
 #[test]

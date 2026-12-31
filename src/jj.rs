@@ -1789,7 +1789,7 @@ impl Repo {
     ) -> Result<(), JjError> {
         let expected = Self::repository_store_path(&self.path)?;
         let actual = Self::repository_store_path(destination)?;
-        if actual != expected {
+        if !crate::spelling::FileId::same(&actual, &expected) {
             return Err(JjError::WorkspaceRepositoryMismatch {
                 workspace: destination.to_owned(),
                 expected,
@@ -1804,14 +1804,11 @@ impl Repo {
                 detail: error.to_string(),
             })?;
         let workspace_repo_path =
-            workspace
-                .repo_path()
-                .canonicalize()
-                .map_err(|error| JjError::Open {
-                    path: workspace.repo_path().display().to_string(),
-                    detail: error.to_string(),
-                })?;
-        if workspace_repo_path != expected {
+            crate::spelling::canonical(workspace.repo_path()).map_err(|error| JjError::Open {
+                path: workspace.repo_path().display().to_string(),
+                detail: error.to_string(),
+            })?;
+        if !crate::spelling::FileId::same(&workspace_repo_path, &expected) {
             return Err(JjError::WorkspaceRepositoryMismatch {
                 workspace: destination.to_owned(),
                 expected,
@@ -1881,6 +1878,9 @@ impl Repo {
 
     /// The repository store a directory belongs to: through its `.jj/repo` pointer
     /// when it is a secondary workspace, or its own store when it is the checkout.
+    /// Spelled canonically ([`crate::spelling::canonical`]), so a pointer written
+    /// through one spelling of the checkout (`~/src/x`, a bind mount of
+    /// `/data/src/x`) names the store the checkout opened through another has.
     fn repository_store_path(workspace: &Path) -> Result<PathBuf, JjError> {
         let repo_pointer = workspace.join(".jj/repo");
         let repository = if repo_pointer.is_file() {
@@ -1904,7 +1904,7 @@ impl Repo {
         } else {
             repo_pointer
         };
-        repository.canonicalize().map_err(|error| JjError::Open {
+        crate::spelling::canonical(&repository).map_err(|error| JjError::Open {
             path: repository.display().to_string(),
             detail: error.to_string(),
         })
@@ -5897,7 +5897,10 @@ pub fn workspace_identity(directory: &Path, checkout: &Path) -> WorkspaceIdentit
             checkout.display()
         ));
     };
-    if store != expected {
+    // One store reached through two spellings is one repository: the canonical
+    // spelling joins a bind mount to its source only where the mount table can
+    // be read, and the device and inode join them where it cannot.
+    if !crate::spelling::FileId::same(&store, &expected) {
         return WorkspaceIdentity::Foreign(store);
     }
     match workspace_name_at(directory) {
@@ -6137,12 +6140,13 @@ fn remove_stale_worktree(
             .map_or_else(|| target.clone(), |parent| parent.join(&target));
         wanted.push(comparable_path(&lexically_normal(&target)));
     }
-    let Some(entry) = listing.split("\n\n").find(|entry| {
+    let Some((entry, registered)) = listing.split("\n\n").find_map(|entry| {
         entry
             .lines()
             .next()
             .and_then(|line| line.strip_prefix("worktree "))
-            .is_some_and(|registered| wanted.contains(&comparable_path(Path::new(registered))))
+            .filter(|registered| wanted.contains(&comparable_path(Path::new(registered))))
+            .map(|registered| (entry, registered))
     }) else {
         return Ok(StaleRegistration::None);
     };
@@ -6159,28 +6163,29 @@ fn remove_stale_worktree(
     if !vanished && !destination.is_dir() {
         return Ok(StaleRegistration::Occupied);
     }
-    let shown = path(destination);
+    // git finds a registration by the path it recorded, which may spell the
+    // directory through another mount than `destination` does.
     if locked && vanished {
         match stale_lock {
             StaleLock::Kept => return Ok(StaleRegistration::Locked),
             StaleLock::Cleared => {
-                command("git", ["-C", &checkout, "worktree", "unlock", &shown])?;
+                command("git", ["-C", &checkout, "worktree", "unlock", registered])?;
             }
         }
     } else if !prunable {
         return Ok(StaleRegistration::None);
     }
-    command("git", ["-C", &checkout, "worktree", "remove", &shown])?;
+    command("git", ["-C", &checkout, "worktree", "remove", registered])?;
     Ok(StaleRegistration::Removed)
 }
 
-/// `directory` with its parent resolved through symbolic links, so a path
-/// git recorded canonically compares equal to the one this tool computed.
-/// The directory itself need not exist.
+/// `directory` with its parent spelled canonically ([`crate::spelling::canonical`]),
+/// so a path git recorded through one spelling of a directory — resolved
+/// through symbolic links, read through a bind mount — compares equal to the
+/// one this tool computed through another. The directory itself need not exist.
 fn comparable_path(directory: &Path) -> PathBuf {
     match (directory.parent(), directory.file_name()) {
-        (Some(parent), Some(name)) => parent
-            .canonicalize()
+        (Some(parent), Some(name)) => crate::spelling::canonical(parent)
             .map_or_else(|_| directory.to_path_buf(), |parent| parent.join(name)),
         _ => directory.to_path_buf(),
     }
@@ -9866,8 +9871,51 @@ pub fn registered_workspace_path(repo: &Path, name: &str) -> Result<Option<PathB
     recorded_workspace_path(repo, name)
 }
 
+/// Every directory jj's record of workspace `name` of `repo` names, while
+/// the repository still has a workspace of that name.
+///
+/// The record is read against each path the mount table shows the checkout
+/// at ([`crate::spelling::every`]), and against `repo` as given where it is
+/// not among them. Empty when it has none, or recorded no path for it.
+///
+/// jj stores the path relative to `.jj/repo` as spelled by the process that
+/// added the workspace, and a bind mount gives the checkout two spellings
+/// whose `..` are different directories: a record written through
+/// `~/src/x`, a bind mount of `/data/src/x`, names `~/worktrees/a` read from
+/// the first and `/data/worktrees/a` read from the second. Only the
+/// directory that is there says which spelling wrote it.
+pub fn registered_workspace_paths(repo: &Path, name: &str) -> Result<Vec<PathBuf>, JjError> {
+    let registered = Repo::open(repo)?
+        .workspaces()?
+        .iter()
+        .any(|(workspace, _)| workspace.as_str() == name);
+    if !registered {
+        return Ok(Vec::new());
+    }
+    recorded_workspace_paths(repo, name)
+}
+
+/// [`recorded_workspace_path`] read against each spelling of `repo`
+/// ([`registered_workspace_paths`]), each directory once.
+fn recorded_workspace_paths(repo: &Path, name: &str) -> Result<Vec<PathBuf>, JjError> {
+    let mut spellings = crate::spelling::every(repo);
+    if !spellings.iter().any(|spelling| spelling == repo) {
+        spellings.push(repo.to_owned());
+    }
+    let mut recorded = Vec::new();
+    for spelling in spellings {
+        if let Some(path) = recorded_workspace_path(&spelling, name)?
+            && !recorded.contains(&path)
+        {
+            recorded.push(path);
+        }
+    }
+    Ok(recorded)
+}
+
 /// Where jj recorded workspace `name` of `repo`, or `None` when that is
-/// `destination` itself.
+/// `destination` itself, read against any spelling of `repo`
+/// ([`registered_workspace_paths`]).
 ///
 /// Paths compare through symbolic links above them. Errs when jj recorded no
 /// path for the name (a workspace made before jj recorded them).
@@ -9880,11 +9928,18 @@ pub fn workspace_recorded_elsewhere(
     name: &str,
     destination: &Path,
 ) -> Result<Option<PathBuf>, JjError> {
-    let recorded = recorded_workspace_path(repo, name)?.ok_or_else(|| JjError::Open {
-        path: repo.join(".jj/repo").display().to_string(),
-        detail: format!("Workspace has no recorded path: {name}"),
-    })?;
-    Ok((comparable_path(&recorded) != comparable_path(destination)).then_some(recorded))
+    let recorded = recorded_workspace_paths(repo, name)?;
+    let Some(first) = recorded.first() else {
+        return Err(JjError::Open {
+            path: repo.join(".jj/repo").display().to_string(),
+            detail: format!("Workspace has no recorded path: {name}"),
+        });
+    };
+    let destination = comparable_path(destination);
+    Ok((!recorded
+        .iter()
+        .any(|path| comparable_path(path) == destination))
+    .then(|| first.clone()))
 }
 
 /// `path` with `.` and `..` components resolved as written, without touching

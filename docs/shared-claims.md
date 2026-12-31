@@ -116,7 +116,8 @@ owner is: [design.md, Harness adapters](design.md#harness-adapters). This file h
 
 - `start` prints `nothing was claimed: …` and `finish` prints `nothing was released: …`, each with
   the ledger, its git directory and git's account of why, and exits `3`. Where its push failed,
-  `finish` also says to run `knives finish <branch>` again.
+  `finish` also says to run `knives finish <branch>` again. `finish` pushes the release after it
+  disposes of the workspace, and a release that fails or may not have landed does not undo that.
 - A claim push the remote refused or never received is undone: this machine's ref moves back, and
   the entry is deleted. Where it may have landed and asking the remote does not settle it, knives
   puts nothing back, says that whether it landed is unknown, and exits `3`; the next `start` or
