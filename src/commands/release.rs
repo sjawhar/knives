@@ -303,11 +303,82 @@ pub fn published_release(
 /// half of [`published_release`].
 ///
 /// They are read from the ledger once for every commit a caller asks about.
-/// Other `record:` rows do not count. A note names a commit by its id as a
-/// string, at least 7 hex digits of it in its evidence, so this reads only
-/// the ledger.
+/// Other `record:` rows do not count, and nor does a note whose word after
+/// `record:` only starts with `published` ([`states_publication`]). A note
+/// names a commit by its id as a string, at least 7 hex digits of it in its
+/// evidence, so this reads only the ledger.
 #[derive(Debug)]
 pub struct PublishedNotes<'l>(Vec<&'l Entry>);
+
+/// Whether a note's text states a publication: `record:`, then the word
+/// `published`, as in `record: published v1.2 at …`,
+/// `record: published. Cut …`, `record: published! Release …` or
+/// `record: published- Release …`. The word ends at the end of the text or
+/// at a character that joins no word to it: one that is no letter, digit or
+/// `_`, and no `-` that a letter, digit or `_` follows. So
+/// `record: publishedx` and `record: published-candidate` are other words,
+/// and state nothing. A question states nothing either, wherever it is
+/// asked: a `?` that comes first after `published`, at once or after
+/// spaces, whatever follows it, as in `record: published?no, …` and
+/// `record: published ? No, …`, and anywhere a `?` that no letter, digit
+/// or `_` follows, as in `record: published v1.0.0? No, …`. Elsewhere a `?`
+/// that one follows starts the query of a link (`…/releases?tag=v1`),
+/// which asks nothing. The words after `published` are the writer's.
+fn states_publication(text: &str) -> bool {
+    let joins = |next: Option<char>| next.is_some_and(|next| next.is_alphanumeric() || next == '_');
+    text.trim_start()
+        .strip_prefix("record:")
+        .and_then(|rest| rest.trim_start().strip_prefix("published"))
+        .is_some_and(|after| {
+            let mut chars = after.chars();
+            let next = chars.next();
+            let joined = joins(next) || (next == Some('-') && joins(chars.next()));
+            let asks = after.trim_start().starts_with('?')
+                || after
+                    .match_indices('?')
+                    .any(|(at, _)| !joins(after[at + 1..].chars().next()));
+            !(joined || asks)
+        })
+}
+
+#[cfg(test)]
+mod published_note_tests {
+    use super::states_publication;
+
+    #[test]
+    fn a_note_states_a_publication_only_with_the_word_published() {
+        for stated in [
+            "record: published v18.18.6-sami at c1db6c5ade36 on sami",
+            "record: published. Cut sami 9ec901e99dca",
+            "record:published: v1",
+            "  record:  published",
+            "record: published! Release v1",
+            "record: published\u{2014} Release v1",
+            "record: published (v1)",
+            "record: published- Release went live",
+            "record: published at https://example.test/releases?tag=v1",
+        ] {
+            assert!(states_publication(stated), "{stated}");
+        }
+        for unstated in [
+            "record: published? no, this commit was only a candidate",
+            "record: published?no, this commit was only a candidate",
+            "record: published?No, only a candidate",
+            "record: published ?no",
+            "record: published ? No, this was only a candidate",
+            "record: published v1.0.0? No, this was only a candidate",
+            "record: published- ? No, this was only a candidate",
+            "record: publishedx",
+            "record: published-candidate",
+            "record: published_v1",
+            "record: unpublished",
+            "record: candidate, published later",
+            "published v1",
+        ] {
+            assert!(!states_publication(unstated), "{unstated}");
+        }
+    }
+}
 
 impl<'l> PublishedNotes<'l> {
     /// Every `record: published …` note on `release` that `ledger` holds.
@@ -319,11 +390,7 @@ impl<'l> PublishedNotes<'l> {
                 .filter(|entry| {
                     entry.kind == Kind::Note
                         && entry.subject.as_deref() == Some(release)
-                        && entry
-                            .text
-                            .trim_start()
-                            .strip_prefix("record:")
-                            .is_some_and(|rest| rest.trim_start().starts_with("published"))
+                        && states_publication(&entry.text)
                 })
                 .collect(),
         )
@@ -370,6 +437,19 @@ impl<'l> PublishedNotes<'l> {
     /// Whether one of these notes names this commit.
     pub fn note_publishes(&self, commit: &CommitId) -> bool {
         self.naming(&[commit]).is_some()
+    }
+
+    /// Whether one of these notes names this commit by its full id, never
+    /// by a prefix alone: a shorter id may name another commit, one this
+    /// repository may not hold, so where a note is all that tells one
+    /// commit from another, as a release from a branch stacked on it
+    /// (`release_cut::old_chain_ends`), only the full id answers.
+    pub fn note_names_in_full(&self, commit: &CommitId) -> bool {
+        self.0.iter().any(|note| {
+            note.evidence
+                .iter()
+                .any(|evidence| evidence.trim().eq_ignore_ascii_case(commit.as_str()))
+        })
     }
 
     /// Whether `commit` is published, read on that commit itself and under

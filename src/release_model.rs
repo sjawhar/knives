@@ -2546,6 +2546,18 @@ impl EarlierWrites {
         }
     }
 
+    /// Hold `ends`, each a release of the old chain published after the
+    /// branch's newest recorded write that no event records, as earlier
+    /// writes: so a record on a new upstream base reads each as a carrier
+    /// and no member, and labels it so in its parent set
+    /// ([`carrier_label`]), which makes it an earlier write for every later
+    /// read too. Only that record holds them, once it has checked that each
+    /// holds the newest recorded write and that a `record: published` note
+    /// of the branch names it (`release_cut::old_chain_ends`).
+    pub fn hold_old_chain_ends(&mut self, ends: &[CommitId]) {
+        self.push_held(ends.to_vec());
+    }
+
     /// The publish remote's commit where it is an earlier write only as a
     /// commit of one parent made on top of the release, which no event
     /// records: its parent is an earlier write. On a fixed branch, such a
@@ -2571,6 +2583,13 @@ impl EarlierWrites {
                 .iter()
                 .filter(|commit| !self.held.contains(commit)),
         )
+    }
+
+    /// Whether an event records `commit` itself as a write of the release,
+    /// held here or not: a copy found by its change id, a rewrite, or a
+    /// parent listed with the carrier label is not.
+    pub fn records(&self, commit: &CommitId) -> bool {
+        self.recorded.contains(commit)
     }
 
     pub fn contains(&self, commit: &CommitId) -> bool {

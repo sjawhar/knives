@@ -3017,6 +3017,35 @@ impl Repo {
         }
     }
 
+    /// Whether `tip` reaches one of `targets` along a path that holds no
+    /// commit `trunk` holds before it: one of `targets`, or a child of one,
+    /// is in `trunk..tip`. Every ancestor of a commit `trunk` holds is one
+    /// `trunk` holds too, so a path that passes through the trunk's history
+    /// reaches a target only through a child the trunk holds, and a path
+    /// that does not leaves a child, or the target itself, outside it.
+    pub fn reaches_apart_from(
+        &self,
+        tip: &CommitId,
+        targets: &[CommitId],
+        trunk: &CommitId,
+    ) -> Result<bool, JjError> {
+        let tip_id = self.commit(tip.as_str())?.id().clone();
+        let trunk_id = self.commit(trunk.as_str())?.id().clone();
+        let mut ids = Vec::new();
+        for target in targets {
+            ids.push(self.commit(target.as_str())?.id().clone());
+        }
+        let targets = ResolvedRevsetExpression::commits(ids);
+        let found = self.revset_ids(
+            targets.union(&targets.children()).intersection(
+                &ResolvedRevsetExpression::commit(trunk_id)
+                    .range(&ResolvedRevsetExpression::commit(tip_id)),
+            ),
+            tip.as_str(),
+        )?;
+        Ok(!found.is_empty())
+    }
+
     /// Whether `commit` and `tip` share history: some commit other than the
     /// root commit, which every commit descends from, is an ancestor of both.
     /// The root commit shares none with any commit, and neither does a
@@ -3997,6 +4026,24 @@ impl Repo {
             }
         }
         Ok(standing)
+    }
+
+    /// Whether `newer` replaced `older` with another tree: the operation log
+    /// lists `older` among `newer`'s predecessors, transitively
+    /// ([`is_predecessor`]), and the two trees differ. That is a commit an
+    /// `adopt`, or a fix by hand that it adopted, rewrote into `newer`: it
+    /// lacks the fix. A copy that only changed its metadata keeps the tree,
+    /// so it is no such commit, and nor is a rewrite another clone made,
+    /// whose operation this repository never recorded.
+    pub fn replaced_by(&self, older: &CommitId, newer: &CommitId) -> Result<bool, JjError> {
+        let (older, newer) = (self.commit(older.as_str())?, self.commit(newer.as_str())?);
+        if older.id() == newer.id() || older.tree_ids() == newer.tree_ids() {
+            return Ok(false);
+        }
+        is_predecessor(&self.repo, older.id(), newer.id()).map_err(|detail| JjError::Revision {
+            revision: newer.id().to_string(),
+            detail,
+        })
     }
 
     /// The visible commits whose change id begins with `change`, the
