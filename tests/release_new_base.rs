@@ -2129,3 +2129,121 @@ fn a_cut_after_a_record_that_ended_an_unrecorded_old_release_still_refuses_a_los
     assert!(out.contains(fixture.line.short()), "{out}");
     assert_eq!(entries(&fixture.home).len(), before, "{out}");
 }
+
+#[test]
+fn a_new_base_record_killed_after_its_cut_ref_push_records_once_when_run_again() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::process::CommandExt as _;
+
+    // Given: the lab of the record that ends the old chain at W1, and a
+    // publish remote whose post-receive hook, which runs after the remote
+    // took the refs a push names, marks each push of a cut ref
+    // and waits for a gate.
+    let fixture = unrecorded_tail_lab(W1Published::Note, |_| {});
+    let before = entries(&fixture.home);
+    let gates = tempfile::tempdir().expect("gate directory");
+    let (marker, gate) = (gates.path().join("pushed"), gates.path().join("gate"));
+    let hook = fixture.lab.temp_origin().join("hooks").join("post-receive");
+    std::fs::create_dir_all(hook.parent().expect("a hook has a directory"))
+        .expect("create the remote's hooks directory");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nwhile read old new ref; do\n  case \"$ref\" in\n  refs/knives/cuts/*)\n    \
+             : > '{marker}'\n    n=0\n    while [ ! -e '{gate}' ] && [ \"$n\" -lt 12000 ]; do \
+             sleep 0.02; n=$((n + 1)); done;;\n  esac\ndone\n",
+            marker = marker.display(),
+            gate = gate.display(),
+        ),
+    )
+    .expect("write the post-receive hook");
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
+        .expect("make the hook executable");
+
+    // When: the cut with `--new-base` runs, in a process group of its own,
+    // and is killed with SIGKILL once the remote holds its cut ref and
+    // before it returns from that push, so before it appends its event.
+    let mut command = lab::release_command(
+        &fixture.lab,
+        &fixture.home,
+        lab::ReleaseOutput::Text,
+        &["cut", "--new-base", WHY, "--new-base-proof", PROOF],
+    );
+    command
+        .process_group(0)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().expect("spawn the cut");
+    let mut reached = false;
+    for _ in 0..12_000 {
+        if marker.exists() {
+            reached = true;
+            break;
+        }
+        if child.try_wait().expect("poll the cut").is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if !reached {
+        let _ = child.kill();
+        let output = child.wait_with_output().expect("collect the cut");
+        panic!("the cut never pushed its cut ref: {}", both(&output));
+    }
+    let group = rustix::process::Pid::from_child(&child);
+    rustix::process::kill_process_group(group, rustix::process::Signal::KILL)
+        .expect("kill the cut's process group");
+    let killed = child.wait_with_output().expect("collect the killed cut");
+    std::fs::write(&gate, "").expect("open the gate");
+    std::fs::remove_file(&hook).expect("remove the post-receive hook");
+    let reference = format!("refs/knives/cuts/{}", fixture.published.as_str());
+    let mut held = String::new();
+    for _ in 0..12_000 {
+        let listed = lab::git_output(
+            &fixture.lab.temp_origin(),
+            ["for-each-ref", "--format=%(objectname)", reference.as_str()],
+        );
+        if !listed.trim().is_empty() {
+            held = listed.trim().to_owned();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // Then: the kill left the remote holding the cut ref at the published
+    // commit and the ledger as it was: the orphan cut ref.
+    assert_eq!(
+        killed.status.code(),
+        None,
+        "the cut died by the signal: {}",
+        both(&killed)
+    );
+    assert_eq!(
+        held,
+        fixture.published.as_str(),
+        "the remote holds the cut ref"
+    );
+    assert_eq!(
+        entries(&fixture.home),
+        before,
+        "the killed cut appended nothing"
+    );
+
+    // When: the same cut runs again.
+    let again = cut_on_a_new_base(&fixture.lab, &fixture.home);
+
+    // Then: it records the release once, as the cut that was never killed
+    // records it.
+    assert_records_the_end_at_w1(&fixture, &before, &again);
+
+    // When: the same cut runs a third time.
+    let third = cut_on_a_new_base(&fixture.lab, &fixture.home);
+
+    // Then: it writes no second event.
+    assert_eq!(
+        entries(&fixture.home).len(),
+        before.len() + 1,
+        "{}",
+        both(&third)
+    );
+}
