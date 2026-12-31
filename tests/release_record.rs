@@ -1404,7 +1404,7 @@ fn a_chain_shaped_release_is_refused_as_not_a_flat_octopus_merge() {
 }
 
 /// A `record: published` note on release `name`, naming its commit, as the
-/// release owner writes one.
+/// release-claim holder writes one.
 fn mark_published(lab: &Lab, home: &tempfile::TempDir, name: &str) {
     let noted = lab::knives(
         lab,

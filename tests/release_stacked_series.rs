@@ -101,7 +101,7 @@ fn branches_on_previous(lab: &Lab) {
 }
 
 /// A `record: published` note on release `name`, naming its commit, as the
-/// release owner writes one.
+/// release-claim holder writes one.
 fn mark_published(lab: &Lab, home: &tempfile::TempDir, name: &str) {
     let commit = commit_at(lab, name);
     let noted = lab::knives(
