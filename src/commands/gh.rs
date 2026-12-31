@@ -128,7 +128,7 @@ fn run_gh(args: &[String], call: &call_log::Call) -> anyhow::Result<i32> {
     // The target a watching call re-mints for when it outlives its token; only a
     // token knives minted can be renewed, never an inherited GH_TOKEN.
     let mut checkout_guess = None;
-    let renew = if std::env::var_os("GH_TOKEN").is_none() {
+    let renew = if routes_by_app_token(args, &cwd) {
         match routed_token(args, &cwd) {
             Err(code) => return Ok(code),
             Ok(None) => None,
@@ -238,16 +238,36 @@ struct Routed {
     checkout_guess: bool,
 }
 
+/// Whether knives picks this call's token: `GH_TOKEN` is unset, or, in an
+/// agent session, empty while the call carries no other credential of the
+/// caller's. gh reads an empty `GH_TOKEN` as unset and falls back to
+/// `GITHUB_TOKEN`, an `Authorization` header, or else its config's login,
+/// which for a person is the way past App routing, and for an agent session
+/// is the placeholder GitHub refuses; so there it is routed as if unset.
+fn routes_by_app_token(args: &[String], cwd: &Path) -> bool {
+    std::env::var_os("GH_TOKEN").is_none_or(|token| {
+        token.is_empty()
+            && call_log::agent_context()
+            && matches!(
+                receipt_auth::Auth::for_args(args, Some(cwd)),
+                receipt_auth::Auth::Config { .. }
+            )
+    })
+}
+
 /// The App token this call runs with and the target it was minted for, or None
 /// to leave gh on its own auth. Err carries the exit code when the checkout's
-/// git cannot be read or the helper refuses: gh does not run.
+/// git cannot be read or the helper refuses, or when nothing routes an agent
+/// session's call that gh would send with its config's token
+/// ([`runs_on_agent_placeholder`]): gh does not run.
 ///
-/// Two values here come from outside this process and reach the terminal
+/// Three values here come from outside this process and reach the terminal
 /// escaped: what git said when the checkout's remotes could not be read
 /// (several lines when git wraps its advice, so [`problem_human_text`]), and
-/// the directory this call runs in ([`inline_human_text`]). The remedy is
-/// this module's own `&'static str`, chosen by gh's subcommand, and the
-/// refusal above it is this module's sentence.
+/// the directory this call runs in and the target no token routes
+/// ([`inline_human_text`]). The remedy is this module's own `&'static str`,
+/// chosen by gh's subcommand, and the refusal around it is this module's
+/// sentences.
 fn routed_token(args: &[String], cwd: &Path) -> Result<Option<Routed>, i32> {
     let resolved = match resolve_target_url(args, cwd) {
         Ok(resolved) => resolved,
@@ -263,17 +283,31 @@ fn routed_token(args: &[String], cwd: &Path) -> Result<Option<Routed>, i32> {
     let target = match resolved {
         Some(Named::Target(target)) => target,
         Some(Named::Refused) => {
-            eprintln!(
-                "knives gh: the target's owner is no GitHub login, so no App token routes this call; gh runs on its own auth."
-            );
+            const WHY: &str = "knives gh: the target's owner is no GitHub login, so no App token routes this call;";
+            if runs_on_agent_placeholder(args, cwd) {
+                eprintln!(
+                    "{WHY} name the repository as <owner>/<repo>, where <owner> is a GitHub login. {AGENT_NO_LOGIN}"
+                );
+                return Err(1);
+            }
+            eprintln!("{WHY} gh runs on its own auth.");
             return Ok(None);
         }
         None => {
             if let Some(remedy) = no_target_remedy(args) {
-                eprintln!(
-                    "knives gh: no target repository (no -R/--repo flag, no <owner>/<repo> argument, no owner in the api path, and no GitHub remote in {}); {remedy} Setting GH_TOKEN bypasses App routing.",
+                let why = format!(
+                    "knives gh: no target repository (no -R/--repo flag, no <owner>/<repo> argument, no owner in the api path, and no GitHub remote in {}); {remedy}",
                     inline_human_text(&cwd.display().to_string())
                 );
+                if runs_on_agent_placeholder(args, cwd) {
+                    eprintln!("{why} {AGENT_NO_LOGIN}");
+                    return Err(1);
+                }
+                if call_log::agent_context() {
+                    eprintln!("{why}");
+                } else {
+                    eprintln!("{why} Setting GH_TOKEN bypasses App routing.");
+                }
             }
             return Ok(None);
         }
@@ -285,7 +319,72 @@ fn routed_token(args: &[String], cwd: &Path) -> Result<Option<Routed>, i32> {
             target,
         })),
         Mint::Refused(code) => Err(code),
+        Mint::Unrouted if runs_on_agent_placeholder(args, cwd) => {
+            eprintln!(
+                "knives gh: no App token for {}: git's credential helper for {DEFAULT_HOST} is not gh-app-token, or it answered with no token. {AGENT_NO_LOGIN}",
+                inline_human_text(&target_display(&target))
+            );
+            Err(1)
+        }
         Mint::Unrouted => Ok(None),
+    }
+}
+
+/// What an agent session reads when knives refuses a call no App token
+/// routes: why gh did not run, and that its access is not lost, so no other
+/// credential is the fix. Before knives refused these calls, agents read
+/// gh's `HTTP 401: Bad credentials` and `gh auth status`'s "token is
+/// invalid" as lost access, and asked a person for that person's GitHub
+/// token through the secrets broker.
+const AGENT_NO_LOGIN: &str = "An agent session has no gh login of its own, so knives did not run gh, which would fail (GitHub answers the placeholder login in its config with HTTP 401 Bad credentials). This is not lost access: do not request a broker key or a person's token, and do not set GH_TOKEN.";
+
+/// Whether gh, run with no token knives minted, would fall back to the login
+/// in its own config for an agent session's call. An agent session's gh
+/// config holds a placeholder in place of a person's login, which GitHub
+/// answers with HTTP 401 Bad credentials, and no login for any other host, so
+/// such a call can only fail and is refused before gh runs. A local command
+/// ([`no_target_remedy`]) sends nothing, and a call with a credential of the
+/// caller's (`GITHUB_TOKEN`, an enterprise token, an `Authorization` header of
+/// its own) sends that instead, so both run.
+fn runs_on_agent_placeholder(args: &[String], cwd: &Path) -> bool {
+    call_log::agent_context()
+        && no_target_remedy(args).is_some()
+        && matches!(
+            receipt_auth::Auth::for_args(args, Some(cwd)),
+            receipt_auth::Auth::Config { .. }
+        )
+}
+
+/// A target URL as a diagnostic shows it: host and path, without the user
+/// and password a `-R https://user:password@host/owner/repo` carries, and
+/// without anything from the first `?` or `#` on, wherever it stands. When
+/// what is left is not a plain host name followed by an owner and repository
+/// of the characters GitHub allows (a malformed URL may leave a password where
+/// the host or a port would be), a fixed phrase stands in for it.
+fn target_display(url: &str) -> String {
+    const FALLBACK: &str = "the repository it names";
+    let rest = url.strip_prefix("https://").unwrap_or(url);
+    let rest = rest.split(['?', '#']).next().unwrap_or_default();
+    let rest = rest.rsplit_once('@').map_or(rest, |(_, after)| after);
+    let Some((host, path)) = rest.split_once('/') else {
+        return FALLBACK.to_owned();
+    };
+    let plain_host = !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'));
+    let segments: Vec<&str> = path.split('/').collect();
+    let plain_path = segments.len() >= 2
+        && segments.iter().all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        });
+    if plain_host && plain_path {
+        format!("https://{host}/{path}")
+    } else {
+        FALLBACK.to_owned()
     }
 }
 
@@ -560,14 +659,47 @@ fn run_with_stderr(
 /// cannot run them, so they get no `GH_REPO` advice: following it would fail, or
 /// fall back to a personal token.
 fn no_target_remedy(args: &[String]) -> Option<&'static str> {
+    if asks_for_help(args) {
+        return None;
+    }
     let mut words = before_terminator(args)
         .iter()
         .filter(|argument| !argument.starts_with('-'))
         .map(String::as_str);
     let remedy = match (words.next(), words.next()) {
-        (None | Some("alias" | "config" | "completion" | "licenses" | "help"), _)
-        | (Some("skill"), Some("list"))
+        (
+            None
+            | Some(
+                "alias" | "config" | "completion" | "licenses" | "help" | "version" | "preview"
+                | "accessibility" | "actions" | "environment" | "exit-codes" | "formatting"
+                | "mintty" | "reference" | "telemetry" | "__complete" | "__completeNoDesc",
+            ),
+            _,
+        )
+        // A command group with no subcommand prints the group's help.
+        | (
+            Some(
+                "pr" | "issue" | "release" | "run" | "workflow" | "label" | "cache" | "secret"
+                | "variable" | "ruleset" | "codespace" | "repo" | "search" | "attestation"
+                | "project" | "agent-task" | "gist" | "ssh-key" | "gpg-key" | "org" | "auth"
+                | "extension" | "extensions" | "ext" | "skill" | "skills",
+            ),
+            None,
+        )
+        | (Some("skill" | "skills"), Some("list"))
+        | (
+            Some("extension" | "extensions" | "ext"),
+            Some("list" | "ls" | "remove" | "uninstall" | "create"),
+        )
         | (Some("attestation"), Some("trusted-root")) => return None,
+        // Shows or removes the checkout's default repository: local git config.
+        (Some("repo"), Some("set-default"))
+            if before_terminator(args)
+                .iter()
+                .any(|argument| matches!(argument.as_str(), "--view" | "-v" | "--unset" | "-u")) =>
+        {
+            return None;
+        }
         (
             Some(
                 "pr" | "issue" | "release" | "run" | "workflow" | "label" | "cache" | "secret"
@@ -599,6 +731,22 @@ fn no_target_remedy(args: &[String]) -> Option<&'static str> {
         }
     };
     Some(remedy)
+}
+
+/// Whether gh prints a command's help and stops, sending nothing to GitHub:
+/// `--help`, or `-h` where the command gives that letter no other meaning
+/// (in `gh repo edit` it is `--homepage`, which takes a value).
+fn asks_for_help(args: &[String]) -> bool {
+    let value_flags = command_value_flags(args);
+    let mut words = before_terminator_with_values(args, &value_flags).iter();
+    while let Some(word) = words.next() {
+        if flag_takes_next_value(&value_flags, word) {
+            words.next();
+        } else if word == "--help" || word == "-h" {
+            return true;
+        }
+    }
+    false
 }
 
 /// Waits for gh, which owns the caller's stdin and stdout, and returns its exit
@@ -658,7 +806,7 @@ fn gh_exit_code(gh: &mut Command, renew: Option<&str>, call: Option<&call_log::C
             Mint::Unrouted => {
                 eprintln!(
                     "knives gh: the watch outlived its App token and gh-app-token no longer answers for {}",
-                    inline_human_text(target)
+                    inline_human_text(&target_display(target))
                 );
                 return 1;
             }
@@ -2246,6 +2394,9 @@ fn gh_resolved_remotes(cwd: &Path) -> Vec<OwnedResolvedRemote> {
 ///
 /// Role-first selection is our intentional divergence: the shim has no registry concept,
 /// and a registered fork with nonstandard remote names would otherwise misroute.
+///
+/// A remote whose URL names no repository on a host ([`remote_target_url`]) is
+/// passed over, as gh passes it over for the next remote.
 fn preferred_remote_url(
     registered_entry: Option<&crate::config::RepoEntry>,
     remotes: &BTreeMap<String, String>,
@@ -2258,13 +2409,22 @@ fn preferred_remote_url(
 
     ["upstream", "github", "origin"]
         .into_iter()
-        .find_map(|name| remotes.get(name).and_then(|url| normalize_url(url)))
+        .find_map(|name| remotes.get(name).and_then(|url| remote_target_url(url)))
         .or_else(|| {
             remotes
                 .iter()
                 .filter(|(name, _)| !matches!(name.as_str(), "upstream" | "github" | "origin"))
-                .find_map(|(_, url)| normalize_url(url))
+                .find_map(|(_, url)| remote_target_url(url))
         })
+}
+
+/// A remote's URL as a target: its https form, when that names a repository on
+/// a host. A local path or `file://` URL names none, as a clone of a local
+/// repository (`git clone /work/repo`) has for its `origin`; gh skips such a
+/// remote for the next one, so routing by it would mint no token for the
+/// repository gh acts on.
+fn remote_target_url(url: &str) -> Option<String> {
+    normalize_url(url).filter(|url| credential_path(url).is_some())
 }
 
 /// How a GraphQL query names an owner: inline, or through a variable whose value

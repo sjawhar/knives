@@ -324,7 +324,11 @@ fn no_target_advice_names_r_only_for_commands_that_take_it() {
             "orgs/<org>/repos?per_page=100' --paginate",
             false,
         ),
-        (&["extension", "list"], "set GH_REPO=<owner>/<repo>", false),
+        (
+            &["extension", "install", "acme/gh-x"],
+            "set GH_REPO=<owner>/<repo>",
+            false,
+        ),
         (&["gist", "list"], account, false),
         (&["ssh-key", "list"], account, false),
         (&["discussion", "list"], takes, true),
@@ -481,6 +485,337 @@ fn a_git_failure_inside_a_checkout_is_reported_not_fallen_through() {
         !log.exists(),
         "gh must not run on its own auth when git fails in a checkout"
     );
+}
+
+/// The variable, set and not empty, that makes a knives process an agent
+/// session's (`call_log::AGENT_MARKERS`), with a session id as its value.
+const AGENT_SESSION: (&str, &str) = ("OMP_SESSION_ID", "01234567-89ab-cdef-0123-456789abcdef");
+
+/// What an agent session reads when knives refuses a call no App token routes.
+const NO_BROKER_KEY: &str = "do not request a broker key";
+
+/// `knives gh -- <arguments>` as an agent session's call from `cwd`, with the
+/// routing helper that mints `tok-<owner>` and `env` added: its output, and the
+/// fake gh's log when gh ran.
+fn agent_gh(
+    cwd: &Path,
+    arguments: &[&str],
+    env: &[(&str, &str)],
+) -> (std::process::Output, Option<String>) {
+    let helper_dir = fake_app_token();
+    let gitconfig = token_config(helper_dir.path(), "agent");
+    let (dir, log) = fake_gh();
+    let mut command = knives_cmd(helper_dir.path());
+    command
+        .args(["gh", "--"])
+        .args(arguments)
+        .current_dir(cwd)
+        .env_remove("GH_REPO")
+        .env("KNIVES_REAL_GH", dir.path().join("gh"))
+        .env("FAKE_GH_LOG", &log)
+        .env("PATH", helper_path(helper_dir.path()))
+        .env("GIT_CONFIG_GLOBAL", &gitconfig)
+        .env("KNIVES_GH_CALL_LOG_DIR", helper_dir.path().join("calls"))
+        .env(AGENT_SESSION.0, AGENT_SESSION.1);
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let output = command.output().expect("run knives gh");
+    (output, fs::read_to_string(&log).ok())
+}
+
+#[test]
+fn an_agent_call_no_app_token_routes_is_refused_before_gh_runs() {
+    // Given: an agent session in a directory with no remote, where gh's own
+    // login is the agent config's placeholder, which GitHub answers with
+    // HTTP 401 Bad credentials.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let cases: [(&[&str], &str); 6] = [
+        (&["pr", "view", "27205"], "pass -R <owner>/<repo>"),
+        (&["run", "view", "53011317738"], "pass -R <owner>/<repo>"),
+        (
+            &["api", "graphql", "-f", "query={viewer{login}}"],
+            "gh api takes no -R",
+        ),
+        (
+            &["api", "search/issues", "-f", "q=is:pr"],
+            "gh api takes no -R",
+        ),
+        (&["repo", "list", "acme"], "gh repo takes no -R here"),
+        (&["api", "repos/a:b/x"], "no GitHub login"),
+    ];
+    for (arguments, advice) in cases {
+        // When: the agent runs a call that names no owner an App token can route.
+        let (output, ran) = agent_gh(scratch.path(), arguments, &[]);
+
+        // Then: gh never runs, knives exits 1, and stderr says how to name the
+        // target and that no other credential is the fix.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(ran, None, "{arguments:?}: gh ran; stderr: {stderr}");
+        assert_eq!(output.status.code(), Some(1), "{arguments:?}: {stderr}");
+        assert!(stderr.contains(advice), "{arguments:?}: {stderr}");
+        assert!(stderr.contains(NO_BROKER_KEY), "{arguments:?}: {stderr}");
+        assert!(
+            !stderr.contains("Setting GH_TOKEN"),
+            "{arguments:?}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn an_agent_call_that_never_reaches_github_still_runs_gh() {
+    // Given: an agent session in a directory with no remote.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let cases: [&[&str]; 14] = [
+        &["alias", "list"],
+        &["config", "get", "git_protocol"],
+        &["--version"],
+        &["version"],
+        &["pr", "view", "--help"],
+        &["api", "-h"],
+        &["help", "environment"],
+        &["environment"],
+        &["extension", "list"],
+        &["pr"],
+        &["skills", "list"],
+        &["__complete", "pr", "v"],
+        &["repo", "set-default", "--view"],
+        &["repo", "set-default", "--unset"],
+    ];
+    for arguments in cases {
+        // When: it runs a gh command that sends nothing to GitHub.
+        let (output, ran) = agent_gh(scratch.path(), arguments, &[]);
+
+        // Then: gh runs, with no token, and knives refuses nothing.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let ran = ran.unwrap_or_else(|| panic!("{arguments:?}: gh did not run; {stderr}"));
+        assert!(ran.contains("GH_TOKEN=unset"), "{arguments:?}: {ran}");
+        assert!(!stderr.contains(NO_BROKER_KEY), "{arguments:?}: {stderr}");
+    }
+}
+
+#[test]
+fn an_agent_call_with_a_credential_of_its_own_runs_gh_on_it() {
+    // Given: an agent session in a directory with no remote, whose caller set
+    // GITHUB_TOKEN, which gh reads before its config.
+    let scratch = tempfile::tempdir().expect("scratch");
+
+    // When: it runs a call no App token routes.
+    let (output, ran) = agent_gh(
+        scratch.path(),
+        &["api", "user"],
+        &[("GITHUB_TOKEN", "caller-token")],
+    );
+
+    // Then: gh runs on the caller's credential, and knives refuses nothing.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(ran.is_some(), "gh did not run: {stderr}");
+    assert!(!stderr.contains(NO_BROKER_KEY), "{stderr}");
+}
+
+#[test]
+fn a_clone_whose_origin_is_a_local_path_routes_by_its_github_remote() {
+    // Given: an agent's clone of a local repository (`git clone /work/repo`),
+    // whose other remote is acme/widgets on GitHub: gh skips the local path
+    // and acts on acme/widgets.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let host = concat!("github", ".com");
+    let source = scratch.path().join("source");
+    let clone = scratch.path().join("clone");
+    let forge = format!("https://{host}/acme/widgets.git");
+    lab::git_repository(
+        &clone,
+        &[
+            ("origin", source.to_str().expect("utf-8 path")),
+            ("forge", &forge),
+        ],
+    );
+
+    // When: the agent runs a call that names no repository.
+    let (output, ran) = agent_gh(&clone, &["pr", "view", "1"], &[]);
+
+    // Then: gh runs with acme's App token.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let ran = ran.unwrap_or_else(|| panic!("gh did not run: {stderr}"));
+    assert!(ran.contains("GH_TOKEN=tok-acme"), "{ran}\n{stderr}");
+}
+
+#[test]
+fn an_agent_call_in_a_clone_with_only_a_local_remote_is_refused() {
+    // Given: an agent's clone of a local repository, with no GitHub remote.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let source = scratch.path().join("source");
+    let clone = scratch.path().join("clone");
+    lab::git_repository(&clone, &[("origin", source.to_str().expect("utf-8 path"))]);
+
+    // When: the agent runs a call that names no repository.
+    let (output, ran) = agent_gh(&clone, &["run", "view", "9"], &[]);
+
+    // Then: gh never runs, and stderr says no GitHub remote names the target.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(ran, None, "gh ran; stderr: {stderr}");
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("no GitHub remote in"), "{stderr}");
+    assert!(stderr.contains(NO_BROKER_KEY), "{stderr}");
+}
+
+#[test]
+fn an_agent_call_whose_target_no_helper_answers_is_refused() {
+    // Given: an agent session whose git has no credential helper for GitHub,
+    // so no App token can be minted for the repository it names.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let no_helper = scratch.path().join("empty-gitconfig");
+    fs::write(&no_helper, "").expect("write empty gitconfig");
+    let gitconfig = no_helper.to_str().expect("utf-8 path");
+
+    // When: it runs a call that names acme/widgets on GitHub.
+    let (output, ran) = agent_gh(
+        scratch.path(),
+        &["pr", "view", "1", "-R", "acme/widgets"],
+        &[("GIT_CONFIG_GLOBAL", gitconfig)],
+    );
+
+    // Then: gh never runs, and stderr names the target no token routes.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(ran, None, "gh ran; stderr: {stderr}");
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("no App token for"), "{stderr}");
+    assert!(stderr.contains("acme/widgets"), "{stderr}");
+    assert!(stderr.contains(NO_BROKER_KEY), "{stderr}");
+}
+
+#[test]
+fn an_agent_call_to_an_enterprise_host_with_no_token_is_refused() {
+    // Given: an agent session, whose gh config holds no login for an
+    // enterprise host, and no helper that mints for one.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let no_helper = scratch.path().join("empty-gitconfig");
+    fs::write(&no_helper, "").expect("write empty gitconfig");
+    let gitconfig = no_helper.to_str().expect("utf-8 path");
+
+    // When: it runs a call that names a repository on an enterprise host.
+    let (output, ran) = agent_gh(
+        scratch.path(),
+        &["pr", "view", "1", "-R", "ghe.example.test/acme/widgets"],
+        &[("GIT_CONFIG_GLOBAL", gitconfig)],
+    );
+
+    // Then: gh never runs, since it could only fail.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(ran, None, "gh ran; stderr: {stderr}");
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains(NO_BROKER_KEY), "{stderr}");
+}
+
+#[test]
+fn the_unrouted_refusal_shows_no_secret_from_the_target_url() {
+    // Given: an agent session with no credential helper, and -R URLs that
+    // carry a user and password, a query, a query or fragment before the
+    // first slash of the path, or a password with a raw slash after it.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let no_helper = scratch.path().join("empty-gitconfig");
+    fs::write(&no_helper, "").expect("write empty gitconfig");
+    let gitconfig = no_helper.to_str().expect("utf-8 path");
+    let host = concat!("github", ".com");
+    let cases = [
+        (
+            format!("https://reviewer:fixture-secret@{host}/acme/widgets?q=fixture-secret"),
+            true,
+        ),
+        (
+            format!("https://{host}?q=fixture-secret/acme/widgets"),
+            false,
+        ),
+        (format!("https://{host}#fixture-secret/acme/widgets"), false),
+        (
+            format!("https://reviewer:fixture-secret/acme/widgets?rest=@{host}/acme/widgets"),
+            false,
+        ),
+    ];
+    for (target, names_repository) in cases {
+        // When: it runs a call for that target.
+        let (output, ran) = agent_gh(
+            scratch.path(),
+            &["pr", "view", "1", "-R", &target],
+            &[("GIT_CONFIG_GLOBAL", gitconfig)],
+        );
+
+        // Then: gh never runs, and the refusal shows no secret; a well-formed
+        // URL's host and repository are shown.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(ran, None, "{target}: gh ran; stderr: {stderr}");
+        assert!(!stderr.contains("fixture-secret"), "{target}: {stderr}");
+        assert!(!stderr.contains("reviewer"), "{target}: {stderr}");
+        if names_repository {
+            assert!(stderr.contains("acme/widgets"), "{target}: {stderr}");
+        }
+    }
+}
+
+#[test]
+fn an_agent_call_with_an_empty_gh_token_is_routed_as_if_it_had_none() {
+    // Given: an agent session whose caller set GH_TOKEN to the empty string,
+    // which gh reads as unset, so gh alone would send its config's placeholder.
+    let scratch = tempfile::tempdir().expect("scratch");
+
+    // When: it runs a call for acme/widgets, and a call that names no owner.
+    let (named, named_ran) = agent_gh(
+        scratch.path(),
+        &["api", "repos/acme/widgets"],
+        &[("GH_TOKEN", "")],
+    );
+    let (ownerless, ownerless_ran) =
+        agent_gh(scratch.path(), &["pr", "view", "1"], &[("GH_TOKEN", "")]);
+
+    // Then: the first runs on acme's App token; the second is refused with
+    // its remedy before gh runs.
+    let stderr = String::from_utf8_lossy(&named.stderr);
+    let ran = named_ran.unwrap_or_else(|| panic!("gh did not run: {stderr}"));
+    assert!(ran.contains("GH_TOKEN=tok-acme"), "{ran}\n{stderr}");
+    let stderr = String::from_utf8_lossy(&ownerless.stderr);
+    assert_eq!(ownerless_ran, None, "gh ran; stderr: {stderr}");
+    assert_eq!(ownerless.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("pass -R <owner>/<repo>"), "{stderr}");
+    assert!(stderr.contains(NO_BROKER_KEY), "{stderr}");
+}
+
+#[test]
+fn an_empty_gh_token_beside_a_callers_credential_leaves_that_credential() {
+    // Given: an agent session whose caller set GH_TOKEN empty and GITHUB_TOKEN,
+    // which gh then reads.
+    let scratch = tempfile::tempdir().expect("scratch");
+
+    // When: it runs a call for acme/widgets.
+    let (output, ran) = agent_gh(
+        scratch.path(),
+        &["api", "repos/acme/widgets"],
+        &[("GH_TOKEN", ""), ("GITHUB_TOKEN", "caller-token")],
+    );
+
+    // Then: gh runs with no token knives minted, so GITHUB_TOKEN is used.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let ran = ran.unwrap_or_else(|| panic!("gh did not run: {stderr}"));
+    assert!(!ran.contains("tok-acme"), "{ran}\n{stderr}");
+}
+
+#[test]
+fn an_agent_call_with_a_credential_and_no_target_is_not_told_to_set_gh_token() {
+    // Given: an agent session in a directory with no remote, whose caller set
+    // GITHUB_TOKEN.
+    let scratch = tempfile::tempdir().expect("scratch");
+
+    // When: it runs a call that names no repository.
+    let (output, ran) = agent_gh(
+        scratch.path(),
+        &["pr", "view", "1"],
+        &[("GITHUB_TOKEN", "caller-token")],
+    );
+
+    // Then: gh runs, and the no-target line does not invite a GH_TOKEN.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(ran.is_some(), "gh did not run: {stderr}");
+    assert!(stderr.contains("no target repository"), "{stderr}");
+    assert!(!stderr.contains("Setting GH_TOKEN"), "{stderr}");
 }
 
 #[test]
@@ -1543,8 +1878,10 @@ fn registered_fork_roles_beat_nonstandard_remote_names() {
 
 #[test]
 fn pr_create_without_bookmark_fails_without_invoking_gh() {
-    // Given: a jj working copy with no bookmark and a fake gh.
+    // Given: a jj working copy with no bookmark, whose origin is a forge URL as a
+    // real fork's is, and a fake gh.
     let lab = lab::Lab::new();
+    lab.origin_at_forge_url(&format!("https://{}/acme/work", concat!("github", ".com")));
     lab.jj_work(["new"]);
     let (dir, log) = fake_gh();
 
