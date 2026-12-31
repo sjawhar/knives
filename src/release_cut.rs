@@ -1152,7 +1152,7 @@ pub(crate) fn run_release(
                         let carriers = previous_writes.carriers(&parents);
                         if carriers.is_empty()
                             && refuse_unknown_release_parents(
-                                (repo, &opened),
+                                (repo, &opened, &ledger),
                                 (&name, published),
                                 (&parents, &previous_writes),
                             )?
@@ -3917,42 +3917,23 @@ impl PlainRelease {
 ///   such commit and the `knives release cut --at` of the oldest, which
 ///   records it first.
 ///
-/// `Ok(None)` for every other commit, one whose parent's history holds no
-/// earlier write among them; `Err` the exit of the refusal.
+/// The reading is [`release::plain_reading`], whose rule of what publishes a
+/// release ([`release::published_by`]) a refusal's candidates read too
+/// ([`release::unrecorded_releases_below`]). `Ok(None)` for every other
+/// commit, one whose parent's history holds no earlier write among them;
+/// `Err` the exit of the refusal.
 fn plain_release(
     repo: &RepoName,
     (opened, ledger): (&knives::jj::Repo, &[knives::ledger::Entry]),
     (name, commit): (&str, &CommitId),
     writes: &EarlierWrites,
 ) -> anyhow::Result<Result<Option<PlainRelease>, Exit>> {
-    let parents = opened.parent_commits(commit.as_str())?;
-    let [first] = parents.as_slice() else {
-        return Ok(Ok(None));
-    };
     let notes = release::PublishedNotes::read(ledger, name);
-    // A commit made on top of the release reads as an earlier write only
-    // where nothing publishes it ([`EarlierWrites::published_on_top`]).
-    if (writes.contains(commit) && writes.published_on_top() != Some(commit))
-        || !notes.tag_or_note_publishes(opened, commit)?
-    {
-        return Ok(Ok(None));
-    }
-    // The earlier writes in the parent's history, read in one pass: a commit
-    // whose history holds none is on none.
-    let known: Vec<&CommitId> = writes.known().collect();
-    let reached: Vec<&CommitId> = known
-        .iter()
-        .zip(opened.in_history_of(&known, first)?)
-        .filter_map(|(write, held)| held.then_some(*write))
-        .collect();
-    if reached.is_empty() {
-        return Ok(Ok(None));
-    }
     let shown = inline_human_text(name);
-    let carrier = match newest_of(opened, &reached)? {
-        Ok(carrier) => carrier,
-        Err(apart) => {
-            let apart: Vec<&str> = apart.iter().map(|write| write.short()).collect();
+    let (carrier, unrecorded) = match release::plain_reading(opened, &notes, commit, writes)? {
+        release::PlainReading::No => return Ok(Ok(None)),
+        release::PlainReading::Apart(apart) => {
+            let apart: Vec<&str> = apart.iter().map(CommitId::short).collect();
             println!(
                 "{repo}: refusing to cut {shown}: {c}'s history holds {shown}'s recorded writes \
                  {}, none of which holds the others, so no one write is the carrier its \
@@ -3963,28 +3944,23 @@ fn plain_release(
             );
             return Ok(Err(Exit::Incomplete));
         }
+        release::PlainReading::On {
+            carrier,
+            unrecorded,
+        } => (carrier, unrecorded),
     };
-    let walked = opened.commit_ids_between(std::slice::from_ref(carrier), commit)?;
     // A release of the branch published and never recorded among the
     // commits, each with what publishes it, newest first.
-    let mut unrecorded = Vec::new();
-    for below in walked.iter().filter(|below| *below != commit) {
-        let how = if notes.note_publishes(below) {
-            format!("a `record: published` note of {shown} names it")
-        } else {
-            let tags = opened.tags_on(below)?;
-            let Some(tag) = tags.first() else {
-                continue;
-            };
-            if !opened.in_history_of(&known, below)?.contains(&true) {
-                continue;
-            }
-            format!("tag {} names it", inline_human_text(tag))
-        };
-        unrecorded.push((below, how));
-    }
     if let Some((oldest, _)) = unrecorded.last() {
         for (below, how) in unrecorded.iter().rev() {
+            let how = match how {
+                release::PublishedBy::Note => {
+                    format!("a `record: published` note of {shown} names it")
+                }
+                release::PublishedBy::Tag(tag) => {
+                    format!("tag {} names it", inline_human_text(tag))
+                }
+            };
             println!(
                 "{repo}: {} is in {}'s history and not in {}'s, and {how}: a release of {shown} \
                  published and never recorded",
@@ -4003,49 +3979,18 @@ fn plain_release(
         return Ok(Err(Exit::Incomplete));
     }
     let merges = !opened
-        .merge_commits_between(std::slice::from_ref(carrier), commit)?
+        .merge_commits_between(std::slice::from_ref(&carrier), commit)?
         .is_empty();
     let changes = knives::jj::resolution_changes(
         opened,
-        knives::jj::ResolutionBaseline::Written(carrier),
+        knives::jj::ResolutionBaseline::Written(&carrier),
         commit,
     )?;
     Ok(Ok(Some(PlainRelease {
         fix: super::release_adopt::fix_files(&changes),
-        carrier: carrier.clone(),
+        carrier,
         merges,
     })))
-}
-
-/// The one of `writes`, the earlier writes in one commit's history, whose
-/// own history holds every other: `Ok` that write, or `Err` the writes that
-/// no other one holds, two or more, where none holds every other. A write
-/// that another holds holds no write that one does not, so it is never read
-/// again.
-fn newest_of<'w>(
-    opened: &knives::jj::Repo,
-    writes: &[&'w CommitId],
-) -> anyhow::Result<Result<&'w CommitId, Vec<&'w CommitId>>> {
-    let mut held_by_another = vec![false; writes.len()];
-    for (index, write) in writes.iter().enumerate() {
-        if held_by_another.get(index).copied().unwrap_or_default() {
-            continue;
-        }
-        let holds = opened.in_history_of(writes, write)?;
-        if holds.iter().all(|held| *held) {
-            return Ok(Ok(*write));
-        }
-        for (other, (held, slot)) in holds.into_iter().zip(&mut held_by_another).enumerate() {
-            if held && other != index {
-                *slot = true;
-            }
-        }
-    }
-    Ok(Err(writes
-        .iter()
-        .zip(held_by_another)
-        .filter_map(|(write, held)| (!held).then_some(*write))
-        .collect()))
 }
 
 /// Refuse the record of `published`, a commit of the fixed branch `name`
@@ -4060,9 +4005,13 @@ fn newest_of<'w>(
 /// of plain commits on a recorded write, merges among them or not, never
 /// reaches it: its cut records it ([`plain_release`]); the same commits
 /// that nothing publishes do, and so does a published merge, whose parents
-/// this reads.
+/// this reads. Where two or more commits that no event records stand below
+/// `published`, each holding an earlier write, it also lists them as
+/// candidates, never as records to make
+/// ([`release::unrecorded_releases_below`]): a parent's place does not tell
+/// a release from a member.
 fn refuse_unknown_release_parents(
-    (repo, opened): (&RepoName, &knives::jj::Repo),
+    (repo, opened, ledger): (&RepoName, &knives::jj::Repo, &[knives::ledger::Entry]),
     (name, published): (&str, &CommitId),
     (parents, writes): (&[CommitId], &EarlierWrites),
 ) -> anyhow::Result<bool> {
@@ -4088,6 +4037,12 @@ fn refuse_unknown_release_parents(
     }
     if unknown.is_empty() {
         return Ok(false);
+    }
+    // One such commit below `published` is a parent, which a line above names.
+    if let Some(below) =
+        release::unrecorded_releases_below((opened, ledger), (name, published), writes, 2)?
+    {
+        println!("{repo}: {below}");
     }
     println!(
         "{repo}: refusing to cut {shown}: no parent of {} is a write of {shown} the ledger \

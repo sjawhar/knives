@@ -2309,6 +2309,29 @@ impl Repo {
         commits: &[&CommitId],
         tip: &CommitId,
     ) -> Result<Vec<bool>, JjError> {
+        self.held_in_history(commits, tip, false)
+    }
+
+    /// [`Self::in_history_of`], but `true` only for each of `commits` in
+    /// `tip`'s history that no other of them there descends from: the newest
+    /// of them in that history by ancestry, never by their order. Two of
+    /// them made apart, neither in the other's history, are both newest. One
+    /// revset evaluation answers for all of them.
+    pub fn newest_in_history_of(
+        &self,
+        commits: &[&CommitId],
+        tip: &CommitId,
+    ) -> Result<Vec<bool>, JjError> {
+        self.held_in_history(commits, tip, true)
+    }
+
+    /// [`Self::in_history_of`], or with `newest` [`Self::newest_in_history_of`].
+    fn held_in_history(
+        &self,
+        commits: &[&CommitId],
+        tip: &CommitId,
+        newest: bool,
+    ) -> Result<Vec<bool>, JjError> {
         let held: Vec<Option<JjCommitId>> = commits
             .iter()
             .map(|commit| self.history_commit_id(commit.as_str()))
@@ -2331,15 +2354,57 @@ impl Repo {
             return Ok(vec![false; commits.len()]);
         }
         let tip_id = self.commit(tip.as_str())?.id().clone();
-        let ancestors = self.revset_ids(
-            ResolvedRevsetExpression::commits(ids)
-                .intersection(&ResolvedRevsetExpression::commit(tip_id).ancestors()),
-            tip.as_str(),
-        )?;
+        let in_history = ResolvedRevsetExpression::commits(ids)
+            .intersection(&ResolvedRevsetExpression::commit(tip_id).ancestors());
+        let answer = if newest {
+            in_history.heads()
+        } else {
+            in_history
+        };
+        let answered = self.revset_ids(answer, tip.as_str())?;
         Ok(held
             .iter()
-            .map(|id| id.as_ref().is_some_and(|id| ancestors.contains(id)))
+            .map(|id| id.as_ref().is_some_and(|id| answered.contains(id)))
             .collect())
+    }
+
+    /// The commits of `tip`'s history, `tip` left out, that hold one of
+    /// `writes` and are in no history of one, oldest first: each after every
+    /// one of them in its own history, as jj-lib streams a revset children
+    /// before parents. A write this repository does not hold, or that this
+    /// reading conceals, is left out, and with none held there are none. One
+    /// revset evaluation over the index answers it: no commit object is read
+    /// but `tip`'s.
+    pub fn commits_on_writes(
+        &self,
+        writes: &[&CommitId],
+        tip: &CommitId,
+    ) -> Result<Vec<CommitId>, JjError> {
+        let mut held = Vec::new();
+        for write in writes {
+            if let Some(id) = self.history_commit_id(write.as_str())? {
+                held.push(id);
+            }
+        }
+        if held.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tip_only = ResolvedRevsetExpression::commit(self.commit(tip.as_str())?.id().clone());
+        let held = ResolvedRevsetExpression::commits(held);
+        let revision_error = revset_error(tip.as_str());
+        let revset = held
+            .dag_range_to(&tip_only)
+            .minus(&held.ancestors())
+            .minus(&tip_only)
+            .evaluate(self.repo.as_ref())
+            .map_err(revision_error)?;
+        let mut newest_first = collect_stream(revset.stream())
+            .into_iter()
+            .map(|id| id.map(|id| commit_id(&id)))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(revision_error)?;
+        newest_first.reverse();
+        Ok(newest_first)
     }
 
     /// Resolve a recorded commit id or legacy hex prefix for
