@@ -756,6 +756,34 @@ pub(crate) fn push_ref(directory: &Path, remote: &str, reference: &str) -> Resul
     }
 }
 
+/// The commit `remote` holds `reference` at now, read as [`push_ref`] runs
+/// git (`git -C <directory> ls-remote -- <remote> <reference>`), or `None`
+/// where it holds no such ref; otherwise what git said, in its own words, or
+/// that the read was ended. `ls-remote` also lists each ref whose name
+/// merely ends in `reference`, so only the line that names exactly
+/// `reference` counts.
+pub(crate) fn remote_ref(
+    directory: &Path,
+    remote: &str,
+    reference: &str,
+) -> Result<Option<String>, String> {
+    let mut command = crate::bind::git(directory);
+    with_session_config(&mut command);
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["ls-remote", "--", remote, reference]);
+    let transcript = publication_transcript(&mut command).map_err(|error| error.to_string())?;
+    match transcript.status {
+        Some(status) if status.success() => Ok(String::from_utf8_lossy(&transcript.stdout)
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .find(|(_, name)| *name == reference)
+            .map(|(commit, _)| commit.to_owned())),
+        Some(_) => Err(transcript.said()),
+        None => Err(transcript.account(&command)),
+    }
+}
+
 /// Where git fetches `remote` of the checkout at `directory` from, and every
 /// URL it pushes `remote` to, each as git expands it with `insteadOf` and
 /// `pushInsteadOf`: `git remote get-url <remote>`, the URL a fetch reads,

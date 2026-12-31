@@ -202,8 +202,13 @@ impl<'a> Publication<'a> {
     /// Push the rooted write `commit` to the publish remote under the same
     /// name, never forced ([`crate::ledger_git::push_ref`]), with no fork
     /// lock held. A remote that already holds the ref at that commit takes
-    /// the push as a success; one that holds it at another commit, refuses
-    /// it, or cannot be reached is a [`PublishError::Refused`].
+    /// the push as a success. So does one that another writer's push of the
+    /// same write reached while this push was in flight: the remote refuses
+    /// this push's creation of the ref, which it holds already (`reference
+    /// already exists`), and a read of the remote's ref then finds it at
+    /// the commit ([`Self::holds`]). A remote that holds the ref at another
+    /// commit, refuses the push, or cannot be reached is a
+    /// [`PublishError::Refused`].
     ///
     /// Before the push, the remote's fetch URL and push URLs are read as git
     /// expands them ([`crate::ledger_git::remote_urls`]). A push URL that
@@ -225,16 +230,30 @@ impl<'a> Publication<'a> {
             return Ok(());
         }
         self.pushes_where_it_fetches(commit)?;
-        crate::ledger_git::push_ref(self.checkout, self.remote, &key.reference).map_err(
-            |answer| PublishError::Refused {
+        crate::ledger_git::push_ref(self.checkout, self.remote, &key.reference)
+            .or_else(|answer| {
+                if self.holds(&key.reference, anchor) {
+                    Ok(())
+                } else {
+                    Err(answer)
+                }
+            })
+            .map_err(|answer| PublishError::Refused {
                 commit: commit.clone(),
                 remote: self.remote.to_owned(),
                 reference: key.reference.clone(),
                 answer,
-            },
-        )?;
+            })?;
         published().insert(key);
         Ok(())
+    }
+
+    /// Whether the publish remote holds `reference` at `anchor` now
+    /// ([`crate::ledger_git::remote_ref`]). A remote that cannot be read
+    /// holds nothing here, so its refusal stands.
+    fn holds(&self, reference: &str, anchor: &str) -> bool {
+        crate::ledger_git::remote_ref(self.checkout, self.remote, reference)
+            .is_ok_and(|held| held.as_deref() == Some(anchor))
     }
 
     /// `Ok` where every URL git pushes the publish remote to names the
