@@ -2585,6 +2585,13 @@ impl EarlierWrites {
         )
     }
 
+    /// Whether an event records `commit` itself as a write of the release,
+    /// held here or not: a copy found by its change id, a rewrite, or a
+    /// parent listed with the carrier label is not.
+    pub fn records(&self, commit: &CommitId) -> bool {
+        self.recorded.contains(commit)
+    }
+
     pub fn contains(&self, commit: &CommitId) -> bool {
         self.held.contains(commit)
             || self.recorded.contains(commit)

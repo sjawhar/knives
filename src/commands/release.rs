@@ -318,11 +318,12 @@ pub struct PublishedNotes<'l>(Vec<&'l Entry>);
 /// `_`, and no `-` that a letter, digit or `_` follows. So
 /// `record: publishedx` and `record: published-candidate` are other words,
 /// and state nothing. A question states nothing either, wherever it is
-/// asked: a `?` that no letter, digit or `_` follows, as in
-/// `record: published? no, …`, `record: published ? No, …` and
-/// `record: published v1.0.0? No, …`. A `?` that one follows starts the
-/// query of a link (`…/releases?tag=v1`), which asks nothing. The words
-/// after `published` are the writer's.
+/// asked: a `?` that comes first after `published`, at once or after
+/// spaces, whatever follows it, as in `record: published?no, …` and
+/// `record: published ? No, …`, and anywhere a `?` that no letter, digit
+/// or `_` follows, as in `record: published v1.0.0? No, …`. Elsewhere a `?`
+/// that one follows starts the query of a link (`…/releases?tag=v1`),
+/// which asks nothing. The words after `published` are the writer's.
 fn states_publication(text: &str) -> bool {
     let joins = |next: Option<char>| next.is_some_and(|next| next.is_alphanumeric() || next == '_');
     text.trim_start()
@@ -332,9 +333,10 @@ fn states_publication(text: &str) -> bool {
             let mut chars = after.chars();
             let next = chars.next();
             let joined = joins(next) || (next == Some('-') && joins(chars.next()));
-            let asks = after
-                .match_indices('?')
-                .any(|(at, _)| !joins(after[at + 1..].chars().next()));
+            let asks = after.trim_start().starts_with('?')
+                || after
+                    .match_indices('?')
+                    .any(|(at, _)| !joins(after[at + 1..].chars().next()));
             !(joined || asks)
         })
 }

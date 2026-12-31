@@ -1158,14 +1158,17 @@ pub enum ReleaseAction {
         /// upstream trunk, as a release made on a rewrite of it in another
         /// clone is, but never by way of a commit that write replaced with
         /// another tree, such as the cut an `adopt` rewrote, which lacks the
-        /// adopt's fix), that the upstream trunk does not hold, and that a
+        /// adopt's fix: a recorded write in every clone, and a fix by hand
+        /// no event records in the clone whose operations replaced it), that
+        /// the upstream trunk does not hold, and that a
         /// `record: published` note of the branch names by its full commit
         /// id (`knives notch <branch> -m "record: published ..." --evidence
         /// <full commit id>`). A tag is not enough: it names no branch. Nor
         /// is a prefix of the id, which may name another commit, or a note
         /// whose word after `record:` is not `published`, or one that asks
-        /// a question (`record: published?`, `record: published ? no` and
-        /// `record: published v1? no` state nothing). The
+        /// a question (`record: published?`, `record: published?no`,
+        /// `record: published ? no` and `record: published v1? no` state
+        /// nothing). The
         /// record reads such a parent as the old chain's end, a carrier and
         /// no member, and names it, so no release published after the last
         /// record needs a record of its own first. Where the release merges

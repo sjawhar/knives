@@ -2734,13 +2734,13 @@ fn old_chain_ends(
         return Ok(found);
     };
     let notes = release::PublishedNotes::read(ledger, name);
-    let versions = versions_of(opened, &last)?;
+    let versions = versions_of(opened, writes, &last)?;
     for parent in opened.parent_commits(release.as_str())? {
         if writes.contains(&parent) || parent == last || opened.is_ancestor(&parent, trunk)? {
             continue;
         }
         let apart = opened.reaches_apart_from(&parent, &versions, trunk)?;
-        if !apart && !holds_a_version(opened, (&last, &versions), &parent)? {
+        if !apart && !holds_a_version(opened, writes, (&last, &versions), &parent)? {
             continue;
         }
         if notes.note_names_in_full(&parent) {
@@ -2755,10 +2755,10 @@ fn old_chain_ends(
 /// `last`, the branch's newest recorded write, and each commit that stands
 /// for it here: each copy of it ([`copies_of`]), a commit of its change or a
 /// standing rewrite of it, other than one that `last` replaced with another
-/// tree ([`knives::jj::Repo::replaced_by`]), such as the cut or the fix by
-/// hand that an `adopt` rewrote into `last`, which lacks the fix. A rewrite
-/// another clone made of `last`, whose operation this repository never
-/// recorded, stands for it.
+/// tree ([`replaced_by_last`]), such as the cut or the fix by hand that an
+/// `adopt` rewrote into `last`, which lacks the fix. A rewrite another clone
+/// made of `last`, whose operation this repository never recorded, stands
+/// for it.
 ///
 /// A parent holds `last` apart from the upstream `trunk` where it reaches
 /// one of these along a path that holds no commit the trunk holds before
@@ -2768,14 +2768,39 @@ fn old_chain_ends(
 /// hold `last`; a branch made on a trunk that merged the release holds it
 /// only through the trunk, and so does one that also merges a commit
 /// `last` replaced.
-fn versions_of(opened: &knives::jj::Repo, last: &CommitId) -> anyhow::Result<Vec<CommitId>> {
+fn versions_of(
+    opened: &knives::jj::Repo,
+    writes: &EarlierWrites,
+    last: &CommitId,
+) -> anyhow::Result<Vec<CommitId>> {
     let mut versions = vec![last.clone()];
     for copy in copies_of(opened, last)? {
-        if !opened.replaced_by(&copy, last)? {
+        if !replaced_by_last(opened, writes, &copy, last)? {
             versions.push(copy);
         }
     }
     Ok(versions)
+}
+
+/// Whether `last`, the branch's newest recorded write, replaced `copy`, a
+/// commit of its change or a rewrite of it, with another tree: this
+/// repository's operation log shows `copy` a predecessor of `last`
+/// ([`knives::jj::Repo::replaced_by`]), or an event records `copy` itself as
+/// an earlier write of the branch ([`EarlierWrites::records`]), which
+/// `last`, the newest, came after, and its tree is not `last`'s. Every clone
+/// reads the ledger, so a recorded cut that an `adopt` rewrote stands for
+/// nothing wherever the record runs. A fix by hand that no event records is
+/// told only from the operation log of the clone that made it: from another
+/// clone it reads as a rewrite of `last` that clone made, which stands for
+/// it.
+fn replaced_by_last(
+    opened: &knives::jj::Repo,
+    writes: &EarlierWrites,
+    copy: &CommitId,
+    last: &CommitId,
+) -> anyhow::Result<bool> {
+    Ok(opened.replaced_by(copy, last)?
+        || (copy != last && writes.records(copy) && !opened.same_tree(copy, last)?))
 }
 
 /// Whether `parent` holds `last`, the branch's newest recorded write, by
@@ -2784,6 +2809,7 @@ fn versions_of(opened: &knives::jj::Repo, last: &CommitId) -> anyhow::Result<Vec
 /// change that `last` did not replace with another tree.
 fn holds_a_version(
     opened: &knives::jj::Repo,
+    writes: &EarlierWrites,
     (last, versions): (&CommitId, &[CommitId]),
     parent: &CommitId,
 ) -> anyhow::Result<bool> {
@@ -2794,7 +2820,7 @@ fn holds_a_version(
     }
     Ok(
         opened.change_id_of(parent.as_str())? == opened.change_id_of(last.as_str())?
-            && !opened.replaced_by(parent, last)?,
+            && !replaced_by_last(opened, writes, parent, last)?,
     )
 }
 
