@@ -77,10 +77,16 @@ const PASS_THROUGH: [&str; 19] = [
 /// are counted, even where both inherited the session from one launcher.
 ///
 /// Empty where `/proc` cannot be read (not Linux).
+///
+/// The kernel reports each path the way its process reached it, through
+/// whichever mount, so a process counts when its path is inside any spelling
+/// of `directory` ([`crate::spelling::every`]): one working in `~/src/x`,
+/// a bind mount of `/data/src/x`, works in `/data/src/x`.
 pub fn live_users(directory: &Path, session: Option<Session<'_>>) -> Vec<LiveUser> {
-    let Ok(directory) = directory.canonicalize() else {
+    let spellings = crate::spelling::every(directory);
+    if spellings.is_empty() {
         return Vec::new();
-    };
+    }
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
@@ -89,7 +95,7 @@ pub fn live_users(directory: &Path, session: Option<Session<'_>>) -> Vec<LiveUse
         .collect();
     let users: Vec<LiveUser> = pids
         .iter()
-        .filter_map(|&pid| using(pid, &directory))
+        .filter_map(|&pid| using(pid, &spellings))
         .collect();
     if users.is_empty() {
         return users;
@@ -253,13 +259,16 @@ fn host_of(place: &str) -> &str {
     place.rsplit_once(' ').map_or(place, |(host, _)| host)
 }
 
-/// What of `pid` lies inside `directory`: its working directory, else the
-/// first open file there. `None` for a process this user cannot inspect.
-fn using(pid: u32, directory: &Path) -> Option<LiveUser> {
+/// What of `pid` lies inside the directory spelled `spellings`: its working
+/// directory, else the first open file there. `None` for a process this user
+/// cannot inspect.
+fn using(pid: u32, spellings: &[PathBuf]) -> Option<LiveUser> {
+    let inside_directory =
+        |path: &Path| spellings.iter().any(|spelling| path.starts_with(spelling));
     let proc = PathBuf::from(format!("/proc/{pid}"));
     let inside = std::fs::read_link(proc.join("cwd"))
         .ok()
-        .filter(|cwd| cwd.starts_with(directory))
+        .filter(|cwd| inside_directory(cwd))
         .or_else(|| {
             std::fs::read_dir(proc.join("fd"))
                 .ok()?
@@ -270,7 +279,7 @@ fn using(pid: u32, directory: &Path) -> Option<LiveUser> {
                         .strip_suffix(" (deleted)")
                         .map_or_else(|| target.clone(), PathBuf::from)
                 })
-                .find(|target| target.starts_with(directory))
+                .find(|target| inside_directory(target))
         })?;
     Some(LiveUser {
         pid,

@@ -338,9 +338,10 @@ knives finish BRANCH           hand back claim and remove workspace; the branch,
                                even when jj cannot snapshot the working copy whole, and a workspace
                                kept that way, or one whose claim another owner held, is left as it is.
                                The ledger records its --why, with or without --force. On a fork that
-                               shares its ledger, finish releases the claim there before it removes
-                               the workspace, and when it cannot, it leaves the state file and the
-                               workspace as they were and exits 3. The finish of a release claim,
+                               shares its ledger, finish removes the workspace before it releases
+                               the claim there, and when it cannot release it, it leaves the claim
+                               and the state file as they were and exits 3; the next finish
+                               releases it. The finish of a release claim,
                                once jj holds no workspace of the claim, abandons the earlier
                                commits of the release that nothing holds, in one jj operation,
                                also when it runs from inside the claim's workspace, and names

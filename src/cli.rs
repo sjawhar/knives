@@ -523,8 +523,10 @@ pub enum Command {
     ///
     /// On a fork whose `repos.toml` entry names a `ledger`, the claim `finish` hands
     /// back is the one on that ledger's remote, read before `finish` decides. When
-    /// it cannot read that claim or push its release, it leaves the state file and
-    /// the workspace as they were, and exits 3.
+    /// it cannot read that claim, it changes nothing and exits 3. It pushes the
+    /// release once the workspace is disposed of; when that push fails, the claim
+    /// and the state file stay as they were, it exits 3, and the next `finish`
+    /// releases the claim.
     ///
     /// The finish of a release name releases the release claim. Once jj holds
     /// no workspace of the claim (it forgot it, or there was none), `finish`
@@ -722,9 +724,11 @@ pub enum Command {
     /// subcommands that need a current branch, then run the real gh. Output
     /// bytes and exit code are gh's own. In an agent context each call also
     /// appends one JSON line naming the session, the box, the command, the
-    /// token's profile, the exit code and a failed call's HTTP status and rate
-    /// refusal, never a token or a body; gh's stderr then reaches ours through
-    /// a pipe knives reads, so it is no terminal, can land after stdout gh
+    /// token's profile, the exit code and any refusal evidence. For a failed
+    /// single-response `gh api` call, Knives can retain the HTTP status,
+    /// selected JSON error fields and the rate-limit headers. Other commands
+    /// can retain gh's scrubbed refusal diagnostic. In an agent context gh's
+    /// stderr reaches ours through a pipe, so it is no terminal, can land after stdout gh
     /// wrote later, and holds knives until every process sharing it, such as
     /// a browser `--web` started, closes it. `gh auth` keeps our stderr, so
     /// its line names no status or refusal. The line goes to
@@ -733,7 +737,7 @@ pub enum Command {
     /// else `$XDG_STATE_HOME/knives/gh-calls`. The `--` is required so gh's
     /// flags (its own --json among them) are never parsed as ours.
     Gh {
-        /// Everything after `--`, passed to gh verbatim.
+        /// Arguments to gh.
         #[arg(last = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -1010,6 +1014,37 @@ pub enum ReleaseAction {
         /// no line, the flag changes nothing.
         #[arg(long, value_name = "REASON", value_parser = reason_text)]
         allow_loss: Option<String>,
+        /// With `--allow-loss`, cut only where the losses and the composition
+        /// that the cut finds are exactly those of FILE, the approved packet:
+        /// the approving review's own record of the losses it waived. The
+        /// cut reads FILE once, at its start, and compares inside the
+        /// command, in its first pass before it makes its root ref and in
+        /// its second pass again. A difference in the first pass refuses
+        /// with exit 3, naming the first difference, and writes nothing; in
+        /// the second, it is the change of the fork every recording command
+        /// refuses. Every other refusal stays.
+        ///
+        /// FILE is one JSON object, UTF-8: `release` (`name`, `commit`, null
+        /// only for a cut that builds its commit), `composition` (`members`,
+        /// each `name` and `commit`; `carriers`, each `commit`;
+        /// `read_against`, a write or null), `losses` (at least one record:
+        /// `member`, `listing_write`, `path`, `kind`, `line`, `text`,
+        /// `lost_in`, `fix`, `multiplicity`) and `approved_by` (`approver`,
+        /// `approval`). A write is `release`, `kind` (`cut` or `edit`) and
+        /// `commit`. Each value is knives' own: a line's text with its tabs,
+        /// and for `added-file-changed` the digest of the release file's
+        /// non-blank lines. Every field is required, every commit a full id,
+        /// every integer 1 to 4294967295; an unknown or repeated field, or
+        /// two records of one identity (every field but `multiplicity`),
+        /// makes FILE unreadable, which refuses the cut. Members and
+        /// carriers compare as sets; a record matches `multiplicity`
+        /// findings equal in every field. A FILE whose `approved_by` is null
+        /// is a findings report, not a packet, and is unreadable: with the
+        /// global `--json` and no `--allow-loss`, a cut refused over lost
+        /// lines prints that report as the only object on stdout, for the
+        /// reviewer to approve and fill in.
+        #[arg(long, value_name = "FILE", requires = "allow_loss")]
+        expect: Option<PathBuf>,
         /// Record a release cut outside knives: the commit becomes NAME's
         /// recorded cut; no commit is made. On a fixed release branch, omit
         /// NAME: REV must be the publish remote's commit of the branch or in

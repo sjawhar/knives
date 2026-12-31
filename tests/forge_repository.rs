@@ -105,9 +105,10 @@ fn assert_every_call_named_its_repository(calls: &[String]) {
         "a gh call named no repository: {calls:#?}"
     );
     assert!(
-        calls
-            .iter()
-            .any(|call| call.starts_with("repo view upstream-owner/demo ")),
+        calls.iter().any(|call| call
+            .starts_with("api graphql -f owner=upstream-owner -f name=demo ")
+            && call.contains("nameWithOwner id")
+            && call.ends_with(" --jq .data.repository --include")),
         "the identity was not asked of the upstream's repository: {calls:#?}"
     );
     let lists: Vec<&String> = calls

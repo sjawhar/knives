@@ -126,6 +126,83 @@ impl Claim {
     }
 }
 
+/// Which directory `knives start` opened as a claim's workspace.
+///
+/// It records where the directory was, and its device and inode, which a
+/// copy of it does not share however it is reached. `finish` removes the
+/// directory jj's record leads it to only where this names it
+/// ([`WorkspaceStamp::names`]). It is kept in this machine's state file
+/// alone, as the directory is this machine's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceStamp {
+    /// The workspace's path when `start` opened it.
+    pub path: PathBuf,
+    pub device: u64,
+    pub inode: u64,
+    /// The kernel boot it was recorded in ([`crate::liveness::this_boot`]):
+    /// a device number can change when the machine boots again, where an
+    /// inode does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<String>,
+    /// Where the directory itself was: [`Self::path`] with every symbolic
+    /// link on the way to it resolved. A `finish` that finds nothing of the
+    /// workspace at the path looks there. Absent where it could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<PathBuf>,
+    /// Where [`Self::resolved`] lay on its filesystem
+    /// ([`crate::spelling::Placement`]): a mount made at or above it since
+    /// changes that, and may cover the directory. Absent where the mount
+    /// table could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<crate::spelling::Placement>,
+}
+
+impl WorkspaceStamp {
+    /// The directory at `path`, as it is now; `None` where it cannot be read.
+    pub fn of(path: &Path) -> Option<Self> {
+        let id = crate::spelling::FileId::of(path)?;
+        let resolved = path.canonicalize().ok();
+        let placement = resolved
+            .as_deref()
+            .and_then(|resolved| crate::spelling::placement(resolved).ok().flatten())
+            .map(|(placement, _)| placement);
+        Some(Self {
+            path: path.to_owned(),
+            device: id.device,
+            inode: id.inode,
+            boot: crate::liveness::this_boot(),
+            resolved,
+            placement,
+        })
+    }
+
+    /// Whether `id` is the directory this records: the same inode, on the
+    /// same device wherever the device number can be compared (recorded in
+    /// this boot, or in a boot neither side knows).
+    pub fn names(&self, id: crate::spelling::FileId) -> bool {
+        id.inode == self.inode && (!self.in_this_boot() || id.device == self.device)
+    }
+
+    /// Whether `now` is where [`Self::resolved`] lay when this was recorded
+    /// ([`Self::placement`]): the same path on its filesystem, on the same
+    /// device wherever the device can be compared ([`Self::names`]). `None`
+    /// where nothing was recorded: that does not say it did not move.
+    pub fn placed_as(&self, now: &crate::spelling::Placement) -> Option<bool> {
+        self.placement.as_ref().map(|then| {
+            then.path == now.path && (!self.in_this_boot() || then.device == now.device)
+        })
+    }
+
+    /// Whether this was recorded in this boot, or in a boot neither side
+    /// knows: where device numbers can be compared.
+    fn in_this_boot(&self) -> bool {
+        match (&self.boot, crate::liveness::this_boot()) {
+            (Some(recorded), Some(now)) => *recorded == now,
+            _ => true,
+        }
+    }
+}
+
 /// On-disk shape.
 ///
 /// `extra` catches every key this version does not know about and writes it back
@@ -148,6 +225,10 @@ pub struct State {
     /// so automatic events remain edges instead of repeating settled conditions.
     #[serde(default)]
     pub pull_states: BTreeMap<String, String>,
+    /// The directory each claim's workspace was when `start` opened it, by
+    /// the claim's key ([`WorkspaceStamp`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub workspaces: BTreeMap<String, WorkspaceStamp>,
     /// Keys this version does not know, kept verbatim through a round trip.
     ///
     /// Release membership is the release commit's own parent set, edited by
@@ -636,6 +717,29 @@ impl Store {
         self.state.claims.values().find(|claim| {
             claim.repo == target.repo.as_str() && claim.branch == target.branch.as_str()
         })
+    }
+
+    /// Which directory `start` last opened as the workspace of the branch
+    /// `target` ([`WorkspaceStamp`]), if it recorded one.
+    pub fn workspace_stamp(&self, target: &BranchTarget) -> Option<&WorkspaceStamp> {
+        self.state.workspaces.get(&target.key())
+    }
+
+    /// Put `stamp` in place of what this store records as the branch
+    /// `target`'s workspace, or clear it.
+    pub fn stamp_workspace(&mut self, target: &BranchTarget, stamp: Option<WorkspaceStamp>) {
+        let key = target.key();
+        self.change(Box::new(move |state, _| {
+            match &stamp {
+                Some(stamp) => {
+                    let _ = state.workspaces.insert(key.clone(), stamp.clone());
+                }
+                None => {
+                    let _ = state.workspaces.remove(&key);
+                }
+            }
+            Ok(())
+        }));
     }
 
     pub fn current_agent(&self) -> Option<&str> {

@@ -92,6 +92,13 @@ jobs:
               exit 1
               ;;
           esac
+      # The bind-mount tests (tests/common/bind_mount.rs) mount a lab's clone
+      # at a second path with `unshare --user --map-root-user --mount`, as a
+      # container bind-mounts its source directory at ~/src. Ubuntu 24.04
+      # confines unprivileged user namespaces through AppArmor, under which
+      # that mount is refused, and those tests refuse to pass without it.
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: cargo nextest run --all-targets --all-features --workspace
 
   opencode-plugin:

@@ -189,7 +189,7 @@ pub struct Lost {
 }
 
 /// Why a line or a path of a member's change counts as lost.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LostKind {
     /// A non-blank line that the member added, which the release does not

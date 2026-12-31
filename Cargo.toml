@@ -1,6 +1,6 @@
 [package]
 name = "knives"
-version = "7.7.1"
+version = "7.8.4"
 description = "Multi-fork, multi-agent maintenance"
 edition = "2024"
 rust-version = "1.97.1"
@@ -35,7 +35,7 @@ path = "src/main.rs"
 #
 # No `watchman` feature: that was only ever a workaround for an unreleased tree
 # where gitattributes.rs used tokio while tokio was optional.
-jj-lib = { git = "https://github.com/sjawhar/jj", tag = "v0.48.0-sami.20261222-222557", version = "=0.48.0" }
+jj-lib = { git = "https://github.com/sjawhar/jj", tag = "v0.48.0-sami.20261231-031217", version = "=0.48.0" }
 
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
@@ -44,6 +44,7 @@ clap = { version = "4", features = ["derive"] }
 # through jj-lib.
 futures-core = "0.3"
 jiff = "0.2"
+regex = "1"
 # `process` for process-group signals: after a ledger fetch or push times out,
 # Git and its helpers (`git-remote-https`, `ssh`) get time to clean up before
 # a forced stop. `Child::kill` would leave helpers holding the output pipes.

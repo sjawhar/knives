@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use futures_core::Stream as _;
 use jj_lib::backend::{
-    BackendError, BackendResult, CommitId as JjCommitId, CopyId, FileId, MergedTreeValue,
-    MergedTreeValueExt as _, TreeValue,
+    Backend as _, BackendError, BackendResult, CommitId as JjCommitId, CopyId, FileId,
+    MergedTreeValue, MergedTreeValueExt as _, TreeValue,
 };
 use jj_lib::config::{ConfigLayer, ConfigResolutionContext, ConfigSource, StackedConfig};
 use jj_lib::conflict_labels::ConflictLabels;
@@ -40,7 +40,10 @@ use jj_lib::operation::Operation;
 use jj_lib::ref_name::{RefName as JjRefName, RemoteName as JjRemoteName};
 use jj_lib::repo::{MutableRepo, ReadonlyRepo, Repo as _, RepoLoader, RepoLoaderError};
 use jj_lib::repo_path::{RepoPath, RepoPathBuf};
-use jj_lib::revset::{ResolvedRevsetExpression, RevsetEvaluationError, SymbolResolver, walk_revs};
+use jj_lib::revset::{
+    ResolvedRevsetExpression, RevsetEvaluationError, RevsetResolutionError, SymbolResolver,
+    SymbolResolverExtension, format_symbol, walk_revs,
+};
 use jj_lib::rewrite::{
     CommitRewriter, MoveCommitsLocation, MoveCommitsTarget, RebaseOptions, compute_move_commits,
     duplicate_commits, find_duplicate_divergent_commits, merge_commit_trees, rebase_commit,
@@ -725,10 +728,13 @@ impl Staged {
                 .map_err(|error| staging_error(&error))?
                 .leave_unpublished()
         };
+        // A preview's commits are read through `head`'s store, so through the
+        // backend `head` found its parents flag for.
         Ok(Repo {
             repo,
             path: self.path.clone(),
             concealed: None,
+            rewritten_parents: head.rewritten_parents,
         })
     }
 }
@@ -935,6 +941,13 @@ pub struct Repo {
     /// The hidden commit this reading takes for one the repository does not
     /// hold ([`Self::concealing`]); `None` for every other reading.
     concealed: Option<JjCommitId>,
+    /// Whether jj-lib's git backend may read a commit of this reading with
+    /// other parents than the index holds for it, as far as a cheap check can
+    /// tell when this reading loads: git lists shallow roots, the backend
+    /// applies a replacement, or the repository holds any `refs/replace/` ref
+    /// ([`backend_may_rewrite_parents`]). [`Self::change_ids_between`] then
+    /// walks the commits rather than read the index.
+    rewritten_parents: bool,
 }
 
 /// Working-copy moves for the requested workspaces and the walk's coverage.
@@ -1677,29 +1690,35 @@ impl Repo {
             detail,
         };
         let loader = Self::loader(path, signing)?;
+        let shallow = git_lists_shallow_roots(loader.store());
         let operation = at
             .cloned()
             .map_or_else(|| Self::head_operation(path, &loader), Ok)
             .map_err(|error| native_open_error(&path.display(), &error, loader.store()))?;
         let repo =
             block_on(loader.load_at(&operation)).map_err(|error| open_error(error.to_string()))?;
+        let rewritten_parents = backend_may_rewrite_parents(&repo, shallow);
         Ok(Self {
             repo,
             path: path.to_owned(),
             concealed: None,
+            rewritten_parents,
         })
     }
 
     /// Load an unpublished or historical operation by id with one loader.
     fn load_operation(path: &Path, signing: Signing, id: &OperationId) -> Result<Self, JjError> {
         let loader = Self::loader(path, signing)?;
+        let shallow = git_lists_shallow_roots(loader.store());
         let operation =
             block_on(loader.load_operation(id)).map_err(|error| staging_error(&error))?;
         let repo = block_on(loader.load_at(&operation)).map_err(|error| staging_error(&error))?;
+        let rewritten_parents = backend_may_rewrite_parents(&repo, shallow);
         Ok(Self {
             repo,
             path: path.to_owned(),
             concealed: None,
+            rewritten_parents,
         })
     }
 
@@ -1770,7 +1789,7 @@ impl Repo {
     ) -> Result<(), JjError> {
         let expected = Self::repository_store_path(&self.path)?;
         let actual = Self::repository_store_path(destination)?;
-        if actual != expected {
+        if !crate::spelling::FileId::same(&actual, &expected) {
             return Err(JjError::WorkspaceRepositoryMismatch {
                 workspace: destination.to_owned(),
                 expected,
@@ -1785,14 +1804,11 @@ impl Repo {
                 detail: error.to_string(),
             })?;
         let workspace_repo_path =
-            workspace
-                .repo_path()
-                .canonicalize()
-                .map_err(|error| JjError::Open {
-                    path: workspace.repo_path().display().to_string(),
-                    detail: error.to_string(),
-                })?;
-        if workspace_repo_path != expected {
+            crate::spelling::canonical(workspace.repo_path()).map_err(|error| JjError::Open {
+                path: workspace.repo_path().display().to_string(),
+                detail: error.to_string(),
+            })?;
+        if !crate::spelling::FileId::same(&workspace_repo_path, &expected) {
             return Err(JjError::WorkspaceRepositoryMismatch {
                 workspace: destination.to_owned(),
                 expected,
@@ -1862,6 +1878,9 @@ impl Repo {
 
     /// The repository store a directory belongs to: through its `.jj/repo` pointer
     /// when it is a secondary workspace, or its own store when it is the checkout.
+    /// Spelled canonically ([`crate::spelling::canonical`]), so a pointer written
+    /// through one spelling of the checkout (`~/src/x`, a bind mount of
+    /// `/data/src/x`) names the store the checkout opened through another has.
     fn repository_store_path(workspace: &Path) -> Result<PathBuf, JjError> {
         let repo_pointer = workspace.join(".jj/repo");
         let repository = if repo_pointer.is_file() {
@@ -1885,7 +1904,7 @@ impl Repo {
         } else {
             repo_pointer
         };
-        repository.canonicalize().map_err(|error| JjError::Open {
+        crate::spelling::canonical(&repository).map_err(|error| JjError::Open {
             path: repository.display().to_string(),
             detail: error.to_string(),
         })
@@ -4738,12 +4757,50 @@ impl Repo {
         base: &CommitId,
         tip: &CommitId,
     ) -> Result<BTreeSet<ChangeId>, JjError> {
+        // The index holds each commit's change id, so the change ids of the
+        // range's interior commits need no commit read; only `base` and `tip`
+        // still resolve through `Self::commit`, which reads each from the
+        // store and decodes it on a cache miss. Reading the range through
+        // `commits_between` decoded every commit of it twice (the store caches
+        // only the last 100 commits it read); a release cut asks this for each
+        // local branch against each trunk position, and in a profile of one on
+        // a fork that decoding was a third of the main thread's samples. The
+        // walk the range would take reaches exactly the range: a commit of
+        // `base..tip` reaches `tip` only through commits that are in it too.
+        //
+        // That holds while the index and the commits agree on each commit's
+        // parents. jj-lib's git backend can read a commit with other parents
+        // than the index recorded for it: a shallow root with the root commit
+        // as its only parent, after a `git fetch --depth` cut a history the
+        // index saw whole, and a commit a replace ref names, with parents that
+        // depend on whether that replacement was in effect when jj indexed the
+        // commit and is in effect now. Where this reading's backend lists
+        // shallow roots, applies a replacement, or the repository holds any
+        // `refs/replace/` ref (`Self::rewritten_parents`), the range is walked
+        // through its commits as before. A replace ref deleted after jj
+        // indexed through it leaves no trace to check: the index keeps the
+        // replacement's parents, and so this range, until `jj debug reindex`.
         let base = self.commit(base.as_str())?.id().clone();
-        Ok(self
-            .commits_between(std::slice::from_ref(&base), tip)?
-            .iter()
-            .map(|commit| ChangeId::new(commit.change_id().to_string()))
-            .collect())
+        if self.rewritten_parents {
+            return Ok(self
+                .commits_between(std::slice::from_ref(&base), tip)?
+                .iter()
+                .map(|commit| ChangeId::new(commit.change_id().to_string()))
+                .collect());
+        }
+        let tip = self.commit(tip.as_str())?.id().clone();
+        let revision = tip.hex();
+        let revision_error = revset_error(&revision);
+        let range = ResolvedRevsetExpression::commits(vec![base])
+            .range(&ResolvedRevsetExpression::commit(tip));
+        let revset = range.evaluate(self.repo.as_ref()).map_err(revision_error)?;
+        collect_stream(revset.commit_change_ids())
+            .into_iter()
+            .map(|pair| {
+                pair.map(|(_, change)| ChangeId::new(change.to_string()))
+                    .map_err(revision_error)
+            })
+            .collect()
     }
 
     fn commit(&self, revision: &str) -> Result<jj_lib::commit::Commit, JjError> {
@@ -4772,14 +4829,11 @@ impl Repo {
                     });
             }
         }
-        let extensions: [Box<dyn jj_lib::revset::SymbolResolverExtension>; 0] = [];
-        let resolver = SymbolResolver::new(self.repo.as_ref(), &extensions);
-        let id =
-            block_on(resolver.resolve_symbol(self.repo.as_ref(), revision)).map_err(|error| {
-                JjError::Revision {
-                    revision: revision.to_owned(),
-                    detail: error.to_string(),
-                }
+        let id = self
+            .symbol_id(revision)
+            .map_err(|error| JjError::Revision {
+                revision: revision.to_owned(),
+                detail: error.to_string(),
             })?;
         self.unconcealed(revision, &id)?;
         self.repo
@@ -4789,6 +4843,57 @@ impl Repo {
                 revision: revision.to_owned(),
                 detail: error.to_string(),
             })
+    }
+
+    /// The commit jj-lib's symbol resolver reads `revision` as, with the
+    /// same answer and the same error, except that a hex commit id or
+    /// prefix the index does not hold fails without the resolver's "did you
+    /// mean" list.
+    ///
+    /// Before it fails a symbol that names nothing, the resolver compares it
+    /// with the view's tag and bookmark names for that list, and the list is
+    /// not in the error's text. A fork's view holds some 620,000 ref names:
+    /// in a profile of a release cut on one, 37% of the main thread's samples
+    /// were in that search, for commit ids knives only needed to know were
+    /// absent. So on this path `NoSuchRevision`'s `candidates` is empty
+    /// because nothing searched, not because no name is similar.
+    ///
+    /// The resolver tries a tag of that name, then a bookmark, then a commit
+    /// id prefix in the index, then a change id, which no hex string is
+    /// (change ids use `k` to `z`), then its extensions, of which knives
+    /// passes none. So a hex `revision` that names no tag or bookmark is the
+    /// index's answer. Every other `revision` goes to the resolver. Re-check
+    /// that order on every jj-lib bump (`DEFAULT_RESOLVERS` and
+    /// `SymbolResolver::partial_resolvers` in jj-lib's `revset.rs`): a step
+    /// added before the commit id prefix would be skipped here for a hex
+    /// `revision`.
+    fn symbol_id(&self, revision: &str) -> Result<JjCommitId, RevsetResolutionError> {
+        let repo = self.repo.as_ref();
+        let view = repo.view();
+        let named = |name: &str| {
+            view.get_local_tag(name.as_ref()).is_present()
+                || view.get_local_bookmark(name.as_ref()).is_present()
+        };
+        if let Some(prefix) = HexPrefix::try_from_hex(revision)
+            && !revision.is_empty()
+            && !named(revision)
+        {
+            return match block_on(repo.index().resolve_commit_id_prefix(&prefix))
+                .map_err(|error| RevsetResolutionError::Other(error.into()))?
+            {
+                PrefixResolution::SingleMatch(id) => Ok(id),
+                PrefixResolution::AmbiguousMatch => {
+                    Err(RevsetResolutionError::AmbiguousCommitIdPrefix(prefix.hex()))
+                }
+                PrefixResolution::NoMatch => Err(RevsetResolutionError::NoSuchRevision {
+                    name: format_symbol(revision),
+                    candidates: Vec::new(),
+                }),
+            };
+        }
+        let extensions: [Box<dyn SymbolResolverExtension>; 0] = [];
+        let resolver = SymbolResolver::new(repo, &extensions);
+        block_on(resolver.resolve_symbol(repo, revision))
     }
 
     /// `Ok` unless `id`, the commit `revision` names, is the one this
@@ -5678,6 +5783,62 @@ fn native_store_error(error: &BackendError, store: &jj_lib::store::Store) -> JjE
     native_open_error(&"commit store", error, store)
 }
 
+/// Whether git lists shallow roots for `store`'s repository now, or cannot
+/// read its list, as gix reads it for jj-lib's git backend. A repository on
+/// another backend lists none.
+fn git_lists_shallow_roots(store: &jj_lib::store::Store) -> bool {
+    store.backend_impl::<GitBackend>().is_some_and(|backend| {
+        !backend
+            .git_repo()
+            .shallow_commits()
+            .is_ok_and(|roots| roots.is_none())
+    })
+}
+
+/// Whether jj-lib's git backend for `repo` may read a commit with other
+/// parents than `repo`'s index recorded for it ([`Repo::change_ids_between`]),
+/// as far as a cheap check can tell, given whether git listed shallow roots
+/// before `repo`'s loader read any commit (`shallow_before`). A repository on
+/// another backend reads the parents its index holds.
+///
+/// The backend applies the replace refs gix found when it opened the
+/// repository, and reads git's shallow roots once, at its first commit read,
+/// and keeps them while the store lives. So this reads one of `repo`'s heads
+/// through the backend, to make that first read happen now if the load did
+/// not, and takes the backend for one that lists shallow roots if git listed
+/// them before or after it. A backend that could not read a head, so that
+/// its list may still be read later, counts as one that rewrites parents.
+///
+/// Replace refs count in two ways: a replacement in effect for this reading,
+/// and any ref under `refs/replace/`, in effect or not. The index keeps the
+/// parents jj read when it indexed a commit, so a replacement in effect then
+/// and not now (`GIT_NO_REPLACE_OBJECTS=1` or `core.useReplaceRefs=false`
+/// for this process) also makes the two differ while its ref stays. A list
+/// that cannot be read counts as one with a ref. What no check here can see
+/// is a replace ref that was deleted after jj indexed through it: the index
+/// keeps the replacement's parents until `jj debug reindex`.
+fn backend_may_rewrite_parents(repo: &ReadonlyRepo, shallow_before: bool) -> bool {
+    let store = repo.store();
+    let Some(backend) = store.backend_impl::<GitBackend>() else {
+        return false;
+    };
+    let root = store.root_commit_id();
+    let read = repo
+        .view()
+        .heads()
+        .iter()
+        .filter(|head| *head != root)
+        .any(|head| block_on(backend.read_commit(head)).is_ok());
+    let git = backend.git_repo();
+    let replaced = git.objects.store_ref().replacements().next().is_some();
+    let listed = git.references().map_or(true, |platform| {
+        platform
+            .prefixed("refs/replace/")
+            .map_or(true, |mut refs| refs.next().is_some())
+    });
+    !read || shallow_before || git_lists_shallow_roots(store) || replaced || listed
+}
+
 fn native_open_error(
     at: &dyn std::fmt::Display,
     error: &(dyn std::error::Error + 'static),
@@ -5783,7 +5944,10 @@ pub fn workspace_identity(directory: &Path, checkout: &Path) -> WorkspaceIdentit
             checkout.display()
         ));
     };
-    if store != expected {
+    // One store reached through two spellings is one repository: the canonical
+    // spelling joins a bind mount to its source only where the mount table can
+    // be read, and the device and inode join them where it cannot.
+    if !crate::spelling::FileId::same(&store, &expected) {
         return WorkspaceIdentity::Foreign(store);
     }
     match workspace_name_at(directory) {
@@ -6023,12 +6187,13 @@ fn remove_stale_worktree(
             .map_or_else(|| target.clone(), |parent| parent.join(&target));
         wanted.push(comparable_path(&lexically_normal(&target)));
     }
-    let Some(entry) = listing.split("\n\n").find(|entry| {
+    let Some((entry, registered)) = listing.split("\n\n").find_map(|entry| {
         entry
             .lines()
             .next()
             .and_then(|line| line.strip_prefix("worktree "))
-            .is_some_and(|registered| wanted.contains(&comparable_path(Path::new(registered))))
+            .filter(|registered| wanted.contains(&comparable_path(Path::new(registered))))
+            .map(|registered| (entry, registered))
     }) else {
         return Ok(StaleRegistration::None);
     };
@@ -6045,28 +6210,29 @@ fn remove_stale_worktree(
     if !vanished && !destination.is_dir() {
         return Ok(StaleRegistration::Occupied);
     }
-    let shown = path(destination);
+    // git finds a registration by the path it recorded, which may spell the
+    // directory through another mount than `destination` does.
     if locked && vanished {
         match stale_lock {
             StaleLock::Kept => return Ok(StaleRegistration::Locked),
             StaleLock::Cleared => {
-                command("git", ["-C", &checkout, "worktree", "unlock", &shown])?;
+                command("git", ["-C", &checkout, "worktree", "unlock", registered])?;
             }
         }
     } else if !prunable {
         return Ok(StaleRegistration::None);
     }
-    command("git", ["-C", &checkout, "worktree", "remove", &shown])?;
+    command("git", ["-C", &checkout, "worktree", "remove", registered])?;
     Ok(StaleRegistration::Removed)
 }
 
-/// `directory` with its parent resolved through symbolic links, so a path
-/// git recorded canonically compares equal to the one this tool computed.
-/// The directory itself need not exist.
+/// `directory` with its parent spelled canonically ([`crate::spelling::canonical`]),
+/// so a path git recorded through one spelling of a directory — resolved
+/// through symbolic links, read through a bind mount — compares equal to the
+/// one this tool computed through another. The directory itself need not exist.
 fn comparable_path(directory: &Path) -> PathBuf {
     match (directory.parent(), directory.file_name()) {
-        (Some(parent), Some(name)) => parent
-            .canonicalize()
+        (Some(parent), Some(name)) => crate::spelling::canonical(parent)
             .map_or_else(|_| directory.to_path_buf(), |parent| parent.join(name)),
         _ => directory.to_path_buf(),
     }
@@ -6480,8 +6646,11 @@ fn command_or_none(result: Result<String, JjError>) -> Result<Option<String>, Jj
 /// Sound only because every future polled here resolves without a wakeup:
 /// jj-lib's default store, index and working-copy implementations are
 /// synchronous behind async signatures (as of the sjawhar/jj 0.46.0 build
-/// pinned in Cargo.toml, `Index::is_ancestor` and `common_ancestors`
-/// included). The one that waits, a gitattributes filter driver's, waits on a
+/// pinned when this was written, `Index::is_ancestor` and `common_ancestors`
+/// included; for the 0.48.0 build pinned in Cargo.toml now, the git store's
+/// commit and tree reads and the default index's `resolve_commit_id_prefix`,
+/// `has_id`, `is_ancestor` and `common_ancestors` were re-read and still
+/// are). The one that waits, a gitattributes filter driver's, waits on a
 /// oneshot its worker thread fills, and the loop below polls it again until
 /// that thread is done. A future that waited for a wakeup an executor gives
 /// would spin here forever, since the noop waker never fires. Re-check this on
@@ -9749,8 +9918,51 @@ pub fn registered_workspace_path(repo: &Path, name: &str) -> Result<Option<PathB
     recorded_workspace_path(repo, name)
 }
 
+/// Every directory jj's record of workspace `name` of `repo` names, while
+/// the repository still has a workspace of that name.
+///
+/// The record is read against each path the mount table shows the checkout
+/// at ([`crate::spelling::every`]), and against `repo` as given where it is
+/// not among them. Empty when it has none, or recorded no path for it.
+///
+/// jj stores the path relative to `.jj/repo` as spelled by the process that
+/// added the workspace, and a bind mount gives the checkout two spellings
+/// whose `..` are different directories: a record written through
+/// `~/src/x`, a bind mount of `/data/src/x`, names `~/worktrees/a` read from
+/// the first and `/data/worktrees/a` read from the second. Only the
+/// directory that is there says which spelling wrote it.
+pub fn registered_workspace_paths(repo: &Path, name: &str) -> Result<Vec<PathBuf>, JjError> {
+    let registered = Repo::open(repo)?
+        .workspaces()?
+        .iter()
+        .any(|(workspace, _)| workspace.as_str() == name);
+    if !registered {
+        return Ok(Vec::new());
+    }
+    recorded_workspace_paths(repo, name)
+}
+
+/// [`recorded_workspace_path`] read against each spelling of `repo`
+/// ([`registered_workspace_paths`]), each directory once.
+fn recorded_workspace_paths(repo: &Path, name: &str) -> Result<Vec<PathBuf>, JjError> {
+    let mut spellings = crate::spelling::every(repo);
+    if !spellings.iter().any(|spelling| spelling == repo) {
+        spellings.push(repo.to_owned());
+    }
+    let mut recorded = Vec::new();
+    for spelling in spellings {
+        if let Some(path) = recorded_workspace_path(&spelling, name)?
+            && !recorded.contains(&path)
+        {
+            recorded.push(path);
+        }
+    }
+    Ok(recorded)
+}
+
 /// Where jj recorded workspace `name` of `repo`, or `None` when that is
-/// `destination` itself.
+/// `destination` itself, read against any spelling of `repo`
+/// ([`registered_workspace_paths`]).
 ///
 /// Paths compare through symbolic links above them. Errs when jj recorded no
 /// path for the name (a workspace made before jj recorded them).
@@ -9763,11 +9975,18 @@ pub fn workspace_recorded_elsewhere(
     name: &str,
     destination: &Path,
 ) -> Result<Option<PathBuf>, JjError> {
-    let recorded = recorded_workspace_path(repo, name)?.ok_or_else(|| JjError::Open {
-        path: repo.join(".jj/repo").display().to_string(),
-        detail: format!("Workspace has no recorded path: {name}"),
-    })?;
-    Ok((comparable_path(&recorded) != comparable_path(destination)).then_some(recorded))
+    let recorded = recorded_workspace_paths(repo, name)?;
+    let Some(first) = recorded.first() else {
+        return Err(JjError::Open {
+            path: repo.join(".jj/repo").display().to_string(),
+            detail: format!("Workspace has no recorded path: {name}"),
+        });
+    };
+    let destination = comparable_path(destination);
+    Ok((!recorded
+        .iter()
+        .any(|path| comparable_path(path) == destination))
+    .then(|| first.clone()))
 }
 
 /// `path` with `.` and `..` components resolved as written, without touching
@@ -9865,13 +10084,11 @@ mod tests {
 
     const FAKE_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
-    fn workspace_forget_fixture() -> (
-        tempfile::TempDir,
-        std::path::PathBuf,
-        std::path::PathBuf,
-        EnvironmentGuard,
-    ) {
-        let directory = tempfile::tempdir().expect("create native workspace fixture");
+    /// A directory, the path of an empty checkout `repo` in it, and a guard
+    /// that points `JJ_CONFIG` at a user configuration file in the directory
+    /// until it drops.
+    fn isolated_jj_checkout() -> (tempfile::TempDir, std::path::PathBuf, EnvironmentGuard) {
+        let directory = tempfile::tempdir().expect("create jj fixture");
         let config = directory.path().join("jj.toml");
         fs::write(
             &config,
@@ -9882,6 +10099,16 @@ mod tests {
         environment.set("JJ_CONFIG", config.to_str().expect("config path"));
         let checkout = directory.path().join("repo");
         fs::create_dir(&checkout).expect("create checkout");
+        (directory, checkout, environment)
+    }
+
+    fn workspace_forget_fixture() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        EnvironmentGuard,
+    ) {
+        let (directory, checkout, environment) = isolated_jj_checkout();
         let commands: &[&[&str]] = &[
             &["init", "-q", "--initial-branch=main"],
             &["config", "user.name", "Native fixture"],
@@ -10157,14 +10384,19 @@ mod tests {
     }
 
     fn graph_fixture_git(directory: &Path, args: &[&str]) -> String {
-        let output = std::process::Command::new("git")
+        fixture_command("git", directory, args)
+    }
+
+    /// What `program args` prints in `directory`, trimmed, where it succeeds.
+    fn fixture_command(program: &str, directory: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new(program)
             .args(args)
             .current_dir(directory)
             .output()
-            .expect("run git");
-        assert!(output.status.success(), "{output:?}");
+            .unwrap_or_else(|error| panic!("run {program} {args:?}: {error}"));
+        assert!(output.status.success(), "{program} {args:?}: {output:?}");
         String::from_utf8(output.stdout)
-            .expect("UTF-8 git output")
+            .expect("UTF-8 output")
             .trim()
             .to_owned()
     }
@@ -11035,6 +11267,836 @@ mod tests {
                 .expect("immutable final root"),
             Some(CommitId::new("0000000000000000000000000000000000000000"))
         );
+    }
+
+    /// [`isolated_jj_checkout`] with a jj repository in the checkout.
+    fn resolution_fixture() -> (tempfile::TempDir, std::path::PathBuf, EnvironmentGuard) {
+        let (directory, checkout, environment) = isolated_jj_checkout();
+        fixture_command("jj", &checkout, &["git", "init"]);
+        (directory, checkout, environment)
+    }
+
+    /// The commit id of the working-copy commit in `checkout`.
+    fn working_copy_id(checkout: &Path) -> String {
+        fixture_command(
+            "jj",
+            checkout,
+            &["log", "--no-graph", "-r", "@", "-T", "commit_id"],
+        )
+    }
+
+    /// What jj-lib's symbol resolver reads `symbol` as in `repo`.
+    fn resolver_reading(
+        repo: &super::Repo,
+        symbol: &str,
+    ) -> Result<super::JjCommitId, super::RevsetResolutionError> {
+        let extensions: [Box<dyn super::SymbolResolverExtension>; 0] = [];
+        let resolver = super::SymbolResolver::new(repo.repo.as_ref(), &extensions);
+        super::block_on(resolver.resolve_symbol(repo.repo.as_ref(), symbol))
+    }
+
+    /// Sets each local bookmark of `bookmarks` in the repository at
+    /// `checkout`, in one operation.
+    fn set_bookmarks(
+        checkout: &Path,
+        bookmarks: impl IntoIterator<Item = (String, super::RefTarget)>,
+    ) {
+        let repo = super::Repo::open(checkout).expect("open fixture");
+        let mut transaction = repo.repo.start_transaction();
+        for (name, target) in bookmarks {
+            transaction
+                .repo_mut()
+                .set_local_bookmark_target(super::JjRefName::new(&name), target);
+        }
+        super::block_on(transaction.commit("knives test: set bookmarks"))
+            .expect("write the bookmarks");
+    }
+
+    /// A history for [`super::Repo::change_ids_between`]: `base`, then `a`
+    /// and `b` on it, a side commit `c` on `base`, `merge` of `b` and `c`,
+    /// and `elsewhere` on the root, the working copy, outside every range.
+    struct ChangeRanges {
+        checkout: std::path::PathBuf,
+        base: String,
+        a: String,
+        b: String,
+        c: String,
+        merge: String,
+        elsewhere: String,
+        _environment: EnvironmentGuard,
+        _directory: tempfile::TempDir,
+    }
+
+    fn change_ranges_fixture() -> ChangeRanges {
+        let (directory, checkout, environment) = resolution_fixture();
+        let jj = |args: &[&str]| fixture_command("jj", &checkout, args);
+        jj(&["describe", "-m", "base"]);
+        let base = working_copy_id(&checkout);
+        jj(&["new", "-m", "a"]);
+        let a = working_copy_id(&checkout);
+        jj(&["new", "-m", "b"]);
+        let b = working_copy_id(&checkout);
+        jj(&["new", &base, "-m", "c"]);
+        let c = working_copy_id(&checkout);
+        jj(&["new", &b, &c, "-m", "merge"]);
+        let merge = working_copy_id(&checkout);
+        jj(&["new", "root()", "-m", "elsewhere"]);
+        let elsewhere = working_copy_id(&checkout);
+        ChangeRanges {
+            checkout,
+            base,
+            a,
+            b,
+            c,
+            merge,
+            elsewhere,
+            _environment: environment,
+            _directory: directory,
+        }
+    }
+
+    /// The change ids jj lists for the revset `revset` in `checkout`.
+    fn listed_change_ids(
+        checkout: &Path,
+        revset: &str,
+    ) -> std::collections::BTreeSet<crate::ids::ChangeId> {
+        fixture_command(
+            "jj",
+            checkout,
+            &[
+                "log",
+                "--no-graph",
+                "-r",
+                revset,
+                "-T",
+                r#"change_id ++ "\n""#,
+            ],
+        )
+        .lines()
+        .map(crate::ids::ChangeId::new)
+        .collect()
+    }
+
+    #[test]
+    fn the_change_ids_between_two_commits_are_those_jj_lists_for_the_range() {
+        let _lock = environment_lock();
+        let fixture = change_ranges_fixture();
+        let ChangeRanges {
+            checkout,
+            base,
+            b,
+            c,
+            merge,
+            elsewhere,
+            ..
+        } = &fixture;
+        let repo = super::Repo::open(checkout).expect("open fixture");
+        for (from, to) in [
+            (base, merge),
+            (b, merge),
+            (c, merge),
+            (merge, merge),
+            (merge, base),
+            (elsewhere, merge),
+            (base, elsewhere),
+        ] {
+            let listed = listed_change_ids(checkout, &format!("{from}..{to}"));
+            let read = repo
+                .change_ids_between(&CommitId::new(from.as_str()), &CommitId::new(to.as_str()))
+                .expect("change ids between");
+            assert_eq!(read, listed, "{from}..{to}");
+        }
+        assert_eq!(
+            listed_change_ids(checkout, &format!("{base}..{merge}")).len(),
+            4,
+            "a, b, c and the merge"
+        );
+    }
+
+    #[test]
+    fn the_change_ids_between_two_commits_are_read_without_their_commits() {
+        // The index holds every commit's change id. With the git object of
+        // `a`, inside `base..merge`, gone, reading `a` fails, and the range's
+        // change ids still read: they came from the index.
+        let _lock = environment_lock();
+        let fixture = change_ranges_fixture();
+        let ChangeRanges {
+            checkout,
+            base,
+            a,
+            merge,
+            ..
+        } = &fixture;
+        let listed = listed_change_ids(checkout, &format!("{base}..{merge}"));
+        let store = checkout.join(".jj/repo/store");
+        let git_target = fs::read_to_string(store.join("git_target")).expect("read git_target");
+        let objects = store.join(git_target.trim()).join("objects");
+        fs::remove_file(objects.join(&a[..2]).join(&a[2..])).expect("remove a's git object");
+        let repo = super::Repo::open(checkout).expect("open fixture");
+        assert!(
+            repo.commit_ids_between(
+                &[CommitId::new(base.as_str())],
+                &CommitId::new(merge.as_str())
+            )
+            .is_err(),
+            "the walk over base..merge still read {a}"
+        );
+        assert_eq!(
+            repo.change_ids_between(
+                &CommitId::new(base.as_str()),
+                &CommitId::new(merge.as_str())
+            )
+            .expect("change ids between"),
+            listed
+        );
+    }
+
+    #[test]
+    fn a_range_across_a_shallow_boundary_holds_what_the_commit_walk_reaches() {
+        // jj indexed `base`, `a` and `b` while the history was whole. A
+        // `git fetch --depth=2` of `b` then makes `a` a shallow root: jj-lib
+        // reads `a` with the root commit as its only parent, while the index
+        // keeps `base` as `a`'s parent and `base`'s object stays. The walk
+        // over the commits stops at `a`; the range must stop there too.
+        use jj_lib::repo::Repo as _;
+
+        let _lock = environment_lock();
+        let fixture = change_ranges_fixture();
+        let ChangeRanges {
+            checkout,
+            base,
+            a,
+            b,
+            elsewhere,
+            ..
+        } = &fixture;
+        let (from, to) = (CommitId::new(elsewhere.as_str()), CommitId::new(b.as_str()));
+        let whole = super::Repo::open(checkout).expect("open whole history");
+        let below = whole.change_id_of(base).expect("change id of base");
+        let complete = whole.change_ids_between(&from, &to).expect("whole range");
+        assert!(
+            complete.len() == 3 && complete.contains(&below),
+            "base, a and b: {complete:?}"
+        );
+        drop(whole);
+
+        fetch_two_deep(checkout, b);
+        fixture_command(
+            "git",
+            checkout,
+            &["cat-file", "-e", &format!("{base}^{{commit}}")],
+        );
+
+        let shallow = super::Repo::open(checkout).expect("open shallow history");
+        let boundary = shallow.commit(a).expect("read a");
+        assert_eq!(
+            boundary.parent_ids(),
+            [shallow.repo.store().root_commit_id().clone()],
+            "jj-lib must read a as a shallow root, or this test proves nothing"
+        );
+        let start = shallow
+            .commit(elsewhere)
+            .expect("read elsewhere")
+            .id()
+            .clone();
+        let walked: std::collections::BTreeSet<_> = shallow
+            .commits_between(&[start], &to)
+            .expect("walk the commits")
+            .iter()
+            .map(|commit| crate::ids::ChangeId::new(commit.change_id().to_string()))
+            .collect();
+        assert!(
+            walked.len() == 2 && !walked.contains(&below),
+            "a and b: {walked:?}"
+        );
+        assert_eq!(
+            shallow
+                .change_ids_between(&from, &to)
+                .expect("shallow range"),
+            walked
+        );
+    }
+
+    #[test]
+    fn a_range_with_a_concealed_endpoint_fails_and_a_concealed_interior_commit_counts() {
+        let _lock = environment_lock();
+        let fixture = change_ranges_fixture();
+        let ChangeRanges {
+            checkout,
+            base,
+            a,
+            merge,
+            ..
+        } = &fixture;
+        let (from, to) = (CommitId::new(base.as_str()), CommitId::new(merge.as_str()));
+        let listed = listed_change_ids(checkout, &format!("{base}..{merge}"));
+        assert_eq!(listed.len(), 4, "a, b, c and the merge");
+        for concealed in [&from, &to] {
+            let reading = super::Repo::open(checkout)
+                .expect("open fixture")
+                .concealing(concealed)
+                .expect("conceal an endpoint");
+            match reading.change_ids_between(&from, &to) {
+                Err(JjError::Revision { revision, detail }) => {
+                    assert_eq!(revision, concealed.as_str());
+                    assert_eq!(
+                        detail,
+                        "this reading takes it for a commit the repository does not hold"
+                    );
+                }
+                other => panic!("concealed endpoint {concealed} gave {other:?}"),
+            }
+        }
+        let reading = super::Repo::open(checkout)
+            .expect("open fixture")
+            .concealing(&CommitId::new(a.as_str()))
+            .expect("conceal an interior commit");
+        assert_eq!(
+            reading
+                .change_ids_between(&from, &to)
+                .expect("range around a concealed interior commit"),
+            listed
+        );
+    }
+
+    /// The change ids of `from..to` as the walk over the commits reads them:
+    /// through the parents jj-lib's git backend gives each commit.
+    fn walked_change_ids(
+        repo: &super::Repo,
+        from: &CommitId,
+        to: &CommitId,
+    ) -> std::collections::BTreeSet<crate::ids::ChangeId> {
+        let start = repo
+            .commit(from.as_str())
+            .expect("read the range's base")
+            .id()
+            .clone();
+        repo.commits_between(&[start], to)
+            .expect("walk the commits")
+            .iter()
+            .map(|commit| crate::ids::ChangeId::new(commit.change_id().to_string()))
+            .collect()
+    }
+
+    /// Fetches `tip` two commits deep from a new bare repository beside
+    /// `checkout`, so that git lists `tip`'s parent as a shallow root.
+    /// Returns the bare repository's path, to fetch from again.
+    fn fetch_two_deep(checkout: &Path, tip: &str) -> String {
+        let remote = checkout.with_file_name("shallow-source.git");
+        let remote = remote.to_str().expect("UTF-8 remote path").to_owned();
+        fixture_command("git", checkout, &["init", "--bare", &remote]);
+        fixture_command(
+            "git",
+            checkout,
+            &["push", &remote, &format!("{tip}:refs/heads/tip")],
+        );
+        fixture_command(
+            "git",
+            checkout,
+            &["fetch", "--depth=2", "--no-tags", &remote, "refs/heads/tip"],
+        );
+        assert_eq!(
+            fixture_command("git", checkout, &["rev-parse", "--is-shallow-repository"]),
+            "true"
+        );
+        remote
+    }
+
+    #[test]
+    fn a_range_through_a_replace_ref_holds_what_the_commit_walk_reaches() {
+        // jj indexed `base`, `a` and `b`. `git replace a elsewhere` then makes
+        // jj-lib read `a` with `elsewhere`'s parents, the root commit alone,
+        // while the index keeps `base` as `a`'s parent. The walk over the
+        // commits reaches `b` and `a` only; the range must hold the same.
+        let _lock = environment_lock();
+        let fixture = change_ranges_fixture();
+        let ChangeRanges {
+            checkout,
+            base,
+            a,
+            b,
+            elsewhere,
+            ..
+        } = &fixture;
+        let (from, to) = (CommitId::new(elsewhere.as_str()), CommitId::new(b.as_str()));
+        let whole = super::Repo::open(checkout).expect("open before the replace ref");
+        let below = whole.change_id_of(base).expect("change id of base");
+        let complete = whole.change_ids_between(&from, &to).expect("whole range");
+        assert!(
+            complete.len() == 3 && complete.contains(&below),
+            "base, a and b: {complete:?}"
+        );
+        drop(whole);
+
+        fixture_command("git", checkout, &["replace", a, elsewhere]);
+        assert_eq!(
+            fixture_command("git", checkout, &["rev-parse", "--is-shallow-repository"]),
+            "false"
+        );
+        let replaced = super::Repo::open(checkout).expect("open with the replace ref");
+        assert_eq!(
+            replaced.commit(a).expect("read a").parent_ids(),
+            replaced
+                .commit(elsewhere)
+                .expect("read elsewhere")
+                .parent_ids(),
+            "jj-lib must read a with the replacement's parents, or this test proves nothing"
+        );
+        let walked = walked_change_ids(&replaced, &from, &to);
+        assert!(
+            walked.len() == 2 && !walked.contains(&below),
+            "a and b: {walked:?}"
+        );
+        assert_eq!(
+            replaced
+                .change_ids_between(&from, &to)
+                .expect("range through the replace ref"),
+            walked
+        );
+    }
+
+    #[test]
+    fn a_range_read_after_git_deepens_the_history_holds_what_the_open_reading_walks() {
+        // jj-lib's git backend reads git's shallow roots once and keeps them.
+        // With `a` a shallow root when this reading opened, a later
+        // `git fetch --unshallow` changes git's list and not the reading's:
+        // the reading's walk still stops at `a`, and so must its range. A
+        // reading opened after the fetch reads the whole history in both.
+        use jj_lib::repo::Repo as _;
+
+        let _lock = environment_lock();
+        let fixture = change_ranges_fixture();
+        let ChangeRanges {
+            checkout,
+            base,
+            a,
+            b,
+            elsewhere,
+            ..
+        } = &fixture;
+        let (from, to) = (CommitId::new(elsewhere.as_str()), CommitId::new(b.as_str()));
+        let remote = fetch_two_deep(checkout, b);
+        let held = super::Repo::open(checkout).expect("open the shallow history");
+        let below = held.change_id_of(base).expect("change id of base");
+        assert_eq!(
+            held.commit(a).expect("read a").parent_ids(),
+            [held.repo.store().root_commit_id().clone()],
+            "jj-lib must read a as a shallow root, or this test proves nothing"
+        );
+
+        fixture_command(
+            "git",
+            checkout,
+            &[
+                "fetch",
+                "--unshallow",
+                "--no-tags",
+                &remote,
+                "refs/heads/tip",
+            ],
+        );
+        assert_eq!(
+            fixture_command("git", checkout, &["rev-parse", "--is-shallow-repository"]),
+            "false"
+        );
+        let walked = walked_change_ids(&held, &from, &to);
+        assert!(
+            walked.len() == 2 && !walked.contains(&below),
+            "a and b: {walked:?}"
+        );
+        assert_eq!(
+            held.change_ids_between(&from, &to)
+                .expect("range in the held reading"),
+            walked
+        );
+        let reopened = super::Repo::open(checkout).expect("open the whole history");
+        let whole = walked_change_ids(&reopened, &from, &to);
+        assert!(
+            whole.len() == 3 && whole.contains(&below),
+            "base, a and b: {whole:?}"
+        );
+        assert_eq!(
+            reopened
+                .change_ids_between(&from, &to)
+                .expect("range in the new reading"),
+            whole
+        );
+    }
+
+    #[test]
+    fn a_range_read_after_git_shortens_the_history_holds_what_the_open_reading_walks() {
+        // The other way round: this reading opened on the whole history, and
+        // then, before it read a commit, a `git fetch --depth=2` made `a` a
+        // shallow root. Whichever list of shallow roots the reading's backend
+        // took, the reading's range must hold what its walk reaches.
+        let _lock = environment_lock();
+        let fixture = change_ranges_fixture();
+        let ChangeRanges {
+            checkout,
+            b,
+            elsewhere,
+            ..
+        } = &fixture;
+        let (from, to) = (CommitId::new(elsewhere.as_str()), CommitId::new(b.as_str()));
+        let held = super::Repo::open(checkout).expect("open the whole history");
+
+        fetch_two_deep(checkout, b);
+        let walked = walked_change_ids(&held, &from, &to);
+        assert_eq!(
+            held.change_ids_between(&from, &to)
+                .expect("range in the held reading"),
+            walked
+        );
+    }
+
+    /// Whether `repo`'s index holds `ancestor` as an ancestor of `descendant`.
+    fn index_is_ancestor(repo: &super::Repo, ancestor: &str, descendant: &str) -> bool {
+        use jj_lib::repo::Repo as _;
+
+        let id = |hex: &str| super::JjCommitId::try_from_hex(hex).expect("hex commit id");
+        super::block_on(
+            repo.repo
+                .index()
+                .is_ancestor(&id(ancestor), &id(descendant)),
+        )
+        .expect("read the index's ancestry")
+    }
+
+    #[test]
+    fn a_range_with_replace_refs_turned_off_holds_what_the_commit_walk_reaches() {
+        // jj indexes `x`, a git commit on `b`, and `y` on `x` while `git
+        // replace --graft x c` is in effect, so the index records `x` on `c`.
+        // With replace refs then turned off for this process, by git's config
+        // or by its environment, jj-lib reads `x` on `b` again, while the
+        // graft's ref stays and the index keeps `x` on `c`. The walk over the
+        // commits reaches `y` and `x` only; the range must hold the same.
+        let _lock = environment_lock();
+        let mut differ = Vec::new();
+        for off in ["core.useReplaceRefs=false", "GIT_NO_REPLACE_OBJECTS=1"] {
+            let fixture = change_ranges_fixture();
+            let ChangeRanges {
+                checkout,
+                base,
+                b,
+                c,
+                elsewhere,
+                ..
+            } = &fixture;
+            let git = |args: &[&str]| {
+                let identity = ["-c", "user.name=knives tests"];
+                let email = ["-c", "user.email=tests@example.invalid"];
+                fixture_command("git", checkout, &[&identity[..], &email, args].concat())
+            };
+            let tree = git(&["show", "-s", "--format=%T", b]);
+            let x = git(&["commit-tree", &tree, "-p", b, "-m", "x"]);
+            let y = git(&["commit-tree", &tree, "-p", &x, "-m", "y"]);
+            git(&["replace", "--graft", &x, c]);
+            git(&["update-ref", "refs/heads/grafted", &y]);
+            fixture_command("jj", checkout, &["git", "import"]);
+
+            let environment = EnvironmentGuard::capture(&["GIT_NO_REPLACE_OBJECTS"]);
+            if off == "GIT_NO_REPLACE_OBJECTS=1" {
+                environment.set("GIT_NO_REPLACE_OBJECTS", "1");
+            } else {
+                git(&["config", "core.useReplaceRefs", "false"]);
+            }
+            assert_eq!(git(&["replace", "-l"]), x, "{off}: the graft's ref stays");
+            let reading = super::Repo::open(checkout).expect("open with replace refs off");
+            assert_eq!(
+                reading.commit(&x).expect("read x").parent_ids(),
+                [reading.commit(b).expect("read b").id().clone()],
+                "{off}: jj-lib must read x on b, or this test proves nothing"
+            );
+            assert!(
+                index_is_ancestor(&reading, c, &x) && !index_is_ancestor(&reading, b, &x),
+                "{off}: the index must still hold x on c, or this test proves nothing"
+            );
+            for from in [base, elsewhere] {
+                let (from, to) = (CommitId::new(from.as_str()), CommitId::new(y.as_str()));
+                let walked = walked_change_ids(&reading, &from, &to);
+                assert_eq!(
+                    walked.len(),
+                    2,
+                    "{off}: {from}..{to} walks y and x: {walked:?}"
+                );
+                let range = reading
+                    .change_ids_between(&from, &to)
+                    .expect("range with replace refs off");
+                if range != walked {
+                    differ.push(format!(
+                        "{off}: {from}..{to}: range {range:?}, walk {walked:?}"
+                    ));
+                }
+            }
+        }
+        assert!(
+            differ.is_empty(),
+            "the range differs from the walk: {differ:#?}"
+        );
+    }
+
+    #[test]
+    fn a_hex_id_the_index_does_not_hold_fails_without_the_similar_name_search() {
+        // Before it fails a symbol that names nothing, jj-lib's resolver
+        // compares it with the view's tag and bookmark names for a "did you
+        // mean" list. A fork's view holds some 620,000 ref names, and knives
+        // keeps only the failure. The bookmark here is a name that list takes.
+        let _lock = environment_lock();
+        let (_directory, checkout, _environment) = resolution_fixture();
+        let absent = "fedcba9876543210fedcba9876543210fedcba98";
+        let near = format!("{absent}-near");
+        fixture_command("jj", &checkout, &["bookmark", "create", &near, "-r", "@"]);
+        let repo = super::Repo::open(&checkout).expect("open fixture");
+        for symbol in [absent, &absent[..12]] {
+            match resolver_reading(&repo, symbol) {
+                Err(super::RevsetResolutionError::NoSuchRevision { candidates, .. }) => {
+                    assert!(!candidates.is_empty(), "{symbol}: the search finds no name");
+                }
+                other => panic!("{symbol}: jj-lib reads {other:?}"),
+            }
+            match repo.symbol_id(symbol) {
+                Err(super::RevsetResolutionError::NoSuchRevision { name, candidates }) => {
+                    assert_eq!(name, symbol);
+                    assert!(
+                        candidates.is_empty(),
+                        "{symbol} was compared with every ref name: {candidates:?}"
+                    );
+                }
+                other => panic!("{symbol}: {other:?}"),
+            }
+            match repo.resolve_commit(symbol) {
+                Err(JjError::Revision { revision, detail }) => {
+                    assert_eq!(revision, symbol);
+                    assert_eq!(detail, format!("Revision `{symbol}` doesn't exist"));
+                }
+                other => panic!("{symbol}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn an_absent_hex_id_fails_in_a_time_the_ref_names_do_not_lengthen() {
+        // The similar-name search takes time for each ref name and the index
+        // lookup does not. Under 20,000 bookmarks an absent name that is not
+        // hex still goes through the search, which shows the clock sees it;
+        // an absent hex id must not, through the path every caller takes.
+        let _lock = environment_lock();
+        let (_directory, checkout, _environment) = resolution_fixture();
+        let tip = super::JjCommitId::try_from_hex(working_copy_id(&checkout)).expect("hex id");
+        set_bookmarks(
+            &checkout,
+            (0..20_000).map(|n| {
+                (
+                    format!("feature/bookmark-{n:05}"),
+                    super::RefTarget::normal(tip.clone()),
+                )
+            }),
+        );
+        let repo = super::Repo::open(&checkout).expect("open fixture");
+        let fastest = |symbol: &str| {
+            (0..3)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    let failed = repo.resolve_commit(symbol);
+                    let took = started.elapsed();
+                    assert!(
+                        matches!(failed, Err(JjError::Revision { .. })),
+                        "{symbol}: {failed:?}"
+                    );
+                    took
+                })
+                .min()
+                .expect("three lookups")
+        };
+        let searched = fastest("feature/bookmark-absent");
+        for symbol in ["fedcba9876543210fedcba9876543210fedcba98", "fedcba987654"] {
+            let indexed = fastest(symbol);
+            assert!(
+                indexed * 20 < searched,
+                "{symbol} took {indexed:?}, an absent name {searched:?}"
+            );
+        }
+    }
+
+    /// The repository [`hex_names_fixture`] makes, and what it made there.
+    struct HexNames {
+        repo: super::Repo,
+        /// Every visible commit id, the root's among them.
+        ids: Vec<String>,
+        /// Every visible change id.
+        changes: Vec<String>,
+        /// A commit the index holds that is not visible.
+        hidden: String,
+        /// A letter two commit ids start with.
+        repeated: String,
+        _environment: EnvironmentGuard,
+        _directory: tempfile::TempDir,
+    }
+
+    /// Commits until two start with one letter, so that letter is an
+    /// ambiguous prefix in lower and in upper case; a hidden commit; and
+    /// refs each named by a prefix of one commit and pointing elsewhere, so
+    /// the index alone reads each name as another commit: a bookmark on
+    /// `ids[1]` named `ids[0][..7]`, a tag on `ids[0]` named `ids[1][..8]`,
+    /// and a conflicted bookmark named `ids[2][..9]`.
+    fn hex_names_fixture() -> HexNames {
+        let (directory, checkout, environment) = resolution_fixture();
+        // The first working-copy commit is abandoned, and so hidden, once
+        // the working copy moves off it: the index still holds it.
+        let hidden = working_copy_id(&checkout);
+        let mut letters = std::collections::HashSet::new();
+        let mut repeated = None;
+        for n in 0..64 {
+            fixture_command("jj", &checkout, &["new", "root()", "-m", &format!("c{n}")]);
+            let first = working_copy_id(&checkout)[..1].to_owned();
+            if first.chars().all(|digit| digit.is_ascii_alphabetic())
+                && !letters.insert(first.clone())
+            {
+                repeated = Some(first);
+                break;
+            }
+        }
+        let repeated = repeated.expect("two of 64 commits start with one letter");
+        let listed = fixture_command(
+            "jj",
+            &checkout,
+            &[
+                "log",
+                "--no-graph",
+                "-r",
+                "all()",
+                "-T",
+                r#"commit_id ++ " " ++ change_id ++ "\n""#,
+            ],
+        );
+        let (ids, changes): (Vec<String>, Vec<String>) = listed
+            .lines()
+            .map(|line| {
+                let (id, change) = line.split_once(' ').expect("commit and change id");
+                (id.to_owned(), change.to_owned())
+            })
+            .unzip();
+        assert!(!ids.contains(&hidden), "{hidden} is visible");
+        let (a, b, c) = (&ids[0], &ids[1], &ids[2]);
+        fixture_command("jj", &checkout, &["bookmark", "create", &a[..7], "-r", b]);
+        fixture_command("jj", &checkout, &["tag", "set", &b[..8], "-r", a]);
+        fixture_command("jj", &checkout, &["bookmark", "create", "main", "-r", a]);
+        let id = |hex: &str| super::JjCommitId::try_from_hex(hex).expect("hex commit id");
+        set_bookmarks(
+            &checkout,
+            [(
+                c[..9].to_owned(),
+                super::RefTarget::from_legacy_form([], [id(a), id(b)]),
+            )],
+        );
+        HexNames {
+            repo: super::Repo::open(&checkout).expect("open fixture"),
+            ids,
+            changes,
+            hidden,
+            repeated,
+            _environment: environment,
+            _directory: directory,
+        }
+    }
+
+    #[test]
+    fn a_hex_revision_resolves_as_jj_lib_resolves_it() {
+        let _lock = environment_lock();
+        let fixture = hex_names_fixture();
+        let HexNames {
+            repo,
+            ids,
+            changes,
+            hidden,
+            repeated,
+            ..
+        } = fixture;
+        let (a, b, c) = (&ids[0], &ids[1], &ids[2]);
+        assert_eq!(
+            repo.resolve_commit(&a[..7]).expect("bookmark"),
+            CommitId::new(b.as_str())
+        );
+        assert_eq!(
+            repo.resolve_commit(&b[..8]).expect("tag"),
+            CommitId::new(a.as_str())
+        );
+        match repo.resolve_commit(&c[..9]) {
+            Err(JjError::Revision { detail, .. }) => {
+                assert_eq!(detail, format!("Name `{}` is conflicted", &c[..9]));
+            }
+            other => panic!("{}: {other:?}", &c[..9]),
+        }
+
+        let absent = "fedcba9876543210fedcba9876543210fedcba98";
+        let mut symbols = vec![
+            String::new(),
+            "main".to_owned(),
+            a[..7].to_owned(),
+            b[..8].to_owned(),
+            c[..9].to_owned(),
+            absent.to_owned(),
+            absent[..12].to_owned(),
+            absent.to_uppercase(),
+            absent[..12].to_uppercase(),
+            format!("{a}0"),
+        ];
+        for commit in ids.iter().chain([&hidden]) {
+            symbols.extend([
+                commit.clone(),
+                commit[..7].to_owned(),
+                commit.to_uppercase(),
+            ]);
+        }
+        symbols.extend(changes);
+        let digits = "0123456789abcdef";
+        for first in digits.chars() {
+            let one = first.to_string();
+            symbols.extend([one.to_uppercase(), one]);
+            for second in digits.chars() {
+                let two = format!("{first}{second}");
+                symbols.extend([two.to_uppercase(), two]);
+            }
+        }
+        assert!(symbols.contains(&repeated.to_uppercase()));
+        let (mut ambiguous_upper_case, mut absent_symbols) = (0, 0);
+        for symbol in &symbols {
+            let expected = resolver_reading(&repo, symbol);
+            match &expected {
+                Err(super::RevsetResolutionError::AmbiguousCommitIdPrefix(_))
+                    if symbol.chars().any(|digit| digit.is_ascii_uppercase()) =>
+                {
+                    ambiguous_upper_case += 1;
+                }
+                Err(super::RevsetResolutionError::NoSuchRevision { .. }) => absent_symbols += 1,
+                _ => {}
+            }
+            assert_eq!(
+                repo.symbol_id(symbol).map_err(|error| error.to_string()),
+                expected.map_err(|error| error.to_string()),
+                "{symbol:?}"
+            );
+        }
+        assert!(
+            ambiguous_upper_case > 0,
+            "no upper-case symbol is ambiguous"
+        );
+        assert!(absent_symbols > 0, "every symbol names a commit");
+
+        // A hidden commit the index holds resolves, and the commit a reading
+        // conceals does not, by its full id or a prefix.
+        let held = CommitId::new(hidden.as_str());
+        assert_eq!(repo.resolve_commit(&hidden).expect("hidden commit"), held);
+        let concealing = repo.concealing(&held).expect("conceal the hidden commit");
+        for symbol in [hidden.as_str(), &hidden[..12]] {
+            match concealing.resolve_commit(symbol) {
+                Err(JjError::Revision { detail, .. }) => assert_eq!(
+                    detail,
+                    "this reading takes it for a commit the repository does not hold"
+                ),
+                other => panic!("{symbol}: {other:?}"),
+            }
+        }
     }
 
     /// Run one fetch through its normal command layer with fake `git` and `jj`
