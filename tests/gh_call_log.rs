@@ -422,10 +422,12 @@ fn a_call_whose_process_group_gets_sigterm_records_itself_and_dies_by_it() {
     // a call knives waits on with no poll, so it sees gh end at once.
     let scratch = tempfile::tempdir().expect("scratch");
     let log = scratch.path().join("calls");
+    // `gh api rate_limit` names no owner, so in an agent session knives would
+    // refuse it before gh starts; this call names one.
     let mut child = start_watch(
         scratch.path(),
         &log,
-        &["api", "rate_limit"],
+        &["api", "repos/acme/widgets"],
         Launch::OwnGroup,
     );
 
@@ -483,7 +485,7 @@ fn a_log_path_that_is_no_regular_file_changes_nothing_and_holds_nothing() {
     // When: knives runs a call, with a bound on how long it may take.
     let mut child = knives_gh_command(
         scratch.path(),
-        &["api", "rate_limit"],
+        &["api", "repos/acme/widgets"],
         &[("KNIVES_GH_CALL_LOG_DIR", &log)],
         &[("OMP_SESSION_ID", SESSION)],
     )
@@ -1814,7 +1816,7 @@ fn explicit_authorization_takes_precedence_over_environment_authentication() {
 }
 
 #[test]
-fn an_explicitly_empty_gh_token_preserves_the_configuration_fallback() {
+fn an_explicitly_empty_gh_token_in_an_agent_session_is_routed_as_if_unset() {
     let scratch = tempfile::tempdir().expect("scratch");
     let log = scratch.path().join("calls");
     let mut command = knives_gh_command(
@@ -1824,6 +1826,8 @@ fn an_explicitly_empty_gh_token_preserves_the_configuration_fallback() {
         &[("OMP_SESSION_ID", SESSION), ("GH_TOKEN", "")],
     );
     command.env_remove("GITHUB_TOKEN");
+    // gh reads an empty GH_TOKEN as unset and would send the agent config's
+    // placeholder login, so in an agent session knives routes the call.
     assert_eq!(
         command.output().expect("run knives gh").status.code(),
         Some(7)
@@ -1831,11 +1835,9 @@ fn an_explicitly_empty_gh_token_preserves_the_configuration_fallback() {
     let found = records(&log);
     assert_eq!(found.len(), 1);
     let (_, receipt) = &found[0];
-    assert_eq!(
-        receipt["token_source"], "gh_config",
-        "empty GH_TOKEN must bypass App routing"
-    );
-    assert!(receipt["profile"].is_null());
+    assert_eq!(receipt["profile"], "agent");
+    assert_eq!(receipt["owner"], "acme");
+    assert_eq!(receipt["token"], "installation");
 }
 
 #[test]
