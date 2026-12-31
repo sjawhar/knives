@@ -152,7 +152,8 @@ Every write a command records is published this way: a cut, a `cut --at`
 record, a fixed branch's record of its publish remote's commit, `include`,
 `drop`, `advance`, `rebase` and the drop of landed members after it, and
 `adopt`; a withdrawal names no new commit and publishes nothing.
-A remote that already holds the ref at that commit is a success. A failed ref
+A remote that already holds the ref at that commit is a success, also where
+another writer's push of the same write reached it first. A failed ref
 write or a refused push records nothing: the error names the commit, the
 remote, the ref and git's answer, and every bookmark is where it was before the
 command, as the commit is published before its bookmark moves, so the same
