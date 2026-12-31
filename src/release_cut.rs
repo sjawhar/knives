@@ -2505,16 +2505,17 @@ struct OldChainEnds {
 ///
 /// A parent counts only where it is no earlier write `writes` already holds,
 /// no commit the upstream `trunk` holds, and holds the branch's newest
-/// recorded write other than as that write itself: it descends from it, is
-/// the same change, or descends from a standing rewrite of it, such as a
-/// copy re-signed before its first push
-/// ([`knives::release_model::published_holds`]), or it holds it apart from
-/// the trunk ([`holds_apart_from_trunk`]), which a release made on a rewrite
-/// of that write in another clone does, a commit of its change whose
-/// rewrite this clone never recorded. That is a release of the old chain
-/// made on it and never recorded, or a branch stacked on it, and only a
-/// `record: published` note of `name` that names it by its full id tells
-/// the two apart ([`release::PublishedNotes::note_names_in_full`]). A tag
+/// recorded write other than as that write itself, by way of a commit that
+/// stands for it ([`versions_of`]): it descends from it, is the same change,
+/// or descends from a standing rewrite of it, such as a copy re-signed
+/// before its first push, or from a rewrite of it that another clone made,
+/// whose operation this clone never recorded ([`holds_a_version`]). A commit
+/// the write replaced with another tree, such as the cut an `adopt`
+/// rewrote, stands for nothing: it lacks the write's fix. Such a parent is
+/// a release of the old chain made on the write and never recorded, or a
+/// branch stacked on it, and only a `record: published` note of `name` that
+/// names it by its full id tells the two apart
+/// ([`release::PublishedNotes::note_names_in_full`]). A tag
 /// does not: it is read in this clone, any clone may set one, and it names
 /// no branch, so a tag on a branch stacked on the release would take that
 /// branch out of the member audit. Nor does a prefix of its id, which may
@@ -2539,12 +2540,13 @@ fn old_chain_ends(
         return Ok(found);
     };
     let notes = release::PublishedNotes::read(ledger, name);
+    let versions = versions_of(opened, &last)?;
     for parent in opened.parent_commits(release.as_str())? {
         if writes.contains(&parent) || parent == last || opened.is_ancestor(&parent, trunk)? {
             continue;
         }
-        let apart = holds_apart_from_trunk(opened, &last, (&parent, trunk))?;
-        if !apart && !knives::release_model::published_holds(opened, &last, &parent)? {
+        let apart = opened.reaches_apart_from(&parent, &versions, trunk)?;
+        if !apart && !holds_a_version(opened, (&last, &versions), &parent)? {
             continue;
         }
         if notes.note_names_in_full(&parent) {
@@ -2556,26 +2558,50 @@ fn old_chain_ends(
     Ok(found)
 }
 
-/// Whether `parent` holds `last`, the branch's newest recorded write, apart
-/// from the upstream `trunk`: along a path that holds no commit the trunk
-/// holds before it reaches `last`, a commit of `last`'s change, or a
-/// standing rewrite of `last` ([`knives::jj::Repo::reaches_apart_from`]).
-/// So a release of the old chain made on `last` holds it apart from the
-/// trunk whether or not it merged the trunk too, and so does every commit
-/// when the trunk does not hold `last`; a branch made on a trunk that
-/// merged the release holds it only through the trunk.
-fn holds_apart_from_trunk(
-    opened: &knives::jj::Repo,
-    last: &CommitId,
-    (parent, trunk): (&CommitId, &CommitId),
-) -> anyhow::Result<bool> {
-    let mut targets = vec![last.clone()];
-    for commit in copies_of(opened, last)? {
-        if !targets.contains(&commit) {
-            targets.push(commit);
+/// `last`, the branch's newest recorded write, and each commit that stands
+/// for it here: each copy of it ([`copies_of`]), a commit of its change or a
+/// standing rewrite of it, other than one that `last` replaced with another
+/// tree ([`knives::jj::Repo::replaced_by`]), such as the cut or the fix by
+/// hand that an `adopt` rewrote into `last`, which lacks the fix. A rewrite
+/// another clone made of `last`, whose operation this repository never
+/// recorded, stands for it.
+///
+/// A parent holds `last` apart from the upstream `trunk` where it reaches
+/// one of these along a path that holds no commit the trunk holds before
+/// it ([`knives::jj::Repo::reaches_apart_from`]). So a release of the old
+/// chain made on `last` holds it apart from the trunk whether or not it
+/// merged the trunk too, and so does every commit when the trunk does not
+/// hold `last`; a branch made on a trunk that merged the release holds it
+/// only through the trunk, and so does one that also merges a commit
+/// `last` replaced.
+fn versions_of(opened: &knives::jj::Repo, last: &CommitId) -> anyhow::Result<Vec<CommitId>> {
+    let mut versions = vec![last.clone()];
+    for copy in copies_of(opened, last)? {
+        if !opened.replaced_by(&copy, last)? {
+            versions.push(copy);
         }
     }
-    Ok(opened.reaches_apart_from(parent, &targets, trunk)?)
+    Ok(versions)
+}
+
+/// Whether `parent` holds `last`, the branch's newest recorded write, by
+/// way of `versions`, the commits that stand for it ([`versions_of`]): it
+/// is one of them or descends from one, or it is a commit of `last`'s
+/// change that `last` did not replace with another tree.
+fn holds_a_version(
+    opened: &knives::jj::Repo,
+    (last, versions): (&CommitId, &[CommitId]),
+    parent: &CommitId,
+) -> anyhow::Result<bool> {
+    for version in versions {
+        if version == parent || opened.is_ancestor(version, parent)? {
+            return Ok(true);
+        }
+    }
+    Ok(
+        opened.change_id_of(parent.as_str())? == opened.change_id_of(last.as_str())?
+            && !opened.replaced_by(parent, last)?,
+    )
 }
 
 /// The visible commits of `commit`'s change and its standing rewrites

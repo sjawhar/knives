@@ -4009,6 +4009,24 @@ impl Repo {
         Ok(standing)
     }
 
+    /// Whether `newer` replaced `older` with another tree: the operation log
+    /// lists `older` among `newer`'s predecessors, transitively
+    /// ([`is_predecessor`]), and the two trees differ. That is a commit an
+    /// `adopt`, or a fix by hand that it adopted, rewrote into `newer`: it
+    /// lacks the fix. A copy that only changed its metadata keeps the tree,
+    /// so it is no such commit, and nor is a rewrite another clone made,
+    /// whose operation this repository never recorded.
+    pub fn replaced_by(&self, older: &CommitId, newer: &CommitId) -> Result<bool, JjError> {
+        let (older, newer) = (self.commit(older.as_str())?, self.commit(newer.as_str())?);
+        if older.id() == newer.id() || older.tree_ids() == newer.tree_ids() {
+            return Ok(false);
+        }
+        is_predecessor(&self.repo, older.id(), newer.id()).map_err(|detail| JjError::Revision {
+            revision: newer.id().to_string(),
+            detail,
+        })
+    }
+
     /// The visible commits whose change id begins with `change`, the
     /// 12-character prefix a ledger event records (`ids::short_id`).
     ///
