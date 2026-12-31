@@ -360,6 +360,9 @@ mod published_note_tests {
         }
         for unstated in [
             "record: published? no, this commit was only a candidate",
+            "record: published?no, this commit was only a candidate",
+            "record: published?No, only a candidate",
+            "record: published ?no",
             "record: published ? No, this was only a candidate",
             "record: published v1.0.0? No, this was only a candidate",
             "record: published- ? No, this was only a candidate",

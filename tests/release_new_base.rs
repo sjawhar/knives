@@ -1819,12 +1819,14 @@ fn a_new_base_record_reads_a_branch_merging_an_edit_an_adopt_replaced_as_a_membe
     assert_reads_a_branch_merging_a_replaced_commit_as_a_member(Replaced::AnEditNoEventRecords);
 }
 
-#[test]
-fn a_new_base_record_reads_a_noted_release_on_the_cut_an_adopt_replaced_as_no_end() {
-    // Given: the lab where W1, published by hand on W0, the cut the adopt
-    // replaced, is named by a full-id note; W1 lacks L's fixes; the release
-    // merges W1 and `feat/line`, on the new trunk.
-    let (lab, home, _, w0) = adopted_lab(Replaced::TheRecordedCut);
+/// [`adopted_lab`] where W1, published by hand on W0, the cut the adopt
+/// replaced, is named by a full-id note; W1 lacks L's fixes; the release
+/// merges W1 and `feat/line`, on the new trunk; and `keep-l`, a branch at L
+/// pushed to origin, keeps L in every clone of origin. The lab and its home.
+fn noted_release_on_the_replaced_cut() -> (Lab, tempfile::TempDir) {
+    let (lab, home, last, w0) = adopted_lab(Replaced::TheRecordedCut);
+    lab.jj_work(["bookmark", "create", "keep-l", "-r", last.as_str()]);
+    lab.push_branch("keep-l");
     lab.jj_work(["new", "-r", w0.as_str(), "-m", "integration, on W0"]);
     std::fs::write(lab.work_path().join("tail.txt"), "tail one\n").expect("write tail.txt");
     lab.jj_work([
@@ -1841,23 +1843,71 @@ fn a_new_base_record_reads_a_noted_release_on_the_cut_an_adopt_replaced_as_no_en
     commit_on(&lab, "feat/line", "main@upstream", "line.txt");
     compose(&lab, &[w1.as_str(), "feat/line"], |_| {});
     publish(&lab);
+    (lab, home)
+}
+
+/// What a record on a new base over [`noted_release_on_the_replaced_cut`]
+/// does, `before` the entries it found: W1 holds no version of L that has
+/// its fixes, so it is no end of the old chain: it is read as a member, and
+/// the release then merges no earlier write to read it against, so it is
+/// refused; nothing is written.
+fn assert_refused_with_no_end(
+    refused: &std::process::Output,
+    home: &tempfile::TempDir,
+    (before, context): (usize, &str),
+) {
+    let said = both(refused);
+    let out = format!("{said}{context}");
+    assert_eq!(refused.status.code(), Some(3), "{out}");
+    assert!(
+        said.contains("is an earlier recorded write of integration, or a release of it published"),
+        "{out}"
+    );
+    assert!(!said.contains("the old chain ends at"), "{out}");
+    assert_eq!(entries(home).len(), before, "{out}");
+}
+
+#[test]
+fn a_new_base_record_reads_a_noted_release_on_the_cut_an_adopt_replaced_as_no_end() {
+    // Given: [`noted_release_on_the_replaced_cut`], in the work checkout,
+    // where the adopt ran.
+    let (lab, home) = noted_release_on_the_replaced_cut();
     let before = entries(&home).len();
 
     // When: the cut runs with `--new-base`.
     let refused = cut_on_a_new_base(&lab, &home);
 
-    // Then: W1 holds no version of L that has its fixes, so it is no end of
-    // the old chain: it is read as a member, and the release then merges no
-    // earlier write to read it against, so it is refused; nothing is
-    // written.
-    let out = both(&refused);
-    assert_eq!(refused.status.code(), Some(3), "{out}");
-    assert!(
-        out.contains("is an earlier recorded write of integration, or a release of it published"),
-        "{out}"
+    // Then: it is refused, naming no end; nothing is written.
+    assert_refused_with_no_end(&refused, &home, (before, ""));
+}
+
+#[test]
+fn a_new_base_record_reads_a_noted_release_on_the_cut_an_adopt_replaced_as_no_end_in_another_clone()
+{
+    // Given: [`noted_release_on_the_replaced_cut`], and a clone of origin
+    // with its own object store, made after it and synced with the same
+    // home: no operation of this clone replaced W0 with L, but the ledger
+    // records both as writes of `integration`, of one change.
+    let (lab, home) = noted_release_on_the_replaced_cut();
+    let before = entries(&home).len();
+    let clone = lab::own_store_clone(&lab, "fresh");
+    lab::jj_in(&clone, &["bookmark", "track", "integration@origin"]);
+    let synced = lab::knives_sync(&lab, &home, &clone);
+
+    // When: the cut runs with `--new-base` in that clone.
+    let mut command = lab::release_command(
+        &lab,
+        &home,
+        lab::ReleaseOutput::Text,
+        &["cut", "--new-base", WHY, "--new-base-proof", PROOF],
     );
-    assert!(!out.contains("the old chain ends at"), "{out}");
-    assert_eq!(entries(&home).len(), before, "{out}");
+    command.current_dir(&clone);
+    let refused = command.output().expect("run knives in the fresh clone");
+
+    // Then: it is refused as in the clone where the adopt ran, naming no
+    // end; nothing is written.
+    let synced = format!("\nthe clone's sync: {}", both(&synced));
+    assert_refused_with_no_end(&refused, &home, (before, &synced));
 }
 
 /// W0, the first cut of `feat/alpha`, published; upstream moves on and
