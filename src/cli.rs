@@ -1148,14 +1148,45 @@ pub enum ReleaseAction {
         /// on the old base is named and refused, and so is a member that
         /// the upstream trunk already holds, which stands where the trunk
         /// stands and of which this repository reads no line of its own.
-        /// A release that merges no earlier recorded write of the branch
-        /// is refused too: without the record it leaves, there is nothing
-        /// to read it against. A carrier is no member, so a release whose
-        /// own members all stand on the new base, merged onto the old
-        /// record, passes: knives cannot tell that from a line rebuilt on
-        /// the new base, and the reason and the proof link stand in the
-        /// record for whoever reads it. It records the publish remote's
-        /// commit of the branch, so push the release first.
+        /// A release that merges no earlier write of the branch is refused
+        /// too: without the write it leaves, there is nothing to read it
+        /// against. That write is an earlier recorded write, or a release
+        /// of the old chain published after the newest one that no event
+        /// records: a parent that holds the newest recorded write (a
+        /// descendant, the same change, a descendant of a standing rewrite
+        /// of it, or a descendant of a commit of its change apart from the
+        /// upstream trunk, as a release made on a rewrite of it in another
+        /// clone is, but never by way of a commit that write replaced with
+        /// another tree, such as the cut an `adopt` rewrote, which lacks the
+        /// adopt's fix: a recorded write in every clone, and a fix by hand
+        /// no event records in the clone whose operations replaced it), that
+        /// the upstream trunk does not hold, and that a
+        /// `record: published` note of the branch names by its full commit
+        /// id (`knives notch <branch> -m "record: published ..." --evidence
+        /// <full commit id>`). A tag is not enough: it names no branch. Nor
+        /// is a prefix of the id, which may name another commit, or a note
+        /// whose word after `record:` is not `published`, or one that asks
+        /// a question (`record: published?`, `record: published?no`,
+        /// `record: published ? no` and `record: published v1? no` state
+        /// nothing). The
+        /// record reads such a parent as the old chain's end, a carrier and
+        /// no member, and names it, so no release published after the last
+        /// record needs a record of its own first. Where the release merges
+        /// other earlier writes too, the drift is read from the end that
+        /// holds every one of them: each is a Git ancestor of that end, or
+        /// a rewrite of it that changed only its metadata is. Where no end
+        /// holds them all, the record is refused, naming the ends and the
+        /// earlier writes. A parent that holds the newest recorded write
+        /// apart from the upstream trunk's history and that no such note
+        /// names is refused, naming it; one that holds it only through the
+        /// trunk's history, as a branch made on a trunk that merged the
+        /// release does, is a member, as on every cut. A
+        /// carrier is no member, so a release whose own members all stand
+        /// on the new base, merged onto the old record, passes: knives
+        /// cannot tell that from a line rebuilt on the new base, and the
+        /// reason and the proof link stand in the record for whoever reads
+        /// it. It records the publish remote's commit of the branch, so
+        /// push the release first.
         ///
         /// What stays: the refusals above, and every refusal that reads the
         /// release's own members (a line of one of them that the release
@@ -1170,7 +1201,9 @@ pub enum ReleaseAction {
         /// The event says `; starts a new upstream base at <commit>; why
         /// the new base: <REASON>; proof of the earlier changes: <LINK>;
         /// the old chain's last record is <name> <commit>, which stood on
-        /// <commit>`. The old chain's entries are left as they are.
+        /// <commit>`, then `; the old chain ends at <commit>, which no event
+        /// records` where the release merges such an end. The old chain's
+        /// entries are left as they are.
         #[arg(
             long,
             value_name = "REASON",
