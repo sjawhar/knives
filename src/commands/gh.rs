@@ -99,8 +99,18 @@ pub fn run(args: &[String]) -> anyhow::Result<std::convert::Infallible> {
         );
         std::process::exit(126);
     }
-    let call = call_log::Call::start(args);
-    let outcome = run_gh(args, &call);
+    // knives reads gh's built-in alias as the command it runs; gh gets the
+    // caller's own words.
+    let read = as_gh_reads(args);
+    let call = call_log::Call::start(&read);
+    // A refusal of the arguments themselves comes before gh is looked up.
+    let outcome = argument_refusal(&read).map_or_else(
+        || run_gh(&read, args, &call),
+        |refusal| {
+            eprintln!("knives gh: {refusal}");
+            Ok(1)
+        },
+    );
     // An error goes back to main, which prints it and exits with Incomplete.
     let code = outcome.as_ref().map_or_else(
         |_| i32::from(crate::cli::Exit::Incomplete.code()),
@@ -110,54 +120,68 @@ pub fn run(args: &[String]) -> anyhow::Result<std::convert::Infallible> {
     std::process::exit(outcome?);
 }
 
+/// The words knives reads a call as: the caller's own, except that a call
+/// whose first word is `co` reads as `pr checkout` and the words after it.
+/// gh 2.98 writes the alias `co: pr checkout` into a fresh config
+/// (`internal/config/config.go`), so an agent's gh has it. knives expands no
+/// other alias: gh expands one after knives has read the call.
+fn as_gh_reads(args: &[String]) -> std::borrow::Cow<'_, [String]> {
+    match args.split_first() {
+        Some((first, rest)) if first == "co" => std::borrow::Cow::Owned(
+            ["pr", "checkout"]
+                .into_iter()
+                .map(str::to_owned)
+                .chain(rest.iter().cloned())
+                .collect(),
+        ),
+        _ => std::borrow::Cow::Borrowed(args),
+    }
+}
+
 /// [`run`]'s call once it is knives' own: gh's exit code, or knives' own
-/// refusal's.
-fn run_gh(args: &[String], call: &call_log::Call) -> anyhow::Result<i32> {
+/// refusal's. knives reads `args` ([`as_gh_reads`]), and gh runs `words`,
+/// the caller's own.
+fn run_gh(args: &[String], words: &[String], call: &call_log::Call) -> anyhow::Result<i32> {
     let Ok(real_gh) = real_gh() else {
         eprintln!("knives gh: real gh not found");
         return Ok(127);
     };
     let mut gh = Command::new(real_gh);
     if is_auth_command(args) {
-        // Verbatim, and before the PR scanner: `gh auth token --hostname pr --user view`
-        // would otherwise read as `gh pr view` and die on a bookmark it never needed.
-        gh.args(args);
-        return Ok(gh_exit_code(&mut gh, None, None));
+        return Ok(run_auth(&mut gh, words));
     }
     let cwd = std::env::current_dir()?;
     // The target a watching call re-mints for when it outlives its token; only a
     // token knives minted can be renewed, never an inherited GH_TOKEN.
     let mut checkout_guess = None;
-    let renew = if routes_by_app_token(args, &cwd) {
-        match routed_token(args, &cwd) {
-            Err(code) => return Ok(code),
-            Ok(None) => None,
-            Ok(Some(routed)) => {
-                call.minted(
-                    &routed.minted.profile,
-                    credential_path(&routed.target).and_then(|path| path.split('/').next()),
-                    &routed.minted.token,
-                );
-                gh.env("GH_TOKEN", routed.minted.token);
-                if routed.checkout_guess {
-                    checkout_guess = Some(routed.target.clone());
-                }
-                restarts_on_fresh_token(args).then_some(routed.target)
+    let renew = match routed_token(args, &cwd) {
+        Err(code) => return Ok(code),
+        Ok(None) => None,
+        Ok(Some(routed)) => {
+            call.minted(
+                &routed.minted.profile,
+                credential_path(&routed.target).and_then(|path| path.split('/').next()),
+                &routed.minted.token,
+            );
+            gh.env("GH_TOKEN", routed.minted.token);
+            if routed.checkout_guess {
+                checkout_guess = Some(routed.target.clone());
             }
+            restarts_on_fresh_token(args).then_some(routed.target)
         }
-    } else {
-        None
     };
     let renew = renew.as_deref();
     let capture = call.records().then(|| api_capture(args)).flatten();
     if call.trace(capture.is_some()) == debug_trace::Mode::Strip {
         gh.env("GH_DEBUG", "api");
     }
-    let Some((subcommand, _)) = capture.is_none().then(|| pr_subcommand(args)).flatten() else {
+    // The jj bookmark compensation reads gh's own words: a `gh co` call
+    // gets none, as before.
+    let Some((subcommand, _)) = capture.is_none().then(|| pr_subcommand(words)).flatten() else {
         if matches!(capture, Some(ApiCapture::AddInclude)) {
-            gh.args(["api", "--include"]).args(args.iter().skip(1));
+            gh.args(["api", "--include"]).args(words.iter().skip(1));
         } else {
-            gh.args(args);
+            gh.args(words);
         }
         return Ok(match checkout_guess {
             Some(target) => {
@@ -177,33 +201,33 @@ fn run_gh(args: &[String], call: &call_log::Call) -> anyhow::Result<i32> {
         .status()
         .is_ok_and(|status| status.success());
     if !in_jj_repo {
-        gh.args(args);
+        gh.args(words);
         return Ok(gh_exit_code(&mut gh, renew, Some(call)));
     }
 
     let bookmark = current_bookmark(&cwd);
     let arguments = match subcommand.as_str() {
-        "create" if !has_head_flag(args) => {
+        "create" if !has_head_flag(words) => {
             let Some(bookmark) = bookmark.as_deref() else {
                 return Ok(no_bookmark());
             };
-            let mut arguments = args.to_vec();
+            let mut arguments = words.to_vec();
             // Before a `--` terminator: after it gh reads every word as a positional.
-            let end = before_terminator(args).len();
+            let end = before_terminator(words).len();
             arguments.insert(end, bookmark.to_owned());
             arguments.insert(end, "--head".to_owned());
             arguments
         }
         "view" | "checks" | "diff" | "merge" | "checkout" | "edit" | "comment" | "ready"
         | "review" | "update-branch"
-            if !has_positional_target(&subcommand, args) =>
+            if !has_positional_target(&subcommand, words) =>
         {
             let Some(bookmark) = bookmark.as_deref() else {
                 return Ok(no_bookmark());
             };
-            inject_positional(args, &subcommand, bookmark)
+            inject_positional(words, &subcommand, bookmark)
         }
-        _ => args.to_vec(),
+        _ => words.to_vec(),
     };
     let wrapper = tempfile::tempdir()?;
     std::fs::set_permissions(wrapper.path(), std::fs::Permissions::from_mode(0o700))?;
@@ -226,6 +250,20 @@ fn run_gh(args: &[String], call: &call_log::Call) -> anyhow::Result<i32> {
         bookmark.as_deref().unwrap_or(DETACHED_BOOKMARK),
     );
     Ok(gh_exit_code(&mut gh, renew, Some(call)))
+}
+
+/// A `gh auth` call: gh's exit code, or the refusal of one that would reach
+/// GitHub with no token where the session requires one ([`without_app_token`]).
+/// It runs verbatim, and before the PR scanner: `gh auth token --hostname pr
+/// --user view` would otherwise read as `gh pr view` and die on a bookmark it
+/// never needed.
+fn run_auth(gh: &mut Command, args: &[String]) -> i32 {
+    let cwd = std::env::current_dir().ok();
+    if let Err(code) = without_app_token(NoAppToken::Auth, args, cwd.as_deref()) {
+        return code;
+    }
+    gh.args(args);
+    gh_exit_code(gh, None, None)
 }
 
 /// A routed call's minted App token and the target it was minted for.
@@ -256,19 +294,40 @@ fn routes_by_app_token(args: &[String], cwd: &Path) -> bool {
 }
 
 /// The App token this call runs with and the target it was minted for, or None
-/// to leave gh on its own auth. Err carries the exit code when the checkout's
-/// git cannot be read or the helper refuses, or when nothing routes an agent
-/// session's call that gh would send with its config's token
-/// ([`runs_on_agent_placeholder`]): gh does not run.
+/// to leave gh on its own auth ([`without_app_token`]): a `GH_TOKEN` the
+/// caller set is the caller's choice, so knives routes nothing then, except
+/// an empty one in an agent session ([`routes_by_app_token`]). Err carries
+/// the exit code when the checkout's git cannot be read, the helper refuses,
+/// or [`without_app_token`] refuses a call that would reach GitHub with no
+/// token: gh does not run.
 ///
-/// Three values here come from outside this process and reach the terminal
-/// escaped: what git said when the checkout's remotes could not be read
-/// (several lines when git wraps its advice, so [`problem_human_text`]), and
-/// the directory this call runs in and the target no token routes
-/// ([`inline_human_text`]). The remedy is this module's own `&'static str`,
-/// chosen by gh's subcommand, and the refusal around it is this module's
-/// sentences.
+/// What git said when the checkout's remotes could not be read comes from
+/// outside this process and reaches the terminal escaped (several lines when
+/// git wraps its advice, so [`problem_human_text`]).
 fn routed_token(args: &[String], cwd: &Path) -> Result<Option<Routed>, i32> {
+    // A call gh answers without GitHub needs no token: knives asks no helper.
+    if no_target_remedy(args).is_none() {
+        return Ok(None);
+    }
+    if !routes_by_app_token(args, cwd) {
+        without_app_token(NoAppToken::CallerToken, args, Some(cwd))?;
+        return Ok(None);
+    }
+    // gh sends the GH_TOKEN knives exports only to a GitHub host as written,
+    // and only with no Authorization header or URL user of the caller's; and
+    // an App token is for github.com alone. So knives mints none for a call
+    // gh sends anywhere else. In an agent session that does not require a
+    // token, such a call routes as any other, as it did before: knives
+    // refuses it when no helper answers ([`without_app_token`]).
+    let elsewhere = (!receipt_auth::Auth::for_args(args, Some(cwd)).reads_gh_token())
+        .then_some(NoAppToken::OtherHost)
+        .or_else(|| (!reaches_github_api(args, cwd)).then_some(NoAppToken::NotGitHub));
+    if let Some(why) = elsewhere
+        && (token_required() || !call_log::agent_context())
+    {
+        without_app_token(why, args, Some(cwd))?;
+        return Ok(None);
+    }
     let resolved = match resolve_target_url(args, cwd) {
         Ok(resolved) => resolved,
         Err(error) => {
@@ -283,32 +342,11 @@ fn routed_token(args: &[String], cwd: &Path) -> Result<Option<Routed>, i32> {
     let target = match resolved {
         Some(Named::Target(target)) => target,
         Some(Named::Refused) => {
-            const WHY: &str = "knives gh: the target's owner is no GitHub login, so no App token routes this call;";
-            if runs_on_agent_placeholder(args, cwd) {
-                eprintln!(
-                    "{WHY} name the repository as <owner>/<repo>, where <owner> is a GitHub login. {AGENT_NO_LOGIN}"
-                );
-                return Err(1);
-            }
-            eprintln!("{WHY} gh runs on its own auth.");
+            without_app_token(NoAppToken::NotALogin, args, Some(cwd))?;
             return Ok(None);
         }
         None => {
-            if let Some(remedy) = no_target_remedy(args) {
-                let why = format!(
-                    "knives gh: no target repository (no -R/--repo flag, no <owner>/<repo> argument, no owner in the api path, and no GitHub remote in {}); {remedy}",
-                    inline_human_text(&cwd.display().to_string())
-                );
-                if runs_on_agent_placeholder(args, cwd) {
-                    eprintln!("{why} {AGENT_NO_LOGIN}");
-                    return Err(1);
-                }
-                if call_log::agent_context() {
-                    eprintln!("{why}");
-                } else {
-                    eprintln!("{why} Setting GH_TOKEN bypasses App routing.");
-                }
-            }
+            without_app_token(NoAppToken::NoTarget, args, Some(cwd))?;
             return Ok(None);
         }
     };
@@ -319,15 +357,47 @@ fn routed_token(args: &[String], cwd: &Path) -> Result<Option<Routed>, i32> {
             target,
         })),
         Mint::Refused(code) => Err(code),
-        Mint::Unrouted if runs_on_agent_placeholder(args, cwd) => {
-            eprintln!(
-                "knives gh: no App token for {}: git's credential helper for {DEFAULT_HOST} is not gh-app-token, or it answered with no token. {AGENT_NO_LOGIN}",
-                inline_human_text(&target_display(&target))
-            );
-            Err(1)
+        Mint::Unrouted => {
+            without_app_token(NoAppToken::Unrouted(&target), args, Some(cwd))?;
+            Ok(None)
         }
-        Mint::Unrouted => Ok(None),
     }
+}
+
+/// The variable that makes a session require a token for each gh call that
+/// reaches GitHub, when it is set, not empty and not `0`. The agent gh shim
+/// sets it: an agent session has no login of its own for gh to fall back on,
+/// and a call with no token gets GitHub's anonymous answers (a 404 for a
+/// private repository, the anonymous rate limit) instead of a refusal that
+/// says why.
+const REQUIRE_TOKEN_ENV: &str = "KNIVES_GH_REQUIRE_TOKEN";
+
+fn token_required() -> bool {
+    std::env::var_os(REQUIRE_TOKEN_ENV).is_some_and(|value| !value.is_empty() && value != "0")
+}
+
+/// Why a call runs with no App token knives minted.
+#[derive(Debug, Clone, Copy)]
+enum NoAppToken<'a> {
+    /// The caller set `GH_TOKEN`, so knives routes nothing (an empty one
+    /// only outside an agent session: [`routes_by_app_token`]).
+    CallerToken,
+    /// Nothing names the call's repository or owner.
+    NoTarget,
+    /// The target's owner is no GitHub login.
+    NotALogin,
+    /// No credential helper knives can be sure git runs gave a token for
+    /// this target.
+    Unrouted(&'a str),
+    /// A `gh auth` call, which knives passes to gh as it is.
+    Auth,
+    /// gh sends no `GH_TOKEN` with the call: it goes to another host, or it
+    /// carries an Authorization header or URL user of the caller's.
+    OtherHost,
+    /// gh sends the call to a host other than github.com, or the `gh api`
+    /// endpoint is a full URL that is not an https URL of GitHub's API
+    /// hosts ([`reaches_github_api`]).
+    NotGitHub,
 }
 
 /// What an agent session reads when knives refuses a call no App token
@@ -338,21 +408,118 @@ fn routed_token(args: &[String], cwd: &Path) -> Result<Option<Routed>, i32> {
 /// token through the secrets broker.
 const AGENT_NO_LOGIN: &str = "An agent session has no gh login of its own, so knives did not run gh, which would fail (GitHub answers the placeholder login in its config with HTTP 401 Bad credentials). This is not lost access: do not request a broker key or a person's token, and do not set GH_TOKEN.";
 
-/// Whether gh, run with no token knives minted, would fall back to the login
-/// in its own config for an agent session's call. An agent session's gh
-/// config holds a placeholder in place of a person's login, which GitHub
-/// answers with HTTP 401 Bad credentials, and no login for any other host, so
-/// such a call can only fail and is refused before gh runs. A local command
-/// ([`no_target_remedy`]) sends nothing, and a call with a credential of the
-/// caller's (`GITHUB_TOKEN`, an enterprise token, an `Authorization` header of
-/// its own) sends that instead, so both run.
-fn runs_on_agent_placeholder(args: &[String], cwd: &Path) -> bool {
-    call_log::agent_context()
-        && no_target_remedy(args).is_some()
-        && matches!(
-            receipt_auth::Auth::for_args(args, Some(cwd)),
-            receipt_auth::Auth::Config { .. }
+/// Says why a call runs with no App token where that helps the caller, and
+/// returns Ok to run it, or refuses it with Err(1). Only a call that reaches
+/// GitHub ([`no_target_remedy`] names a remedy) is refused, in two cases.
+/// When the session requires a token ([`token_required`]), a call that
+/// carries no token of the caller's
+/// ([`receipt_auth::Auth::carries_caller_token`]) would run with no token at
+/// all. In an agent session ([`call_log::agent_context`]), a call with no
+/// target, a target whose owner is no GitHub login, or a target no helper
+/// answered for, that carries no credential of the caller's, would run on
+/// the placeholder login in the session's gh config, which GitHub answers
+/// with HTTP 401 Bad credentials.
+///
+/// The directory the call runs in and the target no token routes
+/// ([`target_display`]) reach the terminal escaped ([`inline_human_text`]);
+/// every other word is this module's own.
+fn without_app_token(why: NoAppToken<'_>, args: &[String], cwd: Option<&Path>) -> Result<(), i32> {
+    let remedy = no_target_remedy(args);
+    let agent = call_log::agent_context();
+    let required = token_required();
+    let no_target = || {
+        format!(
+            "no target repository (no -R/--repo flag, no <owner>/<repo> argument, no owner in the api path, and no GitHub remote in {})",
+            cwd.map_or_else(
+                || "this directory".to_owned(),
+                |cwd| inline_human_text(&cwd.display().to_string())
+            )
         )
+    };
+    let auth = || receipt_auth::Auth::for_args(args, cwd);
+    let refused = if required {
+        !auth().carries_caller_token()
+    } else {
+        agent
+            && matches!(
+                why,
+                NoAppToken::NoTarget | NoAppToken::NotALogin | NoAppToken::Unrouted(_)
+            )
+            && matches!(auth(), receipt_auth::Auth::Config { .. })
+    };
+    if let Some(remedy) = remedy
+        && refused
+    {
+        let (reason, remedy) = match why {
+            NoAppToken::CallerToken => (
+                "GH_TOKEN is set, so knives mints no App token, and gh reads no token of the caller's for this call".to_owned(),
+                "Unset GH_TOKEN, so that knives routes an App token.",
+            ),
+            NoAppToken::NoTarget => (no_target(), remedy),
+            NoAppToken::NotALogin => (
+                "the target's owner is no GitHub login, so no App token routes this call"
+                    .to_owned(),
+                "name the repository as <owner>/<repo>, where <owner> is a GitHub login.",
+            ),
+            NoAppToken::Unrouted(target) => (
+                format!(
+                    "no App token for {}: git's credential helper for {DEFAULT_HOST} is not gh-app-token (credential.https://{DEFAULT_HOST}/.helper = !gh-app-token <profile> after that key's last reset), or it answered with no token",
+                    inline_human_text(&target_display(target))
+                ),
+                "See Token export in knives' README.",
+            ),
+            NoAppToken::Auth => (
+                "knives mints no App token for gh auth, and no token of the caller's reaches it"
+                    .to_owned(),
+                remedy,
+            ),
+            NoAppToken::OtherHost => (
+                "gh sends no GH_TOKEN with this call, so no App token can reach it: it goes to another host (by --hostname, GH_HOST or a repository's host, or GitHub's API host written with a port or a trailing dot), or it carries an Authorization header or URL user of the caller's that holds no credential".to_owned(),
+                "Write GitHub's API host as gh does, with no port or trailing dot, or pass a credential gh sends to that host.",
+            ),
+            NoAppToken::NotGitHub => (
+                format!(
+                    "knives mints an App token only for a call gh sends to {DEFAULT_HOST}, and for a full URL endpoint only when it is an https URL of api.{DEFAULT_HOST} or uploads.{DEFAULT_HOST}; this call goes elsewhere (by --hostname, GH_HOST, a repository's, selector's or fork source's host, or its URL)"
+                ),
+                "Pass a credential of your own that gh sends to that host, or, for a repository on GitHub, write its endpoint as a path (gh api repos/<owner>/<repo>).",
+            ),
+        };
+        let required = if required {
+            format!(" This session requires a token ({REQUIRE_TOKEN_ENV}), so gh does not run.")
+        } else {
+            String::new()
+        };
+        let agent = if agent {
+            format!(" {AGENT_NO_LOGIN}")
+        } else {
+            String::new()
+        };
+        eprintln!("knives gh: {reason}; {remedy}{required}{agent}");
+        return Err(1);
+    }
+    match why {
+        NoAppToken::NotALogin => eprintln!(
+            "knives gh: the target's owner is no GitHub login, so no App token routes this call; gh runs on its own auth."
+        ),
+        NoAppToken::NoTarget => {
+            if let Some(remedy) = remedy {
+                if agent {
+                    eprintln!("knives gh: {}; {remedy}", no_target());
+                } else {
+                    eprintln!(
+                        "knives gh: {}; {remedy} Setting GH_TOKEN bypasses App routing.",
+                        no_target()
+                    );
+                }
+            }
+        }
+        NoAppToken::CallerToken
+        | NoAppToken::Unrouted(_)
+        | NoAppToken::Auth
+        | NoAppToken::OtherHost
+        | NoAppToken::NotGitHub => {}
+    }
+    Ok(())
 }
 
 /// A target URL as a diagnostic shows it: host and path, without the user
@@ -386,6 +553,218 @@ fn target_display(url: &str) -> String {
     } else {
         FALLBACK.to_owned()
     }
+}
+
+/// knives' refusal of a call whose arguments it does not run, or None: a
+/// gh api call that names a plain http URL ([`names_plain_http_url`]), a
+/// call with a flag before `api` and a word that starts with `http://`
+/// ([`flags_before_api_with_plain_http`]), a call gh sends to
+/// `github.localhost` over plain http ([`receipt_auth::plain_http`]; a call
+/// gh answers without GitHub, [`no_target_remedy`], sends nothing there),
+/// or a call that reaches GitHub while `GH_HOST` or `GH_REPO` names
+/// `github.localhost` ([`environment_names_github_localhost`]) or while
+/// gh's hosts.yml or a remote of the checkout does. Each runs before any
+/// mint, whatever token the caller holds, and names no argument: an
+/// argument can carry a credential.
+fn argument_refusal(args: &[String]) -> Option<String> {
+    if names_plain_http_url(args) || flags_before_api_with_plain_http(args) {
+        return Some(
+            "this gh api call names a plain http:// URL, which gh would send credentials to unencrypted, so gh does not run. Use https:// instead."
+                .to_owned(),
+        );
+    }
+    if no_target_remedy(args).is_some() && receipt_auth::plain_http(args, None) {
+        return Some(
+            "gh would send this call to github.localhost over plain http, credentials included, so gh does not run."
+                .to_owned(),
+        );
+    }
+    if no_target_remedy(args).is_some() && environment_names_github_localhost() {
+        return Some(
+            "GH_HOST or GH_REPO names github.localhost or a subdomain of it, whose API gh reaches over plain http, credentials included, so gh does not run."
+                .to_owned(),
+        );
+    }
+    if no_target_remedy(args).is_some() && receipt_auth::config_names_github_localhost(None) {
+        return Some(
+            "gh's hosts.yml or a git remote of this checkout names github.localhost or a subdomain of it, whose API gh reaches over plain http, credentials included, so gh does not run."
+                .to_owned(),
+        );
+    }
+    None
+}
+
+/// Whether `GH_HOST` or `GH_REPO` names a host of the `github.localhost`
+/// family, in any case: `github.localhost` itself or any subdomain of it.
+/// gh 2.98 reaches that host's API over plain http
+/// (`internal/ghinstance/host.go`), and it normalizes a repository's or
+/// `GH_HOST`'s host in the family to `github.localhost`, so a subdomain
+/// reaches it too. [`receipt_auth::plain_http`] follows the hosts knives
+/// reads from the arguments (`--hostname`, a repository's or selector's
+/// host, a fork's source). An argument word that holds the name as text,
+/// such as a search term or a template, names no host, and gh sends such a
+/// call to GitHub over https.
+fn environment_names_github_localhost() -> bool {
+    ["GH_HOST", "GH_REPO"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .any(|value| text_names_github_localhost(&value))
+}
+
+/// Whether `text` names a host of the `github.localhost` family, in any
+/// case.
+pub(super) fn text_names_github_localhost(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower
+        .match_indices("github.localhost")
+        .any(|(at, _)| host_starts_at(&lower, at))
+}
+
+/// Whether a host name, or a label of one, may start at byte `at` of
+/// `word`: at its start, after a `.`, or after a character no host name
+/// holds.
+fn host_starts_at(word: &str, at: usize) -> bool {
+    match word.get(..at).unwrap_or_default().chars().next_back() {
+        None | Some('.') => true,
+        Some(other) => !(other.is_ascii_alphanumeric() || other == '-'),
+    }
+}
+
+/// Whether this `gh api` call names a plain `http://` URL. gh 2.98 sends
+/// such a URL as it is, unencrypted: with `GH_TOKEN` to a GitHub host, and
+/// with the caller's enterprise token to any other (measured through a
+/// proxy). Every word gh may take as the endpoint counts, in any case.
+fn names_plain_http_url(args: &[String]) -> bool {
+    api_positionals(args).into_iter().any(|word| {
+        word.get(.."http://".len())
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+    })
+}
+
+/// Whether a flag comes before `api` and any word of the call starts with
+/// `http://`, in any case. gh's command finder skips leading flags, so
+/// `gh -X GET api <url>` runs gh api, whose endpoint knives reads only when
+/// `api` is the first word ([`names_plain_http_url`]).
+fn flags_before_api_with_plain_http(args: &[String]) -> bool {
+    cobra_command_index(args, ROOT_BOOLEANS)
+        .is_some_and(|at| at > 0 && args.get(at).is_some_and(|word| word == "api"))
+        && args.iter().any(|word| {
+            word.get(.."http://".len())
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+        })
+}
+
+/// The words of a `gh api` call that are neither flags nor their values: the
+/// endpoint, and any more, which gh refuses. Each word after `--` is one, and
+/// so is a lone `-` (pflag reads it as a positional).
+fn api_positionals(args: &[String]) -> Vec<&str> {
+    let mut positionals = Vec::new();
+    let Some(("api", rest)) = args
+        .split_first()
+        .map(|(first, rest)| (first.as_str(), rest))
+    else {
+        return positionals;
+    };
+    let mut words = rest.iter();
+    while let Some(word) = words.next() {
+        if word == "--" {
+            positionals.extend(words.map(String::as_str));
+            break;
+        }
+        if word == "-" || !word.starts_with('-') {
+            positionals.push(word.as_str());
+        } else if leaves_value_to_next(API_VALUE_FLAGS, word) {
+            words.next();
+        }
+    }
+    positionals
+}
+
+/// The boolean flags of gh's root command (gh 2.98): `--help`, which every
+/// command inherits, and `--version`.
+const ROOT_BOOLEANS: &[&str] = &["help", "version"];
+
+/// The index of the word cobra's command finder (`stripFlags`) takes as the
+/// command below the one whose boolean long flags are `booleans`, or None
+/// when it finds none (`--` comes first, or a flag takes the last word).
+/// Any other `--flag` written without `=`, and every two-letter `-x`
+/// (gh's commands define no shorthand at that level, so `-h` too), takes
+/// the next word as its value; any other word that starts with `-` is
+/// skipped. So `gh -X GET api <url>` runs `gh api`, and `gh -h api <url>`
+/// runs a command named `<url>`.
+fn cobra_command_index(args: &[String], booleans: &[&str]) -> Option<usize> {
+    let mut index = 0;
+    while let Some(word) = args.get(index) {
+        let takes_next = match word.strip_prefix("--") {
+            Some("") => return None,
+            Some(name) => !name.contains('=') && !booleans.contains(&name),
+            None => word.len() == 2 && word.starts_with('-') && word != "-=",
+        };
+        if takes_next {
+            // cobra stops when no more than one word follows the flag.
+            if args.len() - index <= 2 {
+                return None;
+            }
+            index += 2;
+            continue;
+        }
+        if !word.is_empty() && !word.starts_with('-') {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Whether gh shows help for this call and sends no request: its help flag
+/// ends set. `--help` and `-h` set it, `--help=<bool>` sets or clears it,
+/// and the last before the first `--` wins. A flag word right before a help
+/// flag may take it as its value (`gh issue list -a --help` lists the issues
+/// assigned to `--help`), so a help flag there can clear help but not set
+/// it. A `--` right after a flag word may be that flag's value (`gh api
+/// user -p -- --help=false` sends the request), so gh may read the words
+/// after it as flags: there a help flag can clear help but not set it, and
+/// a second `--` ends the scan for setting help. A `--` may be a flag's
+/// value any number of times (`-p -- -p -- --help=false`), so a word that
+/// clears help counts anywhere, after any `--`, and makes the call no help.
+/// `-h` is a value flag in gh auth (`--hostname`), gh config (`--host`) and
+/// gh repo create|edit (`--homepage`), so in those groups only a last `-h`
+/// sets help: with no value, it is help or an error.
+fn asks_for_help(args: &[String]) -> bool {
+    let h_may_take_value = matches!(
+        args.first().map(String::as_str),
+        Some("auth" | "config" | "repo")
+    );
+    let is_true = |value: &str| matches!(value, "1" | "t" | "T" | "true" | "TRUE" | "True");
+    let mut help = false;
+    let mut previous: Option<&str> = None;
+    let mut may_set = true;
+    let takes_previous = |previous: Option<&str>| {
+        previous.is_some_and(|previous| previous.starts_with('-') && !previous.contains('='))
+    };
+    for (index, word) in args.iter().enumerate() {
+        if word == "--" {
+            if !(may_set && takes_previous(previous)) {
+                break;
+            }
+            may_set = false;
+        }
+        let set = match word.as_str() {
+            "--help" => Some(true),
+            "-h" => (!h_may_take_value || index + 1 == args.len()).then_some(true),
+            _ => word.strip_prefix("--help=").map(is_true),
+        };
+        match set {
+            Some(true) if may_set && !takes_previous(previous) => help = true,
+            Some(false) => help = false,
+            Some(true) | None => {}
+        }
+        previous = Some(word);
+    }
+    help && !args.iter().any(|word| {
+        word.strip_prefix("--help=")
+            .is_some_and(|value| !is_true(value))
+    })
 }
 
 /// Whether this is a `gh api graphql` call in which knives finds no owner and
@@ -422,26 +801,12 @@ const API_VALUE_FLAGS: &[&str] = &[
     "--hostname",
 ];
 
-/// The endpoint of a `gh api` call: its one positional, which follows `--`
-/// when the call has one.
+/// The endpoint of a `gh api` call: its first positional
+/// ([`api_positionals`]), which follows `--` when the call has one, and may
+/// be a lone `-`, after which gh still reads flags (`gh api - --hostname
+/// <host>`).
 fn api_endpoint(args: &[String]) -> Option<&str> {
-    let (first, rest) = args.split_first()?;
-    if first != "api" {
-        return None;
-    }
-    let mut words = rest.iter();
-    while let Some(word) = words.next() {
-        if word == "--" {
-            return words.next().map(String::as_str);
-        }
-        if !word.starts_with('-') {
-            return Some(word);
-        }
-        if leaves_value_to_next(API_VALUE_FLAGS, word) {
-            words.next();
-        }
-    }
-    None
+    api_positionals(args).into_iter().next()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -567,8 +932,10 @@ fn relay_stderr(mut stderr: std::process::ChildStderr, call: &call_log::Call) ->
 /// the owner taken from it, were read off the checkout's git remote (a call
 /// that named either would not be a guessed route), and the directory comes
 /// off disk. Each is one line, so each reaches the terminal through
-/// [`inline_human_text`]. gh's own stderr is copied through a pipe as gh
-/// wrote it, and knives rewrites none of it; its stdout is the caller's own.
+/// [`inline_human_text`], and the target shows as its repository alone
+/// ([`route_repository`]), never the remote URL's user part. gh's own
+/// stderr is copied through a pipe as gh wrote it, and knives rewrites none
+/// of it; its stdout is the caller's own.
 fn gh_exit_code_naming_a_guessed_route(
     gh: &mut Command,
     (target, cwd): (&str, &Path),
@@ -578,18 +945,27 @@ fn gh_exit_code_naming_a_guessed_route(
     use std::io::Write as _;
     let (code, unresolved) = run_with_stderr(gh, call, capture);
     if code != 0 && unresolved {
-        let owner = credential_path(target)
-            .and_then(|path| path.split('/').next())
-            .unwrap_or(target);
+        let repository = route_repository(target);
+        let owner = repository.split('/').next().unwrap_or_default();
         let _ = writeln!(
             std::io::stderr(),
             "knives gh: GitHub found no node for this call. knives found no owner or repository in the call, so it ran it as the GitHub App of owner {}, which the checkout in {} chose ({}). GitHub gives the same answer for a node in a repository of another owner. Run the call again with GH_REPO=<owner>/<repo> of the node's repository set (gh api takes no -R), or from a checkout of that repository.",
             inline_human_text(owner),
             inline_human_text(&cwd.display().to_string()),
-            inline_human_text(target)
+            inline_human_text(repository)
         );
     }
     code
+}
+
+/// The repository a route's target names, as `<owner>/<repo>`: its
+/// credential path up to any `?` or `#`, without `.git`. A remote URL's
+/// user part, query string or fragment may hold a credential, so a line
+/// that names a route shows this, never the target.
+fn route_repository(target: &str) -> &str {
+    let path = credential_path(target).unwrap_or_default();
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    path.strip_suffix(".git").unwrap_or(path)
 }
 
 fn run_with_stderr(
@@ -653,77 +1029,99 @@ fn run_with_stderr(
 }
 
 /// What names a repository for this command when nothing routed it, or None for
-/// a local command that runs with no login and so needs no target. Only
+/// a call that runs with no login and so needs no target: a local command,
+/// help ([`asks_for_help`]), or gh's root command alone. Only
 /// the commands in the `-R` arm take `-R`; gh rejects it elsewhere as an unknown
 /// flag. Account-wide commands have no repository to route by, and an App token
 /// cannot run them, so they get no `GH_REPO` advice: following it would fail, or
 /// fall back to a personal token.
+///
+/// The command and subcommand are the words gh's command finder takes
+/// ([`cobra_command_index`]), so a flag value never reads as a local command:
+/// `gh -X alias pr list` runs `gh pr list`. A call with a flag before its
+/// command is never read as local.
 fn no_target_remedy(args: &[String]) -> Option<&'static str> {
+    let group = match cobra_command_index(args, ROOT_BOOLEANS) {
+        None => return None,
+        Some(0) => args.first().map_or("", String::as_str),
+        Some(_) => {
+            return Some(
+                "put gh's flags after its command words (gh pr list -R <owner>/<repo>), so that knives reads the command as gh does.",
+            );
+        }
+    };
     if asks_for_help(args) {
         return None;
     }
-    let mut words = before_terminator(args)
-        .iter()
-        .filter(|argument| !argument.starts_with('-'))
+    let rest = args.get(1..).unwrap_or_default();
+    let subcommand = cobra_command_index(rest, &["help"])
+        .and_then(|at| rest.get(at))
         .map(String::as_str);
-    let remedy = match (words.next(), words.next()) {
+    let remedy = match (group, subcommand) {
         (
-            None
-            | Some(
-                "alias" | "config" | "completion" | "licenses" | "help" | "version" | "preview"
-                | "accessibility" | "actions" | "environment" | "exit-codes" | "formatting"
-                | "mintty" | "reference" | "telemetry" | "__complete" | "__completeNoDesc",
-            ),
+            "alias" | "config" | "completion" | "licenses" | "help" | "version" | "preview"
+            | "accessibility" | "actions" | "environment" | "exit-codes" | "formatting" | "mintty"
+            | "reference" | "telemetry" | "__complete" | "__completeNoDesc",
             _,
         )
-        // A command group with no subcommand prints the group's help.
+        | ("skill" | "skills", Some("list"))
         | (
-            Some(
-                "pr" | "issue" | "release" | "run" | "workflow" | "label" | "cache" | "secret"
-                | "variable" | "ruleset" | "codespace" | "repo" | "search" | "attestation"
-                | "project" | "agent-task" | "gist" | "ssh-key" | "gpg-key" | "org" | "auth"
-                | "extension" | "extensions" | "ext" | "skill" | "skills",
-            ),
-            None,
-        )
-        | (Some("skill" | "skills"), Some("list"))
-        | (
-            Some("extension" | "extensions" | "ext"),
+            "extension" | "extensions" | "ext",
             Some("list" | "ls" | "remove" | "uninstall" | "create"),
         )
-        | (Some("attestation"), Some("trusted-root")) => return None,
+        | ("attestation", Some("trusted-root"))
+        | ("auth", None | Some("token" | "switch" | "setup-git" | "git-credential")) => {
+            return None;
+        }
         // Shows or removes the checkout's default repository: local git config.
-        (Some("repo"), Some("set-default"))
-            if before_terminator(args)
-                .iter()
-                .any(|argument| matches!(argument.as_str(), "--view" | "-v" | "--unset" | "-u")) =>
+        ("repo", Some("set-default"))
+            if before_terminator(args).iter().any(|argument| {
+                matches!(argument.as_str(), "--view" | "-v" | "--unset" | "-u")
+            }) =>
         {
             return None;
         }
+        // A command group alone prints its help and sends nothing: a group
+        // of gh 2.98's command tree, by name or alias, or a group nested in
+        // `gh repo`.
         (
-            Some(
-                "pr" | "issue" | "release" | "run" | "workflow" | "label" | "cache" | "secret"
-                | "variable" | "ruleset" | "browse" | "codespace" | "discussion",
-            ),
+            "pr" | "issue" | "repo" | "release" | "run" | "workflow" | "label" | "cache" | "secret"
+            | "variable" | "ruleset" | "rs" | "codespace" | "cs" | "discussion" | "gist"
+            | "ssh-key" | "gpg-key" | "org" | "project" | "search" | "attestation" | "at"
+            | "agent-task" | "agent-tasks" | "agent" | "agents" | "extension" | "extensions"
+            | "ext" | "skill" | "skills",
+            None,
+        ) => return None,
+        ("repo", Some("autolink" | "deploy-key" | "gitignore" | "license"))
+            if nested_group_alone(rest) =>
+        {
+            return None;
+        }
+        ("auth", _) => {
+            "gh auth acts on a login of gh's own, which an agent session does not have: run the call itself (gh pr list -R <owner>/<repo>, gh api repos/<owner>/<repo>), which knives routes to an App token."
+        }
+        (
+            "pr" | "issue" | "release" | "run" | "workflow" | "label" | "cache" | "secret"
+            | "variable" | "ruleset" | "browse" | "codespace" | "discussion",
             _,
         )
-        | (Some("repo"), Some("autolink" | "deploy-key" | "rename" | "read-file" | "read-dir"))
-        | (Some("search"), Some("issues" | "prs" | "code" | "commits"))
-        | (Some("attestation"), Some("download" | "verify"))
-        | (Some("project"), Some("link" | "unlink"))
-        | (Some("agent-task"), Some("create" | "view")) => {
+        | ("repo", Some("autolink" | "deploy-key" | "rename" | "read-file" | "read-dir"))
+        | ("search", Some("issues" | "prs" | "code" | "commits"))
+        | ("attestation", Some("download" | "verify"))
+        | ("project", Some("link" | "unlink"))
+        | ("agent-task", Some("create" | "view")) => {
             "pass -R <owner>/<repo>, or run from a checkout of it."
         }
-        (Some("repo"), Some(subcommand)) if repo_value_flags(subcommand).is_some() => {
+        ("repo", Some(subcommand)) if repo_value_flags(subcommand).is_some() => {
             "name the repository as <owner>/<repo> (gh repo view <owner>/<repo>, gh repo clone <owner>/<repo>)."
         }
-        (Some("gist" | "ssh-key" | "gpg-key" | "org" | "status"), _) => {
+        ("gist" | "ssh-key" | "gpg-key" | "org" | "status", _) => {
             "no repository routes this command, an App token cannot run it, and agent sessions have no ambient login."
         }
-        (Some("api"), _) => {
+        ("api", _) => {
             "gh api takes no -R: put the owner in the path (gh api repos/<owner>/<repo>, gh api 'orgs/<org>/repos?per_page=100' --paginate), or set GH_REPO=<owner>/<repo>."
         }
-        (Some("repo"), _) => {
+        ("repo", _) => {
             "gh repo takes no -R here: set GH_REPO and name the owner (GH_REPO=<owner>/<repo> gh repo list <owner>), or use gh api repos/<owner>/<repo> or gh api 'orgs/<org>/repos?per_page=100' --paginate."
         }
         _ => {
@@ -733,20 +1131,12 @@ fn no_target_remedy(args: &[String]) -> Option<&'static str> {
     Some(remedy)
 }
 
-/// Whether gh prints a command's help and stops, sending nothing to GitHub:
-/// `--help`, or `-h` where the command gives that letter no other meaning
-/// (in `gh repo edit` it is `--homepage`, which takes a value).
-fn asks_for_help(args: &[String]) -> bool {
-    let value_flags = command_value_flags(args);
-    let mut words = before_terminator_with_values(args, &value_flags).iter();
-    while let Some(word) = words.next() {
-        if flag_takes_next_value(&value_flags, word) {
-            words.next();
-        } else if word == "--help" || word == "-h" {
-            return true;
-        }
-    }
-    false
+/// Whether a group nested in a command group, whose words after the outer
+/// group are `rest`, names no subcommand of its own: gh prints its help.
+fn nested_group_alone(rest: &[String]) -> bool {
+    cobra_command_index(rest, &["help"])
+        .and_then(|at| rest.get(at + 1..))
+        .is_some_and(|after| cobra_command_index(after, &["help"]).is_none())
 }
 
 /// Waits for gh, which owns the caller's stdin and stdout, and returns its exit
@@ -761,12 +1151,13 @@ fn asks_for_help(args: &[String]) -> bool {
 /// The last run's status is the call's, so `--exit-status` and gh's own exit
 /// codes are kept.
 ///
-/// The target the unrouted line names is an owner and repository: either
-/// this call's own `-R` argument or one read off the checkout's git remote
+/// The unrouted line names the target as [`target_display`] shows it (never
+/// a URL's user, password, query or fragment): either this call's own `-R`
+/// argument or one read off the checkout's git remote
 /// ([`resolve_target_url`]), and a reader of this line cannot tell which, so
-/// it reaches the terminal escaped ([`inline_human_text`] — a target is one
-/// line). The restart line carries only this module's words and the seconds
-/// it waited.
+/// it reaches the terminal escaped
+/// ([`inline_human_text`] — a target is one line). The restart line carries
+/// only this module's words and the seconds it waited.
 fn gh_exit_code(gh: &mut Command, renew: Option<&str>, call: Option<&call_log::Call>) -> i32 {
     let call = call.filter(|call| call.records());
     gh.stdin(Stdio::inherit())
@@ -1380,9 +1771,12 @@ pub(crate) struct Minted {
 /// `gh auth token` report who the user is. Minting here would make `gh auth status`
 /// report the cwd repo's App as a login. In an agent session the shim has already
 /// refused every `gh auth` verb but `status` before knives runs; this keeps the one
-/// that reaches knives honest.
+/// that reaches knives honest. The command is the word gh's command finder
+/// takes ([`cobra_command_index`]): `gh --help=false auth token` runs gh auth.
 pub(crate) fn is_auth_command(args: &[String]) -> bool {
-    args.first().map(String::as_str) == Some("auth")
+    cobra_command_index(args, ROOT_BOOLEANS)
+        .and_then(|at| args.get(at))
+        .is_some_and(|command| command == "auth")
 }
 
 /// Seconds the token an ordinary gh call starts with must stay valid. gh reads
@@ -1463,16 +1857,24 @@ fn bool_flag_set(flags: &[String], name: &str) -> bool {
 
 /// Asks git's routed credential helper for the token gh should run with.
 ///
-/// Reads git's own credential config and speaks the credential-helper protocol
-/// to gh-app-token, which routes by the request path (shim lines 181-204).
+/// Reads git's own credential config for the helper git runs
+/// ([`gh_app_token_profile`]) and speaks the credential-helper protocol to
+/// gh-app-token, which routes by the request path (shim lines 181-204).
 /// The routing table stays in gh-app-routes.gitconfig — single source of truth for
 /// git and knives alike; knives reads, never owns. The helper answers every
-/// owner-bearing request on its own or quits: an owner the App covers gets an
-/// installation token, any other owner the profile's fallback secret, and an
-/// owner it cannot serve a `quit=1` with the reason on stderr. That stderr is
-/// relayed as knives' own, and a refusal stops knives before gh runs: the
-/// alternative, gh on its own auth, is a "run gh auth login" hint in an agent
-/// session and the user's keyring login in an interactive one.
+/// owner-bearing request on its own or quits. An owner the App covers gets
+/// its installation token. For any other owner, a call that asks for a public
+/// read (`GH_APP_TOKEN_PUBLIC_READ=1`, which the helper inherits from knives'
+/// environment; the agent gh shim sets it on each call) gets a read-only App
+/// token narrowed to one public repository of an owner the App covers, where
+/// the profile names that repository: it reads public repositories and writes
+/// nothing. Otherwise the call gets the profile's fallback secret (a personal
+/// access token) where the profile names one. Any other request, and one for
+/// an owner the helper cannot serve, gets a `quit=1` with the reason on
+/// stderr. That stderr is relayed as knives' own, and a refusal stops knives
+/// before gh runs: the alternative, gh on its own auth, is a "run gh auth
+/// login" hint in an agent session and the user's keyring login in an
+/// interactive one.
 ///
 /// The exit status is checked and there is an empty-password guard: trusting a
 /// failed process's output is wrong even while today's helper never prints a
@@ -1494,12 +1896,18 @@ pub(crate) fn mint_token(target_url: &str, min_lifetime: u64) -> Mint {
     let Some(path) = credential_path(target_url) else {
         return Mint::Unrouted;
     };
-    let helper_key = format!("credential.https://{DEFAULT_HOST}/.helper");
     // NO .current_dir()/ -C on purpose: this is config, not repo state; unlike
     // gh_resolved_remote, adding a cwd would break the GIT_CONFIG_GLOBAL test override.
+    // GIT_CONFIG steers the git config command alone, not git's credential
+    // operation, so knives drops it to read the helpers git itself runs.
     let Ok(helpers) = Command::new("git")
-        .args(["config", "--get-all"])
-        .arg(helper_key)
+        .args([
+            "config",
+            "--null",
+            "--get-regexp",
+            r"^credential\.(.*\.)?helper$",
+        ])
+        .env_remove("GIT_CONFIG")
         .output()
     else {
         return Mint::Unrouted;
@@ -1507,11 +1915,7 @@ pub(crate) fn mint_token(target_url: &str, min_lifetime: u64) -> Mint {
     let Some(profile) = std::str::from_utf8(&helpers.stdout)
         .ok()
         .filter(|_| helpers.status.success())
-        .and_then(|helpers| {
-            helpers
-                .lines()
-                .find_map(|helper| helper.strip_prefix("!gh-app-token "))
-        })
+        .and_then(gh_app_token_profile)
     else {
         return Mint::Unrouted;
     };
@@ -1569,13 +1973,64 @@ pub(crate) fn mint_token(target_url: &str, min_lifetime: u64) -> Mint {
     answer
         .lines()
         .find_map(|line| line.strip_prefix("password=").map(str::to_owned))
-        .filter(|token| !token.is_empty())
+        // A blank password is no credential: gh would send a blank token.
+        .filter(|token| !token.trim().is_empty())
         .map_or(Mint::Unrouted, |token| {
             Mint::Token(Minted {
                 token,
                 profile: profile.to_owned(),
             })
         })
+}
+
+/// The profile of the `!gh-app-token <profile>` helper git runs for each path
+/// on the App's host, from git's credential helper entries in config order
+/// (`git config --null --get-regexp`: `key\nvalue\0`, or `key\0` for an
+/// entry with no value), or None where knives cannot be sure which one git
+/// runs.
+///
+/// git applies `credential.helper` and each `credential.<url>.helper` whose
+/// URL matches the request (an empty `<url>` matches every one), in config
+/// order, and an empty value clears the helpers listed before it. knives
+/// matches no URL: it trusts the one key that matches every path on the
+/// host, `credential.https://<host>/.helper`. An entry before that key's
+/// last empty value is cleared, whatever key holds it. The entry right after
+/// it must be that key's `!gh-app-token <profile>`: git runs any helper
+/// before it first, and takes that helper's answer. After it, another key
+/// that resets or names gh-app-token may match the request
+/// (`credential.helper` always does), and git then runs another helper
+/// first, or none. git dies on an entry with no value whose key matches.
+/// knives mints nothing in each of those cases, nor for a profile that is
+/// not one plain word, which git's shell may read otherwise (`'agent'`,
+/// `$PROFILE`, `agent extra`).
+fn gh_app_token_profile(entries: &str) -> Option<&str> {
+    let exact_key = format!("credential.https://{DEFAULT_HOST}/.helper");
+    let entries = entries
+        .split_terminator('\0')
+        .map(|entry| {
+            entry
+                .split_once('\n')
+                .map(|(key, value)| (key == exact_key, value))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let start = entries
+        .iter()
+        .rposition(|&(exact, value)| exact && value.is_empty())
+        .map_or(0, |reset| reset + 1);
+    let (&(exact, helper), later) = entries.get(start..)?.split_first()?;
+    if !exact
+        || later
+            .iter()
+            .any(|&(exact, value)| !exact && (value.is_empty() || value.contains("gh-app-token")))
+    {
+        return None;
+    }
+    helper.strip_prefix("!gh-app-token ").filter(|profile| {
+        !profile.is_empty()
+            && profile
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    })
 }
 
 /// [`Named`]'s home: a private module, so the type is public only through the
@@ -1709,8 +2164,9 @@ fn routed_owner(spec: &str) -> Option<String> {
 /// that is the failure this exists for (shim lines 80-86). Pure node-id
 /// GraphQL mutations genuinely have no signal: the checkout routes them, and
 /// when GitHub then finds no node, knives names that route and `GH_REPO`
-/// ([`gh_exit_code_naming_a_guessed_route`]). An endpoint path
-/// owner that is no login is [`Named::Refused`].
+/// ([`gh_exit_code_naming_a_guessed_route`]). An endpoint path, given alone
+/// or as a full URL of GitHub's API hosts ([`api_path`]), routes by its owner
+/// segment; an endpoint path owner that is no login is [`Named::Refused`].
 pub(crate) fn owner_from_api_args(args: &[String]) -> Option<Named> {
     if args.first().map(String::as_str) == Some("search") {
         return search_owner_flag(args).map(Named::Target);
@@ -1718,44 +2174,172 @@ pub(crate) fn owner_from_api_args(args: &[String]) -> Option<Named> {
     if args.first().map(String::as_str) != Some("api") {
         return None;
     }
-    for argument in args.iter().skip(1) {
-        if argument.starts_with('-') {
-            continue;
-        }
-        let bare = argument.strip_prefix('/').unwrap_or(argument);
-        for prefix in ["repos/", "orgs/", "users/"] {
-            if let Some(rest) = bare.strip_prefix(prefix) {
-                let owner = rest.split('/').next().unwrap_or("");
-                let owner = owner.split('?').next().unwrap_or("");
-                if !owner.is_empty() && !owner.contains('{') {
-                    return Some(Named::owner(owner));
-                }
+    // The endpoint is gh's one positional ([`api_endpoint`]), never a flag's
+    // value such as `--template`'s.
+    let path = api_path(api_endpoint(args)?)?;
+    // Go's client sends no fragment, and GitHub reads an escape of an
+    // unreserved character as that character.
+    let path = decode_unreserved(path.split(['?', '#']).next().unwrap_or_default());
+    let bare = path.strip_prefix('/').unwrap_or(&path);
+    for prefix in ["repos/", "orgs/", "users/"] {
+        if let Some(rest) = bare.strip_prefix(prefix) {
+            let owner = rest.split('/').next().unwrap_or_default();
+            // gh fills `{owner}` and `:owner` with its base repository's
+            // owner, which GH_REPO or the checkout names, as knives' later
+            // sources do; another placeholder there is no login.
+            let placeholder = owner
+                .strip_prefix(':')
+                .or_else(|| owner.strip_prefix('{')?.strip_suffix('}'))
+                == Some("owner");
+            if owner.is_empty() || placeholder {
                 return None;
             }
+            return Some(Named::owner(owner));
         }
+    }
+    // Only a GraphQL call names its owner, and only in its query: the value
+    // of a `query=` field. A template, jq filter or header gh never sends as
+    // the query names none. With `--input`, gh sends that file as the body,
+    // and a value gh reads from standard input or a file knives cannot read
+    // is unknown: then no owner is known, and the call routes as an ownerless
+    // GraphQL call does.
+    if bare != "graphql" {
+        return None;
     }
     // Deliberate, unreachable divergences: the shim's independent `['"]` classes
     // accept `owner:"acme'`, while we require matching quotes (mismatched quotes are
     // invalid GraphQL); its sequential prefix stripping maps `repos/orgs/foo` to
     // `foo`, while we yield `orgs` (those apparent path owners are GitHub-reserved).
-    let args = before_terminator(args);
-    let joined = args.join(" ");
+    let api = api_fields(args);
+    if api.input {
+        return None;
+    }
+    let mut query = String::new();
+    for &(typed, field) in &api.fields {
+        if let Some(value) = field.strip_prefix("query=") {
+            query.push_str(&field_value(typed, value)?);
+            query.push(' ');
+        }
+    }
+    let fields = api.fields;
     // LEFTMOST match wins across BOTH patterns — the shim's single alternation
     // regex returns the first match in the text, so a query naming
     // organization(login:"a") before repository(owner:"b") routes to "a".
     // Checking one keyword fully before the other would invert that.
     let candidates = [("repository", "owner"), ("organization", "login")]
         .into_iter()
-        .filter_map(|(keyword, field)| graphql_field(&joined, keyword, field))
+        .filter_map(|(keyword, field)| graphql_field(&query, keyword, field))
         .min_by_key(|(offset, _)| *offset);
     match candidates {
         Some((_, GraphqlValue::Literal(owner))) => Some(Named::Target(owner)),
         // The query names the owner through a variable; its value travels as a
         // separate `-f owner=acme` field argument (how knives' own forge queries
         // and gh's documentation write it).
-        Some((_, GraphqlValue::Variable(name))) => field_argument(args, &name).map(Named::Target),
+        Some((_, GraphqlValue::Variable(name))) => {
+            field_argument(&fields, &name).map(Named::Target)
+        }
         None => None,
     }
+}
+
+/// `path` with each `%XX` escape of an unreserved character (RFC 3986:
+/// letters, digits, `-._~`) decoded, as GitHub reads it; any other escape is
+/// kept, and an owner that holds one is no login.
+fn decode_unreserved(path: &str) -> std::borrow::Cow<'_, str> {
+    if !path.contains('%') {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    let mut decoded = String::with_capacity(path.len());
+    let mut rest = path;
+    while let Some((before, after)) = rest.split_once('%') {
+        decoded.push_str(before);
+        let byte = after
+            .get(..2)
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            .filter(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(byte));
+        if let Some(byte) = byte {
+            decoded.push(char::from(byte));
+            rest = after.get(2..).unwrap_or_default();
+        } else {
+            decoded.push('%');
+            rest = after;
+        }
+    }
+    decoded.push_str(rest);
+    std::borrow::Cow::Owned(decoded)
+}
+
+/// The path a `gh api` endpoint word names on GitHub's API host: the word
+/// itself, or, for a full https URL, its path when the URL's host is one of
+/// GitHub's API hosts as gh 2.98 reads `GH_TOKEN` for it (`api.<host>`,
+/// `uploads.<host>`, in any case, with no port, trailing dot or user), and
+/// None for any other.
+///
+/// gh sends an endpoint holding `://` as it is (gh 2.98 `pkg/cmd/api/http.go`
+/// `httpRequest`) and picks the token by the request's host as written
+/// (`api/http_client.go` `getHost`). So a full URL of an API host gets
+/// `GH_TOKEN` and must route by its owner as its path alone does, or it runs
+/// on the checkout's owner's token, or on none. A full URL of another host,
+/// or of an API host with a port or a trailing dot, gets no `GH_TOKEN`, so it
+/// names no owner, and knives mints nothing for it
+/// ([`receipt_auth::Auth::reads_gh_token`]); neither does one with a user,
+/// whose credentials Go's client sends in place of the token. A plain http
+/// URL names none either: knives refuses it before routing
+/// ([`names_plain_http_url`]). Any other word is read as a path, as before:
+/// gh fails on each such word that holds `://`, so no token of it reaches
+/// GitHub.
+fn api_path(word: &str) -> Option<&str> {
+    let Some((scheme, rest)) = word.split_once("://") else {
+        return Some(word);
+    };
+    if scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    if !scheme.eq_ignore_ascii_case("https") {
+        return Some(word);
+    }
+    let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    is_api_host(authority).then(|| path.strip_prefix('/').unwrap_or(path))
+}
+
+/// Whether `authority` is one of GitHub's API hosts as written:
+/// `api.<host>` or `uploads.<host>`, in any case, with no user, port or
+/// trailing dot.
+fn is_api_host(authority: &str) -> bool {
+    authority.split_once('.').is_some_and(|(name, domain)| {
+        ["api", "uploads"]
+            .iter()
+            .any(|api| name.eq_ignore_ascii_case(api))
+            && domain.eq_ignore_ascii_case(DEFAULT_HOST)
+    })
+}
+
+/// Whether gh sends this call where an App token of knives' is for:
+/// `github.com` as gh normalizes the call's effective host
+/// ([`receipt_auth::on_github`]: `--hostname`, `GH_HOST`, a repository's,
+/// selector's or fork source's host, a search's `GH_HOST`), and, for a full
+/// URL endpoint, an https URL of GitHub's API hosts
+/// ([`full_url_off_api_host`]).
+fn reaches_github_api(args: &[String], cwd: &Path) -> bool {
+    !full_url_off_api_host(args) && receipt_auth::on_github(args, Some(cwd))
+}
+
+/// Whether a `gh api` call's endpoint is a full URL (it holds `://`) other
+/// than an https URL of GitHub's API hosts ([`is_api_host`]). gh sends
+/// `GH_TOKEN` to `<host>` itself, its subdomains and `*.ghe.com` as well,
+/// so a minted App token would reach a host that is not GitHub's API, and
+/// a URL of another scheme is no request to GitHub's API: knives mints none
+/// for such a call.
+fn full_url_off_api_host(args: &[String]) -> bool {
+    if args.first().map(String::as_str) != Some("api") {
+        return false;
+    }
+    let Some((scheme, rest)) = api_endpoint(args).and_then(|endpoint| endpoint.split_once("://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    !(scheme.eq_ignore_ascii_case("https") && is_api_host(authority))
 }
 
 /// Flags that take their value as the next argument when written without `=`,
@@ -1941,35 +2525,87 @@ fn search_owner_flag(args: &[String]) -> Option<String> {
     None
 }
 
-/// The value bound to GraphQL variable `name` by a `gh api` field argument, in
-/// every spelling gh's flag parser accepts: `-f name=value`, `-fname=value`,
-/// `-f=name=value`, the same three for `-F`, and `--raw-field`/`--field` as
-/// `--flag name=value` or `--flag=name=value`. A value gh reads from a file
-/// (`-F name=@path`) or that is not shaped like a login is no signal; `-F`
-/// coercions such as `true` or `42` pass the charset and route like the login
-/// they spell, which is what `-f` would have sent anyway.
-fn field_argument(args: &[String], name: &str) -> Option<String> {
-    let mut index = 0;
-    while let Some(argument) = args.get(index) {
-        let assignment = match argument.as_str() {
-            "-f" | "-F" | "--raw-field" | "--field" => {
-                index += 1;
-                args.get(index).map(String::as_str)
-            }
-            _ => argument
-                .strip_prefix("--raw-field=")
-                .or_else(|| argument.strip_prefix("--field="))
-                .or_else(|| argument.strip_prefix("-f"))
-                .or_else(|| argument.strip_prefix("-F"))
-                .map(|attached| attached.strip_prefix('=').unwrap_or(attached)),
-        };
-        if let Some((key, value)) = assignment.and_then(|assignment| assignment.split_once('='))
-            && key == name
-            && is_owner_shaped(value)
-        {
-            return Some(value.to_owned());
+/// A `gh api` call's field flags and whether it sends `--input`.
+struct ApiFields<'a> {
+    /// The `key=value` assignment of each field flag, in order, with whether
+    /// it is a typed field (`-F`/`--field`), whose `@path` value gh reads
+    /// from that file.
+    fields: Vec<(bool, &'a str)>,
+    /// gh sends the `--input` file as the request body.
+    input: bool,
+}
+
+/// The `key=value` assignments of a `gh api` call's field flags, in order:
+/// each value of `-f`/`--raw-field` and `-F`/`--field`, in every spelling
+/// pflag accepts (`-f a=b`, `-fa=b`, `-f=a=b`, `--field a=b`,
+/// `--field=a=b`, and a short-flag cluster such as `-if a=b`). Every other
+/// value flag's value is skipped, so text in a `--template`, `--jq` or
+/// `-H` value is never a field, and the scan ends at the first `--` that is
+/// no flag's value.
+fn api_fields(args: &[String]) -> ApiFields<'_> {
+    let mut api = ApiFields {
+        fields: Vec::new(),
+        input: false,
+    };
+    let mut words = args.iter().skip(1);
+    while let Some(word) = words.next() {
+        if word == "--" {
+            break;
         }
-        index += 1;
+        let Some((flag, attached)) = value_flag(&API_VALUE_FLAGS.iter().copied(), word) else {
+            continue;
+        };
+        let value = attached.or_else(|| words.next().map(String::as_str));
+        match flag {
+            "-f" | "--raw-field" => api.fields.extend(value.map(|value| (false, value))),
+            "-F" | "--field" => api.fields.extend(value.map(|value| (true, value))),
+            "--input" => api.input = true,
+            _ => {}
+        }
+    }
+    api
+}
+
+/// The value gh sends for a field: its text, or, for a typed field whose
+/// value starts with `@`, the bytes of that file, relative to the working
+/// directory. None when knives cannot know it: `@-`, standard input, which
+/// gh reads and knives leaves to it, or a file that is not a regular file
+/// knives can read as UTF-8.
+fn field_value(typed: bool, value: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let Some(path) = value.strip_prefix('@').filter(|_| typed) else {
+        return Some(std::borrow::Cow::Borrowed(value));
+    };
+    if path == "-" {
+        return None;
+    }
+    let file = receipt_auth::regular_file(Path::new(path))?;
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut std::io::Read::take(file, FIELD_FILE_MAX), &mut text)
+        .ok()?;
+    Some(std::borrow::Cow::Owned(text))
+}
+
+/// The most of a field's file knives reads.
+const FIELD_FILE_MAX: u64 = 1 << 20;
+
+/// The value bound to GraphQL variable `name` by a `gh api` field
+/// ([`api_fields`]), read as gh sends it ([`field_value`]): the first
+/// field of that key whose value is shaped like a login. A value knives
+/// cannot know is no owner, and neither is one that is not shaped like a
+/// login; `-F` coercions such as `true` or `42` pass the charset and route
+/// like the login they spell, which is what `-f` would have sent anyway.
+fn field_argument(fields: &[(bool, &str)], name: &str) -> Option<String> {
+    for &(typed, field) in fields {
+        let Some((key, value)) = field.split_once('=') else {
+            continue;
+        };
+        if key != name {
+            continue;
+        }
+        let value = field_value(typed, value)?;
+        if is_owner_shaped(&value) {
+            return Some(value.into_owned());
+        }
     }
     None
 }
@@ -2055,12 +2691,27 @@ fn repo_subcommand(args: &[String]) -> Option<RepoSubcommand<'_>> {
 /// owner alone as a `gh api` path owner is. A spec whose owner is no login is
 /// [`Named::Refused`].
 fn repo_subcommand_target(args: &[String], subcommand: &RepoSubcommand<'_>) -> Option<Named> {
+    let (positional, org) = repo_subcommand_words(args, subcommand);
+    if let Some(org) = org.filter(|org| is_owner_shaped(org)) {
+        return Some(Named::Target(format!("{org}/gh-api")));
+    }
+    positional
+        .filter(|spec| spec.contains('/'))
+        .map(|spec| Named::routed(spec.to_owned()))
+}
+
+/// A [`RepoSubcommand`] call's first positional, and for `gh repo fork`
+/// its last `--org` value.
+fn repo_subcommand_words<'a>(
+    args: &'a [String],
+    subcommand: &RepoSubcommand<'_>,
+) -> (Option<&'a str>, Option<&'a str>) {
     let mut positional = None;
     let mut org = None;
     let mut rest = args.iter().skip(subcommand.at + 1);
     while let Some(argument) = rest.next() {
         if argument == "--" {
-            positional = positional.or_else(|| rest.next());
+            positional = positional.or_else(|| rest.next().map(String::as_str));
             break;
         }
         if subcommand.name == "fork" {
@@ -2077,15 +2728,17 @@ fn repo_subcommand_target(args: &[String], subcommand: &RepoSubcommand<'_>) -> O
         if leaves_value_to_next(subcommand.value_flags, argument) {
             rest.next();
         } else if !argument.starts_with('-') {
-            positional = positional.or(Some(argument));
+            positional = positional.or(Some(argument.as_str()));
         }
     }
-    if let Some(org) = org.filter(|org| is_owner_shaped(org)) {
-        return Some(Named::Target(format!("{org}/gh-api")));
-    }
-    positional
-        .filter(|spec| spec.contains('/'))
-        .map(|spec| Named::routed(spec.clone()))
+    (positional, org)
+}
+
+/// The source repository a `gh repo fork` call names, whose host gh sends
+/// the call to whatever `--org` says.
+pub(super) fn fork_source(args: &[String]) -> Option<&str> {
+    let subcommand = repo_subcommand(args).filter(|subcommand| subcommand.name == "fork")?;
+    repo_subcommand_words(args, &subcommand).0
 }
 
 /// Whether `argument` takes the next argument as its value: one of
@@ -2435,51 +3088,140 @@ enum GraphqlValue {
 }
 
 /// First `keyword ( ... field : "value" ... )` or `keyword ( ... field : $var ... )`
-/// in the text, quote-agnostic, returned with the byte offset of the match so
-/// callers can pick the leftmost across several keywords (shim parity: one
-/// regex, first match wins). Shim line 113 requires the field to be first inside
-/// the parentheses.
+/// in the text, returned with the byte offset of the match so callers can pick
+/// the leftmost across several keywords (shim parity: one regex, first match
+/// wins). The field may stand anywhere in the argument list: GraphQL
+/// arguments have no order ([`graphql_argument`]). The keyword counts only
+/// as a whole GraphQL name outside strings and comments ([`graphql_code`]).
 fn graphql_field(text: &str, keyword: &str, field: &str) -> Option<(usize, GraphqlValue)> {
-    let mut search = text;
-    let mut consumed = 0usize; // byte offset of `search` within `text`
-    while let Some(at) = search.find(keyword) {
-        let match_offset = consumed + at;
-        let after = &search[at + keyword.len()..];
-        let after_ws = after.trim_start();
-        if let Some(body) = after_ws.strip_prefix('(') {
-            // Shim line 113 requires the field first, preventing a later field
-            // from minting a token for the wrong owner.
-            if let Some(rest) = body.trim_start().strip_prefix(field) {
-                let rest = rest.trim_start();
-                if let Some(rest) = rest.strip_prefix(':') {
-                    let rest = rest.trim_start();
-                    if let Some(quote) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) {
-                        let value: String =
-                            rest.chars().skip(1).take_while(|c| *c != quote).collect();
-                        if is_owner_shaped(&value) {
-                            return Some((match_offset, GraphqlValue::Literal(value)));
-                        }
-                    } else if let Some(variable) = rest.strip_prefix('$') {
-                        let name: String = variable
-                            .chars()
-                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                            .collect();
-                        if !name.is_empty() {
-                            return Some((match_offset, GraphqlValue::Variable(name)));
-                        }
-                    }
-                }
-            }
+    let (text, code) = graphql_code(text);
+    let mut from = 0;
+    while let Some(at) = text.get(from..)?.find(keyword).map(|at| from + at) {
+        from = at + keyword.len();
+        let whole = text
+            .get(..at)
+            .and_then(|before| before.chars().next_back())
+            .is_none_or(|before| !is_graphql_name_char(before));
+        if !whole || !code.get(at).copied().unwrap_or_default() {
+            continue;
         }
-        consumed += at + keyword.len();
-        search = &search[at + keyword.len()..];
+        let list = text
+            .get(from..)
+            .and_then(|after| after.trim_start().strip_prefix('('));
+        if let Some(value) = list.and_then(|list| graphql_argument(list, field)) {
+            return Some((at, value));
+        }
     }
     None
 }
 
-/// The pure routing functions, for the `gh_routing` fuzz target
-/// (`fuzz/fuzz_targets/gh_routing.rs`), which checks their properties on every
-/// argument list. Built only under `cargo fuzz` (`--cfg fuzzing`): the
+/// `text` with each GraphQL comment, `#` to the end of its line outside a
+/// string, blanked to spaces of the same width, and for each byte whether
+/// it is code: outside strings and comments. A string is quoted with `"`,
+/// or `'` as the shim read it, with `\` escapes.
+fn graphql_code(text: &str) -> (String, Vec<bool>) {
+    let mut blanked = String::with_capacity(text.len());
+    let mut code = Vec::with_capacity(text.len());
+    let mut quote = None;
+    let mut escaped = false;
+    let mut comment = false;
+    for character in text.chars() {
+        let width = character.len_utf8();
+        if comment && !matches!(character, '\n' | '\r') {
+            blanked.extend(std::iter::repeat_n(' ', width));
+            code.extend(std::iter::repeat_n(false, width));
+            continue;
+        }
+        comment = false;
+        let mut is_code = false;
+        if let Some(open) = quote {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == open {
+                quote = None;
+            }
+        } else if character == '#' {
+            comment = true;
+            blanked.push(' ');
+            code.push(false);
+            continue;
+        } else if matches!(character, '"' | '\'') {
+            quote = Some(character);
+        } else {
+            is_code = true;
+        }
+        blanked.push(character);
+        code.extend(std::iter::repeat_n(is_code, width));
+    }
+    (blanked, code)
+}
+
+/// Whether `character` may be part of a GraphQL name (`[_A-Za-z0-9]`).
+const fn is_graphql_name_char(character: char) -> bool {
+    character.is_ascii_alphanumeric() || character == '_'
+}
+
+/// The value of argument `field` in the GraphQL argument list that `list`
+/// starts (the text after its `(`, comments blanked), wherever it stands in
+/// the list: a quoted login, or a `$variable`. The list ends at its first
+/// `)` outside quotes. Quoted text is skipped, so a name inside a string
+/// value is no argument, and a name counts only where one starts: after no
+/// character of a name or `$` (`"widgets"owner:"acme"` names acme).
+fn graphql_argument(list: &str, field: &str) -> Option<GraphqlValue> {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut previous: Option<char> = None;
+    for (at, character) in list.char_indices() {
+        let starts_name =
+            previous.is_none_or(|before| !(is_graphql_name_char(before) || before == '$'));
+        previous = Some(character);
+        if let Some(open) = quote {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == open {
+                quote = None;
+            }
+            continue;
+        }
+        match character {
+            '"' | '\'' => {
+                quote = Some(character);
+                continue;
+            }
+            ')' => return None,
+            _ => {}
+        }
+        let Some(rest) = list
+            .get(at..)
+            .and_then(|rest| rest.strip_prefix(field))
+            .and_then(|rest| rest.trim_start().strip_prefix(':'))
+            .filter(|_| starts_name)
+        else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        if let Some(quote) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+            let value: String = rest.chars().skip(1).take_while(|c| *c != quote).collect();
+            return is_owner_shaped(&value).then_some(GraphqlValue::Literal(value));
+        }
+        let name: String = rest
+            .strip_prefix('$')?
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        return (!name.is_empty()).then_some(GraphqlValue::Variable(name));
+    }
+    None
+}
+
+/// The pure routing functions, for the `gh_routing` fuzz target.
+///
+/// The target (`fuzz/fuzz_targets/gh_routing.rs`) checks their properties on
+/// every argument list. Built only under `cargo fuzz` (`--cfg fuzzing`): the
 /// functions stay private to every shipped build.
 #[cfg(fuzzing)]
 pub mod fuzzing {
@@ -2523,6 +3265,10 @@ pub mod fuzzing {
 
     pub fn takes_value(args: &[String], flag: &str) -> bool {
         super::flag_takes_next_value(&super::command_value_flags(args), flag)
+    }
+
+    pub fn names_plain_http_url(args: &[String]) -> bool {
+        super::names_plain_http_url(args)
     }
 }
 
@@ -2926,6 +3672,18 @@ mod tests {
     }
 
     #[test]
+    fn a_routed_target_with_a_blank_password_leaves_gh_on_its_own_auth() {
+        // Given: a routed helper whose password is whitespace alone.
+        for password in [" ", "\\t", "  \\r"] {
+            let script = format!("#!/bin/sh\ncat > /dev/null\nprintf 'password={password}\\n'\n");
+            let (_dir, mint) = mint_through(&script);
+
+            // Then: it is no token.
+            assert_eq!(mint, Mint::Unrouted, "{password:?}");
+        }
+    }
+
+    #[test]
     fn a_helper_that_exits_non_zero_refuses_with_its_code() {
         // Given: a routed helper that fails the way gh-app-token does for an owner it
         // cannot serve: quit=1 on stdout, the reason on stderr, exit 1. A password it
@@ -3060,6 +3818,422 @@ mod tests {
             owner_from_api_args(&args(&["api", "repos/a-b/x"])),
             target("a-b")
         );
+    }
+
+    /// The full URLs of GitHub's API hosts that `gh api` sends `GH_TOKEN` to,
+    /// for `path`: REST and GraphQL on `api.`, release assets on `uploads.`,
+    /// over https, in any case. Not with a trailing dot or a port on the
+    /// host: gh 2.98 reads `GH_TOKEN` only for the host as written, so those
+    /// spellings get none ([`api_path`]).
+    fn api_urls(path: &str) -> Vec<String> {
+        let host = DEFAULT_HOST;
+        let upper = format!("API.{}", host.to_ascii_uppercase());
+        vec![
+            format!("https://api.{host}/{path}"),
+            format!("https://uploads.{host}/{path}"),
+            format!("HTTPS://{upper}/{path}"),
+        ]
+    }
+
+    #[test]
+    fn a_full_api_url_routes_by_the_owner_in_its_path() {
+        let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        for path in [
+            "repos/acme/work/pulls",
+            "orgs/acme/teams",
+            "users/acme",
+            "repos/acme/work/releases/1/assets?name=notes.txt",
+            "orgs/acme?page=2",
+        ] {
+            for url in api_urls(path) {
+                // Given: `gh api <url>`, the endpoint gh sends as it is.
+                // When: reading its owner, with and without flags before it.
+                // Then: the owner is the one its path names, as for the path alone.
+                assert_eq!(
+                    owner_from_api_args(&args(&["api", &url])),
+                    target("acme"),
+                    "{url}"
+                );
+                assert_eq!(
+                    owner_from_api_args(&args(&["api", "-X", "POST", &url])),
+                    target("acme"),
+                    "{url}"
+                );
+                assert_eq!(
+                    owner_from_api_args(&args(&["api", "--", &url])),
+                    target("acme"),
+                    "{url}"
+                );
+            }
+        }
+        // An owner that is no login is refused there as in the path alone, and a
+        // placeholder or ownerless path is no signal.
+        for (path, expected) in [
+            ("repos/a:b/x", Some(Named::Refused)),
+            ("repos/{owner}/{repo}/pulls", None),
+            ("user", None),
+            ("rate_limit", None),
+            ("", None),
+        ] {
+            assert_eq!(
+                owner_from_api_args(&args(&["api", path])),
+                expected,
+                "{path}"
+            );
+            for url in api_urls(path) {
+                assert_eq!(
+                    owner_from_api_args(&args(&["api", &url])),
+                    expected,
+                    "{url}"
+                );
+            }
+        }
+        // GraphQL's owner comes from the query, whichever way the endpoint is given.
+        let query = r#"query=query { repository(owner: "acme", name: "work") { id } }"#;
+        for url in api_urls("graphql") {
+            assert_eq!(
+                owner_from_api_args(&args(&["api", &url, "-f", query])),
+                target("acme"),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_full_url_of_another_host_names_no_owner() {
+        // Given: full URLs whose path names owner acme, on a host that is not
+        // GitHub's API host, or that gh sends no `GH_TOKEN` to: plain http
+        // (knives refuses it before routing), two trailing dots, the web
+        // host, lookalikes, a URL with a user (gh sends the user's
+        // credentials instead), another scheme, a malformed port, or no `//`.
+        let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let host = DEFAULT_HOST;
+        for url in [
+            format!("http://api.{host}/repos/acme/work"),
+            format!("HTTP://API.{}/repos/acme/work", host.to_ascii_uppercase()),
+            format!("https://api.{host}../repos/acme/work"),
+            format!("https://{host}/repos/acme/work"),
+            format!("https://api.{host}.example/repos/acme/work"),
+            format!("https://evil.example/api.{host}/repos/acme/work"),
+            format!("https://api.{host}:x/repos/acme/work"),
+            format!("https://api.{host}:443/repos/acme/work"),
+            format!("https://api.{host}./repos/acme/work"),
+            format!("https://uploads.{host}.:443/repos/acme/work"),
+            format!("https://someone@api.{host}/repos/acme/work"),
+            format!("https://api.{host}@evil.example/repos/acme/work"),
+            format!("ftp://api.{host}/repos/acme/work"),
+            "https://forge.example/api/v3/repos/acme/work".to_owned(),
+            format!("https:/api.{host}/repos/acme/work"),
+        ] {
+            // When: reading the owner of `gh api <url>`.
+            // Then: it names none.
+            assert_eq!(owner_from_api_args(&args(&["api", &url])), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn an_endpoint_owner_is_read_as_github_reads_the_path() {
+        let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let host = DEFAULT_HOST;
+        // Given: endpoints with a fragment (Go's client sends none), escapes
+        // of unreserved characters (GitHub reads them as the characters),
+        // other escapes, and gh's placeholders in the owner's place.
+        for (endpoint, expected) in [
+            (
+                format!("https://api.{host}/users/acme#frag"),
+                target("acme"),
+            ),
+            ("users/acme#frag".to_owned(), target("acme")),
+            ("repos/%61cme/widgets".to_owned(), target("acme")),
+            (
+                format!("https://api.{host}/%72epos/acme/widgets"),
+                target("acme"),
+            ),
+            ("repos/a%2Fb/widgets".to_owned(), Some(Named::Refused)),
+            ("repos/{owner}/{repo}".to_owned(), None),
+            ("repos/:owner/:repo".to_owned(), None),
+            ("repos/{repo}/x".to_owned(), Some(Named::Refused)),
+            ("repos/:repo/x".to_owned(), Some(Named::Refused)),
+        ] {
+            // When: reading the owner of `gh api <endpoint>`.
+            // Then: it is the owner GitHub acts on, or none knives can know.
+            assert_eq!(
+                owner_from_api_args(&args(&["api", &endpoint])),
+                expected,
+                "{endpoint}"
+            );
+        }
+        // A template's value is not the endpoint.
+        assert_eq!(
+            owner_from_api_args(&args(&[
+                "api",
+                "--template",
+                "repos/decoy/x",
+                "repos/acme/widgets"
+            ])),
+            target("acme")
+        );
+    }
+
+    #[test]
+    fn gh_finds_the_command_after_flags_as_cobra_does() {
+        let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        // Given: argument lists measured against gh 2.98's command finder.
+        for (call, expected) in [
+            (&["api", "user"][..], Some(0)),
+            (&["--help=false", "api", "user"], Some(1)),
+            (&["--help", "api", "user"], Some(1)),
+            (&["--version", "api", "user"], Some(1)),
+            (&["-X", "GET", "api", "user"], Some(2)),
+            (&["-XGET", "api", "user"], Some(1)),
+            (&["--method=GET", "api", "user"], Some(1)),
+            (&["--method", "GET", "api", "user"], Some(2)),
+            (&["-f", "a=1", "api", "user"], Some(2)),
+            // `-h` takes the next word: the command is `user`.
+            (&["-h", "api", "user"], Some(2)),
+            (&["-i", "api", "user"], Some(2)),
+            (&["", "api", "user"], Some(1)),
+            // A flag that takes the last word, or `--`, leaves no command.
+            (&["-X", "api"], None),
+            (&["--", "api", "user"], None),
+            (&["--version"], None),
+            (&[], None),
+        ] {
+            // When/Then: the command's index is the one gh runs.
+            assert_eq!(
+                cobra_command_index(&args(call), ROOT_BOOLEANS),
+                expected,
+                "{call:?}"
+            );
+        }
+        // Below the root, `--version` takes a value like any other flag.
+        assert_eq!(
+            cobra_command_index(&args(&["--version", "x", "status"]), &["help"]),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn only_a_help_flag_gh_reads_as_help_makes_a_call_local() {
+        let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        for (call, local) in [
+            (&["pr", "list", "--help"][..], true),
+            (&["pr", "list", "-h"], true),
+            (&["pr", "list", "-L", "5", "--help"], true),
+            (&["pr", "list", "--help=true"], true),
+            (&["help", "pr"], true),
+            (&["--version"], true),
+            (&["version"], true),
+            (&["alias", "list"], true),
+            (&["repo", "view", "-h"], true),
+            (&["auth", "token"], true),
+            (&["auth", "-h", "status", "token"], true),
+            (&["auth", "git-credential", "get"], true),
+            (&["auth"], true),
+            // A command group alone prints its help and sends nothing.
+            (&["pr"], true),
+            (&["issue"], true),
+            (&["repo"], true),
+            (&["search"], true),
+            (&["agent-task"], true),
+            // A leaf command alone runs.
+            (&["status"], false),
+            (&["browse"], false),
+            // gh's group aliases and nested groups print their help too.
+            (&["cs"], true),
+            (&["ext"], true),
+            (&["rs"], true),
+            (&["at"], true),
+            (&["repo", "autolink"], true),
+            (&["repo", "deploy-key"], true),
+            (&["repo", "gitignore"], true),
+            (&["repo", "license"], true),
+            (&["repo", "autolink", "list"], false),
+            (&["cs", "list"], false),
+            // A flag word before it may take `--help` as its value.
+            (&["issue", "list", "-a", "--help"], false),
+            (&["pr", "list", "--draft", "--help"], false),
+            // The last help flag decides, and a clearing one always counts.
+            (&["pr", "list", "--help", "--help=false"], false),
+            (&["pr", "list", "--help", "--draft", "--help=false"], false),
+            (&["pr", "list", "--help=garbage"], false),
+            // A clearing one counts anywhere, after any `--`: a `--` may be
+            // a flag's value any number of times.
+            (
+                &[
+                    "api",
+                    "user",
+                    "--help",
+                    "-p",
+                    "--",
+                    "-p",
+                    "--",
+                    "--help=false",
+                ],
+                false,
+            ),
+            (&["pr", "list", "--help", "--", "--help=0"], false),
+            // After `--` it is a positional.
+            (&["pr", "list", "--", "--help"], false),
+            // `-h` takes a value here, unless it is the last word.
+            (
+                &["repo", "create", "x", "-h", "https://example.invalid"],
+                false,
+            ),
+            (
+                &["repo", "-h", "https://example.invalid", "create", "x"],
+                false,
+            ),
+            (&["auth", "status", "-h", "example.invalid"], false),
+            // The subcommand is the word gh's command finder takes.
+            (&["auth", "-h", "token", "status"], false),
+            (&["auth", "status"], false),
+            (&["attestation", "-X", "trusted-root", "verify"], false),
+            // A flag before the command: gh may run another command.
+            (&["-X", "alias", "pr", "list"], false),
+            (&["--help", "pr"], false),
+            (&["api", "user"], false),
+        ] {
+            // When/Then: no remedy means the call reaches no API.
+            assert_eq!(no_target_remedy(&args(call)).is_none(), local, "{call:?}");
+        }
+    }
+
+    #[test]
+    fn a_plain_http_url_is_found_in_any_endpoint_word() {
+        let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let host = DEFAULT_HOST;
+        let api = format!("http://api.{host}/user");
+        let fragment = format!("http://api.{host}#@forge.example/user");
+        for (call, refused) in [
+            (vec!["api", api.as_str()], true),
+            (vec!["api", "-X", "GET", &api], true),
+            (vec!["api", "--", &api], true),
+            // An unknown flag's value may be what gh reads as the endpoint.
+            (vec!["api", "--new-flag", "user", &api], true),
+            (vec!["api", &fragment], true),
+            (vec!["api", "http://[::1]:80/user"], true),
+            (vec!["api", "HTTP://forge.example/user"], true),
+            (vec!["api", &format!("https://api.{host}/user")], false),
+            (vec!["api", "-H", &format!("X-Url: {api}"), "user"], false),
+            (vec!["api", "-f", &format!("url={api}"), "user"], false),
+            (vec!["pr", "view", &api], false),
+        ] {
+            assert_eq!(names_plain_http_url(&args(&call)), refused, "{call:?}");
+        }
+    }
+
+    #[test]
+    fn the_profile_is_the_helper_git_runs_after_the_last_reset() {
+        let exact = format!("credential.https://{DEFAULT_HOST}/.helper");
+        let other = format!("credential.https://{DEFAULT_HOST}.helper");
+        let entry = |key: &str, value: &str| format!("{key}\n{value}\0");
+        for (entries, expected) in [
+            (
+                [
+                    entry(&exact, "!gh-app-token old"),
+                    entry(&exact, ""),
+                    entry(&exact, "!gh-app-token agent"),
+                ]
+                .concat(),
+                Some("agent"),
+            ),
+            // Other keys before the exact key's last reset are cleared.
+            (
+                [
+                    entry(&other, ""),
+                    entry(&other, "!gh auth git-credential"),
+                    entry("credential.helper", "!gh-app-token human"),
+                    entry("credential.helper", "store"),
+                    entry(&exact, ""),
+                    entry(&exact, "!gh-app-token agent"),
+                ]
+                .concat(),
+                Some("agent"),
+            ),
+            // A helper between the reset and ours runs first, and git takes
+            // its answer.
+            (
+                [
+                    entry(&exact, ""),
+                    entry("credential.helper", "store"),
+                    entry(&exact, "!gh-app-token agent"),
+                ]
+                .concat(),
+                None,
+            ),
+            (
+                [
+                    entry(&exact, "!early"),
+                    entry(&exact, "!gh-app-token agent"),
+                ]
+                .concat(),
+                None,
+            ),
+            // After it, another key may reset or name gh-app-token.
+            (
+                [entry(&exact, "!gh-app-token agent"), entry(&other, "")].concat(),
+                None,
+            ),
+            (
+                [
+                    entry(&exact, ""),
+                    entry(&exact, "!gh-app-token agent"),
+                    entry("credential.helper", "!gh-app-token human"),
+                ]
+                .concat(),
+                None,
+            ),
+            // A profile git's shell may read as another word.
+            (entry(&exact, "!gh-app-token 'agent'"), None),
+            (entry(&exact, "!gh-app-token $PROFILE"), None),
+            (entry(&exact, "!gh-app-token agent extra"), None),
+            (entry(&exact, "!gh-app-token  agent"), None),
+            // An entry with no value, a reset alone, or a gh-app-token helper
+            // whose profile knives cannot read.
+            (
+                format!(
+                    "credential.helper\0{}",
+                    entry(&exact, "!gh-app-token agent")
+                ),
+                None,
+            ),
+            (entry(&exact, ""), None),
+            (entry(&exact, "!/usr/local/bin/gh-app-token agent"), None),
+            (entry(&exact, "!gh-app-token "), None),
+            (String::new(), None),
+        ] {
+            assert_eq!(gh_app_token_profile(&entries), expected, "{entries:?}");
+        }
+    }
+
+    #[test]
+    fn a_full_api_url_routes_before_gh_repo_outside_a_checkout() {
+        // Given: `gh api` with the full URL of acme's repository, and GH_REPO
+        // naming another, outside any checkout.
+        let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let scratch = tempfile::tempdir().expect("scratch");
+        let host = DEFAULT_HOST;
+        let full = args(&["api", &format!("https://api.{host}/repos/acme/work")]);
+        let relative = args(&["api", "repos/acme/work"]);
+
+        // When: resolving the target of each.
+        let (resolved, expected) = with_env(&[("GH_REPO", "elsewhere/thing")], || {
+            (
+                resolve_target_url(&full, scratch.path()),
+                resolve_target_url(&relative, scratch.path()),
+            )
+        });
+
+        // Then: the full URL routes to acme, as the path alone does.
+        let Ok(Some(Named::Target(url))) = &resolved else {
+            panic!("no target: {resolved:?}");
+        };
+        assert_eq!(
+            credential_path(url).and_then(|path| path.split('/').next()),
+            Some("acme")
+        );
+        assert_eq!(resolved, expected);
     }
 
     #[test]
@@ -3242,19 +4416,85 @@ mod tests {
     }
 
     #[test]
-    fn the_owner_must_be_the_first_field_inside_the_parens() {
-        // Shim parity (line 113): `repository(name:.., owner:..)` does NOT match —
-        // the field must come first — so the later organization(login:) wins.
-        // Field-anywhere scanning minted a token for the WRONG owner here.
+    fn the_owner_is_read_in_any_place_of_its_argument_list() {
+        // GraphQL arguments have no order: `repository(name:.., owner:..)`
+        // acts on owner `a`, which comes before organization(login:) in the
+        // text. An `owner` that is no argument name of the list (inside a
+        // string value, or part of a longer name) is not read.
         let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        for (query, expected) in [
+            (
+                r#"query=query { repository(name: "x", owner: "a") { id } organization(login: "b") { id } }"#,
+                target("a"),
+            ),
+            (
+                r#"query=query { repository(followRenames: true name: "x" owner: $o) { id } }"#,
+                None,
+            ),
+            (
+                r#"query=query { repository(name: "x,owner:\"c\"", repoowner: "d") { id } }"#,
+                None,
+            ),
+            // A comment hides what follows it on its line.
+            (
+                "query={repository(name:\"widgets\" # owner:\"oldorg\"\n owner:\"acme\"){id}}",
+                target("acme"),
+            ),
+            (
+                "query={repository(name:\"widgets\"\n# repository(owner:\"oldorg\")\nowner:\"acme\"){id}}",
+                target("acme"),
+            ),
+            (
+                "query=# repository(owner:\"oldorg\")\n{organization(login:\"acme\"){id}}",
+                target("acme"),
+            ),
+            // A name may follow a string with no space between them.
+            (
+                r#"query={repository(name:"widgets"owner:"acme"){id}}"#,
+                target("acme"),
+            ),
+            // A keyword inside a string is no field.
+            (
+                r#"query={search(query:"repository(owner:\"oldorg\")"){x} repository(owner:"acme"){id}}"#,
+                target("acme"),
+            ),
+        ] {
+            assert_eq!(
+                owner_from_api_args(&args(&["api", "graphql", "-f", query])),
+                expected,
+                "{query}"
+            );
+        }
         assert_eq!(
             owner_from_api_args(&args(&[
                 "api",
                 "graphql",
                 "-f",
-                r#"query=query { repository(name: "x", owner: "a") { id } organization(login: "b") { id } }"#,
+                r#"query=query($o: String!) { repository(name: "x", owner: $o) { id } }"#,
+                "-f",
+                "o=acme",
             ])),
-            target("b")
+            target("acme")
+        );
+    }
+
+    #[test]
+    fn no_option_value_but_a_query_field_names_a_graphql_owner() {
+        let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let decoy = r#"repository(owner:"decoy")"#;
+        let query = r#"query={repository(owner:"acme",name:"w"){id}}"#;
+        for flag in ["--template", "-t", "--jq", "-q", "-H", "--header", "-p"] {
+            assert_eq!(
+                owner_from_api_args(&args(&["api", "graphql", flag, decoy, "-f", query])),
+                target("acme"),
+                "{flag}"
+            );
+        }
+        // A field that binds no query variable is no signal, and `query`
+        // names an owner only as a field's key.
+        assert_eq!(
+            owner_from_api_args(&args(&["api", "graphql", "-f", &format!("q={decoy}")])),
+            None
         );
     }
 

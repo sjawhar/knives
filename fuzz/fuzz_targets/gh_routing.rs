@@ -14,12 +14,16 @@
 //! routes `gh repo` subcommands by their repository positional, scp-form specs
 //! included; #127 routes by a PR or issue selector URL. "The login rule" is
 //! the fix that refuses a target whose owner is no GitHub login (`gh api
-//! repos/a:b/x` routed to owner `b`).
+//! repos/a:b/x` routed to owner `b`). "The full-URL fix" routes `gh api
+//! https://api.<host>/repos/<owner>/…` by its owner, as the path alone. "The
+//! http refusal" refuses `gh api http://api.<host>/…`, whose token gh would
+//! send unencrypted.
 #![no_main]
 
 use knives::commands::gh::fuzzing::{
-    Named, before_terminator, command_words, is_owner_shaped, normalize_url, owner_from_api_args,
-    positional_after, repo_flag, selector_url_target, takes_value, url_from_spec,
+    Named, before_terminator, command_words, is_owner_shaped, names_plain_http_url, normalize_url,
+    owner_from_api_args, positional_after, repo_flag, selector_url_target, takes_value,
+    url_from_spec,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -42,6 +46,9 @@ fuzz_target!(|data: &[u8]| {
     an_scp_spec_routes_to_its_host(&args);
     normalized_urls_are_fixed_points(&args);
     a_target_naming_no_login_routes_nothing(&args);
+    a_full_api_url_routes_as_its_path(&args);
+    a_full_url_of_another_host_names_no_owner(&args);
+    a_plain_http_url_is_refused(&args);
 });
 
 /// `before_terminator` keeps exactly the words gh parses as flags: a prefix of
@@ -77,8 +84,9 @@ fn terminator_ends_the_flags(args: &[String]) {
 
 /// Words after the terminator never route: `gh search issues -- --owner acme`
 /// searches for the words `--owner acme`. Dropping them changes neither the
-/// repository flag nor the owner, except a `gh api` endpoint path, which gh
-/// reads as a positional wherever it sits (`gh api -- repos/acme/x`).
+/// repository flag nor the owner, except in a `gh api` call, whose endpoint
+/// gh reads as a positional wherever it sits (`gh api -- repos/acme/x`), and
+/// which names an owner by that endpoint alone.
 ///
 /// Guards #116: its revert fails this property first.
 fn owner_scans_read_flags_only(args: &[String]) {
@@ -91,7 +99,7 @@ fn owner_scans_read_flags_only(args: &[String]) {
         repo_flag(through_terminator),
         "a word after the terminator changed the repository flag: {args:?}"
     );
-    if !is_api_with_endpoint(args) {
+    if args.first().is_none_or(|word| word != "api") {
         assert_eq!(
             owner_from_api_args(args),
             owner_from_api_args(through_terminator),
@@ -345,7 +353,10 @@ fn normalized_urls_are_fixed_points(args: &[String]) {
 /// A target whose owner is no GitHub login routes nothing, and is refused, so
 /// no later source (`GH_REPO`, the checkout) stands in for it: `gh api
 /// repos/<o>/<r>` and `-R <o>/<r>` name owner `<o>`, which routes when it is
-/// a login and is refused otherwise. A `-R` value that starts like a URL
+/// a login and is refused otherwise. GitHub reads an endpoint's path up to a
+/// `?` or `#`, with each `%XX` escape of an unreserved byte decoded
+/// ([`endpoint_owner`]), and gh fills a `{owner}` or `:owner` owner from its
+/// base repository, so those name none. A `-R` value that starts like a URL
 /// (`git@`, `https:`, …) is a URL to gh, whose owner sits elsewhere; the
 /// owner property checks those.
 ///
@@ -354,25 +365,23 @@ fn a_target_naming_no_login_routes_nothing(args: &[String]) {
     let [owner, repository, ..] = args else {
         return;
     };
-    if owner.is_empty()
-        || owner.contains(['/', '?', '{'])
-        || repository.is_empty()
-        || repository.contains('/')
+    if owner.is_empty() || owner.contains('/') || repository.is_empty() || repository.contains('/')
     {
         return;
     }
-    let login = is_owner_shaped(owner);
     let endpoint = vec!["api".to_owned(), format!("repos/{owner}/{repository}")];
-    let expected = if login {
-        Named::Target(owner.clone())
-    } else {
-        Named::Refused
+    let named = endpoint_owner(&endpoint[1]);
+    let expected = match named.as_str() {
+        "" | ":owner" | "{owner}" => None,
+        login if is_owner_shaped(login) => Some(Named::Target(named.clone())),
+        _ => Some(Named::Refused),
     };
-    assert_eq!(
-        owner_from_api_args(&endpoint),
-        Some(expected),
-        "{endpoint:?}"
-    );
+    assert_eq!(owner_from_api_args(&endpoint), expected, "{endpoint:?}");
+    // The `-R` half reads the owner raw, on the inputs it always checked.
+    if owner.contains(['?', '{']) {
+        return;
+    }
+    let login = is_owner_shaped(owner);
     let spec = format!("{owner}/{repository}");
     if GH_URL_PREFIXES
         .iter()
@@ -394,6 +403,144 @@ fn a_target_naming_no_login_routes_nothing(args: &[String]) {
     assert_eq!(repo_flag(&flag), Some(expected), "{flag:?}");
 }
 
+/// The owner segment of a `repos/<owner>/…` endpoint as GitHub reads it,
+/// written apart from knives' reader: the path ends at the first `?` or
+/// `#`, and each `%XX` escape (two hex digits) of a letter, digit or `-._~`
+/// is that byte; every other byte, escapes of other bytes included, stays.
+fn endpoint_owner(endpoint: &str) -> String {
+    let path = endpoint.split(['?', '#']).next().unwrap_or_default();
+    let segment = path
+        .strip_prefix("repos/")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or_default();
+    let bytes = segment.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        let escaped = (byte == b'%')
+            .then(|| bytes.get(at + 1..at + 3))
+            .flatten()
+            .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            .filter(|value| value.is_ascii_alphanumeric() || b"-._~".contains(value));
+        if let Some(value) = escaped {
+            decoded.push(value);
+            at += 3;
+        } else {
+            decoded.push(byte);
+            at += 1;
+        }
+    }
+    String::from_utf8(decoded).unwrap_or_default()
+}
+
+/// `gh api <url>`, where `<url>` is a full https URL of GitHub's API host
+/// (`api.` or `uploads.`, in any case, with no port or trailing dot) with
+/// path `<path>`, routes as `gh api <path>` does: gh sends `GH_TOKEN` to
+/// those hosts as written. Two paths are outside it: one that is itself a
+/// full http(s) URL, which as the path of another URL is no endpoint, and
+/// one that starts with `-`, which alone is a flag.
+///
+/// Guards the full-URL fix: its revert fails this property first.
+fn a_full_api_url_routes_as_its_path(args: &[String]) {
+    let Some(path) = args.first() else {
+        return;
+    };
+    if http_url_rest(path).is_some() || path.starts_with('-') {
+        return;
+    }
+    let relative = owner_from_api_args(&["api".to_owned(), path.clone()]);
+    let upper = HOST.to_ascii_uppercase();
+    for prefix in [
+        format!("https://api.{HOST}/"),
+        format!("https://uploads.{HOST}/"),
+        format!("HTTPS://API.{upper}/"),
+    ] {
+        let full = vec!["api".to_owned(), format!("{prefix}{path}")];
+        assert_eq!(owner_from_api_args(&full), relative, "{full:?}");
+    }
+}
+
+/// A full URL of any other host names no owner, whatever its path: the web
+/// host, lookalikes, GitHub's API host with a port or a trailing dot (gh
+/// 2.98 sends it no `GH_TOKEN`), a URL with a user (gh sends the user's
+/// credentials instead of the token), a malformed port, and a plain http
+/// URL, which knives refuses before routing.
+///
+/// Guards the full-URL fix against reading too much.
+fn a_full_url_of_another_host_names_no_owner(args: &[String]) {
+    let Some(path) = args.first() else {
+        return;
+    };
+    for prefix in [
+        format!("http://api.{HOST}/"),
+        format!("https://{HOST}/"),
+        format!("https://api.{HOST}.example/"),
+        format!("https://api.{HOST}:x/"),
+        format!("https://api.{HOST}:443/"),
+        format!("https://api.{HOST}./"),
+        format!("https://user@api.{HOST}/"),
+        format!("https://api.{HOST}@forge.example/"),
+        format!("https://forge.example/api.{HOST}/"),
+        "https://forge.example/api/v3/".to_owned(),
+    ] {
+        let full = vec!["api".to_owned(), format!("{prefix}{path}")];
+        assert_eq!(owner_from_api_args(&full), None, "{full:?}");
+    }
+}
+
+/// `gh api` with a plain `http://` URL is refused, whatever its host and
+/// path: gh sends a GitHub host `GH_TOKEN` and any other host the caller's
+/// enterprise token, unencrypted. Any case, a port, a trailing dot or a
+/// user, before or after other flags and after `--`. The https URL of the
+/// same host is not, and knives refuses nothing but a `gh api` call this way.
+///
+/// Guards the http refusal: its revert fails this property first.
+fn a_plain_http_url_is_refused(args: &[String]) {
+    if names_plain_http_url(args) {
+        assert_eq!(args.first().map(String::as_str), Some("api"), "{args:?}");
+    }
+    let Some(path) = args.first() else {
+        return;
+    };
+    let call = |words: &[&str]| {
+        words
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect::<Vec<_>>()
+    };
+    let upper = HOST.to_ascii_uppercase();
+    for prefix in [
+        format!("http://api.{HOST}/"),
+        format!("HTTP://API.{upper}:80/"),
+        format!("http://{HOST}./"),
+        format!("http://user@uploads.{HOST}/"),
+        "http://api.acme.ghe.com/".to_owned(),
+        "http://forge.example/".to_owned(),
+    ] {
+        let url = format!("{prefix}{path}");
+        for refused in [
+            call(&["api", &url]),
+            call(&["api", "-X", "GET", &url, "--jq", ".name"]),
+            call(&["api", "--", &url]),
+        ] {
+            assert!(names_plain_http_url(&refused), "{refused:?}");
+        }
+    }
+    let runs = call(&["api", &format!("https://api.{HOST}/{path}")]);
+    assert!(!names_plain_http_url(&runs), "{runs:?}");
+}
+
+/// What follows `http://` or `https://`, in any case, at the start of `word`.
+fn http_url_rest(word: &str) -> Option<&str> {
+    ["https://", "http://"].iter().find_map(|scheme| {
+        word.get(..scheme.len())
+            .filter(|start| start.eq_ignore_ascii_case(scheme))
+            .and_then(|_| word.get(scheme.len()..))
+    })
+}
+
 /// The prefixes that make gh read a `-R` value as a URL (gh 2.98, measured
 /// with `gh browse -R <value> -n`).
 const GH_URL_PREFIXES: [&str; 7] = [
@@ -412,17 +559,4 @@ fn routed_owner(spec: &str) -> Option<String> {
     let url = url_from_spec(spec)?;
     let (_, path) = url.strip_prefix("https://")?.split_once('/')?;
     path.split('/').next().map(str::to_owned)
-}
-
-/// Whether this is a `gh api` call naming a REST endpoint whose path carries
-/// an owner (`repos/…`, `orgs/…`, `users/…`, with or without a leading `/`).
-fn is_api_with_endpoint(args: &[String]) -> bool {
-    args.first().is_some_and(|word| word == "api")
-        && args.iter().skip(1).any(|word| {
-            let bare = word.strip_prefix('/').unwrap_or(word);
-            !word.starts_with('-')
-                && ["repos/", "orgs/", "users/"]
-                    .iter()
-                    .any(|prefix| bare.starts_with(prefix))
-        })
 }
