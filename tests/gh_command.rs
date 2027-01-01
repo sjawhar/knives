@@ -566,7 +566,7 @@ fn an_agent_call_no_app_token_routes_is_refused_before_gh_runs() {
 fn an_agent_call_that_never_reaches_github_still_runs_gh() {
     // Given: an agent session in a directory with no remote.
     let scratch = tempfile::tempdir().expect("scratch");
-    let cases: [&[&str]; 14] = [
+    let cases: &[&[&str]] = &[
         &["alias", "list"],
         &["config", "get", "git_protocol"],
         &["--version"],
@@ -575,22 +575,41 @@ fn an_agent_call_that_never_reaches_github_still_runs_gh() {
         &["api", "-h"],
         &["help", "environment"],
         &["environment"],
+        &["reference"],
+        &["formatting"],
+        &["exit-codes"],
+        &["actions"],
+        &["accessibility"],
+        &["mintty"],
+        &["telemetry"],
         &["extension", "list"],
         &["pr"],
         &["skills", "list"],
+        &["skill", "list"],
         &["__complete", "pr", "v"],
         &["repo", "set-default", "--view"],
         &["repo", "set-default", "--unset"],
     ];
-    for arguments in cases {
-        // When: it runs a gh command that sends nothing to GitHub.
-        let (output, ran) = agent_gh(scratch.path(), arguments, &[]);
+    // With or without the variable the agent gh shim exports: a call that
+    // reaches no API needs no token.
+    for env in [&[][..], &[("KNIVES_GH_REQUIRE_TOKEN", "1")][..]] {
+        for arguments in cases {
+            // When: it runs a gh command that sends nothing to GitHub.
+            let (output, ran) = agent_gh(scratch.path(), arguments, env);
 
-        // Then: gh runs, with no token, and knives refuses nothing.
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let ran = ran.unwrap_or_else(|| panic!("{arguments:?}: gh did not run; {stderr}"));
-        assert!(ran.contains("GH_TOKEN=unset"), "{arguments:?}: {ran}");
-        assert!(!stderr.contains(NO_BROKER_KEY), "{arguments:?}: {stderr}");
+            // Then: gh runs, with no token, and knives refuses nothing.
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let ran =
+                ran.unwrap_or_else(|| panic!("{arguments:?} {env:?}: gh did not run; {stderr}"));
+            assert!(
+                ran.contains("GH_TOKEN=unset"),
+                "{arguments:?} {env:?}: {ran}"
+            );
+            assert!(
+                !stderr.contains(NO_BROKER_KEY),
+                "{arguments:?} {env:?}: {stderr}"
+            );
+        }
     }
 }
 
