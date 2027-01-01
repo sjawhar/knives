@@ -8,6 +8,7 @@ Read this whenever you do step 5. Do the five stages in order.
 2. **Compose the intended release** with `include`, `advance`, `drop --why`, `rebase` and `cut`, behind the barrier in [release-wide-writes.md](release-wide-writes.md).
    - Advance repaired members to verified heads. Include an unreleased PR only when it is intended and ready to ship.
    - Read the real consumer pins before you choose an in-place edit or a new cut. When an edit is refused, follow the remedy the refusal names. Make no parallel lineage and no forced ref move, and keep required old refs reachable.
+   - The `--why` text you give `knives release include` goes into the release commit message, and `knives` pushes that commit to the publish remote. On a public fork the text is then public, and it stays in the commit after the release is published. Treat the `--why` of every release write the same way: say what the change does, and name no issue key, Job, bucket, cluster, namespace, host or session in it.
    - Before you classify a member, apply the `fork-work` ownership test to it again. A policy-shaped member is a missing capability (UPSTREAM, with its PR in the same work) or consumer work, which is `neither`.
    - Classify each member in the release notch before you compose it:
      - `upstream-PR <url>`: an open or merged upstream PR carries it.
