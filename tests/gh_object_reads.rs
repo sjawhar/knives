@@ -274,6 +274,7 @@ impl Github {
             .current_dir(root)
             .env("HOME", root)
             .env("KNIVES_CONFIG_HOME", root)
+            .env("XDG_CONFIG_HOME", root.join(".config"))
             .env("GIT_CONFIG_GLOBAL", root.join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("KNIVES_GH_SHIM_DEPTH", "1")
@@ -594,83 +595,94 @@ fn a_repeated_object_read_gives_the_same_bytes_as_a_read_from_a_fresh_home() {
 #[test]
 fn a_read_that_asks_for_the_response_head_gets_the_head_of_its_own_request() {
     for caller in [Caller::Agent, Caller::Person] {
-        // Given: a caller that has read a blob with its response head.
-        let github = both_repositories();
-        let first = github.read(caller, &["api", "-i", &blob(PRIVATE)]);
+        for include in ["-i", "--include"] {
+            // Given: a caller that has read a blob with its response head.
+            let github = both_repositories();
+            let first = github.read(caller, &["api", include, &blob(PRIVATE)]);
 
-        // When: it reads the blob with its head again.
-        let second = github.read(caller, &["api", "-i", &blob(PRIVATE)]);
+            // When: it reads the blob with its head again.
+            let second = github.read(caller, &["api", include, &blob(PRIVATE)]);
 
-        // Then: each read shows the head GitHub sent with that read's answer.
-        github.assert_live(&first);
-        github.assert_live(&second);
-        let text = |read: &Read| String::from_utf8_lossy(&read.output.stdout).into_owned();
-        assert!(
-            text(&first).contains("X-Github-Request-Id: REQ-1\r\n"),
-            "{caller:?}"
-        );
-        assert!(
-            text(&second).contains("X-Github-Request-Id: REQ-2\r\n"),
-            "{caller:?}"
-        );
+            // Then: each read shows the head GitHub sent with that read's answer.
+            github.assert_live(&first);
+            github.assert_live(&second);
+            let text = |read: &Read| String::from_utf8_lossy(&read.output.stdout).into_owned();
+            assert!(
+                text(&first).contains("X-Github-Request-Id: REQ-1\r\n"),
+                "{caller:?} {include}"
+            );
+            assert!(
+                text(&second).contains("X-Github-Request-Id: REQ-2\r\n"),
+                "{caller:?} {include}"
+            );
+        }
     }
 }
 
 #[test]
-fn a_read_in_another_media_type_gets_that_representation() {
+fn a_read_in_another_media_type_gets_that_representation_each_time() {
+    let accept = "Accept: application/vnd.github.raw";
     for caller in [Caller::Agent, Caller::Person] {
         // Given: a caller that has read a blob as JSON.
         let github = both_repositories();
         github.object(PRIVATE, &format!("git/blobs/{BLOB}.raw"), "hello world\n");
         let json = github.read(caller, &["api", &blob(PRIVATE)]);
 
-        // When: it reads the same blob in the raw media type.
-        let raw = github.read(
-            caller,
-            &[
-                "api",
-                "-H",
-                "Accept: application/vnd.github.raw",
-                &blob(PRIVATE),
-            ],
-        );
+        // When: it reads the same blob in the raw media type, twice.
+        let raw = github.read(caller, &["api", "-H", accept, &blob(PRIVATE)]);
+        let raw_again = github.read(caller, &["api", "-H", accept, &blob(PRIVATE)]);
 
-        // Then: that read asked GitHub for the raw type and got its bytes.
-        github.assert_live(&json);
-        github.assert_live(&raw);
+        // Then: each raw read asked GitHub for the raw type and got its bytes.
+        for read in [&json, &raw, &raw_again] {
+            github.assert_live(read);
+        }
         assert_eq!(raw.output.stdout, b"hello world\n", "{caller:?}");
+        assert_eq!(raw_again.output.stdout, b"hello world\n", "{caller:?}");
         let media_types: Vec<_> = github
             .requests()
             .into_iter()
             .map(|request| request.media_type)
             .collect();
-        assert_eq!(media_types, ["json", "application/vnd.github.raw"]);
+        assert_eq!(
+            media_types,
+            [
+                "json",
+                "application/vnd.github.raw",
+                "application/vnd.github.raw"
+            ]
+        );
     }
 }
 
 #[test]
 fn a_commit_read_at_the_same_sha_shows_the_verification_github_gives_at_that_read() {
-    for object in [format!("git/commits/{COMMIT}"), format!("commits/{COMMIT}")] {
-        // Given: an agent session that has read a commit GitHub had not
-        // verified.
-        let github = both_repositories();
-        let path = format!("repos/{PRIVATE}/{object}");
-        github.object(PRIVATE, &object, &commit_body(false, "unsigned"));
-        let first = github.read(Caller::Agent, &["api", &path]);
+    for caller in [Caller::Agent, Caller::Person] {
+        for object in [format!("git/commits/{COMMIT}"), format!("commits/{COMMIT}")] {
+            // Given: a caller that has read a commit GitHub had not verified.
+            let github = both_repositories();
+            let path = format!("repos/{PRIVATE}/{object}");
+            github.object(PRIVATE, &object, &commit_body(false, "unsigned"));
+            let first = github.read(caller, &["api", &path]);
 
-        // When: GitHub's verification of the same commit changes, and the
-        // session reads it again.
-        github.object(PRIVATE, &object, &commit_body(true, "valid"));
-        let second = github.read(Caller::Agent, &["api", &path]);
+            // When: GitHub's verification of the same commit changes, and the
+            // caller reads it again.
+            github.object(PRIVATE, &object, &commit_body(true, "valid"));
+            let second = github.read(caller, &["api", &path]);
 
-        // Then: the second read shows the verification GitHub gave then.
-        github.assert_live(&first);
-        github.assert_live(&second);
-        assert_eq!(
-            first.output.stdout,
-            commit_body(false, "unsigned").as_bytes()
-        );
-        assert_eq!(second.output.stdout, commit_body(true, "valid").as_bytes());
+            // Then: the second read shows the verification GitHub gave then.
+            github.assert_live(&first);
+            github.assert_live(&second);
+            assert_eq!(
+                first.output.stdout,
+                commit_body(false, "unsigned").as_bytes(),
+                "{caller:?} {object}"
+            );
+            assert_eq!(
+                second.output.stdout,
+                commit_body(true, "valid").as_bytes(),
+                "{caller:?} {object}"
+            );
+        }
     }
 }
 
