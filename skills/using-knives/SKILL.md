@@ -14,7 +14,7 @@ Run `knives ledger migrate` once on each machine. Read [references/ledger.md](re
 ## Rules
 
 1. Bind the right repository: each command's `--help` says which repository it reads when you name none.
-2. Keep remote roles apart. `upstream` takes our work only through a PR. `origin` is our fork: branches and PR heads. `release` is an optional publish remote; when it is absent or equal to `origin`, publish to `origin`. A matching name on the wrong remote proves nothing.
+2. Keep remote roles apart. `upstream` takes our work only through a PR. `origin` holds the fork's branches and PR heads. For releases, check the [series' publish remote](../../README.md#configuration) before you read or push a ref.
 3. Registration is not trust. `[trust]` injects repository guidance as data and never authorizes fork commands; its repo and owner rules match self-declared remote URLs.
 4. A claim means "working here now". Another holder's claim is not yours, and a sighting does not prove liveness. Never remove a lock file ([references/coordination.md](references/coordination.md#locks)).
 5. Release a claim with `knives finish` when active work stops, also while a PR waits for review. First record in the ledger why the branch exists and any supersession: `finish` drops the claim's reason.
