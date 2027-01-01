@@ -561,8 +561,9 @@ fn target_display(url: &str) -> String {
 /// sends to `github.localhost` over plain http ([`receipt_auth::plain_http`];
 /// a call gh answers without GitHub, [`no_target_remedy`], sends nothing
 /// there), a short-flag cluster that may hold `-R` ([`buried_repo_flag`]),
-/// any other call that reaches GitHub and names `github.localhost`
-/// ([`names_github_localhost`]), or a flag before `api` or `search`
+/// a call that reaches GitHub while `GH_HOST` or `GH_REPO` names
+/// `github.localhost` ([`environment_names_github_localhost`]), or a flag
+/// before `api` or `search`
 /// ([`cobra_command_index`]), where knives would read neither the endpoint
 /// nor the owner that gh acts on. Each runs before any mint, whatever token
 /// the caller holds, and names no argument: an argument can carry a
@@ -592,9 +593,9 @@ fn argument_refusal(args: &[String]) -> Option<String> {
                 .to_owned(),
         );
     }
-    if no_target_remedy(args).is_some() && names_github_localhost(args) {
+    if no_target_remedy(args).is_some() && environment_names_github_localhost() {
         return Some(
-            "this call names github.localhost or a subdomain of it, whose API gh reaches over plain http, credentials included, so gh does not run."
+            "GH_HOST or GH_REPO names github.localhost or a subdomain of it, whose API gh reaches over plain http, credentials included, so gh does not run."
                 .to_owned(),
         );
     }
@@ -618,43 +619,38 @@ fn argument_refusal(args: &[String]) -> Option<String> {
     ))
 }
 
-/// Whether a call names a host of the `github.localhost` family, in any
-/// case, in an argument word, `GH_HOST` or `GH_REPO`: `github.localhost`
-/// itself or any subdomain of it. gh 2.98 reaches that host's API over
-/// plain http (`internal/ghinstance/host.go`), and it normalizes a
-/// repository's or `GH_HOST`'s host in the family to `github.localhost`,
-/// so a subdomain reaches it too. gh picks a call's host in more ways than
-/// knives follows ([`receipt_auth::plain_http`] follows the ones it can:
-/// `--hostname`, a repository's or selector's host, `GH_HOST`), so any word
-/// that names the family refuses the call, plain text included.
-fn names_github_localhost(args: &[String]) -> bool {
-    let variables = ["GH_HOST", "GH_REPO"]
+/// Whether `GH_HOST` or `GH_REPO` names a host of the `github.localhost`
+/// family, in any case: `github.localhost` itself or any subdomain of it.
+/// gh 2.98 reaches that host's API over plain http
+/// (`internal/ghinstance/host.go`), and it normalizes a repository's or
+/// `GH_HOST`'s host in the family to `github.localhost`, so a subdomain
+/// reaches it too. [`receipt_auth::plain_http`] follows the hosts knives
+/// reads from the arguments (`--hostname`, a repository's or selector's
+/// host, a fork's source). An argument word that holds the name as text,
+/// such as a search term or a template, names no host, and gh sends such a
+/// call to GitHub over https.
+fn environment_names_github_localhost() -> bool {
+    ["GH_HOST", "GH_REPO"]
         .into_iter()
-        .filter_map(|name| std::env::var(name).ok());
-    args.iter()
-        .cloned()
-        .chain(variables)
-        .any(|word| text_names_github_localhost(&word))
+        .filter_map(|name| std::env::var(name).ok())
+        .any(|value| text_names_github_localhost(&value))
 }
 
-/// Whether `text` names a host of the `github.localhost` family
-/// ([`names_github_localhost`]), in any case.
+/// Whether `text` names a host of the `github.localhost` family, in any
+/// case.
 pub(super) fn text_names_github_localhost(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    let flag = lower.starts_with('-');
     lower
         .match_indices("github.localhost")
-        .any(|(at, _)| host_starts_at(&lower, at, flag))
+        .any(|(at, _)| host_starts_at(&lower, at))
 }
 
 /// Whether a host name, or a label of one, may start at byte `at` of
-/// `word`: at its start, after a `.`, after a character no host name holds,
-/// or after a letter of a flag word (pflag reads `-dRgithub.localhost/…` as
-/// `-d -R github.localhost/…`).
-fn host_starts_at(word: &str, at: usize, flag: bool) -> bool {
+/// `word`: at its start, after a `.`, or after a character no host name
+/// holds.
+fn host_starts_at(word: &str, at: usize) -> bool {
     match word.get(..at).unwrap_or_default().chars().next_back() {
         None | Some('.') => true,
-        Some(letter) if flag && letter.is_ascii_alphabetic() => true,
         Some(other) => !(other.is_ascii_alphanumeric() || other == '-'),
     }
 }
