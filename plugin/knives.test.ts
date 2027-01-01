@@ -869,6 +869,101 @@ test.serial.skipIf(realBinary.length === 0)(
 );
 
 test.serial.skipIf(realBinary.length === 0)(
+  "the OMP adapter gives guidance again once a shake takes its block from the model's view alone",
+  async () => {
+    type Handler = (event: unknown, ctx: unknown) => Promise<unknown>;
+    type Part = { readonly type: string; readonly text?: string; readonly id?: string };
+    type Entry = {
+      readonly type: string;
+      readonly id: string;
+      readonly message: { readonly role: string; readonly content: readonly Part[] };
+    };
+    try {
+      await withRepository(async ({ home, root, file }) => {
+        process.env["KNIVES_CONFIG_HOME"] = home;
+        const handlers = new Map<string, Handler>();
+        // Loaded by path for the reason the chat-turn test above gives: omp's types stay out of
+        // the plugin's typecheck.
+        const adapter = join(import.meta.dir, "..", "omp", "extensions", "knives.ts");
+        const knivesExtension = (await import(adapter)).default as (api: unknown) => void;
+        knivesExtension({ on: (name: string, handler: Handler) => handlers.set(name, handler) });
+        // omp 19.9 keeps each entry as it was stored and applies a shake to the model's view alone:
+        // `getBranch()` still holds a result the shake elided, `getModelBranch()` its placeholder.
+        const branch: Entry[] = [];
+        const elided = new Set<string>();
+        const modelView = (): Entry[] =>
+          branch.map((entry) =>
+            elided.has(entry.id)
+              ? {
+                  ...entry,
+                  message: {
+                    ...entry.message,
+                    content: [{ type: "text", text: "[shaken ~6000 tokens]" }],
+                  },
+                }
+              : entry
+          );
+        const sessionManager = {
+          getSessionId: () => "shaken",
+          getBranch: () => [...branch],
+          getModelBranch: modelView,
+        };
+        await handlers.get("session_start")?.({}, { cwd: root, sessionManager });
+        const ctx = { cwd: root, getSystemPrompt: () => ["base"], sessionManager };
+        const read = async (turn: string): Promise<number> => {
+          const call = `${turn}-call`;
+          branch.push({
+            type: "message",
+            id: turn,
+            message: { role: "assistant", content: [{ type: "toolCall", id: call }] },
+          });
+          const result = (await handlers.get("tool_result")?.(
+            {
+              toolName: "read",
+              toolCallId: call,
+              input: { path: file },
+              content: [{ type: "text", text: "tool output" }],
+            },
+            ctx
+          )) as { content?: Part[] } | undefined;
+          const content = result?.content ?? [{ type: "text", text: "tool output" }];
+          branch.push({
+            type: "message",
+            id: `${turn}-result`,
+            message: { role: "toolResult", content },
+          });
+          return (
+            content
+              .map((part) => part.text ?? "")
+              .join("")
+              .split("<knives-guidance-").length - 1
+          );
+        };
+
+        const first = await read("one");
+        const held = await read("two");
+        // A shake that elides a result without a block takes nothing from the model.
+        elided.add("two-result");
+        const kept = await read("three");
+        elided.add("one-result");
+        const lost = await read("four");
+        const after = await read("five");
+
+        expect([first, held, kept, lost, after]).toEqual([1, 0, 0, 1, 0]);
+        // The stored branch still holds the first block.
+        expect(
+          branch
+            .find((entry) => entry.id === "one-result")
+            ?.message.content.some((part) => part.text?.includes("<knives-guidance-"))
+        ).toBe(true);
+      });
+    } finally {
+      restoreEnvironment();
+    }
+  }
+);
+
+test.serial.skipIf(realBinary.length === 0)(
   "the OMP adapter tells a roster change once, and the roster again once its notice leaves the context",
   async () => {
     type Handler = (event: unknown, ctx: unknown) => Promise<unknown>;
@@ -1048,6 +1143,98 @@ test.serial(
           { turn: "late-call", guidance: ["ccc3", "ddd4"], notices: ["ddd4"] },
         ]);
       });
+  }
+);
+
+test.serial(
+  "the OMP adapter reports the blocks of the model's view where omp has one, and of the stored branch where it has none",
+  async () => {
+    type Handler = (event: unknown, ctx: unknown) => Promise<unknown>;
+    type Part = { readonly type: string; readonly text?: string; readonly id?: string };
+    type Entry = {
+      readonly type: string;
+      readonly id: string;
+      readonly message?: { readonly role: string; readonly content: readonly Part[] };
+    };
+    const block = (kind: "guidance" | "notice", nonce: string): string =>
+      `<knives-${kind}-${nonce} repo="managed">body</knives-${kind}-${nonce}>`;
+    const assistant = (id: string): Entry => ({
+      type: "message",
+      id,
+      message: { role: "assistant", content: [{ type: "toolCall", id: `${id}-call` }] },
+    });
+    const toolResult = (id: string, text: string): Entry => ({
+      type: "message",
+      id,
+      message: { role: "toolResult", content: [{ type: "text", text }] },
+    });
+    const stored: Entry[] = [
+      assistant("t0"),
+      toolResult("t0-result", "out"),
+      assistant("t1"),
+      toolResult("t1-result", `out ${block("guidance", "aaa1")}`),
+      assistant("t2"),
+      toolResult("t2-result", `out ${block("guidance", "bbb2")}${block("notice", "bbb2")}`),
+      assistant("t3"),
+    ];
+    // omp 19.9's view after a shake: the elided results hold a placeholder, the stored ones do not.
+    const shaken = (...ids: string[]): Entry[] =>
+      stored.map((entry) =>
+        ids.includes(entry.id) ? toolResult(entry.id, "[shaken ~6000 tokens]") : entry
+      );
+    const managers = [
+      // omp 18.18.6: no reader of the model's view; a shake rewrites the stored entries.
+      { getSessionId: () => "s", getBranch: () => [...stored] },
+      { getSessionId: () => "s", getBranch: () => [...stored], getModelBranch: () => [...stored] },
+      // A shake that elides a result without a block.
+      {
+        getSessionId: () => "s",
+        getBranch: () => [...stored],
+        getModelBranch: () => shaken("t0-result"),
+      },
+      // A shake that elides a result with a block.
+      {
+        getSessionId: () => "s",
+        getBranch: () => [...stored],
+        getModelBranch: () => shaken("t1-result"),
+      },
+    ];
+    await mockRequest("{}", async (record) => {
+      const handlers = new Map<string, Handler>();
+      // Loaded by path for the reason the chat-turn test above gives: omp's types stay out of
+      // the plugin's typecheck.
+      const adapter = join(import.meta.dir, "..", "omp", "extensions", "knives.ts");
+      const knivesExtension = (await import(adapter)).default as (api: unknown) => void;
+      knivesExtension({ on: (name: string, handler: Handler) => handlers.set(name, handler) });
+      for (const sessionManager of managers) {
+        await handlers.get("session_start")?.({}, { cwd: "/repo", sessionManager });
+        await handlers.get("tool_result")?.(
+          {
+            toolName: "read",
+            toolCallId: "t3-call",
+            input: { path: "/repo/src/file.ts" },
+            content: [{ type: "text", text: "tool output" }],
+          },
+          { cwd: "/repo", getSystemPrompt: () => ["base"], sessionManager }
+        );
+      }
+      const sent = (await readFile(`${record}.stdin`, "utf8"))
+        .split("\n")
+        .filter((line) => line.length > 0)
+        .map((line) => {
+          const request: unknown = JSON.parse(line);
+          return typeof request === "object" && request !== null && "context" in request
+            ? request.context
+            : undefined;
+        });
+      const whole = { turn: "t3", guidance: ["aaa1", "bbb2"], notices: ["bbb2"] };
+      expect(sent).toEqual([
+        whole,
+        whole,
+        whole,
+        { turn: "t3", guidance: ["bbb2"], notices: ["bbb2"] },
+      ]);
+    });
   }
 );
 

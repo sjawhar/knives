@@ -82,6 +82,25 @@ function modelContext(branch: readonly SessionEntry[], toolCallId: string): Mode
   return { turn, guidance: [...guidance], notices: [...notices] };
 }
 
+/** omp 19.9's reader of the branch with its branch-local edits applied. */
+type ModelBranchReader = { getModelBranch(): SessionEntry[] };
+
+/**
+ * The branch with its branch-local edits applied. omp 19.9 applies a shake, and the pass that prunes
+ * stale tool results where each run ends, to that view of the branch alone: `getBranch()`
+ * keeps each result they elided as it was stored, so a block the model has lost would count as held
+ * and never be given again. The view still lists the entries before the newest compaction and
+ * `/clear`, so `modelContext` counts only those after its `start`, as on the stored branch. omp
+ * builds the next request from these same entries: nothing here writes into them. omp 18.18.6
+ * rewrites the stored entries in place instead, and has no such reader.
+ */
+function modelBranch(sessionManager: ExtensionContext["sessionManager"]): readonly SessionEntry[] {
+  // A test of the property, not a type guard: once omp's type declares the reader, a guard would
+  // leave `never` for an omp without it.
+  const reader = sessionManager as typeof sessionManager & Partial<ModelBranchReader>;
+  return typeof reader.getModelBranch === "function" ? reader.getModelBranch() : reader.getBranch();
+}
+
 export default function knivesExtension(pi: ExtensionAPI): void {
   const options = readOptions(undefined);
   // The hooks for the session and directory omp is in now. omp keeps this one extension instance
@@ -110,7 +129,7 @@ export default function knivesExtension(pi: ExtensionAPI): void {
   });
 
   // Handling these with no session reducer registered makes omp read the whole history before
-  // each of them, so the tool hook's `getBranch()` never meets a partially read session.
+  // each of them, so the tool hook's read of the branch never meets a partially read session.
   const bindSession = async (_event: unknown, ctx: ExtensionContext): Promise<void> => {
     hooksFor(ctx);
   };
@@ -148,7 +167,7 @@ export default function knivesExtension(pi: ExtensionAPI): void {
         // chat guidance — so the binary injects none of it into a tool result again.
         system: ctx.getSystemPrompt(),
         // Which of the blocks it injected the model still sees, so it injects a lost one again.
-        context: modelContext(ctx.sessionManager.getBranch(), event.toolCallId),
+        context: modelContext(modelBranch(ctx.sessionManager), event.toolCallId),
       },
       output
     );
