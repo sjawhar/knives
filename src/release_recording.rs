@@ -6,6 +6,7 @@ use std::fmt::Debug;
 
 use knives::bind::Fork;
 use knives::cli::Exit;
+use knives::config::Registry;
 use knives::ids::CommitId;
 use knives::jj::{Landed, Staged, WriteFacts};
 use knives::ledger::{Entry, Ledger, inline_human_text};
@@ -226,12 +227,23 @@ impl<'f, T> Recording<'f, T> {
 /// path that the fork's change made it take as a changed fork
 /// ([`Recording::changed_path`]), never as an error.
 ///
+/// Before the second lock, with no lock held, the driver pulls the shared
+/// ledger of `registry` again, so the reads under that lock see each record
+/// another machine sent while this one pushed: a competing record of the
+/// same write then answers as one this machine made. A pull that fails
+/// refuses as a changed fork, as a first pass refuses on one: a record
+/// another machine made cannot be ruled out. Each machine sends only its own
+/// ledger ref, never forced, so no send of the ledger refuses over another
+/// machine's event: a record another machine sends after this pull is not
+/// seen.
+///
 /// Either note calls a pushed ref unrecorded only if the ledger read under
 /// the second lock holds no event whose first evidence is that commit.
 /// Otherwise it identifies the event. If that locked read is unavailable, the
 /// note leaves the ref's recorded status unknown.
 pub(crate) fn record_in_two_passes<T>(
     fork: &Fork<'_>,
+    registry: &Registry,
     verb: &str,
     body: impl Fn(&mut Recording<'_, T>) -> anyhow::Result<Exit>,
 ) -> anyhow::Result<Exit> {
@@ -254,6 +266,19 @@ pub(crate) fn record_in_two_passes<T>(
     recording.lock().release();
     for (namespace, commit) in &prepared.writes {
         Publication::of(fork, *namespace).push(commit)?;
+    }
+    let unpulled =
+        knives::ledger_sweep::pull(registry, &[&fork.upstream]).problems_for(&fork.upstream);
+    if !unpulled.is_empty() {
+        // No ledger was read under a second lock, so the note leaves each
+        // pushed ref's recorded status unknown.
+        let change = format!(
+            "the shared ledger could not be pulled again after the push, so a record another \
+             machine made meanwhile cannot be ruled out: {}",
+            unpulled.join("; ")
+        );
+        changed_fork(fork, verb, &prepared.writes, &[change], None);
+        return Ok(Exit::Incomplete);
     }
     let lock = match ForkLock::acquire(&fork.upstream) {
         Ok(lock) => ForkHold::of(lock),

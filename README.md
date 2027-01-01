@@ -171,9 +171,20 @@ during the push, it exits `3`, names what changed, moves no bookmark and
 appends no event, and the same command can run again. An error in taking the
 lock again or in that second check, which no change of the fork explains,
 fails the command with that error, after a line that names the write it pushed
-and says that it moved no bookmark and appended no event. A `cut --at` whose same
-name and commit another writer already recorded returns its normal
-already-recorded result, without a duplicate event. An existing local ref at
+and says that it moved no bookmark and appended no event. After the push, with
+no lock held, the command pulls the shared ledger again, so the second check
+sees a record another machine sent while it pushed; a pull that fails refuses
+as a changed fork. Each machine sends only its own ledger ref, so a record
+another machine sends after that pull is not seen. A dated or series
+`cut --at` whose same name and commit another writer already recorded
+returns its normal already-recorded result (exit `0`), without a duplicate
+event. With `--expect` it refuses instead (exit `3`) as a changed fork,
+naming `another writer recorded <name>, and nothing compared that record with
+the approved packet <file>`: nothing compared the other writer's losses with
+the packet. It appends no event, and the root ref it pushed stays on the
+publish remote as the write the other writer's event records. A fixed
+branch's cut in that case refuses as a changed fork (exit `3`), with or
+without `--expect`. An existing local ref at
 another commit or a symbolic ref, including a dangling one, is not replaced.
 Release edits and reaping keep these refs, so Git garbage collection cannot
 prune those recorded commits.

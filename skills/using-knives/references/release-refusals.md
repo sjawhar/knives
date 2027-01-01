@@ -29,9 +29,17 @@ Every write a release command records — a cut, a `cut --at` record, a fixed br
 - An error in that second check is no changed fork: the command names the
   write it pushed, says it moved no bookmark and appended no event, and fails
   with that error. Read the error before you run the command again.
-- A `cut --at` whose second pass finds that another writer already recorded
-  its same name at its same commit returns the normal already-recorded result,
-  with no duplicate event or changed-fork refusal.
+- A dated or series `cut --at` whose second pass finds that another writer
+  already recorded its same name at its same commit returns the normal
+  already-recorded result (exit `0`), with no duplicate event or changed-fork
+  refusal. With `--expect`, it refuses as a changed fork (exit `3`):
+  `another writer recorded <name>, and nothing compared that record with the
+  approved packet <file>`. It appends no event, and the root ref it pushed
+  stays on the publish remote as the write the other writer's event records.
+  A fixed branch's cut there refuses as a changed fork with or without
+  `--expect`. The second pass sees a record another machine sent to the
+  shared ledger because the command pulls the ledger again after the push; a
+  record sent after that pull is not seen.
 
 ## When a refusal names a write this clone does not hold
 
