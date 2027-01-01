@@ -34,10 +34,28 @@ const blockEnvelope =
  * Only entries after the latest compaction or `/clear` boundary count. A compaction's kept tail
  * may hold a block too; counting it as lost costs one more copy, where counting a lost block as
  * held would leave the session without that guidance or that roster.
+ *
+ * The search for the turn stops at that boundary too. omp 19.9 keeps messages before the newest
+ * compaction's cut, and never one after that compaction, out of memory, and reads a message's
+ * stored record back when its content is read. It may also store a reply only after that reply's
+ * calls have reported: a search of the whole branch for such a call read back every turn before
+ * the cut at each of its results. A call made before the boundary (a tool that ran past its
+ * deadline) reports its call id as its turn, as a call whose reply is not stored yet always has.
+ * The model sees no more of it: omp discards what a tool reports after its deadline, and the blocks
+ * its turn delivered before the boundary, which the old report kept for this one result, count as
+ * lost at the next result of a later turn anyway.
  */
 function modelContext(branch: readonly SessionEntry[], toolCallId: string): ModelContext {
-  let turn = toolCallId;
+  let start = 0;
   for (let index = branch.length - 1; index >= 0; index--) {
+    const type = branch[index]?.type;
+    if (type === "compaction" || type === "reset_boundary") {
+      start = index + 1;
+      break;
+    }
+  }
+  let turn = toolCallId;
+  for (let index = branch.length - 1; index >= start; index--) {
     const entry = branch[index];
     if (
       entry?.type === "message" &&
@@ -45,14 +63,6 @@ function modelContext(branch: readonly SessionEntry[], toolCallId: string): Mode
       entry.message.content.some((part) => part.type === "toolCall" && part.id === toolCallId)
     ) {
       turn = entry.id;
-      break;
-    }
-  }
-  let start = 0;
-  for (let index = branch.length - 1; index >= 0; index--) {
-    const type = branch[index]?.type;
-    if (type === "compaction" || type === "reset_boundary") {
-      start = index + 1;
       break;
     }
   }
