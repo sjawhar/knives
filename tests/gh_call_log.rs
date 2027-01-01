@@ -195,6 +195,38 @@ fn an_agent_api_call_writes_one_record_without_its_token_or_body_and_keeps_gh_ou
 }
 
 #[test]
+fn a_recorded_path_or_argument_holds_no_fragment() {
+    // Given: agent calls whose URL carries a fragment, which gh never sends
+    // and which may hold a credential: an endpoint gh runs, and a plain http
+    // one knives refuses.
+    const MARKER: &str = "SyntheticFragmentSecret";
+    let host = concat!("github", ".com");
+    for scheme in ["https", "http"] {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let log = scratch.path().join("calls");
+        let endpoint = format!("{scheme}://api.{host}/user#access_token={MARKER}");
+
+        // When: knives runs it.
+        knives_gh(
+            scratch.path(),
+            &["api", &endpoint],
+            &[("KNIVES_GH_CALL_LOG_DIR", &log)],
+            &[("OMP_SESSION_ID", SESSION)],
+        );
+
+        // Then: the record's path and argument are the URL up to its
+        // fragment, and the record holds no part of it.
+        let found = records(&log);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let (_, record) = &found[0];
+        let cut = format!("{scheme}://api.{host}/user");
+        assert_eq!(record["path"], cut, "{record}");
+        assert_eq!(record["args"], serde_json::json!([cut]), "{record}");
+        assert!(!every_byte(&log).contains(MARKER), "{record}");
+    }
+}
+
+#[test]
 fn each_call_appends_its_own_record() {
     // Given: two calls of one agent session.
     let scratch = tempfile::tempdir().expect("scratch");
@@ -1107,6 +1139,74 @@ fn a_credential_or_a_token_in_any_case_in_the_call_is_never_recorded() {
 }
 
 #[test]
+fn an_owner_that_spells_an_inherited_credential_is_never_recorded() {
+    // Given: an agent's call whose GH_REPO owner spells the inherited
+    // GITHUB_TOKEN, which knives routes to a minted token for that owner.
+    const CREDENTIAL: &str = "OpaqueOwnerCredential";
+    let scratch = tempfile::tempdir().expect("scratch");
+    let log = scratch.path().join("calls");
+    let mut command = knives_gh_command(
+        scratch.path(),
+        &["api", "user"],
+        &[("KNIVES_GH_CALL_LOG_DIR", &log)],
+        &[
+            ("OMP_SESSION_ID", SESSION),
+            ("GITHUB_TOKEN", CREDENTIAL),
+            ("GH_REPO", "OpaqueOwnerCredential/widgets"),
+        ],
+    );
+    command.env_remove("GH_HOST").env_remove("GH_TOKEN");
+
+    // When: knives runs it.
+    command.output().expect("run knives gh");
+
+    // Then: the record names the minted route and holds no credential.
+    let found = records(&log);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let (_, record) = &found[0];
+    assert_eq!(record["token"], "installation", "{record}");
+    assert_eq!(record["profile"], "agent", "{record}");
+    assert_eq!(record["owner"], serde_json::Value::Null, "{record}");
+    let written = every_byte(&log).to_ascii_lowercase();
+    assert!(!written.contains("opaqueownercredential"), "{written}");
+}
+
+#[test]
+fn a_profile_that_spells_an_inherited_credential_is_never_recorded() {
+    // Given: an agent's routed call whose helper profile spells the
+    // inherited GITHUB_TOKEN.
+    const CREDENTIAL: &str = "OpaqueProfileCredential";
+    let scratch = tempfile::tempdir().expect("scratch");
+    let log = scratch.path().join("calls");
+    let mut command = knives_gh_command(
+        scratch.path(),
+        &["api", "repos/acme/widgets"],
+        &[("KNIVES_GH_CALL_LOG_DIR", &log)],
+        &[("OMP_SESSION_ID", SESSION), ("GITHUB_TOKEN", CREDENTIAL)],
+    );
+    command.env_remove("GH_HOST").env_remove("GH_TOKEN");
+    let host = concat!("github", ".com");
+    fs::write(
+        scratch.path().join("gitconfig"),
+        format!("[credential \"https://{host}/\"]\n\thelper = !gh-app-token {CREDENTIAL}\n"),
+    )
+    .expect("write gitconfig");
+
+    // When: knives runs it.
+    command.output().expect("run knives gh");
+
+    // Then: the record names the minted route, but not the profile.
+    let found = records(&log);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let (_, record) = &found[0];
+    assert_eq!(record["token"], "installation", "{record}");
+    assert_eq!(record["owner"], "acme", "{record}");
+    assert_eq!(record["profile"], serde_json::Value::Null, "{record}");
+    let written = every_byte(&log).to_ascii_lowercase();
+    assert!(!written.contains("opaqueprofilecredential"), "{written}");
+}
+
+#[test]
 fn an_opaque_inherited_credential_is_scrubbed_from_every_refusal_field() {
     const CREDENTIAL: &str = "FixtureOpaqueCredential";
     let scratch = tempfile::tempdir().expect("scratch");
@@ -1687,7 +1787,11 @@ fn credential_source_follows_the_selected_hosts_precedence() {
             "GITHUB_ENTERPRISE_TOKEN",
             "inherited",
         ),
-        ("github.localhost", &[0, 1, 2, 3], "GH_TOKEN", "inherited"),
+        // gh reaches the github.localhost family over plain http, so knives
+        // refuses it; a *.ghe.com host gets https and the GH_TOKEN family.
+        // This agent session requires no token, so knives routes the call as
+        // any other, and gh sends the minted token as GH_TOKEN.
+        ("example.ghe.com", &[0, 1, 2, 3], "GH_TOKEN", "inherited"),
         ("example.ghe.com", &[0, 2, 3], "GH_TOKEN", "inherited"),
         ("example.ghe.com", &[1, 2, 3], "GH_TOKEN", "installation"),
         ("forge.example", &[], "gh_config", "gh_config"),
@@ -1783,7 +1887,7 @@ fn explicit_authorization_takes_precedence_over_environment_authentication() {
         ][..],
         &[
             "api",
-            "http://fixture:SyntheticUserInfo@forge.example/api/v3/rate_limit",
+            "https://fixture:SyntheticUserInfo@forge.example/api/v3/rate_limit",
         ],
     ] {
         let scratch = tempfile::tempdir().expect("scratch");
@@ -1856,7 +1960,7 @@ fn an_empty_first_authorization_header_uses_the_environment_token() {
         &[("KNIVES_GH_CALL_LOG_DIR", &log)],
         &[
             ("OMP_SESSION_ID", SESSION),
-            ("GH_HOST", "github.localhost"),
+            ("GH_HOST", "example.ghe.com"),
             ("GH_TOKEN", "SyntheticEnvironment"),
         ],
     );

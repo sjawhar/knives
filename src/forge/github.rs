@@ -357,9 +357,10 @@ enum HeadOwner {
 /// is refused: the forge nulls the field and names it in `errors`, and the
 /// whole wide list fails. That credential is not an accident — a fork's
 /// upstream is by definition a repository we do not own, so no App
-/// installation exists there and a personal token is what reaches it. REST
+/// installation exists there, and what reaches it is a profile's personal
+/// token or a read-only App token narrowed to another repository. REST
 /// reads the same fact out of the base repository's own pull-request payload
-/// (`head.repo.owner.login`), which that token may read.
+/// (`head.repo.owner.login`), which either token may read.
 ///
 /// A number present with `None` is an answered absence — the head repository
 /// was deleted — and is never asked again.

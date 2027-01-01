@@ -1232,6 +1232,59 @@ fn a_selector_url_beats_the_repo_flag_gh_repo_and_the_checkout_remote() {
 }
 
 #[test]
+fn gh_s_built_in_co_alias_is_read_as_pr_checkout() {
+    // Given: gh 2.98 writes the alias `co: pr checkout` into a fresh config
+    // (`internal/config/config.go`), a git checkout whose origin is
+    // another owner's, and a helper that mints per owner.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let work = scratch.path().join("work");
+    let host = concat!("github", ".com");
+    lab::git_repository(
+        &work,
+        &[("origin", &format!("https://{host}/checkout/repo.git"))],
+    );
+    let helper_dir = fake_app_token();
+    let gitconfig = token_config(helper_dir.path(), "fallback");
+    let run = |url: &str| {
+        let (dir, log) = fake_gh();
+        let output = knives_cmd(helper_dir.path())
+            .args(["gh", "--", "co", url])
+            .current_dir(&work)
+            .env_remove("GH_REPO")
+            .env("KNIVES_REAL_GH", dir.path().join("gh"))
+            .env("FAKE_GH_LOG", &log)
+            .env("PATH", helper_path(helper_dir.path()))
+            .env("GIT_CONFIG_GLOBAL", &gitconfig)
+            .output()
+            .expect("run knives gh");
+        (output, fs::read_to_string(&log).ok())
+    };
+
+    // When: `gh co` names a pull request of another owner by its URL.
+    let url = format!("https://{host}/other/widgets/pull/1");
+    let (output, recorded) = run(&url);
+
+    // Then: the token is that owner's, as for `gh pr checkout <url>`, and
+    // gh gets the caller's own words.
+    assert!(output.status.success(), "{output:?}");
+    let recorded = recorded.expect("fake gh ran");
+    assert!(
+        recorded.contains("GH_TOKEN=tok-other"),
+        "{recorded}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(recorded.starts_with(&format!("co\n{url}\n")), "{recorded}");
+
+    // When/Then: a pull request URL of github.localhost, which gh reaches
+    // over plain http, is refused, as for `gh pr checkout <url>`.
+    let (output, recorded) = run("https://github.localhost/acme/widgets/pull/1");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(recorded, None, "gh ran");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("plain http"), "{stderr}");
+}
+
+#[test]
 fn a_url_that_is_not_a_selector_does_not_route() {
     // Given: a scratch directory with no remote and a helper that mints per owner.
     let scratch = tempfile::tempdir().expect("scratch");
@@ -1268,6 +1321,213 @@ fn a_url_that_is_not_a_selector_does_not_route() {
         assert!(
             !recorded.contains("GH_TOKEN=tok-acme"),
             "{arguments:?}: {recorded}"
+        );
+    }
+}
+
+/// `gh api` calls that give acme's endpoint as a full https URL of GitHub's
+/// API host as gh 2.98 sends it `GH_TOKEN`: as written, in any case, with no
+/// port or trailing dot.
+fn acme_full_api_url_calls() -> Vec<Vec<String>> {
+    let host = concat!("github", ".com");
+    let pulls = format!("https://api.{host}/repos/acme/widgets/pulls?state=open");
+    let plain = format!("https://API.{}/orgs/acme/repos", host.to_ascii_uppercase());
+    let upload = format!("https://uploads.{host}/repos/acme/widgets/releases/1/assets?name=a.txt");
+    let user = format!("https://api.{host}/users/acme");
+    let calls: [&[&str]; 5] = [
+        &["api", &pulls],
+        &["api", "-X", "GET", &pulls, "--jq", ".[].number"],
+        &["api", &plain, "--paginate"],
+        &["api", "--method", "POST", &upload, "--input", "a.txt"],
+        &["api", "--", &user],
+    ];
+    calls
+        .iter()
+        .map(|call| call.iter().map(|word| (*word).to_owned()).collect())
+        .collect()
+}
+
+#[test]
+fn a_full_api_url_routes_gh_api_outside_a_checkout() {
+    // Given: a scratch directory with no remote and a helper that mints per owner.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let helper_dir = fake_app_token();
+    let gitconfig = token_config(helper_dir.path(), "fallback");
+    for arguments in acme_full_api_url_calls() {
+        let (dir, log) = fake_gh();
+
+        // When: knives invokes a gh api call whose endpoint is a full URL.
+        let output = knives_cmd(helper_dir.path())
+            .args(["gh", "--"])
+            .args(&arguments)
+            .current_dir(scratch.path())
+            .env_remove("GH_REPO")
+            .env("KNIVES_REAL_GH", dir.path().join("gh"))
+            .env("FAKE_GH_LOG", &log)
+            .env("PATH", helper_path(helper_dir.path()))
+            .env("GIT_CONFIG_GLOBAL", &gitconfig)
+            .output()
+            .expect("run knives gh");
+
+        // Then: the token is that of the owner the URL's path names, gh gets
+        // the URL as it was given, and no no-target line is printed.
+        let recorded = fs::read_to_string(&log).expect("fake gh ran");
+        assert!(
+            recorded.contains("GH_TOKEN=tok-acme"),
+            "{arguments:?}: {recorded}"
+        );
+        let url = arguments
+            .iter()
+            .find(|word| word.contains("://"))
+            .expect("a full URL");
+        assert!(
+            recorded.lines().any(|line| line == url),
+            "{arguments:?}: {recorded}"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("no target repository"),
+            "{arguments:?}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn a_full_api_url_beats_gh_repo_and_the_checkout_remote() {
+    // Given: a checkout that gh resolves to another owner's repository,
+    // GH_REPO naming a third, and a helper that mints per owner.
+    let lab = lab::Lab::new();
+    git_config(&lab.work, &["remote.token-spec.gh-resolved", "other/thing"]);
+    let helper_dir = fake_app_token();
+    let gitconfig = token_config(helper_dir.path(), "fallback");
+    for arguments in acme_full_api_url_calls() {
+        for gh_repo in [None, Some("elsewhere/thing")] {
+            let (dir, log) = fake_gh();
+
+            // When: the call's URL names acme, the owner gh acts on.
+            let mut command = knives_cmd(helper_dir.path());
+            command
+                .args(["gh", "--"])
+                .args(&arguments)
+                .current_dir(&lab.work)
+                .env("KNIVES_REAL_GH", dir.path().join("gh"))
+                .env("FAKE_GH_LOG", &log)
+                .env("PATH", helper_path(helper_dir.path()))
+                .env("GIT_CONFIG_GLOBAL", &gitconfig);
+            match gh_repo {
+                Some(spec) => command.env("GH_REPO", spec),
+                None => command.env_remove("GH_REPO"),
+            };
+            let output = command.output().expect("run knives gh");
+
+            // Then: the token is acme's, not the checkout's or GH_REPO's.
+            assert!(output.status.success(), "{arguments:?}: {output:?}");
+            let recorded = fs::read_to_string(&log).expect("fake gh ran");
+            assert!(
+                recorded.contains("GH_TOKEN=tok-acme"),
+                "{arguments:?} GH_REPO={gh_repo:?}: {recorded}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_full_url_of_another_host_does_not_route_by_its_path() {
+    // Given: a checkout that gh resolves to another owner's repository, and a
+    // helper that mints per owner.
+    let lab = lab::Lab::new();
+    let host = concat!("github", ".com");
+    git_config(&lab.work, &["remote.token-spec.gh-resolved", "other/thing"]);
+    let helper_dir = fake_app_token();
+    let gitconfig = token_config(helper_dir.path(), "fallback");
+    // gh sends GH_TOKEN to the web host, its subdomains and `*.ghe.com`,
+    // and reads it for another scheme's URL too, but knives mints an App
+    // token for a full URL of GitHub's API hosts alone. Another host and a
+    // URL with a user get no GH_TOKEN at all.
+    let caller_reads_gh_token = [
+        format!("https://{host}/repos/acme/widgets"),
+        format!("ftp://api.{host}/repos/acme/widgets"),
+        format!("https://sub.{host}/repos/acme/widgets"),
+        format!("HTTPS://GIST.{}/repos/acme/widgets", host.to_uppercase()),
+        "https://api.acme.ghe.com/repos/acme/widgets".to_owned(),
+    ];
+    let others = [
+        format!("https://api.{host}.example/repos/acme/widgets"),
+        "https://forge.example/api/v3/repos/acme/widgets".to_owned(),
+    ];
+    // A URL user is a credential of the caller's, which gh sends there.
+    let with_user = format!("https://someone@api.{host}/repos/acme/widgets");
+    let run = |url: &str, env: Vars<'_>| {
+        let (dir, log) = fake_gh();
+        let mut command = knives_cmd(helper_dir.path());
+        command
+            .args(["gh", "--", "api", url])
+            .current_dir(&lab.work)
+            .env_remove("GH_REPO")
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("KNIVES_GH_REQUIRE_TOKEN")
+            .env("KNIVES_REAL_GH", dir.path().join("gh"))
+            .env("FAKE_GH_LOG", &log)
+            .env("PATH", helper_path(helper_dir.path()))
+            .env("GIT_CONFIG_GLOBAL", &gitconfig);
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        let output = command.output().expect("run knives gh");
+        (output, fs::read_to_string(&log).ok())
+    };
+    let required = ("KNIVES_GH_REQUIRE_TOKEN", "1");
+    for url in caller_reads_gh_token.iter().chain(&others) {
+        // When: `gh api` is given a full URL that is not one of GitHub's API host.
+        let (output, recorded) = run(url, &[]);
+
+        // Then: no token is minted, for the owner its path names or the
+        // checkout's.
+        assert!(output.status.success(), "{url}: {output:?}");
+        let recorded = recorded.expect("fake gh ran");
+        assert!(recorded.contains("GH_TOKEN=unset"), "{url}: {recorded}");
+
+        // And: when the session requires a token, gh does not run.
+        let (output, recorded) = run(url, &[required]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{url}: {stderr}");
+        assert_eq!(recorded, None, "{url}: gh ran");
+        assert!(
+            stderr.contains("KNIVES_GH_REQUIRE_TOKEN"),
+            "{url}: {stderr}"
+        );
+        // A host gh sends GH_TOKEN to is refused for the rule that holds.
+        assert_eq!(
+            stderr.contains("only when it is an https URL of api."),
+            caller_reads_gh_token.contains(url),
+            "{url}: {stderr}"
+        );
+    }
+    let (output, recorded) = run(&with_user, &[]);
+    assert!(output.status.success(), "{with_user}: {output:?}");
+    let recorded = recorded.expect("fake gh ran");
+    assert!(
+        recorded.contains("GH_TOKEN=unset"),
+        "{with_user}: {recorded}"
+    );
+    let (output, recorded) = run(&with_user, &[required]);
+    assert!(output.status.success(), "{with_user}: {output:?}");
+    let recorded = recorded.expect("fake gh ran");
+    assert!(
+        recorded.contains("GH_TOKEN=unset"),
+        "{with_user}: {recorded}"
+    );
+    for url in &caller_reads_gh_token {
+        // When: the caller passes a token of its own that gh sends there.
+        let (output, recorded) = run(url, &[required, ("GH_TOKEN", "caller-token")]);
+
+        // Then: gh runs with it.
+        assert!(output.status.success(), "{url}: {output:?}");
+        let recorded = recorded.expect("fake gh ran");
+        assert!(
+            recorded.contains("GH_TOKEN=caller-token"),
+            "{url}: {recorded}"
         );
     }
 }
@@ -2760,6 +3020,125 @@ fn an_ownerless_graphql_node_miss_names_the_checkouts_owner_and_gh_repo() {
 }
 
 #[test]
+fn a_node_miss_hint_names_the_checkouts_repository_without_its_url_user() {
+    // Given: checkouts whose remote URL holds a password, a query string or
+    // a fragment.
+    let host = concat!("github", ".com");
+    let marker = "SyntheticRemoteSecret";
+    for origin in [
+        format!("https://foo:{marker}@{host}/acme/widgets.git"),
+        format!("https://{host}/acme/widgets.git?access_token={marker}"),
+        format!("https://{host}/acme/widgets#access_token={marker}"),
+    ] {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let work = scratch.path().join("work");
+        lab::git_repository(&work, &[("origin", &origin)]);
+        let (dir, log) = fake_graphql_gh();
+        let helper_dir = fake_app_token();
+        let gitconfig = token_config(helper_dir.path(), "fallback");
+
+        // When: a GraphQL call that names only a node id misses.
+        let output = knives_cmd(helper_dir.path())
+            .args(["gh", "--", "api", "graphql", "-f", NODE_QUERY])
+            .current_dir(&work)
+            .env_remove("GH_REPO")
+            .env("KNIVES_REAL_GH", dir.path().join("gh"))
+            .env("FAKE_GH_LOG", &log)
+            .env("FAKE_GH_ANSWER", "missing")
+            .env("PATH", helper_path(helper_dir.path()))
+            .env("GIT_CONFIG_GLOBAL", &gitconfig)
+            .output()
+            .expect("run knives gh");
+
+        // Then: the hint names the repository and owner, and not the secret.
+        let recorded = fs::read_to_string(&log).expect("fake gh ran");
+        assert!(
+            recorded.contains("GH_TOKEN=tok-acme"),
+            "{origin}: {recorded}"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("knives gh: GitHub found no node"),
+            "{origin}: {stderr}"
+        );
+        assert!(stderr.contains("(acme/widgets)"), "{origin}: {stderr}");
+        assert!(!stderr.contains(marker), "{origin}: {stderr}");
+    }
+}
+
+#[test]
+fn a_file_backed_graphql_field_names_the_owner_it_holds() {
+    // Given: a checkout of checkout/repo, a helper that mints per owner, and
+    // files that hold a query naming acme and the login acme.
+    let host = concat!("github", ".com");
+    let scratch = tempfile::tempdir().expect("scratch");
+    let work = scratch.path().join("work");
+    lab::git_repository(
+        &work,
+        &[("origin", &format!("https://{host}/checkout/repo.git"))],
+    );
+    fs::write(
+        work.join("query.gql"),
+        r#"{repository(owner:"acme",name:"widgets"){id}}"#,
+    )
+    .expect("query file");
+    fs::write(work.join("owner.txt"), "acme").expect("owner file");
+    fs::write(work.join("body.json"), "{}").expect("body file");
+    let helper_dir = fake_app_token();
+    let gitconfig = token_config(helper_dir.path(), "fallback");
+    let bound = "query=query($owner:String!){repository(name:\"widgets\",owner:$owner){id}}";
+    let decoy = r#"query={repository(owner:"decoy",name:"w"){id}}"#;
+    let cases: [(Words<'_>, &str); 7] = [
+        (&["api", "graphql", "-F", "query=@query.gql"], "tok-acme"),
+        (&["api", "graphql", "--field=query=@query.gql"], "tok-acme"),
+        (
+            &["api", "graphql", "-f", bound, "-F", "owner=@owner.txt"],
+            "tok-acme",
+        ),
+        // gh reads standard input, which knives does not: no owner is known.
+        (&["api", "graphql", "-F", "query=@-"], "tok-checkout"),
+        (
+            &["api", "graphql", "-f", bound, "-F", "owner=@-"],
+            "tok-checkout",
+        ),
+        // --input is the body gh sends, so a query field names no owner.
+        (
+            &["api", "graphql", "--input", "body.json", "-f", decoy],
+            "tok-checkout",
+        ),
+        // -f sends `@query.gql` as text.
+        (
+            &["api", "graphql", "-f", "query=@query.gql"],
+            "tok-checkout",
+        ),
+    ];
+    for (call, token) in cases {
+        let (dir, log) = fake_gh();
+
+        // When: knives routes the call from the checkout.
+        let output = knives_cmd(helper_dir.path())
+            .args(["gh", "--"])
+            .args(call)
+            .current_dir(&work)
+            .env_remove("GH_REPO")
+            .env("KNIVES_REAL_GH", dir.path().join("gh"))
+            .env("FAKE_GH_LOG", &log)
+            .env("PATH", helper_path(helper_dir.path()))
+            .env("GIT_CONFIG_GLOBAL", &gitconfig)
+            .output()
+            .expect("run knives gh");
+
+        // Then: the owner the file names routes it, or the checkout does.
+        assert!(output.status.success(), "{call:?}: {output:?}");
+        let recorded = fs::read_to_string(&log).expect("fake gh ran");
+        assert!(
+            recorded.contains(&format!("GH_TOKEN={token}")),
+            "{call:?}: {recorded}"
+        );
+    }
+}
+
+#[test]
 fn a_stderr_prompt_without_a_newline_shows_before_gh_reads_the_answer() {
     use std::io::{Read as _, Write as _};
     // When: gh, on a call knives copies stderr for, writes a prompt with no
@@ -2864,5 +3243,1527 @@ fn a_graphql_call_whose_target_is_named_or_that_finds_its_node_gets_no_routing_h
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!stderr.contains("knives gh:"), "{arguments:?}: {stderr}");
+    }
+}
+
+/// A gh-app-token stand-in that appends each profile it is asked for to
+/// `profiles` in its own directory and answers `tok-<profile>`.
+fn profile_app_token() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("fake helper dir");
+    let helper = dir.path().join("gh-app-token");
+    fs::write(
+        &helper,
+        "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"${0%/*}/profiles\"\ncat > /dev/null\n\
+         printf 'username=x-access-token\\npassword=tok-%s\\n' \"$1\"\n",
+    )
+    .expect("write fake gh-app-token");
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).expect("chmod helper");
+    dir
+}
+
+/// Writes `text` as the git config file `name` in `dir`.
+fn write_gitconfig(dir: &Path, name: &str, text: &str) -> PathBuf {
+    let gitconfig = dir.join(name);
+    fs::write(&gitconfig, text).expect("write gitconfig");
+    gitconfig
+}
+
+/// A call's words after `gh`, and environment variables to set for it.
+type Words<'a> = &'a [&'a str];
+type Vars<'a> = &'a [(&'a str, &'a str)];
+
+/// What one `knives gh` call did: its output, the fake gh's log when gh ran,
+/// and the profiles the helper was asked for, when it was asked.
+struct GhCall {
+    output: std::process::Output,
+    gh: Option<String>,
+    profiles: Option<String>,
+}
+
+impl GhCall {
+    fn stderr(&self) -> String {
+        String::from_utf8_lossy(&self.output.stderr).into_owned()
+    }
+
+    /// Asserts that knives refused the call: exit 1, gh did not run, the
+    /// helper minted nothing, and stderr is one line that holds `needle`.
+    fn assert_refused(&self, call: &[&str], needle: &str) {
+        let stderr = self.stderr();
+        assert_eq!(self.output.status.code(), Some(1), "{call:?}: {stderr}");
+        assert_eq!(self.gh, None, "{call:?}: gh ran");
+        assert_eq!(self.profiles, None, "{call:?}: a token was minted");
+        assert_eq!(stderr.lines().count(), 1, "{call:?}: {stderr}");
+        assert!(stderr.contains(needle), "{call:?}: {stderr}");
+    }
+
+    /// Asserts that gh ran and exited 0, and returns its log.
+    fn assert_ran(&self, call: &[&str]) -> &str {
+        assert!(self.output.status.success(), "{call:?}: {}", self.stderr());
+        self.gh
+            .as_deref()
+            .unwrap_or_else(|| panic!("{call:?}: gh did not run: {}", self.stderr()))
+    }
+}
+
+/// Runs `knives gh -- <args>` in `helper_dir`, a directory outside any
+/// checkout, with the [`profile_app_token`] there first on PATH, `gitconfig` as git's global config, a fake
+/// gh, no token, host or target from the test's own environment, and `env`.
+fn knives_gh_call(
+    helper_dir: &Path,
+    gitconfig: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> GhCall {
+    let (dir, log) = fake_gh();
+    let profiles = helper_dir.join("profiles");
+    let _ = fs::remove_file(&profiles);
+    let mut command = knives_cmd(helper_dir);
+    command
+        .args(["gh", "--"])
+        .args(args)
+        .current_dir(helper_dir)
+        .env("KNIVES_REAL_GH", dir.path().join("gh"))
+        .env("FAKE_GH_LOG", &log)
+        .env("PATH", helper_path(helper_dir))
+        .env("GIT_CONFIG_GLOBAL", gitconfig);
+    for name in [
+        "GH_REPO",
+        "GITHUB_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+        "GH_HOST",
+        "KNIVES_GH_REQUIRE_TOKEN",
+        "GH_APP_TOKEN_PUBLIC_READ",
+    ] {
+        command.env_remove(name);
+    }
+    command.envs(env.iter().copied());
+    let output = command.output().expect("run knives gh");
+    GhCall {
+        output,
+        gh: fs::read_to_string(&log).ok(),
+        profiles: fs::read_to_string(&profiles).ok(),
+    }
+}
+
+#[test]
+fn a_plain_http_url_is_refused_before_any_mint() {
+    // Given: a helper that mints for profile agent, outside any checkout, and
+    // plain http URLs of the hosts gh sends GH_TOKEN to (gh 2.98, measured
+    // through a proxy), in any case, with a port, a trailing dot or a user.
+    let helper_dir = profile_app_token();
+    let gitconfig = token_config(helper_dir.path(), "agent");
+    let host = concat!("github", ".com");
+    let upper = host.to_ascii_uppercase();
+    let urls = [
+        format!("http://api.{host}/repos/acme/widgets"),
+        format!("http://uploads.{host}/repos/acme/widgets/releases/1/assets"),
+        format!("http://{host}/repos/acme/widgets"),
+        format!("http://gist.{host}/repos/acme/widgets"),
+        "http://acme.ghe.com/api/v3/repos/acme/widgets".to_owned(),
+        "http://api.acme.ghe.com/repos/acme/widgets".to_owned(),
+        "http://github.localhost/api/v3/repos/acme/widgets".to_owned(),
+        "http://api.github.localhost/repos/acme/widgets".to_owned(),
+        format!("HTTP://API.{upper}:80/repos/acme/widgets"),
+        format!("http://api.{host}./repos/acme/widgets"),
+        format!("http://someone@api.{host}/repos/acme/widgets"),
+    ];
+    for url in &urls {
+        let forms: [&[&str]; 3] = [
+            &["api", url],
+            &["api", "-X", "GET", url, "--jq", ".name"],
+            &["api", "--", url],
+        ];
+        for form in forms {
+            for env in [&[][..], &[("GH_TOKEN", "caller-token")][..]] {
+                // When: knives gets the call, with and without a caller token.
+                let call = knives_gh_call(helper_dir.path(), &gitconfig, form, env);
+
+                // Then: it is refused before any mint, in one line that
+                // names https:// and no part of the URL.
+                call.assert_refused(form, "https://");
+                let stderr = call.stderr().to_ascii_lowercase();
+                for part in [
+                    "acme",
+                    "widgets",
+                    "someone",
+                    "uploads",
+                    "gist",
+                    "localhost",
+                    ".com",
+                    ":80",
+                ] {
+                    assert!(!stderr.contains(part), "{form:?}: {stderr}");
+                }
+            }
+        }
+    }
+
+    // Control: the https URL of the same host mints and runs.
+    let https = format!("https://api.{host}/repos/acme/widgets");
+    let call = knives_gh_call(helper_dir.path(), &gitconfig, &["api", &https], &[]);
+    let log = call.assert_ran(&["api", &https]);
+    assert!(log.contains("GH_TOKEN=tok-agent"), "{log}");
+
+    // A plain http URL of any other host is refused too: gh 2.98 sends it
+    // the caller's enterprise token in cleartext.
+    let forge = ["api", "http://forge.example/api/v3/repos/acme/widgets"];
+    for env in [&[][..], &[("GH_ENTERPRISE_TOKEN", "caller-token")][..]] {
+        let call = knives_gh_call(helper_dir.path(), &gitconfig, &forge, env);
+        call.assert_refused(&forge, "https://");
+        assert!(!call.stderr().contains("forge"), "{}", call.stderr());
+    }
+}
+
+#[test]
+fn a_flag_before_api_or_search_is_refused() {
+    // Given: a helper that mints for profile agent, outside any checkout.
+    let helper_dir = profile_app_token();
+    let gitconfig = token_config(helper_dir.path(), "agent");
+    let host = concat!("github", ".com");
+    let https = format!("https://api.{host}/repos/acme/widgets");
+    let http = format!("http://api.{host}/repos/acme/widgets");
+    for url in [https.as_str(), http.as_str()] {
+        // gh's command finder (cobra) skips these flags and runs `gh api`.
+        let calls: [&[&str]; 6] = [
+            &["--help=false", "api", url],
+            &["-X", "GET", "api", url],
+            &["-XGET", "api", url],
+            &["--method=GET", "api", url],
+            &["-f", "a=1", "api", url],
+            &["--help", "api", url],
+        ];
+        for call in calls {
+            // When: knives gets a gh api call with a flag before `api`.
+            let result = knives_gh_call(helper_dir.path(), &gitconfig, call, &[]);
+
+            // Then: it is refused before any mint, in one line that names
+            // no argument.
+            result.assert_refused(call, "api");
+            assert!(!result.stderr().contains("acme"), "{call:?}");
+        }
+    }
+    let searches: [&[&str]; 2] = [
+        &[
+            "-L",
+            "5",
+            "search",
+            "issues",
+            "--owner",
+            "acme",
+            "FixtureWord",
+        ],
+        &["--limit=5", "search", "repos", "FixtureWord"],
+    ];
+    for call in searches {
+        let result = knives_gh_call(helper_dir.path(), &gitconfig, call, &[]);
+        result.assert_refused(call, "search");
+        assert!(!result.stderr().contains("FixtureWord"), "{call:?}");
+    }
+
+    // Controls: a flag before another command, a flag that takes `api` as
+    // its value, and flags after `api`, are not refused.
+    let controls: [&[&str]; 3] = [
+        &["-R", "acme/widgets", "pr", "view", "1"],
+        &["-i", "api", "repos/acme/widgets"],
+        &["api", "-X", "GET", &https],
+    ];
+    for call in controls {
+        let result = knives_gh_call(helper_dir.path(), &gitconfig, call, &[]);
+        result.assert_ran(call);
+    }
+}
+
+#[test]
+fn a_required_token_refuses_a_call_that_would_run_with_none() {
+    // Given: outside any checkout, a helper that mints for profile agent,
+    // and an empty git config in which no helper is named.
+    let helper_dir = profile_app_token();
+    let routed = token_config(helper_dir.path(), "agent");
+    let empty = write_gitconfig(helper_dir.path(), "empty.gitconfig", "");
+    let cases: [(Words<'_>, Vars<'_>, &Path); 10] = [
+        // No target names a repository.
+        (&["issue", "list", "--search", "FixtureWord"], &[], &routed),
+        (&["api", "user"], &[], &routed),
+        // The target's owner is no login.
+        (&["pr", "list", "-R", "a:b/FixtureRepo"], &[], &routed),
+        // No helper is named for the target.
+        (&["pr", "list", "-R", "acme/FixtureRepo"], &[], &empty),
+        // GH_TOKEN is set, but empty: knives routes nothing, and gh reads none.
+        (
+            &["pr", "list", "-R", "acme/FixtureRepo"],
+            &[("GH_TOKEN", "")],
+            &routed,
+        ),
+        // gh auth status checks a login on GitHub.
+        (&["auth", "status"], &[], &routed),
+        // `-h` is gh repo create's --homepage, not help.
+        (
+            &[
+                "repo",
+                "create",
+                "FixtureRepo",
+                "-h",
+                "https://example.invalid",
+            ],
+            &[],
+            &routed,
+        ),
+        (
+            &[
+                "repo",
+                "-h",
+                "https://example.invalid",
+                "create",
+                "FixtureRepo",
+            ],
+            &[],
+            &routed,
+        ),
+        // `--help` is the value of issue list's -a, not help.
+        (&["issue", "list", "-a", "--help"], &[], &routed),
+        // gh's command finder takes `alias` as -X's value: this is gh pr list.
+        (&["-X", "alias", "pr", "list"], &[], &routed),
+    ];
+    for (call, env, gitconfig) in cases {
+        // When: the session requires a token.
+        let mut required = env.to_vec();
+        required.push(("KNIVES_GH_REQUIRE_TOKEN", "1"));
+        let result = knives_gh_call(helper_dir.path(), gitconfig, call, &required);
+
+        // Then: gh does not run, and one line says why.
+        result.assert_refused(call, "KNIVES_GH_REQUIRE_TOKEN");
+
+        // Control: without the variable, the same call runs with no token.
+        let result = knives_gh_call(helper_dir.path(), gitconfig, call, env);
+        let log = result.assert_ran(call);
+        assert!(log.contains("GH_TOKEN=unset"), "{call:?}: {log}");
+    }
+}
+
+#[test]
+fn a_required_token_runs_local_calls_and_calls_with_a_token() {
+    // Given: outside any checkout, a helper that mints for profile agent.
+    let helper_dir = profile_app_token();
+    let gitconfig = token_config(helper_dir.path(), "agent");
+    let required = ("KNIVES_GH_REQUIRE_TOKEN", "1");
+    let caller = ("GH_TOKEN", "caller-token");
+    let github_token = ("GITHUB_TOKEN", "caller-token");
+    let cases: [(Words<'_>, Vars<'_>); 22] = [
+        // Local commands, help, and gh auth commands that read local state.
+        (&["alias", "list"], &[required]),
+        (&["--version"], &[required]),
+        (&["version"], &[required]),
+        (&["help", "pr"], &[required]),
+        (&["pr", "list", "--help"], &[required]),
+        (&["pr", "list", "-h"], &[required]),
+        (&["pr", "list", "-L", "5", "--help"], &[required]),
+        (&["api", "--help"], &[required]),
+        (&["repo", "view", "-h"], &[required]),
+        (&["auth", "token"], &[required]),
+        (&["auth", "git-credential", "get"], &[required]),
+        // A token of the caller's.
+        (&["auth", "status"], &[required, caller]),
+        (&["api", "user"], &[required, caller]),
+        (&["api", "user"], &[required, github_token]),
+        (
+            &["api", "user"],
+            &[required, ("GH_TOKEN", ""), github_token],
+        ),
+        (
+            &["api", "user", "-H", "Authorization: token fixture"],
+            &[required],
+        ),
+        (
+            &["issue", "list", "--search", "FixtureWord"],
+            &[required, caller],
+        ),
+        // Not required.
+        (&["api", "user"], &[("KNIVES_GH_REQUIRE_TOKEN", "0")]),
+        (&["api", "user"], &[("KNIVES_GH_REQUIRE_TOKEN", "")]),
+        (&["auth", "status"], &[]),
+        // A routed call gets its App token.
+        (&["pr", "list", "-R", "acme/widgets"], &[required]),
+        (&["api", "repos/acme/widgets"], &[required]),
+    ];
+    for (call, env) in cases {
+        // When: knives gets the call.
+        let result = knives_gh_call(helper_dir.path(), &gitconfig, call, env);
+
+        // Then: gh runs.
+        result.assert_ran(call);
+    }
+    for call in [
+        &["pr", "list", "-R", "acme/widgets"][..],
+        &["api", "repos/acme/widgets"][..],
+    ] {
+        let result = knives_gh_call(helper_dir.path(), &gitconfig, call, &[required]);
+        let log = result.assert_ran(call);
+        assert!(log.contains("GH_TOKEN=tok-agent"), "{call:?}: {log}");
+    }
+}
+
+#[test]
+fn a_blank_token_or_helper_password_is_no_token() {
+    // Given: outside any checkout, a helper that mints for profile agent,
+    // and a second helper that answers a password of one space. gh takes
+    // the first non-empty token variable, so a blank GH_TOKEN hides
+    // GITHUB_TOKEN, and a blank token is no credential.
+    let helper_dir = profile_app_token();
+    let routed = token_config(helper_dir.path(), "agent");
+    let blank_dir = tempfile::tempdir().expect("blank helper dir");
+    let blank = blank_dir.path().join("gh-app-token");
+    fs::write(
+        &blank,
+        "#!/bin/sh\ncat > /dev/null\nprintf 'password= \\n'\n",
+    )
+    .expect("write blank helper");
+    fs::set_permissions(&blank, fs::Permissions::from_mode(0o755)).expect("chmod helper");
+    let blank_config = token_config(blank_dir.path(), "agent");
+    let cases: [(&Path, &Path, Words<'_>, Vars<'_>); 4] = [
+        (
+            helper_dir.path(),
+            &routed,
+            &["api", "user"],
+            &[("GH_TOKEN", " ")],
+        ),
+        (
+            helper_dir.path(),
+            &routed,
+            &["api", "user"],
+            &[("GH_TOKEN", " "), ("GITHUB_TOKEN", "caller-token")],
+        ),
+        (
+            helper_dir.path(),
+            &routed,
+            &["api", "--hostname=forge.example", "repos/acme/widgets"],
+            &[("GH_ENTERPRISE_TOKEN", " \t")],
+        ),
+        (
+            blank_dir.path(),
+            &blank_config,
+            &["pr", "list", "-R", "acme/widgets"],
+            &[],
+        ),
+    ];
+    for (dir, gitconfig, call, env) in cases {
+        // When: the session requires a token.
+        let mut required = env.to_vec();
+        required.push(("KNIVES_GH_REQUIRE_TOKEN", "1"));
+        let result = knives_gh_call(dir, gitconfig, call, &required);
+
+        // Then: gh does not run, and one line says why.
+        result.assert_refused(call, "KNIVES_GH_REQUIRE_TOKEN");
+    }
+}
+
+#[test]
+fn a_command_group_alone_asks_no_helper() {
+    // Given: GH_REPO names a repository the helper refuses (quit=1, exit 1),
+    // and calls that name a gh command group with no subcommand, which gh
+    // answers with its help and no request.
+    let refusing_dir = tempfile::tempdir().expect("refusing helper dir");
+    let refusing = refusing_dir.path().join("gh-app-token");
+    fs::write(
+        &refusing,
+        "#!/bin/sh\ncat > /dev/null\nprintf 'quit=1\\n'\necho 'gh-app-token: no App installation' >&2\nexit 1\n",
+    )
+    .expect("write refusing helper");
+    fs::set_permissions(&refusing, fs::Permissions::from_mode(0o755)).expect("chmod helper");
+    let gitconfig = token_config(refusing_dir.path(), "agent");
+    for call in [
+        &["pr"][..],
+        &["issue"],
+        &["repo"],
+        &["search"],
+        &["cs"],
+        &["ext"],
+        &["extensions"],
+        &["rs"],
+        &["at"],
+        &["repo", "autolink"],
+        &["repo", "deploy-key"],
+        &["repo", "gitignore"],
+        &["repo", "license"],
+    ] {
+        for required in [&[][..], &[("KNIVES_GH_REQUIRE_TOKEN", "1")][..]] {
+            let mut env = vec![("GH_REPO", "uncovered/project")];
+            env.extend_from_slice(required);
+
+            // When: knives gets the call.
+            let result = knives_gh_call(refusing_dir.path(), &gitconfig, call, &env);
+
+            // Then: gh runs, with no token.
+            let log = result.assert_ran(call);
+            assert!(log.contains("GH_TOKEN=unset"), "{call:?} {env:?}: {log}");
+        }
+    }
+
+    // Control: a subcommand asks the helper, which refuses.
+    let call = ["pr", "list"];
+    let env = [("GH_REPO", "uncovered/project")];
+    let result = knives_gh_call(refusing_dir.path(), &gitconfig, &call, &env);
+    assert_ne!(result.output.status.code(), Some(0), "{}", result.stderr());
+    assert_eq!(result.gh, None, "gh ran");
+}
+
+#[test]
+fn the_helper_after_the_last_reset_is_the_one_knives_asks() {
+    // Given: outside any checkout, git config in which an earlier helper of
+    // the exact key is reset, and the layout this repository's users ship:
+    // other keys reset before the exact key's own reset.
+    let helper_dir = profile_app_token();
+    let host = concat!("github", ".com");
+    let ours = format!("[credential \"https://{host}/\"]\n");
+    let layouts = [
+        format!(
+            "{ours}\thelper = !gh-app-token oldprofile\n\thelper =\n\thelper = !gh-app-token agent\n"
+        ),
+        format!(
+            "[credential \"https://{host}\"]\n\thelper =\n\thelper = !gh auth git-credential\n\
+             [credential \"https://gist.{host}\"]\n\thelper =\n\thelper = !gh auth git-credential\n\
+             [credential]\n\thelper =\n\thelper = !gh-app-token human\n\tuseHttpPath = true\n\
+             {ours}\thelper =\n\thelper = !gh-app-token agent\n"
+        ),
+    ];
+    for (index, layout) in layouts.iter().enumerate() {
+        let gitconfig = write_gitconfig(helper_dir.path(), &format!("layout{index}"), layout);
+        let call = ["pr", "list", "-R", "acme/widgets"];
+
+        // When: knives routes a call for acme.
+        let result = knives_gh_call(helper_dir.path(), &gitconfig, &call, &[]);
+
+        // Then: it asks the helper git would run, profile agent, alone.
+        let log = result.assert_ran(&call);
+        assert!(log.contains("GH_TOKEN=tok-agent"), "{layout}: {log}");
+        assert_eq!(result.profiles.as_deref(), Some("agent\n"), "{layout}");
+    }
+}
+
+#[test]
+fn knives_reads_the_helper_git_reads_whatever_git_config_names() {
+    // Given: global git config whose helper is profile agent, and GIT_CONFIG
+    // naming a second file whose helper is profile human. GIT_CONFIG steers
+    // the git config command alone; git's credential operation reads the
+    // global file.
+    let helper_dir = profile_app_token();
+    let host = concat!("github", ".com");
+    let ours = format!("[credential \"https://{host}/\"]\n\thelper =\n");
+    let gitconfig = write_gitconfig(
+        helper_dir.path(),
+        "global",
+        &format!("{ours}\thelper = !gh-app-token agent\n"),
+    );
+    let other = write_gitconfig(
+        helper_dir.path(),
+        "other",
+        &format!("{ours}\thelper = !gh-app-token human\n"),
+    );
+    let other = other.to_str().expect("UTF-8 scratch path");
+    let call = ["pr", "list", "-R", "acme/widgets"];
+
+    // When: knives routes a call for acme.
+    let result = knives_gh_call(
+        helper_dir.path(),
+        &gitconfig,
+        &call,
+        &[("GIT_CONFIG", other)],
+    );
+
+    // Then: it asks the helper git would run, profile agent.
+    let log = result.assert_ran(&call);
+    assert!(log.contains("GH_TOKEN=tok-agent"), "{log}");
+    assert_eq!(result.profiles.as_deref(), Some("agent\n"));
+}
+
+#[test]
+fn a_helper_knives_cannot_be_sure_git_runs_mints_nothing() {
+    // Given: outside any checkout, git config in which another helper key,
+    // whose URL may or may not match, resets or names gh-app-token where it
+    // counts, a generic helper resets or names one after ours, an entry has
+    // no value (git dies on it), or the exact key is only reset.
+    let helper_dir = profile_app_token();
+    let host = concat!("github", ".com");
+    let ours =
+        format!("[credential \"https://{host}/\"]\n\thelper =\n\thelper = !gh-app-token agent\n");
+    let layouts = [
+        format!("{ours}[credential \"https://{host}\"]\n\thelper =\n"),
+        format!("{ours}[credential \"https://*.com\"]\n\thelper = !gh-app-token human\n"),
+        format!("{ours}[credential]\n\thelper =\n"),
+        format!("{ours}[credential]\n\thelper = !gh-app-token human\n"),
+        format!(
+            "[credential \"https://{host}\"]\n\thelper = !gh-app-token human\n\
+             [credential \"https://{host}/\"]\n\thelper = !gh-app-token agent\n"
+        ),
+        format!("[credential]\n\thelper\n{ours}"),
+        format!("[credential \"https://{host}/\"]\n\thelper = !gh-app-token human\n\thelper =\n"),
+        // An empty subsection is a key for every URL.
+        format!("{ours}[credential \"\"]\n\thelper =\n\thelper = !gh-app-token human\n"),
+        format!("{ours}[credential \"\"]\n\thelper\n"),
+        // git's shell reads the profile word otherwise than as written.
+        format!("[credential \"https://{host}/\"]\n\thelper =\n\thelper = !gh-app-token 'agent'\n"),
+        format!("[credential \"https://{host}/\"]\n\thelper =\n\thelper = !gh-app-token  agent\n"),
+        format!(
+            "[credential \"https://{host}/\"]\n\thelper =\n\thelper = !gh-app-token $PROFILE\n"
+        ),
+        format!(
+            "[credential \"https://{host}/\"]\n\thelper =\n\thelper = !gh-app-token agent extra\n"
+        ),
+        // git runs a helper before ours first, and its answer wins.
+        format!(
+            "[credential \"https://{host}/\"]\n\thelper =\n\thelper = !early\n\thelper = !gh-app-token agent\n"
+        ),
+        format!(
+            "[credential \"https://{host}/\"]\n\thelper =\n[credential]\n\thelper = cache\n\
+             [credential \"https://{host}/\"]\n\thelper = !gh-app-token agent\n"
+        ),
+    ];
+    for (index, layout) in layouts.iter().enumerate() {
+        let gitconfig = write_gitconfig(helper_dir.path(), &format!("unsure{index}"), layout);
+        let call = ["pr", "list", "-R", "acme/widgets"];
+
+        // When: knives routes a call for acme.
+        let result = knives_gh_call(helper_dir.path(), &gitconfig, &call, &[]);
+
+        // Then: it mints nothing, and gh runs on no token of knives'.
+        let log = result.assert_ran(&call);
+        assert!(log.contains("GH_TOKEN=unset"), "{layout}: {log}");
+        assert_eq!(result.profiles, None, "{layout}");
+
+        // When: the session requires a token, the call is refused.
+        let result = knives_gh_call(
+            helper_dir.path(),
+            &gitconfig,
+            &call,
+            &[("KNIVES_GH_REQUIRE_TOKEN", "1")],
+        );
+        result.assert_refused(&call, "KNIVES_GH_REQUIRE_TOKEN");
+    }
+}
+
+#[test]
+fn an_endpoint_placeholder_that_may_name_the_scheme_or_host_is_refused() {
+    // Given: gh 2.98 fills `{owner}`, `{repo}`, `{branch}`, `:owner`,
+    // `:repo` and `:branch` anywhere in the endpoint, scheme and host
+    // included (`pkg/cmd/api/api.go` `fillPlaceholders`), after knives has
+    // read it, and endpoints that hold one and a `//`.
+    let helper_dir = profile_app_token();
+    let gitconfig = token_config(helper_dir.path(), "agent");
+    let host = concat!("github", ".com");
+    let endpoints = [
+        format!("{{repo}}://api.{host}/repos/other/widgets"),
+        "https://api.{repo}/user".to_owned(),
+        format!("https://api.{host}/repos/{{repo}}/widgets"),
+        format!("http:{{branch}}//api.{host}/user"),
+        format!(":repo//api.{host}/user"),
+    ];
+    for endpoint in &endpoints {
+        for env in [
+            &[("GH_REPO", "acme/widgets")][..],
+            &[("GH_REPO", "acme/widgets"), ("GH_TOKEN", "caller-token")][..],
+        ] {
+            // When: knives gets the call, with and without a caller token.
+            let call = ["api", endpoint.as_str()];
+            let result = knives_gh_call(helper_dir.path(), &gitconfig, &call, env);
+
+            // Then: it is refused before any mint.
+            result.assert_refused(&call, "placeholder");
+        }
+    }
+
+    // gh fills a value that is empty too: it strips `.git` from the
+    // repository name of a GH_REPO URL, so `{repo}` and `:repo` fill nothing
+    // and `http:/{repo}/` becomes `http://`.
+    let empty_repo = format!("https://{host}/acme/.git");
+    for endpoint in [
+        format!("http:/{{repo}}/api.{host}/repos/other/widgets"),
+        format!("http:/:repo/api.{host}/repos/other/widgets"),
+    ] {
+        for env in [
+            &[("GH_REPO", empty_repo.as_str())][..],
+            &[
+                ("GH_REPO", empty_repo.as_str()),
+                ("GH_TOKEN", "caller-token"),
+            ][..],
+        ] {
+            let call = ["api", endpoint.as_str()];
+            let result = knives_gh_call(helper_dir.path(), &gitconfig, &call, env);
+            result.assert_refused(&call, "placeholder");
+        }
+    }
+
+    // Controls: in a relative endpoint, `{owner}` and `:owner` are gh's
+    // base repository's owner, which GH_REPO names; another placeholder in
+    // the owner's place names an owner knives cannot know.
+    let gh_repo = [("GH_REPO", "acme/widgets")];
+    for call in [
+        &["api", "repos/{owner}/{repo}/pulls"][..],
+        &["api", "repos/:owner/:repo/pulls"],
+    ] {
+        let result = knives_gh_call(helper_dir.path(), &gitconfig, call, &gh_repo);
+        let log = result.assert_ran(call);
+        assert!(log.contains("GH_TOKEN=tok-agent"), "{call:?}: {log}");
+    }
+    let call = ["api", "repos/{repo}/x/pulls"];
+    let result = knives_gh_call(helper_dir.path(), &gitconfig, &call, &gh_repo);
+    let log = result.assert_ran(&call);
+    assert!(log.contains("GH_TOKEN=unset"), "{log}");
+    assert_eq!(result.profiles, None);
+}
+
+#[test]
+fn a_call_gh_sends_to_github_localhost_over_plain_http_is_refused() {
+    // Given: gh 2.98 reaches `github.localhost`'s API over plain http
+    // (`internal/ghinstance/host.go` `RESTPrefix`, `GraphQLEndpoint`), and
+    // calls that name that host by --hostname, GH_HOST, a repository or a
+    // selector URL.
+    let helper_dir = profile_app_token();
+    let gitconfig = token_config(helper_dir.path(), "agent");
+    let cases: [(Words<'_>, Vars<'_>); 6] = [
+        (
+            &["api", "--hostname=github.localhost", "repos/acme/widgets"],
+            &[],
+        ),
+        (
+            &[
+                "api",
+                "--hostname",
+                "GITHUB.LOCALHOST",
+                "repos/acme/widgets",
+            ],
+            &[],
+        ),
+        (
+            &["api", "repos/acme/widgets"],
+            &[("GH_HOST", "github.localhost")],
+        ),
+        (&["pr", "list", "-R", "github.localhost/acme/widgets"], &[]),
+        (
+            &["pr", "list", "-R", "acme/widgets"],
+            &[("GH_HOST", "github.localhost")],
+        ),
+        (
+            &["pr", "view", "https://github.localhost/acme/widgets/pull/1"],
+            &[],
+        ),
+    ];
+    for (call, env) in cases {
+        for caller in [&[][..], &[("GH_TOKEN", "caller-token")][..]] {
+            // When: knives gets the call, with and without a caller token.
+            let mut vars = env.to_vec();
+            vars.extend_from_slice(caller);
+            let result = knives_gh_call(helper_dir.path(), &gitconfig, call, &vars);
+
+            // Then: it is refused before any mint.
+            result.assert_refused(call, "plain http");
+        }
+    }
+
+    // A full https URL of that host names it too: knives refuses every call
+    // that names it and reaches GitHub, whatever the scheme.
+    let call = ["api", "https://github.localhost/api/v3/repos/acme/widgets"];
+    knives_gh_call(helper_dir.path(), &gitconfig, &call, &[]).assert_refused(&call, "plain http");
+
+    // Control: a call gh answers without GitHub sends nothing to that host,
+    // and runs with GH_HOST naming it.
+    let local: [Words<'_>; 3] = [&["version"], &["pr", "list", "--help"], &["api", "--help"]];
+    for call in local {
+        let result = knives_gh_call(
+            helper_dir.path(),
+            &gitconfig,
+            call,
+            &[("GH_HOST", "github.localhost")],
+        );
+        let log = result.assert_ran(call);
+        assert!(log.contains("GH_TOKEN=unset"), "{call:?}: {log}");
+    }
+}
+
+#[test]
+fn a_call_that_names_github_localhost_is_refused() {
+    // Given: calls that name github.localhost, whose API gh 2.98 reaches
+    // over plain http, by a path knives does not follow as gh does: a lone
+    // `-` endpoint, a cluster after a `--` that is a flag's value, a
+    // repository host with `www.` (gh drops it) or a scheme, a repository
+    // whose owner is no login, a fork's source, GH_HOST beside a
+    // repository of GitHub's own host, an escaped selector path, gh's `co`
+    // alias, a full https URL, and the host in another case.
+    let helper_dir = profile_app_token();
+    let gitconfig = token_config(helper_dir.path(), "agent");
+    let host = concat!("github", ".com");
+    let github = format!("{host}/acme/widgets");
+    let gh_host = [("GH_HOST", "github.localhost")];
+    let both = [
+        ("GH_HOST", "github.localhost"),
+        ("GH_REPO", github.as_str()),
+    ];
+    let cases: [(Words<'_>, Vars<'_>); 15] = [
+        (
+            &["api", "-", "--hostname", "github.localhost"],
+            &[("GH_REPO", "acme/widgets")],
+        ),
+        (
+            &[
+                "pr",
+                "list",
+                "-R",
+                &github,
+                "-a",
+                "--",
+                "-dRgithub.localhost/other/widgets",
+            ],
+            &[],
+        ),
+        (
+            &["pr", "list", "-R", "www.github.localhost/acme/widgets"],
+            &[],
+        ),
+        (
+            &["repo", "view", "https://www.github.localhost/acme/widgets"],
+            &[],
+        ),
+        (
+            &["pr", "list", "-R", "http://github.localhost/acme/widgets"],
+            &[],
+        ),
+        (&["pr", "list", "-R", "github.localhost/a:b/widgets"], &[]),
+        (
+            &[
+                "repo",
+                "fork",
+                "github.localhost/acme/widgets",
+                "--org",
+                "other",
+            ],
+            &[],
+        ),
+        (&["search", "issues", "-R", &github], &gh_host),
+        (&["search", "repos", "--owner", "acme"], &both),
+        (&["repo", "list", "acme"], &both),
+        (&["status"], &both),
+        (
+            &[
+                "pr",
+                "view",
+                "https://github.localhost/acme/widgets/%70ull/1",
+                "-R",
+                "other/widget",
+            ],
+            &[],
+        ),
+        (
+            &["co", "https://github.localhost/acme/widgets/pull/1"],
+            &[("GH_REPO", "checkout/repo")],
+        ),
+        (
+            &["api", "https://github.localhost/api/v3/repos/acme/widgets"],
+            &[],
+        ),
+        (&["pr", "list", "-R", "GitHub.Localhost/acme/widgets"], &[]),
+    ];
+    for (call, env) in cases {
+        for caller in [&[][..], &[("GH_TOKEN", "caller-token")][..]] {
+            // When: knives gets the call, with and without a caller token.
+            let mut vars = env.to_vec();
+            vars.extend_from_slice(caller);
+            let result = knives_gh_call(helper_dir.path(), &gitconfig, call, &vars);
+
+            // Then: it is refused before any mint.
+            result.assert_refused(call, "gh does not run");
+        }
+    }
+}
+
+#[test]
+fn a_call_to_a_subdomain_of_github_localhost_is_refused() {
+    // Given: gh 2.98 normalizes a repository's or GH_HOST's host in the
+    // github.localhost family to github.localhost, whose API it reaches over
+    // plain http, and a helper that mints for profile agent.
+    let helper_dir = profile_app_token();
+    let gitconfig = token_config(helper_dir.path(), "agent");
+    let subdomain_env = [
+        ("GH_HOST", "x.github.localhost"),
+        ("GH_REPO", "acme/widgets"),
+    ];
+    let cases: [(Words<'_>, Vars<'_>); 10] = [
+        (
+            &["pr", "list", "-R", "x.github.localhost/acme/widgets"],
+            &[],
+        ),
+        (
+            &["issue", "list", "-R", "api.github.localhost/acme/widgets"],
+            &[],
+        ),
+        (&["repo", "view", "x.github.localhost/acme/widgets"], &[]),
+        (
+            &[
+                "repo",
+                "fork",
+                "x.github.localhost/acme/widgets",
+                "--org",
+                "other",
+            ],
+            &[],
+        ),
+        (
+            &["pr", "list", "-R", "a.b.github.localhost/acme/widgets"],
+            &[],
+        ),
+        (&["pr", "list"], &subdomain_env),
+        (&["status"], &subdomain_env),
+        (&["search", "issues", "-R", "acme/widgets"], &subdomain_env),
+        (
+            &[
+                "api",
+                "--hostname",
+                "x.github.localhost",
+                "repos/acme/widgets",
+            ],
+            &[],
+        ),
+        (
+            &["api", "repos/acme/widgets"],
+            &[("GH_HOST", "X.GitHub.LocalHost")],
+        ),
+    ];
+    for (call, env) in cases {
+        for caller in [&[][..], &[("GH_TOKEN", "caller-token")][..]] {
+            // When: knives gets the call, with and without a caller token.
+            let mut vars = env.to_vec();
+            vars.extend_from_slice(caller);
+            let result = knives_gh_call(helper_dir.path(), &gitconfig, call, &vars);
+
+            // Then: it is refused before any mint.
+            result.assert_refused(call, "gh does not run");
+        }
+    }
+}
+
+#[test]
+fn gh_s_hosts_file_or_a_checkout_remote_naming_github_localhost_refuses_the_call() {
+    // Given: gh's hosts.yml naming github.localhost, block or flow style,
+    // beside github.com, and a helper that mints for profile agent.
+    let helper_dir = profile_app_token();
+    let gitconfig = token_config(helper_dir.path(), "agent");
+    let host = concat!("github", ".com");
+    for hosts in [
+        format!("{host}: {{}}\ngithub.localhost: {{}}\n"),
+        "{github.localhost: {user: fixture}}\n".to_owned(),
+        format!("{host}:\n    user: fixture\nx.GitHub.localhost:\n    user: fixture\n"),
+    ] {
+        let config = tempfile::tempdir().expect("gh config dir");
+        fs::write(config.path().join("config.yml"), "version: 1\n").expect("config.yml");
+        fs::write(config.path().join("hosts.yml"), &hosts).expect("hosts.yml");
+        let config_dir = config.path().to_str().expect("UTF-8 path");
+        for (call, caller) in [
+            (&["auth", "status"][..], &[("GH_TOKEN", "caller-token")][..]),
+            (&["api", "repos/acme/widgets"], &[]),
+        ] {
+            let mut vars = vec![("GH_CONFIG_DIR", config_dir)];
+            vars.extend_from_slice(caller);
+
+            // When: knives gets a call that reaches GitHub.
+            let result = knives_gh_call(helper_dir.path(), &gitconfig, call, &vars);
+
+            // Then: it is refused before any mint.
+            result.assert_refused(call, "gh does not run");
+        }
+    }
+
+    // Given: a checkout whose remote names github.localhost.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let work = scratch.path().join("work");
+    lab::git_repository(
+        &work,
+        &[
+            ("origin", "https://github.localhost/acme/widgets.git"),
+            ("upstream", &format!("https://{host}/acme/widgets.git")),
+        ],
+    );
+    let (dir, log) = fake_gh();
+    let output = knives_cmd(helper_dir.path())
+        .args(["gh", "--", "pr", "list", "-R", "acme/widgets"])
+        .current_dir(&work)
+        .env_remove("GH_REPO")
+        .env("KNIVES_REAL_GH", dir.path().join("gh"))
+        .env("FAKE_GH_LOG", &log)
+        .env("PATH", helper_path(helper_dir.path()))
+        .env("GIT_CONFIG_GLOBAL", &gitconfig)
+        .output()
+        .expect("run knives gh");
+
+    // Then: a call from it that reaches GitHub is refused.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(!log.exists(), "gh ran");
+    assert!(stderr.contains("gh does not run"), "{stderr}");
+
+    // Control: a local call from it runs.
+    let output = knives_cmd(helper_dir.path())
+        .args(["gh", "--", "pr", "list", "--help"])
+        .current_dir(&work)
+        .env("KNIVES_REAL_GH", dir.path().join("gh"))
+        .env("FAKE_GH_LOG", &log)
+        .env("PATH", helper_path(helper_dir.path()))
+        .env("GIT_CONFIG_GLOBAL", &gitconfig)
+        .output()
+        .expect("run knives gh");
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn a_call_to_a_host_gh_sends_no_gh_token_mints_nothing() {
+    // Given: calls gh 2.98 sends to a host it reads no GH_TOKEN for: another
+    // host by --hostname or GH_HOST, or GitHub's API host with a port or a
+    // trailing dot, which gh's token lookup keeps (`api/http_client.go`
+    // `getHost`).
+    let helper_dir = profile_app_token();
+    let gitconfig = token_config(helper_dir.path(), "agent");
+    let host = concat!("github", ".com");
+    let port = format!("https://api.{host}:443/repos/acme/widgets");
+    let dot = format!("https://api.{host}./repos/acme/widgets");
+    let other_host: [(Words<'_>, Vars<'_>); 2] = [
+        (
+            &["api", "--hostname=forge.example", "repos/acme/widgets"],
+            &[],
+        ),
+        (
+            &["pr", "list", "-R", "acme/widgets"],
+            &[("GH_HOST", "forge.example")],
+        ),
+    ];
+    let api_host: [(Words<'_>, Vars<'_>); 2] = [(&["api", &port], &[]), (&["api", &dot], &[])];
+    for (call, env) in other_host.iter().chain(&api_host) {
+        // When: the session does not require a token.
+        let result = knives_gh_call(helper_dir.path(), &gitconfig, call, env);
+
+        // Then: knives mints nothing, and gh runs on its own auth.
+        let log = result.assert_ran(call);
+        assert!(log.contains("GH_TOKEN=unset"), "{call:?}: {log}");
+        assert_eq!(result.profiles, None, "{call:?}");
+
+        // When: the session requires a token, the call is refused.
+        let mut required = env.to_vec();
+        required.push(("KNIVES_GH_REQUIRE_TOKEN", "1"));
+        let result = knives_gh_call(helper_dir.path(), &gitconfig, call, &required);
+        result.assert_refused(call, "KNIVES_GH_REQUIRE_TOKEN");
+    }
+
+    // Control: a token gh reads for the other host runs the call.
+    for (call, env) in other_host {
+        let mut vars = env.to_vec();
+        vars.extend([
+            ("KNIVES_GH_REQUIRE_TOKEN", "1"),
+            ("GH_ENTERPRISE_TOKEN", "caller-token"),
+        ]);
+        let result = knives_gh_call(helper_dir.path(), &gitconfig, call, &vars);
+        result.assert_ran(call);
+        assert_eq!(result.profiles, None, "{call:?}");
+    }
+}
+
+#[test]
+fn a_call_gh_sends_off_github_mints_nothing() {
+    // Given: calls whose effective host is not github.com: by --hostname,
+    // GH_HOST, a repository's or selector's host, a fork's source, or a
+    // search's GH_HOST; and a helper that mints for profile agent.
+    let helper_dir = profile_app_token();
+    let gitconfig = token_config(helper_dir.path(), "agent");
+    let host = concat!("github", ".com");
+    let ghe_selector = "https://acme.ghe.com/acme/widgets/pull/1";
+    let github_repo = format!("{host}/acme/widgets");
+    let cases: [(Words<'_>, Vars<'_>, &str); 6] = [
+        (
+            &["api", "--hostname", "acme.ghe.com", "repos/acme/widgets"],
+            &[],
+            "GH_TOKEN",
+        ),
+        (
+            &["api", "repos/acme/widgets"],
+            &[("GH_HOST", "acme.ghe.com")],
+            "GH_TOKEN",
+        ),
+        (
+            &["pr", "list", "-R", "acme.ghe.com/acme/widgets"],
+            &[],
+            "GH_TOKEN",
+        ),
+        (
+            &["co", ghe_selector],
+            &[("GH_REPO", "checkout/repo")],
+            "GH_TOKEN",
+        ),
+        (
+            &[
+                "repo",
+                "fork",
+                "forge.example/acme/widgets",
+                "--org",
+                "other",
+            ],
+            &[],
+            "GH_ENTERPRISE_TOKEN",
+        ),
+        (
+            &["search", "issues", "-R", &github_repo],
+            &[("GH_HOST", "forge.example")],
+            "GH_ENTERPRISE_TOKEN",
+        ),
+    ];
+    let required = ("KNIVES_GH_REQUIRE_TOKEN", "1");
+    for (call, env, credential) in cases {
+        // When: knives gets the call.
+        let result = knives_gh_call(helper_dir.path(), &gitconfig, call, env);
+
+        // Then: it runs on no token knives minted.
+        let log = result.assert_ran(call);
+        assert!(log.contains("GH_TOKEN=unset"), "{call:?}: {log}");
+        assert_eq!(result.profiles, None, "{call:?}");
+
+        // And: a session that requires a token refuses it, unless the
+        // caller passes a credential gh sends to that host.
+        let mut vars = env.to_vec();
+        vars.push(required);
+        knives_gh_call(helper_dir.path(), &gitconfig, call, &vars)
+            .assert_refused(call, "KNIVES_GH_REQUIRE_TOKEN");
+        vars.push((credential, "caller-token"));
+        let result = knives_gh_call(helper_dir.path(), &gitconfig, call, &vars);
+        result.assert_ran(call);
+        assert_eq!(result.profiles, None, "{call:?}");
+    }
+
+    // Controls: a call gh sends to github.com mints, whatever filter or
+    // API host name it carries.
+    let api_host = format!("api.{host}");
+    let controls: [(Words<'_>, Vars<'_>); 3] = [
+        (&["api", "--hostname", &api_host, "repos/acme/widgets"], &[]),
+        (
+            &["search", "issues", "-R", "forge.example/acme/widgets"],
+            &[("GH_ENTERPRISE_TOKEN", "caller-token")],
+        ),
+        (&["pr", "list", "-R", "acme/widgets"], &[]),
+    ];
+    for (call, env) in controls {
+        let mut vars = env.to_vec();
+        vars.push(required);
+        let result = knives_gh_call(helper_dir.path(), &gitconfig, call, &vars);
+        let log = result.assert_ran(call);
+        assert!(log.contains("GH_TOKEN=tok-agent"), "{call:?}: {log}");
+    }
+}
+
+#[test]
+fn a_flag_before_co_is_refused() {
+    // Given: gh's built-in alias `co` after a leading -R, which gh reads as
+    // pr checkout's -R while its selector URL names another repository.
+    let helper_dir = profile_app_token();
+    let gitconfig = token_config(helper_dir.path(), "agent");
+    let selector = format!("https://{}/acme/widgets/pull/1", concat!("github", ".com"));
+    for call in [
+        &["-R", "other/widget", "co", &selector][..],
+        &["--repo=other/widget", "co", &selector],
+    ] {
+        // When: knives gets the call.
+        let result = knives_gh_call(
+            helper_dir.path(),
+            &gitconfig,
+            call,
+            &[("GH_REPO", "checkout/thing")],
+        );
+
+        // Then: it is refused before any mint.
+        result.assert_refused(call, "a flag comes before `co`");
+    }
+}
+
+#[test]
+fn an_empty_basic_credential_is_no_token() {
+    // Given: Authorization headers whose Basic credential encodes `:`, an
+    // empty user and password, and a caller token gh does not send there.
+    let helper_dir = profile_app_token();
+    let gitconfig = token_config(helper_dir.path(), "agent");
+    for header in [
+        "Authorization: Basic Og==",
+        "Authorization: basic Og",
+        "Authorization: Basic Og=",
+        "Authorization: Basic",
+    ] {
+        let call = ["api", "user", "-H", header];
+        let env = [
+            ("KNIVES_GH_REQUIRE_TOKEN", "1"),
+            ("GH_ENTERPRISE_TOKEN", "caller-token"),
+        ];
+
+        // When: the session requires a token.
+        let result = knives_gh_call(helper_dir.path(), &gitconfig, &call, &env);
+
+        // Then: gh does not run.
+        result.assert_refused(&call, "KNIVES_GH_REQUIRE_TOKEN");
+    }
+
+    // Control: a Basic credential that holds a user runs.
+    let call = ["api", "user", "-H", "Authorization: Basic dXNlcjpwYXNz"];
+    let env = [("KNIVES_GH_REQUIRE_TOKEN", "1")];
+    knives_gh_call(helper_dir.path(), &gitconfig, &call, &env).assert_ran(&call);
+}
+
+#[test]
+fn a_double_dash_that_is_a_flags_value_ends_no_flag_scan() {
+    // Given: calls in which `-p` (gh api) or `-a` (gh pr list) takes `--`
+    // as its value, so gh reads the words after it as flags too.
+    let helper_dir = profile_app_token();
+    let gitconfig = token_config(helper_dir.path(), "agent");
+    let required = ("KNIVES_GH_REQUIRE_TOKEN", "1");
+    let caller = ("GH_TOKEN", "caller-token");
+    let refused: [(Words<'_>, Vars<'_>); 2] = [
+        // `--help=false` clears help: gh sends the request.
+        (
+            &["api", "user", "--help", "-p", "--", "--help=false"],
+            &[required],
+        ),
+        // The host is forge.example, which gets no GH_TOKEN.
+        (
+            &["api", "-p", "--", "--hostname=forge.example", "user"],
+            &[required, caller],
+        ),
+    ];
+    for (call, env) in refused {
+        // When: the session requires a token.
+        let result = knives_gh_call(helper_dir.path(), &gitconfig, call, env);
+
+        // Then: the call is refused.
+        result.assert_refused(call, "KNIVES_GH_REQUIRE_TOKEN");
+    }
+    // gh lists acme/widgets' pull requests: knives routes it to acme's App.
+    let call = [
+        "pr",
+        "list",
+        "--help",
+        "-a",
+        "--",
+        "--help=false",
+        "-R",
+        "acme/widgets",
+    ];
+    let result = knives_gh_call(helper_dir.path(), &gitconfig, &call, &[required]);
+    let log = result.assert_ran(&call);
+    assert!(log.contains("GH_TOKEN=tok-agent"), "{log}");
+    assert_eq!(result.profiles.as_deref(), Some("agent\n"));
+
+    // Controls: help alone is local, and a caller token for GitHub runs.
+    let controls: [(Words<'_>, Vars<'_>); 2] = [
+        (&["api", "user", "--help"], &[required]),
+        (&["api", "user", "-p", "x"], &[required, caller]),
+    ];
+    for (call, env) in controls {
+        knives_gh_call(helper_dir.path(), &gitconfig, call, env).assert_ran(call);
+    }
+}
+
+#[test]
+fn a_help_flag_cleared_anywhere_in_the_call_is_no_help() {
+    // Given: calls in which a flag takes `--` as its value twice, so gh
+    // reads the `--help=false` after them as a flag and sends the request.
+    let helper_dir = profile_app_token();
+    let routed = token_config(helper_dir.path(), "agent");
+    let empty = write_gitconfig(helper_dir.path(), "empty.gitconfig", "");
+    let required = ("KNIVES_GH_REQUIRE_TOKEN", "1");
+    let api: Words<'_> = &[
+        "api",
+        "user",
+        "--help",
+        "-p",
+        "--",
+        "-p",
+        "--",
+        "--help=false",
+    ];
+    let pr: Words<'_> = &[
+        "pr",
+        "list",
+        "--help",
+        "-a",
+        "--",
+        "-a",
+        "--",
+        "--help=false",
+        "-R",
+        "acme/widgets",
+    ];
+    for call in [api, pr] {
+        // When: the session requires a token, and no helper gives one.
+        let result = knives_gh_call(helper_dir.path(), &empty, call, &[required]);
+
+        // Then: the call is refused, not run with no token.
+        result.assert_refused(call, "KNIVES_GH_REQUIRE_TOKEN");
+    }
+
+    // And: with a helper, the pr list call runs on its App token.
+    let result = knives_gh_call(helper_dir.path(), &routed, pr, &[required]);
+    let log = result.assert_ran(pr);
+    assert!(log.contains("GH_TOKEN=tok-agent"), "{log}");
+
+    // And: with a caller token, the call that names github.localhost is
+    // refused, as gh sends that token there over plain http.
+    let call = [api, &["--hostname=github.localhost"]].concat();
+    let result = knives_gh_call(
+        helper_dir.path(),
+        &routed,
+        &call,
+        &[("GH_TOKEN", "caller-token")],
+    );
+    result.assert_refused(&call, "plain http");
+}
+
+#[test]
+fn a_lone_dash_is_the_gh_api_endpoint() {
+    // Given: pflag reads a lone `-` as a positional, so it is gh api's
+    // endpoint, and the flags after it are still flags.
+    let helper_dir = profile_app_token();
+    let gitconfig = token_config(helper_dir.path(), "agent");
+    let vars = [
+        ("GH_REPO", "acme/widgets"),
+        ("KNIVES_GH_REQUIRE_TOKEN", "1"),
+    ];
+    for call in [
+        &["api", "-", "--hostname", "forge.example"][..],
+        &["api", "-H", "Authorization: Bearer", "-"],
+    ] {
+        // When: GH_REPO names an owner the helper routes, and the session
+        // requires a token.
+        let result = knives_gh_call(helper_dir.path(), &gitconfig, call, &vars);
+
+        // Then: gh would send no GH_TOKEN (another host, or a header of the
+        // caller's that holds no credential), so knives mints nothing, and
+        // refuses the call.
+        result.assert_refused(call, "KNIVES_GH_REQUIRE_TOKEN");
+    }
+}
+
+#[test]
+fn only_the_endpoint_and_a_graphql_query_name_a_gh_api_owner() {
+    // Given: a helper that mints per owner, outside any checkout.
+    let helper_dir = fake_app_token();
+    let gitconfig = token_config(helper_dir.path(), "agent");
+    let host = concat!("github", ".com");
+    let decoy = format!("https://api.{host}/repos/decoy/other");
+    let acme = format!("https://api.{host}/repos/acme/widgets");
+    for call in [
+        &["api", "--template", &decoy, &acme][..],
+        &["api", "-t", &decoy, &acme],
+        &[
+            "api",
+            "--template",
+            "repos/decoy/other",
+            "repos/acme/widgets",
+        ],
+    ] {
+        // When: a template's value comes before the endpoint.
+        let result = knives_gh_call(helper_dir.path(), &gitconfig, call, &[]);
+
+        // Then: the endpoint's owner routes the call.
+        let log = result.assert_ran(call);
+        assert!(log.contains("GH_TOKEN=tok-acme"), "{call:?}: {log}");
+    }
+
+    // A REST endpoint's query text that reads as GraphQL names no owner.
+    let call = ["api", "user?x=repository(owner:\"decoy\")"];
+    let result = knives_gh_call(helper_dir.path(), &gitconfig, &call, &[]);
+    let log = result.assert_ran(&call);
+    assert!(log.contains("GH_TOKEN=unset"), "{log}");
+}
+
+#[test]
+fn only_a_graphql_query_field_and_its_bound_variables_name_the_owner() {
+    // Given: a helper that mints per owner, outside any checkout, and
+    // GraphQL calls whose template, jq filter or header holds text that
+    // reads as GraphQL, or whose query names the owner after the name.
+    let helper_dir = fake_app_token();
+    let gitconfig = token_config(helper_dir.path(), "agent");
+    let host = concat!("github", ".com");
+    let graphql = format!("https://api.{host}/graphql");
+    let decoy = r#"repository(owner:"decoy")"#;
+    let query = r#"query={repository(owner:"acme",name:"widgets"){id}}"#;
+    let reordered = r#"query={repository(name:"widgets",owner:"acme"){id}}"#;
+    let bound = r#"query=query($owner:String!){repository(owner:$owner,name:"widgets"){id}}"#;
+    let header = format!("X-Fixture: {decoy}");
+    let cases: [(Words<'_>, Vars<'_>); 5] = [
+        (&["api", "graphql", "--template", decoy, "-f", query], &[]),
+        (&["api", &graphql, "--template", decoy, "-f", query], &[]),
+        (
+            &["api", "graphql", "-f", reordered],
+            &[("GH_REPO", "checkout/repo")],
+        ),
+        (
+            &[
+                "api",
+                "graphql",
+                "--template",
+                "-fowner=decoy",
+                "-f",
+                bound,
+                "-f",
+                "owner=acme",
+            ],
+            &[],
+        ),
+        (
+            &["api", "graphql", "--jq", decoy, "-H", &header, "-f", query],
+            &[],
+        ),
+    ];
+    for (call, env) in cases {
+        // When: knives routes the call.
+        let result = knives_gh_call(helper_dir.path(), &gitconfig, call, env);
+
+        // Then: the owner the query acts on routes it.
+        let log = result.assert_ran(call);
+        assert!(log.contains("GH_TOKEN=tok-acme"), "{call:?}: {log}");
+    }
+}
+
+#[test]
+fn a_short_flag_cluster_that_may_hold_r_is_refused() {
+    // Given: pflag reads `-dRx` as `-d` and `-R x`, and the last -R wins.
+    let helper_dir = profile_app_token();
+    let gitconfig = token_config(helper_dir.path(), "agent");
+    for call in [
+        &["pr", "list", "-dRforge.example/acme/widgets"][..],
+        &[
+            "pr",
+            "list",
+            "-R",
+            "acme/widgets",
+            "-dRgithub.localhost/other/widgets",
+        ],
+        &["issue", "list", "-wRacme/widgets"],
+    ] {
+        for env in [&[][..], &[("GH_TOKEN", "caller-token")][..]] {
+            // When: knives gets the call, with and without a caller token.
+            let result = knives_gh_call(helper_dir.path(), &gitconfig, call, env);
+
+            // Then: it is refused before any mint, in one line naming -R.
+            result.assert_refused(call, "-R");
+            assert!(!result.stderr().contains("acme"), "{call:?}");
+        }
+    }
+
+    // A `--` that a flag before it may take as its value ends no scan: gh
+    // reads the cluster after it as flags (`-a --` is `--assignee --`).
+    let host = concat!("github", ".com");
+    let spec = format!("{host}/acme/widgets");
+    let call = [
+        "pr",
+        "list",
+        "-R",
+        &spec,
+        "-a",
+        "--",
+        "-dRforge.example/other/widgets",
+    ];
+    for env in [&[][..], &[("GH_TOKEN", "caller-token")][..]] {
+        let result = knives_gh_call(helper_dir.path(), &gitconfig, &call, env);
+        result.assert_refused(&call, "-R");
+    }
+
+    // Controls: -R attached or alone, a cluster with no R, and an R in the
+    // value of a letter that takes one in that command, route.
+    for call in [
+        &["pr", "list", "-Racme/widgets"][..],
+        &["pr", "list", "-R", "acme/widgets", "-L5"],
+        &["pr", "list", "-R", "acme/widgets", "-lRx"],
+        &[
+            "issue",
+            "develop",
+            "7",
+            "-Racme/widgets",
+            "-nxRother/widgets",
+        ],
+    ] {
+        let result = knives_gh_call(helper_dir.path(), &gitconfig, call, &[]);
+        let log = result.assert_ran(call);
+        assert!(log.contains("GH_TOKEN=tok-agent"), "{call:?}: {log}");
+    }
+}
+
+#[test]
+fn a_gh_auth_call_with_a_flag_before_auth_mints_nothing() {
+    // Given: gh's command finder skips `--help=false`, so gh runs gh auth.
+    let helper_dir = profile_app_token();
+    let gitconfig = token_config(helper_dir.path(), "agent");
+    let gh_repo = ("GH_REPO", "acme/widgets");
+    for call in [
+        &["--help=false", "auth", "status"][..],
+        &["--help=false", "auth", "token"],
+    ] {
+        // When: knives gets the call where GH_REPO names a routed owner.
+        let result = knives_gh_call(helper_dir.path(), &gitconfig, call, &[gh_repo]);
+
+        // Then: gh auth runs with no token of knives'.
+        let log = result.assert_ran(call);
+        assert!(log.contains("GH_TOKEN=unset"), "{call:?}: {log}");
+        assert_eq!(result.profiles, None, "{call:?}");
+    }
+    let call = ["--help=false", "auth", "status"];
+    let required = [gh_repo, ("KNIVES_GH_REQUIRE_TOKEN", "1")];
+    knives_gh_call(helper_dir.path(), &gitconfig, &call, &required)
+        .assert_refused(&call, "KNIVES_GH_REQUIRE_TOKEN");
+}
+
+#[test]
+fn a_header_or_url_user_with_no_credential_is_no_token_of_the_callers() {
+    // Given: Go's client sends a URL's userinfo as Basic credentials and gh
+    // then adds no token; gh adds none after an Authorization header either.
+    let helper_dir = profile_app_token();
+    let gitconfig = token_config(helper_dir.path(), "agent");
+    let required = [("KNIVES_GH_REQUIRE_TOKEN", "1")];
+    let host = concat!("github", ".com");
+    let empty = format!("https://@api.{host}/user");
+    let colon = format!("https://:@api.{host}/user");
+    for call in [
+        &["api", &empty][..],
+        &["api", &colon],
+        &["api", "user", "-H", "Authorization: Bearer"],
+        &["api", "user", "-H", "Authorization: token "],
+    ] {
+        // When: the session requires a token.
+        let result = knives_gh_call(helper_dir.path(), &gitconfig, call, &required);
+
+        // Then: the call, which carries no credential, is refused.
+        result.assert_refused(call, "KNIVES_GH_REQUIRE_TOKEN");
+    }
+
+    // Controls: a credential in either runs.
+    let user = format!("https://x:fixture@api.{host}/user");
+    for call in [
+        &["api", &user][..],
+        &["api", "user", "-H", "Authorization: token fixture"],
+    ] {
+        knives_gh_call(helper_dir.path(), &gitconfig, call, &required).assert_ran(call);
+    }
+}
+
+#[test]
+fn a_local_call_mints_nothing() {
+    // Given: GH_REPO names an owner the helper routes.
+    let helper_dir = profile_app_token();
+    let gitconfig = token_config(helper_dir.path(), "agent");
+    for call in [
+        &["version"][..],
+        &["pr", "list", "--help"],
+        &["alias", "list"],
+        &["api", "--help"],
+    ] {
+        // When: knives gets a call gh answers without GitHub.
+        let result = knives_gh_call(
+            helper_dir.path(),
+            &gitconfig,
+            call,
+            &[("GH_REPO", "acme/widgets")],
+        );
+
+        // Then: gh runs, and nothing is minted.
+        result.assert_ran(call);
+        assert_eq!(result.profiles, None, "{call:?}");
     }
 }

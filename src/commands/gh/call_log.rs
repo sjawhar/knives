@@ -86,10 +86,15 @@ const CREDENTIAL_VARIABLES: &[&str] = &[
 #[serde(rename_all = "lowercase")]
 enum TokenSource {
     /// An App installation token (`ghs_`) the profile's `gh-app-token`
-    /// helper minted: the call spends that installation's budget.
+    /// helper minted: the call spends that installation's budget. The
+    /// read-only token the helper answers a public read with, for an owner
+    /// the App does not cover, is one too: it is narrowed to a public
+    /// repository of an owner the App covers, and spends the budget of that
+    /// owner's installation, not of the record's `owner`.
     Installation,
-    /// Another token that helper answered with: the profile's fallback secret
-    /// for an owner the App is not installed on.
+    /// Another token that helper answered with: the fallback secret (a
+    /// personal access token) of a profile that names one, for an owner the
+    /// App is not installed on.
     Fallback,
     /// A token from the environment gh inherited.
     Inherited,
@@ -127,8 +132,8 @@ struct Record<'a> {
     args: Vec<Cow<'a, str>>,
     method: Option<String>,
     path: Option<Cow<'a, str>>,
-    profile: Option<&'a str>,
-    owner: Option<&'a str>,
+    profile: Option<Cow<'a, str>>,
+    owner: Option<Cow<'a, str>>,
     token: TokenSource,
     token_source: &'static str,
     exit_code: i32,
@@ -760,13 +765,22 @@ impl Pending {
             } else {
                 None
             },
+            // gh sends no fragment, and one may hold a credential.
             path: if api {
-                super::api_endpoint(call).and_then(|path| kept(path, credentials))
+                super::api_endpoint(call)
+                    .map(|path| path.split_once('#').map_or(path, |(path, _)| path))
+                    .and_then(|path| kept(path, credentials))
             } else {
                 None
             },
-            profile: self.profile.as_deref(),
-            owner: self.owner.as_deref(),
+            profile: self
+                .profile
+                .as_deref()
+                .and_then(|profile| kept(profile, credentials)),
+            owner: self
+                .owner
+                .as_deref()
+                .and_then(|owner| kept(owner, credentials)),
             token: self.token,
             token_source: self.token_source,
             exit_code,
@@ -818,7 +832,7 @@ impl Pending {
 const fn token_kind(auth: Auth) -> TokenSource {
     match auth {
         Auth::Environment(_) => TokenSource::Inherited,
-        Auth::Config { .. } | Auth::RequestHeader => TokenSource::None,
+        Auth::Config { .. } | Auth::RequestHeader { .. } => TokenSource::None,
     }
 }
 
@@ -1140,11 +1154,18 @@ fn kept<'a>(word: &'a str, credentials: &[String]) -> Option<Cow<'a, str>> {
     (!free_text && !token && !credential).then(|| clean(word))
 }
 
-/// `word` without its query string, which can hold search terms, and without
-/// the user and password ahead of a URL's host (`https://user:token@host/…`,
-/// or `user:token@host/…` with no scheme), cut to [`ARGUMENT_MAX`] bytes.
+/// `word` without its query string, which can hold search terms, without a
+/// URL's fragment, which gh never sends and which can hold a credential, and
+/// without the user and password ahead of a URL's host
+/// (`https://user:token@host/…`, or `user:token@host/…` with no scheme), cut
+/// to [`ARGUMENT_MAX`] bytes.
 fn clean(word: &str) -> Cow<'_, str> {
     let word = word.split_once('?').map_or(word, |(path, _)| path);
+    let word = if word.contains("://") {
+        word.split_once('#').map_or(word, |(url, _)| url)
+    } else {
+        word
+    };
     let (scheme, rest) = word
         .split_once("://")
         .map_or((None, word), |(scheme, rest)| (Some(scheme), rest));

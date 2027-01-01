@@ -10,45 +10,30 @@ use super::{API_VALUE_FLAGS, DEFAULT_HOST, Named};
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Auth {
     Environment(&'static str),
-    Config { enterprise: bool },
-    RequestHeader,
+    Config {
+        enterprise: bool,
+    },
+    /// An Authorization header or a URL user of the caller's, after which gh
+    /// adds no token; `credentials` says whether it holds one.
+    RequestHeader {
+        credentials: bool,
+    },
 }
 
 impl Auth {
     pub(super) fn for_args(args: &[String], cwd: Option<&Path>) -> Self {
         if let Some(endpoint) = super::api_endpoint(args) {
-            let (hostname, authorization_header) = api_options(args);
-            if authorization_header
-                || url_authority(endpoint).is_some_and(|authority| authority.contains('@'))
-            {
-                return Self::RequestHeader;
+            let header = api_options(args).1.or_else(|| {
+                // Go's client sends a URL's user as Basic credentials.
+                url_authority(endpoint)
+                    .and_then(|authority| authority.rsplit_once('@'))
+                    .map(|(user, _)| user.chars().any(|c| c != ':'))
+            });
+            if let Some(credentials) = header {
+                return Self::RequestHeader { credentials };
             }
-            if let Some(host) = url_host(endpoint).or(hostname) {
-                return Self::for_host(host);
-            }
-            return Self::for_host(&default_host());
         }
-        if let Some((selector, kinds)) = super::selector_url(args)
-            && let Some((host, _, _)) = super::selector_repository(selector, kinds)
-        {
-            return Self::for_host(&host);
-        }
-        if let Some(Named::Target(spec)) = super::named_repository(args) {
-            return repository_host(&spec).map_or_else(
-                || Self::for_host(&default_host()),
-                |host| Self::for_host(&host),
-            );
-        }
-        if let Some(host) = env("GH_HOST") {
-            return Self::for_host(&host.to_string_lossy());
-        }
-        let known = configured_hosts();
-        if known.iter().any(|host| enterprise(host))
-            && let Some(host) = checkout_host(&known, cwd)
-        {
-            return Self::for_host(&host);
-        }
-        Self::for_host(sole_host(&known))
+        Self::for_host(&host(args, cwd))
     }
 
     pub(super) fn for_host(host: &str) -> Self {
@@ -73,16 +58,124 @@ impl Auth {
         )
     }
 
+    /// Whether the call carries a token of the caller's: a variable gh reads
+    /// for its host that holds more than whitespace, or an `Authorization`
+    /// header or URL user of its own that holds a credential, not a scheme
+    /// alone or an empty user. gh reads the first non-empty variable, so a
+    /// blank `GH_TOKEN` hides `GITHUB_TOKEN` and sends a blank token.
+    pub(super) fn carries_caller_token(self) -> bool {
+        match self {
+            Self::Environment(name) => {
+                env(name).is_some_and(|value| !value.to_string_lossy().trim().is_empty())
+            }
+            Self::Config { .. } => false,
+            Self::RequestHeader { credentials } => credentials,
+        }
+    }
+
     pub(super) const fn source(self) -> &'static str {
         match self {
             Self::Environment(name) => name,
             Self::Config { .. } => "gh_config",
-            Self::RequestHeader => "authorization_header",
+            Self::RequestHeader { .. } => "authorization_header",
         }
     }
 }
 
+/// The host gh 2.98 acts on for this call: a full URL endpoint's host as
+/// written, `--hostname`, a search's `GH_HOST` or default host (a `-R`
+/// filter only narrows the search), a fork's source repository's host, a
+/// selector URL's or repository's host, `GH_HOST`, then the checkout's or
+/// gh's configured host.
+fn host(args: &[String], cwd: Option<&Path>) -> String {
+    if let Some(endpoint) = super::api_endpoint(args) {
+        return url_host(endpoint)
+            .or_else(|| api_options(args).0)
+            .map_or_else(default_host, str::to_owned);
+    }
+    if args.first().map(String::as_str) == Some("search") {
+        return default_host();
+    }
+    if let Some(source) = super::fork_source(args) {
+        return repository_host(source).unwrap_or_else(default_host);
+    }
+    if let Some((selector, kinds)) = super::selector_url(args)
+        && let Some((host, _, _)) = super::selector_repository(selector, kinds)
+    {
+        return host;
+    }
+    if let Some(Named::Target(spec)) = super::named_repository(args) {
+        return repository_host(&spec).unwrap_or_else(default_host);
+    }
+    if let Some(host) = env("GH_HOST") {
+        return host.to_string_lossy().into_owned();
+    }
+    let known = configured_hosts();
+    if known.iter().any(|host| enterprise(host))
+        && let Some(host) = checkout_host(&known, cwd)
+    {
+        return host;
+    }
+    sole_host(&known).to_owned()
+}
+
+/// Whether gh 2.98 sends this call to `github.com` as it normalizes a host
+/// (`internal/ghinstance/host.go`): `github.com` or a subdomain of it, in
+/// any case. That is the one host an App token of knives' is for.
+pub(super) fn on_github(args: &[String], cwd: Option<&Path>) -> bool {
+    let host = host(args, cwd).to_ascii_lowercase();
+    host == DEFAULT_HOST
+        || host
+            .strip_suffix(DEFAULT_HOST)
+            .is_some_and(|label| label.ends_with('.'))
+}
+
+/// Whether gh 2.98 sends this call over plain http: it reaches
+/// `github.localhost`'s API at `http://api.github.localhost/`
+/// (`internal/ghinstance/host.go`), and normalizes a subdomain of it to it,
+/// and no full URL endpoint names the scheme instead.
+pub(super) fn plain_http(args: &[String], cwd: Option<&Path>) -> bool {
+    !super::api_endpoint(args).is_some_and(|endpoint| endpoint.contains("://"))
+        && super::text_names_github_localhost(&host(args, cwd))
+}
+
+/// Whether gh's hosts.yml or a git remote of the checkout `cwd` is in names
+/// a host of the `github.localhost` family, anywhere in its text, which
+/// gh may pick for a call ([`checkout_host`], `gh auth status` for every
+/// configured host) and reach over plain http.
+pub(super) fn config_names_github_localhost(cwd: Option<&Path>) -> bool {
+    let mut text = String::new();
+    if let Some(file) = hosts_file() {
+        let _ = std::io::Read::read_to_string(
+            &mut std::io::Read::take(file, HOSTS_FILE_MAX),
+            &mut text,
+        );
+    }
+    if super::text_names_github_localhost(&text) {
+        return true;
+    }
+    let cwd = match cwd {
+        Some(cwd) => Cow::Borrowed(cwd),
+        None => match std::env::current_dir() {
+            Ok(cwd) => Cow::Owned(cwd),
+            Err(_) => return false,
+        },
+    };
+    crate::bind::checkout_root(&cwd)
+        .and_then(|root| crate::bind::remotes(&root).ok())
+        .is_some_and(|remotes| {
+            remotes
+                .values()
+                .any(|url| super::text_names_github_localhost(url))
+        })
+}
+
+/// The most of gh's hosts.yml knives reads.
+const HOSTS_FILE_MAX: u64 = 1 << 20;
+
 /// gh normalizes the API subdomains before choosing the environment family.
+/// A host outside it (`github.com`, `*.github.com`, `github.localhost`,
+/// `*.github.localhost`, `*.ghe.com`) gets `GH_TOKEN`.
 fn enterprise(host: &str) -> bool {
     let host = host.to_ascii_lowercase();
     !matches!(host.as_str(), DEFAULT_HOST | "github.localhost")
@@ -112,24 +205,9 @@ fn sole_host(hosts: &[String]) -> &str {
 /// Read top-level host keys from the hosts.yml gh writes on Unix. Its values
 /// belong to gh and are never needed for selecting the default host.
 fn configured_hosts() -> Vec<String> {
-    let Some(dir) = env("GH_CONFIG_DIR").map(PathBuf::from).or_else(|| {
-        env("XDG_CONFIG_HOME").map_or_else(
-            || env("HOME").map(|home| PathBuf::from(home).join(".config/gh")),
-            |dir| Some(PathBuf::from(dir).join("gh")),
-        )
-    }) else {
+    let Some(file) = hosts_file() else {
         return Vec::new();
     };
-    let Ok(file) = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
-        .open(dir.join("hosts.yml"))
-    else {
-        return Vec::new();
-    };
-    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
-        return Vec::new();
-    }
     BufReader::new(file)
         .lines()
         .map_while(Result::ok)
@@ -144,6 +222,32 @@ fn configured_hosts() -> Vec<String> {
             .then(|| host.to_owned())
         })
         .collect()
+}
+
+/// gh's hosts.yml, under `GH_CONFIG_DIR`, else `$XDG_CONFIG_HOME/gh`, else
+/// `~/.config/gh`, when it is a regular file knives can open.
+fn hosts_file() -> Option<std::fs::File> {
+    let dir = env("GH_CONFIG_DIR").map(PathBuf::from).or_else(|| {
+        env("XDG_CONFIG_HOME").map_or_else(
+            || env("HOME").map(|home| PathBuf::from(home).join(".config/gh")),
+            |dir| Some(PathBuf::from(dir).join("gh")),
+        )
+    })?;
+    regular_file(&dir.join("hosts.yml"))
+}
+
+/// `path` opened for reading when it is a regular file. It is opened
+/// without blocking, so a FIFO or device there holds no reader up and
+/// loses no bytes another reader is owed.
+pub(super) fn regular_file(path: &Path) -> Option<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
+        .open(path)
+        .ok()?;
+    file.metadata()
+        .is_ok_and(|metadata| metadata.is_file())
+        .then_some(file)
 }
 
 fn checkout_host(known: &[String], cwd: Option<&Path>) -> Option<String> {
@@ -214,11 +318,19 @@ fn url_authority(url: &str) -> Option<&str> {
     rest.split(['/', '?', '#']).next()
 }
 
-fn api_options(args: &[String]) -> (Option<&str>, bool) {
-    let mut args = super::before_terminator(args).iter().skip(1);
+/// A `gh api` call's `--hostname`, and its first Authorization header, if
+/// any: whether it holds a credential, a scheme and a value (gh sends no
+/// token after it), or None when there is none or it is empty (gh then adds
+/// the token). A flag's value is never read as a flag, `--` included
+/// (`gh api -p -- --hostname=forge.example user` goes to forge.example).
+fn api_options(args: &[String]) -> (Option<&str>, Option<bool>) {
+    let mut args = args.iter().skip(1);
     let mut hostname = None;
     let mut auth = None;
     while let Some(argument) = args.next() {
+        if argument == "--" {
+            break;
+        }
         let value = super::leaves_value_to_next(API_VALUE_FLAGS, argument)
             .then(|| args.next().map(String::as_str))
             .flatten();
@@ -252,8 +364,24 @@ fn api_options(args: &[String]) -> (Option<&str>, bool) {
             && let Some((name, value)) = header.and_then(|header| header.split_once(':'))
             && name.eq_ignore_ascii_case("authorization")
         {
-            auth = Some(!value.trim().is_empty());
+            auth = Some((!value.trim().is_empty()).then(|| holds_credential(value)));
         }
     }
-    (hostname, auth.unwrap_or(false))
+    (hostname, auth.flatten())
+}
+
+/// Whether an Authorization header's value holds a credential: a scheme
+/// and a value after it, which is not Basic's encoding of `:`, an empty
+/// user and password (`Og==`, or `Og` or `Og=` with less padding).
+fn holds_credential(value: &str) -> bool {
+    let mut words = value.split_whitespace();
+    let scheme = words.next().unwrap_or_default();
+    let credential: Vec<&str> = words.collect();
+    match credential.as_slice() {
+        [] => false,
+        [encoded] if scheme.eq_ignore_ascii_case("basic") => {
+            !matches!(*encoded, "Og" | "Og=" | "Og==")
+        }
+        _ => true,
+    }
 }
