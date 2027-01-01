@@ -1018,9 +1018,10 @@ test.serial(
         const sessionManager = { getSessionId: () => "whole", getBranch: () => [...branch] };
         await handlers.get("session_start")?.({}, { cwd: "/repo", sessionManager });
         // `t1-call` is a late result whose turn sits before the newest boundary (omp's per-call
-        // deadline gave the model a timeout result and ran on). `late-call` is in no assistant message
-        // the branch holds yet: omp appends that message once its request capture settles, so a fast
-        // tool's result can come first.
+        // deadline gave the model a timeout result and ran on): the search stops at the boundary,
+        // so it reports its call id. `late-call` is in no assistant message the branch holds yet:
+        // omp appends that message once its request capture settles, so a fast tool's result can
+        // come first.
         for (const toolCallId of ["t3-call", "t1-call", "late-call"]) {
           await handlers.get("tool_result")?.(
             {
@@ -1043,10 +1044,105 @@ test.serial(
           });
         expect(sent).toEqual([
           { turn: "t3", guidance: ["ccc3", "ddd4"], notices: ["ddd4"] },
-          { turn: "t1", guidance: ["ccc3", "ddd4"], notices: ["ddd4"] },
+          { turn: "t1-call", guidance: ["ccc3", "ddd4"], notices: ["ddd4"] },
           { turn: "late-call", guidance: ["ccc3", "ddd4"], notices: ["ddd4"] },
         ]);
       });
+  }
+);
+
+test.serial(
+  "the OMP adapter reads no older turn at a tool result, however long the history before the newest compaction",
+  async () => {
+    type Handler = (event: unknown, ctx: unknown) => Promise<unknown>;
+    type Part = { readonly type: string; readonly text?: string; readonly id?: string };
+    type Entry = {
+      readonly type: string;
+      readonly id: string;
+      readonly message?: { readonly role: string; readonly content: readonly Part[] };
+    };
+    const block = (kind: "guidance" | "notice", nonce: string): string =>
+      `<knives-${kind}-${nonce} repo="managed">body</knives-${kind}-${nonce}>`;
+    const assistant = (id: string): Entry => ({
+      type: "message",
+      id,
+      message: { role: "assistant", content: [{ type: "toolCall", id: `${id}-call` }] },
+    });
+    const toolResult = (id: string, text: string): Entry => ({
+      type: "message",
+      id,
+      message: { role: "toolResult", content: [{ type: "text", text }] },
+    });
+    // omp 19.9 keeps a message before the newest compaction's cut out of memory: its type, id and
+    // role stay, and each read of its content reads its stored record back. This one counts them.
+    let reads = 0;
+    const stored = (entry: Entry): Entry => {
+      const message = entry.message;
+      if (message === undefined) return entry;
+      return {
+        ...entry,
+        message: {
+          role: message.role,
+          get content() {
+            reads++;
+            return message.content;
+          },
+        },
+      };
+    };
+    // 30,000 older turns with a compaction every 500, then the newest compaction and two turns.
+    const branch: Entry[] = [];
+    for (let turn = 0; turn < 30_000; turn++) {
+      if (turn > 0 && turn % 500 === 0) branch.push({ type: "compaction", id: `c${turn}` });
+      branch.push(stored(assistant(`t${turn}`)));
+      branch.push(stored(toolResult(`t${turn}-result`, `out ${block("guidance", "aaa0")}`)));
+    }
+    branch.push(
+      { type: "compaction", id: "newest" },
+      assistant("w0"),
+      toolResult("w0-result", `out ${block("guidance", "ccc3")}${block("notice", "ddd4")}`),
+      assistant("w1")
+    );
+    await mockRequest("{}", async (record) => {
+      const handlers = new Map<string, Handler>();
+      // Loaded by path for the reason the chat-turn test above gives: omp's types stay out of
+      // the plugin's typecheck.
+      const adapter = join(import.meta.dir, "..", "omp", "extensions", "knives.ts");
+      const knivesExtension = (await import(adapter)).default as (api: unknown) => void;
+      knivesExtension({ on: (name: string, handler: Handler) => handlers.set(name, handler) });
+      const sessionManager = { getSessionId: () => "long", getBranch: () => [...branch] };
+      await handlers.get("session_start")?.({}, { cwd: "/repo", sessionManager });
+      // `w1-call` is in the last reply; `late-call` is in no message yet, as when omp stores a
+      // reply after a fast tool's result.
+      const readsAt: number[] = [];
+      for (const toolCallId of ["w1-call", "late-call"]) {
+        reads = 0;
+        await handlers.get("tool_result")?.(
+          {
+            toolName: "read",
+            toolCallId,
+            input: { path: "/repo/src/file.ts" },
+            content: [{ type: "text", text: "tool output" }],
+          },
+          { cwd: "/repo", getSystemPrompt: () => ["base"], sessionManager }
+        );
+        readsAt.push(reads);
+      }
+      expect(readsAt).toEqual([0, 0]);
+      const sent = (await readFile(`${record}.stdin`, "utf8"))
+        .split("\n")
+        .filter((line) => line.length > 0)
+        .map((line) => {
+          const request: unknown = JSON.parse(line);
+          return typeof request === "object" && request !== null && "context" in request
+            ? request.context
+            : undefined;
+        });
+      expect(sent).toEqual([
+        { turn: "w1", guidance: ["ccc3", "ddd4"], notices: ["ddd4"] },
+        { turn: "late-call", guidance: ["ccc3", "ddd4"], notices: ["ddd4"] },
+      ]);
+    });
   }
 );
 
