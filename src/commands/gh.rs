@@ -556,40 +556,26 @@ fn target_display(url: &str) -> String {
 }
 
 /// knives' refusal of a call whose arguments it does not run, or None: a
-/// plain http URL ([`names_plain_http_url`]), an endpoint placeholder that
-/// may fill a URL's scheme or host ([`names_placeholder_url`]), a call gh
-/// sends to `github.localhost` over plain http ([`receipt_auth::plain_http`];
-/// a call gh answers without GitHub, [`no_target_remedy`], sends nothing
-/// there), a short-flag cluster that may hold `-R` ([`buried_repo_flag`]),
-/// a call that reaches GitHub while `GH_HOST` or `GH_REPO` names
-/// `github.localhost` ([`environment_names_github_localhost`]), or a flag
-/// before `api` or `search`
-/// ([`cobra_command_index`]), where knives would read neither the endpoint
-/// nor the owner that gh acts on. Each runs before any mint, whatever token
-/// the caller holds, and names no argument: an argument can carry a
-/// credential.
+/// gh api call that names a plain http URL ([`names_plain_http_url`]), a
+/// call with a flag before `api` and a word that starts with `http://`
+/// ([`flags_before_api_with_plain_http`]), a call gh sends to
+/// `github.localhost` over plain http ([`receipt_auth::plain_http`]; a call
+/// gh answers without GitHub, [`no_target_remedy`], sends nothing there),
+/// or a call that reaches GitHub while `GH_HOST` or `GH_REPO` names
+/// `github.localhost` ([`environment_names_github_localhost`]) or while
+/// gh's hosts.yml or a remote of the checkout does. Each runs before any
+/// mint, whatever token the caller holds, and names no argument: an
+/// argument can carry a credential.
 fn argument_refusal(args: &[String]) -> Option<String> {
-    if names_plain_http_url(args) {
+    if names_plain_http_url(args) || flags_before_api_with_plain_http(args) {
         return Some(
             "this gh api call names a plain http:// URL, which gh would send credentials to unencrypted, so gh does not run. Use https:// instead."
-                .to_owned(),
-        );
-    }
-    if names_placeholder_url(args) {
-        return Some(
-            "this gh api call's endpoint holds a {owner}, {repo} or {branch} placeholder and a //, and gh may fill a URL's scheme or host with it after knives reads the URL, so gh does not run. Write the URL's values out, or use a relative endpoint (repos/{owner}/{repo}/...)."
                 .to_owned(),
         );
     }
     if no_target_remedy(args).is_some() && receipt_auth::plain_http(args, None) {
         return Some(
             "gh would send this call to github.localhost over plain http, credentials included, so gh does not run."
-                .to_owned(),
-        );
-    }
-    if buried_repo_flag(args) {
-        return Some(
-            "a short-flag cluster may hold -R (pflag reads -dRx as -d -R x), and knives reads -R only as a word of its own, so gh does not run. Write -R <owner>/<repo> apart from other flags."
                 .to_owned(),
         );
     }
@@ -605,18 +591,7 @@ fn argument_refusal(args: &[String]) -> Option<String> {
                 .to_owned(),
         );
     }
-    let word = cobra_command_index(args, ROOT_BOOLEANS)
-        .filter(|&at| at > 0)
-        .and_then(|at| args.get(at))?;
-    let command = match word.as_str() {
-        "api" => "api",
-        "search" => "search",
-        "co" => "co",
-        _ => return None,
-    };
-    Some(format!(
-        "a flag comes before `{command}`, the command gh runs; knives reads the target of a gh {command} call only when `{command}` is its first word, so gh does not run. Put the flags after `{command}`."
-    ))
+    None
 }
 
 /// Whether `GH_HOST` or `GH_REPO` names a host of the `github.localhost`
@@ -666,107 +641,16 @@ fn names_plain_http_url(args: &[String]) -> bool {
     })
 }
 
-/// Whether a `gh api` endpoint word holds a placeholder gh 2.98 may fill
-/// into a URL. gh fills `{owner}`, `{repo}`, `{branch}`, `:owner`, `:repo`
-/// and `:branch` anywhere in the word (`pkg/cmd/api/api.go`
-/// `fillPlaceholders`), after knives has read it, and sends a filled word
-/// that holds `://` as a URL. A filled value holds no `//` and neither
-/// starts nor ends with `/`, but it may be empty (gh strips `.git` from a
-/// `GH_REPO` URL's repository name) or end in `:`. So the filled word holds
-/// `//` only where the word with its placeholders removed does, and its
-/// scheme, which Go's client reads before the first `/`, comes from the
-/// word's text before its first `/` alone, unless that text holds a `:` or
-/// a placeholder. `repos/{owner}/{repo}` can name no scheme.
-fn names_placeholder_url(args: &[String]) -> bool {
-    api_positionals(args).into_iter().any(|word| {
-        let scheme = word.split('/').next().unwrap_or_default();
-        holds_placeholder(word)
-            && without_placeholders(word).contains("//")
-            && (scheme.contains(':') || holds_placeholder(scheme))
-    })
-}
-
-/// The names gh fills in an endpoint, as `{name}` or `:name`.
-const PLACEHOLDERS: [&str; 3] = ["owner", "repo", "branch"];
-
-/// Whether `word` holds a placeholder gh fills: `{owner}`, `{repo}` or
-/// `{branch}`, or `:owner`, `:repo` or `:branch` with no word character
-/// after it (gh's `\b`).
-fn holds_placeholder(word: &str) -> bool {
-    without_placeholders(word) != word
-}
-
-/// `word` with each placeholder gh fills removed, as gh fills an empty
-/// value.
-fn without_placeholders(word: &str) -> String {
-    let mut kept = String::with_capacity(word.len());
-    let mut rest = word;
-    'scan: while !rest.is_empty() {
-        for name in PLACEHOLDERS {
-            let braced = format!("{{{name}}}");
-            if let Some(after) = rest.strip_prefix(braced.as_str()) {
-                rest = after;
-                continue 'scan;
-            }
-            if let Some(after) = rest
-                .strip_prefix(':')
-                .and_then(|after| after.strip_prefix(name))
-                .filter(|after| {
-                    after
-                        .chars()
-                        .next()
-                        .is_none_or(|next| !(next.is_ascii_alphanumeric() || next == '_'))
-                })
-            {
-                rest = after;
-                continue 'scan;
-            }
-        }
-        let mut chars = rest.chars();
-        kept.extend(chars.next());
-        rest = chars.as_str();
-    }
-    kept
-}
-
-/// Whether a flag word is a short-flag cluster that may hold `-R`: `-`,
-/// then letters, an `R` after the first. pflag reads each letter before a
-/// flag that takes a value as a boolean shorthand, so `-dRx` is `-d -R x`,
-/// and knives, which knows no command's boolean shorthands, cannot tell. A
-/// letter knives knows takes a value in this command before the `R` takes
-/// the rest as that value (`gh issue develop -nxRy` names branch `xRy`). gh
-/// api has no `-R`. The scan ends at a `--` only where it cannot be the
-/// value of the flag word before it (that word does not start with `-`, or
-/// holds `=`): `gh pr list -a -- -dRx` reads `-dRx` as flags.
-fn buried_repo_flag(args: &[String]) -> bool {
-    let value_flags = command_value_flags(args);
-    let mut previous: Option<&str> = None;
-    let mut flag_words = args.iter().take_while(|word| {
-        let ends = *word == "--"
-            && previous.is_none_or(|previous| !previous.starts_with('-') || previous.contains('='));
-        previous = Some(word);
-        !ends
-    });
-    args.first().is_none_or(|first| first != "api")
-        && flag_words.any(|word| {
-            let Some(letters) = word.strip_prefix('-').filter(|l| !l.starts_with('-')) else {
-                return false;
-            };
-            for (at, letter) in letters.char_indices() {
-                if !letter.is_ascii_alphabetic() {
-                    return false;
-                }
-                if letter == 'R' {
-                    return at > 0;
-                }
-                let takes_value = value_flags
-                    .clone()
-                    .any(|flag| flag.strip_prefix('-') == letters.get(at..=at));
-                if takes_value {
-                    return false;
-                }
-            }
-            false
+/// Whether a flag comes before `api` and any word of the call starts with
+/// `http://`, in any case. gh's command finder skips leading flags, so
+/// `gh -X GET api <url>` runs gh api, whose endpoint knives reads only when
+/// `api` is the first word ([`names_plain_http_url`]).
+fn flags_before_api_with_plain_http(args: &[String]) -> bool {
+    cobra_command_index(args, ROOT_BOOLEANS)
+        .is_some_and(|at| at > 0 && args.get(at).is_some_and(|word| word == "api"))
+        && args.iter().any(|word| {
+            word.get(.."http://".len())
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
         })
 }
 
