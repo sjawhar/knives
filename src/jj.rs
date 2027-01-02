@@ -1838,6 +1838,13 @@ impl Repo {
         Ok(self.in_memory.get_or_init(|| Box::new(loaded)))
     }
 
+    /// Drops what the readings on [`Self::scratched`] wrote into memory: a
+    /// loop of such readings calls it after each item, so memory does not
+    /// grow with the loop. The next such reading loads the repository again.
+    pub fn forget_scratch(&mut self) {
+        drop(self.in_memory.take());
+    }
+
     pub fn workspaces(&self) -> Result<Vec<(WorkspaceName, ChangeId)>, JjError> {
         self.repo
             .view()
