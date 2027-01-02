@@ -3532,6 +3532,89 @@ fn a_call_main_routes_runs_whatever_its_flag_shape() {
 }
 
 #[test]
+fn a_call_with_flags_before_its_command_routes_as_the_command_first() {
+    // Given: an agent session outside any checkout, with GH_REPO naming
+    // sjawhar/legion, and calls whose flags come before `api` or `search`.
+    // gh's command finder skips those flags, and cobra parses them as the
+    // command's own, so each call is the same call with the command first.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let gh_repo = ("GH_REPO", "sjawhar/legion");
+    let cases: [(&[&str], &str); 5] = [
+        (
+            &["--help=false", "api", "repos/octocat/Hello-World"],
+            "tok-octocat",
+        ),
+        (
+            &["-X", "GET", "api", "repos/octocat/Hello-World"],
+            "tok-octocat",
+        ),
+        (
+            &[
+                "--help=false",
+                "search",
+                "issues",
+                "--owner",
+                "octocat",
+                "bug",
+            ],
+            "tok-octocat",
+        ),
+        // Control: the endpoint names no owner, and a -R inside a template
+        // value names none either, so GH_REPO routes the call.
+        (
+            &["--help=false", "api", "user", "--template", "-Rdecoy/x"],
+            "tok-sjawhar",
+        ),
+        // Control: the command first, as before.
+        (&["api", "repos/octocat/Hello-World"], "tok-octocat"),
+    ];
+    let mut mismatches = Vec::new();
+    for env in [
+        &[gh_repo][..],
+        &[gh_repo, ("KNIVES_GH_REQUIRE_TOKEN", "1")][..],
+    ] {
+        for (arguments, token) in cases {
+            // When: the agent runs the call.
+            let (output, ran) = agent_gh(scratch.path(), arguments, env);
+
+            // Then: gh runs with the token of the owner the command names.
+            let expected = format!("GH_TOKEN={token}");
+            if !ran.as_deref().is_some_and(|ran| ran.contains(&expected)) {
+                mismatches.push(format!(
+                    "{arguments:?} {env:?}: want {token}; ran {ran:?}; {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+        }
+    }
+    // And: --hostname before `api` sends the call to that host, so a session
+    // that requires a token mints none and gh does not run.
+    let elsewhere = [
+        "--hostname",
+        "acme.ghe.com",
+        "api",
+        "repos/octocat/Hello-World",
+    ];
+    let (output, ran) = agent_gh(
+        scratch.path(),
+        &elsewhere,
+        &[gh_repo, ("KNIVES_GH_REQUIRE_TOKEN", "1")],
+    );
+    if output.status.code() != Some(1) || ran.is_some() {
+        mismatches.push(format!(
+            "{elsewhere:?}: want exit 1 and no gh; got {:?}, ran {ran:?}",
+            output.status.code()
+        ));
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} of 11 calls did not route as the command first:\n{}",
+        mismatches.len(),
+        mismatches.join("\n")
+    );
+}
+
+#[test]
 fn a_required_token_refuses_a_call_that_would_run_with_none() {
     // Given: outside any checkout, a helper that mints for profile agent,
     // and an empty git config in which no helper is named.

@@ -99,8 +99,8 @@ pub fn run(args: &[String]) -> anyhow::Result<std::convert::Infallible> {
         );
         std::process::exit(126);
     }
-    // knives reads gh's built-in alias as the command it runs; gh gets the
-    // caller's own words.
+    // knives reads the call as gh's command finder and gh's built-in alias
+    // do; gh gets the caller's own words.
     let read = as_gh_reads(args);
     let call = call_log::Call::start(&read);
     // A refusal of the arguments themselves comes before gh is looked up.
@@ -120,13 +120,36 @@ pub fn run(args: &[String]) -> anyhow::Result<std::convert::Infallible> {
     std::process::exit(outcome?);
 }
 
-/// The words knives reads a call as: the caller's own, except that a call
-/// whose first word is `co` reads as `pr checkout` and the words after it.
-/// gh 2.98 writes the alias `co: pr checkout` into a fresh config
-/// (`internal/config/config.go`), so an agent's gh has it. knives expands no
-/// other alias: gh expands one after knives has read the call.
+/// The words knives reads a call as: the caller's own, with two readings gh
+/// makes before it runs a command.
+///
+/// - A call with flags before `api`, `search` or `co` reads as that word
+///   first, then the words before it, then the words after it. gh's command
+///   finder (cobra's `stripFlags`, [`cobra_command_index`]) skips the flags
+///   ahead of the command, and cobra then parses them as the command's own,
+///   so `gh --help=false api repos/acme/x` and `gh -X GET api repos/acme/x`
+///   run gh api with those flags, and knives reads their endpoint, owner and
+///   plain http URL as for `api` first.
+/// - A call whose first word is then `co` reads as `pr checkout` and the
+///   words after it. gh 2.98 writes the alias `co: pr checkout` into a fresh
+///   config (`internal/config/config.go`), so an agent's gh has it. knives
+///   expands no other alias: gh expands one after knives has read the call.
 fn as_gh_reads(args: &[String]) -> std::borrow::Cow<'_, [String]> {
-    match args.split_first() {
+    let command_first = cobra_command_index(args, ROOT_BOOLEANS)
+        .filter(|&at| at > 0)
+        .and_then(|at| {
+            let before = args.get(..at)?;
+            let (command, after) = args.get(at..)?.split_first()?;
+            matches!(command.as_str(), "api" | "search" | "co").then(|| {
+                std::iter::once(command)
+                    .chain(before)
+                    .chain(after)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+        });
+    let read = command_first.map_or(std::borrow::Cow::Borrowed(args), std::borrow::Cow::Owned);
+    match read.split_first() {
         Some((first, rest)) if first == "co" => std::borrow::Cow::Owned(
             ["pr", "checkout"]
                 .into_iter()
@@ -134,7 +157,7 @@ fn as_gh_reads(args: &[String]) -> std::borrow::Cow<'_, [String]> {
                 .chain(rest.iter().cloned())
                 .collect(),
         ),
-        _ => std::borrow::Cow::Borrowed(args),
+        _ => read,
     }
 }
 
@@ -556,9 +579,9 @@ fn target_display(url: &str) -> String {
 }
 
 /// knives' refusal of a call whose arguments it does not run, or None: a
-/// gh api call that names a plain http URL ([`names_plain_http_url`]), a
-/// call with a flag before `api` and a word that starts with `http://`
-/// ([`flags_before_api_with_plain_http`]), a call gh sends to
+/// gh api call that names a plain http URL ([`names_plain_http_url`]; a
+/// call with flags before `api` reads as `api` first, [`as_gh_reads`]), a
+/// call gh sends to
 /// `github.localhost` over plain http ([`receipt_auth::plain_http`]; a call
 /// gh answers without GitHub, [`no_target_remedy`], sends nothing there),
 /// or a call that reaches GitHub while `GH_HOST` or `GH_REPO` names
@@ -567,7 +590,7 @@ fn target_display(url: &str) -> String {
 /// mint, whatever token the caller holds, and names no argument: an
 /// argument can carry a credential.
 fn argument_refusal(args: &[String]) -> Option<String> {
-    if names_plain_http_url(args) || flags_before_api_with_plain_http(args) {
+    if names_plain_http_url(args) {
         return Some(
             "this gh api call names a plain http:// URL, which gh would send credentials to unencrypted, so gh does not run. Use https:// instead."
                 .to_owned(),
@@ -639,19 +662,6 @@ fn names_plain_http_url(args: &[String]) -> bool {
         word.get(.."http://".len())
             .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
     })
-}
-
-/// Whether a flag comes before `api` and any word of the call starts with
-/// `http://`, in any case. gh's command finder skips leading flags, so
-/// `gh -X GET api <url>` runs gh api, whose endpoint knives reads only when
-/// `api` is the first word ([`names_plain_http_url`]).
-fn flags_before_api_with_plain_http(args: &[String]) -> bool {
-    cobra_command_index(args, ROOT_BOOLEANS)
-        .is_some_and(|at| at > 0 && args.get(at).is_some_and(|word| word == "api"))
-        && args.iter().any(|word| {
-            word.get(.."http://".len())
-                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
-        })
 }
 
 /// The words of a `gh api` call that are neither flags nor their values: the
@@ -4010,6 +4020,55 @@ mod tests {
         assert_eq!(
             cobra_command_index(&args(&["--version", "x", "status"]), &["help"]),
             Some(2)
+        );
+    }
+
+    #[test]
+    fn a_call_with_flags_before_api_search_or_co_reads_as_the_command_first() {
+        let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        // Given: calls whose flags come before the command gh runs.
+        for (call, read) in [
+            (
+                &["--help=false", "api", "repos/octocat/x"][..],
+                &["api", "--help=false", "repos/octocat/x"][..],
+            ),
+            (
+                &["-X", "GET", "api", "repos/octocat/x"],
+                &["api", "-X", "GET", "repos/octocat/x"],
+            ),
+            (
+                &["--hostname", "acme.ghe.com", "api", "user"],
+                &["api", "--hostname", "acme.ghe.com", "user"],
+            ),
+            (
+                &["--help=false", "search", "issues", "--owner", "octocat"],
+                &["search", "--help=false", "issues", "--owner", "octocat"],
+            ),
+            (
+                &["--help=false", "co", "5"],
+                &["pr", "checkout", "--help=false", "5"],
+            ),
+            // The command first, or another command, reads as it is.
+            (&["co", "5"], &["pr", "checkout", "5"]),
+            (&["api", "user"], &["api", "user"]),
+            (&["-R", "o/r", "pr", "view"], &["-R", "o/r", "pr", "view"]),
+            // `-h` takes the next word, so gh runs a command named `user`.
+            (&["-h", "api", "user"], &["-h", "api", "user"]),
+            (&["--", "api", "user"], &["--", "api", "user"]),
+        ] {
+            // When/Then: knives reads the words gh's command runs with.
+            assert_eq!(as_gh_reads(&args(call)).as_ref(), args(read), "{call:?}");
+        }
+        // And: the owner is the one the command first names.
+        let read = as_gh_reads(&args(&["--help=false", "api", "repos/octocat/x"])).into_owned();
+        assert_eq!(owner_from_api_args(&read), target("octocat"));
+        let read = as_gh_reads(&args(&[
+            "-X", "GET", "search", "issues", "--owner", "octocat",
+        ]))
+        .into_owned();
+        assert_eq!(
+            owner_from_api_args(&read),
+            Some(Named::Target("octocat".to_owned()))
         );
     }
 
