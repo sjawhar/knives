@@ -1,4 +1,5 @@
-//! A `knives status` stopped at any moment leaves its repository as it found it.
+//! The landed probes of a `knives status` stopped at any moment leave its
+//! repository as they found it.
 //!
 //! The landed probe replays each branch onto the upstream trunk. When those
 //! replays went into the repository, git took `packed-refs.lock` for each
@@ -8,6 +9,10 @@
 //! moments, among them the first lock file it creates. After each stop the
 //! repository holds no lock file, its operation log is as it was, and the next
 //! jj write succeeds.
+//!
+//! Not covered: the open at the start of `status` still merges divergent
+//! operation heads into the repository, and that merge can write commits,
+//! keep refs and `packed-refs.lock`. The fixture has one operation head.
 
 #![cfg(target_os = "linux")]
 #![allow(
