@@ -392,15 +392,19 @@ fn census_rows(
             handles.push((
                 slice,
                 scope.spawn(move || match Repo::open(repo_path) {
-                    Ok(repo) => {
+                    Ok(mut repo) => {
                         let mut problems = Vec::new();
                         let members = slice
                             .iter()
                             .map(|input| {
                                 let check_input = CheckInput::new(&repo, &input.tip, targets.trunk);
-                                census_member(input, targets, &mut problems, |target| {
-                                    check(&check_input, target)
-                                })
+                                let member =
+                                    census_member(input, targets, &mut problems, |target| {
+                                        check(&check_input, target)
+                                    });
+                                // The branch's replays are read: free what they wrote.
+                                repo.forget_scratch();
+                                member
                             })
                             .collect();
                         CensusChunk { members, problems }

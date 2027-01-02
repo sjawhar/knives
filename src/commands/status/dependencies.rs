@@ -317,7 +317,6 @@ enum MemberState {
 struct Members<'a> {
     rows: &'a [BranchRow],
     repo: &'a Repo,
-    path: &'a Path,
     tips: &'a BookmarkTips,
     /// The upstream pull requests of this fork's branches, by head branch.
     index: &'a PullIndex,
@@ -439,7 +438,10 @@ impl Members<'_> {
         let Some(trunk) = self.probed_onto else {
             return MemberState::Unprobed(NO_PROBE.to_owned());
         };
-        match crate::jj::probe_landed(self.path, &BranchName::new(tip.as_str()), trunk) {
+        match self
+            .repo
+            .probe_landed(&BranchName::new(tip.as_str()), trunk)
+        {
             Ok(outcome) => match classify_landed(outcome) {
                 LandedVerdict::InTrunk => MemberState::Landed,
                 verdict => self.not_landed(shown, || format!("{shown} {verdict}")),
@@ -1008,7 +1010,6 @@ pub(super) fn add_dependency_findings(input: DependencyInput<'_, '_, '_>) {
     let members = Members {
         rows: &report.branches,
         repo: post.repo,
-        path: &post.fork.checkout.path,
         tips: post.tips,
         index,
         trunk_commit: post.trunk_commit,

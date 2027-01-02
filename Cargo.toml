@@ -37,6 +37,14 @@ path = "src/main.rs"
 # where gitattributes.rs used tokio while tokio was optional.
 jj-lib = { git = "https://github.com/sjawhar/jj", tag = "v0.48.0-sami.20261231-031217", version = "=0.48.0" }
 
+# The landed probe's commit store (`src/jj/scratch.rs`) implements jj-lib's
+# `Backend`: an `async_trait` over `futures` readers, with the git object ids
+# of gix. All three are already in the tree through jj-lib; gix must be the
+# version jj-lib's git backend uses, whose tree type it encodes.
+async-trait = "0.1"
+futures = { version = "0.3", default-features = false, features = ["std"] }
+gix = { version = "0.90", default-features = false }
+
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 # Only the `Stream` trait, to drain jj-lib's tree-diff streams with the same

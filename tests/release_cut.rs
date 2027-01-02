@@ -57,6 +57,16 @@ fn a_first_cut_audits_members_from_their_fork_point_not_the_trunk_tip() {
         !parents.contains(&commit_at(&lab, "main@upstream")),
         "the trunk must not be a parent"
     );
+    // And: the cut's commit is in the git store with its parents: the stage
+    // writes it there, and only the audit's candidate stays in memory.
+    let written = commit_at(&lab, "release/2026-08-04");
+    let object = lab::git_output(&lab.work, ["cat-file", "-p", written.as_str()]);
+    for parent in &parents {
+        assert!(
+            object.contains(&format!("parent {}", parent.as_str())),
+            "{object}"
+        );
+    }
 }
 
 #[test]

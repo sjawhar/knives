@@ -1,10 +1,10 @@
 //! `probe_landed`: whether a branch's content reached the trunk, ancestry aside.
 //!
 //! A squash merge lands content ancestry cannot see. The probe replays the
-//! branch onto the trunk in scratch commits no operation ever records, writes nothing
-//! to the shared op log, never abandons a commit it did not create, forks and
-//! probes against the configured trunk, and answers the same from many threads
-//! as from one.
+//! branch onto the trunk in scratch commits that stay in memory: it writes no
+//! file of the repository and nothing to the shared op log, never abandons a
+//! commit it did not create, forks and probes against the configured trunk,
+//! and answers the same from many threads as from one.
 
 #![allow(
     clippy::expect_used,
@@ -19,13 +19,13 @@ mod lab;
 use knives::detect::landed::RebaseOutcome;
 use knives::ids::{BookmarkRef, BranchName};
 use knives::jj::{Repo, probe_landed};
-use lab::{Lab, extend_branch, operation_ids};
+use lab::{Lab, extend_branch, files_changed_since, operation_ids, repository_files};
 use std::path::Path;
 use std::process::Command;
 
 /// Every commit object in a colocated checkout's git store, reachable or not.
-/// A probe's replay runs in a transaction it drops, so no operation records
-/// the commits it wrote, but their objects stay: this counts what it replayed.
+/// A probe keeps its replays in memory, so this count does not move while it
+/// runs.
 fn stored_commits(checkout: &Path) -> usize {
     let output = Command::new("git")
         .args([
@@ -45,6 +45,38 @@ fn stored_commits(checkout: &Path) -> usize {
         .lines()
         .filter(|line| *line == "commit")
         .count()
+}
+
+#[test]
+fn a_probe_leaves_every_file_of_the_repository_as_it_was() {
+    // A probe that writes into the repository can be killed during a write.
+    // Each replay that jj-lib's git backend wrote took `packed-refs.lock` and
+    // the lock of a `refs/jj/keep/` ref, and a `knives status` killed while
+    // it held them left both behind in a clone that several agents shared.
+    // Given: a three-commit branch, a trunk that has moved on, and packed
+    // refs, where a git ref update takes `packed-refs.lock`
+    let lab = Lab::new();
+    lab.branch("feat/three", "three.txt", "one\n");
+    extend_branch(&lab, "feat/three", "three.txt", "two\n");
+    extend_branch(&lab, "feat/three", "other.txt", "three\n");
+    lab.advance_upstream("advance\n");
+    let packed = Command::new("git")
+        .args(["pack-refs", "--all"])
+        .current_dir(&lab.work)
+        .output()
+        .expect("pack the refs");
+    assert!(packed.status.success(), "git pack-refs: {packed:?}");
+    let before = repository_files(&lab.work);
+
+    // When: the branch is probed against the trunk
+    let outcome = probe_landed(&lab.work, &BranchName::new("feat/three"), "main@upstream")
+        .expect("probe landed");
+
+    // Then: a real answer, and no file of the repository was written:
+    // no object, no ref, no lock, no commit metadata
+    assert_eq!(outcome, RebaseOutcome::CleanNonEmpty);
+    let changed = files_changed_since(&lab.work, &before);
+    assert!(changed.is_empty(), "the probe wrote {changed:?}");
 }
 
 #[test]
@@ -359,12 +391,14 @@ fn a_branch_that_conflicts_at_its_first_commit_is_judged_without_replaying_the_r
     let outcome = probe_landed(&lab.work, &BranchName::new("feat/long"), "main@upstream")
         .expect("probe landed");
 
-    // Then: it conflicts, and only the commit that conflicted was replayed
+    // Then: it conflicts, and the replay kept nothing in the repository.
+    // How many commits it replayed before it stopped is counted where the
+    // replay is (`src/jj.rs`).
     assert_eq!(outcome, RebaseOutcome::Conflicted);
     assert_eq!(
-        stored_commits(&lab.work) - before,
-        1,
-        "the probe replayed past the first conflict"
+        stored_commits(&lab.work),
+        before,
+        "the probe stored a replay"
     );
 }
 
@@ -384,12 +418,13 @@ fn a_conflict_after_clean_commits_still_conflicts() {
     let outcome = probe_landed(&lab.work, &BranchName::new("feat/late"), "main@upstream")
         .expect("probe landed");
 
-    // Then: the late conflict decides it, and the replay stopped there
+    // Then: the late conflict decides it, and the replay kept nothing in the
+    // repository
     assert_eq!(outcome, RebaseOutcome::Conflicted);
     assert_eq!(
-        stored_commits(&lab.work) - before,
-        3,
-        "the probe replayed past the conflicting third commit"
+        stored_commits(&lab.work),
+        before,
+        "the probe stored a replay"
     );
 }
 

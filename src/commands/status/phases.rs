@@ -2,14 +2,13 @@ use super::{
     BTreeMap, BTreeSet, BookmarkRef, BookmarkTips, BranchName, BranchTarget, CommitId, Finding,
     FindingKind, Forge, JjError, LandedVerdict, Options, OriginRelation, Repo, RepoEntry, Role,
     Store, Subject, UpstreamName, classify_landed, divergent_changes, double_checkout, index_pulls,
-    probe_landed,
 };
 
 use super::rows::pull_summary_for;
 /// Inputs for a landed probe.
 #[derive(Clone, Copy)]
 pub(super) struct LandedInput<'a, 'forge> {
-    path: &'a std::path::Path,
+    repo: &'a Repo,
     branch: &'a BranchName,
     tips: (&'a CommitId, Option<&'a CommitId>),
     options: &'a Options<'forge>,
@@ -24,7 +23,7 @@ pub(super) struct LandedInput<'a, 'forge> {
 /// cheap; the `landed` advice is to delete the branch and its release parent.
 pub(super) fn landed_verdict(input: LandedInput<'_, '_>) -> Result<Option<LandedVerdict>, JjError> {
     let LandedInput {
-        path,
+        repo,
         branch,
         tips,
         options,
@@ -37,11 +36,9 @@ pub(super) fn landed_verdict(input: LandedInput<'_, '_>) -> Result<Option<Landed
     if origin_tip.is_some_and(|origin| origin != tip) {
         return Ok(Some(LandedVerdict::Unjudged));
     }
-    Ok(Some(classify_landed(probe_landed(
-        path,
-        branch,
-        upstream_trunk,
-    )?)))
+    Ok(Some(classify_landed(
+        repo.probe_landed(branch, upstream_trunk)?,
+    )))
 }
 
 /// The branch data needed by landed probes. Pull request discovery deliberately
@@ -83,7 +80,7 @@ impl ProbePhase {
 
 #[derive(Clone, Copy)]
 pub(super) struct ProbeContext<'a, 'forge, 'opened_ref, 'opened> {
-    path: &'a std::path::Path,
+    repo: &'a Repo,
     options: &'a Options<'forge>,
     upstream_trunk: &'a str,
     opened: Option<&'opened_ref crate::snapshot::Opened<'opened>>,
@@ -92,7 +89,7 @@ pub(super) struct ProbeContext<'a, 'forge, 'opened_ref, 'opened> {
 
 pub(super) fn probe_one(input: &ProbeInput, context: &ProbeContext<'_, '_, '_, '_>) -> ProbeResult {
     let ProbeContext {
-        path,
+        repo,
         options,
         upstream_trunk,
         opened,
@@ -118,7 +115,7 @@ pub(super) fn probe_one(input: &ProbeInput, context: &ProbeContext<'_, '_, '_, '
     }
 
     let verdict = landed_verdict(LandedInput {
-        path,
+        repo,
         branch: &input.branch,
         tips: (&input.tip, input.origin_tip.as_ref()),
         options,
@@ -497,7 +494,8 @@ pub(super) struct StatusPhases<'snapshot> {
 #[derive(Clone, Copy)]
 pub(super) struct StatusPhaseInput<'a, 'forge, 'snapshot> {
     pub(super) entry: &'a RepoEntry,
-    pub(super) path: &'a std::path::Path,
+    /// The status run's reading: each probe replays at its operation.
+    pub(super) repo: &'a Repo,
     pub(super) options: &'a Options<'forge>,
     pub(super) probe_inputs: &'a [ProbeInput],
     pub(super) opened: Option<&'snapshot crate::snapshot::Opened<'snapshot>>,
@@ -513,7 +511,7 @@ pub(super) fn run_status_phases<'snapshot>(
 ) -> StatusPhases<'snapshot> {
     let StatusPhaseInput {
         entry,
-        path,
+        repo,
         options,
         probe_inputs,
         opened,
@@ -524,7 +522,7 @@ pub(super) fn run_status_phases<'snapshot>(
     } = input;
     let upstream_trunk = entry.trunk_ref();
     let context = ProbeContext {
-        path,
+        repo,
         options,
         upstream_trunk: &upstream_trunk,
         opened,
