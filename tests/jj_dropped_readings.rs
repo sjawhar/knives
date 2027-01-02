@@ -145,7 +145,7 @@ fn the_paths_a_resolution_is_not_carried_at_are_read_without_a_write() {
     // Then: only the release that lacks it misses its path, and no file of
     // the repository changed
     assert_eq!(uncarried(&shapes.lacks), ["change.txt"]);
-    assert!(uncarried(&shapes.holds).is_empty());
+    assert_eq!(uncarried(&shapes.holds), Vec::<String>::new());
     let changed = files_changed_since(&shapes.lab.work, &before);
     assert!(changed.is_empty(), "the reading wrote {changed:?}");
 }
@@ -228,10 +228,9 @@ fn a_cut_candidate_and_an_edit_candidate_are_built_without_a_write() {
     let facts = cut.facts();
     assert_eq!(facts.parents, parents);
     assert_eq!(facts.tree, merged.tree);
-    assert!(
-        cut.conflicted_files()
-            .expect("read its conflicts")
-            .is_empty()
+    assert_eq!(
+        cut.conflicted_files().expect("read its conflicts"),
+        Vec::<String>::new()
     );
     assert!(
         cut.same_path_value(&shapes.merged, "change.txt")
