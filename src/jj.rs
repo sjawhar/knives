@@ -2,6 +2,7 @@ mod edit;
 #[path = "jj_placement.rs"]
 mod placement;
 mod process_limit;
+mod scratch;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -10,20 +11,21 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use futures_core::Stream as _;
 use jj_lib::backend::{
-    Backend as _, BackendError, BackendResult, CommitId as JjCommitId, CopyId, FileId,
-    MergedTreeValue, MergedTreeValueExt as _, TreeValue,
+    Backend as _, BackendError, BackendLoadError, BackendResult, CommitId as JjCommitId, CopyId,
+    FileId, MergedTreeValue, MergedTreeValueExt as _, TreeValue,
 };
 use jj_lib::config::{ConfigLayer, ConfigResolutionContext, ConfigSource, StackedConfig};
 use jj_lib::conflict_labels::ConflictLabels;
 use jj_lib::conflicts::extract_as_single_hunk;
 use jj_lib::default_backend_factories::{
     default_backend_factories, default_working_copy_factories, default_workspace_loader_factory,
+    git_backend_settings,
 };
 #[cfg(test)]
 use jj_lib::files::{MergeResult, merge_hunks};
@@ -50,7 +52,7 @@ use jj_lib::rewrite::{
 };
 use jj_lib::settings::UserSettings;
 use jj_lib::simple_workspace_store::SimpleWorkspaceStore;
-use jj_lib::store_factories::read_commit_backend_type;
+use jj_lib::store_factories::{StoreFactories, read_commit_backend_type};
 use jj_lib::transaction::Transaction;
 use jj_lib::tree_merge::resolve_file_values;
 use jj_lib::working_copy::WorkingCopy as _;
@@ -735,6 +737,7 @@ impl Staged {
             path: self.path.clone(),
             concealed: None,
             rewritten_parents: head.rewritten_parents,
+            in_memory: OnceLock::new(),
         })
     }
 }
@@ -948,6 +951,9 @@ pub struct Repo {
     /// ([`backend_may_rewrite_parents`]). [`Self::change_ids_between`] then
     /// walks the commits rather than read the index.
     rewritten_parents: bool,
+    /// This reading with the commit store that keeps what it writes in
+    /// memory, loaded at the first [`Self::scratched`] and kept for the next.
+    in_memory: OnceLock<Box<Self>>,
 }
 
 /// Working-copy moves for the requested workspaces and the walk's coverage.
@@ -1620,6 +1626,8 @@ impl Repo {
         let concealed = self.commit(commit.as_str())?.id().clone();
         Ok(Self {
             concealed: Some(concealed),
+            // A reading loaded before the concealment would not take it.
+            in_memory: OnceLock::new(),
             ..self
         })
     }
@@ -1685,15 +1693,23 @@ impl Repo {
     }
 
     fn load(path: &Path, signing: Signing, at: Option<&Operation>) -> Result<Self, JjError> {
+        Self::load_with(&Self::loader(path, signing)?, path, at)
+    }
+
+    /// [`Self::load`] through `loader`.
+    fn load_with(
+        loader: &RepoLoader,
+        path: &Path,
+        at: Option<&Operation>,
+    ) -> Result<Self, JjError> {
         let open_error = |detail: String| JjError::Open {
             path: path.display().to_string(),
             detail,
         };
-        let loader = Self::loader(path, signing)?;
         let shallow = git_lists_shallow_roots(loader.store());
         let operation = at
             .cloned()
-            .map_or_else(|| Self::head_operation(path, &loader), Ok)
+            .map_or_else(|| Self::head_operation(path, loader), Ok)
             .map_err(|error| native_open_error(&path.display(), &error, loader.store()))?;
         let repo =
             block_on(loader.load_at(&operation)).map_err(|error| open_error(error.to_string()))?;
@@ -1703,6 +1719,7 @@ impl Repo {
             path: path.to_owned(),
             concealed: None,
             rewritten_parents,
+            in_memory: OnceLock::new(),
         })
     }
 
@@ -1719,6 +1736,7 @@ impl Repo {
             path: path.to_owned(),
             concealed: None,
             rewritten_parents,
+            in_memory: OnceLock::new(),
         })
     }
 
@@ -1742,13 +1760,82 @@ impl Repo {
     }
 
     fn loader(path: &Path, signing: Signing) -> Result<RepoLoader, JjError> {
+        Self::loader_from(path, signing, &default_backend_factories())
+    }
+
+    fn loader_from(
+        path: &Path,
+        signing: Signing,
+        factories: &StoreFactories,
+    ) -> Result<RepoLoader, JjError> {
         let settings = repo_settings(path, signing)?;
-        default_backend_factories()
+        factories
             .load_repo(&settings, &path.join(".jj/repo"))
             .map_err(|error| JjError::Open {
                 path: path.display().to_string(),
                 detail: error.to_string(),
             })
+    }
+
+    /// A loader whose commit store keeps every object written through it in
+    /// memory and reads the rest from git ([`scratch::ScratchBackend`]).
+    fn scratch_loader(path: &Path) -> Result<RepoLoader, JjError> {
+        let mut factories = default_backend_factories();
+        factories.add_backend(
+            GitBackend::NAME,
+            Box::new(|settings, store_path| {
+                let git = git_backend_settings(settings).map_err(BackendLoadError::new)?;
+                Ok(Box::new(scratch::ScratchBackend::new(GitBackend::load(
+                    &git, store_path,
+                )?)))
+            }),
+        );
+        Self::loader_from(path, Signing::Off, &factories)
+    }
+
+    /// The repository at its head operation, as [`Self::open`] opens it, with
+    /// the commit store of [`Self::scratch_loader`]: for a reading whose
+    /// transaction is dropped, never committed.
+    fn open_scratch(path: &Path) -> Result<Self, JjError> {
+        Self::load_with(&Self::scratch_loader(path)?, path, None)
+    }
+
+    /// This reading again, at the operation it was made at, with the commit
+    /// store of [`Self::scratch_loader`]: a replay that only asks a question
+    /// writes its commits there, and nothing of them reaches the repository.
+    /// It loads no newer operation, so it merges none.
+    fn scratch(&self) -> Result<Self, JjError> {
+        let loader = Self::scratch_loader(&self.path)?;
+        let operation =
+            block_on(loader.load_operation(self.repo.op_id())).map_err(|error| JjError::Open {
+                path: self.path.display().to_string(),
+                detail: error.to_string(),
+            })?;
+        let scratch = Self::load_with(&loader, &self.path, Some(&operation))?;
+        Ok(Self {
+            concealed: self.concealed.clone(),
+            ..scratch
+        })
+    }
+
+    /// [`Self::scratch`], loaded once and kept, or this reading itself where
+    /// it has that commit store already. A reading whose transaction is
+    /// dropped runs on it whole: a tree or file it writes is then held only
+    /// by that store, and every read of it goes through the same store.
+    fn scratched(&self) -> Result<&Self, JjError> {
+        if self
+            .repo
+            .store()
+            .backend_impl::<scratch::ScratchBackend>()
+            .is_some()
+        {
+            return Ok(self);
+        }
+        if let Some(loaded) = self.in_memory.get() {
+            return Ok(loaded);
+        }
+        let loaded = self.scratch()?;
+        Ok(self.in_memory.get_or_init(|| Box::new(loaded)))
     }
 
     pub fn workspaces(&self) -> Result<Vec<(WorkspaceName, ChangeId)>, JjError> {
@@ -2462,15 +2549,18 @@ impl Repo {
         base: &CommitId,
         target: &CommitId,
     ) -> Result<RebaseOutcome, JjError> {
-        let base = self.commit(base.as_str())?;
-        let revision = self.commit(revision.as_str())?;
-        let target = self.commit(target.as_str())?;
+        // The replay is written and dropped: it runs whole on the reading
+        // whose commit store keeps it in memory.
+        let scratch = self.scratched()?;
+        let base = scratch.commit(base.as_str())?;
+        let revision = scratch.commit(revision.as_str())?;
+        let target = scratch.commit(target.as_str())?;
         let mut changed = Vec::new();
         for entry in collect_stream(base.tree().diff(&revision.tree(), &EverythingMatcher)) {
             entry.values.map_err(|error| store_error(&error))?;
             changed.push(entry.path.as_internal_file_string().to_owned());
         }
-        let mut tx = self.repo.start_transaction();
+        let mut tx = scratch.repo.start_transaction();
         let tree = replayed_tree(&base.tree(), revision.tree(), &target.tree())?;
         let replayed = replayed_commit(&mut tx, (base.id(), tree), target.id())?;
         let conflicted = conflicted_paths(&replayed.tree())?
@@ -2485,7 +2575,8 @@ impl Repo {
         } else {
             RebaseOutcome::CleanNonEmpty
         };
-        // Dropped, never committed: the probe leaves no trace in the op log.
+        // Dropped, never committed: the probe leaves no trace in the op log,
+        // and its commit none in the repository.
         drop(tx);
         Ok(outcome)
     }
@@ -2895,21 +2986,24 @@ impl Repo {
 
     /// The paths of the change `resolution` holds against `baseline` that
     /// `onto`, a commit, does not carry ([`uncarried_change`]), in a scratch
-    /// transaction that is dropped unwritten.
+    /// transaction that is dropped unwritten, on the reading that keeps what
+    /// it writes in memory ([`Self::scratched`]).
     pub fn uncarried_resolution_paths(
         &self,
         baseline: ResolutionBaseline<'_>,
         resolution: &CommitId,
         onto: &CommitId,
     ) -> Result<Vec<String>, JjError> {
+        let scratch = self.scratched()?;
         let (resolution, onto) = (
-            self.commit(resolution.as_str())?,
-            self.commit(onto.as_str())?,
+            scratch.commit(resolution.as_str())?,
+            scratch.commit(onto.as_str())?,
         );
-        let base = baseline_tree(self, baseline)?;
-        let mut tx = self.repo.start_transaction();
+        let base = baseline_tree(scratch, baseline)?;
+        let mut tx = scratch.repo.start_transaction();
         let uncarried = uncarried_change(&mut tx, (base, &resolution), &onto);
-        // Dropped, never committed: the probe leaves no trace in the op log.
+        // Dropped, never committed: the probe leaves no trace in the op log,
+        // and its commits none in the repository.
         drop(tx);
         uncarried
     }
@@ -3368,28 +3462,33 @@ impl Repo {
     /// whose reference is `reference`, a recorded write, read with
     /// `members`, the members of the release being checked, each with its
     /// name, and `adopt`, the adopt's commit with the baseline its fix is
-    /// measured against ([`Self::hold_of`]).
+    /// measured against ([`Self::hold_of`]). It runs on the reading that
+    /// keeps in memory what it writes ([`Self::scratched`]): a baseline it
+    /// builds is written in a dropped transaction ([`baseline_tree`]).
     pub fn reference_hold(
         &self,
         subject: &CommitId,
         (reference, members): (&CommitId, &[(String, CommitId)]),
         (path, adopt): (&str, (&CommitId, ResolutionBaseline<'_>)),
     ) -> Result<ReferenceHold, JjError> {
+        let scratch = self.scratched()?;
         let path = internal_path(path)?;
-        let held = path_value_at(&self.commit(subject.as_str())?.tree(), path)?;
-        self.hold_of(&held, (reference, members), (path, adopt))
+        let held = path_value_at(&scratch.commit(subject.as_str())?.tree(), path)?;
+        scratch.hold_of(&held, (reference, members), (path, adopt))
     }
 
-    /// Read the same hold for a cut, with the cut-only unique-result proof.
+    /// Read the same hold for a cut, with the cut-only unique-result proof,
+    /// on the same reading as [`Self::reference_hold`].
     pub fn cut_reference_hold(
         &self,
         subject: &CommitId,
         (reference, members): (&CommitId, &[(String, CommitId)]),
         (path, adopt): (&str, (&CommitId, ResolutionBaseline<'_>)),
     ) -> Result<ReferenceHold, JjError> {
+        let scratch = self.scratched()?;
         let path = internal_path(path)?;
-        let held = path_value_at(&self.commit(subject.as_str())?.tree(), path)?;
-        self.cut_hold(&held, (reference, members), (path, adopt))
+        let held = path_value_at(&scratch.commit(subject.as_str())?.tree(), path)?;
+        scratch.cut_hold(&held, (reference, members), (path, adopt))
     }
 
     /// A cut may prove an otherwise undecided fix only by constructing the
@@ -4082,14 +4181,17 @@ impl Repo {
     /// rewritten member, and a knives write onto the same members, which also
     /// writes the release-log union ([`union_release_logs`]), so either tree
     /// counts. A tree with conflicts compares by its ids like any other.
+    /// It runs on the reading that keeps in memory what the rebase writes
+    /// ([`Self::scratched`]).
     pub fn holds_rebased_write(
         &self,
         (write, composed): (&CommitId, &[CommitId]),
         members: &[CommitId],
         release: &CommitId,
     ) -> Result<bool, JjError> {
-        let release = self.commit(release.as_str())?;
-        let (rebased, member_trees, written) = self.rebased_write((write, composed), members)?;
+        let scratch = self.scratched()?;
+        let release = scratch.commit(release.as_str())?;
+        let (rebased, member_trees, written) = scratch.rebased_write((write, composed), members)?;
         if rebased.tree_ids() == release.tree_ids() {
             return Ok(true);
         }
@@ -4118,8 +4220,10 @@ impl Repo {
     /// `composed` is what `write` composes: its parents less its carriers.
     ///
     /// Built in a transaction that is dropped, never committed, so it leaves
-    /// nothing an operation names; the trees it wrote stay readable from the
-    /// store.
+    /// nothing an operation names; its callers run on a reading whose commit
+    /// store keeps what it writes in memory ([`Self::scratched`]), so nothing
+    /// of it reaches the repository, and the trees it wrote stay readable
+    /// from that reading's store.
     fn rebased_write(
         &self,
         (write, composed): (&CommitId, &[CommitId]),
@@ -5094,20 +5198,34 @@ fn ls_remote_args<'a>(remote_url: &'a str, patterns: &[&'a str]) -> Vec<&'a str>
     args
 }
 
-/// Replays a branch onto `onto` as a dropped-transaction read.
+/// Replays a branch onto `onto` as a dropped-transaction read, at the
+/// repository's head operation.
 ///
-/// No operation records it and no bookmark of the repository's own moves. Each
-/// replay does stay in the commit store, under the internal ref jj gives every
-/// commit it writes, until a `jj util gc` collects what no head reaches.
+/// The replays go into a commit store that keeps them in memory
+/// ([`scratch::ScratchBackend`]): no operation, commit, ref or lock of them
+/// reaches the repository, so a process killed at any moment of a probe
+/// leaves nothing behind. [`Repo::probe_landed`] probes at the operation of
+/// a reading already made.
 pub fn probe_landed(
     repo: &Path,
     branch: &BranchName,
     onto: &str,
 ) -> Result<RebaseOutcome, JjError> {
-    probe_revision(repo, onto, branch.as_str(), onto)
+    probe_revision(&Repo::open_scratch(repo)?, onto, branch.as_str(), onto)
+        .map(|replay| replay.outcome)
 }
 
 impl Repo {
+    /// [`probe_landed`] at the operation this reading was made at, so every
+    /// probe of one report replays onto the same trunk, and none merges the
+    /// operations other processes made since. Each probe loads its own such
+    /// reading ([`Self::scratch`]), not the one [`Self::scratched`] keeps:
+    /// probes run on several threads, and the git backend of one reading
+    /// reads each tree under one lock.
+    pub fn probe_landed(&self, branch: &BranchName, onto: &str) -> Result<RebaseOutcome, JjError> {
+        probe_revision(&self.scratch()?, onto, branch.as_str(), onto).map(|replay| replay.outcome)
+    }
+
     /// Whether any commit in `base..tip` is non-empty: work the base does not
     /// have.
     ///
@@ -5677,19 +5795,25 @@ fn tree_holds(tree: &MergedTree, path: &str) -> Result<bool, JjError> {
     Ok(!value.is_absent())
 }
 
+/// What a replay of a range holds, and how many of its commits it replayed.
+#[derive(Debug)]
+struct Replay {
+    outcome: RebaseOutcome,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read by the tests of where a replay stops")
+    )]
+    replayed: usize,
+}
+
 /// Replays `base..revision` onto a target and classifies the resulting content.
 ///
 /// A read, not a mutation, in the same dropped-transaction style as
-/// [`Repo::uncarried_resolution_paths`]. Each commit is placed where `jj
+/// [`Repo::uncarried_resolution_paths`], on a reading whose commit store keeps
+/// the replays in memory ([`Repo::scratch`]). Each commit is placed where `jj
 /// duplicate -r <range> -d <onto>` puts it, by the rewrite that command runs
 /// (see [`replay_range`]).
-pub fn probe_revision(
-    repo: &Path,
-    base: &str,
-    revision: &str,
-    onto: &str,
-) -> Result<RebaseOutcome, JjError> {
-    let repo = Repo::open(repo)?;
+fn probe_revision(repo: &Repo, base: &str, revision: &str, onto: &str) -> Result<Replay, JjError> {
     let base = repo.commit(base)?;
     let revision = repo.commit(revision)?;
     let onto = repo.commit(onto)?;
@@ -5697,12 +5821,15 @@ pub fn probe_revision(
     if targets.is_empty() {
         // Nothing to replay: the range holds no commit that `onto` lacks, so
         // its content is already there. A merge without squashing lands here.
-        return Ok(RebaseOutcome::Empty);
+        return Ok(Replay {
+            outcome: RebaseOutcome::Empty,
+            replayed: 0,
+        });
     }
     let mut tx = repo.repo.start_transaction();
-    let outcome = replay_range(tx.repo_mut(), &targets, onto.id())?;
+    let replay = replay_range(tx.repo_mut(), &targets, onto.id())?;
     drop(tx);
-    Ok(outcome)
+    Ok(replay)
 }
 
 /// Replays `targets` — a `base..tip` range, children before parents — onto
@@ -5726,7 +5853,7 @@ fn replay_range(
     mut_repo: &mut MutableRepo,
     targets: &[JjCommitId],
     onto: &JjCommitId,
-) -> Result<RebaseOutcome, JjError> {
+) -> Result<Replay, JjError> {
     let mut replays: HashMap<&JjCommitId, JjCommitId> = HashMap::new();
     let mut all_empty = true;
     for original in targets.iter().rev() {
@@ -5757,17 +5884,23 @@ fn replay_range(
         })
         .map_err(|error| native_store_error(&error, mut_repo.store()))?;
         if replayed.has_conflict() {
-            return Ok(RebaseOutcome::Conflicted);
+            return Ok(Replay {
+                outcome: RebaseOutcome::Conflicted,
+                replayed: replays.len() + 1,
+            });
         }
         all_empty = all_empty
             && block_on(replayed.is_empty(mut_repo.index()))
                 .map_err(|error| store_error(&error))?;
         let _ = replays.insert(original, replayed.id().clone());
     }
-    Ok(if all_empty {
-        RebaseOutcome::Empty
-    } else {
-        RebaseOutcome::CleanNonEmpty
+    Ok(Replay {
+        outcome: if all_empty {
+            RebaseOutcome::Empty
+        } else {
+            RebaseOutcome::CleanNonEmpty
+        },
+        replayed: replays.len(),
     })
 }
 
@@ -5783,11 +5916,21 @@ fn native_store_error(error: &BackendError, store: &jj_lib::store::Store) -> JjE
     native_open_error(&"commit store", error, store)
 }
 
+/// jj-lib's git backend of `store`, where a [`scratch::ScratchBackend`] reads
+/// through one too.
+fn git_backend(store: &jj_lib::store::Store) -> Option<&GitBackend> {
+    store.backend_impl::<GitBackend>().or_else(|| {
+        store
+            .backend_impl::<scratch::ScratchBackend>()
+            .map(scratch::ScratchBackend::git)
+    })
+}
+
 /// Whether git lists shallow roots for `store`'s repository now, or cannot
 /// read its list, as gix reads it for jj-lib's git backend. A repository on
 /// another backend lists none.
 fn git_lists_shallow_roots(store: &jj_lib::store::Store) -> bool {
-    store.backend_impl::<GitBackend>().is_some_and(|backend| {
+    git_backend(store).is_some_and(|backend| {
         !backend
             .git_repo()
             .shallow_commits()
@@ -5819,7 +5962,7 @@ fn git_lists_shallow_roots(store: &jj_lib::store::Store) -> bool {
 /// keeps the replacement's parents until `jj debug reindex`.
 fn backend_may_rewrite_parents(repo: &ReadonlyRepo, shallow_before: bool) -> bool {
     let store = repo.store();
-    let Some(backend) = store.backend_impl::<GitBackend>() else {
+    let Some(backend) = git_backend(store) else {
         return false;
     };
     let root = store.root_commit_id();
@@ -5858,7 +6001,7 @@ fn native_ref_lock(
     store: &jj_lib::store::Store,
 ) -> Option<PathBuf> {
     ref_lock::from_native(error, || {
-        let backend = store.backend_impl::<GitBackend>()?;
+        let backend = git_backend(store)?;
         Some(backend.git_repo().common_dir().to_owned())
     })
 }
@@ -7862,8 +8005,10 @@ pub struct ResolutionChanges {
 ///
 /// A rebuilt write and the automerge are built in scratch transactions that
 /// are dropped unwritten, so reading a baseline writes nothing an operation
-/// names; the trees they wrote stay readable from the store. Their union is
-/// the one every release write makes.
+/// names. Every reading that builds one runs on a reading whose commit store
+/// keeps what it writes in memory ([`Repo::scratched`]), so nothing of it
+/// reaches the repository, and the trees it wrote stay readable from that
+/// reading's store. Their union is the one every release write makes.
 fn baseline_tree(repo: &Repo, baseline: ResolutionBaseline<'_>) -> Result<MergedTree, JjError> {
     Ok(match baseline {
         ResolutionBaseline::Written(commit) => repo.commit(commit.as_str())?.tree(),
@@ -7886,15 +8031,18 @@ fn baseline_tree(repo: &Repo, baseline: ResolutionBaseline<'_>) -> Result<Merged
 /// and `resolution`, sorted by whether the baseline held a conflict there,
 /// with the content the baseline held at each.
 ///
-/// Measuring a resolution writes nothing an operation names. The baseline's
-/// union is the one every release write makes, so a release log the union
-/// resolves is no conflict of the baseline, and a log a person changed past
-/// it is a change beyond the conflicts.
+/// Measuring a resolution writes nothing an operation names, and nothing
+/// into the repository: it runs on the reading that keeps what the baseline
+/// writes in memory ([`Repo::scratched`]). The baseline's union is the one
+/// every release write makes, so a release log the union resolves is no
+/// conflict of the baseline, and a log a person changed past it is a change
+/// beyond the conflicts.
 pub fn resolution_changes(
     repo: &Repo,
     baseline: ResolutionBaseline<'_>,
     resolution: &CommitId,
 ) -> Result<ResolutionChanges, JjError> {
+    let repo = repo.scratched()?;
     let resolution = repo.commit(resolution.as_str())?.tree();
     let baseline = baseline_tree(repo, baseline)?;
     let store = repo.repo.store();
@@ -7967,9 +8115,12 @@ impl std::fmt::Debug for Candidate {
 }
 
 /// Build `spec`'s release commit in a scratch transaction, for auditing.
+///
+/// The reading's commit store keeps what it writes in memory: the candidate
+/// and the probes of it write nothing into the repository.
 pub fn candidate_release(repo: &Path, spec: CutSpec) -> Result<Candidate, JjError> {
     validate_parents(spec.source.as_ref(), &spec.parents)?;
-    let repo = Repo::open(repo)?;
+    let repo = Repo::open_scratch(repo)?;
     let mut tx = repo.repo.start_transaction();
     let (commit, unions) = spec_commit(&repo, &mut tx, &spec)?;
     Ok(Candidate {
@@ -10081,6 +10232,8 @@ mod tests {
 
     use super::{CommitId, JjError, fetch_all, fetch_pull_ref, fetch_retry_pause, ls_remote_args};
     use crate::config::test_support::{EnvironmentGuard, environment_lock};
+    use crate::detect::landed::RebaseOutcome;
+    use crate::ids::BranchName;
 
     const FAKE_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -11274,6 +11427,152 @@ mod tests {
         let (directory, checkout, environment) = isolated_jj_checkout();
         fixture_command("jj", &checkout, &["git", "init"]);
         (directory, checkout, environment)
+    }
+
+    /// [`resolution_fixture`] with a commit `base`, a `trunk` on it that adds
+    /// `shared.txt`, and a branch `feat` on `base` of one commit for each of
+    /// `commits`, which writes that file with that content.
+    fn replay_fixture(
+        commits: &[(&str, &str)],
+    ) -> (tempfile::TempDir, std::path::PathBuf, EnvironmentGuard) {
+        let (directory, checkout, environment) = resolution_fixture();
+        let jj = |args: &[&str]| fixture_command("jj", &checkout, args);
+        fs::write(checkout.join("base.txt"), "base\n").expect("write the base");
+        jj(&["describe", "-m", "base"]);
+        jj(&["bookmark", "create", "base", "-r", "@"]);
+        jj(&["new", "base", "-m", "trunk"]);
+        fs::write(checkout.join("shared.txt"), "upstream\n").expect("write the trunk");
+        jj(&["bookmark", "create", "trunk", "-r", "@"]);
+        for (index, (file, content)) in commits.iter().enumerate() {
+            if index == 0 {
+                jj(&["new", "base", "-m", file]);
+            } else {
+                jj(&["new", "-m", file]);
+            }
+            fs::write(checkout.join(file), content).expect("write a branch commit");
+        }
+        jj(&["bookmark", "create", "feat", "-r", "@"]);
+        jj(&["new"]);
+        (directory, checkout, environment)
+    }
+
+    /// The replay of `feat` onto `trunk` in the checkout `replay_fixture` made.
+    fn replay_of_feat(checkout: &Path) -> super::Replay {
+        let repo = super::Repo::open(checkout).expect("open the fixture");
+        let scratch = repo
+            .scratch()
+            .expect("read the fixture with a scratch store");
+        super::probe_revision(&scratch, "trunk", "feat", "trunk").expect("replay the branch")
+    }
+
+    #[test]
+    fn a_replay_stops_at_the_first_commit_that_conflicts() {
+        // Replaying a commit onto a conflicted parent carries the parent's
+        // conflict forward with this commit's change added to it, so down a
+        // long branch whose first replay conflicts the unresolved conflict can
+        // grow, and the later replays then cost far more than the first: on a
+        // 1,328-commit branch forked 31,332 commits behind the trunk, a
+        // `knives status` that replayed the whole range was still running
+        // when it was killed at 900 s. The first conflict already decides the
+        // verdict. Given: a twelve-commit branch that writes its own version
+        // of the trunk's file in every commit
+        let contents: Vec<String> = (0..12).map(|index| format!("ours {index}\n")).collect();
+        let commits: Vec<(&str, &str)> = contents
+            .iter()
+            .map(|content| ("shared.txt", content.as_str()))
+            .collect();
+        let (_directory, checkout, _environment) = replay_fixture(&commits);
+
+        // When: it is replayed onto the trunk
+        let replay = replay_of_feat(&checkout);
+
+        // Then: it conflicts, and only the commit that conflicted was replayed
+        assert_eq!(replay.outcome, RebaseOutcome::Conflicted);
+        assert_eq!(
+            replay.replayed, 1,
+            "the replay went past the first conflict"
+        );
+    }
+
+    #[test]
+    fn a_replay_that_conflicts_after_clean_commits_stops_there() {
+        // Given: a branch whose first two commits replay clean onto the trunk,
+        // whose third conflicts with it, and which has a fourth
+        let (_directory, checkout, _environment) = replay_fixture(&[
+            ("first.txt", "first\n"),
+            ("second.txt", "second\n"),
+            ("shared.txt", "ours\n"),
+            ("fourth.txt", "fourth\n"),
+        ]);
+
+        // When: it is replayed onto the trunk
+        let replay = replay_of_feat(&checkout);
+
+        // Then: the third commit decides it, and the replay stopped there
+        assert_eq!(replay.outcome, RebaseOutcome::Conflicted);
+        assert_eq!(replay.replayed, 3, "the replay went past the conflict");
+    }
+
+    #[test]
+    fn a_probe_of_a_reading_replays_onto_the_trunk_that_reading_read() {
+        // A status report reads the trunk once and keys each cached verdict
+        // by that trunk commit. Given: a branch, read; then, in later
+        // operations, a trunk that gains the branch's content, and two
+        // operations made on one head, as two processes make them at once
+        let (_directory, checkout, _environment) = replay_fixture(&[("feature.txt", "feature\n")]);
+        let jj = |args: &[&str]| fixture_command("jj", &checkout, args);
+        let reading = super::Repo::open(&checkout).expect("read the fixture");
+        jj(&["new", "trunk", "-m", "landed"]);
+        fs::write(checkout.join("feature.txt"), "feature\n").expect("land the feature");
+        jj(&["bookmark", "set", "trunk", "-r", "@"]);
+        jj(&["new"]);
+        let feat = BranchName::new("feat");
+        assert_eq!(
+            super::probe_landed(&checkout, &feat, "trunk").expect("probe at the head"),
+            RebaseOutcome::Empty,
+            "fixture: at the head the branch has landed"
+        );
+        let head = jj(&[
+            "--ignore-working-copy",
+            "op",
+            "log",
+            "--no-graph",
+            "-n",
+            "1",
+            "-T",
+            "id",
+        ]);
+        jj(&[
+            "--ignore-working-copy",
+            "bookmark",
+            "create",
+            "one",
+            "-r",
+            "trunk",
+        ]);
+        jj(&[
+            "--ignore-working-copy",
+            "--at-operation",
+            &head,
+            "bookmark",
+            "create",
+            "two",
+            "-r",
+            "trunk",
+        ]);
+        let heads = checkout.join(".jj/repo/op_heads/heads");
+        let count = || fs::read_dir(&heads).expect("list the op heads").count();
+        assert_eq!(count(), 2, "fixture: two operation heads");
+
+        // When: the branch is probed through the earlier reading
+        let outcome = reading
+            .probe_landed(&feat, "trunk")
+            .expect("probe the reading");
+
+        // Then: it replays onto the trunk that reading read, and merges none
+        // of the operations made since
+        assert_eq!(outcome, RebaseOutcome::CleanNonEmpty);
+        assert_eq!(count(), 2, "the probe merged the operation heads");
     }
 
     /// The commit id of the working-copy commit in `checkout`.

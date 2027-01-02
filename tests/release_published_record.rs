@@ -11175,6 +11175,10 @@ fn assert_f9_automerge(
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one reading of each hold, then the check that none of them wrote"
+)]
 fn adopt_reference_read_does_not_use_the_cut_only_fix_proof() {
     use knives::commands::release::CutSubject;
     use knives::jj::{self, CompositionTree as _, ReferenceHold, ResolutionBaseline, Undecided};
@@ -11182,6 +11186,7 @@ fn adopt_reference_read_does_not_use_the_cut_only_fix_proof() {
     let cut = hand_fix_f9_fixture("cut", "512df8c75a0f1a3d86148f8e1415ffdf8b6ad7b4");
     let history = hand_fix_f9_case((&cut, false));
     let repo = knives::jj::Repo::open(history.lab.work_path()).expect("open fixture");
+    let before = lab::repository_files(history.lab.work_path());
     let members = [
         ("feat/gamma".to_owned(), history.member.clone()),
         (
@@ -11278,6 +11283,11 @@ fn adopt_reference_read_does_not_use_the_cut_only_fix_proof() {
             ReferenceHold::Undecided(Undecided::NoCleanOrder(_))
         ),
         "{edit_read:?}"
+    );
+    let changed = lab::files_changed_since(history.lab.work_path(), &before);
+    assert!(
+        changed.is_empty(),
+        "the dropped scratch writes reached {changed:?}"
     );
 }
 

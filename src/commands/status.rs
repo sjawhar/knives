@@ -18,7 +18,7 @@ use crate::ids::{
     BookmarkRef, BranchName, BranchTarget, CommitId, ReleaseScheme, UpstreamName, is_release_name,
     pull_number_from_bookmark, short_id,
 };
-use crate::jj::{JjError, Repo, probe_landed, repo_config_path, repo_immutable_heads};
+use crate::jj::{JjError, Repo, repo_config_path, repo_immutable_heads};
 use crate::ledger::Entry as Notch;
 use crate::store::Store;
 
@@ -931,7 +931,7 @@ pub fn gather_timed(
         let health = scope.spawn(|| phases::repository_health(path, &tips, entry));
         let phases = phases::run_status_phases(phases::StatusPhaseInput {
             entry,
-            path,
+            repo: &repo,
             options,
             probe_inputs: &probe_inputs,
             opened: opened_ref,

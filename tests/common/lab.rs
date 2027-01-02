@@ -723,6 +723,43 @@ pub fn release_parents(lab: &Lab, name: &str) -> Vec<knives::ids::CommitId> {
         .collect()
 }
 
+/// Every file under a checkout's `.git` and `.jj/repo`, with its length and
+/// when it last changed: what any write into the repository changes.
+pub fn repository_files(
+    checkout: &Path,
+) -> std::collections::BTreeMap<PathBuf, (u64, std::time::SystemTime)> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut pending = vec![checkout.join(".git"), checkout.join(".jj").join("repo")];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).expect("read a repository directory") {
+            let entry = entry.expect("read a directory entry");
+            let metadata = entry.metadata().expect("read an entry's metadata");
+            if metadata.is_dir() {
+                pending.push(entry.path());
+            } else {
+                let changed = metadata.modified().expect("read when a file changed");
+                let _ = files.insert(entry.path(), (metadata.len(), changed));
+            }
+        }
+    }
+    files
+}
+
+/// The files of `checkout`'s repository ([`repository_files`]) that were
+/// added, removed or changed since `before` was read.
+pub fn files_changed_since(
+    checkout: &Path,
+    before: &std::collections::BTreeMap<PathBuf, (u64, std::time::SystemTime)>,
+) -> std::collections::BTreeSet<PathBuf> {
+    let after = repository_files(checkout);
+    before
+        .keys()
+        .chain(after.keys())
+        .filter(|path| before.get(*path) != after.get(*path))
+        .cloned()
+        .collect()
+}
+
 /// Operation ids in the shared op log, newest first.
 pub fn operation_ids(repo: &std::path::Path) -> Vec<String> {
     let output = Command::new("jj")
