@@ -233,8 +233,10 @@ fn mark_url(url: Match<'_>, mut mark: impl FnMut(Range<usize>, Visibility)) {
     }
 }
 
-/// When gh echoes a request parameter, a header value, or a query value
-/// supplied in argv, remove it even if it has no credential prefix.
+/// When gh echoes a request parameter, a header value, a query value
+/// supplied in argv, or a title, body, label or comment, remove it even if
+/// it has no credential prefix. A search's text is removed in more forms
+/// ([`search_forms`]).
 fn request_values(args: &[String]) -> impl Iterator<Item = &str> {
     args.iter().enumerate().flat_map(|(index, arg)| {
         let previous = index
@@ -270,6 +272,118 @@ fn request_values(args: &[String]) -> impl Iterator<Item = &str> {
     })
 }
 
+/// The texts of a call's search that gh sends and an error can echo: each
+/// query word of a `gh search` call ([`super::search_terms`]), and each
+/// `-S`/`--search` value in every spelling pflag reads (`-Sx`, `-S=x`,
+/// `-S x`, `--search=x`, `--search x`).
+fn search_texts(args: &[String]) -> Vec<&str> {
+    let flags = ["-S", "--search"];
+    let mut texts = super::search_terms(args);
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        if let Some((_, attached)) = super::find_value_flag(&flags.iter().copied(), word, true) {
+            texts.extend(attached.or_else(|| words.next().map(String::as_str)));
+        }
+    }
+    texts.retain(|text| !text.is_empty());
+    texts
+}
+
+/// The fewest characters of a search text's letter run that is searched for
+/// wherever it stands, inside a longer word too.
+const RUN_MIN: usize = 3;
+
+/// Each form in which an error can echo a search text ([`search_texts`]):
+/// the text; the text as Go's `%q` writes it inside its quotes, which gh
+/// uses for a term holding a space, a quote or a line break (gh 2.106.1
+/// `pkg/search/query.go` `quote`); each of those JSON-escaped, with and
+/// without `\u` escapes for non-ASCII letters; and each run of at least
+/// [`RUN_MIN`] letters or digits, in Unicode and in ASCII, so a form that
+/// knives does not build still loses the text's words.
+fn search_forms(args: &[String]) -> Vec<String> {
+    let mut forms = Vec::new();
+    for text in search_texts(args) {
+        for form in [text.to_owned(), go_quoted(text)] {
+            forms.push(json_escaped(&form, false));
+            forms.push(json_escaped(&form, true));
+            forms.push(form);
+        }
+        for ascii in [false, true] {
+            forms.extend(
+                text.split(|ch: char| {
+                    !(if ascii {
+                        ch.is_ascii_alphanumeric()
+                    } else {
+                        ch.is_alphanumeric()
+                    })
+                })
+                .filter(|run| run.chars().count() >= RUN_MIN)
+                .map(str::to_owned),
+            );
+        }
+    }
+    forms.retain(|form| !form.is_empty());
+    forms.sort();
+    forms.dedup();
+    forms
+}
+
+/// `text` as Go's `strconv.Quote` writes it, less the quotes around it: a
+/// quote and a backslash escaped, a control character as its escape.
+fn go_quoted(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut quoted = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let code = u32::from(ch);
+        let _ = match ch {
+            '"' => quoted.write_str("\\\""),
+            '\\' => quoted.write_str("\\\\"),
+            '\u{7}' => quoted.write_str("\\a"),
+            '\u{8}' => quoted.write_str("\\b"),
+            '\u{c}' => quoted.write_str("\\f"),
+            '\n' => quoted.write_str("\\n"),
+            '\r' => quoted.write_str("\\r"),
+            '\t' => quoted.write_str("\\t"),
+            '\u{b}' => quoted.write_str("\\v"),
+            '\0'..='\u{1f}' | '\u{7f}' => write!(quoted, "\\x{code:02x}"),
+            ch if ch.is_control() || (ch.is_whitespace() && ch != ' ') => {
+                if code > 0xffff {
+                    write!(quoted, "\\U{code:08x}")
+                } else {
+                    write!(quoted, "\\u{code:04x}")
+                }
+            }
+            ch => quoted.write_char(ch),
+        };
+    }
+    quoted
+}
+
+/// `text` as a JSON string holds it, less the quotes around it, with each
+/// non-ASCII character as its `\u` escapes when `ascii` is set.
+fn json_escaped(text: &str, ascii: bool) -> String {
+    use std::fmt::Write as _;
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let _ = match ch {
+            '"' => escaped.write_str("\\\""),
+            '\\' => escaped.write_str("\\\\"),
+            '\n' => escaped.write_str("\\n"),
+            '\r' => escaped.write_str("\\r"),
+            '\t' => escaped.write_str("\\t"),
+            '\u{8}' => escaped.write_str("\\b"),
+            '\u{c}' => escaped.write_str("\\f"),
+            '\0'..='\u{1f}' => write!(escaped, "\\u{:04x}", u32::from(ch)),
+            ch if ascii && !ch.is_ascii() => ch
+                .encode_utf16(&mut [0; 2])
+                .iter()
+                .try_for_each(|unit| write!(escaped, "\\u{unit:04x}")),
+            ch => escaped.write_char(ch),
+        };
+    }
+    escaped
+}
+
 /// Where `value` appears in `text`, each with whether it is the start of
 /// `value` cut off at the end of a truncated `text`.
 fn echo_ranges<'a>(
@@ -285,6 +399,8 @@ fn echo_ranges<'a>(
 
 /// The request values of `args` that `text` echoes, less the bytes of
 /// GitHub's limit wording, which a short value such as a count can match.
+/// A search's form of [`RUN_MIN`] characters or more is removed wherever it
+/// stands, inside a longer word too.
 fn argv_echoes(
     text: &str,
     args: &[String],
@@ -292,10 +408,15 @@ fn argv_echoes(
     evidence: &Regex,
 ) -> Vec<Range<usize>> {
     let mut echoed = vec![false; text.len()];
-    for value in request_values(args) {
+    let searched = search_forms(args);
+    let values = request_values(args)
+        .map(|value| (value, false))
+        .chain(searched.iter().map(|form| (form.as_str(), true)));
+    for (value, search) in values {
+        let anywhere = value.len() >= 8 || (search && value.chars().count() >= RUN_MIN);
         for (range, clipped) in echo_ranges(text, value, truncated) {
             // A short argument inside a longer word is likely that word.
-            if (clipped || value.len() >= 8 || !embedded_in_word(text, &range))
+            if (clipped || anywhere || !embedded_in_word(text, &range))
                 && let Some(bytes) = echoed.get_mut(range)
             {
                 bytes.fill(true);
@@ -582,6 +703,135 @@ mod tests {
         };
         let message = "API rate limit exceeded for installation ID 170684165.";
         assert_eq!(scrub(message, echoes, false), message);
+    }
+
+    #[test]
+    fn a_search_s_query_text_that_an_error_echoes_is_removed() {
+        // Given: a search error that echoes the query, as GitHub's 422 does,
+        // for the call as knives reads it and as the caller wrote it.
+        let message = "Invalid search proof-marker-56a07b by octocat";
+        for call in [
+            &[
+                "search",
+                "issues",
+                "--owner",
+                "octocat",
+                "proof-marker-56a07b",
+            ][..],
+            &[
+                "search",
+                "--help=false",
+                "issues",
+                "proof-marker-56a07b",
+                "--owner",
+                "octocat",
+            ],
+            &[
+                "--help=false",
+                "search",
+                "-L",
+                "1",
+                "issues",
+                "--",
+                "proof-marker-56a07b",
+            ],
+            &["issue", "list", "--search", "proof-marker-56a07b"],
+        ] {
+            let args: Vec<String> = call.iter().map(|word| (*word).to_owned()).collect();
+            let echoes = Echoes {
+                args: &args,
+                credentials: &[],
+            };
+
+            // Then: the query text is gone, and a flag's value is kept.
+            let kept = scrub(message, echoes, false);
+            assert!(!kept.contains("proof-marker"), "{call:?}: {kept}");
+            assert!(kept.contains("octocat"), "{call:?}: {kept}");
+        }
+
+        // Control: a call whose words are no search query keeps the text.
+        let args: Vec<String> = ["api", "repos/octocat/x"].map(str::to_owned).to_vec();
+        let echoes = Echoes {
+            args: &args,
+            credentials: &[],
+        };
+        assert_eq!(scrub(message, echoes, false), message);
+    }
+
+    #[test]
+    fn a_search_term_is_removed_in_every_form_an_error_can_echo() {
+        // Given: a search term with a quote, a backslash and a non-ASCII
+        // letter. gh writes it into `q` quoted as Go's %q does
+        // (`pkg/search/query.go` `quote`), and the review's loopback fixture
+        // answered 422 with that decoded `q` in its message, JSON-escaped by
+        // Python's json.dumps (ensure_ascii).
+        let term = "sentinel\"pr\u{ed}vate\\marker";
+        let words = ["--owner=octocat", "search", "issues", term].map(str::to_owned);
+        let args = super::super::as_gh_reads(&words).into_owned();
+        let echoes = Echoes {
+            args: &args,
+            credentials: &[],
+        };
+        let body =
+            br#"{"message": "Invalid search \"sentinel\\\"pr\u00edvate\\\\marker\" user:octocat"}"#;
+        let json: Value = serde_json::from_slice(body).expect("fixture JSON");
+
+        // When: knives keeps the body's fields, and scrubs the same echo as
+        // raw JSON text and as gh's quoted form alone.
+        let kept = body_fields(&json, false, None, echoes).expect("fields");
+        let raw = scrub(
+            r#"q=\"sentinel\\\"pr\u00edvate\\\\marker\" user:octocat"#,
+            echoes,
+            false,
+        );
+        let quoted = scrub(
+            "Invalid search \"sentinel\\\"pr\u{ed}vate\\\\marker\"",
+            echoes,
+            false,
+        );
+
+        // Then: no run of the term's letters survives, and the owner and
+        // GitHub's own words do.
+        for text in [&kept, &raw, &quoted] {
+            for run in ["sentinel", "pr\u{ed}vate", "vate", "marker"] {
+                assert!(!text.contains(run), "{run}: {text}");
+            }
+            assert!(text.contains(REDACTED), "{text}");
+        }
+        assert!(kept.contains("Invalid search"), "{kept}");
+        assert!(kept.contains("octocat"), "{kept}");
+        assert!(raw.contains("octocat"), "{raw}");
+
+        // And: a short term is removed in its quoted form too.
+        let words = ["search", "issues", "x\"y"].map(str::to_owned);
+        let echoes = Echoes {
+            args: &words,
+            credentials: &[],
+        };
+        let kept = scrub(r#"Invalid search "x\"y" now"#, echoes, false);
+        assert!(!kept.contains(r#"x\"y"#), "{kept}");
+        assert!(kept.contains("Invalid search"), "{kept}");
+
+        // And: a `--search` value is removed in each spelling pflag reads.
+        let message = "Invalid search proof-marker-56a07b by octocat";
+        for search in [
+            &["-Sproof-marker-56a07b"][..],
+            &["-S=proof-marker-56a07b"],
+            &["--search=proof-marker-56a07b"],
+            &["-S", "proof-marker-56a07b"],
+            &["--search", "proof-marker-56a07b"],
+        ] {
+            let mut args = vec!["issue".to_owned(), "list".to_owned()];
+            args.extend(search.iter().map(|word| (*word).to_owned()));
+            let echoes = Echoes {
+                args: &args,
+                credentials: &[],
+            };
+            let kept = scrub(message, echoes, false);
+            assert!(!kept.contains("proof-marker"), "{search:?}: {kept}");
+            assert!(!kept.contains("56a07b"), "{search:?}: {kept}");
+            assert!(kept.contains("octocat"), "{search:?}: {kept}");
+        }
     }
 
     #[test]

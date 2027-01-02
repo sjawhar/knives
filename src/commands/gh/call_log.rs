@@ -69,9 +69,10 @@ const ROUTING_INCLUDE: &str = "gh-app-routes.gitconfig";
 /// The most bytes of one argument a record keeps.
 const ARGUMENT_MAX: usize = 200;
 
-/// The flags of `gh api` that add a parameter, which make gh's default
-/// method POST (gh 2.98 `gh api --help`).
-const API_PARAMETER_FLAGS: &[&str] = &["-f", "--raw-field", "-F", "--field", "--input"];
+/// The flags of `gh api` that add a field, which make gh's default method
+/// POST (gh 2.106.1 `pkg/cmd/api/api.go`: fields, or an `--input` file,
+/// with no method flag).
+const API_FIELD_FLAGS: &[&str] = &["-f", "--raw-field", "-F", "--field"];
 
 /// The variables gh reads a credential from (gh 2.98 `gh help environment`).
 const CREDENTIAL_VARIABLES: &[&str] = &[
@@ -168,6 +169,8 @@ enum RateLimitHeaders<'a> {
 struct Pending {
     started: jiff::Timestamp,
     args: Vec<String>,
+    /// The caller's word order, when command and alias parsing changed it.
+    original_args: Option<Vec<String>>,
     profile: Option<String>,
     owner: Option<String>,
     token: TokenSource,
@@ -191,6 +194,14 @@ impl Pending {
             args: &self.args,
             credentials: &self.credentials.0,
         }
+    }
+
+    fn labels(&self) -> (usize, Option<Cow<'_, str>>, Vec<Cow<'_, str>>) {
+        command_and_words(
+            &self.args,
+            self.original_args.as_deref(),
+            &self.credentials.0,
+        )
     }
 }
 
@@ -326,17 +337,22 @@ pub(super) struct Call {
 impl Call {
     /// The record of a call with these arguments, started now; one that
     /// writes nothing outside an agent context ([`agent_context`]).
-    pub(super) fn start(args: &[String]) -> Self {
-        Self::start_inner(args, true, None)
+    pub(super) fn start(args: &[String], words: &[String]) -> Self {
+        Self::start_inner(args, words, true, None)
     }
 
     /// The forge can use this inside a process running many gh children.
     pub(super) fn start_direct(repo: &Path, args: &[&str]) -> Self {
         let args: Vec<_> = args.iter().map(|word| (*word).to_owned()).collect();
-        Self::start_inner(&args, false, Some(repo))
+        Self::start_inner(&args, &args, false, Some(repo))
     }
 
-    fn start_inner(args: &[String], watch_signals: bool, cwd: Option<&Path>) -> Self {
+    fn start_inner(
+        args: &[String],
+        words: &[String],
+        watch_signals: bool,
+        cwd: Option<&Path>,
+    ) -> Self {
         let signalled = Arc::new(AtomicUsize::new(0));
         if !agent_context() {
             return Self {
@@ -349,6 +365,7 @@ impl Call {
         let pending = Arc::new(Mutex::new(Some(Pending {
             started: jiff::Timestamp::now(),
             args: args.to_vec(),
+            original_args: (args != words).then(|| words.to_vec()),
             profile: None,
             owner: None,
             token: token_kind(auth),
@@ -386,7 +403,7 @@ impl Call {
                 .unwrap_or_else(PoisonError::into_inner)
                 .as_mut()
                 .map_or(Mode::Off, |pending| {
-                    let (_, command, _) = command_and_words(&pending.args, &pending.credentials.0);
+                    let (_, command, _) = pending.labels();
                     let mode = debug_trace::mode(command.as_deref(), &pending.args);
                     pending.trace = mode;
                     mode
@@ -740,8 +757,8 @@ impl Pending {
     fn write(&self, exit_code: i32) {
         let box_name = box_name();
         let credentials = &self.credentials.0;
-        let (at, command, words) = command_and_words(&self.args, credentials);
-        // From the subcommand on, as the `gh api` readers read a call.
+        let (at, command, words) = self.labels();
+        // From the command on, as the API readers read the call.
         let call = self.args.get(at..).unwrap_or_default();
         let api = command.as_deref() == Some("api");
         let failed = exit_code != 0;
@@ -1093,41 +1110,51 @@ fn append(dir: &Path, name: &str, line: &[u8]) -> std::io::Result<()> {
     file.write_all(line)
 }
 
-/// Where gh's subcommand stands in `args`, the subcommand, and the words after
-/// it that a record keeps. Ahead of the subcommand gh reads every flag but
-/// `--help` and `--version` as taking a value (`-h` too: `gh -h x pr list`), the next word unless the
-/// flag carries it (`--repo=x`, `-Rx`), so those words are passed over: `gh -R
-/// acme/widgets pr view 5` is `pr` with `view 5`, and `gh -f a=b api x` is
-/// `api`. After it come at most two words, up to the first flag, since a
-/// flag's value can be a body, and up to the first word [`kept`] refuses; one
-/// alone for `gh search`, whose second word is the query.
+/// The command's index in `args`, the command Cobra finds in the caller's
+/// words, and up to two words after it. The `co` alias reads as `pr checkout`.
+/// Stop at the first flag or word [`kept`] refuses. Keep only the subcommand
+/// for `gh search`, whose next word is the query: the word Cobra finds as
+/// the subcommand, also past a flag and its value (`search --owner o issues`),
+/// when it is one of gh's search children ([`super::SEARCH_CHILDREN`]); any
+/// other word there is query text gh fails on, and no label.
 fn command_and_words<'a>(
     args: &'a [String],
+    original_args: Option<&'a [String]>,
     credentials: &[String],
 ) -> (usize, Option<Cow<'a, str>>, Vec<Cow<'a, str>>) {
-    let words = super::before_terminator(args);
-    let mut index = 0;
-    while let Some(word) = words.get(index) {
-        if !word.starts_with('-') {
-            break;
-        }
-        let carries_value = word.contains('=') || (!word.starts_with("--") && word.len() > 2);
-        let bare = matches!(word.as_str(), "--help" | "--version");
-        index += if carries_value || bare { 1 } else { 2 };
-    }
-    let Some(command) = words.get(index) else {
-        return (index, None, Vec::new());
+    let words = original_args.unwrap_or(args);
+    let Some(index) = super::cobra_command_index(words, super::ROOT_BOOLEANS) else {
+        return (0, None, Vec::new());
     };
-    let keep = if command == "search" { 1 } else { 2 };
-    let kept_words = words
-        .get(index + 1..)
-        .unwrap_or_default()
-        .iter()
-        .take_while(|word| !word.starts_with('-'))
-        .map_while(|word| kept(word, credentials))
-        .take(keep)
-        .collect();
-    (index, kept(command, credentials), kept_words)
+    let Some(command) = words.get(index).map(String::as_str) else {
+        return (0, None, Vec::new());
+    };
+    let (command, alias_word) = if command == "co" {
+        ("pr", Some("checkout"))
+    } else {
+        (command, None)
+    };
+    let after = words.get(index + 1..).unwrap_or_default();
+    let kept_words = if command == "search" {
+        super::cobra_command_index(after, super::ROOT_BOOLEANS)
+            .and_then(|at| after.get(at))
+            .filter(|word| super::SEARCH_CHILDREN.contains(&word.as_str()))
+            .and_then(|word| kept(word, credentials))
+            .into_iter()
+            .collect()
+    } else {
+        alias_word
+            .into_iter()
+            .chain(after.iter().map(String::as_str))
+            .take_while(|word| !word.starts_with('-'))
+            .map_while(|word| kept(word, credentials))
+            .take(2)
+            .collect()
+    };
+    // Where the command stands in `args`, the words knives read, which may
+    // put it ahead of the caller's leading flags.
+    let at = super::cobra_command_index(args, super::ROOT_BOOLEANS).unwrap_or(index);
+    (at, kept(command, credentials), kept_words)
 }
 
 /// The prefixes of GitHub's tokens: an App installation's, an OAuth app's, a
@@ -1192,42 +1219,45 @@ fn truncate(word: &str) -> &str {
     word.get(..end).unwrap_or_default()
 }
 
-/// The HTTP method a `gh api` call asks for, `args` from `api` on: its last
-/// `-X`/`--method`, in upper case, else POST when it adds a parameter, else
-/// GET, as gh decides; None for a named method a record keeps no word of
-/// ([`kept`]).
+/// The HTTP method a `gh api` call asks for, `args` from `api` on, as gh
+/// 2.106.1 decides it (`pkg/cmd/api/api.go`): its last `-X`/`--method`, in
+/// upper case, an empty one being Go's empty method, GET; else POST when it
+/// adds a field or names a non-empty input file (the last `--input` is the
+/// one gh reads), else GET. None for a named method a record keeps no word
+/// of ([`kept`]). Flags read as pflag reads them: a value letter in a
+/// cluster of short flags takes the rest of the word, less a leading `=`
+/// that something follows, or else the next word (`-iXPOST`, `-X=post`,
+/// `-iX POST`); so `-X=` asks for the method `=`, which Go's client refuses
+/// before any request.
 fn api_method(args: &[String], credentials: &[String]) -> Option<String> {
     let words = super::before_terminator(args);
+    let value_flags = super::API_VALUE_FLAGS.iter().copied();
     let mut method = None;
-    let mut parameters = false;
+    let mut fields = false;
+    let mut input = None;
     let mut index = 0;
     while let Some(word) = words.get(index) {
         index += 1;
-        if word == "-X" || word == "--method" {
-            method = words.get(index).cloned();
+        let Some((flag, attached)) = super::find_value_flag(&value_flags, word, true) else {
+            continue;
+        };
+        let value = attached.map(str::to_owned).or_else(|| {
+            let next = words.get(index).cloned();
             index += 1;
-        } else if let Some(value) = word.strip_prefix("--method=") {
-            method = Some(value.to_owned());
-        } else if let Some(value) = word.strip_prefix("-X").filter(|value| !value.is_empty()) {
-            method = Some(value.to_owned());
-        } else if API_PARAMETER_FLAGS.iter().any(|flag| {
-            word == flag
-                || word
-                    .strip_prefix(flag)
-                    .is_some_and(|rest| rest.starts_with('=') || !flag.starts_with("--"))
-        }) {
-            parameters = true;
-            if API_PARAMETER_FLAGS.contains(&word.as_str()) {
-                index += 1;
-            }
-        } else if super::leaves_value_to_next(super::API_VALUE_FLAGS, word) {
-            index += 1;
+            next
+        });
+        match flag {
+            "-X" | "--method" => method = value,
+            "--input" => input = value,
+            flag => fields |= API_FIELD_FLAGS.contains(&flag),
         }
     }
-    method.map_or_else(
-        || Some(if parameters { "POST" } else { "GET" }.to_owned()),
-        |method| kept(&method, credentials).map(|method| method.to_ascii_uppercase()),
-    )
+    let parameters = fields || input.is_some_and(|file| !file.is_empty());
+    match method.as_deref() {
+        None => Some(if parameters { "POST" } else { "GET" }.to_owned()),
+        Some("") => Some("GET".to_owned()),
+        Some(method) => kept(method, credentials).map(|method| method.to_ascii_uppercase()),
+    }
 }
 
 #[cfg(test)]
@@ -1322,16 +1352,58 @@ mod tests {
             (&["api", "repos/a/b", "--input", "body.json"], "POST"),
             (&["api", "-X", "patch", "repos/a/b"], "PATCH"),
             (&["api", "-XDELETE", "repos/a/b"], "DELETE"),
+            (&["api", "-X=delete", "repos/a/b"], "DELETE"),
+            (&["api", "-iXPOST", "repos/a/b"], "POST"),
+            (&["api", "-iX", "post", "repos/a/b"], "POST"),
+            (&["api", "repos/a/b", "-iFx=1"], "POST"),
             (&["api", "--method=put", "repos/a/b", "-f", "x=1"], "PUT"),
             (&["api", "-X", "GET", "search/issues", "-f", "q=x"], "GET"),
             (&["api", "repos/a/b", "-H", "-f", "--jq", "-X"], "GET"),
             (&["api", "repos/a/b", "--", "-XPOST"], "GET"),
+            (&["api", "-X=GET", "repos/a/b"], "GET"),
+            // gh sends POST only for fields or a non-empty input file, and the
+            // last `--input` is the one it reads; an explicit empty method is
+            // Go's empty method, GET.
+            (&["api", "--input=", "repos/a/b"], "GET"),
+            (&["api", "--input", "", "repos/a/b"], "GET"),
+            (
+                &["api", "--input=decoy.json", "--input=", "repos/a/b"],
+                "GET",
+            ),
+            (
+                &["api", "--input=", "--input=body.json", "repos/a/b"],
+                "POST",
+            ),
+            (&["api", "--method=", "repos/a/b"], "GET"),
+            (&["api", "--method=", "repos/a/b", "-f", "x=1"], "GET"),
+            // pflag reads `-X=` as the method `=`, which gh tries and Go's
+            // client refuses before any request.
+            (&["api", "-X=", "repos/a/b"], "="),
         ] {
             assert_eq!(
                 api_method(&words(args), &[]).as_deref(),
                 Some(method),
                 "{args:?}"
             );
+        }
+        // And: the same calls with the flags before `api`, as knives reads
+        // them ([`super::super::as_gh_reads`]).
+        for (args, method) in [
+            (&["--input=", "api", "repos/a/b"][..], "GET"),
+            (
+                &["--input=decoy.json", "api", "--input=", "repos/a/b"],
+                "GET",
+            ),
+            (&["--method=", "api", "repos/a/b"], "GET"),
+            (&["-X=GET", "api", "repos/a/b"], "GET"),
+            (&["-iXPOST", "api", "repos/a/b"], "POST"),
+            (&["-iX", "post", "api", "repos/a/b"], "POST"),
+            (&["-X=delete", "api", "repos/a/b"], "DELETE"),
+            (&["-iFx=1", "api", "repos/a/b"], "POST"),
+        ] {
+            let read = super::super::as_gh_reads(&words(args)).into_owned();
+            assert_eq!(read.first().map(String::as_str), Some("api"), "{args:?}");
+            assert_eq!(api_method(&read, &[]).as_deref(), Some(method), "{args:?}");
         }
         // A named method a record keeps no word of: free text or a token.
         assert_eq!(api_method(&words(&["api", "-X", "a b", "x"]), &[]), None);
@@ -1364,6 +1436,24 @@ mod tests {
             ),
             (&["search", "issues", "a", "b"], Some("search"), &["issues"]),
             (
+                &["search", "--owner", "octocat", "issues", "a"],
+                Some("search"),
+                &["issues"],
+            ),
+            (&["search", "-L1", "prs", "a"], Some("search"), &["prs"]),
+            // Only one of gh's search children is a label: a word gh takes as
+            // query text where the subcommand is missing is not kept.
+            (
+                &["search", "--owner", "octocat", "proof-marker-56a07b"],
+                Some("search"),
+                &[],
+            ),
+            (&["search", "proof-marker-56a07b"], Some("search"), &[]),
+            (&["search", "Issues", "a"], Some("search"), &[]),
+            (&["search", "code", "a"], Some("search"), &["code"]),
+            (&["search", "commits"], Some("search"), &["commits"]),
+            (&["search", "repos", "a"], Some("search"), &["repos"]),
+            (
                 &["agent-task", "create", "Fix the private bug"],
                 Some("agent-task"),
                 &["create"],
@@ -1393,9 +1483,47 @@ mod tests {
             ),
         ] {
             let owned = words(args);
-            let (_, got_command, got) = command_and_words(&owned, &[]);
+            let (_, got_command, got) = command_and_words(&owned, None, &[]);
             assert_eq!(got_command.as_deref(), command, "{args:?}");
             assert_eq!(got, expected, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_leading_flag_does_not_erase_the_call_labels() {
+        for (args, command, expected) in [
+            (
+                &["-X", "GET", "api", "repos/octocat/x"][..],
+                "api",
+                &["repos/octocat/x"][..],
+            ),
+            (
+                &["--owner", "octocat", "search", "issues", "private-query"],
+                "search",
+                &["issues"],
+            ),
+            (&["--branch", "work", "co", "5"], "pr", &["checkout", "5"]),
+        ] {
+            let original = words(args);
+            let read = super::super::as_gh_reads(&original);
+            let (at, got_command, got) = command_and_words(&read, Some(&original), &[]);
+            assert_eq!(at, 0, "{args:?}");
+            assert_eq!(got_command.as_deref(), Some(command), "{args:?}");
+            assert_eq!(got, expected, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn an_empty_word_does_not_label_root_or_hide_a_command() {
+        for (args, command) in [
+            (&["", "--", "api", "user"][..], None),
+            (&["", "--version"], None),
+            (&["", "--help", "pr", "view"], Some("pr")),
+        ] {
+            assert_eq!(
+                command_and_words(&words(args), None, &[]).1.as_deref(),
+                command
+            );
         }
     }
 
@@ -1416,11 +1544,11 @@ mod tests {
             Some("repos/a/b/pulls")
         );
         let owned = words(&["pr", "view", "OpaqueArgCred", "--json", "title"]);
-        let (_, command, got) = command_and_words(&owned, &credentials);
+        let (_, command, got) = command_and_words(&owned, None, &credentials);
         assert_eq!(command.as_deref(), Some("pr"));
         assert_eq!(got, ["view"]);
         let owned = words(&["OpaqueArgCred", "pr", "list"]);
-        assert_eq!(command_and_words(&owned, &credentials).1, None);
+        assert_eq!(command_and_words(&owned, None, &credentials).1, None);
         for method in ["OpaqueArgCred", "GHP_x"] {
             assert_eq!(
                 api_method(&words(&["api", "-X", method, "x"]), &credentials),

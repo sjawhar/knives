@@ -335,6 +335,75 @@ fn a_search_records_its_kind_and_never_its_query() {
 }
 
 #[test]
+fn a_search_label_is_a_search_child_and_an_api_method_is_the_one_gh_sends() {
+    // Given: an agent's search whose first word after its flags is query
+    // text, not one of gh's search children (gh fails it with no request),
+    // and api calls whose input or method flags are empty.
+    for (args, label, method) in [
+        (
+            &["search", "--owner", "octocat", "proof-marker-56a07b"][..],
+            serde_json::json!([]),
+            serde_json::Value::Null,
+        ),
+        (
+            &[
+                "search",
+                "--owner",
+                "octocat",
+                "issues",
+                "proof-marker-56a07b",
+            ],
+            serde_json::json!(["issues"]),
+            serde_json::Value::Null,
+        ),
+        (
+            &["--input=", "api", "repos/acme/widgets"],
+            serde_json::json!(["repos/acme/widgets"]),
+            serde_json::json!("GET"),
+        ),
+        (
+            &[
+                "--input=decoy.json",
+                "api",
+                "--input=",
+                "repos/acme/widgets",
+            ],
+            serde_json::json!(["repos/acme/widgets"]),
+            serde_json::json!("GET"),
+        ),
+        (
+            &["--method=", "api", "repos/acme/widgets"],
+            serde_json::json!(["repos/acme/widgets"]),
+            serde_json::json!("GET"),
+        ),
+        (
+            &["-iXPOST", "api", "repos/acme/widgets"],
+            serde_json::json!(["repos/acme/widgets"]),
+            serde_json::json!("POST"),
+        ),
+    ] {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let log = scratch.path().join("calls");
+
+        // When: knives runs it.
+        knives_gh(
+            scratch.path(),
+            args,
+            &[("KNIVES_GH_CALL_LOG_DIR", &log)],
+            &[("OMP_SESSION_ID", SESSION)],
+        );
+
+        // Then: the record keeps a search child alone, never the query, and
+        // the method gh would send.
+        let found = records(&log);
+        assert_eq!(found.len(), 1, "{args:?}: {found:?}");
+        assert_eq!(found[0].1["args"], label, "{args:?}");
+        assert_eq!(found[0].1["method"], method, "{args:?}");
+        assert!(!every_byte(&log).contains("proof-marker"), "{args:?}");
+    }
+}
+
+#[test]
 fn a_flag_ahead_of_the_command_does_not_take_the_commands_place() {
     // Given: `gh -R acme/widgets pr view 5`, whose repository flag comes first.
     let scratch = tempfile::tempdir().expect("scratch");
@@ -1789,11 +1858,12 @@ fn credential_source_follows_the_selected_hosts_precedence() {
         ),
         // gh reaches the github.localhost family over plain http, so knives
         // refuses it; a *.ghe.com host gets https and the GH_TOKEN family.
-        // This agent session requires no token, so knives routes the call as
-        // any other, and gh sends the minted token as GH_TOKEN.
+        // knives mints no github.com App token for it, also in this agent
+        // session that requires no token, so gh sends the caller's
+        // GITHUB_TOKEN when GH_TOKEN is unset.
         ("example.ghe.com", &[0, 1, 2, 3], "GH_TOKEN", "inherited"),
         ("example.ghe.com", &[0, 2, 3], "GH_TOKEN", "inherited"),
-        ("example.ghe.com", &[1, 2, 3], "GH_TOKEN", "installation"),
+        ("example.ghe.com", &[1, 2, 3], "GITHUB_TOKEN", "inherited"),
         ("forge.example", &[], "gh_config", "gh_config"),
     ] {
         let scratch = tempfile::tempdir().expect("scratch");

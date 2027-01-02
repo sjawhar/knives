@@ -102,7 +102,7 @@ pub fn run(args: &[String]) -> anyhow::Result<std::convert::Infallible> {
     // knives reads the call as gh's command finder and gh's built-in alias
     // do; gh gets the caller's own words.
     let read = as_gh_reads(args);
-    let call = call_log::Call::start(&read);
+    let call = call_log::Call::start(&read, args);
     // A refusal of the arguments themselves comes before gh is looked up.
     let outcome = argument_refusal(&read).map_or_else(
         || run_gh(&read, args, &call),
@@ -138,14 +138,14 @@ fn as_gh_reads(args: &[String]) -> std::borrow::Cow<'_, [String]> {
     let command_first = cobra_command_index(args, ROOT_BOOLEANS)
         .filter(|&at| at > 0)
         .and_then(|at| {
-            let before = args.get(..at)?;
-            let (command, after) = args.get(at..)?.split_first()?;
+            let (before, command_on) = args.split_at_checked(at)?;
+            let (command, after) = command_on.split_first()?;
             matches!(command.as_str(), "api" | "search" | "co").then(|| {
                 std::iter::once(command)
                     .chain(before)
                     .chain(after)
                     .cloned()
-                    .collect::<Vec<_>>()
+                    .collect()
             })
         });
     let read = command_first.map_or(std::borrow::Cow::Borrowed(args), std::borrow::Cow::Owned);
@@ -198,14 +198,8 @@ fn run_gh(args: &[String], words: &[String], call: &call_log::Call) -> anyhow::R
     if call.trace(capture.is_some()) == debug_trace::Mode::Strip {
         gh.env("GH_DEBUG", "api");
     }
-    // The jj bookmark compensation reads gh's own words: a `gh co` call
-    // gets none, as before.
-    let Some((subcommand, _)) = capture.is_none().then(|| pr_subcommand(words)).flatten() else {
-        if matches!(capture, Some(ApiCapture::AddInclude)) {
-            gh.args(["api", "--include"]).args(words.iter().skip(1));
-        } else {
-            gh.args(words);
-        }
+    let Some((subcommand, _)) = pr_for_bookmark_compensation(words, capture) else {
+        set_child_args(&mut gh, words, capture);
         return Ok(match checkout_guess {
             Some(target) => {
                 gh_exit_code_naming_a_guessed_route(&mut gh, (&target, &cwd), call, capture)
@@ -275,6 +269,34 @@ fn run_gh(args: &[String], words: &[String], call: &call_log::Call) -> anyhow::R
     Ok(gh_exit_code(&mut gh, renew, Some(call)))
 }
 
+/// Jujutsu bookmark compensation is for an explicit `pr` command. Use the
+/// caller's word order so an expanded `co` and words inside flags cannot opt in.
+fn pr_for_bookmark_compensation(
+    words: &[String],
+    capture: Option<ApiCapture>,
+) -> Option<(String, usize)> {
+    let at = cobra_command_index(words, ROOT_BOOLEANS)?;
+    if capture.is_some() || words.get(at)?.as_str() != "pr" {
+        return None;
+    }
+    pr_subcommand(words)
+}
+
+/// Gives gh the caller's own words, with `--include` right after `api` when
+/// knives captures the response ([`ApiCapture::AddInclude`]). `api` comes
+/// after any leading flags ([`cobra_command_index`]), so `gh -X GET api
+/// <endpoint>` runs as `gh -X GET api --include <endpoint>`.
+fn set_child_args(gh: &mut Command, words: &[String], capture: Option<ApiCapture>) {
+    if matches!(capture, Some(ApiCapture::AddInclude))
+        && let Some(at) = cobra_command_index(words, ROOT_BOOLEANS)
+        && let Some((through_command, rest)) = words.split_at_checked(at + 1)
+    {
+        gh.args(through_command).arg("--include").args(rest);
+    } else {
+        gh.args(words);
+    }
+}
+
 /// A `gh auth` call: gh's exit code, or the refusal of one that would reach
 /// GitHub with no token where the session requires one ([`without_app_token`]).
 /// It runs verbatim, and before the PR scanner: `gh auth token --hostname pr
@@ -339,15 +361,14 @@ fn routed_token(args: &[String], cwd: &Path) -> Result<Option<Routed>, i32> {
     // gh sends the GH_TOKEN knives exports only to a GitHub host as written,
     // and only with no Authorization header or URL user of the caller's; and
     // an App token is for github.com alone. So knives mints none for a call
-    // gh sends anywhere else. In an agent session that does not require a
-    // token, such a call routes as any other, as it did before: knives
-    // refuses it when no helper answers ([`without_app_token`]).
+    // gh sends anywhere else, in every session: gh would send a github.com
+    // token to a `*.ghe.com` host, and a helper's refusal would stop a call
+    // that runs on the caller's own enterprise token. Without a token the
+    // call is refused where the session requires one ([`without_app_token`]).
     let elsewhere = (!receipt_auth::Auth::for_args(args, Some(cwd)).reads_gh_token())
         .then_some(NoAppToken::OtherHost)
         .or_else(|| (!reaches_github_api(args, cwd)).then_some(NoAppToken::NotGitHub));
-    if let Some(why) = elsewhere
-        && (token_required() || !call_log::agent_context())
-    {
+    if let Some(why) = elsewhere {
         without_app_token(why, args, Some(cwd))?;
         return Ok(None);
     }
@@ -497,8 +518,8 @@ fn without_app_token(why: NoAppToken<'_>, args: &[String], cwd: Option<&Path>) -
                 remedy,
             ),
             NoAppToken::OtherHost => (
-                "gh sends no GH_TOKEN with this call, so no App token can reach it: it goes to another host (by --hostname, GH_HOST or a repository's host, or GitHub's API host written with a port or a trailing dot), or it carries an Authorization header or URL user of the caller's that holds no credential".to_owned(),
-                "Write GitHub's API host as gh does, with no port or trailing dot, or pass a credential gh sends to that host.",
+                "knives mints no App token for this call: it goes to another host (by --hostname, GH_HOST or a repository's host), for which gh reads GH_ENTERPRISE_TOKEN or its config, not GH_TOKEN; or it carries an Authorization header or URL user of the caller's that holds no credential; or its URL writes GitHub's API host with a port or a trailing dot, which knives does not read as GitHub's API (gh 2.98 sends no GH_TOKEN there; gh 2.106 drops a port and sends GH_TOKEN, yet not knives' token)".to_owned(),
+                "Write GitHub's API host with no port or trailing dot, or pass a credential gh sends to that host.",
             ),
             NoAppToken::NotGitHub => (
                 format!(
@@ -581,14 +602,14 @@ fn target_display(url: &str) -> String {
 /// knives' refusal of a call whose arguments it does not run, or None: a
 /// gh api call that names a plain http URL ([`names_plain_http_url`]; a
 /// call with flags before `api` reads as `api` first, [`as_gh_reads`]), a
-/// call gh sends to
-/// `github.localhost` over plain http ([`receipt_auth::plain_http`]; a call
-/// gh answers without GitHub, [`no_target_remedy`], sends nothing there),
-/// or a call that reaches GitHub while `GH_HOST` or `GH_REPO` names
-/// `github.localhost` ([`environment_names_github_localhost`]) or while
-/// gh's hosts.yml or a remote of the checkout does. Each runs before any
-/// mint, whatever token the caller holds, and names no argument: an
-/// argument can carry a credential.
+/// call gh sends to `github.localhost` over plain http
+/// ([`receipt_auth::plain_http`]; a call gh answers without GitHub,
+/// [`no_target_remedy`], sends nothing there), or a call that reaches
+/// GitHub while `GH_HOST` or `GH_REPO` names `github.localhost`
+/// ([`environment_names_github_localhost`]) or while gh's hosts.yml or a
+/// remote of the checkout does. Each runs before any mint, whatever token
+/// the caller holds, and names no argument: an argument can carry a
+/// credential.
 fn argument_refusal(args: &[String]) -> Option<String> {
     if names_plain_http_url(args) {
         return Some(
@@ -726,26 +747,56 @@ fn cobra_command_index(args: &[String], booleans: &[&str]) -> Option<usize> {
     None
 }
 
-/// Whether gh shows help for this call and sends no request: its help flag
-/// ends set. `--help` and `-h` set it, `--help=<bool>` sets or clears it,
-/// and the last before the first `--` wins. A flag word right before a help
-/// flag may take it as its value (`gh issue list -a --help` lists the issues
-/// assigned to `--help`), so a help flag there can clear help but not set
-/// it. A `--` right after a flag word may be that flag's value (`gh api
-/// user -p -- --help=false` sends the request), so gh may read the words
-/// after it as flags: there a help flag can clear help but not set it, and
-/// a second `--` ends the scan for setting help. A `--` may be a flag's
-/// value any number of times (`-p -- -p -- --help=false`), so a word that
-/// clears help counts anywhere, after any `--`, and makes the call no help.
+/// Whether gh shows help for this call and sends no request. For API, search,
+/// and PR checkout, skip the command's known flag values before reading help.
+/// Else a flag word may take the next word as its value (`gh issue list -a
+/// --help` lists the issues assigned to `--help`). There a help flag can clear
+/// help but only sets it when it follows neither a possible value-taking
+/// flag nor a possible terminator.
 /// `-h` is a value flag in gh auth (`--hostname`), gh config (`--host`) and
 /// gh repo create|edit (`--homepage`), so in those groups only a last `-h`
 /// sets help: with no value, it is help or an error.
 fn asks_for_help(args: &[String]) -> bool {
+    let is_true = |value: &str| matches!(value, "1" | "t" | "T" | "true" | "TRUE" | "True");
+    let value_flags = match args.first().map(String::as_str) {
+        Some("api") => Some(API_VALUE_FLAGS),
+        Some("search") => Some(SEARCH_VALUE_FLAGS),
+        Some("pr")
+            if args
+                .get(1)
+                .is_some_and(|word| matches!(word.as_str(), "checkout" | "co")) =>
+        {
+            Some(CHECKOUT_VALUE_FLAGS)
+        }
+        _ => None,
+    };
+    if let Some(value_flags) = value_flags {
+        let value_flags = value_flags.iter().copied();
+        let mut words = args.iter().map(String::as_str);
+        let mut help = false;
+        while let Some(word) = words.next() {
+            match word {
+                "--" => break,
+                flag if short_flags_ask_for_help(&value_flags, flag) => return true,
+                "--help" => help = true,
+                flag if find_value_flag(&value_flags, flag, true)
+                    .is_some_and(|(_, attached)| attached.is_none()) =>
+                {
+                    words.next();
+                }
+                flag => {
+                    if let Some(value) = flag.strip_prefix("--help=") {
+                        help = is_true(value);
+                    }
+                }
+            }
+        }
+        return help;
+    }
     let h_may_take_value = matches!(
         args.first().map(String::as_str),
         Some("auth" | "config" | "repo")
     );
-    let is_true = |value: &str| matches!(value, "1" | "t" | "T" | "true" | "TRUE" | "True");
     let mut help = false;
     let mut previous: Option<&str> = None;
     let mut may_set = true;
@@ -775,6 +826,37 @@ fn asks_for_help(args: &[String]) -> bool {
         word.strip_prefix("--help=")
             .is_some_and(|value| !is_true(value))
     })
+}
+
+/// Whether a word of single-dash flags shows gh's help. gh defines `--help`
+/// with no shorthand, so pflag answers an `h` it reads as a flag letter with
+/// help at once (`-h`, `-h=false`, `-ih`), before it reads any later
+/// `--help=false`. A letter of a flag that takes a value takes the rest of the
+/// word as that value (`-Xh`).
+fn short_flags_ask_for_help<'flag>(
+    value_flags: &(impl Iterator<Item = &'flag str> + Clone),
+    word: &str,
+) -> bool {
+    let Some(letters) = word
+        .strip_prefix('-')
+        .filter(|letters| !letters.is_empty() && !letters.starts_with('-'))
+    else {
+        return false;
+    };
+    for letter in letters.chars() {
+        if letter == 'h' {
+            return true;
+        }
+        let mut name = [0; 4];
+        let name: &str = letter.encode_utf8(&mut name);
+        if value_flags
+            .clone()
+            .any(|flag| flag.strip_prefix('-') == Some(name))
+        {
+            return false;
+        }
+    }
+    false
 }
 
 /// Whether this is a `gh api graphql` call in which knives finds no owner and
@@ -1048,8 +1130,8 @@ fn run_with_stderr(
 ///
 /// The command and subcommand are the words gh's command finder takes
 /// ([`cobra_command_index`]), so a flag value never reads as a local command:
-/// `gh -X alias pr list` runs `gh pr list`. A call with a flag before its
-/// command is never read as local.
+/// `gh -X alias pr list` runs `gh pr list`. Leading flags on commands that
+/// [`as_gh_reads`] leaves in their original order are treated conservatively.
 fn no_target_remedy(args: &[String]) -> Option<&'static str> {
     let group = match cobra_command_index(args, ROOT_BOOLEANS) {
         None => return None,
@@ -1427,7 +1509,10 @@ pub(crate) fn has_positional_target(subcommand: &str, args: &[String]) -> bool {
 }
 
 /// The first positional after the subcommand at index `at`, skipping flags and
-/// the values of the flags that take one, or the first word after `--`.
+/// the values of the flags that take one, or the first word after `--`. A
+/// value letter anywhere in a cluster takes the next word as pflag reads it,
+/// `-R` among them: in `pr checkout -fR acme/widgets <url>` the positional
+/// is the URL.
 fn positional_after(args: &[String], at: usize) -> Option<&str> {
     let value_flags = command_value_flags(args);
     let flags = before_terminator_with_values(args, &value_flags);
@@ -1440,16 +1525,24 @@ fn positional_after(args: &[String], at: usize) -> Option<&str> {
         if !argument.starts_with('-') {
             return Some(argument);
         }
-        previous_was_value_flag = flag_takes_next_value(&value_flags, argument);
+        previous_was_value_flag = find_value_flag(&value_flags, argument, true)
+            .is_some_and(|(_, attached)| attached.is_none());
     }
     // Words after `--` are positionals.
     args.get(flags.len() + 1).map(String::as_str)
 }
 
 const OUTPUT_VALUE_FLAGS: &[&str] = &["--json", "-t", "--template"];
+const CHECKOUT_VALUE_FLAGS: &[&str] = &["-b", "--branch", "--worktree", "-R", "--repo"];
 
 fn command_value_flags(args: &[String]) -> impl Iterator<Item = &'static str> + Clone {
     let (group, _, subcommand) = command_words(args).unwrap_or_default();
+    // A leaf flag before the subcommand can itself take `--` as its value.
+    // Select these flag sets from the normalized root word alone.
+    let group = match args.first().map(String::as_str) {
+        Some(root @ ("api" | "search")) => root,
+        _ => group,
+    };
     let output_flags: &[&str] = match (group, subcommand) {
         ("", _) | ("repo", "edit") => &[],
         ("workflow", "run") => &["-t", "--template"],
@@ -1461,6 +1554,7 @@ fn command_value_flags(args: &[String]) -> impl Iterator<Item = &'static str> + 
         ("search", _) => SEARCH_VALUE_FLAGS,
         ("repo", name) => repo_value_flags(name).unwrap_or_default(),
         ("pr", "checks") => &["-i"],
+        ("pr", "checkout" | "co") => CHECKOUT_VALUE_FLAGS,
         ("pr", "list" | "ls") => &["-a", "-l", "-s", "--app", "--state"],
         ("issue", "list" | "ls") => &[
             "-a",
@@ -2179,7 +2273,7 @@ fn routed_owner(spec: &str) -> Option<String> {
 /// segment; an endpoint path owner that is no login is [`Named::Refused`].
 pub(crate) fn owner_from_api_args(args: &[String]) -> Option<Named> {
     if args.first().map(String::as_str) == Some("search") {
-        return search_owner_flag(args).map(Named::Target);
+        return search_owner_flag(args);
     }
     if args.first().map(String::as_str) != Some("api") {
         return None;
@@ -2281,23 +2375,25 @@ fn decode_unreserved(path: &str) -> std::borrow::Cow<'_, str> {
 
 /// The path a `gh api` endpoint word names on GitHub's API host: the word
 /// itself, or, for a full https URL, its path when the URL's host is one of
-/// GitHub's API hosts as gh 2.98 reads `GH_TOKEN` for it (`api.<host>`,
-/// `uploads.<host>`, in any case, with no port, trailing dot or user), and
-/// None for any other.
+/// GitHub's API hosts as written (`api.<host>`, `uploads.<host>`, in any
+/// case, with no port, trailing dot or user), and None for any other.
 ///
-/// gh sends an endpoint holding `://` as it is (gh 2.98 `pkg/cmd/api/http.go`
-/// `httpRequest`) and picks the token by the request's host as written
-/// (`api/http_client.go` `getHost`). So a full URL of an API host gets
-/// `GH_TOKEN` and must route by its owner as its path alone does, or it runs
-/// on the checkout's owner's token, or on none. A full URL of another host,
-/// or of an API host with a port or a trailing dot, gets no `GH_TOKEN`, so it
-/// names no owner, and knives mints nothing for it
+/// gh sends an endpoint holding `://` as it is (`pkg/cmd/api/http.go`
+/// `httpRequest`) and picks the token by the request's host
+/// (`api/http_client.go`). So a full URL of an API host gets `GH_TOKEN` and
+/// must route by its owner as its path alone does, or it runs on the
+/// checkout's owner's token, or on none. A full URL of another host names
+/// no owner, and knives mints nothing for it
 /// ([`receipt_auth::Auth::reads_gh_token`]); neither does one with a user,
-/// whose credentials Go's client sends in place of the token. A plain http
-/// URL names none either: knives refuses it before routing
-/// ([`names_plain_http_url`]). Any other word is read as a path, as before:
-/// gh fails on each such word that holds `://`, so no token of it reaches
-/// GitHub.
+/// whose credentials Go's client sends in place of the token. Nor does one
+/// whose API host has a port or a trailing dot: gh 2.98 picks the token by
+/// the host with its port (`getHost`) and sends no `GH_TOKEN` there; gh
+/// 2.106 drops the port first (`getHostname`) and sends the caller's
+/// `GH_TOKEN`, if any, but no token knives mints; a trailing dot gets none
+/// in either. A plain http URL names none either: knives refuses it before
+/// routing ([`names_plain_http_url`]). Any other word is read as a path, as
+/// before: gh fails on each such word that holds `://`, so no token of it
+/// reaches GitHub.
 fn api_path(word: &str) -> Option<&str> {
     let Some((scheme, rest)) = word.split_once("://") else {
         return Some(word);
@@ -2441,6 +2537,11 @@ fn before_terminator_with_values<'args>(
     args
 }
 
+/// The subcommands of `gh search`, which have no aliases (gh 2.106.1
+/// `pkg/cmd/search/search.go`). Any other word where the subcommand stands
+/// is text gh fails on, not a subcommand.
+const SEARCH_CHILDREN: &[&str] = &["code", "commits", "issues", "prs", "repos"];
+
 /// The flags that take a value in the `gh search` subcommands (gh 2.98 `gh
 /// search code|commits|issues|prs|repos --help`). None is boolean in another
 /// search subcommand, so their union reads every one of them.
@@ -2511,12 +2612,19 @@ const SEARCH_VALUE_FLAGS: &[&str] = &[
     "--topic",
 ];
 
-/// The first `--owner` value of a `gh search` call (`--owner x` or `--owner=x`)
-/// when it is owner-shaped. `--repo` is read by `repo_flag`. A word that is
+/// The owner of a `gh search` call's `--owner` flags (`--owner x` or
+/// `--owner=x`), read as gh reads them: pflag's string slice (v1.1.0
+/// `string_slice.go`) reads each occurrence as one CSV record
+/// ([`csv_record`]) and appends its fields, an empty value adding none, and
+/// gh's query skips an empty field (gh 2.106.1 `pkg/search/query.go`). The
+/// first non-empty field routes as an owner ([`Named::owner`]); a value that
+/// is no CSV record, which gh refuses before any request, is
+/// [`Named::Refused`]. `--repo` is read by `repo_flag`. A word that is
 /// another flag's value is no flag, as gh reads it: `gh search issues --label
 /// --owner acme` searches for `acme` with the label `--owner`, by no owner.
-fn search_owner_flag(args: &[String]) -> Option<String> {
+fn search_owner_flag(args: &[String]) -> Option<Named> {
     let mut words = before_terminator(args).iter().skip(1);
+    let mut owners = Vec::new();
     while let Some(argument) = words.next() {
         let value = if argument == "--owner" {
             words.next().map(String::as_str)
@@ -2529,10 +2637,108 @@ fn search_owner_flag(args: &[String]) -> Option<String> {
             None
         };
         if let Some(value) = value {
-            return is_owner_shaped(value).then(|| value.to_owned());
+            let Some(fields) = csv_record(value) else {
+                return Some(Named::Refused);
+            };
+            owners.extend(fields);
         }
     }
-    None
+    owners
+        .iter()
+        .find(|owner| !owner.is_empty())
+        .map(|owner| Named::owner(owner))
+}
+
+/// The fields of the first record in `text` as Go's `encoding/csv`
+/// `Reader.Read` returns them with its defaults, which pflag reads a string
+/// slice flag's value with (`readAsCSV`); an empty text has no field. Go
+/// reads `\r\n` as `\n`, drops a last `\r`, and skips empty lines before the
+/// record. A quoted field may hold a comma, a line break and a doubled
+/// quote. None where Go returns an error: no record, a quote inside an
+/// unquoted field, text after a closing quote, or a quote left open.
+fn csv_record(text: &str) -> Option<Vec<String>> {
+    if text.is_empty() {
+        return Some(Vec::new());
+    }
+    let text = text.strip_suffix('\r').unwrap_or(text).replace("\r\n", "\n");
+    let mut rest = text.trim_start_matches('\n');
+    if rest.is_empty() {
+        return None;
+    }
+    let mut fields = Vec::new();
+    loop {
+        let tail = if let Some(quoted) = rest.strip_prefix('"') {
+            let mut field = String::new();
+            let mut tail = quoted;
+            loop {
+                let (inside, after) = tail.split_once('"')?;
+                field.push_str(inside);
+                tail = after;
+                match tail.strip_prefix('"') {
+                    Some(after) => {
+                        field.push('"');
+                        tail = after;
+                    }
+                    None => break,
+                }
+            }
+            if !tail.is_empty() && !tail.starts_with([',', '\n']) {
+                return None;
+            }
+            fields.push(field);
+            tail
+        } else {
+            let end = rest.find([',', '\n']).unwrap_or(rest.len());
+            let (field, tail) = rest.split_at(end);
+            if field.contains('"') {
+                return None;
+            }
+            fields.push(field.to_owned());
+            tail
+        };
+        match tail.strip_prefix(',') {
+            Some(after) => rest = after,
+            None => return Some(fields),
+        }
+    }
+}
+
+/// The words of a `gh search` call's query: each positional after its
+/// subcommand, which gh joins into the query text, and every word after a
+/// `--`. A flag's value is no query word (`--owner octocat`). The call may
+/// have flags before `search` or before its subcommand, as gh's command
+/// finder reads them ([`cobra_command_index`]). A word where the subcommand
+/// stands that is no subcommand of gh's ([`SEARCH_CHILDREN`]) counts as
+/// query text too: gh fails on it, and may echo it.
+pub(super) fn search_terms(args: &[String]) -> Vec<&str> {
+    let Some(rest) = cobra_command_index(args, ROOT_BOOLEANS)
+        .filter(|&at| args.get(at).is_some_and(|word| word == "search"))
+        .and_then(|at| args.get(at + 1..))
+    else {
+        return Vec::new();
+    };
+    let Some(subcommand) = cobra_command_index(rest, ROOT_BOOLEANS) else {
+        return Vec::new();
+    };
+    let mut terms: Vec<&str> = rest
+        .get(subcommand)
+        .filter(|word| !SEARCH_CHILDREN.contains(&word.as_str()))
+        .map(String::as_str)
+        .into_iter()
+        .collect();
+    let mut words = rest.iter().skip(subcommand + 1);
+    while let Some(word) = words.next() {
+        if word == "--" {
+            terms.extend(words.map(String::as_str));
+            break;
+        }
+        if word == "-" || !word.starts_with('-') {
+            terms.push(word.as_str());
+        } else if leaves_value_to_next(SEARCH_VALUE_FLAGS, word) {
+            words.next();
+        }
+    }
+    terms
 }
 
 /// A `gh api` call's field flags and whether it sends `--input`.
@@ -2771,6 +2977,14 @@ fn value_flag<'flag, 'arg>(
     value_flags: &(impl Iterator<Item = &'flag str> + Clone),
     argument: &'arg str,
 ) -> Option<(&'flag str, Option<&'arg str>)> {
+    find_value_flag(value_flags, argument, false)
+}
+
+fn find_value_flag<'flag, 'arg>(
+    value_flags: &(impl Iterator<Item = &'flag str> + Clone),
+    argument: &'arg str,
+    allow_clustered_repo: bool,
+) -> Option<(&'flag str, Option<&'arg str>)> {
     if argument.starts_with("--") {
         let (name, value) = argument
             .split_once('=')
@@ -2785,12 +2999,18 @@ fn value_flag<'flag, 'arg>(
         .find_map(|(start, letter)| {
             let end = start + letter.len_utf8();
             let name = letters.get(start..end)?;
-            let flag = value_flags
-                .clone()
-                // A buried R can be part of an unrecognized shorthand's value.
-                .find(|flag| flag.strip_prefix('-') == Some(name) && (start == 0 || name != "R"))?;
+            let flag = value_flags.clone().find(|flag| {
+                flag.strip_prefix('-') == Some(name)
+                    && (allow_clustered_repo || start == 0 || name != "R")
+            })?;
             let rest = letters.get(end..)?;
-            let attached = (!rest.is_empty()).then(|| rest.strip_prefix('=').unwrap_or(rest));
+            // pflag drops a `=` after the letter only when something follows
+            // it: `-X=GET` is GET, and `-X=` is the value `=`.
+            let attached = (!rest.is_empty()).then(|| {
+                rest.strip_prefix('=')
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or(rest)
+            });
             Some((flag, attached))
         })
 }
@@ -2798,7 +3018,8 @@ fn value_flag<'flag, 'arg>(
 /// The explicit repository, using the last value of gh's scalar repository flag.
 pub(crate) fn repo_flag(args: &[String]) -> Option<Named> {
     // Search can query several repositories. Keep its first routing target.
-    let search = matches!(command_words(args), Some(("search", _, _)));
+    let search = args.first().is_some_and(|word| word == "search")
+        || matches!(command_words(args), Some(("search", _, _)));
     let value_flags = command_value_flags(args);
     let mut args = before_terminator_with_values(args, &value_flags).iter();
     let mut repository = None;
@@ -2848,17 +3069,22 @@ fn selector_url(args: &[String]) -> Option<(&str, &'static [&'static str])> {
 /// `/<owner>/<repo>/<kind>/<number>…` for one of `kinds`, read as gh reads it
 /// (Go's `url.Parse`, then gh's own host normalization): the scheme in any
 /// case, userinfo and port dropped, the host lowercased without `www.`, the
-/// number only a leading run of digits. Another host's URL routes nothing: the
-/// App's routes cover the default host alone.
+/// path percent-decoded (`%70ull` is `pull`, `%2F` a `/`), the number only a
+/// leading run of digits. Another host's URL routes nothing: the App's
+/// routes cover the default host alone.
 fn github_selector_repo(selector: &str, kinds: &[&str]) -> Option<String> {
     let (host, owner, repo) = selector_repository(selector, kinds)?;
     (host == DEFAULT_HOST).then(|| format!("{owner}/{repo}"))
 }
 
-fn selector_repository<'a>(
-    selector: &'a str,
-    kinds: &[&str],
-) -> Option<(String, &'a str, &'a str)> {
+/// The host, owner and repository of a selector URL ([`github_selector_repo`]),
+/// or None where gh reads no such URL, a `%` that starts no escape outside
+/// the query among them (Go's `url.Parse` fails there). An ASCII escape in
+/// the path reads as its character, as gh reads Go's decoded `URL.Path`; any
+/// other escape stays as written, so an owner holding one is no login. A
+/// host holding an escape stays as written, which is no host name, so the
+/// call counts as going to another host.
+fn selector_repository(selector: &str, kinds: &[&str]) -> Option<(String, String, String)> {
     let (scheme, rest) = selector.split_once("://")?;
     if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
         return None;
@@ -2874,7 +3100,18 @@ fn selector_repository<'a>(
     if host.is_empty() {
         return None;
     }
-    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let (path, fragment) = path.split_once('#').unwrap_or((path, ""));
+    let path = path.split_once('?').map_or(path, |(path, _)| path);
+    let escapes_valid = |text: &str| {
+        text.match_indices('%').all(|(at, _)| {
+            text.get(at + 1..at + 3)
+                .is_some_and(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        })
+    };
+    if ![authority, path, fragment].into_iter().all(escapes_valid) {
+        return None;
+    }
+    let path = receipt_text::decode_ascii_escapes(path).0;
     let mut segments = path.strip_prefix('/')?.split('/');
     let (owner, repo, kind, number) = (
         segments.next()?,
@@ -2886,7 +3123,7 @@ fn selector_repository<'a>(
         && !repo.is_empty()
         && kinds.contains(&kind)
         && number.starts_with(|character: char| character.is_ascii_digit()))
-    .then(|| (host.to_owned(), owner, repo))
+    .then(|| (host.to_owned(), owner.to_owned(), repo.to_owned()))
 }
 
 /// The https URL targeted by this invocation (shim lines 75-179), as
@@ -3662,11 +3899,229 @@ mod tests {
                 issue,
                 Some("acme/widgets"),
             ),
+            // gh matches the decoded path (Go's url.Parse, then URL.Path).
+            (
+                format!("https://{host}/%6Fctocat/Hello-World/pull/5"),
+                pull,
+                Some("octocat/Hello-World"),
+            ),
+            (
+                format!("https://{host}/octocat/Hello-World/%70ull/5"),
+                pull,
+                Some("octocat/Hello-World"),
+            ),
+            (
+                format!("https://{host}/octocat%2FHello-World/pull%2F5"),
+                pull,
+                Some("octocat/Hello-World"),
+            ),
+            (
+                format!("https://{host}/octocat/Hello-World/%69ssues/5"),
+                issue,
+                Some("octocat/Hello-World"),
+            ),
+            // Go's url.Parse refuses a `%` that starts no escape, so gh reads
+            // no URL there.
+            (
+                format!("https://{host}/octocat/Hello-World/pull/5%zz"),
+                pull,
+                None,
+            ),
+            (
+                format!("https://{host}/octocat/Hello-World/pull/5%"),
+                pull,
+                None,
+            ),
         ] {
             assert_eq!(
                 github_selector_repo(&selector, kinds).as_deref(),
                 expected,
                 "{selector}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_escaped_selector_url_is_read_on_its_own_host() {
+        let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        // Given: a checkout selector URL on an enterprise host whose kind is
+        // escaped, with the alias after a flag and first.
+        let url = "https://acme.ghe.com/octocat/Hello-World/%70ull/5";
+        for call in [
+            args(&["pr", "checkout", url]),
+            as_gh_reads(&args(&["--help=false", "co", url])).into_owned(),
+            as_gh_reads(&args(&["co", url])).into_owned(),
+        ] {
+            // When/Then: it is a pull request selector of acme.ghe.com, as
+            // gh reads it, so the call goes to that host.
+            let read = selector_url(&call)
+                .and_then(|(selector, kinds)| selector_repository(selector, kinds))
+                .map(|(host, owner, repo)| (host, owner.to_string(), repo.to_string()));
+            assert_eq!(
+                read,
+                Some((
+                    "acme.ghe.com".to_owned(),
+                    "octocat".to_owned(),
+                    "Hello-World".to_owned()
+                )),
+                "{call:?}"
+            );
+            assert_eq!(selector_url_target(&call), None, "{call:?}");
+        }
+        // And: an escaped owner on github.com names that owner.
+        let url = format!("https://{DEFAULT_HOST}/%6Fctocat/Hello-World/pull/5");
+        for call in [
+            args(&["pr", "checkout", &url]),
+            as_gh_reads(&args(&["--help=false", "co", &url])).into_owned(),
+        ] {
+            assert_eq!(
+                selector_url_target(&call),
+                target("octocat/Hello-World"),
+                "{call:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_clustered_repo_flag_takes_its_separate_value_before_the_selector() {
+        let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        // Given: pflag reads `-fR acme/widgets` as `-f -R acme/widgets`, so
+        // the URL after it is gh pr checkout's selector.
+        let url = "https://acme.ghe.com/octocat/Hello-World/pull/5";
+        for call in [
+            args(&["pr", "checkout", "-fR", "acme/widgets", url]),
+            as_gh_reads(&args(&["--help=false", "co", "-fR", "acme/widgets", url])).into_owned(),
+            as_gh_reads(&args(&["co", "-fR", "acme/widgets", url])).into_owned(),
+        ] {
+            // When/Then: knives reads the URL as the selector.
+            assert_eq!(
+                selector_url(&call).map(|(selector, _)| selector),
+                Some(url),
+                "{call:?}"
+            );
+            // And: a clustered -R is still no source of the repository.
+            assert_eq!(repo_flag(&call), None, "{call:?}");
+        }
+    }
+
+    #[test]
+    fn a_host_that_is_no_hostname_is_neither_github_nor_a_gh_token_host() {
+        let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let host = DEFAULT_HOST;
+        // Given: --hostname values that end in `.github.com` but are no
+        // hostname: gh forms `https://api.acme.ghe.com?x=.github.com/`,
+        // whose host is api.acme.ghe.com, and sends GH_TOKEN there.
+        let spoofs = [
+            format!("acme.ghe.com?x=.{host}"),
+            format!("acme.ghe.com/.{host}"),
+            format!("acme.ghe.com#.{host}"),
+            format!("x y.{host}"),
+            format!("acme.ghe.com@.{host}"),
+        ];
+        for spoof in &spoofs {
+            for call in [
+                args(&["api", &format!("--hostname={spoof}"), "repos/acme/widgets"]),
+                args(&["api", "--hostname", spoof, "repos/acme/widgets"]),
+                as_gh_reads(&args(&[
+                    &format!("--hostname={spoof}"),
+                    "api",
+                    "repos/acme/widgets",
+                ]))
+                .into_owned(),
+            ] {
+                // When/Then: knives reads no github.com and no host gh sends
+                // GH_TOKEN to, so it mints nothing.
+                assert!(!receipt_auth::on_github(&call, None), "{call:?}");
+                assert!(
+                    !receipt_auth::Auth::for_args(&call, None).reads_gh_token(),
+                    "{call:?}"
+                );
+            }
+        }
+        // Control: a hostname of github.com is github.com.
+        for hostname in [
+            host.to_owned(),
+            format!("api.{host}"),
+            "GitHub.com".to_owned(),
+        ] {
+            let call = args(&["api", "--hostname", &hostname, "user"]);
+            assert!(receipt_auth::on_github(&call, None), "{call:?}");
+            assert!(
+                receipt_auth::Auth::for_args(&call, None).reads_gh_token(),
+                "{call:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_search_owner_is_read_as_the_string_slice_gh_parses() {
+        let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        // Given: `--owner` values as pflag's StringSlice reads them (v1.1.0
+        // `string_slice.go`): each occurrence a CSV record, quotes allowed,
+        // an empty value adding nothing, occurrences accumulating.
+        for (call, expected) in [
+            (
+                &["--owner=\"octocat\"", "search", "issues", "bug"][..],
+                target("octocat"),
+            ),
+            (
+                &["search", "issues", "--owner=\"octocat\"", "bug"],
+                target("octocat"),
+            ),
+            (
+                &["search", "issues", "--owner", "\"octocat\"", "bug"],
+                target("octocat"),
+            ),
+            (
+                &["--owner=", "search", "issues", "--owner=octocat", "bug"],
+                target("octocat"),
+            ),
+            (
+                &["search", "issues", "--owner=", "--owner=octocat", "bug"],
+                target("octocat"),
+            ),
+            (
+                &["search", "issues", "--owner", "", "--owner", "octocat"],
+                target("octocat"),
+            ),
+            (
+                &["--owner=octocat,another", "search", "issues", "bug"],
+                target("octocat"),
+            ),
+            (
+                &["search", "issues", "--owner=octocat,another", "bug"],
+                target("octocat"),
+            ),
+            (
+                &["search", "issues", "--owner=,octocat", "bug"],
+                target("octocat"),
+            ),
+            (
+                &["search", "issues", "--owner=octocat", "--owner=", "bug"],
+                target("octocat"),
+            ),
+            (
+                &["search", "issues", "--owner=\"a,b\",octocat", "bug"],
+                Some(Named::Refused),
+            ),
+            // A first effective owner that is no login routes nothing, and no
+            // later source stands in for it.
+            (
+                &["search", "issues", "--owner=a:b", "--owner=octocat"],
+                Some(Named::Refused),
+            ),
+            // gh refuses a value that is no CSV record, and sends nothing.
+            (
+                &["search", "issues", "--owner=oct\"ocat"],
+                Some(Named::Refused),
+            ),
+            (&["search", "issues", "--owner="], None),
+            (&["--owner=", "search", "issues", "bug"], None),
+        ] {
+            assert_eq!(
+                owner_from_api_args(&as_gh_reads(&args(call))),
+                expected,
+                "{call:?}"
             );
         }
     }
@@ -3833,8 +4288,7 @@ mod tests {
     /// The full URLs of GitHub's API hosts that `gh api` sends `GH_TOKEN` to,
     /// for `path`: REST and GraphQL on `api.`, release assets on `uploads.`,
     /// over https, in any case. Not with a trailing dot or a port on the
-    /// host: gh 2.98 reads `GH_TOKEN` only for the host as written, so those
-    /// spellings get none ([`api_path`]).
+    /// host, which knives does not read as GitHub's API ([`api_path`]).
     fn api_urls(path: &str) -> Vec<String> {
         let host = DEFAULT_HOST;
         let upper = format!("API.{}", host.to_ascii_uppercase());
@@ -3912,10 +4366,10 @@ mod tests {
     #[test]
     fn a_full_url_of_another_host_names_no_owner() {
         // Given: full URLs whose path names owner acme, on a host that is not
-        // GitHub's API host, or that gh sends no `GH_TOKEN` to: plain http
-        // (knives refuses it before routing), two trailing dots, the web
-        // host, lookalikes, a URL with a user (gh sends the user's
-        // credentials instead), another scheme, a malformed port, or no `//`.
+        // GitHub's API host as written: plain http (knives refuses it before
+        // routing), a port or trailing dots, the web host, lookalikes, a URL
+        // with a user (gh sends the user's credentials instead), another
+        // scheme, a malformed port, or no `//`.
         let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         let host = DEFAULT_HOST;
         for url in [
@@ -4060,15 +4514,123 @@ mod tests {
             assert_eq!(as_gh_reads(&args(call)).as_ref(), args(read), "{call:?}");
         }
         // And: the owner is the one the command first names.
-        let read = as_gh_reads(&args(&["--help=false", "api", "repos/octocat/x"])).into_owned();
-        assert_eq!(owner_from_api_args(&read), target("octocat"));
-        let read = as_gh_reads(&args(&[
-            "-X", "GET", "search", "issues", "--owner", "octocat",
-        ]))
-        .into_owned();
+        for call in [
+            &["--help=false", "api", "repos/octocat/x"][..],
+            &["--limit", "5", "search", "issues", "--owner", "octocat"],
+        ] {
+            assert_eq!(
+                owner_from_api_args(&as_gh_reads(&args(call))),
+                target("octocat"),
+                "{call:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn response_capture_keeps_the_original_leading_api_flags() {
+        let words = ["-X", "GET", "api", "repos/octocat/x"].map(str::to_owned);
+        let mut child = Command::new("gh");
+        set_child_args(&mut child, &words, Some(ApiCapture::AddInclude));
         assert_eq!(
-            owner_from_api_args(&read),
-            Some(Named::Target("octocat".to_owned()))
+            child.get_args().collect::<Vec<_>>(),
+            ["-X", "GET", "api", "--include", "repos/octocat/x"]
+        );
+    }
+
+    #[test]
+    fn api_help_after_a_leading_flag_value_needs_no_token() {
+        for (args, local) in [
+            (&["--template", "--", "api", "--help", "user"][..], true),
+            (&["--template", "--help", "api", "user"], false),
+            (&["--help=false", "api", "--", "--help"], false),
+            (&["--help=true", "api", "user", "--help=false"], false),
+            // gh 2.106.1 shows help for any -h, whatever follows it; a later
+            // --help=false clears an earlier --help.
+            (&["--help=false", "api", "user", "-h", "--help=false"], true),
+            (
+                &["--help=false", "api", "user", "--help", "--help=false"],
+                false,
+            ),
+            (&["-h=false", "api", "repos/octocat/x"], true),
+            (&["--help=false", "api", "-ih", "user"], true),
+            (&["--help=false", "api", "-Xh", "user"], false),
+            (&["--template", "--", "search", "issues", "--help"], true),
+            (&["--worktree", "--", "co", "5", "--help"], true),
+            (&["-fR", "--help", "co", "5"], false),
+        ] {
+            let words: Vec<_> = args.iter().map(|word| (*word).to_owned()).collect();
+            assert_eq!(
+                no_target_remedy(&as_gh_reads(&words)).is_none(),
+                local,
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_search_target_can_follow_a_leading_template_whose_value_is_double_dash() {
+        for (flag, value, owner, repo) in [
+            ("--owner", "octocat", target("octocat"), None),
+            ("-R", "octocat/x", None, target("octocat/x")),
+            ("--repo", "octocat/x", None, target("octocat/x")),
+        ] {
+            let words = ["--template", "--", "search", "issues", flag, value].map(str::to_owned);
+            let read = as_gh_reads(&words);
+            assert_eq!(
+                (owner_from_api_args(&read), repo_flag(&read)),
+                (owner, repo),
+                "{words:?}"
+            );
+        }
+        let words =
+            ["--help=false", "search", "issues", "--", "--owner", "decoy"].map(str::to_owned);
+        assert_eq!(owner_from_api_args(&as_gh_reads(&words)), None);
+    }
+
+    #[test]
+    fn a_leading_worktree_path_does_not_hide_the_checkout_alias_selector() {
+        for path in ["other-worktree", "", "--"] {
+            let words = [
+                "--worktree",
+                path,
+                "co",
+                "https://github.com/octocat/x/pull/5",
+            ]
+            .map(str::to_owned);
+            assert_eq!(
+                selector_url_target(&as_gh_reads(&words)),
+                target("octocat/x"),
+                "{words:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_checkout_alias_with_a_leading_worktree_flag_refuses_a_plain_http_host() {
+        let words = [
+            "--worktree",
+            "other-worktree",
+            "co",
+            "https://github.localhost/octocat/x/pull/5",
+        ]
+        .map(str::to_owned);
+        let refusal = argument_refusal(&as_gh_reads(&words));
+        assert!(refusal.is_some_and(|reason| reason.contains("gh would send this call")));
+    }
+
+    #[test]
+    fn pr_words_in_flag_values_do_not_trigger_bookmark_compensation() {
+        for args in [
+            &["-H", "pr", "--hostname", "view"][..],
+            &["--help=false", "api", "pr", "--template", "view"],
+        ] {
+            let words: Vec<_> = args.iter().map(|word| (*word).to_owned()).collect();
+            assert_eq!(pr_for_bookmark_compensation(&words, None), None, "{args:?}");
+        }
+        let words = ["-R", "octocat/x", "pr", "view"].map(str::to_owned);
+        assert_eq!(
+            pr_for_bookmark_compensation(&words, None),
+            Some(("view".to_owned(), 3))
         );
     }
 
@@ -4167,6 +4729,9 @@ mod tests {
         for (call, refused) in [
             (vec!["api", api.as_str()], true),
             (vec!["api", "-X", "GET", &api], true),
+            (vec!["--template", "--", "api", "--", &api], true),
+            (vec!["--template", &api, "api", "user"], false),
+            (vec!["", "--", "api", &api], false),
             (vec!["api", "--", &api], true),
             // An unknown flag's value may be what gh reads as the endpoint.
             (vec!["api", "--new-flag", "user", &api], true),
@@ -4178,7 +4743,11 @@ mod tests {
             (vec!["api", "-f", &format!("url={api}"), "user"], false),
             (vec!["pr", "view", &api], false),
         ] {
-            assert_eq!(names_plain_http_url(&args(&call)), refused, "{call:?}");
+            assert_eq!(
+                names_plain_http_url(&as_gh_reads(&args(&call))),
+                refused,
+                "{call:?}"
+            );
         }
     }
 

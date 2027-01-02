@@ -73,6 +73,24 @@ impl Auth {
         }
     }
 
+    /// Whether the call carries a token of the caller's that gh 2.98 or gh
+    /// 2.106 sends ([`Self::carries_caller_token`]). They differ on a host
+    /// with a port (a full URL endpoint's, `--hostname`'s or `GH_HOST`'s):
+    /// gh 2.98 picks the token by the host as written (`api/http_client.go`
+    /// `getHost`), which knives reads as another host ([`is_hostname`]), and
+    /// gh 2.106 by the host with its port dropped (`getHostname`, Go's
+    /// `URL.Hostname`), so `https://api.github.com:443/…` gets the caller's
+    /// `GH_TOKEN` from gh 2.106 and `GH_ENTERPRISE_TOKEN` from gh 2.98.
+    /// knives mints no token for such a host either way
+    /// ([`Self::reads_gh_token`]).
+    pub(super) fn caller_token_carried(args: &[String], cwd: Option<&Path>) -> bool {
+        let auth = Self::for_args(args, cwd);
+        auth.carries_caller_token()
+            || (!matches!(auth, Self::RequestHeader { .. })
+                && without_port(&host(args, cwd))
+                    .is_some_and(|host| Self::for_host(host).carries_caller_token()))
+    }
+
     pub(super) const fn source(self) -> &'static str {
         match self {
             Self::Environment(name) => name,
@@ -119,15 +137,39 @@ fn host(args: &[String], cwd: Option<&Path>) -> String {
     sole_host(&known).to_owned()
 }
 
-/// Whether gh 2.98 sends this call to `github.com` as it normalizes a host
+/// Whether gh sends this call to `github.com` as it normalizes a host
 /// (`internal/ghinstance/host.go`): `github.com` or a subdomain of it, in
-/// any case. That is the one host an App token of knives' is for.
+/// any case, written as a hostname ([`is_hostname`]). That is the one host
+/// an App token of knives' is for.
 pub(super) fn on_github(args: &[String], cwd: Option<&Path>) -> bool {
     let host = host(args, cwd).to_ascii_lowercase();
-    host == DEFAULT_HOST
-        || host
-            .strip_suffix(DEFAULT_HOST)
-            .is_some_and(|label| label.ends_with('.'))
+    is_hostname(&host)
+        && (host == DEFAULT_HOST
+            || host
+                .strip_suffix(DEFAULT_HOST)
+                .is_some_and(|label| label.ends_with('.')))
+}
+
+/// Whether knives reads `host` as a host name: letters, digits, `.` and `-`
+/// alone, with no port. Only such a host counts as `github.com` or as one
+/// gh sends `GH_TOKEN` to. gh takes any text as `--hostname` or `GH_HOST`
+/// and forms a URL of it whose host can end before a `?`, `/`, `#` or `@`
+/// in that text: `--hostname 'acme.ghe.com?x=.github.com'` sends the
+/// request, and `GH_TOKEN`, to api.acme.ghe.com. A full URL endpoint's host
+/// with a port counts as another host too (see
+/// [`Auth::caller_token_carried`] for the token gh 2.106 sends there).
+fn is_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+}
+
+/// `host` with its port dropped, as Go's `URL.Hostname` drops it (a last
+/// `:` followed by digits alone, or by nothing), when it has one.
+fn without_port(host: &str) -> Option<&str> {
+    let (name, port) = host.rsplit_once(':')?;
+    port.bytes().all(|byte| byte.is_ascii_digit()).then_some(name)
 }
 
 /// Whether gh 2.98 sends this call over plain http: it reaches
@@ -175,9 +217,15 @@ const HOSTS_FILE_MAX: u64 = 1 << 20;
 
 /// gh normalizes the API subdomains before choosing the environment family.
 /// A host outside it (`github.com`, `*.github.com`, `github.localhost`,
-/// `*.github.localhost`, `*.ghe.com`) gets `GH_TOKEN`.
+/// `*.github.localhost`, `*.ghe.com`) gets `GH_TOKEN`. knives counts a host
+/// there only when it is a host name ([`is_hostname`]): any other text, a
+/// port included, is read as an enterprise host, which gets no `GH_TOKEN`
+/// and no App token.
 fn enterprise(host: &str) -> bool {
     let host = host.to_ascii_lowercase();
+    if !is_hostname(&host) {
+        return true;
+    }
     !matches!(host.as_str(), DEFAULT_HOST | "github.localhost")
         && !host.ends_with(".github.com")
         && !host.ends_with(".github.localhost")
